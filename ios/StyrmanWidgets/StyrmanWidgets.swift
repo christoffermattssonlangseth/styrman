@@ -208,6 +208,13 @@ struct AgentsWidgetView: View {
     var body: some View {
         let s = entry.snapshot?.state ?? .idle
         let stale = entry.snapshot.map { entry.date >= $0.staleAt } ?? true
+        // Every family needs it: without it the Lock Screen shows "Please adopt
+        // containerBackground API" instead of the widget.
+        content(s, stale: stale).containerBackground(.background, for: .widget)
+    }
+
+    @ViewBuilder
+    private func content(_ s: LiveState, stale: Bool) -> some View {
         switch family {
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
@@ -256,7 +263,6 @@ struct AgentsWidgetView: View {
                     Text("Updated \(u, style: .relative) ago").font(.caption2).foregroundStyle(.tertiary)
                 }
             }
-            .containerBackground(.background, for: .widget)
         }
     }
 }
