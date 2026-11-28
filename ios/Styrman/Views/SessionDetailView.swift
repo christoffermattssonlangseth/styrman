@@ -2430,6 +2430,10 @@ struct ExchangeThread: View {
     let repo: String
     let sessionId: String
     let exchanges: [PeerExchange]
+    /// How many of the latest exchanges show: a long thread (hundreds) all at once,
+    /// each reply selectable text, used enough memory for iOS to close the app.
+    @State private var shown = Self.page
+    static let page = 20
 
     /// The helper's session: the one started for this session, else any of that
     /// agent in that repo.
@@ -2446,8 +2450,14 @@ struct ExchangeThread: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: 14) {
-                        ForEach(exchanges) { x in
+                    LazyVStack(spacing: 14) {
+                        if exchanges.count > shown {
+                            Button("Show earlier (\(exchanges.count - shown) more)") { shown += Self.page }
+                                .font(.footnote.weight(.semibold))
+                                .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                        }
+                        ForEach(exchanges.suffix(shown)) { x in
+                          VStack(spacing: 14) {
                             HStack(alignment: .bottom, spacing: 8) {
                                 Spacer(minLength: 40)
                                 ReplyText(raw: x.question, selectable: true)
@@ -2471,7 +2481,8 @@ struct ExchangeThread: View {
                                 .background(c.opacity(0.14), in: BubbleShape(mine: false))
                                 Spacer(minLength: 40)
                             }
-                            .id(x.id)
+                          }
+                          .id(x.id)
                         }
                     }
                     .padding(16)
