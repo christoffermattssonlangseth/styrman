@@ -826,6 +826,9 @@ pub fn doctor(live: bool) -> Result<bool> {
                 )
             }
         }
+        for w in crate::codex_hooks::current_config_warnings() {
+            line(Mark::Warn, "Codex settings", w);
+        }
         if !crate::codex_hooks::peers_allowed() {
             line(
                 Mark::Warn,

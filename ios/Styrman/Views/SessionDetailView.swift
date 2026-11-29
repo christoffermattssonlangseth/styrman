@@ -521,14 +521,14 @@ struct TimelineRow: View {
             PermissionCard(item: p, title: displayTitle(p.tool, cwd: cwd), sessionId: sessionId, cwd: cwd)
         case .plan(_, let entries):
             PlanCard(entries: entries)
-        case .notice(let id, _, _) where exchanges.contains { $0.id == id }:
+        case .notice(let id, _, _, _) where exchanges.contains { $0.id == id }:
             ExchangeCard(exchange: exchanges.first { $0.id == id }!, asker: agent, sessionId: sessionId,
                          thread: exchanges)
-        case .notice(let id, let text, _) where PeerNote(text) != nil:
+        case .notice(let id, let text, _, _) where PeerNote(text) != nil:
             PeerCard(note: PeerNote(text)!, asker: agent, sessionId: sessionId, waiting: openAsks.contains(id))
         case .file(_, let f):
             SharedFileRow(file: f, sessionId: sessionId)
-        case .notice(_, let text, let warning):
+        case .notice(_, let text, let warning, _):
             // Another agent's reply quoted here is Markdown: bold as bold, not `**`.
             Label { Text(ReplyText.inline(text)) } icon: { Image(systemName: warning ? "exclamationmark.triangle" : "bell") }
                 .font(.footnote).foregroundStyle(warning ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
@@ -2206,13 +2206,13 @@ struct PeerNote: Equatable {
         var asks: [String: (id: String, text: String)] = [:]
         var out: [PeerExchange] = []
         for item in items {
-            guard case .notice(let id, let text, _) = item, let note = PeerNote(text) else { continue }
+            guard case .notice(let id, let text, _, let at) = item, let note = PeerNote(text) else { continue }
             switch note.kind {
             case .asked: asks[note.who] = (id, note.text)
             case .replied:
                 if let ask = asks.removeValue(forKey: note.who) {
                     out.append(PeerExchange(id: id, askId: ask.id, agent: note.agent, repo: note.repo,
-                                            question: ask.text, answer: note.text))
+                                            question: ask.text, answer: note.text, at: at))
                 }
             case .noReply: asks[note.who] = nil
             }
@@ -2224,7 +2224,7 @@ struct PeerNote: Equatable {
     static func openAsks(_ items: [TimelineItem]) -> Set<String> {
         var open: [String: String] = [:]   // who → notice id of the latest ask
         for item in items {
-            guard case .notice(let id, let text, _) = item, let note = PeerNote(text) else { continue }
+            guard case .notice(let id, let text, _, _) = item, let note = PeerNote(text) else { continue }
             switch note.kind {
             case .asked: open[note.who] = id
             case .replied, .noReply: open[note.who] = nil
@@ -2352,6 +2352,33 @@ struct PeerExchange: Identifiable, Equatable {
     let repo: String
     let question: String
     let answer: String
+    /// When the reply came.
+    var at: Date = .distantPast
+
+    /// A pause this long between replies starts a new round.
+    static let roundGap: TimeInterval = 20 * 60
+
+    /// Exchanges in rounds: runs with no pause longer than `roundGap`.
+    static func rounds(_ xs: [PeerExchange]) -> [[PeerExchange]] {
+        var out: [[PeerExchange]] = []
+        for x in xs {
+            if let last = out.last?.last, x.at.timeIntervalSince(last.at) <= roundGap {
+                out[out.count - 1].append(x)
+            } else {
+                out.append([x])
+            }
+        }
+        return out
+    }
+
+    /// The gist of a round: the first line of its last reply.
+    static func gist(_ round: [PeerExchange]) -> String? {
+        guard let a = round.last?.answer else { return nil }
+        let line = a.split(whereSeparator: \.isNewline).first.map(String.init)?
+            .replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "#", with: "")
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        return line.isEmpty ? nil : String(line.prefix(110))
+    }
 
     /// Replies stored before they came whole were cut at 400 characters, ending
     /// in "…". The helper's own conversation still has the reply in full.
@@ -2395,7 +2422,11 @@ struct ExchangeCard: View {
                         .font(.footnote).lineLimit(1)
                     Spacer(minLength: 4)
                     let n = thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo }.count
-                    if n > 1 { Text("\(n) exchanges").font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize() }
+                    if n > 1 {
+                        let r = PeerExchange.rounds(thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo }).count
+                        Text(r > 1 ? "\(n) exchanges · \(r) rounds" : "\(n) exchanges")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                    }
                     Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                 }
                 // The question: the asker's, on the right.
@@ -2467,8 +2498,13 @@ struct ExchangeThread: View {
                                 .font(.footnote.weight(.semibold))
                                 .buttonStyle(.bordered).buttonBorderShape(.capsule)
                         }
+                        let starts = Dictionary(uniqueKeysWithValues: PeerExchange.rounds(exchanges).enumerated()
+                            .compactMap { i, r in r.first.map { ($0.id, (number: i + 1, round: r)) } })
                         ForEach(exchanges.suffix(shown)) { x in
                           VStack(spacing: 14) {
+                            if let start = starts[x.id], x.at != .distantPast {
+                                RoundHeader(number: start.number, round: start.round)
+                            }
                             HStack(alignment: .bottom, spacing: 8) {
                                 Spacer(minLength: 40)
                                 ReplyText(raw: x.question, selectable: true)
@@ -2528,6 +2564,29 @@ struct ExchangeThread: View {
         // For replies cut short: the helper's conversation has them whole.
         .onAppear { if let h = helper, exchanges.contains(where: \.cutShort) { connection.watch(h.id) } }
         .onDisappear { if let h = helper, exchanges.contains(where: \.cutShort) { connection.unwatch(h.id) } }
+    }
+}
+
+/// Where a round of exchanges starts: when, how many, and how it ended.
+struct RoundHeader: View {
+    let number: Int
+    let round: [PeerExchange]
+
+    var body: some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 8) {
+                Rectangle().fill(.quaternary).frame(height: 1)
+                Text("Round \(number) · \(round.first!.at.formatted(.relative(presentation: .named))) · \(round.count) \(round.count == 1 ? "exchange" : "exchanges")")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
+                Rectangle().fill(.quaternary).frame(height: 1)
+            }
+            if let gist = PeerExchange.gist(round) {
+                Text("Ended with: \(gist)").font(.caption2).foregroundStyle(.tertiary)
+                    .lineLimit(2).multilineTextAlignment(.center)
+            }
+        }
+        .padding(.top, 6)
+        .accessibilityElement(children: .combine)
     }
 }
 

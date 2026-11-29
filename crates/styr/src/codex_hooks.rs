@@ -196,6 +196,50 @@ pub fn allow_peers() -> Result<()> {
     std::fs::write(&path, text).with_context(|| format!("couldn't write {}", path.display()))
 }
 
+/// Codex settings that leave an agent stuck: what's wrong, in plain words. Reads
+/// only the top-level keys of `config.toml` (before any `[table]`).
+pub fn config_warnings(config: &str) -> Vec<&'static str> {
+    let mut sandbox = None;
+    let mut approval = None;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .to_owned();
+        match k.trim() {
+            "sandbox_mode" => sandbox = Some(v),
+            "approval_policy" => approval = Some(v),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if sandbox.as_deref() == Some("read-only") {
+        out.push("every Codex session is read-only (sandbox_mode in ~/.codex/config.toml): it can review, but can't change files");
+    }
+    if approval.as_deref() == Some("never") && sandbox.as_deref() != Some("danger-full-access") {
+        out.push("Codex never asks for approval (approval_policy in ~/.codex/config.toml): what its sandbox blocks just fails, and you get no card on the phone");
+    }
+    out
+}
+
+/// `config_warnings` for this Mac's Codex.
+pub fn current_config_warnings() -> Vec<&'static str> {
+    codex_home()
+        .and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok())
+        .map(|c| config_warnings(&c))
+        .unwrap_or_default()
+}
+
 /// Install the shim and our hooks.json entries. Returns whether anything changed.
 pub fn install() -> Result<bool> {
     if installed() {
@@ -238,6 +282,14 @@ mod tests {
     use super::*;
 
     const SHIM_AT: &str = "/Users/dev/.styrman/codex/styr-hook";
+
+    #[test]
+    fn settings_that_leave_codex_stuck_are_named() {
+        let stuck = "approval_policy = \"never\"\nsandbox_mode = \"read-only\"\n\n[tui]\n";
+        assert_eq!(config_warnings(stuck).len(), 2);
+        assert!(config_warnings("[profiles.x]\nsandbox_mode = \"read-only\"\n").is_empty());
+        assert!(config_warnings("model = \"x\"\n").is_empty());
+    }
 
     #[test]
     fn peer_rules_are_added_once() {

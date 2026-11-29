@@ -80,6 +80,19 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.pending.isEmpty)
     }
 
+    /// A long back-and-forth between agents reads as rounds: a pause of more than
+    /// 20 minutes starts a new one, and each says how it ended.
+    @Test func agentExchangesFallIntoRounds() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        func x(_ id: String, _ min: Double, _ answer: String = "ok") -> PeerExchange {
+            PeerExchange(id: id, askId: "a" + id, agent: .codex, repo: "r", question: "q", answer: answer,
+                         at: t0.addingTimeInterval(min * 60))
+        }
+        let rounds = PeerExchange.rounds([x("1", 0), x("2", 5), x("3", 19), x("4", 60, "**SIGN OFF: yes.**\nDetails")])
+        #expect(rounds.map { $0.map(\.id) } == [["1", "2", "3"], ["4"]])
+        #expect(PeerExchange.gist(rounds[1]) == "SIGN OFF: yes.")
+    }
+
     /// The Mac echoes the phone's id: the bubble goes by id, whatever the text
     /// comes back as, and a refusal lands on the right bubble.
     @Test func sentMessagesAreTrackedById() throws {
