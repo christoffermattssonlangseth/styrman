@@ -1,6 +1,8 @@
 ---
 name: styrman-show
 description: Show the user an image or PDF on their phone through Styrman (`styr show <file>`). Use it when you make or find something they'd want to look at, such as a plot, figure, screenshot, diagram or rendered page, or when they ask to see one.
+# For agents, not the slash menu: there it would sort ahead of /styr.
+user-invocable: false
 ---
 # Showing files on the user's phone
 

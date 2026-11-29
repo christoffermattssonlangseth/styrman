@@ -2,6 +2,16 @@
 
 ## Build and test
 
+**Before shipping anything that touches prompts, approvals or questions,** run the
+live test. It drives the real Claude Code in a real terminal through `styr claude`
+and this Mac's styrd, the way the phone does: sharing, a long pasted message, a
+question answered from the phone, and a message sent while a question is open. The
+fakes in the other tests passed every bug it was written for.
+
+```sh
+cargo test -p styr --test live_claude -- --ignored --nocapture   # a few small Haiku calls
+```
+
 ```sh
 cargo test --workspace                                   # Rust: unit + end-to-end (real binaries, in-process daemon)
 cd ios && xcodebuild -scheme Styrman -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test

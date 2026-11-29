@@ -100,6 +100,25 @@ fn always_persisted(kind: &EventKind) -> bool {
 /// Why a session can't take an action its wrapper doesn't know yet.
 const OLDER_WRAPPER: &str = "This session was started before Styrman was updated. Start it again";
 
+/// Marks the agent's own dialog closed if a permission wait is dropped mid-way
+/// (the hook went away: answered in the terminal).
+struct DialogGuard {
+    daemon: Arc<Daemon>,
+    session: SessionId,
+    /// False once the wait finished normally (the outcome says what to do).
+    armed: bool,
+}
+
+impl Drop for DialogGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.daemon.terminals.dialog_closed(&self.session);
+        self.daemon.pump_terminal(&self.session);
+    }
+}
+
 impl Daemon {
     /// Load state from the store. Permission requests left open by a previous
     /// daemon are resolved as cancelled: their hook processes saw EOF and failed open.
@@ -387,14 +406,44 @@ impl Daemon {
         }
         if let (true, Some((request, options, timeout))) = (shared_now, wait) {
             // Only shared sessions ever wait for the phone; others pass straight through.
-            let session = view.id.clone();
+            // Claude shows its own dialog in the terminal while it waits for this,
+            // and keeps it until its next hook (it closes a moment after an answer
+            // from the phone, or stays when the phone didn't answer). A phone message
+            // typed in that time would answer the dialog instead of reaching Claude.
+            // Answered in the terminal, the hook goes away and this wait is dropped
+            // mid-way: the guard then marks the dialog gone (and types what waited).
+            let mut guard = (hook.agent == AgentKind::Claude).then(|| {
+                self.terminals.dialog_shown(&view.id);
+                DialogGuard {
+                    daemon: self.clone(),
+                    session: view.id.clone(),
+                    armed: true,
+                }
+            });
             let outcome = self
                 .wait_for_permission(view.id.clone(), native, request, options, timeout)
                 .await;
-            if outcome == PermissionOutcome::TimedOut {
-                // Unanswered: the agent now asks in its terminal. Typing a phone
-                // message there would answer that instead.
-                self.terminals.dialog_shown(&session);
+            if let Some(g) = guard.as_mut() {
+                g.armed = false;
+            }
+            match &outcome {
+                // Answered in the terminal: its dialog is gone already.
+                PermissionOutcome::Cancelled => {
+                    self.terminals.dialog_closed(&view.id);
+                    self.pump_terminal(&view.id);
+                }
+                PermissionOutcome::Selected { .. } => {
+                    const CLOSING: std::time::Duration = std::time::Duration::from_secs(5);
+                    self.terminals.dialog_closing(&view.id, CLOSING);
+                    // Its next hook usually comes first; if not, type after this.
+                    let (d, id) = (self.clone(), view.id.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(CLOSING + std::time::Duration::from_millis(100)).await;
+                        d.pump_terminal(&id);
+                    });
+                }
+                // Unanswered: it asks in the terminal until it moves on.
+                PermissionOutcome::TimedOut => {}
             }
             return Ok(HookDecision::Permission(outcome));
         }
@@ -1491,6 +1540,14 @@ impl Daemon {
                         },
                     })
             }
+            Request::AnswerPermission {
+                session,
+                request,
+                option,
+            } => self
+                .answer_permission(&session, &request, &option, "mac".into())
+                .map(|_| Response::Ok)
+                .map_err(|e| anyhow::anyhow!(e)),
             Request::ShowFile {
                 launch_id,
                 session,

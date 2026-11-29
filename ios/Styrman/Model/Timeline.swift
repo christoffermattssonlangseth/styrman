@@ -209,6 +209,7 @@ final class SessionTimeline {
     struct PendingPrompt: Identifiable, Hashable, Sendable {
         let id = UUID()
         let text: String
+        let sent = Date()
         var queued = false
         /// The Mac handed it to the agent (typed into its terminal); the agent
         /// submits it when it gets to it.
@@ -216,6 +217,10 @@ final class SessionTimeline {
         var unconfirmed = false
         /// Why the Mac refused it (session ended, not started through Styrman, …).
         var failed: String?
+
+        /// Handed over a while ago and still not seen coming back: offer to dismiss
+        /// it, whatever the reason (the last resort against a stuck bubble).
+        var stale: Bool { delivered && Date().timeIntervalSince(sent) > 60 }
 
         /// The id sent with it, which the Mac echoes back.
         var wireId: String { id.uuidString }
@@ -263,7 +268,7 @@ final class SessionTimeline {
     }
 
     func dismissUnconfirmed(_ id: UUID) {
-        pending.removeAll { $0.id == id && ($0.unconfirmed || $0.failed != nil) }
+        pending.removeAll { $0.id == id && ($0.unconfirmed || $0.failed != nil || $0.stale) }
     }
 
     /// Take a prompt back (to send it again).

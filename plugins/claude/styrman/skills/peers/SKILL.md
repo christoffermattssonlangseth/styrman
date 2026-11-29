@@ -1,6 +1,8 @@
 ---
 name: styrman-peers
 description: Talk to another AI coding agent the user has shared with Styrman (Claude, Codex, agy), only when the user asks you to, e.g. "ask Codex to review this", "check with Claude", "hand this to agy".
+# For agents, not the slash menu: there it would sort ahead of /styr.
+user-invocable: false
 ---
 # Talking to other agents through Styrman
 

@@ -1425,6 +1425,12 @@ struct PendingPromptRow: View {
                 Text(label).font(.caption2)
                     .foregroundStyle(prompt.failed != nil ? AnyShapeStyle(Theme.attention) : AnyShapeStyle(.secondary))
                     .multilineTextAlignment(.trailing)
+                // Re-checked every 15 s, so a bubble that stays gets its Dismiss.
+                TimelineView(.periodic(from: .now, by: 15)) { _ in
+                    if prompt.stale && !prompt.unconfirmed && prompt.failed == nil {
+                        Button("Dismiss", action: dismiss).font(.footnote)
+                    }
+                }
                 if prompt.unconfirmed || prompt.failed != nil {
                     HStack(spacing: 14) {
                         if let retry { Button("Retry", action: retry).fontWeight(.semibold) }

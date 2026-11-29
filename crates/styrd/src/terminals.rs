@@ -92,7 +92,9 @@ struct Inner {
     typed: HashMap<SessionId, VecDeque<QueuedPrompt>>,
     /// Sessions showing the agent's own dialog in the terminal (a permission or
     /// question the phone didn't answer in time): nothing is typed until it's closed.
-    dialog: std::collections::HashSet<SessionId>,
+    /// With a deadline once answered from the phone (the dialog closes a moment
+    /// later); without one while it waits or after it timed out.
+    dialog: HashMap<SessionId, Option<Instant>>,
     /// Menu selections not yet handed to the wrapper, per launch, with the request
     /// (on-screen menu) they answer: dropped if that menu is no longer on screen.
     selects: HashMap<String, (RequestId, usize)>,
@@ -356,7 +358,14 @@ impl Terminals {
     /// no permission menu is on screen.
     /// The agent showed its own dialog in `session`'s terminal.
     pub fn dialog_shown(&self, session: &SessionId) {
-        self.lock().dialog.insert(session.clone());
+        self.lock().dialog.insert(session.clone(), None);
+    }
+
+    /// Answered from the phone: the agent closes its dialog within moments.
+    pub fn dialog_closing(&self, session: &SessionId, within: Duration) {
+        self.lock()
+            .dialog
+            .insert(session.clone(), Some(Instant::now() + within));
     }
 
     /// The agent moved on (its next hook came): the dialog is gone.
@@ -366,8 +375,12 @@ impl Terminals {
 
     pub fn try_deliver(&self, session: &SessionId) -> bool {
         let mut g = self.lock();
-        if g.dialog.contains(session) {
-            return false;
+        match g.dialog.get(session) {
+            Some(Some(until)) if *until <= Instant::now() => {
+                g.dialog.remove(session);
+            }
+            Some(_) => return false,
+            None => {}
         }
         let Some(launch) = g.launch_of.get(session).cloned() else {
             return false;
@@ -868,8 +881,10 @@ mod tests {
         t.dialog_shown(&s);
         t.enqueue(&s, p("Sorry just go"));
         assert!(!t.try_deliver(&s), "the dialog would take it as its answer");
-        t.dialog_closed(&s);
-        assert!(t.try_deliver(&s));
+        t.dialog_closing(&s, Duration::from_millis(50));
+        assert!(!t.try_deliver(&s), "it's still closing");
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(t.try_deliver(&s), "closed by now");
     }
 
     #[test]

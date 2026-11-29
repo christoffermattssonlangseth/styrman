@@ -150,6 +150,13 @@ pub enum Request {
         #[serde(default)]
         wait_secs: Option<u64>,
     },
+    /// Answer an open permission or question as the phone would (`styr doctor
+    /// --live`, tests). The local socket is the user's own, like the terminal.
+    AnswerPermission {
+        session: SessionId,
+        request: crate::ids::RequestId,
+        option: String,
+    },
     /// Show a file on the phone, in the session `launch_id` (or `session`) belongs
     /// to (`styr show`).
     ShowFile {
