@@ -520,6 +520,27 @@ pub fn setup(yes: bool) -> Result<()> {
                 format!("couldn't install: {e:#}"),
             ),
         }
+        if crate::codex_hooks::peers_allowed() {
+            line(Mark::Ok, "Codex asks", "`styr ask` can reach other agents");
+        } else if ask(
+            "Let Codex ask your other agents (`styr ask`)? Its sandbox blocks Styrman's socket; this adds two rules to ~/.codex/rules/default.rules so that only `styr ask` and `styr peers` run outside it.",
+            yes,
+        ) {
+            match crate::codex_hooks::allow_peers() {
+                Ok(()) => line(
+                    Mark::Ok,
+                    "Codex asks",
+                    "allowed; new Codex sessions can use `styr ask`",
+                ),
+                Err(e) => line(Mark::Warn, "Codex asks", format!("{e:#}")),
+            }
+        } else {
+            line(
+                Mark::Warn,
+                "Codex asks",
+                "Codex's sandbox blocks `styr ask`; run `styr setup` again to allow it",
+            );
+        }
     }
 
     // 2d. cmux: let sessions started from the phone open cmux tabs.
@@ -790,6 +811,13 @@ pub fn doctor(live: bool) -> Result<bool> {
                     format!("version {v}: hooks missing or outdated, run `styr setup`"),
                 )
             }
+        }
+        if !crate::codex_hooks::peers_allowed() {
+            line(
+                Mark::Warn,
+                "Codex asks",
+                "Codex's sandbox blocks `styr ask`: run `styr setup` to allow it",
+            );
         }
     }
     match crate::cmux_access::state() {

@@ -130,6 +130,63 @@ fn snake(ev: &str) -> String {
     out
 }
 
+/// Codex runs commands in its sandbox, which can't reach Styrman's socket; with
+/// `approval_policy = "never"` it can't ask to leave it either. These rules let only
+/// `styr ask` and `styr peers` run outside it (the user agrees first).
+pub const PEER_RULES: [&str; 2] = [
+    r#"prefix_rule(pattern=["styr", "ask"], decision="allow")"#,
+    r#"prefix_rule(pattern=["styr", "peers"], decision="allow")"#,
+];
+
+/// The rules missing from `rules` (a `.rules` file's text), ignoring spacing.
+pub fn missing_rules(rules: &str) -> Vec<&'static str> {
+    let squash = |t: &str| t.split_whitespace().collect::<String>();
+    let have: Vec<String> = rules.lines().map(squash).collect();
+    PEER_RULES
+        .into_iter()
+        .filter(|r| !have.contains(&squash(r)))
+        .collect()
+}
+
+fn rules_text() -> String {
+    let Some(dir) = codex_home().map(|h| h.join("rules")) else {
+        return String::new();
+    };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rules"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether Codex may run `styr ask` and `styr peers` outside its sandbox.
+pub fn peers_allowed() -> bool {
+    missing_rules(&rules_text()).is_empty()
+}
+
+/// Add the missing rules to `$CODEX_HOME/rules/default.rules`.
+pub fn allow_peers() -> Result<()> {
+    let missing = missing_rules(&rules_text());
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let dir = codex_home().context("HOME is not set")?.join("rules");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("default.rules");
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for r in missing {
+        text.push_str(r);
+        text.push('\n');
+    }
+    std::fs::write(&path, text).with_context(|| format!("couldn't write {}", path.display()))
+}
+
 /// Install the shim and our hooks.json entries. Returns whether anything changed.
 pub fn install() -> Result<bool> {
     if installed() {
@@ -167,6 +224,15 @@ mod tests {
     use super::*;
 
     const SHIM_AT: &str = "/Users/dev/.styrman/codex/styr-hook";
+
+    #[test]
+    fn peer_rules_are_added_once() {
+        let mine = r#"prefix_rule(pattern=["cmux", "read-screen"], decision="allow")"#;
+        assert_eq!(missing_rules(mine), PEER_RULES.to_vec());
+        let spaced = r#"prefix_rule(pattern=["styr","ask"], decision="allow")"#;
+        assert_eq!(missing_rules(spaced), vec![PEER_RULES[1]]);
+        assert!(missing_rules(&PEER_RULES.join("\n")).is_empty());
+    }
 
     #[test]
     fn other_hooks_are_kept_and_ours_replaced() {

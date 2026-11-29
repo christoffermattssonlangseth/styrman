@@ -17,4 +17,5 @@ Rules:
 - The other agent keeps its own approvals; you can't make it run anything without the user approving.
 - Report the reply to the user in your own words, and say which agent it came from.
 - If `styr ask` says the other agent is waiting for your answer, or a limit is reached, tell the user instead of retrying.
+- If `styr ask` or `styr peers` fails with "Operation not permitted", your sandbox blocked Styrman's socket. Ask to run it outside the sandbox if you can; otherwise tell the user that `styr setup` can allow these two commands, and don't retry.
 - A message that starts with "Message from …, sent through Styrman" is another agent asking you something. Answer it normally; your reply goes back to it automatically.
