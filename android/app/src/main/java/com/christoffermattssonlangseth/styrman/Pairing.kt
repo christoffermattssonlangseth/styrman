@@ -25,13 +25,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /** `styrman://pair?v=1&url=…&code=…&name=…` from `styr pair`. */
 data class PairingLink(val wsUrl: String, val code: String, val name: String) {
-    /** `ws://host:4719/v1/ws` → `http://host:4719/`. */
-    val httpBase: String
-        get() {
-            val scheme = if (wsUrl.startsWith("wss://")) "https://" else "http://"
-            val rest = wsUrl.substringAfter("://")
-            return scheme + rest.substringBefore('/') + "/"
-        }
+    val httpBase: String get() = httpBaseOf(wsUrl)
 
     companion object {
         /** Parse the link (also when pasted with surrounding text). */
@@ -85,6 +79,13 @@ object Pairing {
             )
         }
     }
+}
+
+/** `ws://host:4719/v1/ws` → `http://host:4719/` (`wss` → `https`). */
+fun httpBaseOf(wsUrl: String): String {
+    val scheme = if (wsUrl.startsWith("wss://")) "https://" else "http://"
+    val rest = wsUrl.substringAfter("://")
+    return scheme + rest.substringBefore('/') + "/"
 }
 
 /** Device credentials: the token is encrypted with a key that never leaves the Android Keystore. */

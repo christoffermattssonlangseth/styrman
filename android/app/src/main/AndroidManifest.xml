@@ -3,6 +3,10 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- "Notify me in the background": WatchService keeps the connection open. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <!-- Text-to-speech and speech recognition services the app may talk to. -->
     <queries>
@@ -38,5 +42,28 @@
                 <data android:scheme="styrman" android:host="pair" />
             </intent-filter>
         </activity>
+
+        <!-- specialUse: an open socket waiting for agents' status changes fits no other
+             type (dataSync is for finite transfers and limited to 6 h a day from
+             Android 15). The property tells Play review what it's for. -->
+        <service
+            android:name=".WatchService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the user's own connection to their Mac open so it can notify them when a coding agent there needs an approval or has finished; the Mac has no push service for Android." />
+        </service>
+
+        <!-- Files an agent showed, handed to the system viewer (zoom, share). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

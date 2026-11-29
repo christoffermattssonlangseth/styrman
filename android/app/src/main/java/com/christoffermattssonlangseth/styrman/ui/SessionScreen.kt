@@ -135,7 +135,10 @@ fun SessionScreen(connection: DaemonConnection, speaker: Speaker, sessionId: Str
     var baseline by remember { mutableStateOf<String?>(null) }
     var baselineSet by remember { mutableStateOf(false) }
 
+    val context = LocalContext.current
     DisposableEffect(sessionId) {
+        // Seen now: its notification has done its job.
+        com.christoffermattssonlangseth.styrman.Notifier.cancel(context, sessionId)
         connection.watch(sessionId)
         onDispose { connection.unwatch(sessionId); speaker.stop() }
     }
@@ -352,6 +355,7 @@ private fun TimelineRow(
                 )
             }
         }
+        is TimelineItem.File -> SharedFileRow(peers.connection, peers.sessionId, item.file)
         is TimelineItem.Notice -> {
             val exchange = peers.exchanges.firstOrNull { it.id == item.id }
             val note = if (exchange == null) PeerNote.parse(item.text) else null

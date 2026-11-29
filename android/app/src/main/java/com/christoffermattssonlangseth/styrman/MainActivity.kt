@@ -18,7 +18,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        connection = DaemonConnection(applicationContext)
+        connection = DaemonConnection.shared(this)
         speaker = Speaker(applicationContext)
         handle(intent)
         setContent {
@@ -35,17 +35,24 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(intent: Intent?) {
         intent?.data?.asPairingLink()?.let { incomingLink.value = it }
+        // Tapped a notification: open that session.
+        intent?.getStringExtra(Notifier.EXTRA_SESSION)?.let {
+            intent.removeExtra(Notifier.EXTRA_SESSION)
+            connection.requestedSession = it
+        }
     }
 
-    // Connected while visible, like the iOS app (no background socket).
+    // Connected while visible, like the iOS app; in the background only while
+    // WatchService (the notification setting) holds the connection too.
     override fun onStart() {
         super.onStart()
-        connection.start()
+        connection.hold(DaemonConnection.APP)
+        WatchService.sync(this)
     }
 
     override fun onStop() {
         super.onStop()
-        connection.stop()
+        connection.release(DaemonConnection.APP)
     }
 
     override fun onDestroy() {

@@ -26,6 +26,7 @@ sealed interface TimelineItem {
     }
     data class Plan(override val id: String, val entries: List<PlanEntry>) : TimelineItem
     data class Notice(override val id: String, val text: String, val warning: Boolean) : TimelineItem
+    data class File(override val id: String, val file: SharedFile) : TimelineItem
 }
 
 /** A shell command or agent the agent left running in the background, from its start
@@ -254,6 +255,7 @@ class SessionTimeline(val sessionId: String) {
             }
             is EventKind.Notice -> items += TimelineItem.Notice(key, k.text, k.warning)
             is EventKind.Error -> items += TimelineItem.Notice(key, k.message, true)
+            is EventKind.FileShared -> items += TimelineItem.File(key, k.file)
             EventKind.TurnStarted, EventKind.TurnEnded, is EventKind.Unknown, is EventKind.TaskEnded -> {}
         }
     }

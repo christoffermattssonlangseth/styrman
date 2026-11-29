@@ -1,6 +1,9 @@
 package com.christoffermattssonlangseth.styrman.ui
 
+import android.Manifest
 import android.speech.tts.Voice
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,10 +39,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.christoffermattssonlangseth.styrman.AgentKind
 import com.christoffermattssonlangseth.styrman.DaemonConnection
+import com.christoffermattssonlangseth.styrman.Notifier
+import com.christoffermattssonlangseth.styrman.WatchService
 import com.christoffermattssonlangseth.styrman.Speaker
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -83,12 +89,7 @@ fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             HorizontalDivider()
-            Text(
-                "Notifications aren't available on Android yet: Styrman's Mac side sends them through Apple's " +
-                    "push service. Keep the app open to follow along, or use an iPhone for pushes.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            NotificationSettings()
         }
     }
     if (confirmForget) AlertDialog(
@@ -96,6 +97,43 @@ fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -
         title = { Text("Forget ${connection.host}?") },
         confirmButton = { TextButton(onClick = { connection.forget(); confirmForget = false; onClose() }) { Text("Forget") } },
         dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } },
+    )
+}
+
+/** "Notify me in the background": the Mac pushes only through Apple, so on Android the
+ *  app keeps its connection open in a foreground service (WatchService) instead. */
+@Composable
+private fun NotificationSettings() {
+    val context = LocalContext.current
+    var on by remember { mutableStateOf(Notifier.enabled(context)) }
+    var denied by remember { mutableStateOf(false) }
+    fun set(value: Boolean) {
+        Notifier.setEnabled(context, value)
+        on = value
+        WatchService.sync(context)
+    }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        denied = !granted
+        if (granted) set(true)
+    }
+    Text("Notifications", style = MaterialTheme.typography.titleMedium)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Notify me in the background", Modifier.weight(1f))
+        Switch(checked = on, onCheckedChange = { want ->
+            when {
+                !want -> set(false)
+                Notifier.allowed(context) -> { denied = false; set(true) }
+                else -> ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        })
+    }
+    Text(
+        if (denied) "Styrman isn't allowed to post notifications. Allow it in Android Settings › Apps › Styrman › Notifications."
+        else "Tells you when a session needs your approval or has finished. Styrman's Mac side pushes only through " +
+            "Apple, so the app keeps its connection open instead, with a quiet notification while it does; this " +
+            "uses some battery.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
 

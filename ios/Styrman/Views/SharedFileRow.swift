@@ -82,9 +82,13 @@ struct SharedFileRow: View {
         Task {
             do {
                 let data = try await connection.sharedFile(session: sessionId, file: file.file)
-                let dir = FileManager.default.temporaryDirectory.appending(path: "shown").appending(path: file.file)
+                // The copy's folder is named after its id: plain characters only.
+                let folder = String(file.file.filter { $0.isLetter || $0.isNumber || "_-".contains($0) }.prefix(80))
+                let dir = FileManager.default.temporaryDirectory.appending(path: "shown")
+                    .appending(path: folder.isEmpty ? "file" : folder)
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let url = dir.appending(path: file.name)
+                let name = (file.name as NSString).lastPathComponent
+                let url = dir.appending(path: name.isEmpty || name == ".." ? "file" : name)
                 if !FileManager.default.fileExists(atPath: url.path) { try data.write(to: url) }
                 preview = url
             } catch {

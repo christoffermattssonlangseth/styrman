@@ -8,12 +8,17 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -22,7 +27,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
 /** The connection to styrd's phone API, and everything it knows (Compose state). */
-class DaemonConnection(context: Context) {
+class DaemonConnection private constructor(context: Context) {
     sealed interface State {
         data object Unpaired : State
         data object Connecting : State
@@ -31,6 +36,7 @@ class DaemonConnection(context: Context) {
         data object Unauthorized : State
     }
 
+    private val app = context.applicationContext
     private val store = CredentialStore(context)
     private val main = Handler(Looper.getMainLooper())
     private val http = OkHttpClient.Builder()
@@ -80,11 +86,44 @@ class DaemonConnection(context: Context) {
     private var backoffMs = 1000L
     private var wanted = false
     private var startPrompt: String? = null
+    /** The URL the socket was opened to, and the one it's connected over (Tailscale or
+     *  the local network); HTTP calls take the same route. */
+    private var connectingUrl: String? = null
+    private var activeUrl: String? = null
+    /** Who wants the connection open: the visible app, the background service. */
+    private val holders = HashSet<String>()
+    /** The app is on screen (then nothing is notified: the user sees it). */
+    val appVisible get() = APP in holders
+    private val alerts = Alerts()
+
+    companion object {
+        /** The [hold] name of the visible app. */
+        const val APP = "app"
+
+        @Volatile private var instance: DaemonConnection? = null
+
+        /** The one connection, shared by the app and the background service. */
+        fun shared(context: Context): DaemonConnection =
+            instance ?: synchronized(this) { instance ?: DaemonConnection(context.applicationContext).also { instance = it } }
+    }
 
     fun timeline(id: String) = timelines.getOrPut(id) { SessionTimeline(id) }
     fun session(id: String) = sessions.firstOrNull { it.id == id }
 
     // ---- lifecycle ----
+
+    /** Keep the connection open for [who] ([APP] or the background service); it closes
+     *  when no one holds it. */
+    fun hold(who: String) {
+        val first = holders.isEmpty()
+        holders += who
+        if (first) start()
+    }
+
+    fun release(who: String) {
+        if (!holders.remove(who)) return
+        if (holders.isEmpty()) stop()
+    }
 
     fun start() {
         wanted = true
@@ -118,6 +157,7 @@ class DaemonConnection(context: Context) {
         store.clear()
         credentials = null
         sessions.clear()
+        alerts.clear()
         timelines.clear()
         changes.clear()
         screens.clear()
@@ -134,6 +174,7 @@ class DaemonConnection(context: Context) {
         val (url, client) = if (lanIndex < 0 || lan == null) c.wsUrl to http
             else lan.urls[lanIndex] to pinnedClient(lan)
         overLocalNetwork = lanIndex >= 0
+        connectingUrl = url
         val req = Request.Builder().url(url).header("Authorization", "Bearer ${c.token}").build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -172,6 +213,7 @@ class DaemonConnection(context: Context) {
     private fun lost(unauthorized: Boolean, why: String, lanIndex: Int = -1) {
         val wasConnected = state == State.Connected
         overLocalNetwork = false
+        activeUrl = null
         timelines.values.forEach { it.isLive = false }
         awaitingChanges?.let { changes[it] = Changes(null, emptyList(), false, error = "The connection to the Mac was lost.") }
         awaitingChanges = null
@@ -213,6 +255,7 @@ class DaemonConnection(context: Context) {
                 warnings = msg.warnings
                 usageSupported = msg.usageSupported
                 state = State.Connected
+                activeUrl = connectingUrl
                 backoffMs = 1000
                 watched.forEach { subscribe(it) }
             }
@@ -220,13 +263,18 @@ class DaemonConnection(context: Context) {
             is ServerMsg.Sessions -> {
                 sessions.clear()
                 sessions.addAll(msg.sessions.sortedByDescending { it.updatedMs })
+                msg.sessions.forEach(::noticeStatus)
             }
             is ServerMsg.SessionUpdated -> {
                 sessions.removeAll { it.id == msg.session.id }
                 sessions.add(msg.session)
                 sessions.sortByDescending { it.updatedMs }
+                noticeStatus(msg.session)
             }
-            is ServerMsg.SessionRemoved -> sessions.removeAll { it.id == msg.id }
+            is ServerMsg.SessionRemoved -> {
+                sessions.removeAll { it.id == msg.id }
+                alerts.forget(msg.id)
+            }
             is ServerMsg.Events -> timelines[msg.session]?.apply(msg.events)
             is ServerMsg.Subscribed -> timelines[msg.session]?.isLive = true
             is ServerMsg.EventMsg -> timelines[msg.event.session]?.apply(listOf(msg.event))
@@ -257,6 +305,62 @@ class DaemonConnection(context: Context) {
             }
             is ServerMsg.Unknown -> {}
         }
+    }
+
+    /** Statuses are tracked always (so a change seen on screen isn't notified later);
+     *  notified only from the background, with the setting on. */
+    private fun noticeStatus(s: SessionSummary) {
+        val alert = alerts.check(s) ?: return
+        if (!appVisible && Notifier.enabled(app)) Notifier.post(app, alert)
+    }
+
+    // ---- files an agent showed ----
+
+    /** A file can't be fetched; the message is for the user. */
+    class FileError(message: String) : Exception(message)
+
+    /** A file an agent showed (`styr show`), from the cache or the Mac. Shown files never
+     *  change, so a copy kept once is good for good. Call on the main thread. */
+    suspend fun sharedFile(session: String, file: String): ByteArray {
+        val cached = sharedFileCache(session, file)
+        withContext(Dispatchers.IO) { cached?.takeIf { it.isFile }?.readBytes() }?.let { return it }
+        val c = credentials ?: throw FileError("Not paired with a Mac.")
+        // Over the same route as the live connection (Tailscale or the pinned local network).
+        val url = activeUrl ?: c.wsUrl
+        val lan = c.lan
+        val client = (if (lan != null && url in lan.urls) pinnedClient(lan) else http)
+            .newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
+        val target = httpBaseOf(url).toHttpUrl().newBuilder()
+            .addPathSegments("v1/file").addPathSegment(session).addPathSegment(file).build()
+        val req = Request.Builder().url(target).header("Authorization", "Bearer ${c.token}").build()
+        return withContext(Dispatchers.IO) {
+            val body = try {
+                client.newCall(req).execute().use { r ->
+                    when {
+                        r.code == 404 -> throw FileError("The Mac no longer has this file.")
+                        r.code == 401 -> throw FileError("This phone isn't authorized on the Mac anymore.")
+                        !r.isSuccessful -> throw FileError("Couldn't load it (${r.code}).")
+                    }
+                    r.body.bytes()
+                }
+            } catch (e: IOException) {
+                throw FileError("Couldn't reach the Mac.")
+            }
+            if (cached != null) runCatching {
+                cached.parentFile?.mkdirs()
+                val tmp = File(cached.path + ".part")
+                tmp.writeBytes(body)
+                tmp.renameTo(cached)
+            }
+            body
+        }
+    }
+
+    /** Where a shown file is kept (the cache dir: Android may clear it; it's fetched again). */
+    private fun sharedFileCache(session: String, file: String): File? {
+        val f = safeName(file)
+        if (f.isEmpty()) return null
+        return File(app.cacheDir, "shown/${safeName(session)}/$f")
     }
 
     // ---- actions ----
@@ -371,6 +475,8 @@ class DaemonConnection(context: Context) {
         return true
     }
 }
+
+private fun safeName(s: String) = s.filter { it.isLetterOrDigit() || it in "._-" }.trimStart('.')
 
 /** Trusts exactly one certificate: the one whose SHA-256 (DER, lowercase hex) is [pin]. */
 class PinnedTrust(private val pin: String) : X509TrustManager {

@@ -86,6 +86,8 @@ data class SessionSummary(
     val helperOf: String? = null,
     /** The name you gave it (Rename), shown in place of its repo. */
     val name: String? = null,
+    /** What it's doing or asking right now, in a line ("Run npm test?"). */
+    val activity: String? = null,
 ) {
     /** Quit the agent from the phone: needs the wrapper. */
     val canEnd get() = inTerminalWrapper && status != SessionStatus.Done
@@ -119,6 +121,7 @@ data class SessionSummary(
             outdated = o.bool("outdated") ?: false,
             helperOf = o.str("helper_of"),
             name = o.str("name")?.takeIf { it.isNotBlank() },
+            activity = o.str("activity")?.takeIf { it.isNotBlank() },
         )
     }
 }
@@ -194,6 +197,13 @@ data class PermissionOption(val id: String, val kind: OptionKind, val label: Str
 
 data class PlanEntry(val content: String, val status: String)
 
+/** A file an agent showed (`styr show`). [file] is the Mac's copy name (what to fetch);
+ *  [name] the original file name. */
+data class SharedFile(val file: String, val name: String, val mime: String, val bytes: Long, val caption: String?) {
+    /** Shown inline. SVG isn't: BitmapFactory can't draw it. */
+    val isImage get() = mime.startsWith("image/") && mime != "image/svg+xml"
+}
+
 sealed interface EventKind {
     data class SessionStarted(val cwd: String?, val start: String) : EventKind
     data class SessionEnded(val reason: String?) : EventKind
@@ -216,6 +226,7 @@ sealed interface EventKind {
     data class Error(val message: String) : EventKind
     /** A background task (a tool call run with `run_in_background`) finished. */
     data class TaskEnded(val call: String, val status: String, val summary: String?) : EventKind
+    data class FileShared(val file: SharedFile) : EventKind
     data class Unknown(val type: String) : EventKind
 
     companion object {
@@ -258,6 +269,10 @@ sealed interface EventKind {
             "notice" -> Notice(o.str("text") ?: "", o.str("level") == "warning")
             "error" -> Error(o.str("message") ?: "")
             "task_ended" -> TaskEnded(o.str("call") ?: "", o.str("status") ?: "completed", o.str("summary"))
+            "file_shared" -> o.str("file")?.takeIf { it.isNotEmpty() }?.let {
+                FileShared(SharedFile(it, o.str("name") ?: "file", o.str("mime") ?: "", o.long("bytes") ?: 0,
+                    o.str("caption")?.takeIf { c -> c.isNotBlank() }))
+            } ?: Unknown(type)
             else -> Unknown(type ?: "?")
         }
     }
