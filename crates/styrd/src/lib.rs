@@ -77,15 +77,14 @@ pub fn lock_instance(paths: &Paths) -> Result<InstanceLock> {
     }
 }
 
-/// How long the phone can answer a permission: `STYR_PERMISSION_TIMEOUT` seconds
-/// (default 540). The terminal prompt is shown in parallel either way.
-pub fn permission_timeout() -> std::time::Duration {
-    let secs = std::env::var("STYR_PERMISSION_TIMEOUT")
+/// How long the phone can answer a permission, if set: `STYR_PERMISSION_TIMEOUT`
+/// seconds. Unset, it's as long as the agent lets the hook wait (a day for Claude).
+pub fn permission_timeout() -> Option<std::time::Duration> {
+    std::env::var("STYR_PERMISSION_TIMEOUT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .filter(|s| (1..=540).contains(s)) // stays below the plugin's 600 s hook timeout
-        .unwrap_or(540);
-    std::time::Duration::from_secs(secs)
+        .filter(|s| *s >= 1)
+        .map(std::time::Duration::from_secs)
 }
 
 /// Every adapter this build knows about.

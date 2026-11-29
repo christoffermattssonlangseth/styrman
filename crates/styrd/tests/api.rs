@@ -351,6 +351,7 @@ async fn screen_permission_reaches_a_watching_phone_live() {
             agent_pid: None,
             launch_id: Some("L".into()),
             agent_version: None,
+            hook_timeout_secs: None,
         }
     };
     d.call(Request::Hook {

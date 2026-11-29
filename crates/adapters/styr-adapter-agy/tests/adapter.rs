@@ -27,6 +27,7 @@ fn fixture(name: &str) -> Vec<RawHook> {
                 agent_pid: None,
                 launch_id: None,
                 agent_version: None,
+                hook_timeout_secs: None,
             }
         })
         .collect()
@@ -201,6 +202,7 @@ fn replies_in_consecutive_turns_get_their_own_ids() {
         agent_pid: None,
         launch_id: None,
         agent_version: None,
+        hook_timeout_secs: None,
     };
     let id_of = |plan: HookPlan| {
         plan.events

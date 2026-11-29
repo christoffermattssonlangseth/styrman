@@ -286,6 +286,22 @@ fn real_claude_through_the_phone() {
     let (request, question) = wait(&mut term, "Claude's question", 120, |_| {
         open_question(&events(&c, &session))
     });
+    // The phone can answer for as long as Claude lets the hook wait (a day), not
+    // the old 9 minutes after which the question was the terminal's only.
+    let expires = events(&c, &session).iter().find_map(|e| match &e.kind {
+        EventKind::PermissionRequested {
+            request: r,
+            expires_at_ms,
+            ..
+        } if *r == request => *expires_at_ms,
+        _ => None,
+    });
+    let left = expires.map(|t| t - styr_core::event::now_ms()).unwrap_or(0);
+    assert!(
+        left > 3_600_000,
+        "the phone may answer for only {} s",
+        left / 1000
+    );
     send("Reply with exactly AFTER-OK and nothing else.");
     term.pump(3.0);
     assert!(

@@ -41,8 +41,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/styr-hook\" claude PermissionRequest",
-            "timeout": 600
+            "command": "STYR_HOOK_TIMEOUT=86400 \"${CLAUDE_PLUGIN_ROOT}/bin/styr-hook\" claude PermissionRequest",
+            "timeout": 86400
           }
         ]
       }

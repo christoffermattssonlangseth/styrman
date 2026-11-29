@@ -89,6 +89,9 @@ fn run(args: &[String]) -> Result<HookOutput, String> {
             .ok()
             .filter(|s| !s.is_empty()),
         agent_version,
+        hook_timeout_secs: std::env::var("STYR_HOOK_TIMEOUT")
+            .ok()
+            .and_then(|s| s.parse().ok()),
     };
     // No client-side timeout: the agent's own per-hook timeout bounds us, and a
     // permission hook may legitimately wait for the phone.

@@ -26,6 +26,7 @@ fn raw(payload: Value) -> RawHook {
         agent_pid: None,
         launch_id: Some("L1".into()),
         agent_version: None,
+        hook_timeout_secs: None,
     }
 }
 

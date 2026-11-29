@@ -70,6 +70,15 @@ pub fn tool_info(name: &str, input: Value) -> ToolInfo {
             ),
         ),
         "TodoWrite" => (ToolKind::Think, "Update plan".to_owned()),
+        // Shown in the session list while it waits for you: the question itself.
+        "AskUserQuestion" => (
+            ToolKind::Other,
+            input["questions"][0]["question"]
+                .as_str()
+                .map_or("Asks you a question".to_owned(), |q| {
+                    format!("Asks: {}", short(q))
+                }),
+        ),
         "SubagentHandback" => (ToolKind::Think, "Subagent reported back".to_owned()),
         "SendMessage" => (ToolKind::Think, "Message to an agent".to_owned()),
         "ExitPlanMode" => (ToolKind::Think, "Propose plan".to_owned()),

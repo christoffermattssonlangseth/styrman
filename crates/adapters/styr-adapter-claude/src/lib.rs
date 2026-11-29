@@ -23,21 +23,22 @@ pub use tools::tool_info;
 /// Longest tool output kept in an event; the full output stays in Claude's transcript.
 pub const MAX_OUTPUT_CHARS: usize = 8 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ClaudeConfig {
-    /// How long the phone can answer a permission request. Claude Code shows its own
-    /// prompt in the terminal at the same time (verified with 2.1.332), and whichever
-    /// answer comes first wins, so this never delays the terminal. Must stay below the
-    /// plugin's 600 s hook timeout.
-    pub permission_timeout: Duration,
+    /// How long the phone can answer a permission request or question, if set
+    /// (`STYR_PERMISSION_TIMEOUT`). Otherwise until a minute before the hook's own
+    /// timeout. Claude Code shows its own dialog in the terminal at the same time
+    /// (verified with 2.1.332) and the first answer wins, so a long wait never delays
+    /// the terminal; a short one left questions unanswerable from the phone.
+    pub permission_timeout: Option<Duration>,
 }
 
-impl Default for ClaudeConfig {
-    fn default() -> Self {
-        Self {
-            permission_timeout: Duration::from_secs(540),
-        }
-    }
+/// The phone's answer window for a hook Claude lets run `hook_timeout` seconds
+/// (unknown: sessions started before the plugin said, which had 600 s).
+pub fn answer_window(set: Option<Duration>, hook_timeout: Option<u64>) -> Duration {
+    let hook = Duration::from_secs(hook_timeout.unwrap_or(600).max(120));
+    let room = hook - Duration::from_secs(60);
+    set.map_or(room, |s| s.min(room))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -333,7 +334,7 @@ impl AgentAdapter for ClaudeAdapter {
                     &s(p, "tool_name").unwrap_or_default(),
                     p.get("tool_input").cloned().unwrap_or(Value::Null),
                 );
-                let timeout = self.config.permission_timeout;
+                let timeout = answer_window(self.config.permission_timeout, hook.hook_timeout_secs);
                 ev.push(EventKind::PermissionRequested {
                     request: request.clone(),
                     call: None,

@@ -21,6 +21,7 @@ fn fixture(name: &str) -> Vec<RawHook> {
                 agent_pid: None,
                 launch_id: None,
                 agent_version: None,
+                hook_timeout_secs: None,
             }
         })
         .collect()
@@ -262,6 +263,7 @@ fn malformed_payloads_are_rejected_not_panicking() {
         agent_pid: None,
         launch_id: None,
         agent_version: None,
+        hook_timeout_secs: None,
     };
     assert_eq!(a.native_session(&h), None);
     let v = SessionView {
@@ -292,6 +294,7 @@ fn rewake_turns_are_not_user_messages_and_phone_prompts_exit_2() {
         agent_pid: None,
         launch_id: None,
         agent_version: None,
+        hook_timeout_secs: None,
     };
     let v = SessionView {
         id: "S".into(),
@@ -337,6 +340,7 @@ fn subagent_reports_are_not_shown_as_the_users_messages() {
         agent_pid: None,
         launch_id: None,
         agent_version: None,
+        hook_timeout_secs: None,
     };
     let v = SessionView {
         id: "S".into(),
@@ -395,6 +399,7 @@ fn a_question_is_answered_not_approved() {
         agent_pid: None,
         launch_id: None,
         agent_version: None,
+        hook_timeout_secs: None,
     };
     let plan = a.on_hook(&h, &view(&h, true, &[])).unwrap();
     let options = plan
@@ -423,4 +428,24 @@ fn a_question_is_answered_not_approved() {
     assert_eq!(d["updatedInput"]["answers"]["Which next?"], "New test");
     assert_eq!(d["updatedInput"]["questions"], input["questions"]);
     assert!(answers_of("answer:{}").is_none() && answers_of("allow").is_none());
+}
+
+/// The phone's answer window: as long as the hook may wait, less a minute; sessions
+/// started before the plugin said keep the old 600 s hook.
+#[test]
+fn the_phone_can_answer_as_long_as_the_hook_waits() {
+    use std::time::Duration;
+    assert_eq!(
+        answer_window(None, Some(86_400)),
+        Duration::from_secs(86_340)
+    );
+    assert_eq!(answer_window(None, None), Duration::from_secs(540));
+    assert_eq!(
+        answer_window(Some(Duration::from_secs(5)), Some(86_400)),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        answer_window(Some(Duration::from_secs(9_999)), None),
+        Duration::from_secs(540)
+    );
 }

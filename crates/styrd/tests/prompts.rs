@@ -25,6 +25,7 @@ fn hook(session: &str, event: &str, extra: Value) -> RawHook {
         agent_pid: None,
         launch_id: None,
         agent_version: None,
+        hook_timeout_secs: None,
     }
 }
 
@@ -587,6 +588,7 @@ fn agy_hook(conv: &str, event: &str, extra: Value, launch: &str) -> RawHook {
         agent_pid: None,
         launch_id: Some(launch.into()),
         agent_version: None,
+        hook_timeout_secs: None,
     }
 }
 
@@ -760,6 +762,7 @@ fn codex_hook(session: &str, event: &str, extra: Value, launch: &str) -> RawHook
         agent_pid: None,
         launch_id: Some(launch.into()),
         agent_version: None,
+        hook_timeout_secs: None,
     }
 }
 

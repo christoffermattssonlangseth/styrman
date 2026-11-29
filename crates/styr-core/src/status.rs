@@ -45,6 +45,9 @@ pub struct StatusTracker {
     activity: Option<String>,
     /// While a permission is open: what it asks to do (wins over `activity`).
     asking: Option<String>,
+    /// A permission or question the phone didn't answer in time: the agent now asks
+    /// in its terminal, and waits for you there until it moves on.
+    asking_in_terminal: Option<String>,
 }
 
 /// The first non-empty line of `text`, at most 120 characters.
@@ -71,6 +74,7 @@ impl Default for StatusTracker {
             shared: false,
             activity: None,
             asking: None,
+            asking_in_terminal: None,
         }
     }
 }
@@ -81,6 +85,7 @@ impl StatusTracker {
         match ev {
             SessionStarted { .. } => {
                 // A resume/clear starts a fresh lifecycle.
+                self.asking_in_terminal = None;
                 self.ended = false;
                 self.phase = Phase::Waiting;
                 self.open_requests.clear();
@@ -95,9 +100,11 @@ impl StatusTracker {
             UserMessage { .. } | TurnStarted { .. } => {
                 self.phase = Phase::Working;
                 self.activity = None;
+                self.asking_in_terminal = None;
             }
             Reasoning { .. } | Plan { .. } => self.phase = Phase::Working,
             ToolCall { tool, .. } => {
+                self.asking_in_terminal = None;
                 self.phase = Phase::Working;
                 self.activity = first_line(&tool.title);
             }
@@ -116,8 +123,20 @@ impl StatusTracker {
                 self.open_requests.insert(request.clone());
                 self.asking = first_line(&tool.title);
             }
-            PermissionResolved { request, .. } => {
-                self.open_requests.remove(request);
+            PermissionResolved {
+                request, outcome, ..
+            } => {
+                if self.open_requests.remove(request)
+                    && *outcome == crate::event::PermissionOutcome::TimedOut
+                {
+                    self.asking_in_terminal = Some(
+                        self.asking
+                            .clone()
+                            .map_or("Asking in the terminal".into(), |a| {
+                                format!("In the terminal: {a}")
+                            }),
+                    );
+                }
                 if self.open_requests.is_empty() {
                     self.asking = None;
                 }
@@ -129,6 +148,7 @@ impl StatusTracker {
             } => {
                 self.open_requests.clear();
                 self.asking = None;
+                self.asking_in_terminal = None;
                 if let Some(l) = last_message.as_deref().and_then(first_line) {
                     self.activity = Some(l);
                 }
@@ -145,7 +165,7 @@ impl StatusTracker {
     pub fn status(&self) -> SessionStatus {
         if self.ended {
             SessionStatus::Done
-        } else if !self.open_requests.is_empty() {
+        } else if !self.open_requests.is_empty() || self.asking_in_terminal.is_some() {
             SessionStatus::NeedsApproval
         } else {
             match self.phase {
@@ -161,7 +181,10 @@ impl StatusTracker {
         if self.ended {
             return None;
         }
-        self.asking.clone().or_else(|| self.activity.clone())
+        self.asking
+            .clone()
+            .or_else(|| self.asking_in_terminal.clone())
+            .or_else(|| self.activity.clone())
     }
 
     pub fn shared(&self) -> bool {
@@ -193,6 +216,39 @@ mod tests {
             serde_json::json!({"name": "Bash", "kind": "execute", "title": title, "input": null}),
         )
         .unwrap()
+    }
+
+    /// Unanswered on the phone, the agent asks in its terminal: that needs you until
+    /// it moves on, though no request is open anymore.
+    #[test]
+    fn a_question_left_to_the_terminal_still_needs_you() {
+        let mut t = StatusTracker::default();
+        t.apply(&EventKind::TurnStarted { turn: None });
+        t.apply(&EventKind::PermissionRequested {
+            request: RequestId("q".into()),
+            call: None,
+            tool: tool("Which colour?"),
+            reason: None,
+            options: vec![],
+            expires_at_ms: None,
+        });
+        t.apply(&EventKind::PermissionResolved {
+            request: RequestId("q".into()),
+            outcome: PermissionOutcome::TimedOut,
+            by: Resolver::Daemon,
+        });
+        assert_eq!(t.status(), SessionStatus::NeedsApproval);
+        assert_eq!(
+            t.activity().as_deref(),
+            Some("In the terminal: Which colour?")
+        );
+        t.apply(&EventKind::ToolCall {
+            call: ToolCallId("c".into()),
+            tool: tool("Run `ls`"),
+            status: ToolStatus::Completed,
+            output: None,
+        });
+        assert_eq!(t.status(), SessionStatus::Working, "it moved on");
     }
 
     #[test]

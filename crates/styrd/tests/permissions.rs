@@ -34,6 +34,7 @@ fn hook(session: &str, event: &str, extra: Value) -> RawHook {
         agent_pid: None,
         launch_id: None,
         agent_version: None,
+        hook_timeout_secs: None,
     }
 }
 

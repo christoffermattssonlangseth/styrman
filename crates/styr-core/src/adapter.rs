@@ -104,6 +104,10 @@ pub struct RawHook {
     /// The agent's version (e.g. "2.1.332"), when the hook helper could tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_version: Option<String>,
+    /// How long the agent lets this hook run, in seconds, when its config says
+    /// (`STYR_HOOK_TIMEOUT` in the hook command): a wait must end before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_timeout_secs: Option<u64>,
 }
 
 /// What the daemon currently knows about the session a hook belongs to.

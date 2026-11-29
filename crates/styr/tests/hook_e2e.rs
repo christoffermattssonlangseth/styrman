@@ -250,6 +250,7 @@ fn wrapper_links_survive_a_daemon_restart() {
                 agent_pid: None,
                 launch_id: Some("L1".into()),
                 agent_version: None,
+                hook_timeout_secs: None,
             },
         }
     };
