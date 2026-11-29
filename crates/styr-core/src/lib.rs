@@ -3,6 +3,7 @@
 
 pub mod adapter;
 pub mod command;
+pub mod diagnostics;
 pub mod event;
 pub mod ids;
 pub mod ipc;

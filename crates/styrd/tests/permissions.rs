@@ -463,3 +463,83 @@ async fn phone_uploads_a_file_for_a_message() {
     assert_eq!(r.status(), 413);
     d.stop().await;
 }
+
+/// The app's crash reports and the files agents show: over HTTP, with the device
+/// token only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_sends_reports_and_fetches_shown_files() {
+    init();
+    let d = Daemon::start().await;
+    share(&d, "f1").await;
+    let (url, token) = paired_phone(&d).await;
+    let base = http_base(&url);
+    let http = reqwest::Client::new();
+
+    let report = r#"{"crashDiagnostics":[{"diagnosticMetaData":{"signal":9}}]}"#;
+    let url_d = format!("{base}/v1/diagnostics");
+    assert_eq!(
+        http.post(&url_d)
+            .body(report)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let r = http
+        .post(&url_d)
+        .bearer_auth(&token)
+        .body(report)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let saved: Vec<_> = std::fs::read_dir(d.paths.data_dir.join("diagnostics"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(saved.len(), 1);
+
+    let mut ws = connect(&url, &token).await.unwrap();
+    recv(&mut ws).await; // hello
+    let ServerMsg::Sessions { sessions } = recv(&mut ws).await else {
+        panic!()
+    };
+    let sid = sessions
+        .iter()
+        .find(|s| s.native_id == "f1")
+        .unwrap()
+        .id
+        .clone();
+    let fig = d.paths.data_dir.join("fig.png");
+    std::fs::write(&fig, b"\x89PNG fig").unwrap();
+    let r = d
+        .call(styr_core::ipc::Request::ShowFile {
+            launch_id: None,
+            session: Some(sid.to_string()),
+            path: fig,
+            caption: None,
+        })
+        .await;
+    assert!(matches!(r, styr_core::ipc::Response::Ok), "{r:?}");
+    let file = std::fs::read_dir(d.paths.data_dir.join("shown").join(sid.as_str()))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    let url_f = format!("{base}/v1/file/{sid}/{file}");
+    assert_eq!(http.get(&url_f).send().await.unwrap().status(), 401);
+    let r = http.get(&url_f).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"\x89PNG fig");
+    let r = http
+        .get(format!("{base}/v1/file/{sid}/..%2F..%2Fstyrd.db"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+}

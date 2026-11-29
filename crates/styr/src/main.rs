@@ -147,6 +147,12 @@ enum Cmd {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Crash, hang and memory reports the phone app sent (newest first).
+    Diagnostics {
+        /// Print the newest report in full (JSON).
+        #[arg(long)]
+        full: bool,
+    },
     /// Give Styrman the password of cmux's socket (if you set password mode yourself),
     /// so sessions started from the phone can open cmux tabs.
     CmuxPassword { password: String },
@@ -496,6 +502,45 @@ fn main() -> Result<()> {
                 })? {
                     Response::Ok => println!("shown on the phone: {}", path.display()),
                     other => bail!("unexpected response: {other:?}"),
+                }
+            }
+        }
+        Cmd::Diagnostics { full } => {
+            let dir = styr_core::paths::Paths::resolve()
+                .data_dir
+                .join("diagnostics");
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .map(|d| d.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            files.retain(|p| p.extension().is_some_and(|e| e == "json"));
+            files.sort();
+            files.reverse();
+            if files.is_empty() {
+                println!(
+                    "No reports from the phone app (iOS sends them the day after a crash or hang, at the latest)."
+                );
+            }
+            if full {
+                if let Some(newest) = files.first() {
+                    println!("{}", std::fs::read_to_string(newest)?);
+                }
+                return Ok(());
+            }
+            for f in files.iter().take(20) {
+                let when = f
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| format!("{} h ago", d.as_secs() / 3600))
+                    .unwrap_or_default();
+                println!("{}  ({when})", f.display());
+                let v = std::fs::read(f)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+                for line in styr_core::diagnostics::summary(&v) {
+                    println!("  {line}");
                 }
             }
         }

@@ -322,6 +322,12 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
         )
         .route("/v1/file/{session}/{file}", get(shown_file))
         .route(
+            "/v1/diagnostics",
+            post(diagnostics).layer(axum::extract::DefaultBodyLimit::max(
+                crate::diagnostics::MAX_BYTES,
+            )),
+        )
+        .route(
             "/v1/permission/{session}/{request}",
             get(permission_get)
                 .post(permission_answer)
@@ -668,6 +674,31 @@ async fn upload(
         Ok(path) => {
             tracing::info!(%device, bytes = body.len(), path = %path.display(), "upload saved");
             Json(serde_json::json!({"path": path})).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// A crash, hang or memory report from the app (iOS MetricKit).
+async fn diagnostics(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let device = match authed(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let Some(dir) = st.daemon.data_dir_path() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "no data folder");
+    };
+    match crate::diagnostics::save(&dir, device.as_str(), &body) {
+        Ok(path) => {
+            let lines = serde_json::from_slice(&body)
+                .map(|v| crate::diagnostics::summary(&v).join("; "))
+                .unwrap_or_default();
+            tracing::warn!(%device, path = %path.display(), %lines, "diagnostics from the phone");
+            Json(serde_json::json!({"ok": true})).into_response()
         }
         Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }

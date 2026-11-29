@@ -291,6 +291,7 @@ final class DaemonConnection {
         case .sessions(let list):
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
             sessionsLoaded = true
+            sendDiagnostics()
             let ids = Set(list.map(\.id))
             watched.formIntersection(ids)
             preloaded.formIntersection(ids)
@@ -595,6 +596,28 @@ final class DaemonConnection {
             tl?.markUnconfirmed(id)
         }
         return true
+    }
+
+    /// Crash and hang reports iOS gave the app: to the Mac, then off the phone.
+    func sendDiagnostics() {
+        guard let creds = credentials else { return }
+        let files = Diagnostics.waiting()
+        guard !files.isEmpty else { return }
+        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let session = self.session
+        Task.detached {
+            for file in files {
+                guard let data = try? Data(contentsOf: file) else { continue }
+                var req = URLRequest(url: base.appending(path: "v1/diagnostics"))
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.timeoutInterval = 30
+                guard let (_, resp) = try? await session.upload(for: req, from: data),
+                      (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     /// Send a message that failed or went unconfirmed once more.

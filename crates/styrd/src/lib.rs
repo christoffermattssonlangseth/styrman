@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod changes;
 pub mod daemon;
+pub mod diagnostics;
 pub mod follow;
 pub mod ipc;
 pub mod lan;
@@ -118,6 +119,7 @@ pub async fn run_with(
     let listener = ipc::bind(&paths.socket)?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     uploads::prune(&paths.data_dir);
+    diagnostics::prune(&paths.data_dir);
     match daemon.reload_push(Some(&paths.data_dir)) {
         Ok(true) => tracing::info!("push notifications on"),
         Ok(false) => tracing::info!("push notifications off (run `styr push setup`)"),
