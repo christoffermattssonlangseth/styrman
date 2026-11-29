@@ -9,6 +9,10 @@ pub enum Command {
     /// Send a new user prompt (delivered as the adapter's `PromptDelivery` allows).
     SendPrompt {
         text: String,
+        /// The phone's id for this message: echoed in `prompt_delivered`,
+        /// `prompt_queued`, an `error`, and the agent's `user_message`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     /// Answer a pending permission with one of its `PermissionOption::id`s.
     ResolvePermission {

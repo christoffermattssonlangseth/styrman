@@ -221,8 +221,14 @@ impl Daemon {
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
         {
-            self.terminals
-                .enqueue(&session, crate::prompts::QueuedPrompt { text, device });
+            self.terminals.enqueue(
+                &session,
+                crate::prompts::QueuedPrompt {
+                    text,
+                    device,
+                    id: None,
+                },
+            );
         }
         let folder = cwd
             .file_name()

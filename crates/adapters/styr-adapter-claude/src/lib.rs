@@ -297,6 +297,7 @@ impl AgentAdapter for ClaudeAdapter {
                     ev.push(EventKind::UserMessage {
                         text: unwrap_pastes(&prompt),
                         origin: Origin::Terminal,
+                        prompt_id: None,
                     });
                 }
             }

@@ -312,10 +312,10 @@ final class DaemonConnection {
             timelines[sid]?.isLive = true
         case .event(let e):
             timelines[e.session]?.apply([e])
-        case .promptQueued(let sid, let text, _):
-            timelines[sid]?.markQueued(text)
-        case .promptDelivered(let sid, let text):
-            timelines[sid]?.markDelivered(text)
+        case .promptQueued(let sid, let text, _, let id):
+            timelines[sid]?.markQueued(text, id: id)
+        case .promptDelivered(let sid, let text, let id):
+            timelines[sid]?.markDelivered(text, id: id)
         case .usage(let providers):
             usage = providers
         case .folders(let listing):
@@ -337,7 +337,9 @@ final class DaemonConnection {
             if let p = startPrompt { timeline(for: sid).addPending(p); startPrompt = nil }
             requestedSession = sid
             send(.listSessions)
-        case .error(let message):
+        case .error(let message, let id):
+            // A refused message says so on its own bubble, with Retry.
+            if let id, timelines.values.contains(where: { $0.markFailed(id: id, message) }) { break }
             lastError = message
             // Only a commit's own failure stops its spinner.
             if !message.hasPrefix("unknown session") { committing.removeAll() }
@@ -585,7 +587,7 @@ final class DaemonConnection {
         guard state == .connected, !text.isEmpty else { return false }
         let tl = timeline(for: session)
         let id = tl.addPending(text)
-        send(.sendPrompt(session: session, text: text)) {
+        send(.sendPrompt(session: session, text: text, id: id.uuidString)) {
             tl.markUnconfirmed(id)
         }
         Task { @MainActor [weak tl] in
@@ -593,6 +595,13 @@ final class DaemonConnection {
             tl?.markUnconfirmed(id)
         }
         return true
+    }
+
+    /// Send a message that failed or went unconfirmed once more.
+    @discardableResult
+    func retryPrompt(session: String, _ id: UUID) -> Bool {
+        guard state == .connected, let p = timeline(for: session).removePending(id) else { return false }
+        return sendPrompt(session: session, text: p.text)
     }
 
     /// Answer a permission request. The card closes when the daemon's

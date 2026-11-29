@@ -179,6 +179,7 @@ async fn unshared_sessions_keep_only_lifecycle_and_are_hidden() {
     let user = EventKind::UserMessage {
         text: "secret prompt".into(),
         origin: Origin::Terminal,
+        prompt_id: None,
     };
     let (sid, seqs) = ingest(&paths, "s1", vec![started("s1"), user.clone()]).await;
     assert_eq!(
@@ -266,6 +267,7 @@ async fn restart_keeps_history_and_cancels_open_permissions() {
             EventKind::UserMessage {
                 text: "clean up".into(),
                 origin: Origin::Terminal,
+                prompt_id: None,
             },
             permission("r1"),
         ],
@@ -377,6 +379,7 @@ fn a_reply_from_the_transcript_and_the_hook_is_kept_once_per_turn() {
     let ask = |text: &str| EventKind::UserMessage {
         text: text.into(),
         origin: Origin::Terminal,
+        prompt_id: None,
     };
     d.ingest(&s, EventSource::Hook, vec![ask("go")]).unwrap();
     // Read from the transcript as it was written, then the same text at the turn's end.

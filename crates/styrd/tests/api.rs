@@ -16,6 +16,7 @@ fn user(text: &str) -> EventKind {
     EventKind::UserMessage {
         text: text.into(),
         origin: Origin::Terminal,
+        prompt_id: None,
     }
 }
 
@@ -463,6 +464,7 @@ async fn a_session_another_agent_prompts_shows_as_helping_it() {
     let from = |device: &str, text: &str| EventKind::UserMessage {
         text: text.into(),
         origin: Origin::Remote(DeviceId::from(device)),
+        prompt_id: None,
     };
     for n in ["asker", "reviewer"] {
         d.call(Request::SetSharing {

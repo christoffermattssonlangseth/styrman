@@ -75,7 +75,7 @@ async fn prompt(ws: &mut Ws, sid: &str, text: &str) {
 /// Next error sent to the phone, skipping everything else.
 async fn next_error(ws: &mut Ws) -> String {
     loop {
-        if let ServerMsg::Error { message } = recv(ws).await {
+        if let ServerMsg::Error { message, .. } = recv(ws).await {
             return message;
         }
     }
@@ -88,6 +88,7 @@ async fn next_remote_message(ws: &mut Ws) -> String {
             && let EventKind::UserMessage {
                 text,
                 origin: Origin::Remote(_),
+                ..
             } = event.kind
         {
             return text;
@@ -378,7 +379,7 @@ async fn stop_reaches_the_terminal_only_if_its_wrapper_knows_it() {
     send(&mut ws, stop.clone()).await;
     loop {
         match recv(&mut ws).await {
-            ServerMsg::Error { message } => {
+            ServerMsg::Error { message, .. } => {
                 assert!(
                     message.contains("started before Styrman was updated"),
                     "{message}"

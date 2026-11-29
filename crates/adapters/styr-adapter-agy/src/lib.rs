@@ -253,6 +253,7 @@ impl AgentAdapter for AntigravityAdapter {
                     ev.push(EventKind::UserMessage {
                         text: prompt,
                         origin: Origin::Terminal,
+                        prompt_id: None,
                     });
                 }
             }

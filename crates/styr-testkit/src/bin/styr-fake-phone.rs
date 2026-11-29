@@ -94,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            ServerMsg::Error { message } => eprintln!("fake-phone: error: {message}"),
+            ServerMsg::Error { message, .. } => eprintln!("fake-phone: error: {message}"),
             _ => {}
         }
     }

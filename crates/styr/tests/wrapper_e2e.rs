@@ -280,7 +280,7 @@ fn styr_codex_catches_styr_and_types_phone_messages_in_a_real_terminal() {
             return false;
         };
         events.iter().any(|e| matches!(&e.kind,
-            styr_core::event::EventKind::UserMessage { text, origin: styr_core::event::Origin::Remote(_) } if text == "hello from the phone"))
+            styr_core::event::EventKind::UserMessage { text, origin: styr_core::event::Origin::Remote(_), .. } if text == "hello from the phone"))
     };
     wait_for(
         "the phone's message on the timeline",

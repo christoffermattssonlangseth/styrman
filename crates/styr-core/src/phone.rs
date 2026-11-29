@@ -245,15 +245,22 @@ pub enum ServerMsg {
     PromptDelivered {
         session: SessionId,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     /// A prompt from the phone is waiting until the agent next stops.
     PromptQueued {
         session: SessionId,
         text: String,
         position: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     Error {
         message: String,
+        /// The prompt this is about (its `send_prompt` id), if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     Usage {
         providers: Vec<UsageProvider>,

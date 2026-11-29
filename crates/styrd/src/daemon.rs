@@ -288,11 +288,16 @@ impl Daemon {
         // A prompt we typed into the terminal for the phone comes back as a normal
         // UserPromptSubmit: attribute it to the phone.
         for e in events.iter_mut() {
-            if let EventKind::UserMessage { text, origin } = e
+            if let EventKind::UserMessage {
+                text,
+                origin,
+                prompt_id,
+            } = e
                 && *origin == styr_core::event::Origin::Terminal
-                && let Some(device) = self.terminals.claim_typed(&view.id, text)
+                && let Some(p) = self.terminals.claim_typed(&view.id, text)
             {
-                *origin = styr_core::event::Origin::Remote(device);
+                *origin = styr_core::event::Origin::Remote(p.device);
+                *prompt_id = p.id;
             }
         }
         let options_for = |request: &styr_core::ids::RequestId| {
@@ -358,6 +363,7 @@ impl Daemon {
                         EventKind::UserMessage {
                             text: p.text.clone(),
                             origin: styr_core::event::Origin::Remote(p.device),
+                            prompt_id: p.id.clone(),
                         },
                     ];
                     self.ingest(&SessionUpdate::for_native(native), EventSource::Daemon, ev)?;
@@ -836,6 +842,7 @@ impl Daemon {
         session: &SessionId,
         text: &str,
         device: styr_core::ids::DeviceId,
+        id: Option<String>,
     ) -> Result<crate::prompts::Delivery> {
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "empty prompt");
@@ -858,6 +865,7 @@ impl Daemon {
         let prompt = crate::prompts::QueuedPrompt {
             text: text.to_owned(),
             device: device.clone(),
+            id: id.clone(),
         };
         if self.terminals.is_live(session) {
             // Runs inside `styr claude`: type it into the terminal (when it's safe).
@@ -876,6 +884,7 @@ impl Daemon {
             crate::prompts::QueuedPrompt {
                 text: text.to_owned(),
                 device,
+                id,
             },
         );
         tracing::info!(%session, ?delivery, "prompt from the phone");
@@ -1425,7 +1434,7 @@ impl Daemon {
                 .share_launch(&launch_id, shared, agent, cwd, agent_pid)
                 .map(|n| Response::LaunchShared { sessions: n }),
             Request::SendPrompt { session, text } => self
-                .send_prompt(&session, &text, "cli".into())
+                .send_prompt(&session, &text, "cli".into(), None)
                 .map(|d| Response::PromptAccepted {
                     delivered: d == crate::prompts::Delivery::Delivered,
                 }),

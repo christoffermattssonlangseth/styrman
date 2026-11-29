@@ -269,7 +269,8 @@ enum EventKind: Sendable, Hashable {
     case sessionEnded(reason: String?)
     case sharingChanged(shared: Bool)
     case turnStarted
-    case userMessage(text: String, fromPhone: Bool)
+    /// `promptId`: the id this phone gave the message when it sent it.
+    case userMessage(text: String, fromPhone: Bool, promptId: String? = nil)
     case assistantMessage(id: String, text: String, delta: Bool)
     case reasoning(id: String, text: String, delta: Bool)
     case plan([PlanEntry])
@@ -291,7 +292,7 @@ extension EventKind: Decodable {
         case type, cwd, model, start, reason, shared, text, origin, from, message, mode, entries
         case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary
         case file, name, mime, bytes, caption
-        case expiresAtMs = "expires_at_ms", lastMessage = "last_message"
+        case expiresAtMs = "expires_at_ms", lastMessage = "last_message", promptId = "prompt_id"
     }
 
     init(from decoder: Decoder) throws {
@@ -310,7 +311,8 @@ extension EventKind: Decodable {
         case "user_message":
             let origin = try c.nestedContainer(keyedBy: K.self, forKey: .origin)
             let from = try origin.decode(String.self, forKey: .from)
-            self = .userMessage(text: try c.decode(String.self, forKey: .text), fromPhone: from == "remote")
+            self = .userMessage(text: try c.decode(String.self, forKey: .text), fromPhone: from == "remote",
+                                promptId: s(.promptId))
         case "assistant_message", "reasoning":
             let id = try c.decode(String.self, forKey: .message)
             let text = try c.decode(String.self, forKey: .text)
@@ -434,9 +436,10 @@ enum ServerMsg: Decodable, Sendable {
     case events(session: String, events: [Event])
     case subscribed(session: String, lastSeq: UInt64)
     case event(Event)
-    case promptQueued(session: String, text: String, position: Int)
-    case promptDelivered(session: String, text: String)
-    case error(String)
+    case promptQueued(session: String, text: String, position: Int, id: String? = nil)
+    case promptDelivered(session: String, text: String, id: String? = nil)
+    /// `id`: the prompt it's about, if any.
+    case error(String, id: String? = nil)
     case folders(FolderListing)
     case sessionStarting(session: String)
     /// The reply being written right now (nil: none), read off the agent's terminal.
@@ -480,12 +483,15 @@ enum ServerMsg: Decodable, Sendable {
         case "event": self = .event(try c.decode(Event.self, forKey: .event))
         case "prompt_delivered":
             self = .promptDelivered(session: try c.decode(String.self, forKey: .session),
-                                    text: try c.decode(String.self, forKey: .text))
+                                    text: try c.decode(String.self, forKey: .text),
+                                    id: try c.decodeIfPresent(String.self, forKey: .id))
         case "prompt_queued":
             self = .promptQueued(session: try c.decode(String.self, forKey: .session),
                                  text: try c.decode(String.self, forKey: .text),
-                                 position: try c.decode(Int.self, forKey: .position))
-        case "error": self = .error(try c.decode(String.self, forKey: .message))
+                                 position: try c.decode(Int.self, forKey: .position),
+                                 id: try c.decodeIfPresent(String.self, forKey: .id))
+        case "error": self = .error(try c.decode(String.self, forKey: .message),
+                                    id: try c.decodeIfPresent(String.self, forKey: .id))
         case "folders": self = .folders(try c.decode(FolderListing.self, forKey: .listing))
         case "session_starting": self = .sessionStarting(session: try c.decode(String.self, forKey: .session))
         case "changes": self = .changes(session: try c.decode(String.self, forKey: .session),
@@ -517,7 +523,7 @@ enum ClientMsg: Encodable, Sendable {
     case subscribe(session: String, sinceSeq: UInt64)
     case unsubscribe(session: String)
     case resolvePermission(session: String, request: String, option: String)
-    case sendPrompt(session: String, text: String)
+    case sendPrompt(session: String, text: String, id: String? = nil)
     case registerPush(token: String, env: String)
     case stopSharing(session: String)
     case listFolders(path: String?)
@@ -535,7 +541,7 @@ enum ClientMsg: Encodable, Sendable {
     case setModel(session: String, model: String?, effort: String?)
     case setNotifications(on: Bool, finished: Bool)
 
-    private enum K: String, CodingKey { case type, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq" }
+    private enum K: String, CodingKey { case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq" }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: K.self)
@@ -610,11 +616,12 @@ enum ClientMsg: Encodable, Sendable {
             try c.encodeIfPresent(token, forKey: .token)
         case .registerPush(let token, let env):
             try c.encode("register_push", forKey: .type); try c.encode(token, forKey: .token); try c.encode(env, forKey: .env)
-        case .sendPrompt(let s, let text):
+        case .sendPrompt(let s, let text, let id):
             try c.encode("command", forKey: .type); try c.encode(s, forKey: .session)
             var cmd = c.nestedContainer(keyedBy: K.self, forKey: .command)
             try cmd.encode("send_prompt", forKey: .type)
             try cmd.encode(text, forKey: .text)
+            try cmd.encodeIfPresent(id, forKey: .id)
         }
     }
 }

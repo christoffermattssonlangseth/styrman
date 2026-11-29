@@ -214,16 +214,26 @@ final class SessionTimeline {
         /// submits it when it gets to it.
         var delivered = false
         var unconfirmed = false
+        /// Why the Mac refused it (session ended, not started through Styrman, …).
+        var failed: String?
+
+        /// The id sent with it, which the Mac echoes back.
+        var wireId: String { id.uuidString }
+    }
+
+    private func pendingIndex(id: String?, text: String, where ok: (PendingPrompt) -> Bool) -> Int? {
+        if let id, let i = pending.firstIndex(where: { $0.wireId == id }) { return ok(pending[i]) ? i : nil }
+        return pending.firstIndex { $0.text == text && ok($0) }
     }
 
     func markUnconfirmed(_ id: UUID) {
-        if let i = pending.firstIndex(where: { $0.id == id && !$0.queued && !$0.delivered }) {
+        if let i = pending.firstIndex(where: { $0.id == id && !$0.queued && !$0.delivered && $0.failed == nil }) {
             pending[i].unconfirmed = true
         }
     }
 
-    func markDelivered(_ text: String) {
-        if let i = pending.firstIndex(where: { $0.text == text && !$0.delivered }) {
+    func markDelivered(_ text: String, id: String? = nil) {
+        if let i = pendingIndex(id: id, text: text, where: { !$0.delivered }) {
             pending[i].delivered = true
             pending[i].unconfirmed = false
         }
@@ -236,21 +246,40 @@ final class SessionTimeline {
         return prompt.id
     }
 
-    func markQueued(_ text: String) {
-        if let i = pending.firstIndex(where: { $0.text == text && !$0.queued && !$0.delivered }) {
+    func markQueued(_ text: String, id: String? = nil) {
+        if let i = pendingIndex(id: id, text: text, where: { !$0.queued && !$0.delivered }) {
             pending[i].queued = true
             pending[i].unconfirmed = false
         }
     }
 
-    func dismissUnconfirmed(_ id: UUID) {
-        pending.removeAll { $0.id == id && $0.unconfirmed }
+    /// The Mac refused it. Returns whether it was one of this session's.
+    @discardableResult
+    func markFailed(id: String, _ message: String) -> Bool {
+        guard let i = pending.firstIndex(where: { $0.wireId == id }) else { return false }
+        pending[i].failed = message
+        pending[i].unconfirmed = false
+        return true
     }
 
-    /// The agent took a prompt. Spacing may come back changed, and a long paste
-    /// can come back rewrapped: a message from the phone with no match still
-    /// takes the oldest one the Mac handed over, so none is left hanging.
-    func dropPending(_ text: String, fromPhone: Bool = false) {
+    func dismissUnconfirmed(_ id: UUID) {
+        pending.removeAll { $0.id == id && ($0.unconfirmed || $0.failed != nil) }
+    }
+
+    /// Take a prompt back (to send it again).
+    func removePending(_ id: UUID) -> PendingPrompt? {
+        guard let i = pending.firstIndex(where: { $0.id == id }) else { return nil }
+        return pending.remove(at: i)
+    }
+
+    /// The agent took a prompt: by the id the phone sent with it; else by its words
+    /// (spacing may change); else, for a message from the phone, the oldest one the
+    /// Mac handed over, so none is left hanging.
+    func dropPending(_ text: String, fromPhone: Bool = false, promptId: String? = nil) {
+        if let promptId, let i = pending.firstIndex(where: { $0.wireId == promptId }) {
+            pending.remove(at: i)
+            return
+        }
         let words = text.split(whereSeparator: \.isWhitespace)
         if let i = pending.firstIndex(where: { $0.text.split(whereSeparator: \.isWhitespace) == words }) {
             pending.remove(at: i)
@@ -380,7 +409,7 @@ final class SessionTimeline {
             append(.divider(id: key, text: "Session ended", at: e.at))
         case .sharingChanged(let shared):
             append(.divider(id: key, text: shared ? "Shared with this phone" : "Sharing stopped", at: e.at))
-        case .userMessage(var text, let fromPhone):
+        case .userMessage(var text, let fromPhone, let promptId):
             // Stored before styrd unwrapped Claude's long pastes.
             if text.contains("<pasted_content id=") {
                 text = text.replacingOccurrences(of: #"<pasted_content id="\w+">\n?|\n?</pasted_content[^>]*>"#, with: "",
@@ -389,7 +418,7 @@ final class SessionTimeline {
             }
             // Match by text too: if the Mac lost track (restart), the prompt we
             // typed comes back looking like terminal input.
-            dropPending(text, fromPhone: fromPhone)
+            dropPending(text, fromPhone: fromPhone, promptId: promptId)
             append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at))
         case .assistantMessage(let id, let text, let delta):
             if let i = messageIndex[id], case .assistant(let iid, let old, let at) = items[i] {

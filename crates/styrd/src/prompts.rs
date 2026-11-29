@@ -20,6 +20,8 @@ pub const MAX_PROMPT_CHARS: usize = 32_000;
 pub struct QueuedPrompt {
     pub text: String,
     pub device: DeviceId,
+    /// The phone's id for it, if the phone gave one.
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +171,7 @@ mod tests {
         QueuedPrompt {
             text: t.into(),
             device: "d".into(),
+            id: None,
         }
     }
 

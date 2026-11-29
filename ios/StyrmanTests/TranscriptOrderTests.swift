@@ -80,6 +80,24 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.pending.isEmpty)
     }
 
+    /// The Mac echoes the phone's id: the bubble goes by id, whatever the text
+    /// comes back as, and a refusal lands on the right bubble.
+    @Test func sentMessagesAreTrackedById() throws {
+        let t = SessionTimeline(sessionId: "S")
+        let a = t.addPending("same words")
+        let b = t.addPending("same words")
+        let wa = t.pending[0].wireId, wb = t.pending[1].wireId
+        #expect(a != b)
+        t.markDelivered("same words", id: wb)
+        #expect(t.pending[1].delivered && !t.pending[0].delivered)
+        #expect(t.markFailed(id: wa, "the session has ended"))
+        #expect(t.pending[0].failed == "the session has ended")
+        t.apply([try event(1, ms: 1_000, #"{"type":"user_message","text":"totally different","origin":{"from":"terminal"},"prompt_id":"\#(wb)"}"#)])
+        #expect(t.pending.map(\.wireId) == [wa])
+        t.dismissUnconfirmed(a)
+        #expect(t.pending.isEmpty)
+    }
+
     /// A figure the agent showed (`styr show`) lands in the conversation, in order.
     @Test func aShownFigureIsInTheConversation() throws {
         let t = SessionTimeline(sessionId: "S")

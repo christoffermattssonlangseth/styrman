@@ -526,14 +526,19 @@ impl Terminals {
     }
 
     /// If `text` is a prompt we typed for the phone, who sent it.
-    pub fn claim_typed(&self, session: &SessionId, text: &str) -> Option<DeviceId> {
+    /// The phone prompt typed into `session` that came back as `text`: the same
+    /// words, or (a long paste the agent wrapped in tags) contained in it.
+    pub fn claim_typed(&self, session: &SessionId, text: &str) -> Option<QueuedPrompt> {
         let mut g = self.lock();
         let q = g.typed.get_mut(session)?;
         // The agent may hand back the text with its spacing changed.
-        let i = q
-            .iter()
-            .position(|p| p.text.split_whitespace().eq(text.split_whitespace()))?;
-        q.remove(i).map(|p| p.device)
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let got = words(text);
+        let i = q.iter().position(|p| words(&p.text) == got).or_else(|| {
+            q.iter()
+                .position(|p| p.text.len() >= 40 && got.contains(&words(&p.text)))
+        })?;
+        q.remove(i)
     }
 
     pub fn forget(&self, session: &SessionId) {
@@ -791,6 +796,7 @@ mod tests {
         QueuedPrompt {
             text: t.into(),
             device: "phone".into(),
+            id: Some(format!("id-{t}")),
         }
     }
 
@@ -805,8 +811,36 @@ mod tests {
         let mut rx = t.attach("L");
         assert!(t.try_deliver(&s));
         assert_eq!(rx.try_recv().unwrap(), TerminalAction::Type("one".into()));
-        assert_eq!(t.claim_typed(&s, "  one "), Some(DeviceId::from("phone")));
+        let got = t.claim_typed(&s, "  one ").unwrap();
+        assert_eq!(
+            (got.device, got.id),
+            (DeviceId::from("phone"), Some("id-one".into()))
+        );
         assert_eq!(t.claim_typed(&s, "one"), None, "claimed once");
+    }
+
+    #[test]
+    fn a_long_paste_comes_back_wrapped_and_is_still_ours() {
+        let t = Terminals::default();
+        let s = SessionId::from("S");
+        t.link(&s, "L");
+        let long = "Task: build a state-level, evidence-graded cell-type atlas.\n\nWhy. About 700 analyses.";
+        t.enqueue(&s, p(long));
+        let _rx = t.attach("L");
+        assert!(t.try_deliver(&s));
+        let wrapped =
+            format!("<pasted_content id=\"2487\">\n{long}\n</pasted_content id=\"2487\">");
+        assert_eq!(
+            t.claim_typed(&s, &wrapped).and_then(|p| p.id),
+            Some(format!("id-{long}"))
+        );
+        // A short one must match exactly: "ok" is in every other message.
+        let t = Terminals::default();
+        t.link(&s, "L");
+        t.enqueue(&s, p("ok"));
+        let _rx = t.attach("L");
+        assert!(t.try_deliver(&s));
+        assert_eq!(t.claim_typed(&s, "ok, and also this"), None);
     }
 
     #[test]

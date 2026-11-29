@@ -243,7 +243,10 @@ struct SessionDetailView: View {
                     }
                 }
                 ForEach(timeline.pending) { p in
-                    PendingPromptRow(prompt: p) { timeline.dismissUnconfirmed(p.id) }
+                    PendingPromptRow(prompt: p, retry: connection.state == .connected
+                                     ? { connection.retryPrompt(session: sessionId, p.id) } : nil) {
+                        timeline.dismissUnconfirmed(p.id)
+                    }
                 }
                 if summary?.status == .working, timeline.pending.isEmpty || timeline.preview != nil {
                     if let text = timeline.preview {
@@ -1384,9 +1387,12 @@ struct AttachedFilesRow: View {
 
 struct PendingPromptRow: View {
     let prompt: SessionTimeline.PendingPrompt
+    /// Send it again (nil while disconnected).
+    var retry: (() -> Void)?
     let dismiss: () -> Void
 
     private var label: String {
+        if let why = prompt.failed { return "Not sent: \(why)" }
         if prompt.delivered { return "Handed to agent" }
         if prompt.queued { return "Queued on Mac" }
         if prompt.unconfirmed { return "Delivery unconfirmed" }
@@ -1408,9 +1414,12 @@ struct PendingPromptRow: View {
                         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
-                Text(label).font(.caption2).foregroundStyle(.secondary)
-                if prompt.unconfirmed {
-                    HStack {
+                Text(label).font(.caption2)
+                    .foregroundStyle(prompt.failed != nil ? AnyShapeStyle(Theme.attention) : AnyShapeStyle(.secondary))
+                    .multilineTextAlignment(.trailing)
+                if prompt.unconfirmed || prompt.failed != nil {
+                    HStack(spacing: 14) {
+                        if let retry { Button("Retry", action: retry).fontWeight(.semibold) }
                         Button("Copy") { UIPasteboard.general.string = prompt.text }
                         Button("Dismiss", action: dismiss)
                     }

@@ -201,6 +201,7 @@ mod tests {
         t.apply(&EventKind::UserMessage {
             text: "go".into(),
             origin: Origin::Terminal,
+            prompt_id: None,
         });
         assert_eq!(t.activity(), None);
         t.apply(&EventKind::ToolCall {

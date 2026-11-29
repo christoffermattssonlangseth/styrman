@@ -132,7 +132,7 @@ async fn phone_on_session(d: &Daemon, session_native: &str) -> (Ws, String) {
 async fn expect_error(ws: &mut Ws) -> String {
     loop {
         match recv(ws).await {
-            ServerMsg::Error { message } => return message,
+            ServerMsg::Error { message, .. } => return message,
             ServerMsg::Event { .. } | ServerMsg::SessionUpdated { .. } => continue,
             other => panic!("unexpected {other:?}"),
         }

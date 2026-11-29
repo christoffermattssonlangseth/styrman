@@ -240,7 +240,7 @@ impl Daemon {
         // Listen before sending, so the reply can't slip past.
         let mut bus = self.subscribe();
         let message = labelled(from.as_ref(), text);
-        self.send_prompt(&target.id, &message, device)
+        self.send_prompt(&target.id, &message, device, None)
             .with_context(|| format!("couldn't reach {}", who(&target)))?;
         if let Some(f) = &from {
             self.note(f, format!("Asked {}: {}", who(&target), text));

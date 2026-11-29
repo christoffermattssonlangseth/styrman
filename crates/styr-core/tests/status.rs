@@ -67,6 +67,7 @@ fn user() -> EventKind {
     EventKind::UserMessage {
         text: "go".into(),
         origin: Origin::Terminal,
+        prompt_id: None,
     }
 }
 

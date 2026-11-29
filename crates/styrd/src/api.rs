@@ -797,6 +797,7 @@ impl Connection {
             let msgs = tokio::task::spawn_blocking(job).await.unwrap_or_else(|e| {
                 vec![ServerMsg::Error {
                     message: format!("internal error: {e}"),
+                    id: None,
                 }]
             });
             // The connection may be gone by now: fine.
@@ -862,7 +863,7 @@ impl Connection {
                     match msg {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<ClientMsg>(t.as_str()) {
                         Ok(m) => self.on_client(&mut tx, m).await?,
-                        Err(e) => send(&mut tx, &ServerMsg::Error { message: format!("bad message: {e}") }).await?,
+                        Err(e) => send(&mut tx, &ServerMsg::Error { message: format!("bad message: {e}"), id: None }).await?,
                     },
                     Some(Ok(Message::Close(_))) | None => return Ok(()),
                     Some(Ok(_)) => {} // ping/pong/binary
@@ -981,6 +982,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: "invalid Live Activity token".into(),
+                            id: None,
                         },
                     )
                     .await;
@@ -1007,6 +1009,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("unknown session {session}"),
+                            id: None,
                         },
                     )
                     .await;
@@ -1025,6 +1028,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: "invalid push token".into(),
+                            id: None,
                         },
                     )
                     .await;
@@ -1044,6 +1048,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id: None,
                         },
                     )
                     .await
@@ -1057,6 +1062,7 @@ impl Connection {
                             tx,
                             &ServerMsg::Error {
                                 message: format!("{e:#}"),
+                                id: None,
                             },
                         )
                         .await
@@ -1074,6 +1080,7 @@ impl Connection {
                             tx,
                             &ServerMsg::Error {
                                 message: format!("{e:#}"),
+                                id: None,
                             },
                         )
                         .await
@@ -1099,22 +1106,25 @@ impl Connection {
                         tracing::info!(device = %self.device, %request, %option, "permission answered from the phone");
                         Ok(())
                     }
-                    Err(message) => send(tx, &ServerMsg::Error { message }).await,
+                    Err(message) => send(tx, &ServerMsg::Error { message, id: None }).await,
                 }
             }
             ClientMsg::Command {
                 session,
-                command: styr_core::Command::SendPrompt { text },
-            } => match self
-                .daemon
-                .send_prompt(&session, &text, self.device.as_str().into())
-            {
+                command: styr_core::Command::SendPrompt { text, id },
+            } => match self.daemon.send_prompt(
+                &session,
+                &text,
+                self.device.as_str().into(),
+                id.clone(),
+            ) {
                 Ok(crate::prompts::Delivery::Delivered) => {
                     send(
                         tx,
                         &ServerMsg::PromptDelivered {
                             session,
                             text: text.trim().to_owned(),
+                            id,
                         },
                     )
                     .await
@@ -1126,6 +1136,7 @@ impl Connection {
                             session,
                             text: text.trim().to_owned(),
                             position: position as u32,
+                            id,
                         },
                     )
                     .await
@@ -1135,6 +1146,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id,
                         },
                     )
                     .await
@@ -1156,6 +1168,7 @@ impl Connection {
                             tx,
                             &ServerMsg::Error {
                                 message: format!("unknown session {session}"),
+                                id: None,
                             },
                         )
                         .await
@@ -1173,6 +1186,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: "This session has no folder to look at.".into(),
+                            id: None,
                         },
                     )
                     .await;
@@ -1182,6 +1196,7 @@ impl Connection {
                         Ok(c) => changes_msg(session, c),
                         Err(e) => ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id: None,
                         },
                     }]
                 });
@@ -1210,7 +1225,7 @@ impl Connection {
                 push,
             } => {
                 let summary = self.daemon.summary(&session)?.filter(|s| s.shared);
-                let fail = |message: String| ServerMsg::Error { message };
+                let fail = |message: String| ServerMsg::Error { message, id: None };
                 let Some(cwd) = summary.as_ref().and_then(|s| s.cwd.clone()) else {
                     return send(tx, &fail("This session has no folder to commit in.".into()))
                         .await;
@@ -1248,6 +1263,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id: None,
                         },
                     )
                     .await
@@ -1263,6 +1279,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id: None,
                         },
                     )
                     .await
@@ -1278,6 +1295,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id: None,
                         },
                     )
                     .await
@@ -1293,6 +1311,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id: None,
                         },
                     )
                     .await
@@ -1308,6 +1327,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id: None,
                         },
                     )
                     .await
@@ -1323,6 +1343,7 @@ impl Connection {
                         tx,
                         &ServerMsg::Error {
                             message: format!("{e:#}"),
+                            id: None,
                         },
                     )
                     .await
@@ -1333,6 +1354,7 @@ impl Connection {
                     tx,
                     &ServerMsg::Error {
                         message: "commands from the phone arrive in a later version".into(),
+                        id: None,
                     },
                 )
                 .await

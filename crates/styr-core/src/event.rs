@@ -65,6 +65,10 @@ pub enum EventKind {
     UserMessage {
         text: String,
         origin: Origin,
+        /// The phone's id for a message it sent, so it can tell which of its
+        /// messages this is without comparing text (which agents may rewrap).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     AssistantMessage {
         message: MessageId,

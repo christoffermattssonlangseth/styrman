@@ -151,7 +151,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func queuedDecodes() throws {
         let m = try decode(ServerMsg.self, #"{"type":"prompt_queued","session":"S","text":"hi","position":2}"#)
-        guard case .promptQueued(let s, let t, let p) = m else { Issue.record("wrong"); return }
+        guard case .promptQueued(let s, let t, let p, _) = m else { Issue.record("wrong"); return }
         #expect((s, t, p) == ("S", "hi", 2))
     }
 
@@ -164,7 +164,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         t.apply([try decode(Event.self, event(1, #"{"type":"user_message","text":"next is codex","origin":{"from":"terminal"}}"#))])
         #expect(t.pending.isEmpty)
         let d = try decode(ServerMsg.self, #"{"type":"prompt_delivered","session":"S","text":"hi"}"#)
-        guard case .promptDelivered(let s, let x) = d else { Issue.record("wrong"); return }
+        guard case .promptDelivered(let s, let x, _) = d else { Issue.record("wrong"); return }
         #expect((s, x) == ("S", "hi"))
     }
 

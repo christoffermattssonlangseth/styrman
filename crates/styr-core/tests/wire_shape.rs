@@ -134,6 +134,7 @@ fn message_shapes() {
         &EventKind::UserMessage {
             text: "hi".into(),
             origin: Origin::Remote("iphone".into()),
+            prompt_id: None,
         },
         json!({"type": "user_message", "text": "hi", "origin": {"from": "remote", "device": "iphone"}}),
     );
