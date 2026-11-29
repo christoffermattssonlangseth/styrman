@@ -320,6 +320,7 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
                 crate::uploads::MAX_BYTES,
             )),
         )
+        .route("/v1/file/{session}/{file}", get(shown_file))
         .route(
             "/v1/permission/{session}/{request}",
             get(permission_get)
@@ -669,6 +670,34 @@ async fn upload(
             Json(serde_json::json!({"path": path})).into_response()
         }
         Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// A file an agent showed (`styr show`).
+async fn shown_file(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((session, file)): axum::extract::Path<(String, String)>,
+) -> Response {
+    if let Err(r) = authed(&st, &headers) {
+        return r;
+    }
+    match st
+        .daemon
+        .shown_file(&SessionId::from(session.as_str()), &file)
+    {
+        Ok((bytes, mime)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, mime),
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    "private, max-age=31536000, immutable",
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::NOT_FOUND, "no such file"),
     }
 }
 

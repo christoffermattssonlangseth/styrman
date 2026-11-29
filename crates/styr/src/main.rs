@@ -134,6 +134,19 @@ enum Cmd {
         #[arg(long, default_value_t = 600)]
         timeout: u64,
     },
+    /// Show files on the phone, in this agent session: figures, screenshots, PDFs.
+    /// Meant for agents, for something the user would want to see.
+    Show {
+        /// Image files (png, jpg, gif, webp, heic, tiff, svg) or PDFs.
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+        /// A line about what it shows.
+        #[arg(long, short = 'm')]
+        caption: Option<String>,
+        /// The session (an id from `styr status`), when not run inside one.
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Give Styrman the password of cmux's socket (if you set password mode yourself),
     /// so sessions started from the phone can open cmux tabs.
     CmuxPassword { password: String },
@@ -455,6 +468,35 @@ fn main() -> Result<()> {
                 }
                 Response::AskReply { .. } => println!("sent"),
                 other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Cmd::Show {
+            files,
+            caption,
+            session,
+        } => {
+            let launch_id = std::env::var("STYR_LAUNCH_ID")
+                .ok()
+                .filter(|s| !s.is_empty());
+            // Any session by its id (or a unique part), as `styr events` takes it.
+            let session = session
+                .map(|s| resolve_session(&s).map(|id| id.to_string()))
+                .transpose()?;
+            let n = files.len();
+            for (i, f) in files.into_iter().enumerate() {
+                let path = std::fs::canonicalize(&f)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", f.display()))?;
+                // The caption goes with the last file, under the whole set.
+                let caption = if i + 1 == n { caption.clone() } else { None };
+                match call(Request::ShowFile {
+                    launch_id: launch_id.clone(),
+                    session: session.clone(),
+                    path: path.clone(),
+                    caption,
+                })? {
+                    Response::Ok => println!("shown on the phone: {}", path.display()),
+                    other => bail!("unexpected response: {other:?}"),
+                }
             }
         }
         Cmd::CmuxPassword { password } => {

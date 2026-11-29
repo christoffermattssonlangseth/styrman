@@ -15,6 +15,7 @@ pub mod permissions;
 pub mod prompts;
 pub mod push;
 pub mod quick;
+pub mod shown;
 pub mod store;
 pub mod terminals;
 pub mod uploads;

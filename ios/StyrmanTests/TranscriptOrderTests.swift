@@ -80,6 +80,22 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.pending.isEmpty)
     }
 
+    /// A figure the agent showed (`styr show`) lands in the conversation, in order.
+    @Test func aShownFigureIsInTheConversation() throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.apply([
+            try event(1, ms: 1_000, #"{"type":"assistant_message","message":"m1","text":"Here's the UMAP.","mode":"final"}"#),
+            try event(2, ms: 1_100, source: "daemon", #"{"type":"file_shared","file":"ab12-umap.png","name":"umap.png","mime":"image/png","bytes":2048,"caption":"UMAP by state"}"#),
+            try event(3, ms: 1_200, source: "daemon", #"{"type":"file_shared","file":"cd34-report.pdf","name":"report.pdf","mime":"application/pdf","bytes":9}"#),
+        ])
+        guard case .file(_, let f) = t.items[1], case .file(_, let pdf) = t.items[2] else {
+            Issue.record("no files: \(t.items)"); return
+        }
+        #expect(f.isImage && f.caption == "UMAP by state" && f.file == "ab12-umap.png")
+        #expect(!pdf.isImage && pdf.caption == nil)
+        #expect(DaemonConnection.sharedFileCache(session: "S", file: "../x")?.lastPathComponent == "..x")
+    }
+
     /// A screen still showing the reply before a step (and an older `styr` reading
     /// Claude's status line as text) previews only what's new.
     @Test func aPreviewShowsOnlyWhatsNew() throws {

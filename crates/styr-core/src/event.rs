@@ -111,6 +111,18 @@ pub enum EventKind {
         level: Level,
         text: String,
     },
+    /// The agent showed you a file (`styr show`): a figure, a screenshot, a PDF.
+    /// styrd keeps a copy; the phone fetches it with `GET /v1/file/{session}/{file}`.
+    FileShared {
+        /// The copy's name in the session's folder.
+        file: String,
+        /// The original file name.
+        name: String,
+        mime: String,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
     /// A tool call left running in the background (a shell command, an agent)
     /// finished: Claude Code's `<task-notification>`.
     TaskEnded {
@@ -142,6 +154,7 @@ impl EventKind {
             Self::PermissionResolved { .. } => "permission_resolved",
             Self::TurnEnded { .. } => "turn_ended",
             Self::Notice { .. } => "notice",
+            Self::FileShared { .. } => "file_shared",
             Self::TaskEnded { .. } => "task_ended",
             Self::Error { .. } => "error",
         }

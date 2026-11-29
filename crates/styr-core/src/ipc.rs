@@ -150,6 +150,17 @@ pub enum Request {
         #[serde(default)]
         wait_secs: Option<u64>,
     },
+    /// Show a file on the phone, in the session `launch_id` (or `session`) belongs
+    /// to (`styr show`).
+    ShowFile {
+        #[serde(default)]
+        launch_id: Option<String>,
+        #[serde(default)]
+        session: Option<String>,
+        path: std::path::PathBuf,
+        #[serde(default)]
+        caption: Option<String>,
+    },
     /// Register with a push relay (`styr push relay <url>`).
     PushRelay {
         url: String,

@@ -550,6 +550,36 @@ final class DaemonConnection {
         return path
     }
 
+    /// A file an agent showed (`styr show`), from the cache or the Mac. Shown files
+    /// never change, so a copy kept once is good for good.
+    func sharedFile(session: String, file: String) async throws -> Data {
+        let cached = Self.sharedFileCache(session: session, file: file)
+        if let cached, let data = try? Data(contentsOf: cached) { return data }
+        guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
+        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        var req = URLRequest(url: base.appending(path: "v1/file").appending(path: session).appending(path: file))
+        req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 60
+        let (body, resp) = try await self.session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            throw QuickAnswer.Failure.status(status, status == 404 ? "The Mac no longer has this file." : "Couldn't load it (\(status)).")
+        }
+        if let cached {
+            try? FileManager.default.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? body.write(to: cached, options: .atomic)
+        }
+        return body
+    }
+
+    /// Where a shown file is kept on the phone (Caches: iOS may clear it; it's fetched again).
+    nonisolated static func sharedFileCache(session: String, file: String) -> URL? {
+        let safe = { (s: String) in s.filter { $0.isLetter || $0.isNumber || "._-".contains($0) } }
+        guard !safe(file).isEmpty,
+              let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        return dir.appending(path: "shown").appending(path: safe(session)).appending(path: safe(file))
+    }
+
     func sendPrompt(session: String, text: String) -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard state == .connected, !text.isEmpty else { return false }

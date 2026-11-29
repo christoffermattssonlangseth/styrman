@@ -253,6 +253,17 @@ enum PermissionOutcome: Hashable, Sendable {
     case selected(option: String, kind: OptionKind), cancelled, timedOut
 }
 
+/// A file an agent showed (`styr show`); its bytes come from `GET /v1/file/{session}/{file}`.
+struct SharedFile: Sendable, Hashable {
+    let file: String
+    let name: String
+    let mime: String
+    let bytes: Int64
+    let caption: String?
+
+    var isImage: Bool { mime.hasPrefix("image/") && mime != "image/svg+xml" }
+}
+
 enum EventKind: Sendable, Hashable {
     case sessionStarted(cwd: String?, model: String?, start: String)
     case sessionEnded(reason: String?)
@@ -269,6 +280,8 @@ enum EventKind: Sendable, Hashable {
     case notice(text: String, warning: Bool)
     /// A tool call left running in the background finished.
     case taskEnded(call: String, status: String, summary: String?)
+    /// The agent showed you a file (`styr show`).
+    case fileShared(SharedFile)
     case error(message: String, fatal: Bool)
     case unknown(type: String)
 }
@@ -277,6 +290,7 @@ extension EventKind: Decodable {
     private enum K: String, CodingKey {
         case type, cwd, model, start, reason, shared, text, origin, from, message, mode, entries
         case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary
+        case file, name, mime, bytes, caption
         case expiresAtMs = "expires_at_ms", lastMessage = "last_message"
     }
 
@@ -342,6 +356,11 @@ extension EventKind: Decodable {
         case "task_ended":
             self = .taskEnded(call: try c.decode(String.self, forKey: .call), status: s(.status) ?? "completed",
                               summary: s(.summary))
+        case "file_shared":
+            self = .fileShared(SharedFile(file: try c.decode(String.self, forKey: .file),
+                                          name: s(.name) ?? "file", mime: s(.mime) ?? "",
+                                          bytes: (try? c.decode(Int64.self, forKey: .bytes)) ?? 0,
+                                          caption: s(.caption)))
         case "error":
             self = .error(message: try c.decode(String.self, forKey: .message), fatal: (try? c.decode(Bool.self, forKey: .fatal)) ?? false)
         default:

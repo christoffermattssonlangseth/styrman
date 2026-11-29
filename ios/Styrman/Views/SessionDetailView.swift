@@ -523,6 +523,8 @@ struct TimelineRow: View {
                          thread: exchanges)
         case .notice(let id, let text, _) where PeerNote(text) != nil:
             PeerCard(note: PeerNote(text)!, asker: agent, sessionId: sessionId, waiting: openAsks.contains(id))
+        case .file(_, let f):
+            SharedFileRow(file: f, sessionId: sessionId)
         case .notice(_, let text, let warning):
             // Another agent's reply quoted here is Markdown: bold as bold, not `**`.
             Label { Text(ReplyText.inline(text)) } icon: { Image(systemName: warning ? "exclamationmark.triangle" : "bell") }

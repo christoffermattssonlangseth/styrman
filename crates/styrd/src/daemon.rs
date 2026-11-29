@@ -599,6 +599,7 @@ impl Daemon {
             g.store.delete_session(id)?
         };
         self.prompts.clear(id);
+        self.forget_shown(id);
         let _ = self.bus.send(BusMsg::SessionChanged(id.clone()));
         Ok(existed)
     }
@@ -1461,6 +1462,25 @@ impl Daemon {
                             timed_out: true,
                         },
                     })
+            }
+            Request::ShowFile {
+                launch_id,
+                session,
+                path,
+                caption,
+            } => {
+                let target = match (session, launch_id) {
+                    (Some(id), _) => Ok(SessionId::from(id.as_str())),
+                    (None, Some(l)) => self.session_of_launch(&l).map(|s| s.id).ok_or_else(|| {
+                        anyhow::anyhow!("this terminal's session isn't shared with the phone; type /styr in it first")
+                    }),
+                    (None, None) => Err(anyhow::anyhow!(
+                        "run this from an agent session started through Styrman, or pass --session <id> (see `styr status`)"
+                    )),
+                };
+                target
+                    .and_then(|id| self.show_file(&id, &path, caption))
+                    .map(|_| Response::Ok)
             }
             Request::PushRelay { url } => match self.data_dir() {
                 Some(dir) => match crate::push::register_relay(&dir, &url).await {

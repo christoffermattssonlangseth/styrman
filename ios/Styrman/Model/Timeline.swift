@@ -71,11 +71,12 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
     case permission(id: String, PermissionItem)
     case plan(id: String, [PlanEntry])
     case notice(id: String, text: String, warning: Bool)
+    case file(id: String, SharedFile)
 
     var id: String {
         switch self {
         case .divider(let id, _, _), .user(let id, _, _, _), .assistant(let id, _, _), .tool(let id, _),
-             .permission(let id, _), .plan(let id, _), .notice(let id, _, _): id
+             .permission(let id, _), .plan(let id, _), .notice(let id, _, _), .file(let id, _): id
         }
     }
 }
@@ -431,6 +432,8 @@ final class SessionTimeline {
             }
         case .notice(let text, let warning):
             append(.notice(id: key, text: text, warning: warning))
+        case .fileShared(let f):
+            append(.file(id: key, f))
         case .error(let message, _):
             append(.notice(id: key, text: message, warning: true))
         case .turnStarted, .turnEnded, .reasoning, .unknown, .taskEnded:

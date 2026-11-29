@@ -43,6 +43,11 @@ const PLUGIN_FILES: &[(&str, &str, bool)] = &[
         include_str!("../../../plugins/claude/styrman/skills/peers/SKILL.md"),
         false,
     ),
+    (
+        "claude/styrman/skills/show/SKILL.md",
+        include_str!("../../../plugins/claude/styrman/skills/show/SKILL.md"),
+        false,
+    ),
 ];
 const ALIAS_LINE: &str = "alias claude='styr claude'";
 
@@ -71,6 +76,11 @@ const AGY_PLUGIN_FILES: &[(&str, &str, bool)] = &[
     (
         "skills/peers/SKILL.md",
         include_str!("../../../plugins/agy/styrman/skills/peers/SKILL.md"),
+        false,
+    ),
+    (
+        "skills/show/SKILL.md",
+        include_str!("../../../plugins/agy/styrman/skills/show/SKILL.md"),
         false,
     ),
     (
@@ -521,16 +531,20 @@ pub fn setup(yes: bool) -> Result<()> {
             ),
         }
         if crate::codex_hooks::peers_allowed() {
-            line(Mark::Ok, "Codex asks", "`styr ask` can reach other agents");
+            line(
+                Mark::Ok,
+                "Codex asks",
+                "`styr ask` and `styr show` can reach Styrman",
+            );
         } else if ask(
-            "Let Codex ask your other agents (`styr ask`)? Its sandbox blocks Styrman's socket; this adds two rules to ~/.codex/rules/default.rules so that only `styr ask` and `styr peers` run outside it.",
+            "Let Codex ask your other agents and show you figures (`styr ask`, `styr show`)? Its sandbox blocks Styrman's socket; this adds rules to ~/.codex/rules/default.rules so that only `styr ask`, `styr peers` and `styr show` run outside it.",
             yes,
         ) {
             match crate::codex_hooks::allow_peers() {
                 Ok(()) => line(
                     Mark::Ok,
                     "Codex asks",
-                    "allowed; new Codex sessions can use `styr ask`",
+                    "allowed; new Codex sessions can use `styr ask` and `styr show`",
                 ),
                 Err(e) => line(Mark::Warn, "Codex asks", format!("{e:#}")),
             }
@@ -538,7 +552,7 @@ pub fn setup(yes: bool) -> Result<()> {
             line(
                 Mark::Warn,
                 "Codex asks",
-                "Codex's sandbox blocks `styr ask`; run `styr setup` again to allow it",
+                "Codex's sandbox blocks `styr ask` and `styr show`; run `styr setup` again to allow them",
             );
         }
     }
@@ -816,7 +830,7 @@ pub fn doctor(live: bool) -> Result<bool> {
             line(
                 Mark::Warn,
                 "Codex asks",
-                "Codex's sandbox blocks `styr ask`: run `styr setup` to allow it",
+                "Codex's sandbox blocks `styr ask` and `styr show`: run `styr setup` to allow them",
             );
         }
     }

@@ -27,9 +27,15 @@ const TIMEOUT_SECS: u64 = 30;
 const SHIM: &str = include_str!("../../../plugins/agy/styrman/bin/styr-hook");
 /// How to talk to other shared agents (`styr ask`), as a Codex skill.
 const PEERS_SKILL: &str = include_str!("../../../plugins/codex/styrman-peers.SKILL.md");
+/// How to show the user a figure on the phone (`styr show`).
+const SHOW_SKILL: &str = include_str!("../../../plugins/codex/styrman-show.SKILL.md");
 
 fn peers_skill_path() -> Option<PathBuf> {
     Some(codex_home()?.join("skills/styrman-peers/SKILL.md"))
+}
+
+fn show_skill_path() -> Option<PathBuf> {
+    Some(codex_home()?.join("skills/styrman-show/SKILL.md"))
 }
 const MARKER: &str = "/.styrman/codex/styr-hook";
 
@@ -94,7 +100,9 @@ pub fn installed() -> bool {
         return false;
     };
     let skill_ok = peers_skill_path()
-        .is_some_and(|p| std::fs::read_to_string(p).is_ok_and(|s| s == PEERS_SKILL));
+        .is_some_and(|p| std::fs::read_to_string(p).is_ok_and(|s| s == PEERS_SKILL))
+        && show_skill_path()
+            .is_some_and(|p| std::fs::read_to_string(p).is_ok_and(|s| s == SHOW_SKILL));
     shim_ok && skill_ok && merged(Some(doc.clone()), &shim.to_string_lossy()) == doc
 }
 
@@ -132,10 +140,11 @@ fn snake(ev: &str) -> String {
 
 /// Codex runs commands in its sandbox, which can't reach Styrman's socket; with
 /// `approval_policy = "never"` it can't ask to leave it either. These rules let only
-/// `styr ask` and `styr peers` run outside it (the user agrees first).
-pub const PEER_RULES: [&str; 2] = [
+/// `styr ask`, `styr peers` and `styr show` run outside it (the user agrees first).
+pub const PEER_RULES: [&str; 3] = [
     r#"prefix_rule(pattern=["styr", "ask"], decision="allow")"#,
     r#"prefix_rule(pattern=["styr", "peers"], decision="allow")"#,
+    r#"prefix_rule(pattern=["styr", "show"], decision="allow")"#,
 ];
 
 /// The rules missing from `rules` (a `.rules` file's text), ignoring spacing.
@@ -162,7 +171,7 @@ fn rules_text() -> String {
         .join("\n")
 }
 
-/// Whether Codex may run `styr ask` and `styr peers` outside its sandbox.
+/// Whether Codex may run `styr ask`, `styr peers` and `styr show` outside its sandbox.
 pub fn peers_allowed() -> bool {
     missing_rules(&rules_text()).is_empty()
 }
@@ -212,9 +221,14 @@ pub fn install() -> Result<bool> {
     let tmp = path.with_extension("json.styrman-tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&doc)? + "\n")?;
     std::fs::rename(&tmp, &path)?;
-    if let Some(skill) = peers_skill_path() {
-        std::fs::create_dir_all(skill.parent().expect("parent"))?;
-        std::fs::write(&skill, PEERS_SKILL)?;
+    for (path, text) in [
+        (peers_skill_path(), PEERS_SKILL),
+        (show_skill_path(), SHOW_SKILL),
+    ] {
+        if let Some(skill) = path {
+            std::fs::create_dir_all(skill.parent().expect("parent"))?;
+            std::fs::write(&skill, text)?;
+        }
     }
     Ok(true)
 }
@@ -230,7 +244,7 @@ mod tests {
         let mine = r#"prefix_rule(pattern=["cmux", "read-screen"], decision="allow")"#;
         assert_eq!(missing_rules(mine), PEER_RULES.to_vec());
         let spaced = r#"prefix_rule(pattern=["styr","ask"], decision="allow")"#;
-        assert_eq!(missing_rules(spaced), vec![PEER_RULES[1]]);
+        assert_eq!(missing_rules(spaced), vec![PEER_RULES[1], PEER_RULES[2]]);
         assert!(missing_rules(&PEER_RULES.join("\n")).is_empty());
     }
 
