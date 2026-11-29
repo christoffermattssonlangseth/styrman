@@ -65,7 +65,11 @@ impl Broker {
         let kind = p
             .options
             .iter()
-            .find(|o| o.id == option)
+            .find(|o| {
+                o.id == option
+                    || (o.id == styr_core::event::ANSWER_OPTION
+                        && styr_core::event::answers_of(option).is_some())
+            })
             .map(|o| o.kind)
             .ok_or_else(|| ResolveError::BadOption(option.to_owned()))?;
         let p = map.remove(request).expect("present");

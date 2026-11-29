@@ -231,6 +231,19 @@ impl Daemon {
         if let Some(v) = &hook.agent_version {
             self.saw_agent_version(hook.agent, v);
         }
+        // The agent moving on closes any dialog of its own it showed in the terminal
+        // (a Notification hook comes *while* it shows, so not that one).
+        if matches!(
+            hook.event.as_str(),
+            "PreToolUse"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+                | "Stop"
+                | "UserPromptSubmit"
+                | "SessionEnd"
+        ) {
+            self.terminals.dialog_closed(&view.id);
+        }
         let plan = adapter.on_hook(hook, &view)?;
         tracing::debug!(session = %view.id, event = %hook.event, shared = view.shared, n = plan.events.len(), "hook");
         let update = plan
@@ -374,9 +387,15 @@ impl Daemon {
         }
         if let (true, Some((request, options, timeout))) = (shared_now, wait) {
             // Only shared sessions ever wait for the phone; others pass straight through.
+            let session = view.id.clone();
             let outcome = self
                 .wait_for_permission(view.id.clone(), native, request, options, timeout)
                 .await;
+            if outcome == PermissionOutcome::TimedOut {
+                // Unanswered: the agent now asks in its terminal. Typing a phone
+                // message there would answer that instead.
+                self.terminals.dialog_shown(&session);
+            }
             return Ok(HookDecision::Permission(outcome));
         }
         Ok(HookDecision::PassThrough)

@@ -392,7 +392,13 @@ struct SessionDetailView: View {
             } else if let summary {
                 HelperLinks(summary: summary)
                 if let p = openPermission(timeline) {
-                    PermissionCard(item: p, title: displayTitle(p.tool, cwd: summary.cwd), sessionId: sessionId, cwd: summary.cwd, pinned: true)
+                    Group {
+                        if p.isQuestion {
+                            QuestionCard(item: p, sessionId: sessionId, pinned: true)
+                        } else {
+                            PermissionCard(item: p, title: displayTitle(p.tool, cwd: summary.cwd), sessionId: sessionId, cwd: summary.cwd, pinned: true)
+                        }
+                    }
                         // A new request is a new card: "sending" mustn't carry over.
                         .id(p.request)
                         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
@@ -510,6 +516,8 @@ struct TimelineRow: View {
             // Runs of tool calls sit close together (the list's spacing is 12).
             ToolCallRow(item: tool, title: displayTitle(tool.tool, cwd: cwd))
                 .padding(.vertical, -4)
+        case .permission(_, let p) where p.isQuestion && !p.isOpen:
+            QuestionCard(item: p, sessionId: sessionId)
         case .permission(_, let p) where p.isOpen:
             // The card itself is pinned above the message box.
             Label("Waiting for your answer below", systemImage: "hand.raised.fill")

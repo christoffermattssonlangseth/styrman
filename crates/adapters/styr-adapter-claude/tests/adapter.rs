@@ -377,3 +377,50 @@ fn a_long_paste_shows_as_what_was_pasted() {
     let plain = "write <pasted_content id=\"x\"> tags for me";
     assert_eq!(unwrap_pastes(plain), plain);
 }
+
+/// Claude's multiple-choice question arrives as a permission request: the phone
+/// gets to answer it (not allow or deny it), and the answer goes into the tool's
+/// input, where AskUserQuestion reads `answers`.
+#[test]
+fn a_question_is_answered_not_approved() {
+    let a = ClaudeAdapter::default();
+    let input = json!({"questions": [{"question": "Which next?", "header": "Next", "multiSelect": false,
+        "options": [{"label": "Write-up", "description": "a page"}, {"label": "New test", "description": "run"}]}]});
+    let h = RawHook {
+        agent: AgentKind::Claude,
+        event: "PermissionRequest".into(),
+        payload: json!({"session_id": "q1", "hook_event_name": "PermissionRequest",
+            "tool_name": "AskUserQuestion", "tool_input": input}),
+        launched_by_styr: true,
+        agent_pid: None,
+        launch_id: None,
+        agent_version: None,
+    };
+    let plan = a.on_hook(&h, &view(&h, true, &[])).unwrap();
+    let options = plan
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EventKind::PermissionRequested { options, .. } => Some(options.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].id, ANSWER_OPTION);
+
+    let picked = r#"answer:{"Which next?":"New test"}"#;
+    let out = a
+        .render_reply(
+            &h,
+            &HookDecision::Permission(PermissionOutcome::Selected {
+                option: picked.into(),
+                kind: OptionKind::AllowOnce,
+            }),
+        )
+        .unwrap();
+    let d = &out["hookSpecificOutput"]["decision"];
+    assert_eq!(d["behavior"], "allow");
+    assert_eq!(d["updatedInput"]["answers"]["Which next?"], "New test");
+    assert_eq!(d["updatedInput"]["questions"], input["questions"]);
+    assert!(answers_of("answer:{}").is_none() && answers_of("allow").is_none());
+}

@@ -192,6 +192,15 @@ pub const OPT_ALWAYS: &str = "always";
 pub const OPT_DENY: &str = "deny";
 
 fn permission_options(payload: &Value) -> Vec<PermissionOption> {
+    // A question to the user, not a command to approve: the phone shows the
+    // questions (from the tool's input) and answers with what was picked.
+    if payload.get("tool_name").and_then(Value::as_str) == Some("AskUserQuestion") {
+        return vec![PermissionOption {
+            id: styr_core::event::ANSWER_OPTION.into(),
+            kind: OptionKind::AllowOnce,
+            label: "Answer".into(),
+        }];
+    }
     let mut opts = vec![PermissionOption {
         id: OPT_ALLOW.into(),
         kind: OptionKind::AllowOnce,
@@ -438,6 +447,22 @@ impl AgentAdapter for ClaudeAdapter {
                 Some(json!({"decision": "block", "reason": message}))
             }
             ("PermissionRequest", HookDecision::Permission(outcome)) => match outcome {
+                // Answers to a question: the tool reads them from its input.
+                PermissionOutcome::Selected { option, .. }
+                    if let Some(answers) = styr_core::event::answers_of(option) =>
+                {
+                    let mut input = hook
+                        .payload
+                        .get("tool_input")
+                        .cloned()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    input["answers"] = Value::Object(answers);
+                    Some(json!({"hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "allow", "updatedInput": input}
+                    }}))
+                }
                 PermissionOutcome::Selected { kind, .. } if kind.is_allow() => {
                     let mut d = json!({"behavior": "allow"});
                     if *kind == OptionKind::AllowAlways

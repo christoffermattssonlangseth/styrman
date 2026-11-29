@@ -80,6 +80,17 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.pending.isEmpty)
     }
 
+    /// Claude's question, as Claude sends it, and the answer the phone sends back.
+    @Test func aQuestionIsReadAndAnswered() throws {
+        let input = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"questions":[{"question":"Which next?","header":"Next","multiSelect":false,"options":[{"label":"Write-up","description":"a page"},{"label":"New test"}]},{"question":"Also?","multiSelect":true,"options":[{"label":"A"},{"label":"B"}]}]}"#.utf8))
+        let qs = AgentQuestion.all(in: input)
+        #expect(qs.count == 2 && qs[0].options.map(\.label) == ["Write-up", "New test"] && qs[1].multiSelect)
+        let opt = try #require(AgentQuestion.option(["Which next?": "New test", "Also?": "A, B"]))
+        #expect(opt.hasPrefix("answer:{"))
+        #expect(AgentQuestion.answers(in: opt) == ["Which next?": "New test", "Also?": "A, B"])
+        #expect(AgentQuestion.option([:]) == nil)
+    }
+
     /// A long back-and-forth between agents reads as rounds: a pause of more than
     /// 20 minutes starts a new one, and each says how it ended.
     @Test func agentExchangesFallIntoRounds() {

@@ -269,6 +269,19 @@ pub enum OptionKind {
     RejectAlways,
 }
 
+/// The option a question (Claude's AskUserQuestion) offers: the phone answers it
+/// with `answer:` followed by a JSON object of question → chosen label(s).
+pub const ANSWER_OPTION: &str = "answer";
+
+/// The answers in an `answer:{…}` option, if it is one.
+pub fn answers_of(option: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let json = option.strip_prefix(ANSWER_OPTION)?.strip_prefix(':')?;
+    match serde_json::from_str(json).ok()? {
+        serde_json::Value::Object(m) if !m.is_empty() => Some(m),
+        _ => None,
+    }
+}
+
 impl OptionKind {
     pub fn is_allow(self) -> bool {
         matches!(self, Self::AllowOnce | Self::AllowAlways)

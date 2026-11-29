@@ -435,6 +435,24 @@ pub fn notification_for(
             collapse_id: Some(format!("share-{session}")),
             request: None,
         }),
+        // Claude's multiple-choice question: no Allow / Deny on it; it opens the
+        // session, where the question card is.
+        EventKind::PermissionRequested { tool, .. } if tool.name == "AskUserQuestion" => {
+            let q = tool.input["questions"][0]["question"]
+                .as_str()
+                .map(|q| q.chars().take(160).collect::<String>());
+            Some(Notification {
+                title,
+                body: match q {
+                    Some(q) if details => format!("Asks you: {q}"),
+                    _ => "Asks you a question".into(),
+                },
+                session: Some(session.clone()),
+                category: Some("QUESTION"),
+                collapse_id: Some(format!("perm-{session}")),
+                request: None,
+            })
+        }
         EventKind::PermissionRequested { tool, request, .. } => Some(Notification {
             title,
             body: if details {
@@ -492,7 +510,7 @@ pub fn notification_for(
 pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
     match category {
         None => true,
-        Some("PERMISSION" | "TURN_FAILED") => d.notify,
+        Some("PERMISSION" | "QUESTION" | "TURN_FAILED") => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
 }
@@ -677,6 +695,30 @@ mod tests {
             reason,
             last_message: Some("Fixed the flaky test.\nDetails…".into()),
         }
+    }
+
+    #[test]
+    fn a_question_says_what_it_asks_and_has_no_allow_button() {
+        let s = SessionId::from("S");
+        let mut t = tool();
+        t.name = "AskUserQuestion".into();
+        t.input = serde_json::json!({"questions": [{"question": "Which next?", "options": []}]});
+        let ev = EventKind::PermissionRequested {
+            request: "r".into(),
+            call: None,
+            tool: t,
+            reason: None,
+            options: vec![],
+            expires_at_ms: None,
+        };
+        let n = notification_for(&ev, &s, "Claude", "reCORD", true, None).unwrap();
+        assert_eq!(
+            (n.body.as_str(), n.category),
+            ("Asks you: Which next?", Some("QUESTION"))
+        );
+        assert!(n.request.is_none(), "nothing to Allow / Deny");
+        let quiet = notification_for(&ev, &s, "Claude", "reCORD", false, None).unwrap();
+        assert_eq!(quiet.body, "Asks you a question");
     }
 
     #[test]

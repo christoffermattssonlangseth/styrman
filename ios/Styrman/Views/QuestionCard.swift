@@ -1,0 +1,236 @@
+// Claude's multiple-choice question (its AskUserQuestion tool), answered from the
+// phone: the questions and their options, as Claude shows them in the terminal.
+// The answer goes back as `answer:{question: label}`; styrd hands it to Claude as
+// the tool's `answers`.
+
+import SwiftUI
+
+struct AgentQuestion: Hashable {
+    struct Option: Hashable {
+        let label: String
+        let description: String?
+    }
+    let question: String
+    let header: String?
+    let multiSelect: Bool
+    let options: [Option]
+
+    /// The questions in an AskUserQuestion call's input.
+    static func all(in input: JSONValue) -> [AgentQuestion] {
+        guard case .array(let qs)? = input["questions"] else { return [] }
+        return qs.compactMap { q in
+            guard let text = q["question"]?.string, !text.isEmpty else { return nil }
+            var options: [Option] = []
+            if case .array(let os)? = q["options"] {
+                options = os.compactMap { o in
+                    o["label"]?.string.map { Option(label: $0, description: o["description"]?.string) }
+                }
+            }
+            let multi: Bool = if case .bool(let b)? = q["multiSelect"] { b } else { false }
+            return AgentQuestion(question: text, header: q["header"]?.string, multiSelect: multi, options: options)
+        }
+    }
+
+    /// The option the phone sends: `answer:` and a JSON object, question → answer
+    /// (several picks joined with ", ", as Claude's own dialog does).
+    static func option(_ answers: [String: String]) -> String? {
+        guard !answers.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: answers, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        return "answer:" + json
+    }
+
+    /// The answers in a sent option, for showing what was picked.
+    static func answers(in option: String) -> [String: String]? {
+        guard option.hasPrefix("answer:"),
+              let data = option.dropFirst("answer:".count).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return obj.compactMapValues { $0 as? String }
+    }
+}
+
+extension PermissionItem {
+    var isQuestion: Bool { tool.name == "AskUserQuestion" && options.contains { $0.id == "answer" } }
+}
+
+struct QuestionCard: View {
+    @Environment(DaemonConnection.self) private var connection
+    let item: PermissionItem
+    let sessionId: String
+    var pinned = false
+
+    /// Picked option indexes, per question.
+    @State private var picked: [Int: Set<Int>] = [:]
+    /// "Other" answers typed in, per question.
+    @State private var other: [Int: String] = [:]
+    @State private var sending = false
+
+    private var questions: [AgentQuestion] { AgentQuestion.all(in: item.tool.input) }
+
+    private var canAnswer: Bool {
+        connection.state == .connected && connection.timeline(for: sessionId).isLive
+    }
+
+    /// One question with one choice goes as soon as it's tapped, as in the terminal.
+    private var oneTap: Bool { questions.count == 1 && !questions[0].multiSelect }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.bubble.fill").font(.caption).foregroundStyle(Theme.attention)
+                Text(item.isOpen ? "Claude asks" : "Question")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
+                Spacer()
+                if pinned && item.isOpen {
+                    Text("or answer in the terminal").font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            if item.isOpen {
+                // As tall as it needs; pinned above the message box, it scrolls past 420.
+                ViewThatFits(in: .vertical) {
+                    allQuestions
+                    ScrollView { allQuestions }.frame(maxHeight: 420)
+                }
+                .frame(maxHeight: pinned ? 420 : nil)
+                if !canAnswer {
+                    Text(connection.state == .connected ? "Checking whether this question is still open…" : "Reconnect to answer from this phone.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if !oneTap {
+                    Button(action: send) {
+                        HStack {
+                            if sending { ProgressView().controlSize(.small) }
+                            Text("Send answers").font(.callout.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                    .disabled(sending || answers.count < questions.count)
+                }
+            } else {
+                answered
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(item.isOpen ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline))
+        .overlay(alignment: .leading) {
+            if item.isOpen {
+                UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, style: .continuous)
+                    .fill(Theme.attention).frame(width: 3)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .sensoryFeedback(.impact(weight: .medium), trigger: sending) { _, new in new }
+    }
+
+    private var allQuestions: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(Array(questions.enumerated()), id: \.offset) { i, q in question(i, q) }
+        }
+    }
+
+    private func question(_ i: Int, _ q: AgentQuestion) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let h = q.header, !h.isEmpty {
+                Text(h.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            Text(q.question).font(.callout).foregroundStyle(Theme.textPrimary).textSelection(.enabled)
+            if q.multiSelect { Text("Pick any").font(.caption).foregroundStyle(.secondary) }
+            ForEach(Array(q.options.enumerated()), id: \.offset) { j, o in
+                let on = picked[i, default: []].contains(j)
+                Button {
+                    toggle(i, j, multi: q.multiSelect)
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: q.multiSelect ? (on ? "checkmark.square.fill" : "square")
+                                                        : (on ? "largecircle.fill.circle" : "circle"))
+                            .font(.callout).foregroundStyle(on ? Theme.accent : .secondary)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(o.label).font(.callout.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+                            if let d = o.description, !d.isEmpty {
+                                Text(d).font(.footnote).foregroundStyle(Theme.textSecondary)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if sending && on && oneTap { ProgressView().controlSize(.small) }
+                    }
+                    .multilineTextAlignment(.leading)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .background(on ? Theme.accent.opacity(0.12) : Theme.bubble,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canAnswer || sending)
+            }
+            TextField("Something else…", text: Binding(get: { other[i] ?? "" }, set: { other[i] = $0 }), axis: .vertical)
+                .font(.callout)
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .disabled(!canAnswer || sending)
+                .submitLabel(.send)
+                .onSubmit { if oneTap, !(other[i] ?? "").isEmpty { send() } }
+        }
+    }
+
+    private func toggle(_ i: Int, _ j: Int, multi: Bool) {
+        if multi {
+            picked[i, default: []].formSymmetricDifference([j])
+        } else {
+            picked[i] = [j]
+            other[i] = nil
+            if oneTap { send() }
+        }
+    }
+
+    /// Question → answer, for the questions answered so far.
+    private var answers: [String: String] {
+        var out: [String: String] = [:]
+        for (i, q) in questions.enumerated() {
+            var parts = picked[i, default: []].sorted().compactMap { q.options.indices.contains($0) ? q.options[$0].label : nil }
+            let typed = (other[i] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !typed.isEmpty { parts = q.multiSelect ? parts + [typed] : [typed] }
+            if !parts.isEmpty { out[q.question] = parts.joined(separator: ", ") }
+        }
+        return out
+    }
+
+    private func send() {
+        guard let option = AgentQuestion.option(answers), !sending else { return }
+        if connection.resolvePermission(session: sessionId, request: item.request, option: option,
+                                        failed: { sending = false }) {
+            sending = true
+            Task {
+                try? await Task.sleep(for: .seconds(10))
+                let open = connection.timeline(for: sessionId).openPermissions.contains { $0.request == item.request }
+                if open { sending = false }
+            }
+        }
+    }
+
+    @ViewBuilder private var answered: some View {
+        if case .selected(let option, _)? = item.resolution?.outcome,
+           let given = AgentQuestion.answers(in: option), !given.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(questions.filter { given[$0.question] != nil }, id: \.self) { q in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(q.question).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                        Label(given[q.question] ?? "", systemImage: "checkmark")
+                            .font(.callout.weight(.medium)).foregroundStyle(Theme.textPrimary)
+                    }
+                }
+                Text("Answered on the phone").font(.caption).foregroundStyle(.tertiary)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                if let q = questions.first { Text(q.question).font(.footnote).foregroundStyle(.secondary).lineLimit(3) }
+                if let text = item.resolutionText {
+                    Text(text == "Not answered from the phone in time" ? "Not answered on the phone in time: Claude asks in the terminal" : text)
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}

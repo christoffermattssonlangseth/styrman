@@ -90,6 +90,9 @@ struct Inner {
     queue: HashMap<SessionId, VecDeque<QueuedPrompt>>,
     /// Typed into the terminal, not yet reported back by the agent.
     typed: HashMap<SessionId, VecDeque<QueuedPrompt>>,
+    /// Sessions showing the agent's own dialog in the terminal (a permission or
+    /// question the phone didn't answer in time): nothing is typed until it's closed.
+    dialog: std::collections::HashSet<SessionId>,
     /// Menu selections not yet handed to the wrapper, per launch, with the request
     /// (on-screen menu) they answer: dropped if that menu is no longer on screen.
     selects: HashMap<String, (RequestId, usize)>,
@@ -351,8 +354,21 @@ impl Terminals {
 
     /// Hand the next queued prompt to the session's wrapper if one is attached and
     /// no permission menu is on screen.
+    /// The agent showed its own dialog in `session`'s terminal.
+    pub fn dialog_shown(&self, session: &SessionId) {
+        self.lock().dialog.insert(session.clone());
+    }
+
+    /// The agent moved on (its next hook came): the dialog is gone.
+    pub fn dialog_closed(&self, session: &SessionId) {
+        self.lock().dialog.remove(session);
+    }
+
     pub fn try_deliver(&self, session: &SessionId) -> bool {
         let mut g = self.lock();
+        if g.dialog.contains(session) {
+            return false;
+        }
         let Some(launch) = g.launch_of.get(session).cloned() else {
             return false;
         };
@@ -841,6 +857,19 @@ mod tests {
         let _rx = t.attach("L");
         assert!(t.try_deliver(&s));
         assert_eq!(t.claim_typed(&s, "ok, and also this"), None);
+    }
+
+    #[test]
+    fn nothing_is_typed_into_the_agents_own_dialog() {
+        let t = Terminals::default();
+        let s = SessionId::from("S");
+        t.link(&s, "L");
+        let _rx = t.attach("L");
+        t.dialog_shown(&s);
+        t.enqueue(&s, p("Sorry just go"));
+        assert!(!t.try_deliver(&s), "the dialog would take it as its answer");
+        t.dialog_closed(&s);
+        assert!(t.try_deliver(&s));
     }
 
     #[test]
