@@ -176,10 +176,12 @@ struct SessionListView: View {
             .plainRow(top: 16, bottom: 6)
             if !shut {
                 let lines = SessionLine.lines(items, open: openHelpers)
+                // Each session, with its helpers, is a card of its own.
                 ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
-                    let first = i == 0, last = i == lines.count - 1
+                    let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
+                    let gap: CGFloat = first && i > 0 ? 8 : 0
                     switch line {
-                    case .session(let s, let parent): row(s, under: parent, first: first, last: last)
+                    case .session(let s, let parent): row(s, under: parent, first: first, last: last, gap: gap)
                     case .more(let parent, let hidden): moreRow(parent, hidden, last: last)
                     case .less(let parent): lessRow(parent, last: last)
                     }
@@ -229,11 +231,11 @@ struct SessionListView: View {
     }
 
     /// One line a session, the section's rows sharing one rounded block.
-    private func row(_ s: SessionSummary, under parent: SessionSummary?, first: Bool, last: Bool) -> some View {
+    private func row(_ s: SessionSummary, under parent: SessionSummary?, first: Bool, last: Bool, gap: CGFloat) -> some View {
         let timeline = connection.timeline(for: s.id)
         let asker = s.helperOf.flatMap { connection.session($0) }
         return VStack(alignment: .leading, spacing: 0) {
-            if !first { Divider().padding(.leading, parent == nil ? 44 : 62) }
+            if !first { Divider().padding(.leading, 62) }
             Button { path.append(s.id) } label: {
                 // The repo shows unless the parent right above already says it.
                 SessionCard(session: s, helping: parent != nil,
@@ -248,7 +250,8 @@ struct SessionListView: View {
                     .padding(.horizontal, 12).padding(.bottom, 10)
             }
         }
-        .rowBlock(first: first, last: last)
+        .padding(.top, gap)
+        .rowBlock(first: first, last: last, gap: gap)
         .swipeActions(edge: .trailing) {
             Button(s.status == .done ? "Remove" : "Stop sharing", role: .destructive) {
                 connection.stopSharing(s.id)
@@ -391,7 +394,8 @@ private struct SectionTitle: View {
 
 extension View {
     /// A row of a section's shared rounded block.
-    func rowBlock(first: Bool, last: Bool) -> some View {
+    /// `gap`: clear space above the block, between one card and the next.
+    func rowBlock(first: Bool, last: Bool, gap: CGFloat = 0) -> some View {
         listRowSeparator(.hidden)
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
             .listRowBackground(
@@ -400,6 +404,7 @@ extension View {
                                        style: .continuous)
                     .fill(Theme.surface)
                     .padding(.horizontal, 16)
+                    .padding(.top, gap)
             )
     }
 }
@@ -424,6 +429,12 @@ enum SessionLine: Identifiable, Equatable {
     static let helpersShown = 2
 
     static func == (a: SessionLine, b: SessionLine) -> Bool { a.id == b.id }
+
+    /// A session that isn't drawn under another: it begins a card.
+    var startsCard: Bool {
+        if case .session(_, nil) = self { return true }
+        return false
+    }
 
     static func lines(_ items: [SessionSummary], open: Set<String>) -> [SessionLine] {
         let ids = Set(items.map(\.id))
@@ -518,7 +529,7 @@ struct SessionCard: View {
             trailing
         }
         .padding(.horizontal, 12)
-        .frame(minHeight: 46)
+        .frame(minHeight: 50)
         .contentShape(Rectangle())
         .animation(.easeOut(duration: 0.25), value: session.status)
         .accessibilityElement(children: .combine)
