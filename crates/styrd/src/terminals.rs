@@ -598,12 +598,17 @@ impl Daemon {
                 SessionStatus::Waiting | SessionStatus::Working | SessionStatus::Error
             ))
         );
-        // A session started from the phone: Claude and agy announce themselves once
-        // they're up (after any "trust this folder?" question), so their first message
-        // waits for that. Codex only creates its session with the first message; its
-        // wrapper waits for Codex's input box instead.
+        // A session started from the phone: Claude announces itself once it's up
+        // (after any "trust this folder?" question), so its first message waits for
+        // that. Codex only creates its session with the first message, and agy, after
+        // its trust question, announces itself only with the first message too: their
+        // wrappers wait for the input box instead (and never type into a menu).
         let started = self.summary(session).ok().flatten().is_some_and(|s| {
-            !s.native_id.starts_with("launch:") || s.agent == styr_core::ids::AgentKind::Codex
+            !s.native_id.starts_with("launch:")
+                || matches!(
+                    s.agent,
+                    styr_core::ids::AgentKind::Codex | styr_core::ids::AgentKind::Antigravity
+                )
         });
         let typed = safe && started && self.terminals.try_deliver(session);
         if typed {

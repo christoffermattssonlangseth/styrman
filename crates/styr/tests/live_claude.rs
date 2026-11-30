@@ -438,6 +438,18 @@ fn real_agy_trust_question_reaches_the_phone() {
                 _ => None,
             })
     });
+    // A message sent while the question is open (as Claude's `styr ask` does when it
+    // starts agy) waits, then reaches agy once it's trusted and ready.
+    c.call(&Request::SendPrompt {
+        session: session.clone(),
+        text: "Reply with exactly AGY-OK and nothing else.".into(),
+    })
+    .expect("send");
+    term.pump(2.0);
+    assert!(
+        term.text().contains("Do you trust"),
+        "nothing typed into the question"
+    );
     let r = c
         .call(&Request::AnswerPermission {
             session: session.clone(),
@@ -450,6 +462,10 @@ fn real_agy_trust_question_reaches_the_phone() {
         (!t.text().contains("Do you trust")).then_some(())
     });
     eprintln!("live: agy trust ok");
+    wait(&mut term, "the queued message to reach agy", 90, |_| {
+        replied(&events(&c, &session), "AGY-OK").then_some(())
+    });
+    eprintln!("live: agy got the message sent before it was trusted");
 
     let _ = c.call(&Request::ForgetSessions { ids: vec![session] });
     // SAFETY: our child's own process group.

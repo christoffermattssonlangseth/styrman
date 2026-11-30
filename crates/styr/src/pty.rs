@@ -1838,6 +1838,7 @@ pub fn run(
             screen: screen.clone(),
             detector,
             codex: agent == Some(styr_core::ids::AgentKind::Codex),
+            agy: agent == Some(styr_core::ids::AgentKind::Antigravity),
         };
         let launch_id = launch_id.to_owned();
         std::thread::spawn(move || inject_loop(agent, &launch_id, &ctx, mode_reader));
@@ -1870,6 +1871,19 @@ pub fn codex_ready(screen: &str) -> bool {
                 || l.starts_with("› Ask Codex")
                 || l.contains("Ask Codex to do anything")
         })
+}
+
+/// agy is at its input box: no menu open (such as "Do you trust the contents of
+/// this project?"), and its footer is on screen. After that question agy announces
+/// itself only with the first message, so a message from the phone waits for this
+/// rather than for the announcement.
+pub fn agy_ready(screen: &str) -> bool {
+    detect_agy_prompt(screen).is_none()
+        && screen
+            .lines()
+            .rev()
+            .take(12)
+            .any(|l| l.contains("? for shortcuts"))
 }
 
 /// Whether the agent's input box shows text: `Some(true)` if it does, `Some(false)`
@@ -1979,6 +1993,7 @@ struct Ctx<W> {
     screen: Arc<Mutex<vt100::Parser>>,
     detector: Option<PromptDetector>,
     codex: bool,
+    agy: bool,
 }
 
 impl<W> Clone for Ctx<W> {
@@ -1992,6 +2007,7 @@ impl<W> Clone for Ctx<W> {
             screen: self.screen.clone(),
             detector: self.detector,
             codex: self.codex,
+            agy: self.agy,
         }
     }
 }
@@ -2046,7 +2062,13 @@ impl<W: Write> Ctx<W> {
                 };
                 let typing = lock(&self.line).typing(box_text, std::time::Instant::now());
                 let menu_open = self.menu(&contents).is_some();
-                let ready = !self.codex || codex_ready(&contents);
+                let ready = if self.codex {
+                    codex_ready(&contents)
+                } else if self.agy {
+                    agy_ready(&contents)
+                } else {
+                    true
+                };
                 let waited = since.elapsed();
                 if !typing && !menu_open && (ready || waited > CODEX_READY_WAIT) {
                     let (body, enter) = keystrokes(text);
@@ -2907,8 +2929,12 @@ mod tests {
             "{}",
             p.detail
         );
-        // Its usual input box is no menu.
+        // Its usual input box is no menu, and that's when it's ready for a message.
         assert!(detect_agy_prompt("> \n  ? for shortcuts\n").is_none());
+        assert!(!agy_ready(s));
+        assert!(agy_ready(
+            "> Auto mode: edits & safe commands auto-approved\n? for shortcuts    auto · Gemini\n"
+        ));
     }
 
     #[test]
@@ -3225,6 +3251,7 @@ mod wrapper_tests {
             screen: Arc::new(Mutex::new(parser(screen))),
             detector: Some(detect_codex_prompt),
             codex: true,
+            agy: false,
         }
     }
 
