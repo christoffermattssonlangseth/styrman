@@ -1211,9 +1211,12 @@ pub fn claude_mode(contents: &str) -> Option<&'static str> {
 /// ```
 pub fn detect_agy_prompt(screen: &str) -> Option<TerminalPrompt> {
     let lines: Vec<&str> = screen.lines().collect();
-    let start = lines
+    let Some(start) = lines
         .iter()
-        .rposition(|l| l.contains("Requesting permission for:"))?;
+        .rposition(|l| l.contains("Requesting permission for:"))
+    else {
+        return detect_agy_question(&lines);
+    };
     let mut detail = Vec::new();
     let mut title = None;
     let mut i = start + 1;
@@ -1256,6 +1259,74 @@ pub fn detect_agy_prompt(screen: &str) -> Option<TerminalPrompt> {
         title,
         detail: detail.join("\n"),
         options,
+        selected,
+    })
+}
+
+/// agy's other menus: a question line ending in `?`, then unnumbered options with
+/// `>` on the chosen one, then its footer. First seen on a folder agy hasn't been
+/// trusted in (1.5.20), which in a session started from the phone waited for an
+/// answer nobody could see:
+///
+/// ```text
+/// Accessing workspace:
+/// /Users/me/work/bylta
+/// Do you trust the contents of this project?
+/// Antigravity CLI requires permission to read, edit, and execute files here.
+/// > Yes, I trust this folder
+///   No, exit
+///   ↑/↓ Navigate · enter Confirm
+/// ```
+fn detect_agy_question(lines: &[&str]) -> Option<TerminalPrompt> {
+    let footer = lines
+        .iter()
+        .rposition(|l| l.contains("Navigate") && l.contains("enter Confirm"))?;
+    // Options: the block of lines right above the footer, one marked with `>`.
+    let mut end = footer;
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let mut first = end;
+    while first > 0 && !lines[first - 1].trim().is_empty() {
+        first -= 1;
+    }
+    let options: Vec<(bool, String)> = lines[first..end]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|t| !t.is_empty())
+        .map(|t| match t.strip_prefix('>') {
+            Some(r) => (true, r.trim().to_owned()),
+            None => (false, t.to_owned()),
+        })
+        .collect();
+    let selected = options.iter().position(|(m, _)| *m)?;
+    if options.len() < 2 {
+        return None;
+    }
+    // The question: the last line ending in `?` above the options; what follows it
+    // (and the workspace path before it) is the detail.
+    let q = lines[..first]
+        .iter()
+        .rposition(|l| l.trim().ends_with('?'))?;
+    let mut detail: Vec<String> = lines[q + 1..first]
+        .iter()
+        .map(|l| l.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if let Some(ws) = lines[..q]
+        .iter()
+        .rposition(|l| l.contains("Accessing workspace:"))
+        && let Some(path) = lines[ws + 1..q]
+            .iter()
+            .map(|l| l.trim())
+            .find(|p| !p.is_empty())
+    {
+        detail.insert(0, path.to_owned());
+    }
+    Some(TerminalPrompt {
+        title: lines[q].trim().to_owned(),
+        detail: detail.join("\n"),
+        options: options.into_iter().map(|(_, o)| o).collect(),
         selected,
     })
 }
@@ -2820,6 +2891,24 @@ mod tests {
         let s = "  Would you like to run the following command?\n› 1. Yes, proceed (y)\n  2. No (esc)\n";
         assert_eq!(detect_codex_prompt(s), None);
         assert_eq!(detect_codex_prompt("› Ask Codex to do anything"), None);
+    }
+
+    #[test]
+    fn agy_trust_folder_screen_is_a_menu() {
+        // agy 1.5.20 on a folder it hasn't been trusted in, as cmux showed it.
+        let s = "Accessing workspace:\n\n/Users/me/work/bylta\n\nDo you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n\n                                   auto · Gemini 4 Neon · medium\n";
+        let p = detect_agy_prompt(s).expect("the trust question is a menu");
+        assert_eq!(p.title, "Do you trust the contents of this project?");
+        assert_eq!(p.options, ["Yes, I trust this folder", "No, exit"]);
+        assert_eq!(p.selected, 0);
+        assert!(
+            p.detail
+                .starts_with("/Users/me/work/bylta\nAntigravity CLI requires"),
+            "{}",
+            p.detail
+        );
+        // Its usual input box is no menu.
+        assert!(detect_agy_prompt("> \n  ? for shortcuts\n").is_none());
     }
 
     #[test]

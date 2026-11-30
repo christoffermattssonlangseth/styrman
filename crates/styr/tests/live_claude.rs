@@ -338,3 +338,121 @@ fn real_claude_through_the_phone() {
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     let _ = child.wait();
 }
+
+/// agy, started in a folder it hasn't been trusted in, asks "Do you trust the
+/// contents of this project?" before anything else. In a session started from the
+/// phone nobody saw that: it must reach the phone as a card, and answering there
+/// must get agy going.
+#[test]
+#[ignore = "live: real agy and this Mac's styrd"]
+fn real_agy_trust_question_reaches_the_phone() {
+    let c = client();
+    assert!(c.call(&Request::Hello).is_ok(), "styrd isn't running");
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/live");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let work = std::fs::canonicalize(dir.path()).unwrap();
+
+    // As the phone starts it: a placeholder session first, then agy in a terminal
+    // that carries its id.
+    let launch = format!("{:016x}", std::process::id() as u64 * 7919 + 12345);
+    let r = c
+        .call(&Request::ShareLaunch {
+            launch_id: launch.clone(),
+            shared: true,
+            agent: Some(styr_core::ids::AgentKind::Antigravity),
+            cwd: Some(work.clone()),
+            agent_pid: None,
+        })
+        .expect("placeholder");
+    assert!(!matches!(r, Response::Error { .. }), "{r:?}");
+
+    let (master, slave) = open_pty();
+    let stdio = || Stdio::from(slave.try_clone().unwrap());
+    let mut child = Command::new(STYR)
+        .args(["agy"])
+        .current_dir(&work)
+        .env("STYR_PRESET_LAUNCH_ID", &launch)
+        .env("STYR_BIN", STYR)
+        .env("TERM", "xterm-256color")
+        .env_remove("STYR_WRAPPED")
+        .env_remove("STYR_LAUNCH_ID")
+        .stdin(stdio())
+        .stdout(stdio())
+        .stderr(stdio())
+        .process_group(0)
+        .spawn()
+        .expect("styr agy");
+    let _cleanup = KillGroup(child.id() as i32);
+    drop(slave);
+    let mut term = Term {
+        master,
+        screen: vt100::Parser::new(nz(50), nz(140), 0),
+        raw: Vec::new(),
+    };
+    wait(&mut term, "agy's trust question", 60, |t| {
+        t.text().contains("Do you trust").then_some(())
+    });
+
+    let session = wait(&mut term, "the placeholder session", 10, |_| {
+        match c.call(&Request::ListSessions {
+            include_unshared: true,
+        }) {
+            Ok(Response::Sessions { sessions }) => sessions
+                .into_iter()
+                .find(|s| s.native_id == format!("launch:{launch}"))
+                .map(|s| s.id),
+            _ => None,
+        }
+    });
+
+    // It shows on the phone for a moment: say what it is.
+    let _ = c.call(&Request::RenameSession {
+        session: session.clone(),
+        name: "Styrman self-test".into(),
+    });
+    let (request, yes) = wait(&mut term, "the trust question on the phone", 30, |_| {
+        events(&c, &session)
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::PermissionRequested {
+                    request,
+                    tool,
+                    reason,
+                    options,
+                    ..
+                } if reason.as_deref().is_some_and(|r| r.contains("trust")) => {
+                    assert!(
+                        tool.title.contains("/target/live/"),
+                        "the card names the folder: {}",
+                        tool.title
+                    );
+                    let yes = options
+                        .iter()
+                        .find(|o| o.label.starts_with("Yes"))?
+                        .id
+                        .clone();
+                    Some((request.clone(), yes))
+                }
+                _ => None,
+            })
+    });
+    let r = c
+        .call(&Request::AnswerPermission {
+            session: session.clone(),
+            request,
+            option: yes,
+        })
+        .expect("answer");
+    assert!(matches!(r, Response::Ok), "{r:?}");
+    wait(&mut term, "agy past its trust question", 30, |t| {
+        (!t.text().contains("Do you trust")).then_some(())
+    });
+    eprintln!("live: agy trust ok");
+
+    let _ = c.call(&Request::ForgetSessions { ids: vec![session] });
+    // SAFETY: our child's own process group.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let _ = child.wait();
+}

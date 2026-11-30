@@ -9,7 +9,7 @@ question answered from the phone, and a message sent while a question is open. T
 fakes in the other tests passed every bug it was written for.
 
 ```sh
-cargo test -p styr --test live_claude -- --ignored --nocapture   # a few small Haiku calls
+cargo test -p styr --test live_claude -- --ignored --nocapture   # a few small Haiku calls; also agy's trust question
 ```
 
 ```sh
