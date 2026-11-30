@@ -238,8 +238,7 @@ struct SessionListView: View {
             if !first { Divider().padding(.leading, 62) }
             Button { path.append(s.id) } label: {
                 // The repo shows unless the parent right above already says it.
-                SessionCard(session: s, helping: parent != nil,
-                            showsRepo: parent?.repoName != s.repoName)
+                SessionCard(session: s, helping: parent != nil)
             }
             .buttonStyle(RowPressStyle())
             .accessibilityHint(asker.map { "Helping \($0.agent.displayName) in \($0.repoName)" } ?? "")
@@ -497,13 +496,11 @@ private struct RowPressStyle: ButtonStyle {
 struct SessionCard: View {
     let session: SessionSummary
     var helping = false
-    var showsRepo = true
 
     private var tint: Color { Theme.color(for: session.agent) }
 
     var body: some View {
-        // One line, as Happier has it: the agent's mark, what the session is
-        // about, and on the right where and how it stands.
+        // The agent's mark, the session, and on the right how it stands.
         HStack(spacing: 10) {
             if helping {
                 Image(systemName: "arrow.turn.down.right")
@@ -514,21 +511,22 @@ struct SessionCard: View {
                 .foregroundStyle(tint)
                 .frame(width: 22)
                 .accessibilityLabel(session.agent.displayName)
-            Text(name)
-                .font(.subheadline)
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-            Spacer(minLength: 6)
-            if showsRepo, label != session.repoName {
-                Text(session.repoName)
-                    .font(.caption2).foregroundStyle(.tertiary)
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(maxWidth: 90, alignment: .trailing)
-                    .fixedSize(horizontal: true, vertical: false)
+            // The folder (or the name you gave it) on top; what it's about under it.
+            VStack(alignment: .leading, spacing: 1) {
+                Text(heading)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                if let about {
+                    Text(about)
+                        .font(.caption).foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
             }
+            Spacer(minLength: 6)
             trailing
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 12).padding(.vertical, 8)
         .frame(minHeight: 50)
         .contentShape(Rectangle())
         .animation(.easeOut(duration: 0.25), value: session.status)
@@ -537,14 +535,16 @@ struct SessionCard: View {
         .accessibilityAddTraits(.isButton)
     }
 
-    /// What it's about: its title (first message), else what it last did (a
-    /// helper's title is only the ask's envelope), else its repo.
-    private var label: String {
-        session.name ?? Self.topic(session.title) ?? Self.topic(session.activity) ?? session.repoName
-    }
+    /// The name you gave it, else its folder.
+    private var heading: String { session.name ?? session.repoName }
 
-    /// What it's about, as shown: plain, so bold in one title doesn't stand out.
-    private var name: String { Self.plain(label) }
+    /// What it's about: its title (first message), else what it last did (a
+    /// helper's title is only the ask's envelope). Plain, so bold in one title
+    /// doesn't stand out.
+    private var about: String? {
+        (Self.topic(session.title) ?? Self.topic(session.activity))
+            .map(Self.plain).flatMap { $0 == heading ? nil : $0 }
+    }
 
     /// Markdown as its words: "**NOT YET.** `x`" → "NOT YET. x".
     static func plain(_ s: String) -> String {
