@@ -261,8 +261,15 @@ class SessionTimeline(val sessionId: String) {
         }
         if (e.kind == EventKind.TurnEnded || e.kind is EventKind.SessionEnded) status = null
         when (val k = e.kind) {
-            is EventKind.SessionStarted ->
-                items += TimelineItem.Divider(key, if (k.start == "resume") "Session resumed" else "Session started", e.atMs)
+            is EventKind.SessionStarted -> {
+                val text = when (k.start) {
+                    "resume" -> "Session resumed"
+                    "fork" -> "Conversation forked"
+                    "clear" -> "Conversation cleared"
+                    else -> "Session started"
+                }
+                items += TimelineItem.Divider(key, text, e.atMs)
+            }
             is EventKind.SessionEnded -> items += TimelineItem.Divider(key, "Session ended", e.atMs)
             is EventKind.SharingChanged ->
                 items += TimelineItem.Divider(key, if (k.shared) "Shared with this phone" else "Sharing stopped", e.atMs)

@@ -246,6 +246,21 @@ impl Daemon {
             Some(l) => self.adopt_placeholder(hook.agent, l, &native)?,
             None => false,
         };
+        // Claude forking or clearing its conversation starts a new session id in the
+        // same terminal: on the phone it's the same session going on (shared as it
+        // was), not a new unshared one the phone never sees.
+        if !adopted
+            && hook.event == "SessionStart"
+            && let Some(l) = hook.launch_id.as_deref()
+            && matches!(
+                hook.payload
+                    .get("source")
+                    .and_then(serde_json::Value::as_str),
+                Some("fork" | "clear")
+            )
+        {
+            self.continue_in_terminal(hook.agent, l, &native)?;
+        }
         let view = self.session_view(&native)?;
         if let Some(v) = &hook.agent_version {
             self.saw_agent_version(hook.agent, v);
@@ -1331,6 +1346,34 @@ impl Daemon {
         }
         g.store.rename_native(&rec.id, &native.native_id)?;
         tracing::info!(session = %rec.id, native = %native.native_id, "placeholder session adopted");
+        Ok(true)
+    }
+
+    /// A new session id from the agent in terminal `launch`: the session that ran
+    /// there (the most recent of that agent) takes it, keeping its history and sharing.
+    fn continue_in_terminal(
+        &self,
+        agent: AgentKind,
+        launch: &str,
+        native: &NativeSessionRef,
+    ) -> Result<bool> {
+        let mut g = self.lock();
+        if g.store.session_by_native(native)?.is_some() {
+            return Ok(false);
+        }
+        let mut before: Vec<SessionRecord> = self
+            .terminals
+            .sessions_of(launch)
+            .iter()
+            .filter_map(|id| g.store.session(id).ok().flatten())
+            .filter(|r| r.native.agent == agent)
+            .collect();
+        before.sort_by_key(|r| r.updated_ms);
+        let Some(rec) = before.pop() else {
+            return Ok(false);
+        };
+        g.store.rename_native(&rec.id, &native.native_id)?;
+        tracing::info!(session = %rec.id, native = %native.native_id, "same terminal, new conversation id: the session goes on");
         Ok(true)
     }
 

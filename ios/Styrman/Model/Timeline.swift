@@ -409,7 +409,13 @@ final class SessionTimeline {
         }
         switch e.kind {
         case .sessionStarted(_, _, let start):
-            append(.divider(id: key, text: start == "resume" ? "Session resumed" : "Session started", at: e.at))
+            let text = switch start {
+            case "resume": "Session resumed"
+            case "fork": "Conversation forked"
+            case "clear": "Conversation cleared"
+            default: "Session started"
+            }
+            append(.divider(id: key, text: text, at: e.at))
         case .sessionEnded:
             append(.divider(id: key, text: "Session ended", at: e.at))
         case .sharingChanged(let shared):

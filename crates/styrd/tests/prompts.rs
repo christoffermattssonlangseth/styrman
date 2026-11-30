@@ -493,6 +493,72 @@ async fn another_model_restarts_the_agent_as_the_same_session() {
     d.stop().await;
 }
 
+/// Claude forks (or clears) its conversation in the same terminal: a new session
+/// id, but on the phone the same session goes on, still shared. (bylta, Nov 30: the
+/// phone kept showing the old session while the work went on, unshared, in a new one.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_in_the_same_terminal_stays_the_same_shared_session() {
+    let d = Daemon::start().await;
+    let l = "launch-fork";
+    for (event, extra) in [
+        ("SessionStart", json!({"source": "startup"})),
+        ("UserPromptSubmit", json!({"prompt": "/styr"})),
+        ("UserPromptSubmit", json!({"prompt": "build it"})),
+        ("Stop", json!({"stop_hook_active": false})),
+    ] {
+        d.call(Request::Hook {
+            hook: with_launch(hook("f1", event, extra), l),
+        })
+        .await;
+    }
+    let sessions = || async {
+        let Response::Sessions { sessions } = d
+            .call(Request::ListSessions {
+                include_unshared: true,
+            })
+            .await
+        else {
+            panic!()
+        };
+        sessions
+    };
+    let before = sessions()
+        .await
+        .into_iter()
+        .find(|s| s.native_id == "f1")
+        .unwrap();
+    for (sid, source) in [("f2", "fork"), ("f3", "clear")] {
+        d.call(Request::Hook {
+            hook: with_launch(hook(sid, "SessionStart", json!({"source": source})), l),
+        })
+        .await;
+        d.call(Request::Hook {
+            hook: with_launch(hook(sid, "UserPromptSubmit", json!({"prompt": "go on"})), l),
+        })
+        .await;
+        let all = sessions().await;
+        let s = all.iter().find(|s| s.native_id == sid).expect("known");
+        assert_eq!(s.id, before.id, "{source}: the same session");
+        assert!(s.shared, "{source}: still shared");
+        assert_eq!(all.iter().filter(|s| s.id == before.id).count(), 1);
+    }
+    // Another terminal's new session is its own, unshared.
+    d.call(Request::Hook {
+        hook: with_launch(
+            hook("g1", "SessionStart", json!({"source": "fork"})),
+            "other",
+        ),
+    })
+    .await;
+    let g = sessions()
+        .await
+        .into_iter()
+        .find(|s| s.native_id == "g1")
+        .unwrap();
+    assert!(g.id != before.id && !g.shared);
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn asking_an_agent_by_name_gets_a_helper_of_its_own() {
     let d = Daemon::start().await;
