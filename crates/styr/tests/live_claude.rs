@@ -329,6 +329,27 @@ fn real_claude_through_the_phone() {
     );
     eprintln!("live: queued message ok");
 
+    // 4. A shell command, as Claude asks you to run one ("! scripts/install.sh").
+    send("! echo BANG-$((40+2))");
+    term.pump(8.0);
+    let evs = events(&c, &session);
+    for e in evs.iter().rev().take(6) {
+        eprintln!(
+            "live: event {}",
+            serde_json::to_string(&e.kind)
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect::<String>()
+        );
+    }
+    eprintln!("live: screen after ! command:\n{}", term.text());
+    let _ = std::fs::write(base.join("last-claude-raw.txt"), &term.raw);
+    assert!(
+        !String::from_utf8_lossy(&term.raw).contains("Error: io:"),
+        "styr printed an error: see target/live/last-claude-raw.txt"
+    );
+
     // Done: quit Claude and forget the throwaway session.
     term.key(b"\x03");
     term.key(b"\x03");

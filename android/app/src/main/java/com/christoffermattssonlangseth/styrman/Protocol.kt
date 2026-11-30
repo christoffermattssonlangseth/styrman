@@ -184,12 +184,15 @@ fun toolOutputText(o: JsonObject?): String? = when (o?.str("type")) {
 }
 
 enum class OptionKind(val wire: String) {
-    AllowOnce("allow_once"), AllowAlways("allow_always"), RejectOnce("reject_once"), RejectAlways("reject_always");
+    AllowOnce("allow_once"), AllowAlways("allow_always"), RejectOnce("reject_once"), RejectAlways("reject_always"),
+    /** A kind a newer Mac knows and this app doesn't: still shown, as its label says. */
+    Other("other");
 
     val isAllow get() = this == AllowOnce || this == AllowAlways
+    val isReject get() = this == RejectOnce || this == RejectAlways
 
     companion object {
-        fun of(s: String?) = entries.firstOrNull { it.wire == s } ?: RejectOnce
+        fun of(s: String?) = entries.firstOrNull { it.wire == s } ?: Other
     }
 }
 
@@ -209,7 +212,8 @@ sealed interface EventKind {
     data class SessionEnded(val reason: String?) : EventKind
     data class SharingChanged(val shared: Boolean) : EventKind
     data object TurnStarted : EventKind
-    data class UserMessage(val text: String, val fromPhone: Boolean) : EventKind
+    /** [promptId]: the id this phone gave the message when it sent it. */
+    data class UserMessage(val text: String, val fromPhone: Boolean, val promptId: String? = null) : EventKind
     data class AssistantMessage(val id: String, val text: String, val delta: Boolean) : EventKind
     data class Plan(val entries: List<PlanEntry>) : EventKind
     data class ToolCall(val call: String, val tool: ToolInfo, val status: ToolStatus, val output: String?) : EventKind
@@ -219,8 +223,15 @@ sealed interface EventKind {
         val reason: String?,
         val options: List<PermissionOption>,
     ) : EventKind
-    /** `by`: "phone", "terminal", "other_client" or "daemon"; `outcome`: "selected", "cancelled", "timed_out". */
-    data class PermissionResolved(val request: String, val outcome: String, val optionKind: OptionKind?, val by: String) : EventKind
+    /** `by`: "phone", "terminal", "other_client" or "daemon"; `outcome`: "selected", "cancelled", "timed_out".
+     *  [option]: the option picked (for a question, `answer:{…}` with what was answered). */
+    data class PermissionResolved(
+        val request: String,
+        val outcome: String,
+        val optionKind: OptionKind?,
+        val by: String,
+        val option: String? = null,
+    ) : EventKind
     data object TurnEnded : EventKind
     data class Notice(val text: String, val warning: Boolean) : EventKind
     data class Error(val message: String) : EventKind
@@ -235,7 +246,7 @@ sealed interface EventKind {
             "session_ended" -> SessionEnded(o.str("reason"))
             "sharing_changed" -> SharingChanged(o.bool("shared") ?: false)
             "turn_started" -> TurnStarted
-            "user_message" -> UserMessage(o.str("text") ?: "", o.obj("origin")?.str("from") == "remote")
+            "user_message" -> UserMessage(o.str("text") ?: "", o.obj("origin")?.str("from") == "remote", o.str("prompt_id"))
             "assistant_message" -> AssistantMessage(o.str("message") ?: "", o.str("text") ?: "", o.str("mode") == "delta")
             "plan" -> Plan(o.arr("entries").orEmpty().map {
                 val e = it.jsonObject
@@ -263,6 +274,7 @@ sealed interface EventKind {
                     out?.str("outcome") ?: "cancelled",
                     out?.str("kind")?.let { OptionKind.of(it) },
                     o.obj("by")?.str("by") ?: "daemon",
+                    out?.str("option"),
                 )
             }
             "turn_ended" -> TurnEnded
@@ -374,8 +386,9 @@ sealed interface ServerMsg {
     data class Events(val session: String, val events: List<Event>) : ServerMsg
     data class Subscribed(val session: String) : ServerMsg
     data class EventMsg(val event: Event) : ServerMsg
-    data class PromptQueued(val session: String, val text: String) : ServerMsg
-    data class PromptDelivered(val session: String, val text: String) : ServerMsg
+    /** [id]: the id the phone sent the prompt with (newer Macs echo it). */
+    data class PromptQueued(val session: String, val text: String, val id: String? = null) : ServerMsg
+    data class PromptDelivered(val session: String, val text: String, val id: String? = null) : ServerMsg
     data class Folders(val listing: FolderListing) : ServerMsg
     data class SessionStarting(val session: String) : ServerMsg
     /** Uncommitted changes as a unified diff; `truncated`: cut for length. */
@@ -384,7 +397,8 @@ sealed interface ServerMsg {
     data class Screen(val session: String, val text: String, val cols: Int) : ServerMsg
     /** The reply being written right now; null: none in progress. */
     data class Preview(val session: String, val text: String?, val status: WorkStatus? = null) : ServerMsg
-    data class Error(val message: String) : ServerMsg
+    /** [id]: the prompt it's about (its `send_prompt` id), if any. */
+    data class Error(val message: String, val id: String? = null) : ServerMsg
     data class Unknown(val type: String) : ServerMsg
 
     companion object {
@@ -404,14 +418,14 @@ sealed interface ServerMsg {
                 "events" -> Events(o.str("session") ?: "", o.arr("events").orEmpty().map { Event.parse(it.jsonObject) })
                 "subscribed" -> Subscribed(o.str("session") ?: "")
                 "event" -> EventMsg(Event.parse(o.obj("event") ?: JsonObject(emptyMap())))
-                "prompt_queued" -> PromptQueued(o.str("session") ?: "", o.str("text") ?: "")
-                "prompt_delivered" -> PromptDelivered(o.str("session") ?: "", o.str("text") ?: "")
+                "prompt_queued" -> PromptQueued(o.str("session") ?: "", o.str("text") ?: "", o.str("id"))
+                "prompt_delivered" -> PromptDelivered(o.str("session") ?: "", o.str("text") ?: "", o.str("id"))
                 "folders" -> Folders(FolderListing.parse(o.obj("listing") ?: JsonObject(emptyMap())))
                 "session_starting" -> SessionStarting(o.str("session") ?: "")
                 "changes" -> Changes(o.str("session") ?: "", o.str("branch"), o.str("diff") ?: "", o.bool("truncated") ?: false)
                 "screen" -> Screen(o.str("session") ?: "", o.str("text") ?: "", o.long("cols")?.toInt() ?: 80)
                 "preview" -> Preview(o.str("session") ?: "", o.str("text"), o.obj("status")?.let(WorkStatus::of))
-                "error" -> Error(o.str("message") ?: "")
+                "error" -> Error(o.str("message") ?: "", o.str("id"))
                 else -> Unknown(type ?: "?")
             }
         }
@@ -434,7 +448,15 @@ object ClientMsg {
         }
     fun resolvePermission(session: String, request: String, option: String) =
         command(session, "resolve_permission") { put("request", request); put("option", option) }
-    fun sendPrompt(session: String, text: String) = command(session, "send_prompt") { put("text", text) }
+    /** [id]: the pending bubble's id; the Mac echoes it in `prompt_delivered`, `prompt_queued`,
+     *  an `error` and the agent's `user_message`. */
+    fun sendPrompt(session: String, text: String, id: String? = null) =
+        command(session, "send_prompt") { put("text", text); if (id != null) put("id", id) }
+    /** Keys pressed in the agent's terminal: "up", "down", "left", "right", "enter", "esc",
+     *  "tab", "space", "y", "n", "1"…"9". */
+    fun pressKeys(session: String, keys: List<String>) = command(session, "press_keys") {
+        put("keys", JsonArray(keys.map { JsonPrimitive(it) }))
+    }
     fun stopSharing(session: String) = command(session, "set_sharing") { put("shared", false) }
     fun interrupt(session: String) = command(session, "interrupt")
     fun endSession(session: String) = command(session, "end_session")

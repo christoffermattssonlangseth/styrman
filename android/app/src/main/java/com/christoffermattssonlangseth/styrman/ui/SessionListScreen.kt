@@ -126,7 +126,8 @@ private fun SwipeRow(connection: DaemonConnection, s: SessionSummary, onOpen: (S
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(s.name ?: s.repoName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val subtitle = listOfNotNull(s.agent.displayName, s.title?.takeIf { it.isNotBlank() }).joinToString(" · ")
+                // What it's about: its title (first message), else what it last did, as on iOS.
+                val subtitle = listOfNotNull(s.agent.displayName, s.title?.takeIf { it.isNotBlank() } ?: s.activity).joinToString(" · ")
                 Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }

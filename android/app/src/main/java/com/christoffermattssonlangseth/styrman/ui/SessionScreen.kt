@@ -234,6 +234,15 @@ fun SessionScreen(connection: DaemonConnection, speaker: Speaker, sessionId: Str
                     if (!timeline.isLive && (summary != null || connection.state != DaemonConnection.State.Connected)) {
                         Notice(if (connection.state == DaemonConnection.State.Connected) "Catching up…" else "Disconnected from Mac")
                     }
+                    // The latest request waiting for an answer is pinned above the message box.
+                    val open = summary?.let { timeline.items.lastOrNull { it is TimelineItem.Permission && it.isOpen } as? TimelineItem.Permission }
+                    if (summary != null && open != null) {
+                        androidx.compose.runtime.key(open.request) {
+                            Box(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 4.dp)) {
+                                OpenRequestCard(open, summary, connection, timeline)
+                            }
+                        }
+                    }
                     when {
                         summary == null && connection.state == DaemonConnection.State.Connected ->
                             Notice("This session is no longer shared.")
@@ -269,7 +278,12 @@ fun SessionScreen(connection: DaemonConnection, speaker: Speaker, sessionId: Str
                 }
             }
             items(timeline.pending, key = { it.id }) { p ->
-                PendingRow(p) { timeline.dismissUnconfirmed(p.id) }
+                PendingRow(
+                    p,
+                    retry = if (connection.state == DaemonConnection.State.Connected) {
+                        { connection.retryPrompt(sessionId, p.id) }
+                    } else null,
+                ) { timeline.dismissUnconfirmed(p.id) }
             }
             if (preview != null) item(key = "preview") { LivePreviewRow(preview, agent) }
             // Under it, as in the terminal: what the agent is doing, and for how long.
@@ -341,7 +355,22 @@ private fun TimelineRow(
         }
         is TimelineItem.Assistant -> Reply(item, agent, speaker)
         is TimelineItem.Tool -> StepsRow(listOf(item), cwd)
-        is TimelineItem.Permission -> PermissionCard(item, displayTitle(item.tool, cwd), timeline.diffs(item), cwd, answer)
+        is TimelineItem.Permission -> when {
+            item.isQuestion && !item.isOpen -> QuestionCard(item, canAnswer = false, connected = true, isStillOpen = { false }, answer = answer)
+            item.isTerminalWait && !item.isOpen -> TerminalWaitingCard(item, peers.connection, peers.sessionId, agent)
+            // The card itself is pinned above the message box.
+            item.isOpen -> Row(
+                Modifier.fillMaxWidth().background(attentionColor().copy(alpha = 0.08f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Filled.PanTool, null, tint = attentionColor(), modifier = Modifier.size(14.dp))
+                Text("Waiting for your answer below", style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium, color = attentionColor())
+            }
+            else -> PermissionCard(item, displayTitle(item.tool, cwd), timeline.diffs(item), cwd, answer = answer)
+        }
         is TimelineItem.Plan -> Column(
             Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(12.dp)).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -415,10 +444,20 @@ private fun PermissionCard(
     title: String,
     diffs: List<FileDiff>?,
     cwd: String?,
+    /** Pinned above the message box: tighter, so the conversation stays visible. */
+    pinned: Boolean = false,
+    canAnswer: Boolean = true,
+    connected: Boolean = true,
+    isStillOpen: () -> Boolean = { true },
     answer: (String, String) -> Boolean,
 ) {
     var sent by remember(item.request) { mutableStateOf<String?>(null) }
+    // The card closes when the Mac reports the answer. If it hasn't after 10 s, unlock
+    // the buttons so you can try again.
+    LaunchedEffect(sent) { if (sent != null) { delay(10_000); if (isStillOpen()) sent = null } }
     val attention = attentionColor()
+    // "Would you like to run the following command?" says nothing the card doesn't.
+    val reason = item.reason?.takeUnless { it.startsWith("Would you like to") }
     Column(
         Modifier.fillMaxWidth()
             .background(if (item.isOpen) attention.copy(alpha = 0.08f) else Color.Transparent, RoundedCornerShape(14.dp))
@@ -428,26 +467,43 @@ private fun PermissionCard(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(Icons.Filled.PanTool, null, tint = if (item.isOpen) attention else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
-            Text(if (item.isOpen) "Permission needed" else "Permission", fontWeight = FontWeight.SemiBold,
-                color = if (item.isOpen) attention else MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (item.isOpen) "Allow this?" else "Permission", fontWeight = FontWeight.SemiBold,
+                color = if (item.isOpen) attention else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+            if (pinned) Text("or answer in the terminal", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         // Edits as a colored diff; anything else as its title.
-        if (diffs != null) DiffPreview(diffs, cwd, maxLines = if (item.isOpen) 24 else 8)
-        else SelectionContainer { Text(title, fontFamily = if (item.tool.kind == ToolKind.Execute) Mono else null) }
-        item.reason?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        if (diffs != null) DiffPreview(diffs, cwd, maxLines = if (pinned) 8 else if (item.isOpen) 24 else 8)
+        else {
+            var showAll by remember(item.request) { mutableStateOf(false) }
+            var cut by remember(item.request) { mutableStateOf(false) }
+            val limit = if (item.tool.kind == ToolKind.Execute) (if (pinned) 3 else 6) else 4
+            SelectionContainer {
+                Text(title, fontFamily = if (item.tool.kind == ToolKind.Execute) Mono else null,
+                    maxLines = if (showAll) Int.MAX_VALUE else limit, overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { if (!showAll) cut = it.hasVisualOverflow })
+            }
+            // You must see what you approve.
+            if (cut && !showAll) Text("Show all", style = MaterialTheme.typography.labelMedium, color = Palette.accent,
+                modifier = Modifier.clickable { showAll = true })
+        }
+        reason?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        if (item.isOpen && !canAnswer) {
+            Text(if (connected) "Checking whether this request is still open…" else "Reconnect to answer from this phone.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (item.isOpen) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item.options.forEach { opt ->
                     Button(
                         onClick = { if (answer(item.request, opt.id)) sent = opt.id },
-                        enabled = sent == null,
+                        enabled = sent == null && canAnswer,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = when {
-                                !opt.kind.isAllow -> MaterialTheme.colorScheme.errorContainer
+                                opt.kind.isReject -> MaterialTheme.colorScheme.errorContainer
                                 opt.kind.name == "AllowOnce" -> attention.copy(alpha = 0.18f)
                                 else -> MaterialTheme.colorScheme.surfaceVariant
                             },
-                            contentColor = if (opt.kind.isAllow) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onErrorContainer,
+                            contentColor = if (opt.kind.isReject) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
                         ),
                     ) {
                         if (sent == opt.id) { CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onSurfaceVariant); Spacer(Modifier.width(6.dp)) }
@@ -455,35 +511,63 @@ private fun PermissionCard(
                     }
                 }
             }
-            Text("Answer here or in the terminal", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!pinned) Text("Answer here or in the terminal", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else item.resolution?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
 
+/** A message on its way: where it is, and if it's stuck or refused, what to do. */
 @Composable
-private fun PendingRow(p: SessionTimeline.PendingPrompt, dismiss: () -> Unit) {
+private fun PendingRow(p: SessionTimeline.PendingPrompt, retry: (() -> Unit)?, dismiss: () -> Unit) {
     val clipboard = LocalContext.current.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     val label = when {
+        p.failed != null -> "Not sent: ${p.failed}"
         p.delivered -> "Handed to agent"
         p.queued -> "Queued on Mac"
         p.unconfirmed -> "Delivery unconfirmed"
         else -> "Sending…"
     }
+    // Re-checked every 15 s, so a bubble that stays gets its Dismiss.
+    var now by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(p.id) { while (true) { delay(15_000); now = System.currentTimeMillis() } }
     Row(Modifier.fillMaxWidth()) {
         Spacer(Modifier.weight(1f).width(40.dp))
         Column(horizontalAlignment = Alignment.End) {
             Text(p.text, Modifier.background(Palette.accent.copy(alpha = 0.15f), RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 10.dp))
-            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (p.unconfirmed) {
+            Text(label, style = MaterialTheme.typography.labelSmall,
+                color = if (p.failed != null) attentionColor() else MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.End)
+            if (p.unconfirmed || p.failed != null) {
                 Row {
+                    retry?.let { TextButton(onClick = it) { Text("Retry", fontWeight = FontWeight.SemiBold) } }
                     TextButton(onClick = { clipboard.setPrimaryClip(ClipData.newPlainText("Prompt", p.text)) }) {
                         Text("Copy")
                     }
                     TextButton(onClick = dismiss) { Text("Dismiss") }
                 }
+            } else if (p.stale(now)) {
+                TextButton(onClick = dismiss) { Text("Dismiss") }
             }
+        }
+    }
+}
+
+/** The open request pinned above the message box: a question, a wait in the terminal or
+ *  an approval. */
+@Composable
+private fun OpenRequestCard(p: TimelineItem.Permission, summary: SessionSummary, connection: DaemonConnection, timeline: SessionTimeline) {
+    val connected = connection.state == DaemonConnection.State.Connected
+    val canAnswer = connected && timeline.isLive
+    val stillOpen = { timeline.items.any { it is TimelineItem.Permission && it.request == p.request && it.isOpen } }
+    val answer = { request: String, option: String -> connection.resolvePermission(summary.id, request, option) }
+    when {
+        p.isQuestion -> QuestionCard(p, canAnswer, connected, stillOpen, pinned = true, answer = answer)
+        p.isTerminalWait -> TerminalWaitingCard(p, connection, summary.id, summary.agent)
+        else -> Box(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+            PermissionCard(p, displayTitle(p.tool, summary.cwd), timeline.diffs(p), summary.cwd,
+                pinned = true, canAnswer = canAnswer, connected = connected, isStillOpen = stillOpen, answer = answer)
         }
     }
 }

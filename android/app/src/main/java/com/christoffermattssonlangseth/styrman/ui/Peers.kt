@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
@@ -16,17 +17,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -35,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -106,7 +112,7 @@ data class PeerNote(val kind: Kind, val agent: AgentKind, val repo: String, val 
                 when {
                     n.isAsk -> asks[n.who] = item.id to n.text
                     n.kind == Kind.Replied -> asks.remove(n.who)?.let { (askId, q) ->
-                        out += PeerExchange(item.id, askId, n.agent, n.repo, q, n.text)
+                        out += PeerExchange(item.id, askId, n.agent, n.repo, q, n.text, item.atMs)
                     }
                     else -> asks.remove(n.who)
                 }
@@ -126,7 +132,8 @@ data class PeerNote(val kind: Kind, val agent: AgentKind, val repo: String, val 
     }
 }
 
-/** One question to another agent and its answer. [id] is the reply's notice id. */
+/** One question to another agent and its answer. [id] is the reply's notice id; [atMs]
+ *  when the reply came (0: unknown). */
 data class PeerExchange(
     val id: String,
     val askId: String,
@@ -134,8 +141,30 @@ data class PeerExchange(
     val repo: String,
     val question: String,
     val answer: String,
+    val atMs: Long = 0,
 ) {
     companion object {
+        /** A pause this long between replies starts a new round. */
+        const val ROUND_GAP_MS = 20 * 60 * 1000L
+
+        /** Exchanges in rounds: runs with no pause longer than [ROUND_GAP_MS]. */
+        fun rounds(xs: List<PeerExchange>): List<List<PeerExchange>> {
+            val out = mutableListOf<MutableList<PeerExchange>>()
+            for (x in xs) {
+                val last = out.lastOrNull()?.lastOrNull()
+                if (last != null && x.atMs - last.atMs <= ROUND_GAP_MS) out.last() += x else out += mutableListOf(x)
+            }
+            return out
+        }
+
+        /** The gist of a round: the first line of its last reply. */
+        fun gist(round: List<PeerExchange>): String? {
+            val a = round.lastOrNull()?.answer ?: return null
+            val line = a.lineSequence().firstOrNull { it.isNotEmpty() }.orEmpty()
+                .replace("**", "").replace("#", "").trim()
+            return line.ifEmpty { null }?.take(110)
+        }
+
         /** An old reply, cut short ("…"), found whole among the helper's own messages. */
         fun full(answer: String, items: List<TimelineItem>): String? {
             if (!answer.endsWith("…")) return null
@@ -285,7 +314,11 @@ fun ExchangeCard(exchange: PeerExchange, asker: AgentKind, sessionId: String, th
                 },
                 Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            if (withThem.size > 1) Text("${withThem.size} exchanges", color = grey, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            if (withThem.size > 1) {
+                val r = PeerExchange.rounds(withThem).size
+                Text(if (r > 1) "${withThem.size} exchanges · $r rounds" else "${withThem.size} exchanges",
+                    color = grey, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Show the whole conversation", tint = grey, modifier = Modifier.size(16.dp))
         }
         // The question: the asker's, on the right.
@@ -342,29 +375,88 @@ fun ExchangeThread(
                     Text("Open ${agent.displayName}", color = c)
                 }
             }
-            val scroll = rememberScrollState()
-            LaunchedEffect(Unit) { scroll.scrollTo(scroll.maxValue) }
-            Column(Modifier.verticalScroll(scroll).padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                exchanges.forEach { x ->
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Spacer(Modifier.weight(1f).widthIn(min = 40.dp))
-                        SelectionContainer(Modifier.weight(5f, fill = false)) {
-                            Text(markdown(x.question, codeBg),
-                                Modifier.background(mine.copy(alpha = 0.16f), bubbleShape(true)).padding(horizontal = 14.dp, vertical = 10.dp))
+            // Lazy and paged: a long thread (hundreds) all at once, each reply selectable
+            // text, takes a lot of memory.
+            var shown by remember { mutableIntStateOf(THREAD_PAGE) }
+            val starts = remember(exchanges) {
+                PeerExchange.rounds(exchanges).withIndex().associate { (i, r) -> r.first().id to (i + 1 to r) }
+            }
+            val visible = exchanges.takeLast(shown)
+            val list = rememberLazyListState()
+            // Open at the latest.
+            LaunchedEffect(Unit) { if (visible.isNotEmpty()) list.scrollToItem(visible.size) }
+            LazyColumn(
+                state = list,
+                contentPadding = PaddingValues(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (exchanges.size > shown) item(key = "earlier") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        androidx.compose.material3.OutlinedButton(onClick = { shown += THREAD_PAGE }) {
+                            Text("Show earlier (${exchanges.size - shown} more)", style = MaterialTheme.typography.labelLarge)
                         }
-                        AgentAvatar(asker, 26.dp)
                     }
-                    val answer = helperItems?.let { PeerExchange.full(x.answer, it) } ?: x.answer
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AgentAvatar(agent, 26.dp)
-                        SelectionContainer(Modifier.weight(5f, fill = false)) {
-                            Text(markdown(answer, codeBg),
-                                Modifier.background(c.copy(alpha = 0.14f), bubbleShape(false)).padding(horizontal = 14.dp, vertical = 10.dp))
+                }
+                items(visible, key = { it.id }) { x ->
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        starts[x.id]?.takeIf { x.atMs > 0 }?.let { (n, round) -> RoundHeader(n, round) }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Spacer(Modifier.weight(1f).widthIn(min = 40.dp))
+                            SelectionContainer(Modifier.weight(5f, fill = false)) {
+                                Text(markdown(x.question, codeBg),
+                                    Modifier.background(mine.copy(alpha = 0.16f), bubbleShape(true)).padding(horizontal = 14.dp, vertical = 10.dp))
+                            }
+                            AgentAvatar(asker, 26.dp)
                         }
-                        Spacer(Modifier.weight(1f).widthIn(min = 40.dp))
+                        val full = helperItems?.let { PeerExchange.full(x.answer, it) }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AgentAvatar(agent, 26.dp)
+                            Column(
+                                Modifier.weight(5f, fill = false).background(c.copy(alpha = 0.14f), bubbleShape(false))
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                SelectionContainer { Text(markdown(full ?: x.answer, codeBg)) }
+                                if (x.answer.endsWith("…") && full == null) Text(
+                                    if (helper == null) "Cut short: this reply came before replies were kept whole."
+                                    else "Cut short. Fetching the rest from ${agent.displayName}…",
+                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.weight(1f).widthIn(min = 40.dp))
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+private const val THREAD_PAGE = 20
+
+/** Where a round of exchanges starts: when, how many, and how it ended. */
+@Composable
+private fun RoundHeader(number: Int, round: List<PeerExchange>) {
+    val grey = MaterialTheme.colorScheme.onSurfaceVariant
+    val start = round.first().atMs
+    val ago = android.text.format.DateUtils.getRelativeTimeSpanString(
+        start, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS,
+    ).toString()
+    val count = "${round.size} ${if (round.size == 1) "exchange" else "exchanges"}"
+    Column(
+        Modifier.fillMaxWidth().padding(top = 6.dp).semantics(mergeDescendants = true) {},
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HorizontalDivider(Modifier.weight(1f))
+            Text("Round $number · $ago · $count", style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold, color = grey, maxLines = 1)
+            HorizontalDivider(Modifier.weight(1f))
+        }
+        PeerExchange.gist(round)?.let {
+            Text("Ended with: $it", style = MaterialTheme.typography.labelSmall, color = grey.copy(alpha = 0.7f),
+                maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
         }
     }
 }

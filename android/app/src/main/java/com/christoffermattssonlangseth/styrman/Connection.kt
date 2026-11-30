@@ -278,8 +278,8 @@ class DaemonConnection private constructor(context: Context) {
             is ServerMsg.Events -> timelines[msg.session]?.apply(msg.events)
             is ServerMsg.Subscribed -> timelines[msg.session]?.isLive = true
             is ServerMsg.EventMsg -> timelines[msg.event.session]?.apply(listOf(msg.event))
-            is ServerMsg.PromptQueued -> timelines[msg.session]?.markQueued(msg.text)
-            is ServerMsg.PromptDelivered -> timelines[msg.session]?.markDelivered(msg.text)
+            is ServerMsg.PromptQueued -> timelines[msg.session]?.markQueued(msg.text, msg.id)
+            is ServerMsg.PromptDelivered -> timelines[msg.session]?.markDelivered(msg.text, msg.id)
             is ServerMsg.Folders -> folders = msg.listing
             is ServerMsg.SessionStarting -> {
                 startPrompt?.let { timeline(msg.session).addPending(it) }
@@ -297,6 +297,9 @@ class DaemonConnection private constructor(context: Context) {
                 it.showStatus(msg.status)
             }
             is ServerMsg.Error -> {
+                // A refused message says so on its own bubble, with Retry.
+                val id = msg.id
+                if (id != null && timelines.values.any { it.markFailed(id, msg.message) }) return
                 val waiting = awaitingChanges
                 if (waiting != null) {
                     awaitingChanges = null
@@ -387,20 +390,44 @@ class DaemonConnection private constructor(context: Context) {
 
     fun resolvePermission(session: String, request: String, option: String): Boolean {
         if (state != State.Connected) return false
-        return send(ClientMsg.resolvePermission(session, request, option))
+        if (!send(ClientMsg.resolvePermission(session, request, option))) {
+            lastError = "Your answer didn't reach the Mac. Try again, or answer in the terminal."
+            return false
+        }
+        return true
     }
 
     fun sendPrompt(session: String, text: String): Boolean {
         val t = text.trim()
         if (state != State.Connected || t.isEmpty()) return false
-        if (!send(ClientMsg.sendPrompt(session, t))) {
+        // The bubble's id goes with it: the Mac's answers name it.
+        val id = java.util.UUID.randomUUID().toString()
+        if (!send(ClientMsg.sendPrompt(session, t, id))) {
             lastError = "The connection closed before the message could be sent."
             return false
         }
         val timeline = timeline(session)
-        val id = timeline.addPending(t)
+        timeline.addPending(t, id)
         main.postDelayed({ timeline.markUnconfirmed(id) }, 15_000)
         return true
+    }
+
+    /** Send a message that failed or went unconfirmed once more. */
+    fun retryPrompt(session: String, id: String): Boolean {
+        if (state != State.Connected) return false
+        val p = timeline(session).pending.firstOrNull { it.id == id } ?: return false
+        // The old bubble goes only once the new one is on its way: nothing is lost.
+        if (!sendPrompt(session, p.text)) return false
+        timeline(session).removePending(id)
+        return true
+    }
+
+    /** Press keys in the agent's terminal, to answer what the app can't show as a card. */
+    fun pressKeys(session: String, keys: List<String>) {
+        if (state != State.Connected) return
+        send(ClientMsg.pressKeys(session, keys))
+        // The screen follows, a moment later.
+        main.postDelayed({ watchScreen(session) }, 400)
     }
 
     /** Stop the agent's current turn (Esc in its terminal). */

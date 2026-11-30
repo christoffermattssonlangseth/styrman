@@ -19,13 +19,25 @@ sealed interface TimelineItem {
         val tool: ToolInfo,
         val reason: String?,
         val options: List<PermissionOption>,
-        /** null while open; otherwise how it ended ("Allowed on this phone", …). */
+        /** null while open; otherwise how it ended ("Allowed on the phone", …). */
         val resolution: String? = null,
+        /** The option picked, once resolved (a question's `answer:{…}`). */
+        val resolvedOption: String? = null,
     ) : TimelineItem {
         val isOpen get() = resolution == null
+
+        /** Claude's multiple-choice question (AskUserQuestion), answered with `answer:{…}`. */
+        val isQuestion get() = tool.name == "AskUserQuestion" && options.any { it.id == "answer" }
+
+        /** A "waiting for you in the terminal" report rather than a menu with options. */
+        val isTerminalWait get() = tool.name == "terminal" && options.isEmpty()
+
+        /** The terminal's text, for a terminal wait. */
+        val screen get() = (tool.input as? kotlinx.serialization.json.JsonObject)?.str("screen") ?: ""
     }
     data class Plan(override val id: String, val entries: List<PlanEntry>) : TimelineItem
-    data class Notice(override val id: String, val text: String, val warning: Boolean) : TimelineItem
+    /** [atMs]: when it came (0: unknown), for grouping agents' exchanges into rounds. */
+    data class Notice(override val id: String, val text: String, val warning: Boolean, val atMs: Long = 0) : TimelineItem
     data class File(override val id: String, val file: SharedFile) : TimelineItem
 }
 
@@ -114,46 +126,89 @@ class SessionTimeline(val sessionId: String) {
 
     data class PendingPrompt(
         val text: String,
+        /** Sent with it; the Mac echoes it back. */
         val id: String = java.util.UUID.randomUUID().toString(),
+        val sentMs: Long = System.currentTimeMillis(),
         val queued: Boolean = false,
+        /** The Mac handed it to the agent (typed into its terminal); the agent submits it
+         *  when it gets to it. */
         val delivered: Boolean = false,
         val unconfirmed: Boolean = false,
-    )
+        /** Why the Mac refused it (session ended, not started through Styrman, …). */
+        val failed: String? = null,
+    ) {
+        /** Handed over a while ago and still not seen coming back: offer to dismiss it,
+         *  whatever the reason (the last resort against a stuck bubble). */
+        fun stale(nowMs: Long = System.currentTimeMillis()) = delivered && nowMs - sentMs > 60_000
+    }
 
     private val toolIndex = HashMap<String, Int>()
     private val permissionIndex = HashMap<String, Int>()
     private val messageIndex = HashMap<String, Int>()
     private var planIndex: Int? = null
 
-    fun addPending(text: String): String {
-        val prompt = PendingPrompt(text)
-        pending.add(prompt)
-        return prompt.id
+    fun addPending(text: String, id: String = java.util.UUID.randomUUID().toString()): String {
+        pending.add(PendingPrompt(text, id))
+        return id
     }
 
-    fun markQueued(text: String) = update({ it.text == text && !it.queued && !it.delivered }) {
+    /** By the id the Mac echoed (only that one, if it's here), else by text. */
+    private fun pendingIndex(id: String?, text: String, ok: (PendingPrompt) -> Boolean): Int {
+        if (id != null) {
+            val i = pending.indexOfFirst { it.id == id }
+            if (i >= 0) return if (ok(pending[i])) i else -1
+        }
+        return pending.indexOfFirst { it.text == text && ok(it) }
+    }
+
+    fun markQueued(text: String, id: String? = null) = update(pendingIndex(id, text) { !it.queued && !it.delivered }) {
         it.copy(queued = true, unconfirmed = false)
     }
 
-    fun markDelivered(text: String) = update({ it.text == text && !it.delivered }) {
+    fun markDelivered(text: String, id: String? = null) = update(pendingIndex(id, text) { !it.delivered }) {
         it.copy(delivered = true, unconfirmed = false)
     }
 
-    fun markUnconfirmed(id: String) = update({ it.id == id && !it.queued && !it.delivered }) {
-        it.copy(unconfirmed = true)
+    fun markUnconfirmed(id: String) =
+        update(pending.indexOfFirst { it.id == id && !it.queued && !it.delivered && it.failed == null }) {
+            it.copy(unconfirmed = true)
+        }
+
+    /** The Mac refused it. Returns whether it was one of this session's. */
+    fun markFailed(id: String, message: String): Boolean {
+        val i = pending.indexOfFirst { it.id == id }
+        if (i < 0) return false
+        pending[i] = pending[i].copy(failed = message, unconfirmed = false)
+        return true
     }
 
     fun dismissUnconfirmed(id: String) {
-        pending.removeAll { it.id == id && it.unconfirmed }
+        pending.removeAll { it.id == id && (it.unconfirmed || it.failed != null || it.stale()) }
     }
 
-    fun dropPending(text: String) {
-        val i = pending.indexOfFirst { it.text == text }
+    /** Take a prompt back (to send it again). */
+    fun removePending(id: String): PendingPrompt? {
+        val i = pending.indexOfFirst { it.id == id }
+        return if (i < 0) null else pending.removeAt(i)
+    }
+
+    /** The agent took a prompt: by the id the phone sent with it; else by its words
+     *  (spacing may change); else, for a message from the phone, the oldest one the Mac
+     *  handed over, so none is left hanging. */
+    fun dropPending(text: String, fromPhone: Boolean = false, promptId: String? = null) {
+        if (promptId != null) {
+            val i = pending.indexOfFirst { it.id == promptId }
+            if (i >= 0) { pending.removeAt(i); return }
+        }
+        val w = words(text)
+        var i = pending.indexOfFirst { words(it.text) == w }
+        if (i < 0 && fromPhone) {
+            i = pending.indexOfFirst { it.delivered }.takeIf { it >= 0 } ?: pending.indexOfFirst { it.queued }
+        }
         if (i >= 0) pending.removeAt(i)
     }
 
-    private fun update(matches: (PendingPrompt) -> Boolean, change: (PendingPrompt) -> PendingPrompt) {
-        val i = pending.indexOfFirst(matches)
+    private fun update(i: Int, change: (PendingPrompt) -> PendingPrompt) {
         if (i >= 0) pending[i] = change(pending[i])
     }
 
@@ -212,8 +267,11 @@ class SessionTimeline(val sessionId: String) {
             is EventKind.SharingChanged ->
                 items += TimelineItem.Divider(key, if (k.shared) "Shared with this phone" else "Sharing stopped", e.atMs)
             is EventKind.UserMessage -> {
-                dropPending(k.text)
-                items += TimelineItem.User(key, k.text, k.fromPhone)
+                val text = withoutPasteTags(k.text)
+                // Match by text too: if the Mac lost track (restart), the prompt we typed
+                // comes back looking like terminal input.
+                dropPending(text, k.fromPhone, k.promptId)
+                items += TimelineItem.User(key, text, k.fromPhone)
             }
             is EventKind.AssistantMessage -> {
                 val i = messageIndex[k.id]
@@ -242,7 +300,7 @@ class SessionTimeline(val sessionId: String) {
             is EventKind.PermissionResolved -> {
                 val i = permissionIndex[k.request] ?: return
                 val p = items[i] as? TimelineItem.Permission ?: return
-                items[i] = p.copy(resolution = resolutionText(k))
+                items[i] = p.copy(resolution = resolutionText(k), resolvedOption = k.option)
             }
             is EventKind.Plan -> {
                 val i = planIndex
@@ -253,7 +311,7 @@ class SessionTimeline(val sessionId: String) {
                     items += TimelineItem.Plan(key, k.entries)
                 }
             }
-            is EventKind.Notice -> items += TimelineItem.Notice(key, k.text, k.warning)
+            is EventKind.Notice -> items += TimelineItem.Notice(key, k.text, k.warning, e.atMs)
             is EventKind.Error -> items += TimelineItem.Notice(key, k.message, true)
             is EventKind.FileShared -> items += TimelineItem.File(key, k.file)
             EventKind.TurnStarted, EventKind.TurnEnded, is EventKind.Unknown, is EventKind.TaskEnded -> {}
@@ -275,17 +333,35 @@ class SessionTimeline(val sessionId: String) {
             return items.any { it is TimelineItem.Assistant && words(it.text).contains(body) }
         }
 
+        /** As on iOS: "Allowed on the phone", "Denied in the terminal", … */
         fun resolutionText(k: EventKind.PermissionResolved): String {
-            val where = when (k.by) {
-                "phone" -> "on a phone"
+            val who = when (k.by) {
+                "phone" -> "on the phone"
                 "terminal" -> "in the terminal"
-                else -> ""
+                "other_client" -> "elsewhere"
+                else -> "by Styrman"
             }
             return when (k.outcome) {
-                "selected" -> (if (k.optionKind?.isAllow == true) "Allowed" else "Denied") + if (where.isEmpty()) "" else " $where"
-                "timed_out" -> "No answer in time; answer in the terminal"
-                else -> if (k.by == "terminal") "Answered in the terminal" else "Closed"
+                "selected" -> when {
+                    k.optionKind?.isAllow == true -> "Allowed $who"
+                    k.optionKind == null || k.optionKind == OptionKind.Other -> "Answered $who"
+                    else -> "Denied $who"
+                }
+                "timed_out" -> TIMED_OUT
+                else -> "Answered $who"
             }
         }
+
+        const val TIMED_OUT = "Not answered from the phone in time"
+
+        /** Whitespace-separated words: the agent may rewrap a message. */
+        fun words(s: String) = s.split(Regex("\\s+")).filter { it.isNotEmpty() }
+
+        private val pasteTag = Regex("<pasted_content id=\"\\w+\">\\n?|\\n?</pasted_content[^>]*>")
+
+        /** Messages stored before styrd unwrapped Claude's long pastes carry its
+         *  `<pasted_content id="…">…</pasted_content>` tags: show the text only. */
+        fun withoutPasteTags(text: String): String =
+            if (!text.contains("<pasted_content id=")) text else text.replace(pasteTag, "").trim()
     }
 }
