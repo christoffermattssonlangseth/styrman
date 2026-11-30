@@ -241,7 +241,7 @@ html.has-js .toast[data-step].gone { opacity: 0; transform: translateY(-8px) sca
   .c-consult { grid-column: span 4; grid-row: span 2; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 2.5rem; }
   .c-consult .cell-art { margin-top: 2rem; }
   .c-approve, .c-status { grid-column: span 2; }
-  .c-voice, .c-new, .c-usage { grid-column: span 2; }
+  .c-voice, .c-new, .c-usage, .c-ask, .c-show, .c-net { grid-column: span 2; }
   .c-consult .cell-text { align-self: start; }
 }
 @media (min-width: 40rem) and (max-width: 61.99rem) {
@@ -345,3 +345,16 @@ html.has-js .toast[data-step].gone { opacity: 0; transform: translateY(-8px) sca
 .prose li { margin-bottom: .5rem; }
 .prose a { color: var(--signal-deep); }
 .page-lead { color: var(--band-muted); max-width: 40rem; margin-top: 1.25rem; font-size: 1.125rem; }
+
+/* Questions, figures, the safety net */
+.mc-q { font-size: .82rem; font-weight: 600; margin: .35rem 0 .5rem; }
+.opt { display: flex; align-items: center; gap: .5rem; font-size: .78rem; padding: .4rem .55rem; border-radius: .5rem; background: rgba(0,0,0,.04); margin-top: .3rem; }
+.opt.on { background: color-mix(in srgb, var(--claude) 14%, transparent); font-weight: 600; }
+.radio { width: .7rem; height: .7rem; border-radius: 50%; border: 1.5px solid currentColor; opacity: .5; flex: none; }
+.opt.on .radio { background: var(--claude); border-color: var(--claude); opacity: 1; }
+.mini-fig { margin: 1.25rem 0 0; padding: .75rem; border-radius: .75rem; background: rgba(0,0,0,.04); color: var(--codex); }
+.mini-fig svg { width: 100%; height: auto; display: block; }
+.mini-fig figcaption { font-size: .72rem; opacity: .7; margin-top: .4rem; color: inherit; filter: grayscale(1); }
+.keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: .4rem; margin-top: 1.25rem; }
+.keys span { text-align: center; font: 600 .78rem ui-monospace, SFMono-Regular, Menlo, monospace; padding: .55rem 0; border-radius: .45rem; background: #2a2a28; color: #f5f4ee; }
+.keys .enter { background: #43423e; }
