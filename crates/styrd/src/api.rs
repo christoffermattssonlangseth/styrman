@@ -1302,6 +1302,22 @@ impl Connection {
             },
             ClientMsg::Command {
                 session,
+                command: styr_core::Command::PressKeys { keys },
+            } => match self.daemon.press_keys(&session, &keys) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    send(
+                        tx,
+                        &ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    )
+                    .await
+                }
+            },
+            ClientMsg::Command {
+                session,
                 command: styr_core::Command::Interrupt,
             } => match self.daemon.interrupt(&session) {
                 Ok(()) => Ok(()),

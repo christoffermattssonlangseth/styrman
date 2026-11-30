@@ -395,6 +395,8 @@ struct SessionDetailView: View {
                     Group {
                         if p.isQuestion {
                             QuestionCard(item: p, sessionId: sessionId, pinned: true)
+                        } else if p.isTerminalWait {
+                            TerminalWaitingCard(item: p, sessionId: sessionId, agent: summary.agent)
                         } else {
                             PermissionCard(item: p, title: displayTitle(p.tool, cwd: summary.cwd), sessionId: sessionId, cwd: summary.cwd, pinned: true)
                         }
@@ -518,6 +520,8 @@ struct TimelineRow: View {
                 .padding(.vertical, -4)
         case .permission(_, let p) where p.isQuestion && !p.isOpen:
             QuestionCard(item: p, sessionId: sessionId)
+        case .permission(_, let p) where p.isTerminalWait && !p.isOpen:
+            TerminalWaitingCard(item: p, sessionId: sessionId, agent: agent)
         case .permission(_, let p) where p.isOpen:
             // The card itself is pinned above the message box.
             Label("Waiting for your answer below", systemImage: "hand.raised.fill")
@@ -1970,6 +1974,8 @@ struct TerminalSheet: View {
                         .onEnded { v in zoom = min(4, max(0.6, zoom * v.magnification)) }
                 )
             }
+            // Keys, to answer whatever waits there (menus, questions, setup screens).
+            .safeAreaInset(edge: .bottom, spacing: 0) { TerminalKeys(sessionId: sessionId) }
             .background(Color(red: 0.07, green: 0.07, blue: 0.08))
             .navigationTitle("Terminal")
             .navigationBarTitleDisplayMode(.inline)

@@ -22,7 +22,8 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// 1: stop a turn (`Response::Interrupt`) and show the screen (`Response::WatchScreen`).
 /// 2: restart with another model or effort (`Response::Restart`).
 /// 3: title its terminal tab (`Response::SetTitle`).
-pub const WRAPPER_LEVEL: u32 = 3;
+/// 4: press keys the phone sends (`Response::PressKeys`).
+pub const WRAPPER_LEVEL: u32 = 4;
 /// Below this a wrapper lacks Stop or Terminal: the phone says to restart it.
 pub const WRAPPER_LEVEL_FULL: u32 = 2;
 
@@ -157,6 +158,11 @@ pub enum Request {
         request: crate::ids::RequestId,
         option: String,
     },
+    /// Press keys in a session's terminal as the phone would (tests).
+    PressKeys {
+        session: SessionId,
+        keys: Vec<String>,
+    },
     /// Show a file on the phone, in the session `launch_id` (or `session`) belongs
     /// to (`styr show`).
     ShowFile {
@@ -283,6 +289,10 @@ pub enum Response {
     },
     /// Stop the agent's current turn (Esc in its terminal; see `Command::Interrupt`).
     Interrupt,
+    /// Press these keys in the agent's terminal (see `Command::PressKeys`).
+    PressKeys {
+        keys: Vec<String>,
+    },
     /// Send the screen for the next 20 s (a phone is watching).
     WatchScreen,
     /// Quit the agent and start it again in the same terminal, resuming conversation
@@ -402,6 +412,37 @@ pub struct HookOutput {
     pub stdout: Option<serde_json::Value>,
     pub exit: Option<HookExit>,
 }
+
+/// The keys a phone may press in an agent's terminal, to answer what Styrman can't
+/// read for it: names → bytes. Nothing that types text or edits a line.
+pub fn key_bytes(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "up" => b"\x1b[A",
+        "down" => b"\x1b[B",
+        "right" => b"\x1b[C",
+        "left" => b"\x1b[D",
+        "enter" => b"\r",
+        "esc" => b"\x1b",
+        "tab" => b"\t",
+        "space" => b" ",
+        "y" => b"y",
+        "n" => b"n",
+        "1" => b"1",
+        "2" => b"2",
+        "3" => b"3",
+        "4" => b"4",
+        "5" => b"5",
+        "6" => b"6",
+        "7" => b"7",
+        "8" => b"8",
+        "9" => b"9",
+        _ => return None,
+    })
+}
+
+/// The title of a "waiting in the terminal" report: something on the agent's screen
+/// waits for an answer that Styrman can't read as a menu (no options).
+pub const WAITING_IN_TERMINAL: &str = "Waiting for you in the terminal";
 
 /// A permission menu read off the agent's screen by a terminal wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

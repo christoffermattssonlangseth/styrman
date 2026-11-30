@@ -21,6 +21,11 @@ pub enum Command {
     },
     /// Stop the current turn, where the agent supports it.
     Interrupt,
+    /// Press keys in the agent's terminal (names from `ipc::key_bytes`), to answer
+    /// something there that Styrman can't read. Only for sessions in `styr <agent>`.
+    PressKeys {
+        keys: Vec<String>,
+    },
     SetSharing {
         shared: bool,
     },

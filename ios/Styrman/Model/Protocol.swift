@@ -534,6 +534,9 @@ enum ClientMsg: Encodable, Sendable {
     case endSession(session: String)
     case rename(session: String, name: String)
     case interrupt(session: String)
+    /// Keys pressed in the agent's terminal: "up", "down", "left", "right", "enter",
+    /// "esc", "tab", "space", "y", "n", "1"…"9".
+    case pressKeys(session: String, keys: [String])
     case watchScreen(session: String)
     case getChanges(session: String)
     case commit(session: String, message: String, push: Bool)
@@ -541,7 +544,7 @@ enum ClientMsg: Encodable, Sendable {
     case setModel(session: String, model: String?, effort: String?)
     case setNotifications(on: Bool, finished: Bool)
 
-    private enum K: String, CodingKey { case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq" }
+    private enum K: String, CodingKey { case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: K.self)
@@ -575,6 +578,11 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("command", forKey: .type); try c.encode(s, forKey: .session)
             var cmd = c.nestedContainer(keyedBy: K.self, forKey: .command)
             try cmd.encode("interrupt", forKey: .type)
+        case .pressKeys(let s, let keys):
+            try c.encode("command", forKey: .type); try c.encode(s, forKey: .session)
+            var cmd = c.nestedContainer(keyedBy: K.self, forKey: .command)
+            try cmd.encode("press_keys", forKey: .type)
+            try cmd.encode(keys, forKey: .keys)
         case .endSession(let s):
             try c.encode("command", forKey: .type); try c.encode(s, forKey: .session)
             var cmd = c.nestedContainer(keyedBy: K.self, forKey: .command)

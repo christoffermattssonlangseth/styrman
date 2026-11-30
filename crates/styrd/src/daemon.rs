@@ -1130,6 +1130,32 @@ impl Daemon {
         Ok(())
     }
 
+    /// From the phone: press keys in the agent's terminal, to answer something there
+    /// Styrman can't read for you (an unknown question, a setup screen).
+    pub fn press_keys(&self, session: &SessionId, keys: &[String]) -> Result<()> {
+        anyhow::ensure!(!keys.is_empty() && keys.len() <= 20, "no keys");
+        if let Some(k) = keys.iter().find(|k| styr_core::ipc::key_bytes(k).is_none()) {
+            anyhow::bail!("'{k}' isn't a key the phone can press");
+        }
+        self.summary(session)?
+            .filter(|s| s.shared)
+            .context("unknown session")?;
+        let launch = self
+            .terminals
+            .launch_of(session)
+            .filter(|_| self.terminals.is_live(session))
+            .context(
+                "Its terminal isn't one Styrman runs (start it with `styr` or from the phone).",
+            )?;
+        anyhow::ensure!(
+            self.terminals.level_of(&launch) >= 4,
+            "{OLDER_WRAPPER} to press keys in it from here."
+        );
+        tracing::info!(%session, ?keys, "keys from the phone");
+        self.terminals.press_keys(&launch, keys.to_vec());
+        Ok(())
+    }
+
     /// From the phone: stop the current turn (Esc in the agent's terminal). The turn is
     /// marked as interrupted right away: Claude reports no end for an interrupted turn.
     pub fn interrupt(&self, session: &SessionId) -> Result<()> {
@@ -1540,6 +1566,9 @@ impl Daemon {
                         },
                     })
             }
+            Request::PressKeys { session, keys } => {
+                self.press_keys(&session, &keys).map(|()| Response::Ok)
+            }
             Request::AnswerPermission {
                 session,
                 request,
@@ -1616,6 +1645,9 @@ impl Daemon {
                         Ok(Response::SetTitle { title })
                     }
                     Some(crate::terminals::TerminalAction::Interrupt) => Ok(Response::Interrupt),
+                    Some(crate::terminals::TerminalAction::PressKeys(keys)) => {
+                        Ok(Response::PressKeys { keys })
+                    }
                     Some(crate::terminals::TerminalAction::Restart(r)) => Ok(Response::Restart {
                         resume: r.resume,
                         model: r.model,

@@ -466,6 +466,140 @@ fn real_agy_trust_question_reaches_the_phone() {
         replied(&events(&c, &session), "AGY-OK").then_some(())
     });
     eprintln!("live: agy got the message sent before it was trusted");
+    term.pump(8.0);
+    // Nothing else should look like it waits for you.
+    let stray: Vec<String> = events(&c, &session)
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::PermissionRequested { tool, .. } if tool.name == "terminal" => {
+                Some(tool.input["screen"].as_str().unwrap_or("").to_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "a stray 'waiting' card for agy:\n{}",
+        stray.join("\n---\n")
+    );
+
+    let _ = c.call(&Request::ForgetSessions { ids: vec![session] });
+    // SAFETY: our child's own process group.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let _ = child.wait();
+}
+
+/// The safety net: Claude, started from the phone in a folder it has never been
+/// trusted in, shows its "trust this folder?" screen, which Styrman has no reader
+/// for. It must still reach the phone ("waiting for you in the terminal"), and the
+/// phone's keys must answer it.
+#[test]
+#[ignore = "live: real Claude Code and this Mac's styrd"]
+fn an_unknown_dialog_reaches_the_phone_and_its_keys_answer_it() {
+    let c = client();
+    assert!(c.call(&Request::Hello).is_ok(), "styrd isn't running");
+    // Outside any folder Claude trusts.
+    let dir = tempfile::tempdir().unwrap();
+    let work = std::fs::canonicalize(dir.path()).unwrap();
+    let launch = format!("{:016x}", std::process::id() as u64 * 104_729 + 99);
+    let r = c
+        .call(&Request::ShareLaunch {
+            launch_id: launch.clone(),
+            shared: true,
+            agent: Some(styr_core::ids::AgentKind::Claude),
+            cwd: Some(work.clone()),
+            agent_pid: None,
+        })
+        .expect("placeholder");
+    assert!(!matches!(r, Response::Error { .. }), "{r:?}");
+    let session = match c.call(&Request::ListSessions {
+        include_unshared: true,
+    }) {
+        Ok(Response::Sessions { sessions }) => sessions
+            .into_iter()
+            .find(|s| s.native_id == format!("launch:{launch}"))
+            .map(|s| s.id)
+            .expect("placeholder session"),
+        r => panic!("{r:?}"),
+    };
+    let _ = c.call(&Request::RenameSession {
+        session: session.clone(),
+        name: "Styrman self-test".into(),
+    });
+
+    let (master, slave) = open_pty();
+    let stdio = || Stdio::from(slave.try_clone().unwrap());
+    let mut child = Command::new(STYR)
+        .args(["claude", "--model", MODEL])
+        .current_dir(&work)
+        .env("STYR_PRESET_LAUNCH_ID", &launch)
+        .env("STYR_BIN", STYR)
+        .env("TERM", "xterm-256color")
+        .env_remove("STYR_WRAPPED")
+        .env_remove("STYR_LAUNCH_ID")
+        .env_remove("CLAUDECODE")
+        .stdin(stdio())
+        .stdout(stdio())
+        .stderr(stdio())
+        .process_group(0)
+        .spawn()
+        .expect("styr claude");
+    let _cleanup = KillGroup(child.id() as i32);
+    drop(slave);
+    let mut term = Term {
+        master,
+        screen: vt100::Parser::new(nz(50), nz(140), 0),
+        raw: Vec::new(),
+    };
+
+    let (request, screen) = wait(&mut term, "a 'waiting in the terminal' card", 60, |_| {
+        events(&c, &session)
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::PermissionRequested { request, tool, .. } if tool.name == "terminal" => {
+                    Some((request.clone(), tool.input["screen"].as_str()?.to_owned()))
+                }
+                _ => None,
+            })
+    });
+    eprintln!("live: the phone sees:\n{screen}");
+    // Answer as from the phone's terminal view: arrow down from the highlighted
+    // option to "Yes", then Enter (Claude's trust options have no numbers).
+    let opts: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('❯') || l.starts_with("Yes") || l.starts_with("No"))
+        .collect();
+    let at = opts
+        .iter()
+        .position(|l| l.starts_with('❯'))
+        .expect("a highlighted option");
+    let yes = opts
+        .iter()
+        .position(|l| l.trim_start_matches('❯').trim().starts_with("Yes"))
+        .expect("a Yes option");
+    let mut keys: Vec<String> =
+        vec![if yes > at { "down" } else { "up" }.to_owned(); yes.abs_diff(at)];
+    keys.push("enter".into());
+    let r = c
+        .call(&Request::PressKeys {
+            session: session.clone(),
+            keys,
+        })
+        .expect("keys");
+    assert!(matches!(r, Response::Ok), "{r:?}");
+    wait(&mut term, "the card to close once answered", 30, |_| {
+        events(&c, &session)
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::PermissionResolved { request: r, .. } if *r == request))
+            .then_some(())
+    });
+    wait(&mut term, "Claude past its trust screen", 30, |t| {
+        let s = t.text();
+        (!s.contains("Quick safety check") && s.contains("Claude Code v")).then_some(())
+    });
+    eprintln!("live: unknown dialog answered from the phone");
 
     let _ = c.call(&Request::ForgetSessions { ids: vec![session] });
     // SAFETY: our child's own process group.

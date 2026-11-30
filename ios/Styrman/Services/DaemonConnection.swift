@@ -478,6 +478,14 @@ final class DaemonConnection {
         send(.watchScreen(session: session))
     }
 
+    /// Press keys in the agent's terminal, to answer what the app can't show as a card.
+    func pressKeys(_ session: String, _ keys: [String]) {
+        guard state == .connected else { return }
+        send(.pressKeys(session: session, keys: keys))
+        // The screen follows, a moment later.
+        Task { try? await Task.sleep(for: .milliseconds(400)); watchScreen(session) }
+    }
+
     /// Stop the agent's current turn (Esc in its terminal).
     func interrupt(_ session: String) {
         guard state == .connected else { return }

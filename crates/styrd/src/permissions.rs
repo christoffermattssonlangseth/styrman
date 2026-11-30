@@ -84,6 +84,11 @@ impl Broker {
     pub fn is_pending(&self, request: &RequestId) -> bool {
         self.lock().contains_key(request)
     }
+
+    /// Whether a hook is waiting for the phone's answer in `session`.
+    pub fn has_pending(&self, session: &SessionId) -> bool {
+        self.lock().values().any(|p| &p.session == session)
+    }
 }
 
 /// Records the resolution exactly once, including when the wait is cancelled.

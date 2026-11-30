@@ -1637,8 +1637,9 @@ pub fn run(
             }
         })
     };
-    // Permission menus on screen → daemon (agents without a permission hook).
-    if let Some(detect) = detector {
+    // Permission menus on screen → daemon (agents without a permission hook), and
+    // for every agent any other dialog left waiting (see `waiting_dialog`).
+    if emulate_screen {
         let (screen, on_screen, reported, done, blocked, line) = (
             screen.clone(),
             on_screen.clone(),
@@ -1652,6 +1653,7 @@ pub fn run(
             let client =
                 Client::new(Paths::resolve().socket).with_timeout(Some(Duration::from_secs(2)));
             let mut announcer = Announcer::default();
+            let mut waiting = Waiting::default();
             let mut blocked_since: Option<std::time::Instant> = None;
             let mut dumped = false;
             while !done.load(Ordering::Relaxed) {
@@ -1661,10 +1663,18 @@ pub fn run(
                     .unwrap_or_else(|p| p.into_inner())
                     .screen()
                     .contents();
-                let now = detect(&contents);
+                let at = std::time::Instant::now();
+                let known = detector.and_then(|d| d(&contents));
+                let now = match known.clone() {
+                    Some(p) => {
+                        waiting = Waiting::default();
+                        Some(p)
+                    }
+                    None => waiting.check(&contents, at),
+                };
                 // Waiting for an approval, but no menu we can read: keep a copy of the
                 // screen (private, local) so the detector can be fixed.
-                if blocked.load(Ordering::Relaxed) && now.is_none() {
+                if detector.is_some() && blocked.load(Ordering::Relaxed) && known.is_none() {
                     let since = *blocked_since.get_or_insert_with(std::time::Instant::now);
                     if !dumped && since.elapsed() > Duration::from_secs(2) {
                         dumped = true;
@@ -1678,7 +1688,6 @@ pub fn run(
                 line.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .menu(now.is_some());
-                let at = std::time::Instant::now();
                 if announcer.due(&now, at, MENU_REANNOUNCE) {
                     let sent = client.call(&Request::TerminalPrompt {
                         launch_id: launch_id.clone(),
@@ -1873,6 +1882,85 @@ pub fn codex_ready(screen: &str) -> bool {
         })
 }
 
+/// Something on screen waits for an answer: a dialog's footer ("Enter to select",
+/// "esc to cancel", "(y/n)", …) at the bottom, and no input box with text room.
+/// Returns its lines (the bottom of the screen) for the phone. This is the safety
+/// net under the menus Styrman reads: a question no one taught it still reaches
+/// the phone, where the terminal view's keys answer it.
+pub fn waiting_dialog(screen: &str) -> Option<String> {
+    const FOOTERS: [&str; 13] = [
+        "enter to select",
+        "enter to confirm",
+        "enter confirm",
+        "enter continue",
+        "press enter",
+        "esc to cancel",
+        "esc to go back",
+        "esc back",
+        "↑/↓",
+        "tab/arrow keys",
+        "(y/n)",
+        "[y/n]",
+        "navigate",
+    ];
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let bottom = &lines[lines.len().saturating_sub(16)..];
+    let tail = &bottom[bottom.len().saturating_sub(4)..];
+    let footer = tail.iter().any(|l| {
+        let l = l.to_lowercase();
+        FOOTERS.iter().any(|f| l.contains(f))
+    });
+    footer.then(|| {
+        bottom
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+/// Reports a waiting dialog only once the screen has held still a few seconds (not
+/// a menu flashing past), and keeps reporting the same one while it stays, though
+/// the highlight moves.
+#[derive(Default)]
+struct Waiting {
+    last: String,
+    since: Option<std::time::Instant>,
+    shown: Option<TerminalPrompt>,
+}
+
+/// How long a dialog must stay on screen before the phone hears of it.
+const WAITING_AFTER: Duration = Duration::from_secs(5);
+
+impl Waiting {
+    fn check(&mut self, screen: &str, at: std::time::Instant) -> Option<TerminalPrompt> {
+        let Some(detail) = waiting_dialog(screen) else {
+            *self = Self::default();
+            return None;
+        };
+        if let Some(p) = &self.shown {
+            return Some(p.clone());
+        }
+        if screen != self.last {
+            self.last = screen.to_owned();
+            self.since = Some(at);
+            return None;
+        }
+        if self
+            .since
+            .is_some_and(|s| at.saturating_duration_since(s) >= WAITING_AFTER)
+        {
+            self.shown = Some(TerminalPrompt {
+                title: styr_core::ipc::WAITING_IN_TERMINAL.into(),
+                detail,
+                options: vec![],
+                selected: 0,
+            });
+        }
+        self.shown.clone()
+    }
+}
+
 /// agy is at its input box: no menu open (such as "Do you trust the contents of
 /// this project?"), and its footer is on screen. After that question agy announces
 /// itself only with the first message, so a message from the phone waits for this
@@ -2061,7 +2149,9 @@ impl<W: Write> Ctx<W> {
                     )
                 };
                 let typing = lock(&self.line).typing(box_text, std::time::Instant::now());
-                let menu_open = self.menu(&contents).is_some();
+                // Any dialog, read or not: keys typed there would answer it.
+                let menu_open =
+                    self.menu(&contents).is_some() || waiting_dialog(&contents).is_some();
                 let ready = if self.codex {
                     codex_ready(&contents)
                 } else if self.agy {
@@ -2196,6 +2286,20 @@ fn inject_loop(
             }
             Ok(Response::WatchScreen) => {
                 SCREEN_UNTIL.store(now_ms() + 20_000, Ordering::Relaxed);
+            }
+            Ok(Response::PressKeys { keys }) => {
+                // Keys from the phone, to answer what Styrman can't read; a short
+                // pause between them, as a person's would be.
+                for k in keys {
+                    if let Some(b) = styr_core::ipc::key_bytes(&k) {
+                        {
+                            let mut f = w.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = f.write_all(b);
+                            let _ = f.flush();
+                        }
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                }
             }
             Ok(Response::Interrupt) => {
                 // Esc stops the turn in Claude Code and Codex.
@@ -2913,6 +3017,45 @@ mod tests {
         let s = "  Would you like to run the following command?\n› 1. Yes, proceed (y)\n  2. No (esc)\n";
         assert_eq!(detect_codex_prompt(s), None);
         assert_eq!(detect_codex_prompt("› Ask Codex to do anything"), None);
+    }
+
+    /// The safety net: screens from the agents as they were, dialogs and not.
+    #[test]
+    fn any_dialog_left_waiting_is_noticed() {
+        // Claude's question, timed out on the phone (Nov 29, reCORD).
+        let claude_q = "←  ☒ Onset fig  ☐ New tests  ✔ Submit  →\n│ Which new tests should run?\n❯ 1. [ ] Kukanja identity check\n  2. [ ] Coupling, context fixed\n  5. [ ] Type something\n     Submit\n─────\n  6. Chat about this\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n";
+        assert!(waiting_dialog(claude_q).is_some_and(|d| d.contains("Which new tests")));
+        // agy's trust question; Codex's approval.
+        assert!(waiting_dialog("Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n").is_some());
+        assert!(waiting_dialog("  $ touch x\n› 1. Yes, proceed (y)\n  2. No (esc)\n  Press enter to confirm or esc to cancel\n").is_some());
+        // At work or at the input box: nothing waits.
+        let claude_idle = "✻ Gitifying… (30m 5s · ↓ 9.4k tokens)\n─────\n❯ \n─────\n  ⏵⏵ auto mode on · 1 shell · esc to interrupt · ↓ to manage\n";
+        assert!(waiting_dialog(claude_idle).is_none());
+        let codex_idle = "  Worked for 29s • 09:20\n› Ask Codex to do anything\n  GPT-6.2-Sol default · ~/work/bylta\n  ← for agents · ? for shortcuts      ⚠ 3 warnings · f2 to view\n";
+        assert!(waiting_dialog(codex_idle).is_none());
+        let agy_idle = "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n? for shortcuts      auto · Gemini 4 Neon · medium\n";
+        assert!(waiting_dialog(agy_idle).is_none());
+    }
+
+    #[test]
+    fn a_dialog_reaches_the_phone_once_it_stays() {
+        let s = "Pick one\n❯ 1. A\n  2. B\nEnter to select · Esc to cancel\n";
+        let t0 = std::time::Instant::now();
+        let mut w = Waiting::default();
+        assert!(w.check(s, t0).is_none(), "just appeared");
+        assert!(w.check(s, t0 + Duration::from_secs(2)).is_none());
+        let p = w
+            .check(s, t0 + WAITING_AFTER)
+            .expect("held still long enough");
+        assert!(p.options.is_empty() && p.detail.contains("Pick one"));
+        // The highlight moves: still the same report, not a new card.
+        let moved = s.replace("❯ 1. A\n  2. B", "  1. A\n❯ 2. B");
+        assert_eq!(w.check(&moved, t0 + WAITING_AFTER), Some(p));
+        assert!(
+            w.check("❯ \n? for shortcuts\n", t0 + WAITING_AFTER)
+                .is_none(),
+            "gone"
+        );
     }
 
     #[test]

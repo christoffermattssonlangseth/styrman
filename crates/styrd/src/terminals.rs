@@ -40,6 +40,8 @@ pub enum TerminalAction {
     Title(String),
     /// Stop the current turn (Esc).
     Interrupt,
+    /// Press keys (names from `styr_core::ipc::key_bytes`).
+    PressKeys(Vec<String>),
     /// Send the screen for a while (a phone is watching).
     WatchScreen,
     Restart(Restart),
@@ -106,6 +108,8 @@ struct Inner {
     ends: std::collections::HashSet<String>,
     /// Launches asked to stop their turn, not yet told.
     interrupts: std::collections::HashSet<String>,
+    /// Keys from the phone not yet handed to the wrapper, per launch, in order.
+    keys: HashMap<String, Vec<String>>,
     /// Launches asked for their screen, not yet told.
     screens: std::collections::HashSet<String>,
     /// The permission mode the agent shows, per launch.
@@ -326,6 +330,8 @@ impl Terminals {
             let _ = tx.send(TerminalAction::Restart(r));
         } else if g.interrupts.remove(launch) {
             let _ = tx.send(TerminalAction::Interrupt);
+        } else if let Some(k) = g.keys.remove(launch) {
+            let _ = tx.send(TerminalAction::PressKeys(k));
         } else if g.screens.remove(launch) {
             let _ = tx.send(TerminalAction::WatchScreen);
         } else if let Some(i) = g.selects.remove(launch).and_then(|(r, i)| {
@@ -522,6 +528,21 @@ impl Terminals {
         }
     }
 
+    /// Press keys in the wrapper's terminal (from the phone).
+    pub fn press_keys(&self, launch: &str, keys: Vec<String>) {
+        let mut g = self.lock();
+        g.last_seen.insert(launch.to_owned(), Instant::now());
+        let keys = match g.attached.remove(launch) {
+            Some(tx) => match tx.send(TerminalAction::PressKeys(keys)) {
+                Ok(()) => return,
+                Err(TerminalAction::PressKeys(k)) => k,
+                Err(_) => return,
+            },
+            None => keys,
+        };
+        g.keys.entry(launch.to_owned()).or_default().extend(keys);
+    }
+
     /// Ask the wrapper to quit its agent.
     pub fn end(&self, launch: &str) {
         let mut g = self.lock();
@@ -655,6 +676,18 @@ impl Daemon {
                     e.prompt = p;
                 }
             }
+            // "Waiting in the terminal" while Claude's own question or approval is
+            // also on the phone: that card covers it. Its next report (every 5 s)
+            // shows it if that one goes unanswered.
+            (Some(p), None)
+                if p.options.is_empty()
+                    && self.terminals.sessions_of(launch).iter().any(|s| {
+                        self.summary(s)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| s.status == SessionStatus::NeedsApproval)
+                            && self.broker.has_pending(s)
+                    }) => {}
             (Some(p), prev) => {
                 if let Some(prev) = prev {
                     self.terminals.menu_gone(launch, &prev.request);
@@ -675,7 +708,17 @@ impl Daemon {
                 // wins: the last tool the agent announced can be an older one, and an
                 // approval card must never show a different command than the one asked about.
                 let from_screen = menu_tool(&p);
-                let tool = if from_screen.kind != ToolKind::Other {
+                let tool = if p.options.is_empty() {
+                    // A dialog Styrman can't read: the phone shows the screen's text
+                    // and offers its terminal, with keys, to answer it.
+                    ToolInfo {
+                        name: "terminal".into(),
+                        kind: ToolKind::Other,
+                        title: styr_core::ipc::WAITING_IN_TERMINAL.into(),
+                        input: serde_json::json!({ "screen": p.detail }),
+                        locations: vec![],
+                    }
+                } else if from_screen.kind != ToolKind::Other {
                     from_screen
                 } else {
                     self.terminals
@@ -714,7 +757,7 @@ impl Daemon {
                         request,
                         call: None,
                         tool,
-                        reason: Some(p.title.clone()),
+                        reason: (!p.options.is_empty()).then(|| p.title.clone()),
                         options,
                         expires_at_ms: None,
                     }],

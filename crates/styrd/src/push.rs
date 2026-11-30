@@ -435,6 +435,18 @@ pub fn notification_for(
             collapse_id: Some(format!("share-{session}")),
             request: None,
         }),
+        // A dialog in the terminal Styrman can't read: it opens the session, whose
+        // terminal view has the keys to answer it.
+        EventKind::PermissionRequested { tool, .. } if tool.name == "terminal" => {
+            Some(Notification {
+                title,
+                body: "Is waiting for you in its terminal".into(),
+                session: Some(session.clone()),
+                category: Some("QUESTION"),
+                collapse_id: Some(format!("perm-{session}")),
+                request: None,
+            })
+        }
         // Claude's multiple-choice question: no Allow / Deny on it; it opens the
         // session, where the question card is.
         EventKind::PermissionRequested { tool, .. } if tool.name == "AskUserQuestion" => {
