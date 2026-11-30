@@ -868,7 +868,7 @@ struct RenameSession: ViewModifier {
     func body(content: Content) -> some View {
         content.alert("Rename session", isPresented: Binding(get: { session != nil }, set: { if !$0 { session = nil } }),
                       presenting: session) { s in
-            TextField(SessionCard.topic(s.title) ?? s.repoName, text: $text)
+            TextField(s.repoName, text: $text)
                 .textInputAutocapitalization(.sentences)
             Button("Save") { connection.rename(s.id, to: text) }
             if s.name != nil {
