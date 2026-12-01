@@ -316,33 +316,38 @@ enum UsageText {
     }
 }
 
-/// An agent's room left as rings, one inside the other: its shortest window (the
-/// 5-hour one) outside, the next (the week) inside. Small enough for a toolbar.
-struct UsageRings: View {
+/// An agent's room left in its first two windows, in one quiet line: "5h 62% · Weekly 80%",
+/// each with a short bar. Fits the message box's bottom row.
+struct UsageLine: View {
     let provider: UsageProvider
-    var size: CGFloat = 28
 
     var body: some View {
         let c = Theme.color(for: provider.agent)
-        let windows = Array(provider.windows.prefix(2))
-        let line = size * 0.14
-        ZStack {
-            ForEach(Array(windows.enumerated()), id: \.offset) { i, w in
+        HStack(spacing: 10) {
+            ForEach(Array(provider.windows.prefix(2).enumerated()), id: \.offset) { _, w in
                 let left = min(max(1 - w.usedFraction, 0), 1)
-                let inset = CGFloat(i) * (line + 2)
-                ZStack {
-                    Circle().stroke(c.opacity(0.18), lineWidth: line)
-                    Circle().trim(from: 0, to: left)
-                        .stroke(left < 0.1 ? Color.orange : c, style: StrokeStyle(lineWidth: line, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+                HStack(spacing: 5) {
+                    Text(Self.short(w.title)).foregroundStyle(.tertiary)
+                    Text(UsageText.percent(left)).monospacedDigit()
+                        .foregroundStyle(left < 0.1 ? AnyShapeStyle(.orange) : AnyShapeStyle(Theme.textSecondary))
+                    Bar(fraction: left, color: left < 0.1 ? .orange : c.opacity(0.8))
+                        .frame(width: 22)
                 }
-                .padding(inset + line / 2)
             }
         }
-        .frame(width: size, height: size)
+        .font(.caption2.weight(.medium))
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
         .accessibilityElement()
         .accessibilityLabel("\(provider.shortName) usage")
-        .accessibilityValue(windows.map { "\($0.title): \(UsageText.percent(max(0, 1 - $0.usedFraction))) left" }
+        .accessibilityValue(provider.windows.prefix(2).map { "\($0.title): \(UsageText.percent(max(0, 1 - $0.usedFraction))) left" }
             .joined(separator: ", "))
+    }
+
+    /// "5h Window" → "5h", "Weekly Cap" → "Weekly".
+    static func short(_ title: String) -> String {
+        title.split(separator: " ").first.map(String.init) ?? title
     }
 }

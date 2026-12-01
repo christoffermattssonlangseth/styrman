@@ -319,12 +319,6 @@ struct SessionDetailView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            if let usage = connection.usage?.first(where: { $0.agent == summary.agent }), !usage.windows.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showUsage = true } label: { UsageRings(provider: usage) }
-                        .accessibilityHint("Shows usage limits")
-                }
-            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     if summary.status != .done, let mode = summary.mode.flatMap(PermissionMode.init) {
@@ -426,7 +420,9 @@ struct SessionDetailView: View {
                 }
                 if summary.acceptsPrompts {
                     Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName,
-                             canStop: summary.hasLiveControls)
+                             canStop: summary.hasLiveControls,
+                             usage: connection.usage?.first { $0.agent == summary.agent },
+                             showUsage: { showUsage = true })
                         .onChange(of: speaker.autoRead) { _, on in
                             // Turning it on reads the latest reply, so you hear where things are.
                             if on, let r = latestReply(timeline) { speaker.speak(r.text, id: r.id, agent: summary.agent) }
@@ -1123,6 +1119,9 @@ struct Composer: View {
     let agent: String
     /// Runs in `styr`: its turn can be stopped from here.
     var canStop = false
+    /// The agent's usage limits, shown quietly in the box's bottom row.
+    var usage: UsageProvider? = nil
+    var showUsage: () -> Void = {}
     @State private var text = ""
     @FocusState private var focused: Bool
     @State private var dictation = Dictation()
@@ -1211,7 +1210,12 @@ struct Composer: View {
                     .tint(Theme.textSecondary)
                     .disabled(status == .done || sending)
                     .accessibilityLabel("Attach images or files")
-                    Spacer()
+                    if let usage, !usage.windows.isEmpty {
+                        Button(action: showUsage) { UsageLine(provider: usage) }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("Shows usage limits")
+                    }
+                    Spacer(minLength: 4)
                     Button {
                         if !dictation.isListening {
                             beforeDictation = text.isEmpty || text.hasSuffix(" ") ? text : text + " "
