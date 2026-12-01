@@ -26,6 +26,11 @@ struct StyrmanApp: App {
                         LiveActivities.shared.update(sessions, host: connection.host)
                     }
                 }
+                .onChange(of: connection.state, initial: true) { _, state in
+                    // Whether the Mac has natural voices (and wake them up).
+                    Speaker.shared.connection = connection
+                    if state == .connected { Task { await Speaker.shared.refreshMac() } }
+                }
                 .onChange(of: connection.sessionsLoaded) { _, loaded in
                     if loaded {
                         LiveActivities.shared.update(connection.sessions, host: connection.host)

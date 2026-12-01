@@ -112,7 +112,11 @@ struct SessionDetailView: View {
             .animation(.snappy, value: openPermission(timeline)?.request)
         }
 
-        .onAppear { connection.watch(sessionId) }
+        .onAppear {
+            connection.watch(sessionId)
+            // Wake the Mac's voice now, so a reply read aloud starts without a wait.
+            if speaker.autoRead { Task { await speaker.refreshMac() } }
+        }
         .onChange(of: timeline.isLive, initial: true) { _, live in
             if live, baseline == nil { baseline = .some(latestReply(timeline)?.id) }
         }

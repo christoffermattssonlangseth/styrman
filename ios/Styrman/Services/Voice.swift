@@ -5,7 +5,8 @@ import Speech
 // Voice, both ways, entirely on the phone:
 // - Dictation: speech → text in the message box (Apple's speech recognizer, kept on
 //   the device when the device supports it, so prompts about your code stay local).
-// - Read aloud: replies → speech (AVSpeechSynthesizer), with a different voice per agent.
+// - Read aloud: replies → speech, with a different voice per agent: natural voices
+//   made on the paired Mac when it has them (see MacVoice), else AVSpeechSynthesizer.
 
 /// Dictation into the message box.
 @MainActor @Observable
@@ -153,6 +154,16 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private let synth = AVSpeechSynthesizer()
+    private let chunkPlayer = ChunkPlayer()
+    /// Where the Mac's voices come from (set by the app).
+    weak var connection: DaemonConnection?
+    /// What the Mac said about its voices, once asked (nil: not asked, or unreachable).
+    private(set) var macStatus: MacVoice.Status?
+    /// Why the Mac's voice last failed (shown in settings); the phone's voice read instead.
+    private(set) var macError: String?
+
+    /// Whether replies are read with the Mac's voices.
+    var usesMac: Bool { MacVoice.on && macStatus?.ready == true }
 
     override init() {
         super.init()
@@ -172,8 +183,40 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
         stop()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
-        let voice = VoiceChoice.voice(for: agent)
         speakingId = id
+        if usesMac, let connection, connection.state == .connected, MacVoice.readsLanguage(of: text) {
+            speakOnMac(MacVoice.chunks(parts), id: id, agent: agent, connection: connection)
+        } else {
+            speakOnPhone(parts, agent: agent)
+        }
+    }
+
+    /// Ask the Mac whether it has voices (and wake them, so the next reply starts quickly).
+    func refreshMac() async {
+        guard let connection, connection.state == .connected else { return }
+        if let status = try? await connection.speechStatus() { macStatus = status }
+    }
+
+    private func speakOnMac(_ chunks: [String], id: String, agent: AgentKind, connection: DaemonConnection) {
+        let voice = MacVoice.voice(for: agent)
+        chunkPlayer.play(chunks, fetch: { [weak connection] text, first in
+            guard let connection else { throw CancellationError() }
+            // Waiting long for the first words is worse than the phone's own voice.
+            return try await connection.speech(text, voice: voice, timeout: first ? 15 : 60)
+        }, failed: { [weak self] error, unread in
+            guard let self, self.speakingId == id else { return }
+            self.macError = error.localizedDescription
+            self.speakOnPhone(unread.flatMap(SpeechText.paragraphs), agent: agent)
+        }, done: { [weak self] in
+            guard let self, self.speakingId == id else { return }
+            self.macError = nil
+            self.remaining = 1
+            self.done()
+        })
+    }
+
+    private func speakOnPhone(_ parts: [String], agent: AgentKind) {
+        let voice = VoiceChoice.voice(for: agent)
         remaining = parts.count
         // One utterance per paragraph or list item, with a short breath between them:
         // closer to how a person reads than one long run.
@@ -194,7 +237,9 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         remaining = 0
+        chunkPlayer.stop()
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+        if speakingId != nil { releaseAudioSoon() }
         speakingId = nil
     }
 
@@ -210,8 +255,12 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
         remaining = max(0, remaining - 1)
         guard remaining == 0 else { return }
         speakingId = nil
-        // Let the voice's last samples play out before letting go of the audio:
-        // deactivating right away cuts them off with a click.
+        releaseAudioSoon()
+    }
+
+    /// Let the voice's last samples play out before letting go of the audio (and
+    /// un-ducking other apps): deactivating right away cuts them off with a click.
+    private func releaseAudioSoon() {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard let self, self.speakingId == nil, !self.synth.isSpeaking else { return }

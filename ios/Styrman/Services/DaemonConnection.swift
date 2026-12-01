@@ -606,6 +606,40 @@ final class DaemonConnection {
         return true
     }
 
+    /// Whether the Mac reads aloud (`styr voice setup`), and its voices. Asking
+    /// also wakes its voice, so the next reply starts without a wait.
+    func speechStatus() async throws -> MacVoice.Status {
+        guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
+        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        var req = URLRequest(url: base.appending(path: "v1/speech"))
+        req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 10
+        let (body, resp) = try await self.session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        // An older styrd has no voice: the same as not set up.
+        guard status == 200 else { return MacVoice.Status(ready: false, voices: []) }
+        return try JSONDecoder().decode(MacVoice.Status.self, from: body)
+    }
+
+    /// `text` read by the Mac in `voice`, as WAV audio.
+    func speech(_ text: String, voice: String, timeout: TimeInterval) async throws -> Data {
+        guard let creds = credentials, state == .connected else { throw QuickAnswer.Failure.status(0, "The Mac isn't connected.") }
+        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        var req = URLRequest(url: base.appending(path: "v1/speech"))
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = timeout
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["text": text, "voice": voice])
+        let (body, resp) = try await self.session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+            throw QuickAnswer.Failure.status(status, json?["error"] as? String ?? "The Mac couldn't read it (\(status)).")
+        }
+        return body
+    }
+
     /// Crash and hang reports iOS gave the app: to the Mac, then off the phone.
     func sendDiagnostics() {
         guard let creds = credentials else { return }

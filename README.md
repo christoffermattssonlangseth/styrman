@@ -38,7 +38,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 - **💬 Keep it moving.** Read the live conversation and every tool call, and send the next prompt. It's typed into the real terminal session.
 - **🖼️ See what they made.** Agents can show you a plot, a screenshot or a PDF right in the conversation (`styr show`). Tap it to zoom, share or save.
 - **🔔 Only the pings that matter.** A notification when an agent needs approval or finishes a long turn, with Allow and Deny right on it. A Live Activity and a widget show who's working.
-- **🎙️ Talk or listen.** Dictate a prompt on a walk, and have replies read aloud, each agent in its own voice.
+- **🎙️ Talk or listen.** Dictate a prompt on a walk, and have replies read aloud, each agent in its own voice. For natural voices, run `styr voice setup`: the open-source [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) model then reads English replies, made on your Mac (Apple Silicon).
 - **🚀 Start from anywhere.** Pick an agent and a folder on your Mac, and it opens in a new terminal tab, already on your phone.
 - **🤝 Agents that consult each other.** Ask Claude to get a second opinion from Codex (`styr ask codex …`) and follow both sides from your phone.
 - **📊 Check your headroom.** With Karv on your Mac, see how much of each plan is left and when it resets.

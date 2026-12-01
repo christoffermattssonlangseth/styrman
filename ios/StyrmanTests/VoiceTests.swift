@@ -102,3 +102,28 @@ import Testing
         #expect(!denied)
     }
 }
+
+@Suite struct MacVoiceChunkTests {
+    @Test func chunksStartShortAndStayUnderTheLimit() {
+        let paragraphs = (1...40).map { "Paragraph \($0) says something reasonably long about the change it made." }
+        let chunks = MacVoice.chunks(paragraphs, first: 250, limit: 1_000)
+        #expect(chunks.first!.count <= 250, "reading starts quickly")
+        #expect(chunks.allSatisfy { $0.count <= 1_000 })
+        #expect(chunks.joined(separator: "\n") == paragraphs.joined(separator: "\n"), "nothing lost or reordered")
+        #expect(chunks.count < paragraphs.count, "paragraphs share requests")
+    }
+
+    @Test func aLongParagraphIsSplitAtSentencesWithoutLineBreaks() {
+        let long = Array(repeating: "This sentence is here to fill space.", count: 50).joined(separator: " ")
+        let chunks = MacVoice.chunks([long], first: 200, limit: 600)
+        #expect(chunks.first!.count <= 200)
+        #expect(chunks.allSatisfy { $0.count <= 600 })
+        #expect(chunks.joined(separator: " ") == long, "sentences of one paragraph are joined by spaces")
+        #expect(!chunks.contains { $0.contains("\n") }, "no pause inside a paragraph")
+    }
+
+    @Test func onlyEnglishGoesToTheMac() {
+        #expect(MacVoice.readsLanguage(of: "I fixed the failing test and pushed the branch."))
+        #expect(!MacVoice.readsLanguage(of: "Jag har fixat testet som misslyckades och pushat grenen till GitHub."))
+    }
+}

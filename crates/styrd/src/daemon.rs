@@ -59,6 +59,8 @@ pub struct Daemon {
     live: Mutex<HashMap<String, usize>>,
     /// Transcripts followed for replies as they're written.
     pub(crate) follower: crate::follow::Follower,
+    /// Read-aloud audio for the phone (Kokoro on this Mac).
+    pub speech: crate::speech::Speech,
 }
 
 struct Inner {
@@ -171,6 +173,7 @@ impl Daemon {
             data_dir: Mutex::new(None),
             live: Mutex::new(HashMap::new()),
             follower: Default::default(),
+            speech: Default::default(),
         });
         for (session, launch) in relink {
             daemon.terminals.link(&session, &launch);

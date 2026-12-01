@@ -11,6 +11,7 @@ pub mod paths;
 pub mod phone;
 pub mod status;
 pub mod tailscale;
+pub mod voice;
 
 pub use command::Command;
 pub use event::{Event, EventKind, EventSource};

@@ -830,21 +830,43 @@ struct VoiceSettings: View {
     @State private var speaker = Speaker.shared
     @State private var choices: [AgentKind: String] = [:]
     @State private var voices = VoiceChoice.available()
+    @State private var macOn = MacVoice.on
+    @State private var macChoices: [AgentKind: String] = [:]
     @Environment(\.scenePhase) private var scenePhase
+
+    private var macReady: Bool { speaker.macStatus?.ready == true }
+    private var usesMac: Bool { macReady && macOn }
 
     var body: some View {
         Section {
             Toggle("Read replies aloud", isOn: $speaker.autoRead)
+            if macReady {
+                Toggle(isOn: Binding(get: { macOn }, set: { macOn = $0; MacVoice.on = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Natural voices from your Mac")
+                        Text("Kokoro, open source, made on your Mac").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
             ForEach(VoiceChoice.agents, id: \.self) { agent in
                 HStack {
                     AgentBadge(agent: agent)
-                    Picker("Voice", selection: binding(agent)) {
-                        Text(automaticLabel(agent)).tag("")
-                        ForEach(voices, id: \.identifier) { v in
-                            Text(label(v)).tag(v.identifier)
+                    if usesMac {
+                        Picker("Voice", selection: macBinding(agent)) {
+                            ForEach(speaker.macStatus?.voices ?? []) { v in
+                                Text(v.label).tag(v.id)
+                            }
                         }
+                        .labelsHidden()
+                    } else {
+                        Picker("Voice", selection: binding(agent)) {
+                            Text(automaticLabel(agent)).tag("")
+                            ForEach(voices, id: \.identifier) { v in
+                                Text(label(v)).tag(v.identifier)
+                            }
+                        }
+                        .labelsHidden()
                     }
-                    .labelsHidden()
                     Spacer()
                     Button {
                         speaker.preview(agent)
@@ -857,7 +879,19 @@ struct VoiceSettings: View {
                     .accessibilityLabel("Preview \(agent.displayName)'s voice")
                 }
             }
-            if !VoiceChoice.hasPremiumVoice {
+            if usesMac, let error = speaker.macError {
+                Label("Last time the Mac couldn't read it, so this iPhone did: \(error)", systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if speaker.macStatus?.ready == false {
+                Label {
+                    Text("For much more natural voices, run `styr voice setup` on your Mac. They're made there, with the open-source Kokoro model.")
+                } icon: {
+                    Image(systemName: "sparkles")
+                }
+                .font(.footnote)
+            } else if !usesMac, !VoiceChoice.hasPremiumVoice {
                 Label {
                     Text("For the most natural sound, download a **Premium** voice or two: iOS Settings › Accessibility › Read & Speak › Voices › English. Styrman picks them up automatically.")
                 } icon: {
@@ -868,9 +902,14 @@ struct VoiceSettings: View {
         } header: {
             Text("Voice")
         } footer: {
-            Text("Each agent reads its replies in its own voice. Dictation and speech happen on this iPhone.")
+            Text(usesMac
+                 ? "Each agent reads its replies in its own voice, made on your Mac; nothing goes elsewhere. Replies that aren't in English, or when the Mac can't be reached, are read by this iPhone. Dictation happens on this iPhone."
+                 : "Each agent reads its replies in its own voice. Dictation and speech happen on this iPhone.")
         }
-        .onAppear { reload() }
+        .onAppear {
+            reload()
+            Task { await speaker.refreshMac() }
+        }
         // Back from iOS Settings after downloading a voice.
         .onChange(of: scenePhase) { _, phase in if phase == .active { reload() } }
     }
@@ -878,6 +917,17 @@ struct VoiceSettings: View {
     private func reload() {
         voices = VoiceChoice.available()
         for a in VoiceChoice.agents { choices[a] = VoiceChoice.chosen(a) ?? "" }
+    }
+
+    private func macBinding(_ agent: AgentKind) -> Binding<String> {
+        Binding(
+            get: { macChoices[agent] ?? MacVoice.voice(for: agent) },
+            set: { id in
+                macChoices[agent] = id
+                MacVoice.choose(id, for: agent)
+                speaker.preview(agent)
+            }
+        )
     }
 
     private func automaticLabel(_ agent: AgentKind) -> String {

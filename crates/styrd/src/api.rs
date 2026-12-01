@@ -322,6 +322,12 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
         )
         .route("/v1/file/{session}/{file}", get(shown_file))
         .route(
+            "/v1/speech",
+            get(speech_status)
+                .post(speech)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/v1/diagnostics",
             post(diagnostics).layer(axum::extract::DefaultBodyLimit::max(
                 crate::diagnostics::MAX_BYTES,
@@ -729,6 +735,73 @@ async fn shown_file(
         )
             .into_response(),
         Err(_) => error(StatusCode::NOT_FOUND, "no such file"),
+    }
+}
+
+/// Whether this Mac reads aloud, and with which voices. Asking also starts the
+/// voice so the first reply doesn't wait for it.
+async fn speech_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authed(&st, &headers) {
+        return r;
+    }
+    let ready = st
+        .daemon
+        .data_dir_path()
+        .is_some_and(|d| styr_core::voice::installed(&d));
+    if ready {
+        let daemon = st.daemon.clone();
+        tokio::spawn(async move {
+            if let Some(dir) = daemon.data_dir_path()
+                && let Err(e) = daemon.speech.warm(&dir).await
+            {
+                tracing::warn!("voice: {e}");
+            }
+        });
+    }
+    Json(styr_core::voice::SpeechStatus {
+        ready,
+        voices: styr_core::voice::catalog(),
+    })
+    .into_response()
+}
+
+/// Text read aloud with Kokoro on this Mac, as WAV.
+async fn speech(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<styr_core::voice::SpeechRequest>,
+) -> Response {
+    if let Err(r) = authed(&st, &headers) {
+        return r;
+    }
+    let text = req.text.trim();
+    if text.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "no text");
+    }
+    if text.len() > styr_core::voice::MAX_TEXT {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "too much text at once");
+    }
+    let voice = req
+        .voice
+        .filter(|v| styr_core::voice::known_voice(v))
+        .unwrap_or_else(|| "af_heart".into());
+    let speed = req.speed.unwrap_or(1.0).clamp(0.5, 2.0);
+    let Some(dir) = st.daemon.data_dir_path() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "no data folder");
+    };
+    let t = std::time::Instant::now();
+    match st.daemon.speech.say(&dir, text, &voice, speed).await {
+        Ok(audio) => {
+            tracing::debug!(chars = text.len(), ms = t.elapsed().as_millis() as u64, %voice, "read aloud");
+            ([(header::CONTENT_TYPE, "audio/wav")], audio).into_response()
+        }
+        Err(e @ crate::speech::SpeechError::NotSetUp) => {
+            error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string())
+        }
+        Err(e) => {
+            tracing::warn!("read aloud: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+        }
     }
 }
 

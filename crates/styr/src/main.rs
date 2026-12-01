@@ -10,6 +10,7 @@ mod pty;
 mod restart;
 mod service;
 mod setup;
+mod voice;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -153,6 +154,11 @@ enum Cmd {
         #[arg(long)]
         full: bool,
     },
+    /// Read replies aloud on the phone with natural voices made on this Mac (Kokoro).
+    Voice {
+        #[command(subcommand)]
+        action: Option<VoiceCmd>,
+    },
     /// Give Styrman the password of cmux's socket (if you set password mode yourself),
     /// so sessions started from the phone can open cmux tabs.
     CmuxPassword { password: String },
@@ -196,6 +202,14 @@ enum Cmd {
 enum NetAction {
     /// Restart Tailscale (`tailscale down`, then `up`) and wait for the phone API to come back.
     Restart,
+}
+
+#[derive(Subcommand)]
+enum VoiceCmd {
+    /// Install Kokoro and its Python environment (uv needed; about 1 GB in all).
+    Setup,
+    /// Remove it again; the phone goes back to its own voices.
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -544,6 +558,11 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Voice { action } => match action {
+            None => voice::status()?,
+            Some(VoiceCmd::Setup) => voice::setup()?,
+            Some(VoiceCmd::Remove) => voice::remove()?,
+        },
         Cmd::CmuxPassword { password } => {
             cmux_access::store_password(&password)?;
             println!("saved; sessions started from your phone can now open cmux tabs");
