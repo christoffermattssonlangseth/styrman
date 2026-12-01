@@ -572,6 +572,16 @@ struct SessionLineTests {
         #expect(lone == [.session(s("h1", helping: "X"), parent: nil)])
     }
 
+    /// A session's helpers can all be hidden, and its helper count stays for the toggle.
+    @Test func helpersCanBeHidden() {
+        let items = [s("P"), s("h1", helping: "P", updated: 1), s("h2", helping: "P", updated: 2), s("Q")]
+        #expect(SessionLine.lines(items, open: [], shut: ["P"]).map(\.id) == ["P", "Q"])
+        #expect(SessionLine.lines(items, open: ["P"], shut: ["P"]).map(\.id) == ["P", "Q"])
+        #expect(SessionLine.lines(items, open: [], shut: ["Q"]).map(\.id) == ["P", "h2", "h1", "Q"])
+        #expect(SessionLine.helpers(of: "P", in: items) == 2)
+        #expect(SessionLine.helpers(of: "Q", in: items) == 0)
+    }
+
     @Test func titlesArePlain() {
         #expect(SessionCard.plain("**NOT YET.** Two `issues`") == "NOT YET. Two issues")
     }

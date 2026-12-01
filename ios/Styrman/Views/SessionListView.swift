@@ -12,6 +12,8 @@ struct SessionListView: View {
     @State private var folded: Set<String> = ["Done"]
     /// Sessions whose older helpers are unfolded.
     @State private var openHelpers: Set<String> = []
+    /// Sessions whose helpers are all hidden.
+    @State private var shutHelpers: Set<String> = []
     @State private var ending: SessionSummary?
     @State private var renaming: SessionSummary?
 
@@ -180,13 +182,15 @@ struct SessionListView: View {
             .accessibilityValue(shut ? "Folded" : "Open")
             .plainRow(top: 16, bottom: 6)
             if !shut {
-                let lines = SessionLine.lines(items, open: openHelpers)
+                let lines = SessionLine.lines(items, open: openHelpers, shut: shutHelpers)
                 // Each session, with its helpers, is a card of its own.
                 ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
                     let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
                     let gap: CGFloat = first && i > 0 ? 8 : 0
                     switch line {
-                    case .session(let s, let parent): row(s, under: parent, first: first, last: last, gap: gap)
+                    case .session(let s, let parent):
+                        row(s, under: parent, helpers: SessionLine.helpers(of: s.id, in: items),
+                            first: first, last: last, gap: gap)
                     case .more(let parent, let hidden): moreRow(parent, hidden, last: last)
                     case .less(let parent): lessRow(parent, last: last)
                     }
@@ -215,6 +219,29 @@ struct SessionListView: View {
         .rowBlock(first: false, last: last)
     }
 
+    /// Hides or shows all the helpers under a session.
+    private func helperToggle(_ id: String, count: Int) -> some View {
+        let shut = shutHelpers.contains(id)
+        return Button {
+            withAnimation(.snappy) {
+                if shut { shutHelpers.remove(id) } else { shutHelpers.insert(id) }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                if shut { Text("\(count)").font(.caption2.weight(.semibold)).monospacedDigit() }
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+                    .rotationEffect(.degrees(shut ? -90 : 0))
+            }
+            .foregroundStyle(.tertiary)
+            .frame(minWidth: 36, minHeight: 50)
+            .padding(.trailing, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(shut ? "Show \(count) \(count == 1 ? "helper" : "helpers")"
+                                 : "Hide \(count == 1 ? "helper" : "helpers")")
+    }
+
     /// Folds a session's older helpers away again.
     private func lessRow(_ parent: String, last: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -236,17 +263,21 @@ struct SessionListView: View {
     }
 
     /// One line a session, the section's rows sharing one rounded block.
-    private func row(_ s: SessionSummary, under parent: SessionSummary?, first: Bool, last: Bool, gap: CGFloat) -> some View {
+    private func row(_ s: SessionSummary, under parent: SessionSummary?, helpers: Int,
+                     first: Bool, last: Bool, gap: CGFloat) -> some View {
         let timeline = connection.timeline(for: s.id)
         let asker = s.helperOf.flatMap { connection.session($0) }
         return VStack(alignment: .leading, spacing: 0) {
             if !first { Divider().padding(.leading, 62) }
-            Button { path.append(s.id) } label: {
-                // The repo shows unless the parent right above already says it.
-                SessionCard(session: s, helping: parent != nil)
+            HStack(spacing: 0) {
+                Button { path.append(s.id) } label: {
+                    // The repo shows unless the parent right above already says it.
+                    SessionCard(session: s, helping: parent != nil)
+                }
+                .buttonStyle(RowPressStyle())
+                .accessibilityHint(asker.map { "Helping \($0.agent.displayName) in \($0.repoName)" } ?? "")
+                if helpers > 0 { helperToggle(s.id, count: helpers) }
             }
-            .buttonStyle(RowPressStyle())
-            .accessibilityHint(asker.map { "Helping \($0.agent.displayName) in \($0.repoName)" } ?? "")
             if s.status == .needsApproval, timeline.isLive,
                let permission = timeline.openPermissions.last {
                 SessionQuickApproval(session: s.id, cwd: s.cwd, permission: permission)
@@ -440,7 +471,14 @@ enum SessionLine: Identifiable, Equatable {
         return false
     }
 
-    static func lines(_ items: [SessionSummary], open: Set<String>) -> [SessionLine] {
+    /// The helpers listed with a session, for its hide/show toggle.
+    static func helpers(of id: String, in items: [SessionSummary]) -> Int {
+        items.filter { $0.helperOf == id && $0.id != id }.count
+    }
+
+    /// `open`: sessions whose older helpers are unfolded; `shut`: sessions whose
+    /// helpers are all hidden.
+    static func lines(_ items: [SessionSummary], open: Set<String>, shut: Set<String> = []) -> [SessionLine] {
         let ids = Set(items.map(\.id))
         var drawn = Set<String>()
         var out: [SessionLine] = []
@@ -448,11 +486,15 @@ enum SessionLine: Identifiable, Equatable {
             drawn.insert(t.id)
             let helpers = items.filter { $0.helperOf == t.id && !drawn.contains($0.id) }
                 .sorted { $0.updated > $1.updated }
+            // Hidden or folded helpers count as drawn: they're behind the toggle or "N more".
+            drawn.formUnion(helpers.map(\.id))
+            if shut.contains(t.id) {
+                out.append(.session(t, parent: nil))
+                return
+            }
             let many = helpers.count > helpersShown + 1
             let fold = many && !open.contains(t.id)
             let shown = fold ? Array(helpers.prefix(helpersShown)) : helpers
-            // Folded helpers count as drawn: they're behind "N more".
-            drawn.formUnion(helpers.map(\.id))
             out += [.session(t, parent: nil)] + shown.map { .session($0, parent: t) }
                 + (fold ? [.more(parent: t.id, hidden: helpers.count - shown.count)]
                         : many ? [.less(parent: t.id)] : [])
