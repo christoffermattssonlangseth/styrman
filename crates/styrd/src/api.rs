@@ -934,7 +934,10 @@ impl Connection {
                 daemon_version: styr_core::VERSION.into(),
                 device_id: self.device.clone(),
                 host: Daemon::host_name(),
-                warnings: self.daemon.warnings(),
+                // Agent versions not yet checked with Styrman are for the Mac
+                // (`styr status`, `styr doctor`), where they can be acted on; on
+                // the phone they only crowded the session list.
+                warnings: vec![],
                 usage_supported: true,
                 lan_urls,
                 lan_cert,
