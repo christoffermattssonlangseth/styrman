@@ -146,6 +146,7 @@ impl Daemon {
         to: &str,
         text: &str,
         wait: Option<Duration>,
+        workspace: Option<&str>,
     ) -> Result<AskOutcome> {
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "nothing to ask");
@@ -170,11 +171,12 @@ impl Daemon {
                 self.count_send(&key, true)?;
                 let message = labelled(from.as_ref(), text);
                 let mut bus = self.subscribe();
-                let id = self.start_session(
+                let id = self.start_session_in(
                     agent,
                     &cwd.to_string_lossy(),
                     Some(message.clone()),
                     device,
+                    workspace,
                 )?;
                 if let Some(f) = &from {
                     self.peer_state
@@ -542,7 +544,7 @@ mod tests {
         }
         d.terminals.link(&ids[2], "LC");
         let e = d
-            .ask(Some("LC"), "claude", "help", None)
+            .ask(Some("LC"), "claude", "help", None, None)
             .await
             .unwrap_err()
             .to_string();

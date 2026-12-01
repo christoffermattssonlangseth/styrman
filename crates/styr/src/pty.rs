@@ -1483,8 +1483,10 @@ pub fn run(
     launch_id: &str,
     detector: Option<PromptDetector>,
     readers: ScreenReaders,
-    catch_styr: bool,
+    agent: styr_core::ids::AgentKind,
 ) -> Result<i32> {
+    // Codex has no /styr command of its own: the wrapper catches it as it's typed.
+    let catch_styr = agent == styr_core::ids::AgentKind::Codex;
     let mode_reader = readers.mode;
     // Keep a screen copy (vt100) for whatever reads it: menus, mode, preview, phones.
     let emulate_screen = detector.is_some() || readers.mode.is_some() || readers.preview.is_some();
@@ -1839,7 +1841,9 @@ pub fn run(
     }
     // Phone prompts → agent.
     {
-        let agent = catch_styr.then_some(styr_core::ids::AgentKind::Codex);
+        // Which agent this is decides when a phone prompt may be typed: agy and
+        // Codex only once their input box is up (keys sent earlier are lost).
+        let agent = Some(agent);
         let ctx = Ctx {
             w: master_write.clone(),
             line: line.clone(),

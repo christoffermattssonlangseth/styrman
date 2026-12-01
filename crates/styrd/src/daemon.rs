@@ -1617,24 +1617,31 @@ impl Daemon {
                 to,
                 text,
                 wait_secs,
+                cmux_workspace,
             } => {
                 let wait = wait_secs.map(std::time::Duration::from_secs);
-                self.ask(launch_id.as_deref(), &to, &text, wait)
-                    .await
-                    .map(|o| match o {
-                        crate::peers::AskOutcome::Reply(r) => Response::AskReply {
-                            reply: Some(r),
-                            timed_out: false,
-                        },
-                        crate::peers::AskOutcome::Sent => Response::AskReply {
-                            reply: None,
-                            timed_out: false,
-                        },
-                        crate::peers::AskOutcome::TimedOut => Response::AskReply {
-                            reply: None,
-                            timed_out: true,
-                        },
-                    })
+                self.ask(
+                    launch_id.as_deref(),
+                    &to,
+                    &text,
+                    wait,
+                    cmux_workspace.as_deref(),
+                )
+                .await
+                .map(|o| match o {
+                    crate::peers::AskOutcome::Reply(r) => Response::AskReply {
+                        reply: Some(r),
+                        timed_out: false,
+                    },
+                    crate::peers::AskOutcome::Sent => Response::AskReply {
+                        reply: None,
+                        timed_out: false,
+                    },
+                    crate::peers::AskOutcome::TimedOut => Response::AskReply {
+                        reply: None,
+                        timed_out: true,
+                    },
+                })
             }
             Request::PressKeys { session, keys } => {
                 self.press_keys(&session, &keys).map(|()| Response::Ok)

@@ -474,6 +474,9 @@ fn main() -> Result<()> {
                     to,
                     text,
                     wait_secs,
+                    cmux_workspace: std::env::var("CMUX_WORKSPACE_ID")
+                        .ok()
+                        .filter(|w| !w.is_empty()),
                 })?;
             match r {
                 Response::AskReply {

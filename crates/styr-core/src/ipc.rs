@@ -150,6 +150,10 @@ pub enum Request {
         text: String,
         #[serde(default)]
         wait_secs: Option<u64>,
+        /// The cmux workspace `styr ask` ran in: a helper it has to start opens
+        /// as a tab there, beside the agent that asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cmux_workspace: Option<String>,
     },
     /// Answer an open permission or question as the phone would (`styr doctor
     /// --live`, tests). The local socket is the user's own, like the terminal.

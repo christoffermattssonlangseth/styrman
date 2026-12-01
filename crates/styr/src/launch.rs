@@ -136,7 +136,6 @@ pub fn exec(agent: AgentKind, args: Vec<OsString>) -> Result<std::convert::Infal
         unsafe { std::env::remove_var("STYR_PRESET_LAUNCH_ID") };
         let mut all: Vec<OsString> = spec.extra_args.iter().map(OsString::from).collect();
         all.extend(args);
-        let catch_styr = agent == AgentKind::Codex;
         let readers = match agent {
             AgentKind::Claude => crate::pty::ScreenReaders {
                 mode: Some(crate::pty::claude_mode),
@@ -150,8 +149,7 @@ pub fn exec(agent: AgentKind, args: Vec<OsString>) -> Result<std::convert::Infal
             },
             _ => crate::pty::ScreenReaders::default(),
         };
-        let mut code =
-            crate::pty::run(&bin, &all, &env, &launch_id, detector, readers, catch_styr)?;
+        let mut code = crate::pty::run(&bin, &all, &env, &launch_id, detector, readers, agent)?;
         // Restarted from the phone (another model): the same conversation, same terminal.
         loop {
             let restart = crate::pty::RESTART
@@ -162,7 +160,7 @@ pub fn exec(agent: AgentKind, args: Vec<OsString>) -> Result<std::convert::Infal
             let user_args = &all[spec.extra_args.len()..];
             let mut next: Vec<OsString> = spec.extra_args.iter().map(OsString::from).collect();
             next.extend(crate::restart::args(agent, user_args, &r));
-            code = crate::pty::run(&bin, &next, &env, &launch_id, detector, readers, catch_styr)?;
+            code = crate::pty::run(&bin, &next, &env, &launch_id, detector, readers, agent)?;
             all = next;
         }
         if crate::pty::END_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
