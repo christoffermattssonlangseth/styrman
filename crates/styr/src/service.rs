@@ -49,7 +49,7 @@ pub fn plist(program: &Path, log: &Path) -> String {
 	<key>ThrottleInterval</key>
 	<integer>5</integer>
 	<key>ProcessType</key>
-	<string>Background</string>
+	<string>Standard</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
@@ -107,6 +107,15 @@ fn find_styrd() -> Result<PathBuf> {
         .context("styrd not found (cargo install --path crates/styrd)")
 }
 
+/// The installed plist predates `Standard` (a Background job, whose children,
+/// read-aloud among them, run throttled).
+pub fn is_background_job() -> bool {
+    plist_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|s| s.contains("<string>Background</string>"))
+}
+
 pub fn is_loaded() -> bool {
     loaded()
 }
@@ -131,9 +140,22 @@ fn install_inner(verbose: bool) -> Result<()> {
     std::fs::create_dir_all(path.parent().expect("has parent"))?;
     if loaded() {
         let _ = launchctl(&["bootout", &format!("{}/{LABEL}", domain())]);
+        // bootout returns before the job is gone; bootstrapping meanwhile fails
+        // with "5: Input/output error".
+        for _ in 0..50 {
+            if !loaded() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
     std::fs::write(&path, plist(&styrd, &log))?;
-    let out = launchctl(&["bootstrap", &domain(), &path.display().to_string()])?;
+    let bootstrap = || launchctl(&["bootstrap", &domain(), &path.display().to_string()]);
+    let mut out = bootstrap()?;
+    if !out.status.success() {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        out = bootstrap()?;
+    }
     if !out.status.success() {
         bail!(
             "launchctl bootstrap failed: {}",
