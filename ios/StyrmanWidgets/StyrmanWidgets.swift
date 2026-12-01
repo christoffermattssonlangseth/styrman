@@ -55,17 +55,20 @@ private struct RowView: View {
             AgentDot(agent: row.agent, size: 24, fullColor: fullColor)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(row.agent).fontWeight(.semibold).foregroundStyle(fullColor ? AgentStyle.color(row.agent) : Color.primary)
-                    Text(row.repo).foregroundStyle(.secondary).lineLimit(1)
+                    // The folder names it, as in the app; the dot says which agent.
+                    Text(row.repo).fontWeight(.semibold).lineLimit(1)
+                        .accessibilityLabel("\(row.agent), \(row.repo)")
                     Spacer(minLength: 6)
                     Text(shortStatus(row.status)).fontWeight(.semibold)
                         .foregroundStyle(needs && fullColor ? amber : Color.secondary)
                         .widgetAccentable(needs)
-                    if needs, let since = row.since {
-                        // Counts up on the Lock Screen by itself.
+                        .lineLimit(1).fixedSize()
+                    // Counts up on the Lock Screen by itself, for the first hour.
+                    if needs, let since = row.since, Date.now.timeIntervalSince(since) < 3600 {
                         Text(since, style: .timer)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                             .frame(width: 44, alignment: .trailing)
                     }
                 }

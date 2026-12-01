@@ -57,10 +57,16 @@ final class LiveActivities {
         }
     }
 
-    static func state(of sessions: [SessionSummary]) -> LiveState {
+    /// A finished agent waiting this long for your next message leaves the activity
+    /// (as the Mac has it, `STALE_TURN`); approvals and questions stay.
+    static let staleTurn: TimeInterval = 60 * 60
+
+    static func state(of sessions: [SessionSummary], now: Date = .now) -> LiveState {
+        let staleBefore = (now.timeIntervalSince1970 - staleTurn) * 1000
         let live = sessions
             // A helper that answered waits for its agent, not you (as the Mac counts).
             .filter { $0.shared && $0.status != .done && $0.status != .unknown && !$0.isResting }
+            .filter { !($0.status == .waiting && Double($0.updatedMs) < staleBefore) }
             .sorted { a, b in
                 a.status.needsUser != b.status.needsUser ? a.status.needsUser : a.updatedMs > b.updatedMs
             }

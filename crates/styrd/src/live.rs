@@ -21,6 +21,12 @@ use styr_core::ipc::SessionSummary;
 const DEBOUNCE: Duration = Duration::from_millis(1500);
 /// At most this many rows on the activity.
 const MAX_ROWS: usize = 3;
+/// An agent that finished and has waited longer than this for your next message
+/// leaves the activity (it stays in the app): hours of "Your turn" are only noise.
+/// Approvals and questions stay, since they hold the agent up.
+pub const STALE_TURN: Duration = Duration::from_secs(60 * 60);
+/// How often to look again, so a turn that went stale leaves without another change.
+const RECHECK: Duration = Duration::from_secs(5 * 60);
 
 /// Must match `StyrmanActivityAttributes.ContentState` in the iOS app.
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
@@ -64,9 +70,19 @@ impl LiveState {
     }
 
     pub fn of(sessions: &[SessionSummary], details: bool) -> Self {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Self::of_at(sessions, details, now_ms)
+    }
+
+    pub fn of_at(sessions: &[SessionSummary], details: bool, now_ms: i64) -> Self {
+        let stale_before = now_ms - STALE_TURN.as_millis() as i64;
         let mut live: Vec<&SessionSummary> = sessions
             .iter()
             .filter(|s| s.shared && s.status != SessionStatus::Done)
+            .filter(|s| !(s.status == SessionStatus::Waiting && s.updated_ms < stale_before))
             .collect();
         // A helper that has answered waits for the agent that asked it, not you
         // (an approval it needs is still yours).
@@ -133,12 +149,9 @@ pub fn payload(event: &str, state: &LiveState, now_secs: u64) -> serde_json::Val
             aps["alert"] = serde_json::json!({"title": "Styrman", "body": state.headline()});
         }
         "end" => aps["dismissal-date"] = now_secs.into(),
-        _ => {
-            // Something waiting for you lights the activity up.
-            if state.needs > 0 {
-                aps["alert"] = serde_json::json!({"title": "Styrman", "body": state.headline()});
-            }
-        }
+        // An update changes the activity quietly: no banner over what you're doing.
+        // The notification for whatever needs you is the one that speaks up.
+        _ => {}
     }
     serde_json::json!({ "aps": aps })
 }
@@ -148,9 +161,12 @@ pub async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<boo
     let mut bus = daemon.subscribe();
     // What each device's activity last showed.
     let mut shown: HashMap<String, LiveState> = HashMap::new();
+    let mut recheck = tokio::time::interval(RECHECK);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = stop.wait_for(|v| *v) => return,
+            _ = recheck.tick() => {}
             m = bus.recv() => match m {
                 Ok(BusMsg::SessionChanged(_) | BusMsg::LiveTokens | BusMsg::Preview(..) | BusMsg::Screen(..)) => {}
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -277,7 +293,7 @@ mod tests {
             !p.contains("secret"),
             "no titles or activity in the push: {p}"
         );
-        assert!(p.contains("\"alert\""), "something needs you: it lights up");
+        assert!(!p.contains("\"alert\""), "an update is quiet: {p}");
         let start = payload("start", &st, 100);
         assert_eq!(start["aps"]["attributes-type"], "StyrmanActivityAttributes");
         assert_eq!(
@@ -312,5 +328,27 @@ mod tests {
             "its approval is still yours"
         );
         assert_eq!(st.rows.len(), 2);
+    }
+
+    #[test]
+    fn a_turn_waiting_for_hours_leaves_the_activity() {
+        use styr_core::ids::AgentKind::*;
+        let hour = 3_600_000;
+        let now = 10 * hour;
+        let sessions = [
+            s(Claude, "grepp", SessionStatus::Waiting, now - 7 * hour),
+            s(Claude, "bylta", SessionStatus::Waiting, now - 5 * 60_000),
+            s(
+                Codex,
+                "beacon",
+                SessionStatus::NeedsApproval,
+                now - 7 * hour,
+            ),
+        ];
+        let st = LiveState::of_at(&sessions, false, now);
+        let repos: Vec<_> = st.rows.iter().map(|r| r.repo.as_str()).collect();
+        assert_eq!(repos, ["bylta", "beacon"], "an approval stays however old");
+        assert_eq!(st.needs, 2);
+        assert!(LiveState::of_at(&sessions[..1], false, now).is_idle());
     }
 }
