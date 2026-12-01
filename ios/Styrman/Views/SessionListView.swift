@@ -4,6 +4,7 @@ import SwiftUI
 struct SessionListView: View {
     @Environment(DaemonConnection.self) private var connection
     @State private var showSettings = false
+    @State private var showAbout = false
     @State private var showNewSession = false
     @State private var showUsage = false
     @State private var path: [String] = []
@@ -38,6 +39,7 @@ struct SessionListView: View {
                 .navigationDestination(for: String.self) { id in SessionDetailView(sessionId: id) }
                 .sheet(isPresented: $showUsage) { UsageView() }
                 .sheet(isPresented: $showSettings) { SettingsView() }
+                .sheet(isPresented: $showAbout) { AboutView() }
                 .sheet(isPresented: $showNewSession) { NewSessionView() }
                 .refreshable { connection.retryNow() }
                 .onChange(of: connection.requestedSession, initial: true) { _, id in open(id) }
@@ -116,7 +118,10 @@ struct SessionListView: View {
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) { WheelMark(size: 26) }
+        ToolbarItem(placement: .topBarLeading) {
+            Button { showAbout = true } label: { WheelMark(size: 26) }
+                .accessibilityLabel("About Styrman")
+        }
         ToolbarItem(placement: .topBarTrailing) {
             Button { showUsage = true } label: { Image(systemName: "chart.bar") }
                 .accessibilityLabel("Usage")
@@ -694,6 +699,57 @@ func shortPath(_ p: String) -> String {
         return "~" + p[r.upperBound...]
     }
     return p
+}
+
+/// What the wheel in the corner opens: what this is, which version, where to read more.
+struct AboutView: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        let v = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let b = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(v) (\(b))"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    VStack(spacing: 10) {
+                        WheelMark(size: 72)
+                        Text("Styrman").font(.title2.weight(.semibold))
+                        Text("A remote control for your coding agents. Follow Claude Code, Codex and Antigravity, answer their questions and send them work, from your phone.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .listRowBackground(Color.clear)
+                }
+                Section {
+                    LabeledContent("Version", value: version)
+                    if !connection.host.isEmpty {
+                        LabeledContent("Mac", value: connection.host)
+                    }
+                }
+                Section {
+                    Link(destination: URL(string: "https://getstyrman.app")!) {
+                        Label("getstyrman.app", systemImage: "globe")
+                    }
+                    Link(destination: URL(string: "https://github.com/christoffermattssonlangseth/styrman")!) {
+                        Label("Source code on GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
+                    }
+                }
+            }
+            .navigationTitle("About")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+    }
 }
 
 struct SettingsView: View {
