@@ -102,21 +102,3 @@ import Testing
         #expect(!denied)
     }
 }
-
-@Suite struct ElevenLabsChunkTests {
-    @Test func elevenLabsChunksStartShortAndStayUnderTheLimit() {
-        let paragraphs = (1...40).map { "Paragraph \($0) says something reasonably long about the change it made." }
-        let chunks = ElevenLabs.chunks(paragraphs, limit: 1_000)
-        #expect(chunks.first!.count <= 300, "reading starts quickly")
-        #expect(chunks.allSatisfy { $0.count <= 1_000 })
-        #expect(chunks.joined(separator: "\n") == paragraphs.joined(separator: "\n"), "nothing lost or reordered")
-        #expect(chunks.count < paragraphs.count, "paragraphs share requests")
-    }
-
-    @Test func aParagraphOverTheLimitIsSplitAtSentences() {
-        let long = Array(repeating: "This sentence is here to fill space.", count: 50).joined(separator: " ")
-        let chunks = ElevenLabs.chunks([long], limit: 200)
-        #expect(chunks.allSatisfy { $0.count <= 200 })
-        #expect(chunks.joined() == long)
-    }
-}

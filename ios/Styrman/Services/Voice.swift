@@ -153,11 +153,6 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private let synth = AVSpeechSynthesizer()
-    private let eleven = ElevenLabsPlayer()
-    /// The ElevenLabs account's voices, once fetched (to pick a default per agent).
-    private(set) var elevenVoices: [ElevenLabs.Voice] = []
-    /// Why ElevenLabs last failed (shown in settings); reading fell back to this phone's voice.
-    private(set) var elevenError: String?
 
     override init() {
         super.init()
@@ -177,46 +172,8 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
         stop()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
-        speakingId = id
-        if ElevenLabs.enabled, let key = KeyStore.load() {
-            speakEleven(ElevenLabs.chunks(parts), id: id, agent: agent, key: key)
-        } else {
-            speakOnPhone(parts, agent: agent)
-        }
-    }
-
-    private func speakEleven(_ chunks: [String], id: String, agent: AgentKind, key: String) {
-        Task {
-            if ElevenLabs.chosenVoice(agent) == nil, elevenVoices.isEmpty {
-                elevenVoices = (try? await ElevenLabs.voices(key: key)) ?? []
-            }
-            guard speakingId == id else { return }
-            guard let voice = ElevenLabs.voice(for: agent, among: elevenVoices) else {
-                elevenError = "No ElevenLabs voices on this account."
-                speakOnPhone(chunks, agent: agent)
-                return
-            }
-            eleven.play(chunks, voice: voice, key: key, failed: { [weak self] error, unread in
-                guard let self, self.speakingId == id else { return }
-                self.elevenError = error.localizedDescription
-                self.speakOnPhone(unread.flatMap(SpeechText.paragraphs), agent: agent)
-            }, done: { [weak self] in
-                guard let self, self.speakingId == id else { return }
-                self.elevenError = nil
-                self.remaining = 1
-                self.done()
-            })
-        }
-    }
-
-    func reloadElevenVoices() async throws -> [ElevenLabs.Voice] {
-        guard let key = KeyStore.load() else { throw ElevenLabs.Failure.noKey }
-        elevenVoices = try await ElevenLabs.voices(key: key)
-        return elevenVoices
-    }
-
-    private func speakOnPhone(_ parts: [String], agent: AgentKind) {
         let voice = VoiceChoice.voice(for: agent)
+        speakingId = id
         remaining = parts.count
         // One utterance per paragraph or list item, with a short breath between them:
         // closer to how a person reads than one long run.
@@ -237,9 +194,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         remaining = 0
-        eleven.stop()
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
-        if speakingId != nil { releaseAudioSoon() }
         speakingId = nil
     }
 
@@ -255,12 +210,8 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
         remaining = max(0, remaining - 1)
         guard remaining == 0 else { return }
         speakingId = nil
-        releaseAudioSoon()
-    }
-
-    /// Let the voice's last samples play out before letting go of the audio (and
-    /// un-ducking other apps): deactivating right away cuts them off with a click.
-    private func releaseAudioSoon() {
+        // Let the voice's last samples play out before letting go of the audio:
+        // deactivating right away cuts them off with a click.
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard let self, self.speakingId == nil, !self.synth.isSpeaking else { return }
