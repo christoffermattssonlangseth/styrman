@@ -341,6 +341,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn clear_launch(&mut self, id: &SessionId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET launch_id = NULL WHERE id = ?1",
+            params![id.as_str()],
+        )?;
+        Ok(())
+    }
+
     /// Give a placeholder session (see `Daemon::share_launch`) its real native id.
     pub fn rename_native(&mut self, id: &SessionId, native_id: &str) -> Result<()> {
         self.conn.execute(

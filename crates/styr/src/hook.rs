@@ -85,9 +85,7 @@ fn run(args: &[String]) -> Result<HookOutput, String> {
         payload,
         launched_by_styr: std::env::var_os("STYR_LAUNCHED").is_some(),
         agent_pid,
-        launch_id: std::env::var("STYR_LAUNCH_ID")
-            .ok()
-            .filter(|s| !s.is_empty()),
+        launch_id: launch_id(agent),
         agent_version,
         hook_timeout_secs: std::env::var("STYR_HOOK_TIMEOUT")
             .ok()
@@ -112,6 +110,90 @@ fn run(args: &[String]) -> Result<HookOutput, String> {
             Err(_) => std::thread::sleep(Duration::from_secs(2)),
         }
     }
+}
+
+/// The `styr` terminal this hook's agent runs in, from the environment the wrapper
+/// set. A Claude Code background session (`claude --bg`) started from inside a
+/// wrapper inherits that environment but runs in Claude's own PTY host, not in the
+/// wrapper's terminal: it must not claim it, or prompts meant for it would be typed
+/// into whatever that terminal shows. So for Claude, the wrapper has to be one of
+/// our ancestors. (Codex's shared server is matched to its terminal in the daemon.)
+fn launch_id(agent: AgentKind) -> Option<String> {
+    let launch = std::env::var("STYR_LAUNCH_ID")
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    if agent != AgentKind::Claude {
+        return Some(launch);
+    }
+    let wrapper: Option<u32> = std::env::var("STYR_WRAPPER_PID")
+        .ok()
+        .and_then(|p| p.parse().ok());
+    // Unknown (the process table can't be read): keep the launch, as before.
+    match under_wrapper(std::os::unix::process::parent_id(), wrapper, proc_info) {
+        Some(false) => None,
+        _ => Some(launch),
+    }
+}
+
+/// Whether `pid` or one of its ancestors is the wrapper: the process `wrapper`
+/// names, or (from a wrapper too old to name itself) any process called `styr`.
+/// None when an ancestor can't be read.
+fn under_wrapper(
+    mut pid: u32,
+    wrapper: Option<u32>,
+    info: impl Fn(u32) -> Option<(u32, String)>,
+) -> Option<bool> {
+    for _ in 0..64 {
+        if pid <= 1 {
+            return Some(false);
+        }
+        let (ppid, name) = info(pid)?;
+        let found = match wrapper {
+            Some(w) => pid == w,
+            None => name == "styr",
+        };
+        if found {
+            return Some(true);
+        }
+        pid = ppid;
+    }
+    None
+}
+
+/// A process's parent and short name.
+#[cfg(target_os = "macos")]
+fn proc_info(pid: u32) -> Option<(u32, String)> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a properly sized, writable proc_bsdinfo.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    let name: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    Some((info.pbi_ppid, String::from_utf8_lossy(&name).into_owned()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn proc_info(pid: u32) -> Option<(u32, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    let name = stat[open + 1..close].to_owned();
+    let ppid = stat[close + 2..].split_whitespace().nth(1)?.parse().ok()?;
+    Some((ppid, name))
 }
 
 /// The agent process that ran this hook: our parent, skipping shell wrappers
@@ -184,5 +266,53 @@ fn record(path: &std::ffi::OsStr, agent: AgentKind, event: &str, payload: &serde
         .open(path)
     {
         let _ = writeln!(f, "{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table<'a>(rows: &'a [(u32, u32, &'a str)]) -> impl Fn(u32) -> Option<(u32, String)> + 'a {
+        |pid| {
+            rows.iter()
+                .find(|r| r.0 == pid)
+                .map(|r| (r.1, r.2.to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_hook_under_the_wrapper_keeps_its_terminal() {
+        // hook sh <- claude <- styr (wrapper 20) <- zsh <- launchd
+        let t = [
+            (40, 30, "sh"),
+            (30, 20, "claude"),
+            (20, 10, "styr"),
+            (10, 1, "zsh"),
+        ];
+        assert_eq!(under_wrapper(40, Some(20), table(&t)), Some(true));
+        assert_eq!(under_wrapper(40, None, table(&t)), Some(true));
+    }
+
+    #[test]
+    fn a_background_session_that_inherited_the_launch_does_not() {
+        // claude --bg-pty-host was started from the wrapper but now hangs off launchd.
+        let t = [(40, 30, "sh"), (30, 25, "claude"), (25, 1, "claude")];
+        assert_eq!(under_wrapper(40, Some(20), table(&t)), Some(false));
+        assert_eq!(under_wrapper(40, None, table(&t)), Some(false));
+    }
+
+    #[test]
+    fn an_unreadable_ancestor_is_unknown() {
+        let t = [(40, 30, "sh")];
+        assert_eq!(under_wrapper(40, Some(20), table(&t)), None);
+    }
+
+    #[test]
+    fn this_process_can_be_read() {
+        let me = std::process::id();
+        let (ppid, name) = proc_info(me).expect("own process");
+        assert_eq!(ppid, std::os::unix::process::parent_id());
+        assert!(!name.is_empty());
     }
 }

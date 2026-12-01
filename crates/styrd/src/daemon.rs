@@ -321,6 +321,10 @@ impl Daemon {
         }
         if let Some(launch) = &hook.launch_id {
             self.terminals.link(&view.id, launch);
+        } else if hook.agent == AgentKind::Claude && self.terminals.launch_of(&view.id).is_some() {
+            // It said it ran in a `styr` terminal but doesn't any more (a background
+            // session that inherited the wrapper's environment): stop typing into it.
+            self.unlink_terminal(&view.id)?;
         }
         for e in &events {
             if let EventKind::ToolCall {
@@ -1275,6 +1279,19 @@ impl Daemon {
                 .insert(launch_id.to_owned(), shared);
         }
         Ok(n)
+    }
+
+    /// The session doesn't run in the terminal it was linked to: forget the link
+    /// (here and on disk); prompts waiting to be typed go to its Stop hook instead.
+    fn unlink_terminal(&self, session: &SessionId) -> Result<()> {
+        let launch = self.terminals.launch_of(session);
+        let waiting = self.terminals.unlink(session);
+        self.lock().store.clear_launch(session)?;
+        tracing::info!(%session, ?launch, n = waiting.len(), "session is not in its terminal; unlinked");
+        for p in waiting {
+            self.prompts.submit(session, p);
+        }
+        Ok(())
     }
 
     /// Codex may run hooks in its shared background server, whose environment names

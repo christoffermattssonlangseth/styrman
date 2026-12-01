@@ -1230,3 +1230,32 @@ async fn agents_ask_each_other_and_get_the_reply() {
     );
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_session_that_inherited_a_terminal_is_not_typed_into() {
+    // `claude --bg` sessions started from inside `styr claude` inherit its launch
+    // id, so their first hooks claimed that terminal. Once the hook sees it isn't
+    // under the wrapper it sends none: phone prompts go to the Stop hook instead.
+    let d = Daemon::start().await;
+    let l = "launch-1";
+    d.call(Request::Hook {
+        hook: with_launch(hook("bg", "SessionStart", json!({"source": "resume"})), l),
+    })
+    .await;
+    share(&d, "bg").await;
+    let (mut ws, sid) = phone(&d, "bg").await;
+
+    let wrapper = attach(&d, l);
+    let waiting = spawn_hook(&d, stop_wait("bg"));
+    settle().await;
+    prompt(&mut ws, &sid, "meant for the background session").await;
+    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("woken")
+        .unwrap();
+    assert_wakes(&out, "meant for the background session");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!wrapper.is_finished(), "nothing typed into the terminal");
+    wrapper.abort();
+    d.stop().await;
+}

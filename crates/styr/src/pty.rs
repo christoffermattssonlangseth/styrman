@@ -1494,6 +1494,8 @@ pub fn run(
         unsafe { std::env::set_var(k, v) };
     }
     unsafe { std::env::set_var("STYR_LAUNCH_ID", launch_id) };
+    // Lets a hook check that its agent really runs under this wrapper (see `hook.rs`).
+    unsafe { std::env::set_var("STYR_WRAPPER_PID", std::process::id().to_string()) };
 
     let mut argv: Vec<CString> = vec![CString::new(bin.as_os_str().as_bytes())?];
     for a in args {

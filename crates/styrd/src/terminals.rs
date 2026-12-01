@@ -591,6 +591,15 @@ impl Terminals {
         q.remove(i)
     }
 
+    /// The session turned out not to run in its terminal: drop the link and hand
+    /// back the prompts that were waiting to be typed for it.
+    pub fn unlink(&self, session: &SessionId) -> Vec<QueuedPrompt> {
+        let mut g = self.lock();
+        g.launch_of.remove(session);
+        g.typed.remove(session);
+        g.queue.remove(session).map(Vec::from).unwrap_or_default()
+    }
+
     pub fn forget(&self, session: &SessionId) {
         let mut g = self.lock();
         if let Some(l) = g.launch_of.remove(session) {
