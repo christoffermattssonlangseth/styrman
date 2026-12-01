@@ -90,8 +90,8 @@ struct SessionListView: View {
             ForEach(connection.warnings, id: \.self) { w in
                 Label(w, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange).plainRow()
             }
-            group("Needs attention", needsYou)
             group("Working", working)
+            group("Needs attention", needsYou)
             group("Done", done)
         }
         .listStyle(.plain)
@@ -148,7 +148,7 @@ struct SessionListView: View {
                 set: { if !$0 { connection.lastError = nil } })
     }
 
-    private var activeIds: [String] { (needsYou + working).prefix(8).map(\.id) }
+    private var activeIds: [String] { (working + needsYou).prefix(8).map(\.id) }
 
     /// From a notification, the Live Activity or the widget: on top of everything.
     private func open(_ id: String?) {
@@ -508,17 +508,19 @@ enum SessionLine: Identifiable, Equatable {
 }
 
 /// Where a session is listed. A session and its helpers are one card, so they're
-/// listed together: in the most pressing section any of them is in (needs you,
-/// then working, then done). A helper that has answered waits for the agent that
-/// asked it, not for you, so it doesn't pull the card up; an approval a helper
-/// needs does. A helper whose agent is gone stands on its own.
+/// listed together, in the first section (in the list's order: working, needs you,
+/// done) any of them is in; but an approval anyone on the card waits for puts it
+/// under Needs attention, so it's never buried. A helper that has answered waits
+/// for the agent that asked it, not for you. A helper whose agent is gone stands
+/// on its own.
 enum SessionSection: Comparable {
-    case needsYou, working, done
+    case working, needsYou, done
 
     static func of(_ s: SessionSummary, in all: [SessionSummary]) -> SessionSection {
         let top = root(of: s, in: all)
-        let family = all.filter { $0.id == top.id || root(of: $0, in: all).id == top.id }
-        return (family + [s]).map(own).min() ?? own(s)
+        let family = all.filter { $0.id == top.id || root(of: $0, in: all).id == top.id } + [s]
+        if family.contains(where: { $0.status == .needsApproval }) { return .needsYou }
+        return family.map(own).min() ?? own(s)
     }
 
     /// The session's own section, ignoring its family.

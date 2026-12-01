@@ -586,12 +586,15 @@ struct SessionLineTests {
         #expect(SessionCard.plain("**NOT YET.** Two `issues`") == "NOT YET. Two issues")
     }
 
-    /// A session and its helpers are listed together: in the most pressing section
-    /// any of them is in. A helper that answered doesn't pull the card up.
+    /// A session and its helpers are listed together, in the first section (working,
+    /// needs you, done) any of them is in; an approval puts the card under Needs attention.
     @Test func helpersStayWithTheAgentThatAsked() {
-        // Claude waits for you while its Codex helper works: one card, under Needs attention.
+        // Claude waits for you while its Codex helper works: one card, under Working.
         let waiting = [s("P"), s("w", helping: "P", status: "working"), s("r", helping: "P")]
-        #expect(waiting.map { SessionSection.of($0, in: waiting) } == [.needsYou, .needsYou, .needsYou])
+        #expect(waiting.map { SessionSection.of($0, in: waiting) } == [.working, .working, .working])
+        // Claude waits for you, its helper has answered: Needs attention.
+        let answered = [s("P"), s("r", helping: "P")]
+        #expect(answered.map { SessionSection.of($0, in: answered) } == [.needsYou, .needsYou])
         // Working, with a helper that answered: working.
         let working = [s("P", status: "working"), s("r", helping: "P")]
         #expect(working.map { SessionSection.of($0, in: working) } == [.working, .working])
