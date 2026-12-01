@@ -47,6 +47,7 @@
 		F7DAEB408231CFB5BC40E109 /* SessionListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D0ACD1C6115207E5344249C /* SessionListView.swift */; };
 		FB09420B4F8EB90EBC74C700 /* VoiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E25ACD30D61B8467E406440F /* VoiceTests.swift */; };
 		FB2DC8F8D73A3135F5E2B908 /* StyrmanWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 955979A80F95D24A62AF41CC /* StyrmanWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		FBACAC976324847890FB2A1E /* ElevenLabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = D90B0CAD0158451026E6A660 /* ElevenLabs.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -131,10 +132,11 @@
 		CB9682178940E3A389F29142 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		CCECD309CC4A5AD3E872D83F /* DiffView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffView.swift; sourceTree = "<group>"; };
 		D4D877A57441234BC54A95F1 /* StyrmanWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = StyrmanWidgets.entitlements; sourceTree = "<group>"; };
+		D90B0CAD0158451026E6A660 /* ElevenLabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ElevenLabs.swift; sourceTree = "<group>"; };
 		D95CAE56BF07FC430D45799F /* QuestionCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuestionCard.swift; sourceTree = "<group>"; };
 		E25ACD30D61B8467E406440F /* VoiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceTests.swift; sourceTree = "<group>"; };
 		ECC7E94075932B81BE650100 /* Styrman.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Styrman.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		"TEMP_BF07FB76-8A1C-49EF-A80C-E81FCBBFB556" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		"TEMP_E8667944-11E6-459D-9498-23B6F3198D8D" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -201,6 +203,7 @@
 			children = (
 				2C5647A67574DB7C5E369840 /* DaemonConnection.swift */,
 				5400673BDAC5704AA1541937 /* Diagnostics.swift */,
+				D90B0CAD0158451026E6A660 /* ElevenLabs.swift */,
 				5E738BBCCAD6BD6F08131886 /* LiveActivities.swift */,
 				70FD8EDA21890B223957635D /* Pairing.swift */,
 				84CB105D71D3950864757BA8 /* Voice.swift */,
@@ -277,10 +280,10 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		"TEMP_E3667B8A-8DE8-45AB-8EF7-1FB19DB9BA32" /* ios */ = {
+		"TEMP_CD655673-753C-4EED-B9B5-E401D85EACE4" /* ios */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_BF07FB76-8A1C-49EF-A80C-E81FCBBFB556" /* Signing.xcconfig */,
+				"TEMP_E8667944-11E6-459D-9498-23B6F3198D8D" /* Signing.xcconfig */,
 			);
 			path = ios;
 			sourceTree = "<group>";
@@ -452,6 +455,7 @@
 				4B398F324DB74E7B8197541E /* DaemonConnection.swift in Sources */,
 				1142749435003E48C220B395 /* Diagnostics.swift in Sources */,
 				A8E466578293CA7ED3E90314 /* DiffView.swift in Sources */,
+				FBACAC976324847890FB2A1E /* ElevenLabs.swift in Sources */,
 				8C682A8094F98C11F99D6AB7 /* IconSettings.swift in Sources */,
 				2830F59013F4FC426AFE065E /* LiveActivities.swift in Sources */,
 				E30E53A9A11B15D50CA33B40 /* LiveActivity.swift in Sources */,
@@ -589,7 +593,7 @@
 		};
 		BAA986BF9E9D340762FAAD97 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_BF07FB76-8A1C-49EF-A80C-E81FCBBFB556" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_E8667944-11E6-459D-9498-23B6F3198D8D" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -689,7 +693,7 @@
 		};
 		ED1BF44AF1A5A2C8867941FD /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_BF07FB76-8A1C-49EF-A80C-E81FCBBFB556" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_E8667944-11E6-459D-9498-23B6F3198D8D" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;

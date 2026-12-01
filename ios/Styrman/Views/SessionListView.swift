@@ -773,6 +773,7 @@ struct SettingsView: View {
                 }
                 IconSettings()
                 VoiceSettings()
+                ElevenLabsSettings()
                 Section {
                     Toggle("Notifications", isOn: $notify)
                         .onChange(of: notify) { _, on in connection.notify = on }
@@ -822,6 +823,126 @@ struct SettingsView: View {
         case .unauthorized: "Not authorized"
         case .unpaired: "Not paired"
         }
+    }
+}
+
+/// Optional ElevenLabs voices for read-aloud: the user's own API key, a voice per agent.
+struct ElevenLabsSettings: View {
+    @State private var speaker = Speaker.shared
+    @State private var hasKey = KeyStore.load() != nil
+    @State private var on = ElevenLabs.enabled
+    @State private var keyText = ""
+    @State private var checking = false
+    @State private var error: String?
+    @State private var voices: [ElevenLabs.Voice] = []
+    @State private var usage: ElevenLabs.Subscription?
+    @State private var choices: [AgentKind: String] = [:]
+
+    var body: some View {
+        Section {
+            if hasKey {
+                Toggle("Read with ElevenLabs", isOn: $on)
+                    .onChange(of: on) { _, v in ElevenLabs.enabled = v }
+                if on {
+                    ForEach(VoiceChoice.agents, id: \.self) { agent in
+                        HStack {
+                            AgentBadge(agent: agent)
+                            Picker("Voice", selection: binding(agent)) {
+                                Text(automaticLabel(agent)).tag("")
+                                ForEach(voices) { v in Text(v.label).tag(v.voice_id) }
+                            }
+                            .labelsHidden()
+                            Spacer()
+                            Button {
+                                speaker.preview(agent)
+                            } label: {
+                                Image(systemName: speaker.speakingId == "preview-\(agent.rawValue)" ? "stop.circle" : "play.circle")
+                                    .font(.title3)
+                            }
+                            .buttonStyle(.borderless)
+                            .tint(Theme.color(for: agent))
+                        }
+                    }
+                }
+                if let usage, let used = usage.character_count, let limit = usage.character_limit, limit > 0 {
+                    LabeledContent("Used this period", value: "\(used.formatted()) of \(limit.formatted()) characters")
+                }
+                Button("Remove API key", role: .destructive) {
+                    KeyStore.delete()
+                    ElevenLabs.enabled = false
+                    hasKey = false; on = false; voices = []; usage = nil
+                }
+            } else {
+                SecureField("ElevenLabs API key", text: $keyText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button {
+                    Task { await saveKey() }
+                } label: {
+                    if checking { ProgressView() } else { Text("Check and save") }
+                }
+                .disabled(keyText.trimmingCharacters(in: .whitespaces).isEmpty || checking)
+            }
+            if let message = error ?? speaker.elevenError {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("ElevenLabs")
+        } footer: {
+            Text(hasKey
+                 ? "Replies are sent from this iPhone to ElevenLabs to be read aloud, and count against your ElevenLabs characters. If ElevenLabs fails, the voice above takes over."
+                 : "Optional: much more natural voices. Make an API key at elevenlabs.io (Developers › API keys) and paste it here. It's kept in this iPhone's keychain. Replies you play are then sent to ElevenLabs.")
+        }
+        .task(id: hasKey) { await load() }
+    }
+
+    private func saveKey() async {
+        let key = keyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        checking = true
+        defer { checking = false }
+        do {
+            _ = try await ElevenLabs.voices(key: key)
+            KeyStore.save(key)
+            keyText = ""
+            error = nil
+            ElevenLabs.enabled = true
+            on = true
+            hasKey = true
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func load() async {
+        guard hasKey, let key = KeyStore.load() else { return }
+        for a in VoiceChoice.agents { choices[a] = ElevenLabs.chosenVoice(a) ?? "" }
+        do {
+            voices = try await speaker.reloadElevenVoices()
+            usage = try? await ElevenLabs.subscription(key: key)
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func automaticLabel(_ agent: AgentKind) -> String {
+        guard let id = ElevenLabs.voice(for: agent, among: voices),
+              let v = voices.first(where: { $0.voice_id == id }), (choices[agent] ?? "").isEmpty
+        else { return "Automatic" }
+        return "Automatic (\(v.name))"
+    }
+
+    private func binding(_ agent: AgentKind) -> Binding<String> {
+        Binding(
+            get: { choices[agent] ?? "" },
+            set: { id in
+                choices[agent] = id
+                ElevenLabs.choose(id.isEmpty ? nil : id, for: agent)
+                speaker.preview(agent)
+            }
+        )
     }
 }
 
