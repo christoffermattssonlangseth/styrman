@@ -350,6 +350,9 @@ struct SessionDetailView: View {
                     })) {
                         Label("Read replies aloud", systemImage: "speaker.wave.2")
                     }
+                    if connection.usage?.contains(where: { $0.agent == summary.agent }) == true {
+                        Button { showUsage = true } label: { Label("Usage limits", systemImage: "gauge.with.dots.needle.33percent") }
+                    }
                     if summary.cwd != nil {
                         Button { showChanges = true } label: { Label("Changes", systemImage: "plusminus") }
                     }
@@ -421,8 +424,7 @@ struct SessionDetailView: View {
                 if summary.acceptsPrompts {
                     Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName,
                              canStop: summary.hasLiveControls,
-                             usage: connection.usage?.first { $0.agent == summary.agent },
-                             showUsage: { showUsage = true })
+                             usage: connection.usage?.first { $0.agent == summary.agent })
                         .onChange(of: speaker.autoRead) { _, on in
                             // Turning it on reads the latest reply, so you hear where things are.
                             if on, let r = latestReply(timeline) { speaker.speak(r.text, id: r.id, agent: summary.agent) }
@@ -1121,7 +1123,6 @@ struct Composer: View {
     var canStop = false
     /// The agent's usage limits, shown quietly in the box's bottom row.
     var usage: UsageProvider? = nil
-    var showUsage: () -> Void = {}
     @State private var text = ""
     @FocusState private var focused: Bool
     @State private var dictation = Dictation()
@@ -1211,9 +1212,9 @@ struct Composer: View {
                     .disabled(status == .done || sending)
                     .accessibilityLabel("Attach images or files")
                     if let usage, !usage.windows.isEmpty {
-                        Button(action: showUsage) { UsageLine(provider: usage) }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("Shows usage limits")
+                        // Only to read: right under the text field, a button here took
+                        // taps meant for the field. The full view is in the ••• menu.
+                        UsageLine(provider: usage)
                     }
                     Spacer(minLength: 4)
                     Button {
@@ -1264,6 +1265,9 @@ struct Composer: View {
                 }
                 .padding(.horizontal, 6).padding(.bottom, 6)
             }
+            // A tap anywhere in the box that isn't a control goes to the text field.
+            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .onTapGesture { if status != .done { focused = true } }
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Theme.hairline))
             .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
