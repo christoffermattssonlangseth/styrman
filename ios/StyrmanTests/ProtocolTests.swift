@@ -586,15 +586,28 @@ struct SessionLineTests {
         #expect(SessionCard.plain("**NOT YET.** Two `issues`") == "NOT YET. Two issues")
     }
 
-    /// A helper that answered goes with the agent that asked it, not "Needs attention";
-    /// one asking for an approval still needs you.
-    @Test func aRestingHelperGoesWithItsAgent() {
-        let parent = s("P", status: "working")
-        let all = [parent, s("h", helping: "P"), s("a", helping: "P", status: "needs_approval"), s("o", helping: "gone")]
-        #expect(SessionSection.of(all[1], in: all) == .working)
-        #expect(SessionSection.of(all[2], in: all) == .needsYou)
-        #expect(SessionSection.of(all[3], in: all) == .done)
-        #expect(SessionSection.of(s("me"), in: all) == .needsYou, "your own waiting session")
+    /// A session and its helpers are listed together: in the most pressing section
+    /// any of them is in. A helper that answered doesn't pull the card up.
+    @Test func helpersStayWithTheAgentThatAsked() {
+        // Claude waits for you while its Codex helper works: one card, under Needs attention.
+        let waiting = [s("P"), s("w", helping: "P", status: "working"), s("r", helping: "P")]
+        #expect(waiting.map { SessionSection.of($0, in: waiting) } == [.needsYou, .needsYou, .needsYou])
+        // Working, with a helper that answered: working.
+        let working = [s("P", status: "working"), s("r", helping: "P")]
+        #expect(working.map { SessionSection.of($0, in: working) } == [.working, .working])
+        // A helper asking for approval brings its agent with it.
+        let approval = [s("P", status: "working"), s("a", helping: "P", status: "needs_approval")]
+        #expect(approval.map { SessionSection.of($0, in: approval) } == [.needsYou, .needsYou])
+        // A helper's helper goes with the top of the chain.
+        let chain = [s("A", status: "done"), s("B", helping: "A"), s("C", helping: "B", status: "working")]
+        #expect(chain.map { SessionSection.of($0, in: chain) } == [.working, .working, .working])
+        // A helper whose agent is gone, and your own waiting session.
+        let orphan = [s("o", helping: "gone")]
+        #expect(SessionSection.of(orphan[0], in: orphan) == .done)
+        #expect(SessionSection.of(s("me"), in: orphan) == .needsYou, "your own waiting session")
+        // Two that asked each other: each on its own, no endless loop.
+        let cycle = [s("A", helping: "B", status: "working"), s("B", helping: "A")]
+        #expect(SessionSection.of(cycle[0], in: cycle) == .working)
     }
 
     /// A helper's helper, and two sessions that asked each other, still show.

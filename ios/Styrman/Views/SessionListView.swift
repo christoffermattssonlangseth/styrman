@@ -507,22 +507,41 @@ enum SessionLine: Identifiable, Equatable {
     }
 }
 
-/// Where a session is listed. A helper that has answered waits for the agent that
-/// asked it, not for you: it goes with that agent (under it), or with Done if it's
-/// gone. An approval a helper needs is still yours.
-enum SessionSection: Equatable {
+/// Where a session is listed. A session and its helpers are one card, so they're
+/// listed together: in the most pressing section any of them is in (needs you,
+/// then working, then done). A helper that has answered waits for the agent that
+/// asked it, not for you, so it doesn't pull the card up; an approval a helper
+/// needs does. A helper whose agent is gone stands on its own.
+enum SessionSection: Comparable {
     case needsYou, working, done
 
-    static func of(_ s: SessionSummary, in all: [SessionSummary], depth: Int = 0) -> SessionSection {
-        if s.isResting {
-            guard depth < 4, let parent = all.first(where: { $0.id == s.helperOf }) else { return .done }
-            return of(parent, in: all, depth: depth + 1)
-        }
+    static func of(_ s: SessionSummary, in all: [SessionSummary]) -> SessionSection {
+        let top = root(of: s, in: all)
+        let family = all.filter { $0.id == top.id || root(of: $0, in: all).id == top.id }
+        return (family + [s]).map(own).min() ?? own(s)
+    }
+
+    /// The session's own section, ignoring its family.
+    static func own(_ s: SessionSummary) -> SessionSection {
+        if s.isResting { return .done }
         switch s.status {
         case .needsApproval, .waiting: return .needsYou
         case .working, .error: return .working
         case .done, .unknown: return .done
         }
+    }
+
+    /// The session at the top of `s`'s helpers chain (that's in the list). Two that
+    /// asked each other have no top: each counts as its own.
+    static func root(of s: SessionSummary, in all: [SessionSummary]) -> SessionSummary {
+        var current = s
+        var seen: Set<String> = [s.id]
+        while let up = current.helperOf, let parent = all.first(where: { $0.id == up }) {
+            if seen.contains(parent.id) { return s }
+            seen.insert(parent.id)
+            current = parent
+        }
+        return current
     }
 }
 
