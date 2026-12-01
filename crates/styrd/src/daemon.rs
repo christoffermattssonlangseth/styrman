@@ -1419,7 +1419,14 @@ impl Daemon {
             .clone()
     }
 
+    /// This Mac's name, as phones show it. `STYR_HOST_NAME` sets another (demos,
+    /// screenshots).
     pub fn host_name() -> String {
+        if let Ok(h) = std::env::var("STYR_HOST_NAME")
+            && !h.trim().is_empty()
+        {
+            return h;
+        }
         let h = gethostname::gethostname().to_string_lossy().into_owned();
         h.strip_suffix(".local").unwrap_or(&h).to_owned()
     }
