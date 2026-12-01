@@ -13,6 +13,7 @@ struct SessionDetailView: View {
     @State private var showTerminal = false
     @State private var showChanges = false
     @State private var showModel = false
+    @State private var showUsage = false
     @State private var renaming: SessionSummary?
     /// Scrolled to (near) the end: new text is followed. Scrolled up to read, the
     /// conversation stays where you are while the reply is written.
@@ -64,6 +65,15 @@ struct SessionDetailView: View {
         .toolbarBackground(Theme.canvas, for: .navigationBar)
         .sheet(isPresented: $showTerminal) { TerminalSheet(sessionId: sessionId, agent: agent) }
         .sheet(isPresented: $showModel) { ModelSheet(sessionId: sessionId, agent: agent) }
+        .sheet(isPresented: $showUsage) { UsageView() }
+        // The usage rings in the toolbar stay current while you're here.
+        .task(id: connection.state) {
+            guard connection.state == .connected else { return }
+            while !Task.isCancelled {
+                connection.refreshUsage()
+                do { try await Task.sleep(for: .seconds(120)) } catch { return }
+            }
+        }
         .sheet(isPresented: $showChanges) { ChangesSheet(sessionId: sessionId, agent: agent, cwd: summary?.cwd) }
         #if DEBUG
         // Screenshots (simulator): STYR_SHOW=terminal opens the terminal of the opened session.
@@ -308,6 +318,12 @@ struct SessionDetailView: View {
                     }
                 }
                 .accessibilityElement(children: .combine)
+            }
+            if let usage = connection.usage?.first(where: { $0.agent == summary.agent }), !usage.windows.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showUsage = true } label: { UsageRings(provider: usage) }
+                        .accessibilityHint("Shows usage limits")
+                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {

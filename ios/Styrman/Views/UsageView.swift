@@ -315,3 +315,34 @@ enum UsageText {
         return "\(s) s"
     }
 }
+
+/// An agent's room left as rings, one inside the other: its shortest window (the
+/// 5-hour one) outside, the next (the week) inside. Small enough for a toolbar.
+struct UsageRings: View {
+    let provider: UsageProvider
+    var size: CGFloat = 28
+
+    var body: some View {
+        let c = Theme.color(for: provider.agent)
+        let windows = Array(provider.windows.prefix(2))
+        let line = size * 0.14
+        ZStack {
+            ForEach(Array(windows.enumerated()), id: \.offset) { i, w in
+                let left = min(max(1 - w.usedFraction, 0), 1)
+                let inset = CGFloat(i) * (line + 2)
+                ZStack {
+                    Circle().stroke(c.opacity(0.18), lineWidth: line)
+                    Circle().trim(from: 0, to: left)
+                        .stroke(left < 0.1 ? Color.orange : c, style: StrokeStyle(lineWidth: line, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                .padding(inset + line / 2)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityElement()
+        .accessibilityLabel("\(provider.shortName) usage")
+        .accessibilityValue(windows.map { "\($0.title): \(UsageText.percent(max(0, 1 - $0.usedFraction))) left" }
+            .joined(separator: ", "))
+    }
+}
