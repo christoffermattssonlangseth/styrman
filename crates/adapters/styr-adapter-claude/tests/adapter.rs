@@ -70,8 +70,8 @@ fn share_command_fixture_is_consumed() {
     let reply = a
         .render_reply(submit, plan.reply.as_ref().unwrap())
         .unwrap();
-    assert_eq!(reply["decision"], "block");
-    assert!(reply["reason"].as_str().unwrap().contains("shared"));
+    assert_eq!(reply["continue"], false);
+    assert!(reply["stopReason"].as_str().unwrap().contains("shared"));
 }
 
 #[test]

@@ -81,10 +81,10 @@ fn styr_shares_then_mirrors_the_session() {
     let (e, p) = s.start();
     assert_eq!(r.run(&e, &p).stdout, "");
 
-    // `/styr` is consumed by the hook: blocked with a message, no model call.
+    // `/styr` is consumed by the hook: stopped with a message, no model call.
     let (e, p) = s.prompt("/styr");
     let reply = r.run(&e, &p).json().expect("/styr gets a reply");
-    assert_eq!(reply["decision"], "block");
+    assert_eq!(reply["continue"], false);
     assert!(d.session_by_native("sess-1").unwrap().shared);
 
     let mut steps = vec![s.prompt("list the files")];
@@ -159,7 +159,7 @@ fn styr_shares_then_mirrors_the_session() {
 
     // `/styr off` stops mirroring; later content is not kept.
     let (e, p) = s.prompt("/styr off");
-    assert_eq!(r.run(&e, &p).json().unwrap()["decision"], "block");
+    assert_eq!(r.run(&e, &p).json().unwrap()["continue"], false);
     let (e, p) = s.prompt("secret stuff");
     r.run(&e, &p);
     assert!(d.sessions(false).is_empty());

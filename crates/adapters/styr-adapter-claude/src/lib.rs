@@ -4,7 +4,9 @@
 //! Payload shapes were captured from Claude Code 2.1.332 (`tests/fixtures/`) and checked
 //! against <https://code.claude.com/docs/en/hooks>. Notable facts:
 //! - `UserPromptSubmit` sees the raw `/styr` before slash-command expansion, and
-//!   `{"decision":"block"}` stops it without a model call.
+//!   `{"continue":false,"stopReason":…}` stops it without a model call. (A
+//!   `"decision":"block"` would too, but reads as an error: "UserPromptSubmit
+//!   operation blocked by hook", with the prompt echoed after it.)
 //! - `PermissionRequest` fires only when Claude would show a prompt; it carries no
 //!   `tool_use_id` but does carry `permission_suggestions` (the "don't ask again" rules).
 //! - `PostToolUse.tool_response` is an object for Bash (`stdout`, `stderr`, …).
@@ -445,7 +447,7 @@ impl AgentAdapter for ClaudeAdapter {
         match (hook.event.as_str(), decision) {
             (_, HookDecision::PassThrough) => None,
             ("UserPromptSubmit", HookDecision::Consume { message }) => {
-                Some(json!({"decision": "block", "reason": message}))
+                Some(json!({"continue": false, "stopReason": message}))
             }
             ("PermissionRequest", HookDecision::Permission(outcome)) => match outcome {
                 // Answers to a question: the tool reads them from its input.
