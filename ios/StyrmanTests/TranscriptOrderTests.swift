@@ -139,6 +139,27 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.prepareRetry(offline)?.wireId == ids[0], "Retry keeps the id")
     }
 
+    /// Codex's review: the same words typed on the Mac don't take a message still
+    /// waiting on the phone; one cut off mid-send goes again; one kept from before the
+    /// app quit comes back with its id.
+    @Test func unsentMessagesStayUntilTheyGo() throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.addPending("run the tests", outbox: true)
+        t.apply([try event(1, ms: 1_000, #"{"type":"user_message","text":"run the tests","origin":{"from":"terminal"}}"#)])
+        #expect(t.pending.count == 1, "typed on the Mac: not ours")
+        t.apply([try event(2, ms: 2_000, #"{"type":"user_message","text":"run the tests","origin":{"from":"terminal"},"prompt_id":"someone-else"}"#)])
+        #expect(t.pending.count == 1)
+        let flying = t.addPending("on its way")
+        t.markInFlightUnconfirmed()
+        #expect(t.pending.first { $0.id == flying }?.unconfirmed == true)
+        #expect(t.pending.first?.outbox == true, "the offline one stays offline")
+        let id = UUID()
+        t.restore(id: id, text: "kept", unconfirmed: false)
+        t.restore(id: id, text: "kept", unconfirmed: false)
+        #expect(t.pending.filter { $0.id == id }.count == 1)
+        #expect(t.takeResendable().count == 3)
+    }
+
     /// A PDF or image a reply names becomes a link that opens it from the Mac; web
     /// addresses and other files don't.
     @Test func mentionedFilesAreLinks() {

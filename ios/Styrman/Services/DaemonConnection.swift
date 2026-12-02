@@ -106,6 +106,45 @@ final class DaemonConnection {
         self.credentials = credentials
         self.host = credentials?.host ?? ""
         self.state = credentials == nil ? .unpaired : .offline("Not connected yet")
+        restoreOutbox()
+    }
+
+    // MARK: Outbox
+
+    /// A message that hasn't reached the Mac yet, kept on the phone so it survives
+    /// the app being quit.
+    private struct Unsent: Codable {
+        let session: String
+        let id: UUID
+        let text: String
+        let unconfirmed: Bool
+    }
+
+    private static let outboxKey = "outbox"
+
+    /// Keep what hasn't reached the Mac yet (written offline, or not confirmed).
+    func saveOutbox() {
+        let all = timelines.flatMap { sid, tl in
+            tl.pending.filter { $0.outbox || $0.unconfirmed }
+                .map { Unsent(session: sid, id: $0.id, text: $0.text, unconfirmed: $0.unconfirmed) }
+        }
+        if all.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.outboxKey)
+        } else if let data = try? JSONEncoder().encode(all) {
+            UserDefaults.standard.set(data, forKey: Self.outboxKey)
+        }
+    }
+
+    private func restoreOutbox() {
+        guard let data = UserDefaults.standard.data(forKey: Self.outboxKey),
+              let all = try? JSONDecoder().decode([Unsent].self, from: data) else { return }
+        for u in all { timeline(for: u.session).restore(id: u.id, text: u.text, unconfirmed: u.unconfirmed) }
+    }
+
+    /// Take a message off the phone (Dismiss).
+    func dismissPending(session: String, _ id: UUID) {
+        timeline(for: session).dismissUnconfirmed(id)
+        saveOutbox()
     }
 
     // MARK: Pairing
@@ -247,7 +286,11 @@ final class DaemonConnection {
             }
         }
         sessionsLoaded = false
-        for tl in timelines.values { tl.isLive = false }
+        for tl in timelines.values {
+            tl.isLive = false
+            tl.markInFlightUnconfirmed()
+        }
+        saveOutbox()
         if activeURL == url { activeURL = nil; route = nil }
         return greeted
     }
@@ -297,7 +340,18 @@ final class DaemonConnection {
             preloaded.formIntersection(ids)
             if resubscribe {
                 resubscribe = false
-                for id in watched.union(preloaded) { subscribe(id) }
+                let live = watched.union(preloaded)
+                for id in live { subscribe(id) }
+                // Messages still to go for a session that isn't open: subscribing
+                // sends them (see `.subscribed`). One no longer shared can't take them.
+                for (id, tl) in timelines where tl.hasResendable && !live.contains(id) {
+                    if ids.contains(id) {
+                        subscribe(id)
+                    } else {
+                        for p in tl.takeResendable() { _ = tl.markFailed(id: p.wireId, "this session is no longer shared") }
+                        saveOutbox()
+                    }
+                }
             }
         case .sessionUpdated(let s):
             sessions.removeAll { $0.id == s.id }
@@ -313,15 +367,18 @@ final class DaemonConnection {
             timelines[sid]?.isLive = true
             // Its history is in (what the agent took is off the pending list): send
             // what's left over from before the connection came back.
-            if let tl = timelines[sid] {
+            if let tl = timelines[sid], tl.hasResendable {
                 for p in tl.takeResendable() { transmit(session: sid, tl, p) }
+                saveOutbox()
             }
         case .event(let e):
             timelines[e.session]?.apply([e])
         case .promptQueued(let sid, let text, _, let id):
             timelines[sid]?.markQueued(text, id: id)
+            saveOutbox()
         case .promptDelivered(let sid, let text, let id):
             timelines[sid]?.markDelivered(text, id: id)
+            saveOutbox()
         case .usage(let providers):
             usage = providers
         case .folders(let listing):
@@ -633,6 +690,7 @@ final class DaemonConnection {
         let tl = timeline(for: session)
         guard state == .connected, tl.isLive else {
             tl.addPending(text, outbox: true)
+            saveOutbox()
             return true
         }
         let id = tl.addPending(text)
@@ -643,12 +701,14 @@ final class DaemonConnection {
     /// Send a pending prompt with its id; unconfirmed if the Mac doesn't answer.
     private func transmit(session: String, _ tl: SessionTimeline, _ p: SessionTimeline.PendingPrompt) {
         let id = p.id
-        send(.sendPrompt(session: session, text: p.text, id: p.wireId)) {
+        send(.sendPrompt(session: session, text: p.text, id: p.wireId)) { [weak self] in
             tl.markUnconfirmed(id)
+            self?.saveOutbox()
         }
-        Task { @MainActor [weak tl] in
+        Task { @MainActor [weak tl, weak self] in
             try? await Task.sleep(for: .seconds(15))
             tl?.markUnconfirmed(id)
+            self?.saveOutbox()
         }
     }
 

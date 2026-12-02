@@ -941,15 +941,16 @@ impl Daemon {
             "prompt too long"
         );
         // Sent again after a lost connection: it already went (once is enough).
-        if let Some(d) = id.as_deref().and_then(|i| self.prompts.already(i)) {
+        let Some(key) = id.clone() else {
+            return self.send_prompt_once(session, text, device, None);
+        };
+        let (d, sent) = self
+            .prompts
+            .once(&key, || self.send_prompt_once(session, text, device, id))?;
+        if !sent {
             tracing::info!(%session, ?d, "prompt from the phone again; already taken");
-            return Ok(d);
         }
-        let delivery = self.send_prompt_once(session, text, device, id.clone())?;
-        if let Some(i) = &id {
-            self.prompts.remember(i, delivery);
-        }
-        Ok(delivery)
+        Ok(d)
     }
 
     fn send_prompt_once(

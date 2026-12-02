@@ -58,18 +58,23 @@ impl Prompts {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// What became of the prompt with this id, if it was taken before.
-    pub fn already(&self, id: &str) -> Option<Delivery> {
-        let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        seen.iter().find(|(i, _)| i == id).map(|(_, d)| *d)
-    }
-
-    pub fn remember(&self, id: &str, delivery: Delivery) {
+    /// `send` the prompt with this id unless it was taken before (then: what became
+    /// of it). One at a time, so two copies arriving together can't both go.
+    pub fn once(
+        &self,
+        id: &str,
+        send: impl FnOnce() -> anyhow::Result<Delivery>,
+    ) -> anyhow::Result<(Delivery, bool)> {
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, d)) = seen.iter().find(|(i, _)| i == id) {
+            return Ok((*d, false));
+        }
+        let d = send()?;
         if seen.len() >= SEEN_IDS {
             seen.pop_front();
         }
-        seen.push_back((id.to_owned(), delivery));
+        seen.push_back((id.to_owned(), d));
+        Ok((d, true))
     }
 
     pub fn submit(&self, session: &SessionId, prompt: QueuedPrompt) -> Delivery {

@@ -279,7 +279,7 @@ struct SessionDetailView: View {
                 ForEach(timeline.pending) { p in
                     PendingPromptRow(prompt: p, retry: connection.state == .connected
                                      ? { connection.retryPrompt(session: sessionId, p.id) } : nil) {
-                        timeline.dismissUnconfirmed(p.id)
+                        connection.dismissPending(session: sessionId, p.id)
                     }
                 }
                 if summary?.status == .working, timeline.pending.isEmpty || timeline.preview != nil {

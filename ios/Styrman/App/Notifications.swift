@@ -85,13 +85,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         if action == "REPLY", let session,
            let text = (response as? UNTextInputNotificationResponse)?.userText
                .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-            guard let creds = CredentialStore.load() else { return }
             do {
+                guard let creds = CredentialStore.load() else { throw QuickAnswer.Failure.status(0, "This phone isn't paired.") }
                 try await QuickAnswer.reply(creds, session: session, text: text)
             } catch {
+                // Your words aren't lost: they're in the notice, to copy.
                 let n = UNMutableNotificationContent()
                 n.title = content.title
-                n.body = "Couldn't send your reply: \(error.localizedDescription) Tap to open the session."
+                n.body = "Couldn't send “\(text)”: \(error.localizedDescription) Tap to open the session."
                 n.userInfo = ["session": session]
                 n.threadIdentifier = content.threadIdentifier
                 try? await center.add(UNNotificationRequest(identifier: "reply-failed-\(UUID().uuidString)",

@@ -207,9 +207,9 @@ final class SessionTimeline {
     private(set) var pending: [PendingPrompt] = []
 
     struct PendingPrompt: Identifiable, Hashable, Sendable {
-        let id = UUID()
+        var id = UUID()
         let text: String
-        let sent = Date()
+        var sent = Date()
         var queued = false
         /// The Mac handed it to the agent (typed into its terminal); the agent
         /// submits it when it gets to it.
@@ -239,6 +239,15 @@ final class SessionTimeline {
         }
     }
 
+    /// The connection went before the Mac answered: whatever was on its way may not
+    /// have arrived, and goes again (same id) once it's back.
+    func markInFlightUnconfirmed() {
+        for i in pending.indices
+        where !pending[i].queued && !pending[i].delivered && pending[i].failed == nil && !pending[i].outbox {
+            pending[i].unconfirmed = true
+        }
+    }
+
     func markDelivered(_ text: String, id: String? = nil) {
         if let i = pendingIndex(id: id, text: text, where: { !$0.delivered }) {
             pending[i].delivered = true
@@ -252,6 +261,19 @@ final class SessionTimeline {
         prompt.outbox = outbox
         pending.append(prompt)
         return prompt.id
+    }
+
+    /// Some prompt still has to go (again) once the Mac is back.
+    var hasResendable: Bool { pending.contains { $0.outbox || $0.unconfirmed } }
+
+    /// A prompt kept on the phone from before the app last quit, with its id.
+    func restore(id: UUID, text: String, unconfirmed: Bool) {
+        guard !pending.contains(where: { $0.id == id }) else { return }
+        var p = PendingPrompt(text: text)
+        p.id = id
+        p.outbox = !unconfirmed
+        p.unconfirmed = unconfirmed
+        pending.append(p)
     }
 
     /// Prompts to send (again) now that the Mac is back: written offline, or sent
@@ -306,13 +328,15 @@ final class SessionTimeline {
     /// The agent took a prompt: by the id the phone sent with it; else by its words
     /// (spacing may change); else, for a message from the phone, the oldest one the
     /// Mac handed over, so none is left hanging.
+    /// Never one still waiting to go (the same words typed on the Mac aren't it), nor,
+    /// when the message carries an id that isn't ours, any of ours.
     func dropPending(_ text: String, fromPhone: Bool = false, promptId: String? = nil) {
-        if let promptId, let i = pending.firstIndex(where: { $0.wireId == promptId }) {
-            pending.remove(at: i)
+        if let promptId {
+            if let i = pending.firstIndex(where: { $0.wireId == promptId }) { pending.remove(at: i) }
             return
         }
         let words = text.split(whereSeparator: \.isWhitespace)
-        if let i = pending.firstIndex(where: { $0.text.split(whereSeparator: \.isWhitespace) == words }) {
+        if let i = pending.firstIndex(where: { !$0.outbox && $0.text.split(whereSeparator: \.isWhitespace) == words }) {
             pending.remove(at: i)
         } else if fromPhone, let i = pending.firstIndex(where: \.delivered) ?? pending.firstIndex(where: \.queued) {
             pending.remove(at: i)
