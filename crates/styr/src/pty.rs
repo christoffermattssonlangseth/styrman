@@ -1980,6 +1980,57 @@ pub fn agy_ready(screen: &str) -> bool {
             .any(|l| l.contains("? for shortcuts"))
 }
 
+/// Where agy stands with a message typed into it: sent (a `> ` line above its input
+/// box starts with it), still in the box (Enter didn't land), or lost (typed while agy
+/// was starting over: it shows neither, and is idle at its input box).
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgyTook {
+    Sent,
+    InBox,
+    Lost,
+    /// Can't tell (busy, a dialog, or the screen doesn't say): leave it.
+    Unsure,
+}
+
+pub fn agy_took(screen: &str, text: &str) -> AgyTook {
+    let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    // What a `> ` line would start with: the start of the message's first line.
+    let first = words(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
+    let head: String = first.chars().take(40).collect();
+    if head.is_empty() {
+        return AgyTook::Unsure;
+    }
+    let quoted: Vec<(usize, String)> = screen
+        .lines()
+        .enumerate()
+        .filter_map(|(i, l)| l.trim_start().strip_prefix("> ").map(|r| (i, words(r))))
+        .collect();
+    // The input box is the last `> ` line.
+    let Some((box_line, in_box)) = quoted.last() else {
+        return AgyTook::Unsure;
+    };
+    if quoted[..quoted.len() - 1]
+        .iter()
+        .any(|(_, r)| r.starts_with(&head))
+    {
+        return AgyTook::Sent;
+    }
+    if in_box.starts_with(&head) {
+        return AgyTook::InBox;
+    }
+    let below_box = screen
+        .lines()
+        .skip(box_line + 1)
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if agy_ready(screen) && below_box.contains("? for shortcuts") {
+        AgyTook::Lost
+    } else {
+        AgyTook::Unsure
+    }
+}
+
 /// Whether the agent's input box shows text: `Some(true)` if it does, `Some(false)`
 /// if it's visibly empty (a dim placeholder such as `Try "…"` or `Ask Codex to do
 /// anything` is no text), `None` if no input box is recognised. Claude's box is the
@@ -2113,6 +2164,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// After this long without recognising Codex's input box (and with no menu open),
 /// a phone prompt is typed anyway: holding it forever is worse.
 const CODEX_READY_WAIT: Duration = Duration::from_secs(20);
+/// agy draws its input box before it listens: after signing in it starts over and
+/// drops what was typed meanwhile. Its box must have shown this long first.
+const AGY_SETTLE: Duration = Duration::from_millis(2500);
+/// How long agy has to show a typed message as sent before it's typed again.
+const AGY_CONFIRM: Duration = Duration::from_secs(6);
 
 impl<W: Write> Ctx<W> {
     fn done(&self) -> bool {
@@ -2139,11 +2195,46 @@ impl<W: Write> Ctx<W> {
     ///
     /// The check and the typing happen with the keyboard held off, through to Enter.
     fn type_prompt(&self, text: &str) {
+        // agy can drop a message typed while it starts over: once, type it again.
+        for attempt in 0..2 {
+            if !self.type_prompt_once(text) || !self.agy {
+                return;
+            }
+            if attempt > 0 || self.await_agy(text) != AgyTook::Lost {
+                return;
+            }
+        }
+    }
+
+    /// After typing into agy: what became of it. A message left in the box gets its
+    /// Enter again (unless you've typed since).
+    fn await_agy(&self, text: &str) -> AgyTook {
+        let until = std::time::Instant::now() + AGY_CONFIRM;
+        let mut last = AgyTook::Unsure;
+        while !self.done() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(300));
+            last = agy_took(&self.contents(), text);
+            if last == AgyTook::Sent {
+                return last;
+            }
+        }
+        if last == AgyTook::InBox {
+            let mut w = lock(&self.w);
+            if self.menu(&self.contents()).is_none() {
+                Self::write(&mut w, &keystrokes(text).1);
+            }
+        }
+        last
+    }
+
+    /// Type it once it's safe. False if the wrapper ended first.
+    fn type_prompt_once(&self, text: &str) -> bool {
         let since = std::time::Instant::now();
+        let mut agy_since: Option<std::time::Instant> = None;
         let mut dumped = false;
         loop {
             if self.done() {
-                return;
+                return false;
             }
             {
                 let mut w = lock(&self.w);
@@ -2161,7 +2252,13 @@ impl<W: Write> Ctx<W> {
                 let ready = if self.codex {
                     codex_ready(&contents)
                 } else if self.agy {
-                    agy_ready(&contents)
+                    let now = std::time::Instant::now();
+                    if agy_ready(&contents) {
+                        now - *agy_since.get_or_insert(now) >= AGY_SETTLE
+                    } else {
+                        agy_since = None;
+                        false
+                    }
                 } else {
                     true
                 };
@@ -2173,11 +2270,11 @@ impl<W: Write> Ctx<W> {
                     // A menu that opened just now would take the Enter as its answer.
                     if self.menu(&self.contents()).is_none() {
                         Self::write(&mut w, &enter);
-                        return;
+                        return true;
                     }
                     drop(w);
                     self.enter_after_menu(&enter);
-                    return;
+                    return true;
                 }
                 if self.codex && !dumped && waited > Duration::from_secs(5) && !typing {
                     dumped = true;
@@ -3084,6 +3181,34 @@ mod tests {
         assert!(agy_ready(
             "> Auto mode: edits & safe commands auto-approved\n? for shortcuts    auto · Gemini\n"
         ));
+    }
+
+    /// agy (Dec 2026): a message typed while it started over showed above its banner
+    /// and never reached it; one it took shows as a `> ` line above the box.
+    #[test]
+    fn whether_agy_took_a_typed_message() {
+        let msg = "Message from Claude (styrman), sent through Styrman:\n\nWe're brainstorming new features";
+        let rule = "─".repeat(60);
+        let box_ = format!(
+            "{rule}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n{rule}\n? for shortcuts      auto · Gemini 4 Neon · medium\n"
+        );
+        let lost = format!(
+            "% agy\n^[[200~Message from Claude (styrman), sent through Styrman:\n\n      ▄▀▀▄   Antigravity CLI\n\n{box_}"
+        );
+        assert_eq!(agy_took(&lost, msg), AgyTook::Lost);
+        let sent = format!(
+            "      ▄▀▀▄   Antigravity CLI\n{rule}\n> Message from Claude (styrman), sent through Styrman:\n  \n  We're brainstorming\n\n  Thinking…\n{box_}"
+        );
+        assert_eq!(agy_took(&sent, msg), AgyTook::Sent);
+        let in_box = format!(
+            "{rule}\n> Message from Claude (styrman), sent through Styrman: We're\n{rule}\n? for shortcuts\n"
+        );
+        assert_eq!(agy_took(&in_box, msg), AgyTook::InBox);
+        // Working, the box not showing yet: not lost, so never typed twice.
+        assert_eq!(
+            agy_took("      ▄▀▀▄   Antigravity CLI\n  Thinking…\n", msg),
+            AgyTook::Unsure
+        );
     }
 
     #[test]

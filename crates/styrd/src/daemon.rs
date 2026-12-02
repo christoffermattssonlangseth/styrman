@@ -1628,19 +1628,22 @@ impl Daemon {
                     cmux_workspace.as_deref(),
                 )
                 .await
-                .map(|o| match o {
-                    crate::peers::AskOutcome::Reply(r) => Response::AskReply {
+                .and_then(|o| match o {
+                    crate::peers::AskOutcome::Reply(r) => Ok(Response::AskReply {
                         reply: Some(r),
                         timed_out: false,
-                    },
-                    crate::peers::AskOutcome::Sent => Response::AskReply {
+                    }),
+                    crate::peers::AskOutcome::Sent => Ok(Response::AskReply {
                         reply: None,
                         timed_out: false,
-                    },
-                    crate::peers::AskOutcome::TimedOut => Response::AskReply {
+                    }),
+                    crate::peers::AskOutcome::TimedOut => Ok(Response::AskReply {
                         reply: None,
                         timed_out: true,
-                    },
+                    }),
+                    crate::peers::AskOutcome::NotPickedUp => Err(anyhow::anyhow!(
+                        "the agent started for this never took the message; it may be stuck starting up (see its terminal tab)"
+                    )),
                 })
             }
             Request::PressKeys { session, keys } => {

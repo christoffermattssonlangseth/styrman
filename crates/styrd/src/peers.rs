@@ -23,6 +23,9 @@ const RATE_LIMIT: usize = 10;
 const RATE_WINDOW: Duration = Duration::from_secs(600);
 /// At most this many sessions started by asking, per sender in `RATE_WINDOW`.
 const START_LIMIT: usize = 3;
+/// A helper started to be asked something that hasn't taken the message by now
+/// never will (it lost it starting up): say so rather than wait out the limit.
+const PICKUP_LIMIT: Duration = Duration::from_secs(300);
 /// A asks B, B asks C: fine. A deeper chain is refused.
 const MAX_DEPTH: usize = 2;
 /// The device id of a message sent by an agent: `agent:<session>` (`agent:mac` when
@@ -47,6 +50,8 @@ pub enum AskOutcome {
     Sent,
     /// No reply within the time limit (the message was delivered).
     TimedOut,
+    /// A helper started for the question never took it.
+    NotPickedUp,
 }
 
 pub fn agent_label(agent: AgentKind) -> &'static str {
@@ -199,7 +204,14 @@ impl Daemon {
                     return Ok(AskOutcome::Sent);
                 };
                 return Ok(self
-                    .await_reply(&mut bus, from.as_ref(), &target, &message, limit)
+                    .await_reply(
+                        &mut bus,
+                        from.as_ref(),
+                        &target,
+                        &message,
+                        limit,
+                        Some(PICKUP_LIMIT),
+                    )
                     .await);
             }
         };
@@ -252,7 +264,7 @@ impl Daemon {
             return Ok(AskOutcome::Sent);
         };
         Ok(self
-            .await_reply(&mut bus, from.as_ref(), &target, &message, limit)
+            .await_reply(&mut bus, from.as_ref(), &target, &message, limit, None)
             .await)
     }
 
@@ -288,6 +300,7 @@ impl Daemon {
         target: &SessionSummary,
         message: &str,
         limit: Duration,
+        pickup: Option<Duration>,
     ) -> AskOutcome {
         if let Some(f) = from {
             self.peer_state
@@ -296,7 +309,7 @@ impl Daemon {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(target.id.clone(), f.id.clone());
         }
-        let outcome = wait_for_reply(bus, &target.id, message, limit).await;
+        let outcome = wait_for_reply(bus, &target.id, message, limit, pickup).await;
         self.peer_state
             .pending
             .lock()
@@ -311,6 +324,10 @@ impl Daemon {
                 AskOutcome::TimedOut => {
                     self.note(f, format!("No reply from {} in time", who(target)))
                 }
+                AskOutcome::NotPickedUp => self.note(
+                    f,
+                    format!("{} never got the message (see its terminal)", who(target)),
+                ),
                 AskOutcome::Sent => {}
             }
         }
@@ -433,12 +450,21 @@ async fn wait_for_reply(
     target: &SessionId,
     message: &str,
     limit: Duration,
+    pickup: Option<Duration>,
 ) -> AskOutcome {
-    let deadline = tokio::time::Instant::now() + limit;
+    let start = tokio::time::Instant::now();
+    let deadline = start + limit;
+    // Until it's taken, the sooner of the two.
+    let pickup_by = pickup.map(|p| start + p).filter(|t| *t < deadline);
     let mut picked_up = false;
     let mut last_reply: Option<String> = None;
     loop {
-        let msg = match tokio::time::timeout_at(deadline, bus.recv()).await {
+        let until = match pickup_by {
+            Some(t) if !picked_up => t,
+            _ => deadline,
+        };
+        let msg = match tokio::time::timeout_at(until, bus.recv()).await {
+            Err(_) if until != deadline => return AskOutcome::NotPickedUp,
             Err(_) => return AskOutcome::TimedOut,
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(_)) => return AskOutcome::TimedOut,
@@ -520,6 +546,19 @@ mod tests {
     }
 
     /// A helper of a helper can't start yet another helper.
+    /// A started helper that never takes the message: given up on, not waited out.
+    #[tokio::test]
+    async fn a_message_never_taken_is_given_up_on() {
+        let (_tx, mut rx) = tokio::sync::broadcast::channel::<BusMsg>(4);
+        let id = SessionId::from("01M8SPT76KKHPS6XJNJJTTG8SZ");
+        let short = Duration::from_millis(50);
+        let out = wait_for_reply(&mut rx, &id, "hi", Duration::from_secs(5), Some(short)).await;
+        assert_eq!(out, AskOutcome::NotPickedUp);
+        // Without a pickup limit (a running session may be busy): the usual limit.
+        let out = wait_for_reply(&mut rx, &id, "hi", short, None).await;
+        assert_eq!(out, AskOutcome::TimedOut);
+    }
+
     #[tokio::test]
     async fn a_deep_helper_cannot_start_another() {
         let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
