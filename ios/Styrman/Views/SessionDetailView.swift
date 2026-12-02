@@ -1336,11 +1336,13 @@ struct Composer: View {
                     .padding(.horizontal, 14).padding(.top, 12)
                     .disabled(status == .done)
                     #if targetEnvironment(macCatalyst)
-                    // The Mac: Return sends; Shift-Return (or Option-Return) starts a new line.
-                    .onKeyPress(.return, phases: .down) { press in
-                        guard press.modifiers.isEmpty else { return .ignored }
+                    // The Mac: Return sends; Shift-Return (or Option-Return) starts a new
+                    // line. The text view takes the key itself, so it's caught here as
+                    // the one line break it typed.
+                    .onChange(of: text) { old, new in
+                        guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
+                        text = old
                         if canSend { send() }
-                        return .handled
                     }
                     #endif
                     .onAppear {
@@ -2885,3 +2887,23 @@ struct BubbleShape: Shape {
         ).path(in: r)
     }
 }
+
+#if targetEnvironment(macCatalyst)
+import GameController
+
+/// Return in the Mac app's message box.
+enum ReturnKey {
+    /// The only change is one line break typed (not pasted text that has some).
+    static func typed(old: String, new: String) -> Bool {
+        new.count == old.count + 1
+            && new.filter { $0 == "\n" }.count == old.filter { $0 == "\n" }.count + 1
+    }
+
+    /// Shift or Option held: Return starts a new line instead of sending.
+    @MainActor static var newLineHeld: Bool {
+        guard let keys = GCKeyboard.coalesced?.keyboardInput else { return false }
+        return [GCKeyCode.leftShift, .rightShift, .leftAlt, .rightAlt]
+            .contains { keys.button(forKeyCode: $0)?.isPressed == true }
+    }
+}
+#endif
