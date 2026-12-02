@@ -527,6 +527,35 @@ struct ExchangeTests {
         #expect(PeerExchange.full(whole, in: helper) == nil, "not cut short")
         #expect(PeerExchange.full("Nothing like it in there, not at all, no…", in: helper) == nil)
     }
+
+    @Test func aLongAnswerFolds() {
+        func x(_ answer: String) -> PeerExchange {
+            PeerExchange(id: "r", askId: "a", agent: .codex, repo: "r", question: "q", answer: answer)
+        }
+        #expect(!x("Looks good. One nit in parse.rs.").folds)
+        #expect(x(String(repeating: "word ", count: 40)).folds)
+        #expect(x("1\n2\n3\n4\n5").folds, "five short lines")
+    }
+
+    private func s(_ id: String, _ agent: String = "codex", cwd: String = "/w/reCORD", helping: String? = nil,
+                   updated: Int64 = 0, status: String = "waiting", accepts: Bool = true) -> SessionSummary {
+        let h = helping.map { #","helper_of":"\#($0)""# } ?? ""
+        let json = #"{"id":"\#(id)","agent":"\#(agent)","native_id":"\#(id)","cwd":"\#(cwd)","shared":true,"status":"\#(status)","created_ms":0,"updated_ms":\#(updated),"last_seq":0,"accepts_prompts":\#(accepts)\#(h)}"#
+        return try! JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+    }
+
+    /// The card's "Open" goes to the helper this session started, not another
+    /// Codex that happens to be open in the same folder.
+    @Test func theHelperIsTheOneThisSessionStarted() {
+        let all = [s("P", "claude"), s("mine-old", helping: "P", updated: 1), s("mine", helping: "P", updated: 2),
+                   s("users", updated: 9), s("elsewhere", cwd: "/w/other", helping: "P", updated: 9)]
+        #expect(PeerNote.helper(.codex, repo: "reCORD", asker: "P", in: all)?.id == "mine")
+        // Asked by id: whichever is still going there.
+        let open = [s("P", "claude"), s("done", updated: 9, status: "done"), s("going", updated: 1)]
+        #expect(PeerNote.helper(.codex, repo: "reCORD", asker: "P", in: open)?.id == "going")
+        #expect(PeerNote.helper(.codex, repo: "reCORD", asker: "P", in: [s("P", "claude"), s("d", status: "done")])?.id == "d")
+        #expect(PeerNote.helper(.antigravity, repo: "reCORD", asker: "P", in: all) == nil)
+    }
 }
 
 @MainActor

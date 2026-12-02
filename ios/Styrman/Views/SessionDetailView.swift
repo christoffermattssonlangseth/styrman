@@ -2318,6 +2318,15 @@ struct PeerNote: Equatable {
         }
         return Set(open.values)
     }
+
+    /// The session of `agent` in `repo` answering `asker`: the newest helper it
+    /// started, else the newest one still going there (an ask by id reaches any
+    /// session), else the newest at all.
+    static func helper(_ agent: AgentKind, repo: String, asker: String, in sessions: [SessionSummary]) -> SessionSummary? {
+        let same = sessions.filter { $0.agent == agent && $0.repoName == repo && $0.id != asker }
+        func newest(_ xs: [SessionSummary]) -> SessionSummary? { xs.max { $0.updatedMs < $1.updatedMs } }
+        return newest(same.filter { $0.helperOf == asker }) ?? newest(same.filter { $0.status != .done }) ?? newest(same)
+    }
 }
 
 /// Agents talking to each other, as cards. An ask: who asked whom, the question,
@@ -2332,10 +2341,9 @@ struct PeerCard: View {
     var waiting = false
     @State private var expanded = false
 
-    /// The other agent's session, if it's one helping this one.
+    /// The other agent's session.
     private var helper: SessionSummary? {
-        connection.sessions.first { $0.agent == note.agent && $0.repoName == note.repo && $0.helperOf == sessionId }
-            ?? connection.sessions.first { $0.agent == note.agent && $0.repoName == note.repo && $0.status != .done }
+        PeerNote.helper(note.agent, repo: note.repo, asker: sessionId, in: connection.sessions)
     }
 
     var body: some View {
@@ -2403,7 +2411,11 @@ struct PeerCard: View {
             case .needsApproval:
                 Image(systemName: "hand.raised.fill").foregroundStyle(Theme.attention)
                 Text("\(name) needs you").foregroundStyle(Theme.attention)
-            case .working, nil:
+            case nil:
+                // Its session isn't here yet (a helper takes a moment to start).
+                WorkingDots(color: c)
+                Shimmer(text: "Asking \(name)…", color: c)
+            case .working:
                 WorkingDots(color: c)
                 Shimmer(text: "\(name) is on it…", color: c)
             default:
@@ -2470,6 +2482,9 @@ struct PeerExchange: Identifiable, Equatable {
     /// in "…". The helper's own conversation still has the reply in full.
     var cutShort: Bool { answer.hasSuffix("…") }
 
+    /// Longer than the card's four lines: it folds, with "Show more".
+    var folds: Bool { answer.count > 180 || answer.split(whereSeparator: \.isNewline).count > 4 }
+
     /// The whole reply, from the helper's conversation, for one that was cut short.
     static func full(_ answer: String, in items: [TimelineItem]) -> String? {
         guard answer.hasSuffix("…") else { return nil }
@@ -2484,63 +2499,82 @@ struct PeerExchange: Identifiable, Equatable {
 }
 
 /// An ask and its reply as one card, where the reply came: the question in the
-/// asking agent's bubble, the answer in the helper's. Tap for the whole thread
+/// asking agent's bubble, the answer in the helper's, folded to four lines. "Open"
+/// goes to the helper's own session; a tap anywhere else shows the whole thread
 /// between the two.
 struct ExchangeCard: View {
+    @Environment(DaemonConnection.self) private var connection
     let exchange: PeerExchange
     let asker: AgentKind
     let sessionId: String
     /// Every exchange in this session (the thread is those with the same agent).
     let thread: [PeerExchange]
     @State private var open = false
+    @State private var expanded = false
 
     var body: some View {
         let c = Theme.color(for: exchange.agent)
         let mine = Theme.color(for: asker)
-        Button { open = true } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    AgentAvatar(agent: asker, size: 20)
-                    Image(systemName: "arrow.left.arrow.right").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
-                    AgentAvatar(agent: exchange.agent, size: 20)
-                    (Text(exchange.agent.displayName).fontWeight(.semibold)
-                     + Text(" · \(exchange.repo)").foregroundColor(.secondary))
-                        .font(.footnote).lineLimit(1)
-                    Spacer(minLength: 4)
-                    let n = thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo }.count
-                    if n > 1 {
-                        let r = PeerExchange.rounds(thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo }).count
-                        Text(r > 1 ? "\(n) exchanges · \(r) rounds" : "\(n) exchanges")
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+        let helper = PeerNote.helper(exchange.agent, repo: exchange.repo, asker: sessionId, in: connection.sessions)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                AgentAvatar(agent: asker, size: 20)
+                Image(systemName: "arrow.left.arrow.right").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                AgentAvatar(agent: exchange.agent, size: 20)
+                (Text(exchange.agent.displayName).fontWeight(.semibold)
+                 + Text(" · \(exchange.repo)").foregroundColor(.secondary))
+                    .font(.footnote).lineLimit(1)
+                Spacer(minLength: 4)
+                let n = thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo }.count
+                if n > 1 {
+                    let r = PeerExchange.rounds(thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo }).count
+                    Text(r > 1 ? "\(n) exchanges · \(r) rounds" : "\(n) exchanges")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                }
+                if let helper {
+                    NavigationLink(value: helper.id) {
+                        HStack(spacing: 2) {
+                            Text("Open")
+                            Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+                        }
+                        .font(.footnote.weight(.medium)).foregroundStyle(c)
                     }
-                    Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
-                }
-                // The question: the asker's, on the right.
-                HStack {
-                    Spacer(minLength: 48)
-                    Text(ReplyText.inline(exchange.question))
-                        .font(.subheadline).lineLimit(3)
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(mine.opacity(0.16), in: BubbleShape(mine: true))
-                }
-                // The answer: the helper's, on the left.
-                HStack(alignment: .bottom, spacing: 8) {
-                    AgentAvatar(agent: exchange.agent, size: 22)
-                    Text(ReplyText.inline(exchange.answer))
-                        .font(.subheadline).lineLimit(6)
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(c.opacity(0.14), in: BubbleShape(mine: false))
-                    Spacer(minLength: 24)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open \(exchange.agent.displayName)'s session")
                 }
             }
-            .multilineTextAlignment(.leading)
-            .padding(12)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
-            .contentShape(Rectangle())
+            // The question: the asker's, on the right.
+            HStack {
+                Spacer(minLength: 48)
+                Text(ReplyText.inline(exchange.question))
+                    .font(.subheadline).lineLimit(2)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(mine.opacity(0.16), in: BubbleShape(mine: true))
+            }
+            // The answer: the helper's, on the left.
+            HStack(alignment: .bottom, spacing: 8) {
+                AgentAvatar(agent: exchange.agent, size: 22)
+                Text(ReplyText.inline(exchange.answer))
+                    .font(.subheadline).lineLimit(expanded ? nil : 4)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(c.opacity(0.14), in: BubbleShape(mine: false))
+                Spacer(minLength: 24)
+            }
+            if exchange.folds {
+                Button(expanded ? "Show less" : "Show more") { withAnimation(.snappy) { expanded.toggle() } }
+                    .font(.footnote.weight(.semibold)).foregroundStyle(c)
+                    .buttonStyle(.plain)
+                    .padding(.leading, 30)
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityHint("Shows the whole conversation between the two agents")
+        .multilineTextAlignment(.leading)
+        .padding(12)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .contentShape(Rectangle())
+        // The buttons inside win over this.
+        .onTapGesture { open = true }
+        .accessibilityAction(named: "Show the whole conversation") { open = true }
         .sheet(isPresented: $open) {
             ExchangeThread(asker: asker, agent: exchange.agent, repo: exchange.repo, sessionId: sessionId,
                            exchanges: thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo })
@@ -2566,8 +2600,7 @@ struct ExchangeThread: View {
     /// The helper's session: the one started for this session, else any of that
     /// agent in that repo.
     private var helper: SessionSummary? {
-        let same = connection.sessions.filter { $0.agent == agent && $0.repoName == repo && $0.id != sessionId }
-        return same.first { $0.helperOf == sessionId } ?? same.first
+        PeerNote.helper(agent, repo: repo, asker: sessionId, in: connection.sessions)
     }
 
     var body: some View {
