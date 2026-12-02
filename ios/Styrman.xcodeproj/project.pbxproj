@@ -148,7 +148,7 @@
 		F445AC68CBE4228A0508CEB6 /* WalkMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkMode.swift; sourceTree = "<group>"; };
 		F792F0291E195739A8245FAC /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		FA26C9FF4515CF1421F98E98 /* WalkBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkBanner.swift; sourceTree = "<group>"; };
-		"TEMP_877CC2BA-8F5A-495A-B08E-7CD89DE6C07C" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		"TEMP_635A9248-E57B-407A-A001-9F4CBFBE8D96" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -298,10 +298,10 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		"TEMP_A0D9D8A2-0B82-4A24-9A98-2A2669C9FED5" /* ios */ = {
+		"TEMP_A4EB8657-E12A-4255-AC5D-1DB77BB378F2" /* ios */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_877CC2BA-8F5A-495A-B08E-7CD89DE6C07C" /* Signing.xcconfig */,
+				"TEMP_635A9248-E57B-407A-A001-9F4CBFBE8D96" /* Signing.xcconfig */,
 			);
 			path = ios;
 			sourceTree = "<group>";
@@ -553,6 +553,7 @@
 				CODE_SIGN_ENTITLEMENTS = StyrmanNotify/StyrmanNotify.entitlements;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				INFOPLIST_FILE = StyrmanNotify/Info.plist;
+				"IPHONEOS_DEPLOYMENT_TARGET[sdk=macosx*]" = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -612,6 +613,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				INFOPLIST_FILE = Styrman/Info.plist;
+				"IPHONEOS_DEPLOYMENT_TARGET[sdk=macosx*]" = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -630,7 +632,7 @@
 		};
 		BAA986BF9E9D340762FAAD97 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_877CC2BA-8F5A-495A-B08E-7CD89DE6C07C" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_635A9248-E57B-407A-A001-9F4CBFBE8D96" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -701,6 +703,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				INFOPLIST_FILE = Styrman/Info.plist;
+				"IPHONEOS_DEPLOYMENT_TARGET[sdk=macosx*]" = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -723,6 +726,7 @@
 				CODE_SIGN_ENTITLEMENTS = StyrmanNotify/StyrmanNotify.entitlements;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				INFOPLIST_FILE = StyrmanNotify/Info.plist;
+				"IPHONEOS_DEPLOYMENT_TARGET[sdk=macosx*]" = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -740,7 +744,7 @@
 		};
 		ED1BF44AF1A5A2C8867941FD /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_877CC2BA-8F5A-495A-B08E-7CD89DE6C07C" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_635A9248-E57B-407A-A001-9F4CBFBE8D96" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;

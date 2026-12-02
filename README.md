@@ -33,14 +33,15 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 
 ## What you get
 
-- **🧭 Every agent, one list.** Claude Code, Codex and Antigravity side by side, across all your repos. Whatever needs you rises to the top.
+- **🧭 Every agent, one list.** Claude Code, Codex and Antigravity side by side, across all your repos — and across several machines if you pair more than one, each session tagged with its machine. Whatever needs you rises to the top.
 - **✅ Approve the exact command.** The card shows what the agent will run, word for word. Allow once, always, or deny. The first answer wins, from the phone or the keyboard.
-- **💬 Keep it moving.** Read the live conversation and every tool call, and send the next prompt. It's typed into the real terminal session.
-- **🖼️ See what they made.** Agents can show you a plot, a screenshot or a PDF right in the conversation (`styr show`). Tap it to zoom, share or save.
-- **🔔 Only the pings that matter.** A notification when an agent needs approval or finishes a long turn, with Allow and Deny right on it. A Live Activity and a widget show who's working.
-- **🎙️ Talk or listen.** Dictate a prompt on a walk, and have replies read aloud, each agent in its own voice. For natural voices, run `styr voice setup`: the open-source [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) model then reads English replies, made on your Mac (Apple Silicon).
-- **🚀 Start from anywhere.** Pick an agent and a folder on your Mac, and it opens in a new terminal tab, already on your phone.
-- **🤝 Agents that consult each other.** Ask Claude to get a second opinion from Codex (`styr ask codex …`) and follow both sides from your phone.
+- **💬 Keep it moving.** Read the live conversation and every tool call, and send the next prompt. It's typed into the real terminal session. Drafts and unsent messages survive reconnects, and prompts queued for an agent survive a daemon restart.
+- **🖼️ See what they made.** Agents can show you a plot, a screenshot or a PDF right in the conversation (`styr show`), and any PDF or image named in a reply opens on tap. Zoom, share or save.
+- **🔔 Only the pings that matter.** A notification when an agent needs approval or finishes a long turn, with Allow and Deny — or a reply when a turn finishes — right on it. A Live Activity and a widget show who's working.
+- **🎙️ Talk, listen, or go hands-free.** Dictate a prompt on a walk, and have replies read aloud, each agent in its own voice. For natural voices, run `styr voice setup`: the open-source [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) model then reads English replies, made on your Mac (Apple Silicon). Turn on **Walk mode** (headphones only) to stay hands-free: replies are read aloud, dictation starts and sends after a pause (`cancel` drops it), while approvals are only read out and never approved by voice.
+- **🚀 Start from anywhere.** Pick a machine (when you've paired several), an agent and a folder, and it opens in a new terminal tab, already on your phone.
+- **🤝 Agents that consult each other.** Ask Claude to get a second opinion from Codex (`styr ask codex …`), or tap **Ask another agent** from a session's menu or Changes. Helper answers appear in the parent timeline, with a tap to open the helper's session.
+- **💻 Also on your Mac.** The same app builds for the Mac (Mac Catalyst), with the session list on the left and the open session on the right. Return sends, Shift-Return adds a new line, `⌘N` starts a session and `⌘,` opens settings.
 - **📊 Check your headroom.** With Karv on your Mac, see how much of each plan is left and when it resets.
 
 ## Nothing changes at your desk
@@ -70,12 +71,14 @@ brew tap christoffermattssonlangseth/styrman
 brew trust christoffermattssonlangseth/styrman
 brew install styrman
 styr setup      # guided, asks before changing anything, safe to re-run
-styr pair       # scan the QR code with your phone
+styr pair       # scan the QR code with your phone, or click the link for the Mac app
 ```
 
 Then type `/styr` in a session and pick up your phone.
 
-**The apps.** The iPhone app is coming to TestFlight soon. Until then, build it from `ios/` with Xcode. The Android app builds from `android/`. Both are explained in the [guide](docs/guide.md).
+**The apps.** The iPhone app is coming to TestFlight soon; until then, build it from `ios/` with Xcode. The Mac app builds from source the same way (`cd ios && xcodegen`, open `Styrman.xcodeproj`, scheme **Styrman**, destination **My Mac (Mac Catalyst)**), and pairs by clicking the `styrman://pair` link that `styr pair` prints. The Android app builds from `android/`. All three are explained in the [guide](docs/guide.md).
+
+**A second machine.** Run the same install on another Mac (such as a remote or work Mac), then pair it from **Settings → Add a machine…** (Settings keeps one section per machine). Make sure the machine's firewall allows incoming connections to `styrd`, and pass `styr pair --url <ws://…>` if its Tailscale name isn't detected.
 
 ## Learn more
 

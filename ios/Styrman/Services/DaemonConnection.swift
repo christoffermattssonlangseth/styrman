@@ -45,7 +45,9 @@ final class DaemonConnection {
         }
     }
     private(set) var credentials: Credentials?
-    private(set) var sessions: [SessionSummary] = []
+    private(set) var sessions: [SessionSummary] = [] {
+        didSet { if sessions != oldValue { machines?.sessionsChanged() } }
+    }
     /// The Mac has sent its session list since connecting (empty means really empty).
     private(set) var sessionsLoaded = false
     private(set) var host: String = ""

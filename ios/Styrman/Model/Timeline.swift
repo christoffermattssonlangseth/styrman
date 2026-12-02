@@ -85,7 +85,10 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
 @Observable
 final class SessionTimeline {
     let sessionId: String
-    private(set) var items: [TimelineItem] = []
+    private(set) var items: [TimelineItem] = [] {
+        didSet { itemsRevision &+= 1 }
+    }
+    private var itemsRevision = 0
     private(set) var lastSeq: UInt64 = 0
     /// History caught up and live events flowing.
     var isLive = false {
@@ -166,33 +169,54 @@ final class SessionTimeline {
         setPreview(text)
     }
 
-    /// Whether `preview` is a reply already among `items` (as a message). The
-    /// preview is read off the terminal (bold as `**`, a heading as bold, code as
-    /// backticks only where coloured) and the message is Claude's Markdown: compare
-    /// the words, not the markup.
-    nonisolated static func alreadySaid(_ preview: String, in items: some Collection<TimelineItem>) -> Bool {
-        let words = { (s: String) in
-            s.filter { !"*`#>".contains($0) }.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        }
-        let body = String(words(preview.hasPrefix("…") ? String(preview.dropFirst()) : preview).prefix(200))
-        guard !body.isEmpty else { return false }
-        return items.contains { item in
-            if case .assistant(_, let said, _) = item { words(said).contains(body) } else { false }
-        }
+    private nonisolated static func words(_ text: String) -> String {
+        text.filter { !"*`#>".contains($0) }.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
+
+    /// Compare the words, since the terminal and transcript mark up replies differently.
+    nonisolated static func alreadySaid(_ preview: String, in items: some Collection<TimelineItem>) -> Bool {
+        alreadySaid(preview, replies: items.compactMap {
+            if case .assistant(_, let text, _) = $0 { return words(text) }
+            return nil
+        })
+    }
+
+    private nonisolated static func alreadySaid(_ preview: String, replies: [String]) -> Bool {
+        let body = String(words(preview.hasPrefix("…") ? String(preview.dropFirst()) : preview).prefix(200))
+        return !body.isEmpty && replies.contains { $0.contains(body) }
+    }
+
+    @ObservationIgnored private var recentReplies: [String: (raw: String, normalized: String)] = [:]
+    @ObservationIgnored private var lastPreview: (raw: String, revision: Int, visible: String?)?
 
     private func setPreview(_ text: String?) {
-        guard let text, !text.isEmpty else { preview = nil; return }
-        preview = Self.unsaid(text, in: items.suffix(12))
+        guard let text, !text.isEmpty else {
+            if preview != nil { preview = nil }
+            return
+        }
+        let visible: String?
+        if let lastPreview, lastPreview.raw == text, lastPreview.revision == itemsRevision {
+            visible = lastPreview.visible
+        } else {
+            var recent: [String: (raw: String, normalized: String)] = [:]
+            for case .assistant(let id, let raw, _) in items.suffix(12) {
+                if let cached = recentReplies[id], cached.raw == raw {
+                    recent[id] = cached
+                } else {
+                    recent[id] = (raw, Self.words(raw))
+                }
+            }
+            recentReplies = recent
+            visible = Self.unsaid(text, replies: recent.values.map(\.normalized))
+            lastPreview = (text, itemsRevision, visible)
+        }
+        if preview != visible { preview = visible }
     }
 
-    /// What of a preview isn't already here as a message: a screen that still shows
-    /// the reply before a step, with more under it, shows only the more. Claude's
-    /// status line under it ("Fixing the keys · 1m 47s", read by an older `styr`)
-    /// isn't reply either.
-    nonisolated static func unsaid(_ text: String, in items: some Collection<TimelineItem>) -> String? {
-        var paragraphs = text.components(separatedBy: "\n\n")
-        while let first = paragraphs.first, alreadySaid(first, in: items) || first.trimmingCharacters(in: .whitespaces).isEmpty {
+    /// Drop leading paragraphs already in the transcript and a trailing status line.
+    private nonisolated static func unsaid(_ text: String, replies: [String]) -> String? {
+        var paragraphs = text.components(separatedBy: "\n\n")[...]
+        while let first = paragraphs.first, first.trimmingCharacters(in: .whitespaces).isEmpty || alreadySaid(first, replies: replies) {
             paragraphs.removeFirst()
         }
         if let last = paragraphs.last, last.range(of: #"^[^\n]{1,120} · (\d+[hms] ?)+…?$"#, options: .regularExpression) != nil {
@@ -381,6 +405,45 @@ final class SessionTimeline {
     @ObservationIgnored private var holdUntil: [String: Date] = [:]
     private var reveals = 0
     static let toolHold: Duration = .milliseconds(1300)
+
+    struct ConversationHistory {
+        let rows: [DisplayRow]
+        let exchanges: [PeerExchange]
+        let openAsks: Set<String>
+    }
+
+    @ObservationIgnored private var cachedHistory: (items: Int, reveals: Int, value: ConversationHistory)?
+
+    /// Streaming text and status don't change the recorded history.
+    var conversationHistory: ConversationHistory {
+        let revision = itemsRevision
+        let revealed = reveals
+        if let cachedHistory, cachedHistory.items == revision, cachedHistory.reveals == revealed {
+            return cachedHistory.value
+        }
+        let visible = shownItems
+        let exchanges = PeerNote.exchanges(visible)
+        let answered = Set(exchanges.map(\.askId))
+        let rows = DisplayRow.rows(Self.merged(visible.filter { !answered.contains($0.id) }))
+        let value = ConversationHistory(rows: rows, exchanges: exchanges, openAsks: PeerNote.openAsks(visible))
+        cachedHistory = (revision, revealed, value)
+        return value
+    }
+
+    /// Back-to-back dividers ("Session started", "Shared with this phone") read as one line.
+    private static func merged(_ items: [TimelineItem]) -> [TimelineItem] {
+        var out: [TimelineItem] = []
+        for item in items {
+            if case .divider(_, let text, _) = item, case .divider(let id, let prev, let at)? = out.last {
+                let both = prev == "Session started" && text.hasPrefix("Shared")
+                    ? "Started and shared" : "\(prev) · \(text.prefix(1).lowercased() + text.dropFirst())"
+                out[out.count - 1] = .divider(id: id, text: both, at: at)
+            } else {
+                out.append(item)
+            }
+        }
+        return out
+    }
 
     /// `items` as shown: without tool calls still held back.
     var shownItems: [TimelineItem] {

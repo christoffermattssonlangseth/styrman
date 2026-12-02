@@ -17,11 +17,12 @@ struct SessionListView: View {
     @State private var ending: SessionSummary?
     @State private var renaming: SessionSummary?
 
-    // Every machine's sessions together: what needs you comes first wherever it runs.
+    // Every machine's sessions together (worked out once per change, in Machines):
+    // what needs you comes first wherever it runs.
     private var all: [SessionSummary] { machines.sessions }
-    private var needsYou: [SessionSummary] { all.filter { SessionSection.of($0, in: all) == .needsYou } }
-    private var working: [SessionSummary] { all.filter { SessionSection.of($0, in: all) == .working } }
-    private var done: [SessionSummary] { all.filter { SessionSection.of($0, in: all) == .done } }
+    private var needsYou: [SessionSummary] { machines.grouped.needsYou }
+    private var working: [SessionSummary] { machines.grouped.working }
+    private var done: [SessionSummary] { machines.grouped.done }
     /// The machine a session is on.
     private func owner(_ id: String) -> DaemonConnection { machines.connection(for: id) }
     /// A machine with something to say (an error from what you asked of it).
@@ -156,7 +157,8 @@ struct SessionListView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(HomeBackground())
-        .animation(.snappy, value: all.map { "\($0.id)\($0.status)" })
+        // Only sessions moving (joining, leaving, changing section) animate.
+        .animation(.snappy, value: machines.layout)
         .overlay {
             if all.isEmpty && machines.all.contains(where: { $0.state == .connected && $0.sessionsLoaded }) {
                 ContentUnavailableView {
@@ -199,6 +201,17 @@ struct SessionListView: View {
     }
 
     #if targetEnvironment(macCatalyst)
+    /// The sessions in the order the list shows them (folded sections and helpers left out).
+    private var shownOrder: [String] {
+        [("Working", working), ("Needs attention", needsYou), ("Done", done)]
+            .filter { !folded.contains($0.0) }
+            .flatMap { title, items in
+                SessionLine.lines(items, open: openHelpers, shut: shutHelpers).compactMap { line in
+                    if case .session(let s, _) = line { s.id } else { nil }
+                }
+            }
+    }
+
     /// The Mac's buttons under the list (with ⌘N and ⌘,).
     private var macBar: some View {
         HStack(spacing: 4) {
@@ -213,6 +226,14 @@ struct SessionListView: View {
                 .keyboardShortcut(",", modifiers: .command)
             Button { showAbout = true } label: { Label("About Styrman", systemImage: "info.circle") }
                 .labelStyle(.iconOnly)
+        }
+        // ⌘1…⌘9: the sessions as the list shows them, top to bottom.
+        .background {
+            ForEach(1...9, id: \.self) { n in
+                Button("") { if let id = shownOrder.dropFirst(n - 1).first { path = [id] } }
+                    .keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command)
+                    .hidden()
+            }
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -601,7 +622,7 @@ enum SessionLine: Identifiable, Equatable {
         func add(_ t: SessionSummary) {
             drawn.insert(t.id)
             let helpers = items.filter { $0.helperOf == t.id && !drawn.contains($0.id) }
-                .sorted { $0.updated > $1.updated }
+                .sorted(by: SessionSummary.newerFirst)
             // Hidden or folded helpers count as drawn: they're behind the toggle or "N more".
             drawn.formUnion(helpers.map(\.id))
             if shut.contains(t.id) {
@@ -649,6 +670,31 @@ enum SessionSection: Comparable {
         }
     }
 
+    /// Every session's section at once: each family's worked out once.
+    static func sections(_ all: [SessionSummary]) -> [String: SessionSection] {
+        var rootOf: [String: String] = [:]
+        var families: [String: [SessionSummary]] = [:]
+        for s in all {
+            let r = root(of: s, in: all).id
+            rootOf[s.id] = r
+            families[r, default: []].append(s)
+        }
+        var byRoot: [String: SessionSection] = [:]
+        var out: [String: SessionSection] = [:]
+        for s in all {
+            let r = rootOf[s.id] ?? s.id
+            if let known = byRoot[r] {
+                out[s.id] = known
+                continue
+            }
+            let family = families[r] ?? [s]
+            let section = family.contains { $0.status == .needsApproval } ? .needsYou : family.map(own).min() ?? own(s)
+            byRoot[r] = section
+            out[s.id] = section
+        }
+        return out
+    }
+
     /// The session at the top of `s`'s helpers chain (that's in the list). Two that
     /// asked each other have no top: each counts as its own.
     static func root(of s: SessionSummary, in all: [SessionSummary]) -> SessionSummary {
@@ -664,6 +710,12 @@ enum SessionSection: Comparable {
 }
 
 extension SessionSummary {
+    /// The list's order: newest session first. Fixed, so a session doesn't jump
+    /// about each time it does something (only moving between sections).
+    static func newerFirst(_ a: SessionSummary, _ b: SessionSummary) -> Bool {
+        a.createdMs != b.createdMs ? a.createdMs > b.createdMs : a.id > b.id
+    }
+
     /// A helper that answered and waits for its agent, not for you.
     var isResting: Bool { helperOf != nil && status == .waiting }
 }

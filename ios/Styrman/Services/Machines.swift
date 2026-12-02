@@ -38,18 +38,68 @@ final class Machines {
         current = all.first { $0.credentials?.deviceId == paired.current } ?? all.first ?? DaemonConnection(credentials: nil)
         for c in all { c.machines = self }
         current.machines = self
+        regroup()
     }
 
     var paired: Bool { current.credentials != nil }
     /// More than one machine: sessions say which they're on.
     var several: Bool { all.count > 1 }
 
-    /// Every machine's sessions.
-    var sessions: [SessionSummary] { all.flatMap(\.sessions) }
+    /// Every machine's sessions, newest first.
+    private(set) var sessions: [SessionSummary] = []
+    /// The same, by section.
+    private(set) var grouped = Grouped()
+
+    struct Grouped: Equatable {
+        var working: [SessionSummary] = []
+        var needsYou: [SessionSummary] = []
+        var done: [SessionSummary] = []
+    }
+
+    /// Bumped when a session joins, leaves or changes section: the list animates
+    /// those moves, not every status or activity change.
+    private(set) var layout = 0
+    /// Which machine each listed session is on.
+    @ObservationIgnored private var ownerOf: [String: DaemonConnection] = [:]
+    @ObservationIgnored private var pending = false
+
+    /// A machine's sessions changed. One update from the Mac changes them in a few
+    /// steps: the list is worked out once, after the last.
+    func sessionsChanged() {
+        guard !pending else { return }
+        pending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.pending = false
+            self.regroup()
+        }
+    }
+
+    private func regroup() {
+        var owners: [String: DaemonConnection] = [:]
+        for c in all { for s in c.sessions where owners[s.id] == nil { owners[s.id] = c } }
+        ownerOf = owners
+        let merged = all.flatMap(\.sessions).sorted(by: SessionSummary.newerFirst)
+        let sections = SessionSection.sections(merged)
+        var g = Grouped()
+        for s in merged {
+            switch sections[s.id] ?? .done {
+            case .working: g.working.append(s)
+            case .needsYou: g.needsYou.append(s)
+            case .done: g.done.append(s)
+            }
+        }
+        if merged != sessions { sessions = merged }
+        if g != grouped {
+            let ids = { (g: Grouped) in [g.working.map(\.id), g.needsYou.map(\.id), g.done.map(\.id)] }
+            if ids(g) != ids(grouped) { layout &+= 1 }
+            grouped = g
+        }
+    }
 
     /// The machine a session is on.
     func connection(for session: String) -> DaemonConnection {
-        if let c = owners[session] { return c }
+        if let c = owners[session] ?? ownerOf[session] { return c }
         return all.first { $0.session(session) != nil } ?? all.first { $0.knows(session) } ?? current
     }
 
@@ -91,12 +141,14 @@ final class Machines {
         c.pushToken = pushToken
         if current.credentials == nil || replaced.contains(where: { $0 === current }) { current = c }
         adding = false
+        sessionsChanged()
     }
 
     /// A machine was forgotten.
     func drop(_ c: DaemonConnection) {
         all.removeAll { $0 === c }
         owners = owners.filter { $0.value !== c }
+        sessionsChanged()
         guard current === c else { return }
         if let next = all.first {
             current = next

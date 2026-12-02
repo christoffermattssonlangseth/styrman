@@ -39,21 +39,6 @@ struct SessionDetailView: View {
         return nil
     }
 
-    /// Back-to-back dividers ("Session started", "Shared with this phone") read as one line.
-    private func merged(_ items: [TimelineItem]) -> [TimelineItem] {
-        var out: [TimelineItem] = []
-        for item in items {
-            if case .divider(_, let text, _) = item, case .divider(let id, let prev, let at)? = out.last {
-                let both = prev == "Session started" && text.hasPrefix("Shared")
-                    ? "Started and shared" : "\(prev) · \(text.prefix(1).lowercased() + text.dropFirst())"
-                out[out.count - 1] = .divider(id: id, text: both, at: at)
-            } else {
-                out.append(item)
-            }
-        }
-        return out
-    }
-
     private func latestReply(_ timeline: SessionTimeline) -> (id: String, text: String)? {
         for item in timeline.items.reversed() {
             if case .assistant(let id, let text, _) = item { return (id, text) }
@@ -321,11 +306,8 @@ struct SessionDetailView: View {
                 // from reply to reply while it works would shift everything each time.
                 let busy = summary?.status == .working || summary?.status == .needsApproval
                 let latest = busy ? nil : latestReply(timeline)?.id
-                // An answered ask shows with its reply, where the reply came.
-                let exchanges = PeerNote.exchanges(timeline.shownItems)
-                let answered = Set(exchanges.map(\.askId))
-                let rows = DisplayRow.rows(merged(timeline.shownItems.filter { !answered.contains($0.id) }))
-                let openAsks = PeerNote.openAsks(timeline.shownItems)
+                let history = timeline.conversationHistory
+                let rows = history.rows
                 if rows.count > shown {
                     Button("Show earlier") { shown += 150 }
                         .font(.footnote.weight(.medium))
@@ -336,7 +318,7 @@ struct SessionDetailView: View {
                     switch row {
                     case .item(let item):
                         TimelineRow(item: item, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
-                                    latestReplyId: latest, openAsks: openAsks, exchanges: exchanges).id(item.id)
+                                    latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
                     case .tools(let id, let tools):
                         StepsRow(tools: tools, cwd: summary?.cwd).id(id)
                     }
@@ -347,15 +329,8 @@ struct SessionDetailView: View {
                         connection.dismissPending(session: sessionId, p.id)
                     }
                 }
-                if summary?.status == .working, timeline.pending.isEmpty || timeline.preview != nil {
-                    if let text = timeline.preview {
-                        LivePreviewRow(text: text, agent: agent, sessionId: sessionId).id("preview")
-                    }
-                    // Under it, as in the terminal: what the agent is doing, and for how long.
-                    if timeline.status != nil || timeline.preview == nil {
-                        WorkingRow(status: timeline.status, since: timeline.statusAt,
-                                   thinkingSince: timeline.thinkingSince, agent: agent).id("status")
-                    }
+                if summary?.status == .working {
+                    LiveConversationTail(timeline: timeline, agent: agent)
                 }
                 if !timeline.runningTasks.isEmpty {
                     RunningTasksLink(timeline: timeline, cwd: summary?.cwd).id("tasks")
@@ -672,7 +647,7 @@ struct TimelineRow: View {
                 }
             }
         case .assistant(let id, let text, _):
-            ReplyView(id: id, text: markdown(text), raw: text, agent: agent, isLatest: id == latestReplyId)
+            ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId)
         case .tool(_, let tool):
             // Runs of tool calls sit close together (the list's spacing is 12).
             ToolCallRow(item: tool, title: displayTitle(tool.tool, cwd: cwd))
@@ -708,11 +683,7 @@ struct TimelineRow: View {
 
     private var line: some View { Rectangle().fill(.quaternary).frame(height: 1) }
 
-    private func markdown(_ s: String) -> AttributedString {
-        let s = ReplyMarkdown.readable(s)
-        return (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(s)
-    }
+
 }
 
 /// Play / stop reading one reply.
@@ -720,7 +691,6 @@ struct TimelineRow: View {
 /// While it's being read, a bar in the agent's colour marks it.
 struct ReplyView: View {
     let id: String
-    let text: AttributedString
     let raw: String
     let agent: AgentKind
     var isLatest = true
@@ -2001,44 +1971,81 @@ struct ScrollSpot: Equatable {
     var height: CGFloat
 }
 
+/// Keep streamed text and work status updates out of the conversation history.
+private struct LiveConversationTail: View {
+    let timeline: SessionTimeline
+    let agent: AgentKind
+
+    var body: some View {
+        let preview = timeline.preview
+        if timeline.pending.isEmpty || preview != nil {
+            if let preview {
+                LivePreviewRow(text: preview, agent: agent, sessionId: timeline.sessionId).id("preview")
+            }
+            if timeline.status != nil || preview == nil {
+                WorkingRow(status: timeline.status, since: timeline.statusAt,
+                           thinkingSince: timeline.thinkingSince, agent: agent).id("status")
+            }
+        }
+    }
+}
+
 struct LivePreviewRow: View {
     let text: String
     let agent: AgentKind
     var sessionId = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// How many characters of `text` show so far.
+    @State private var chunk: Chunk?
     @State private var revealed = 0
 
+    private struct Chunk {
+        let source: String
+        let formatted: AttributedString
+        let plain: String
+        let count: Int
+        let table: ReplyText.Prepared?
+    }
+
+    private struct RevealInput: Equatable {
+        let text: String
+        let reduceMotion: Bool
+    }
+
     var body: some View {
-        // Like the Claude app: the terminal's text arrives in chunks, about twice a
-        // second, but shows at a steady pace, newest words dimmed. A chunk shown all
-        // at once is a jump; spread out, it reads as writing.
-        let full = Self.formatted(text)
-        let count = full.characters.count
-        Group {
-            if hasTable {
-                ReplyText(raw: String(text.prefix(reduceMotion ? text.count : revealed)))
-            } else {
-                Text(Self.reveal(full, upTo: reduceMotion ? count : revealed))
-                    .font(ReplyText.prose).lineSpacing(3)
+        VStack(alignment: .leading, spacing: 0) {
+            if let chunk {
+                if let table = chunk.table {
+                    ReplyText(preview: table, revealed: reduceMotion ? nil : revealed)
+                } else {
+                    Text(Self.reveal(chunk.formatted, upTo: reduceMotion ? chunk.count : revealed))
+                        .font(ReplyText.prose).lineSpacing(3)
+                }
             }
         }
         .foregroundStyle(Theme.textPrimary.opacity(0.85))
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentTransition(.identity)
-        .accessibilityLabel("\(agent.displayName) is writing: \(String(full.characters))")
-        .onAppear {
-            // Back after a moment away (a tool step, a reading that missed): carry on
-            // where it was, rather than write the whole reply out again.
-            revealed = Self.resume(Self.shown[sessionId], now: Self.plain(text))
+        .accessibilityLabel("\(agent.displayName) is writing: \(chunk?.plain ?? "")")
+        .task(id: RevealInput(text: text, reduceMotion: reduceMotion)) {
+            let current: Chunk
+            if let chunk, chunk.source == text {
+                current = chunk
+            } else {
+                let formatted = Self.formatted(text)
+                let plain = String(formatted.characters)
+                let table = ReplyText.tablePreview(text)
+                current = Chunk(source: text, formatted: formatted, plain: plain,
+                                count: table?.count ?? plain.count, table: table)
+                revealed = chunk == nil ? Self.resume(Self.shown[sessionId], now: plain) : min(revealed, current.count)
+                chunk = current
+            }
+            if reduceMotion {
+                revealed = current.count
+                Self.shown[sessionId] = (current.plain, current.plain.count)
+            } else {
+                await flow(current)
+            }
         }
-        .onChange(of: text) { _, new in
-            // Earlier text read differently (Claude bolds a word once its closing
-            // `**` arrives): it changes in place; the reveal keeps its place.
-            revealed = min(revealed, Self.plain(new).count)
-        }
-        .onChange(of: revealed) { _, n in Self.shown[sessionId] = (Self.plain(text), n) }
-        .task(id: text) { await flow() }
     }
 
     /// How far each session's preview got: (its text, characters shown).
@@ -2073,13 +2080,14 @@ struct LivePreviewRow: View {
 
     /// Reveal the rest at a pace that catches up in about half a second (the time
     /// to the next chunk), never slower than a quick reader.
-    private func flow() async {
-        let tick = 1.0 / 30
-        let total = hasTable ? text.count : Self.plain(text).count
+    private func flow(_ chunk: Chunk) async {
+        let tick = 1.0 / 20
+        let total = chunk.count
         while !Task.isCancelled, revealed < total {
             let behind = Double(total - revealed)
             let step = max(1, Int((max(60, behind / 0.5) * tick).rounded()))
             revealed = min(total, revealed + step)
+            Self.shown[sessionId] = (chunk.plain, min(revealed, chunk.plain.count))
             try? await Task.sleep(for: .seconds(tick))
         }
     }
@@ -2097,11 +2105,6 @@ struct LivePreviewRow: View {
             i = j
         }
         return (String(s[..<i]), String(s[i...]))
-    }
-
-    /// Tables the terminal drew come as `| a | b |` rows: drawn as a table.
-    private var hasTable: Bool {
-        ReplyMarkdown.blocks(text).contains { if case .table = $0 { true } else { false } }
     }
 }
 

@@ -606,7 +606,7 @@ struct SessionRowTests {
 struct SessionLineTests {
     private func s(_ id: String, helping: String? = nil, updated: Int64 = 0, status: String = "waiting") -> SessionSummary {
         let h = helping.map { #","helper_of":"\#($0)""# } ?? ""
-        let json = #"{"id":"\#(id)","agent":"codex","native_id":"\#(id)","cwd":"/r","shared":true,"status":"\#(status)","created_ms":0,"updated_ms":\#(updated),"last_seq":0\#(h)}"#
+        let json = #"{"id":"\#(id)","agent":"codex","native_id":"\#(id)","cwd":"/r","shared":true,"status":"\#(status)","created_ms":\#(updated),"updated_ms":\#(updated),"last_seq":0\#(h)}"#
         return try! JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
     }
 
@@ -631,6 +631,20 @@ struct SessionLineTests {
         #expect(SessionLine.lines(items, open: [], shut: ["Q"]).map(\.id) == ["P", "h2", "h1", "Q"])
         #expect(SessionLine.helpers(of: "P", in: items) == 2)
         #expect(SessionLine.helpers(of: "Q", in: items) == 0)
+    }
+
+    /// Working the whole list out at once gives each session the section it has alone.
+    @Test func allSectionsAtOnceMatchEachOnItsOwn() {
+        let lists = [
+            [s("P"), s("w", helping: "P", status: "working"), s("r", helping: "P")],
+            [s("P", status: "working"), s("a", helping: "P", status: "needs_approval"), s("Q")],
+            [s("A", status: "done"), s("B", helping: "A"), s("C", helping: "B", status: "working")],
+            [s("o", helping: "gone"), s("x", helping: "y"), s("y", helping: "x", status: "working")],
+        ]
+        for list in lists {
+            let all = SessionSection.sections(list)
+            #expect(list.map { all[$0.id] } == list.map { SessionSection.of($0, in: list) })
+        }
     }
 
     @Test func titlesArePlain() {

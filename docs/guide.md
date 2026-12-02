@@ -27,7 +27,7 @@ styr doctor         # checks every part; `styr doctor --live` also runs an end-t
 
 `styr setup` installs the Claude Code plugin from a copy built into `styr`, so you don't need to keep the checkout around. It asks before touching your shell config.
 
-The iPhone app: `cd ios && xcodegen && open Styrman.xcodeproj`, then Run on your iPhone. To build under your own Apple developer account, put your team and bundle id in `ios/Signing.local.xcconfig` (see `ios/Signing.xcconfig`). Releasing to TestFlight: [`docs/testflight.md`](testflight.md).
+The iPhone and Mac apps: `cd ios && xcodegen && open Styrman.xcodeproj`, then Run on your iPhone, or choose scheme **Styrman** and destination **My Mac (Mac Catalyst)** to run the Mac app (session list on the left, open session on the right; Return sends, Shift-Return starts a new line, `⌘N` new session, `⌘,` settings). To build under your own Apple developer account, put your team and bundle id in `ios/Signing.local.xcconfig` (see `ios/Signing.xcconfig`). Releasing to TestFlight: [`docs/testflight.md`](testflight.md).
 
 **Claude Code updates.** Styrman records the Claude Code version each session runs. If it's a version Styrman hasn't been checked with, `styr status`, `styr doctor` and the phone tell you. `styr doctor --live` then checks it end to end with one small Haiku call, and marks the version verified if everything works.
 
@@ -39,13 +39,15 @@ This uses PATH rather than shell aliases on purpose: cmux's shell integration re
 
 Sessions started some other way still show up on the phone, but read-only (for agy) or with messages going through the hook route (Claude). The phone tells you which.
 
-### Pair your phone
+### Pair your phone (or Mac)
 
 ```sh
-styr pair          # QR code + one-time code, valid 5 minutes
+styr pair          # QR code, manual code, and a styrman://pair link (valid 5 minutes)
 ```
 
-Scan it with the iPhone Camera and tap **Pair**. `styr devices` lists paired phones, and `styr devices revoke <ID>` unpairs one. A revoked phone is disconnected immediately.
+Scan the QR code with the iPhone Camera and tap **Pair**, or click the `styrman://pair` link to pair the Mac app on the same machine. `styr devices` lists paired devices, and `styr devices revoke <ID>` unpairs one immediately.
+
+**Pairing a second machine:** run the same install (`brew install styrman`, `styr setup`, `styr pair`) on the other Mac, then open **Settings → Add a machine…** in the app (Settings has one section per machine, and the session list shows all machines together with a machine tag on each session). Make sure the machine's firewall allows incoming connections to `styrd`, and pass `styr pair --url <ws://…>` if its Tailscale name isn't detected.
 
 ### Push notifications
 
@@ -55,7 +57,7 @@ Scan it with the iPhone Camera and tap **Pair**. `styr devices` lists paired pho
 
 While agents work, a **Live Activity** on the Lock Screen and in the Dynamic Island shows how many are working or waiting for you (agent · folder · status, nothing more), and an **Agents** widget shows the same on the home screen. With the app closed, the Mac keeps the Live Activity current through Apple's push service (Settings › Live Activity turns it off).
 
-Approval notifications get **Allow once** and **Deny** buttons (long-press the notification). The push only says "needs your approval": the app's notification extension asks your Mac for the actual command, directly over Tailscale, and shows it before you choose. If the Mac can't be reached, the notification just opens the session. Allowing needs the phone unlocked.
+Approval notifications get **Allow once** and **Deny** buttons (long-press the notification). Finished-turn notifications also let you reply straight from the notification. The push only says "needs your approval" or "finished": the app's notification extension asks your Mac for the actual command or reply, directly over Tailscale, and shows it before you choose. If the Mac can't be reached, the notification just opens the session. Allowing needs the phone unlocked.
 
 Every notification is made specific the same way: the subtitle is your latest message to that session (so two Codex sessions in one folder read differently), and the body is the command it wants to run or the first line of its reply. All of that comes from the Mac over Tailscale, never through Apple or the relay.
 
@@ -117,11 +119,11 @@ On the phone:
   - Notifications say only "Claude · repo" (or agy, Codex) unless you run `styr push details on`.
 - **Agent colours:** Claude is orange, agy blue and Codex green, on the badge, the send button and the composer.
 
-**Starting a session from the phone:** tap **+** in the session list, pick an agent (Claude, Codex or agy) and any folder in your home directory (recent ones are listed first), and optionally a first message. Styrman opens a new cmux tab on the Mac running that agent there, already shared with the phone (without cmux, a detached tmux session, `tmux attach` to see it, or else a Terminal window); the first message is typed in once the agent is ready (never into a question like "trust this folder?"). `styr new codex -C ~/work/app "fix the tests"` does the same from the Mac.
+**Starting a session from the phone:** tap **+** in the session list, pick a machine (when you've paired several), an agent (Claude, Codex or agy) and any folder in your home directory (recent ones are listed first), and optionally a first message. Styrman opens a new cmux tab on the Mac running that agent there, already shared with the phone (without cmux, a detached tmux session, `tmux attach` to see it, or else a Terminal window); the first message is typed in once the agent is ready (never into a question like "trust this folder?"). `styr new codex -C ~/work/app "fix the tests"` does the same from the Mac.
 
 cmux normally only lets programs started inside cmux open tabs. `styr setup` asks to switch cmux's socket access to password mode with a random password that only cmux and Styrman know (`~/.styrman/cmux-password`, readable only by you). It backs up `~/.config/cmux/cmux.json` first; remove the `"automation"` block there to undo it. If you'd rather set it in cmux yourself, run `styr cmux-password <password>`.
 
-**Voice:** tap the mic in the message box to dictate (on the iPhone; on-device where supported), **Listen** under a reply to hear it, or the speaker at the top of a session to hear new replies as they arrive. Each agent has its own voice; pick them in Settings › Voice.
+**Voice and Walk mode:** tap the mic in the message box to dictate (on the iPhone; on-device where supported), **Listen** under a reply to hear it, or the speaker at the top of a session to hear new replies as they arrive. Each agent has its own voice; pick them in Settings › Voice. Turn on **Walk mode** from a session's menu (headphones only) to stay hands-free: replies are read aloud, dictation starts and sends after a pause (`cancel` drops it), while approvals are only read out and never approved by voice.
 
 From the Mac:
 

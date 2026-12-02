@@ -3,27 +3,131 @@
 import SwiftUI
 
 struct ReplyText: View {
-    let raw: String
-    /// Select any part of it, as on a web page (drag the handles, then Copy). Off for
-    /// text still being written.
-    var selectable = false
+    private let raw: String
+    private let selectable: Bool
+    private let preview: Prepared?
+    private let revealed: Int?
+
+    init(raw: String, selectable: Bool = false) {
+        self.raw = raw
+        self.selectable = selectable
+        preview = nil
+        revealed = nil
+    }
+
+    init(preview: Prepared, revealed: Int?) {
+        raw = ""
+        selectable = false
+        self.preview = preview
+        self.revealed = revealed
+    }
 
     var body: some View {
-        let blocks = ReplyMarkdown.blocks(raw)
+        let prepared = preview ?? Self.prepared(raw)
+        let blocks = revealed.map(prepared.prefix) ?? prepared.blocks
         VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
-                case .text(let t) where selectable:
-                    InlineSelectableText(text: Self.inline(t))
-                case .text(let t):
-                    Text(Self.inline(t)).font(Self.prose).lineSpacing(3)
+                case .text(let text) where selectable:
+                    InlineSelectableText(text: text)
+                case .text(let text):
+                    Text(text).font(Self.prose).lineSpacing(3)
                         .foregroundStyle(Theme.textPrimary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                case .table(let header, let rows):
-                    TableBlock(header: header, rows: rows)
+                case .table(let header, let rows, let widths):
+                    TableBlock(header: header, rows: rows, widths: widths)
                 }
             }
         }
+    }
+
+    fileprivate enum Block {
+        case text(AttributedString)
+        case table(header: [AttributedString], rows: [[AttributedString]], widths: [Int])
+    }
+
+    final class Prepared {
+        fileprivate let blocks: [Block]
+        private let lengths: [Int]
+        let count: Int
+
+        fileprivate init(_ blocks: [Block], lengths: [Int]) {
+            self.blocks = blocks
+            self.lengths = lengths
+            count = lengths.reduce(0, +)
+        }
+
+        fileprivate var hasTable: Bool {
+            blocks.contains { if case .table = $0 { true } else { false } }
+        }
+
+        /// Reveal parsed text and table rows without parsing partial Markdown.
+        fileprivate func prefix(_ count: Int) -> [Block] {
+            var remaining = count
+            var visible: [Block] = []
+            for (block, length) in zip(blocks, lengths) {
+                guard remaining > 0 else { break }
+                if remaining >= length {
+                    visible.append(block)
+                } else {
+                    switch block {
+                    case .text(let text):
+                        let end = text.characters.index(text.startIndex, offsetBy: min(remaining, text.characters.count))
+                        visible.append(.text(AttributedString(text[..<end])))
+                    case .table(let header, let rows, let widths):
+                        let rowsShown = rows.count * remaining / length
+                        visible.append(.table(header: header, rows: Array(rows.prefix(rowsShown)), widths: widths))
+                    }
+                }
+                remaining -= length
+            }
+            return visible
+        }
+    }
+
+    // Keep parsed messages available when scrolling back, with a bound on retained text.
+    private static let cache: NSCache<NSString, Prepared> = {
+        let cache = NSCache<NSString, Prepared>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
+    private static func prepared(_ raw: String) -> Prepared {
+        let key = raw as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let parsed = ReplyMarkdown.blocks(raw)
+        var lengths: [Int] = []
+        let blocks: [Block] = parsed.map { block in
+            switch block {
+            case .text(let text):
+                let formatted = inline(text)
+                lengths.append(formatted.characters.count)
+                return .text(formatted)
+            case .table(let header, let rows):
+                var length = header.reduce(1) { $0 + $1.count + 3 }
+                var widths = header.map(\.count)
+                for row in rows {
+                    for (column, cell) in row.enumerated() {
+                        let count = cell.count
+                        widths[column] = max(widths[column], count)
+                        length += count + 3
+                    }
+                    length += 1
+                }
+                lengths.append(length)
+                return .table(header: header.map(inline), rows: rows.map { $0.map(inline) }, widths: widths)
+            }
+        }
+        let result = Prepared(blocks, lengths: lengths)
+        cache.setObject(result, forKey: key, cost: raw.utf8.count)
+        return result
+    }
+
+    static func tablePreview(_ raw: String) -> Prepared? {
+        guard raw.contains("|") else { return nil }
+        let result = prepared(raw)
+        return result.hasTable ? result : nil
     }
 
     /// Replies read as prose, in a serif.
@@ -83,8 +187,9 @@ enum FileMention {
 
 /// A Markdown table: header in bold, lines between rows, wide ones scroll sideways.
 struct TableBlock: View {
-    let header: [String]
-    let rows: [[String]]
+    let header: [AttributedString]
+    let rows: [[AttributedString]]
+    let widths: [Int]
 
     var body: some View {
         // Scroll sideways only when it doesn't fit.
@@ -114,21 +219,16 @@ struct TableBlock: View {
     }
 
     /// Short columns take their own width; long ones wrap at a readable width.
-    @ViewBuilder private func cell(_ s: String, column: Int) -> some View {
-        let text = Text(ReplyText.inline(s))
-        if longest(column) <= 24 {
-            text.fixedSize()
+    @ViewBuilder private func cell(_ text: AttributedString, column: Int) -> some View {
+        if widths[column] <= 24 {
+            Text(text).fixedSize()
         } else {
-            // A set width (not a maximum): what a wrapping text "needs" would be its
-            // whole length on one line, and the table would never fit.
-            text.fixedSize(horizontal: false, vertical: true)
+            // A set width lets long cells wrap while keeping the table readable.
+            Text(text).fixedSize(horizontal: false, vertical: true)
                 .frame(width: header.count <= 2 ? 210 : 150, alignment: .leading)
         }
     }
 
-    private func longest(_ column: Int) -> Int {
-        ([header] + rows).map { $0.indices.contains(column) ? $0[column].count : 0 }.max() ?? 0
-    }
 }
 
 /// Text in the conversation that selects like text anywhere on iOS: long-press a
@@ -136,6 +236,8 @@ struct TableBlock: View {
 /// text (SwiftUI's Text only copies all of it).
 struct InlineSelectableText: UIViewRepresentable {
     let text: AttributedString
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     func makeCoordinator() -> LinkTaps { LinkTaps() }
 
@@ -151,14 +253,20 @@ struct InlineSelectableText: UIViewRepresentable {
         v.textContainer.lineFragmentPadding = 0
         v.adjustsFontForContentSizeCategory = true
         v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        v.attributedText = SelectableText.render(text)
+        updateText(v, coordinator: context.coordinator)
         return v
     }
 
     func updateUIView(_ v: UITextView, context: Context) {
         context.coordinator.open = context.environment.openURL
-        let new = SelectableText.render(text)
-        if v.attributedText != new { v.attributedText = new }
+        updateText(v, coordinator: context.coordinator)
+    }
+
+    private func updateText(_ view: UITextView, coordinator: LinkTaps) {
+        guard coordinator.text != text || coordinator.dynamicTypeSize != dynamicTypeSize else { return }
+        coordinator.text = text
+        coordinator.dynamicTypeSize = dynamicTypeSize
+        view.attributedText = SelectableText.render(text)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView v: UITextView, context: Context) -> CGSize? {
@@ -172,6 +280,8 @@ struct InlineSelectableText: UIViewRepresentable {
 /// `openURL` (file mentions open from the Mac; web links in the browser).
 final class LinkTaps: NSObject, UITextViewDelegate {
     var open: OpenURLAction?
+    var text: AttributedString?
+    var dynamicTypeSize: DynamicTypeSize?
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,
                   defaultAction: UIAction) -> UIAction? {
