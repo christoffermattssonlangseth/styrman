@@ -31,7 +31,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                                          options: [.authenticationRequired], icon: .init(systemImageName: "checkmark"))
         let deny = UNNotificationAction(identifier: "DENY", title: "Deny",
                                         options: [.destructive], icon: .init(systemImageName: "xmark"))
+        // A finished turn the Mac could look up gets Reply: what you type goes to the
+        // session like a message from the app. It can set the agent working, so it
+        // needs the phone unlocked too.
+        let reply = UNTextInputNotificationAction(identifier: "REPLY", title: "Reply",
+                                                  options: [.authenticationRequired],
+                                                  icon: .init(systemImageName: "arrowshape.turn.up.left"),
+                                                  textInputButtonTitle: "Send", textInputPlaceholder: "Message")
         center.setNotificationCategories([
+            UNNotificationCategory(identifier: "TURN_REPLY", actions: [reply], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Finished", options: []),
             UNNotificationCategory(identifier: "PERMISSION_ACT", actions: [allow, deny], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Needs your approval", options: []),
             UNNotificationCategory(identifier: "PERMISSION", actions: [], intentIdentifiers: [], options: []),
@@ -73,6 +82,23 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let info = content.userInfo
         let session = info["session"] as? String
         let action = response.actionIdentifier
+        if action == "REPLY", let session,
+           let text = (response as? UNTextInputNotificationResponse)?.userText
+               .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            guard let creds = CredentialStore.load() else { return }
+            do {
+                try await QuickAnswer.reply(creds, session: session, text: text)
+            } catch {
+                let n = UNMutableNotificationContent()
+                n.title = content.title
+                n.body = "Couldn't send your reply: \(error.localizedDescription) Tap to open the session."
+                n.userInfo = ["session": session]
+                n.threadIdentifier = content.threadIdentifier
+                try? await center.add(UNNotificationRequest(identifier: "reply-failed-\(UUID().uuidString)",
+                                                            content: n, trigger: nil))
+            }
+            return
+        }
         if action == "ALLOW" || action == "DENY" {
             // Answered from the notification: send it to the Mac without opening the app.
             guard let session, let request = info["request"] as? String,

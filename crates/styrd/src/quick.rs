@@ -32,6 +32,9 @@ pub struct SessionBrief {
     /// What it's doing or last said, first line.
     pub line: Option<String>,
     pub status: styr_core::SessionStatus,
+    /// Whether a message from the phone can reach it (it runs through Styrman): the
+    /// notification offers Reply only then.
+    pub accepts_prompts: bool,
 }
 
 /// One line, at most `max` characters.
@@ -47,6 +50,12 @@ fn one_line(text: &str, max: usize) -> Option<String> {
 #[derive(Debug, Deserialize)]
 pub struct AnswerBody {
     pub option: String,
+}
+
+/// A reply typed into a notification (`POST /v1/prompt/{session}`).
+#[derive(Debug, Deserialize)]
+pub struct PromptBody {
+    pub text: String,
 }
 
 impl Daemon {
@@ -132,6 +141,7 @@ impl Daemon {
             asked,
             line,
             status: s.status,
+            accepts_prompts: s.accepts_prompts,
         }))
     }
 

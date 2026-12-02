@@ -143,6 +143,35 @@ async fn phone_api_end_to_end() {
         .await
         .unwrap();
     assert_eq!(missing.status(), 404);
+    assert_eq!(brief["accepts_prompts"], true, "{brief}");
+
+    // A reply typed into a notification: sent like a prompt from the app (queued
+    // here: no agent is waiting for one).
+    let prompt_url = format!("{base}/v1/prompt/{sid}");
+    let body = json!({"text": "run the tests"});
+    let r = http.post(&prompt_url).json(&body).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let r: serde_json::Value = http
+        .post(&prompt_url)
+        .bearer_auth(&paired.token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["queued"], true, "{r}");
+    let r = http
+        .post(format!("{base}/v1/prompt/nope"))
+        .bearer_auth(&paired.token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
 
     // Unknown/unshared sessions cannot be subscribed to.
     send(&mut ws, json!({"type": "subscribe", "session": "nope"})).await;

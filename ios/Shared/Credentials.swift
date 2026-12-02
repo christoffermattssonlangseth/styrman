@@ -124,6 +124,25 @@ enum QuickAnswer {
         /// What it's doing or last said, first line.
         let line: String?
         let status: String
+        /// Whether a message from the phone reaches it (older Macs don't say).
+        let acceptsPrompts: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case agent, repo, asked, line, status
+            case acceptsPrompts = "accepts_prompts"
+        }
+    }
+
+    /// A reply typed into a notification (styrd's `/v1/prompt/{session}`).
+    static func reply(_ c: Credentials, session: String, text: String) async throws {
+        var r = URLRequest(url: c.httpBase.appending(path: "v1/prompt").appending(path: session))
+        r.setValue("Bearer \(c.token)", forHTTPHeaderField: "Authorization")
+        r.timeoutInterval = 10
+        r.httpMethod = "POST"
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONEncoder().encode(["text": text])
+        let (data, resp) = try await URLSession.shared.data(for: r)
+        try check(data, resp)
     }
 
     static func brief(_ c: Credentials, session: String) async throws -> Brief {

@@ -334,6 +334,12 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             )),
         )
         .route(
+            "/v1/prompt/{session}",
+            post(prompt_from_notification).layer(axum::extract::DefaultBodyLimit::max(
+                4 * crate::prompts::MAX_PROMPT_CHARS + 1024,
+            )),
+        )
+        .route(
             "/v1/permission/{session}/{request}",
             get(permission_get)
                 .post(permission_answer)
@@ -827,6 +833,32 @@ async fn permission_answer(
             Json(serde_json::json!({"ok": true})).into_response()
         }
         Err(message) => error(StatusCode::CONFLICT, &message),
+    }
+}
+
+/// A reply typed into a notification: sent to the session like a prompt from the app.
+async fn prompt_from_notification(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(session): axum::extract::Path<String>,
+    Json(body): Json<crate::quick::PromptBody>,
+) -> Response {
+    let device = match authed(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match st.daemon.send_prompt(
+        &SessionId::from(session.as_str()),
+        &body.text,
+        device.as_str().into(),
+        None,
+    ) {
+        Ok(delivery) => {
+            tracing::info!(%device, %session, ?delivery, "reply from a notification");
+            let queued = matches!(delivery, crate::prompts::Delivery::Queued(_));
+            Json(serde_json::json!({"ok": true, "queued": queued})).into_response()
+        }
+        Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
     }
 }
 

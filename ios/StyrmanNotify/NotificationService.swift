@@ -88,10 +88,15 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                     content.userInfo["deny"] = deny.id
                     changed = true
                 }
-            case "TURN":
-                // Still waiting for you: its reply's first line says what it finished.
-                if let b, b.status == "waiting", let line = b.line {
-                    content.body = line
+            case "TURN", "TURN_FAILED":
+                // Still waiting for you: its reply's first line says what it finished,
+                // and you can answer it from here.
+                if let b, b.status == "waiting" {
+                    if unchanged.categoryIdentifier == "TURN", let line = b.line { content.body = line }
+                    if b.acceptsPrompts == true {
+                        content.categoryIdentifier = "TURN_REPLY"
+                        changed = true
+                    }
                 }
             default:
                 break
