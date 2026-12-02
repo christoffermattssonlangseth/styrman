@@ -18,6 +18,8 @@ struct SessionDetailView: View {
     @State private var renaming: SessionSummary?
     /// A file a reply names, fetched from the Mac, open in Quick Look.
     @State private var mentioned: URL?
+    /// The file being fetched for that (its name), while it loads.
+    @State private var opening: String?
     /// Scrolled to (near) the end: new text is followed. Scrolled up to read, the
     /// conversation stays where you are while the reply is written.
     @State private var atBottom = true
@@ -58,7 +60,11 @@ struct SessionDetailView: View {
     }
 
     private func openMentioned(_ path: String) {
+        guard opening == nil else { return }
+        let name = (path as NSString).lastPathComponent
+        withAnimation(.snappy) { opening = name }
         Task {
+            defer { withAnimation(.snappy) { opening = nil } }
             do {
                 mentioned = try await connection.mentionedFile(session: sessionId, path: path)
             } catch {
@@ -79,6 +85,20 @@ struct SessionDetailView: View {
             return .handled
         })
         .quickLookPreview($mentioned)
+        // Fetching it from the Mac takes a moment: say so.
+        .overlay(alignment: .top) {
+            if let opening {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Opening \(opening)…").font(.footnote.weight(.medium)).lineLimit(1)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .accessibilityElement(children: .combine)
+            }
+        }
         .navigationTitle(summary.map { $0.name ?? $0.repoName } ?? "Session")
         .renameSession($renaming)
         .navigationBarTitleDisplayMode(.inline)
