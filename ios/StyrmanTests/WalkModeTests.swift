@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import Styrman
@@ -11,6 +12,16 @@ import Testing
         _ = loop.turnEnded(reply: "Done, the tests pass.")
         _ = loop.readingEnded(at: t0)
         return loop
+    }
+
+    @Test func onlyHeadphonesCount() {
+        #expect(Headphones.among([.bluetoothA2DP]))
+        #expect(Headphones.among([.bluetoothHFP]))
+        #expect(Headphones.among([.headphones]))
+        #expect(!Headphones.among([.builtInSpeaker]))
+        #expect(!Headphones.among([.builtInReceiver]))
+        #expect(!Headphones.among([.carAudio]))
+        #expect(!Headphones.among([]))
     }
 
     @Test func aFinishedTurnIsReadThenListenedTo() {

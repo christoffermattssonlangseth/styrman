@@ -6,6 +6,7 @@
 // WalkLoop decides what happens (and is tested); WalkMode carries it out with the
 // app's Speaker and Dictation; the message box does the sending (see Composer).
 
+import AVFoundation
 import AudioToolbox
 import Foundation
 import Observation
@@ -173,6 +174,18 @@ struct WalkLoop: Equatable {
     }
 }
 
+/// Whether sound goes to headphones (AirPods and other Bluetooth, or wired). Walk
+/// mode only talks and listens through them: never out loud from the speaker.
+enum Headphones {
+    static let ports: Set<AVAudioSession.Port> = [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .headphones]
+
+    static func among(_ outputs: [AVAudioSession.Port]) -> Bool { outputs.contains(where: ports.contains) }
+
+    static var connected: Bool {
+        among(AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType))
+    }
+}
+
 /// Runs the walk loop for the open session: reads with `Speaker`, listens with the
 /// message box's `Dictation`, and asks the box to send or discard.
 @MainActor @Observable
@@ -187,6 +200,8 @@ final class WalkMode {
     private(set) var isOn = false
     private(set) var loop = WalkLoop()
     private(set) var request: BoxRequest?
+    /// Headphones in: walk mode reads and listens only then.
+    private(set) var headphones = Headphones.connected
     /// The message box's dictation (walk mode and the mic button share it).
     let dictation = Dictation()
 
@@ -204,6 +219,7 @@ final class WalkMode {
     /// transcript this message's (before, it's the last one's).
     private var dictationStarted = false
     private var ticker: Task<Void, Never>?
+    private var routes: Task<Void, Never>?
     private var requests = 0
     private var readings = 0
 
@@ -213,6 +229,12 @@ final class WalkMode {
         self.agent = agent
         // Hands-free means the screen mustn't lock under you (the app would stop).
         UIApplication.shared.isIdleTimerDisabled = true
+        headphones = Headphones.connected
+        routes = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: AVAudioSession.routeChangeNotification) {
+                self?.routeChanged()
+            }
+        }
         ticker = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
@@ -227,6 +249,8 @@ final class WalkMode {
         isOn = false
         ticker?.cancel()
         ticker = nil
+        routes?.cancel()
+        routes = nil
         readingId = nil
         lastReplyId = nil
         UIApplication.shared.isIdleTimerDisabled = false
@@ -236,6 +260,7 @@ final class WalkMode {
     func turnEnded(replyId: String, text: String) {
         guard isOn, replyId != lastReplyId else { return }
         lastReplyId = replyId
+        guard headphones else { return }
         // Dictating by hand: don't talk over you.
         if loop.phase == .idle, dictation.isListening { return }
         nextReadingId = replyId
@@ -243,7 +268,7 @@ final class WalkMode {
     }
 
     func approvalNeeded(request: String, spoken: String) {
-        guard isOn else { return }
+        guard isOn, headphones else { return }
         nextReadingId = "walk-approval-\(request)"
         run(loop.approvalNeeded(spoken))
     }
@@ -255,6 +280,15 @@ final class WalkMode {
 
     /// The box sent its message (walk mode's or yours).
     func boxSent() { loop.sent() }
+
+    /// Headphones taken out: stop at once (nothing goes to the speaker). Put back
+    /// in: the next reply is read.
+    private func routeChanged() {
+        let now = Headphones.connected
+        guard now != headphones else { return }
+        headphones = now
+        if !now { run(loop.stop()) }
+    }
 
     private func step() {
         let now = Date()

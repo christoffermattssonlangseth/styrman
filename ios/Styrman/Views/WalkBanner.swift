@@ -6,7 +6,8 @@ struct WalkBanner: View {
     let walk: WalkMode
 
     private var text: String {
-        switch walk.phase {
+        if !walk.headphones, walk.phase == .idle { return "Walk mode: waiting for headphones" }
+        return switch walk.phase {
         case .idle: "Walk mode: replies are read, then you answer by voice"
         case .reading: "Walk mode: reading…"
         case .listening: "Listening: pause to send, say “cancel” to drop it"
@@ -16,7 +17,7 @@ struct WalkBanner: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: walk.phase == .listening ? "waveform" : "figure.walk")
+            Image(systemName: walk.phase == .listening ? "waveform" : walk.headphones ? "figure.walk" : "headphones")
                 .symbolEffect(.variableColor.iterative, isActive: walk.phase == .listening || walk.phase == .reading)
                 .foregroundStyle(Theme.accent)
             Text(text)
