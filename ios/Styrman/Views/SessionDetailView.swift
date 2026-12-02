@@ -380,6 +380,25 @@ struct SessionDetailView: View {
                     if summary.cwd != nil {
                         Button { showChanges = true } label: { Label("Changes", systemImage: "plusminus") }
                     }
+                    let others = AskAnother.agents(for: summary)
+                    if !others.isEmpty {
+                        Menu {
+                            ForEach(others, id: \.self) { a in
+                                Section(a.displayName) {
+                                    Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(a)) } label: {
+                                        Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
+                                    }
+                                    if summary.cwd != nil {
+                                        Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(a)) } label: {
+                                            Label("Review the changes", systemImage: "plusminus")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Ask another agent", systemImage: "person.2")
+                        }
+                    }
                     if summary.hasLiveControls {
                         Button { showTerminal = true } label: { Label("Terminal", systemImage: "terminal") }
                     }
@@ -2326,6 +2345,30 @@ struct PeerNote: Equatable {
         let same = sessions.filter { $0.agent == agent && $0.repoName == repo && $0.id != asker }
         func newest(_ xs: [SessionSummary]) -> SessionSummary? { xs.max { $0.updatedMs < $1.updatedMs } }
         return newest(same.filter { $0.helperOf == asker }) ?? newest(same.filter { $0.status != .done }) ?? newest(same)
+    }
+}
+
+/// "Ask Codex to review the changes", from the phone: a message to this session's
+/// agent telling it to consult another one with `styr ask`. The agent stays in
+/// charge and your approvals apply, as when you type it yourself.
+enum AskAnother {
+    /// Who this session can ask: the other agents, none if it can't take a message.
+    static func agents(for s: SessionSummary) -> [AgentKind] {
+        let all: [AgentKind] = [.claude, .codex, .antigravity]
+        guard s.acceptsPrompts, s.status != .done, all.contains(s.agent) else { return [] }
+        return all.filter { $0 != s.agent }
+    }
+
+    /// The name `styr ask` takes.
+    static func cliName(_ a: AgentKind) -> String { a == .antigravity ? "agy" : a.rawValue }
+
+    static func review(_ a: AgentKind) -> String {
+        "Ask \(a.displayName) (`styr ask \(cliName(a))`) to review the uncommitted changes, then tell me what it says."
+    }
+
+    static func secondOpinion(_ a: AgentKind) -> String {
+        "Ask \(a.displayName) (`styr ask \(cliName(a))`) for a second opinion on what you just did or proposed. "
+            + "Give it the context it needs (it can't see our conversation), then tell me what it says."
     }
 }
 

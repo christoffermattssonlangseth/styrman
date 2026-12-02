@@ -139,9 +139,36 @@ struct ChangesSheet: View {
             ProgressView("Committing…")
                 .frame(maxWidth: .infinity).padding(.vertical, 14).background(.bar)
         } else if let c, !c.files.isEmpty {
-            barButton("Commit…") { showCommit = true }
+            VStack(spacing: 0) {
+                askToReview
+                barButton("Commit…") { showCommit = true }
+            }
         } else if let ahead = c?.ahead, ahead > 0 {
             barButton(CommitText.push(ahead)) { connection.commit(sessionId, message: "", push: true) }
+        }
+    }
+
+    /// "Ask Codex to review these changes": a message to this session's agent, which
+    /// asks the other one and tells you what it said.
+    @ViewBuilder private var askToReview: some View {
+        let others = connection.session(sessionId).map(AskAnother.agents(for:)) ?? []
+        let send = { (a: AgentKind) in
+            if connection.sendPrompt(session: sessionId, text: AskAnother.review(a)) { dismiss() }
+        }
+        if !others.isEmpty {
+            Group {
+                if others.count == 1, let a = others.first {
+                    Button("Ask \(a.displayName) to review these changes") { send(a) }
+                } else {
+                    Menu("Ask another agent to review these") {
+                        ForEach(others, id: \.self) { a in Button(a.displayName) { send(a) } }
+                    }
+                }
+            }
+            .font(.subheadline.weight(.medium))
+            .frame(maxWidth: .infinity)
+            .padding(.top, 10)
+            .background(.bar)
         }
     }
 

@@ -559,6 +559,28 @@ struct ExchangeTests {
 }
 
 @MainActor
+struct AskAnotherTests {
+    private func s(_ agent: String, status: String = "waiting", accepts: Bool = true) -> SessionSummary {
+        let json = #"{"id":"x","agent":"\#(agent)","native_id":"x","cwd":"/r","shared":true,"status":"\#(status)","created_ms":0,"updated_ms":0,"last_seq":0,"accepts_prompts":\#(accepts)}"#
+        return try! JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+    }
+
+    @Test func offersTheOtherAgents() {
+        #expect(AskAnother.agents(for: s("claude")) == [.codex, .antigravity])
+        #expect(AskAnother.agents(for: s("antigravity")) == [.claude, .codex])
+        #expect(AskAnother.agents(for: s("claude", accepts: false)).isEmpty, "read-only")
+        #expect(AskAnother.agents(for: s("codex", status: "done")).isEmpty)
+        #expect(AskAnother.agents(for: s("pty")).isEmpty, "a plain shell")
+    }
+
+    @Test func thePromptNamesTheCommand() {
+        #expect(AskAnother.review(.codex)
+                == "Ask Codex (`styr ask codex`) to review the uncommitted changes, then tell me what it says.")
+        #expect(AskAnother.secondOpinion(.antigravity).hasPrefix("Ask agy (`styr ask agy`) for a second opinion"))
+    }
+}
+
+@MainActor
 struct SessionRowTests {
     @Test func shortTimes() {
         let now = Date(timeIntervalSince1970: 1_000_000)
