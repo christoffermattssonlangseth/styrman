@@ -21,6 +21,9 @@ final class Dictation {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
+    /// Which dictation is current. A stopped one still reports for a moment (its
+    /// final words, then its end): once a new one has started, that's ignored.
+    private var generation = 0
 
     var isListening: Bool { state == .listening || state == .starting }
 
@@ -32,6 +35,8 @@ final class Dictation {
         guard !isListening else { return }
         state = .starting
         transcript = ""
+        generation += 1
+        let current = generation
         guard await Self.authorized() else {
             state = .denied
             return
@@ -47,6 +52,8 @@ final class Dictation {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker, .allowBluetoothHFP])
+            // Walk mode's cues (a sound, a tap) play as listening starts.
+            try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             let request = SFSpeechAudioBufferRecognitionRequest()
@@ -67,7 +74,7 @@ final class Dictation {
                 with: request,
                 resultHandler: Self.results { [weak self] text, ended in
                     Task { @MainActor in
-                        guard let self else { return }
+                        guard let self, self.generation == current else { return }
                         if let text { self.transcript = text }
                         if ended { self.finish() }
                     }
@@ -264,6 +271,9 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard let self, self.speakingId == nil, !self.synth.isSpeaking else { return }
+            // Dictation took the audio over meanwhile (walk mode listens right after
+            // reading): letting go now would cut its microphone off.
+            guard AVAudioSession.sharedInstance().category != .playAndRecord else { return }
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
