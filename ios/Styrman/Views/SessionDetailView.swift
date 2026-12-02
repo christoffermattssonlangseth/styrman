@@ -279,7 +279,7 @@ struct SessionDetailView: View {
                 // The visible part ends above the input bar (the bottom inset); offsets
                 // alone leave out the space under the navigation bar.
                 let remaining = g.contentSize.height - (g.visibleRect.maxY - g.contentInsets.bottom)
-                return ScrollSpot(near: remaining <= 120, atEnd: remaining <= 1, height: g.contentSize.height)
+                return ScrollSpot(near: remaining <= 32, atEnd: remaining <= 1, height: g.contentSize.height)
             } action: { old, new in
                 // Your scrolling counts; the jump's own animation (passing through
                 // "not at the end") doesn't.
@@ -326,6 +326,11 @@ struct SessionDetailView: View {
                 guard new > old else { return }
                 atBottom = true
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            // Only the latest `shown` rows are drawn. Scrolled up, a new row must not
+            // push the oldest out at the top: that moves what you're reading.
+            .onChange(of: timeline.conversationHistory.rows.count) { old, new in
+                if !atBottom, new > old { shown += new - old }
             }
             // Switching sessions without recreating the ScrollView: land at the bottom.
             .onChange(of: sessionId) { _, _ in

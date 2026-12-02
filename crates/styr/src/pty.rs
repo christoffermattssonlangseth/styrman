@@ -676,7 +676,8 @@ pub fn claude_preview(contents: &str) -> Option<String> {
         None if top < bottom
             && lines[top].starts_with("  ")
             && lines[top].len() - lines[top].trim_start().len() <= 4
-            && !lines[top].trim_start().starts_with('⎿') =>
+            && !lines[top].trim_start().starts_with('⎿')
+            && !numbered_listing(&lines[top..bottom]) =>
         {
             (top, true)
         }
@@ -727,6 +728,17 @@ pub fn claude_preview(contents: &str) -> Option<String> {
         *last = without_tag(last).to_owned();
     }
     reflow(body, scrolled)
+}
+
+/// A file being written or edited, its `⏺` line scrolled off: numbered lines
+/// set deep (`      314 +    ok = …`), whose wrapped parts can sit at reply depth.
+fn numbered_listing(lines: &[&str]) -> bool {
+    let numbered = |l: &&&str| {
+        let t = l.trim_start();
+        let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        l.len() - t.len() >= 4 && digits > 0 && t[digits..].starts_with(' ')
+    };
+    lines.iter().filter(numbered).take(2).count() == 2
 }
 
 /// Claude tags some replies after their last word (" · summary", joined with a
@@ -2692,6 +2704,11 @@ mod tests {
         let box_ = format!("{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on · esc to interrupt");
         let screen = format!(
             "       1 \"\"\"§741 arm G: matched random-programme null for t\n       2 he Feng 2025 MERSCOPE result\n       3\n       4 Same tiles, covariates, NB fit\n      … +102 lines (~7 KB)\n\n✻ Applying final fixes… (3s)\n{box_}"
+        );
+        assert_eq!(claude_preview(&screen), None);
+        // A file being written, scrolled so a wrapped line sits at reply depth.
+        let screen = format!(
+            "  +]))\n      314 +        ok3 = len(v3) >= 0.9\n      315 +        res[\"sensitivity\"] = dict(n_A=n3A,\n  +n_B=n3B)\n      240 -    d[\"leave_one_bank_out_A\"] = {{}}\n\n{box_}"
         );
         assert_eq!(claude_preview(&screen), None);
         // Folded output under reply-deep text is still a tool's.
