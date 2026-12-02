@@ -34,9 +34,45 @@ pub enum Delivery {
 
 type Waiter = (u64, oneshot::Sender<Option<QueuedPrompt>>);
 
+/// A queue's new contents, to be kept in the store so prompts waiting for an agent
+/// survive styrd restarting (see `Daemon::keep_queues`).
+pub struct SavedQueue {
+    pub session: SessionId,
+    /// "hook" (for the agent's Stop hook) or "terminal" (to be typed in).
+    pub queue: &'static str,
+    pub prompts: Vec<QueuedPrompt>,
+}
+
+/// Where a queue reports its changes: a channel to the writer, so the queue's own
+/// lock is never held while the store's is taken.
+#[derive(Default)]
+pub struct QueueSaver(std::sync::OnceLock<std::sync::mpsc::Sender<SavedQueue>>);
+
+impl QueueSaver {
+    pub fn connect(&self, tx: std::sync::mpsc::Sender<SavedQueue>) {
+        let _ = self.0.set(tx);
+    }
+
+    pub fn save(
+        &self,
+        session: &SessionId,
+        queue: &'static str,
+        now: Option<&VecDeque<QueuedPrompt>>,
+    ) {
+        if let Some(tx) = self.0.get() {
+            let _ = tx.send(SavedQueue {
+                session: session.clone(),
+                queue,
+                prompts: now.map(|q| q.iter().cloned().collect()).unwrap_or_default(),
+            });
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Prompts {
     inner: Mutex<Inner>,
+    pub(crate) saver: QueueSaver,
     /// The ids of prompts recently taken, and what became of them: a phone that
     /// lost its connection before hearing back sends a prompt again with the same
     /// id, and it must not reach the agent twice.
@@ -77,6 +113,12 @@ impl Prompts {
         Ok((d, true))
     }
 
+    /// Known to have been taken already (kept through a restart): sent again with
+    /// this id, it isn't taken twice.
+    pub fn remember(&self, id: &str, delivery: Delivery) {
+        let _ = self.once(id, || Ok(delivery));
+    }
+
     pub fn submit(&self, session: &SessionId, prompt: QueuedPrompt) -> Delivery {
         let mut g = self.lock();
         let prompt = match g.waiters.remove(session) {
@@ -88,7 +130,9 @@ impl Prompts {
         };
         let q = g.queues.entry(session.clone()).or_default();
         q.push_back(prompt);
-        Delivery::Queued(q.len())
+        let n = q.len();
+        self.saver.save(session, "hook", g.queues.get(session));
+        Delivery::Queued(n)
     }
 
     /// Let a waiting hook go without a prompt.
@@ -101,7 +145,9 @@ impl Prompts {
     /// Release the waiter and drop queued prompts (unshared / ended).
     pub fn clear(&self, session: &SessionId) {
         self.release(session);
-        self.lock().queues.remove(session);
+        if self.lock().queues.remove(session).is_some() {
+            self.saver.save(session, "hook", None);
+        }
     }
 
     pub fn queued(&self, session: &SessionId) -> usize {
@@ -109,15 +155,16 @@ impl Prompts {
     }
 
     fn take_queued(&self, session: &SessionId) -> Option<QueuedPrompt> {
-        self.lock().queues.get_mut(session)?.pop_front()
+        let mut g = self.lock();
+        let p = g.queues.get_mut(session)?.pop_front()?;
+        self.saver.save(session, "hook", g.queues.get(session));
+        Some(p)
     }
 
     fn requeue_front(&self, session: &SessionId, p: QueuedPrompt) {
-        self.lock()
-            .queues
-            .entry(session.clone())
-            .or_default()
-            .push_front(p);
+        let mut g = self.lock();
+        g.queues.entry(session.clone()).or_default().push_front(p);
+        self.saver.save(session, "hook", g.queues.get(session));
     }
 
     fn register(&self, session: &SessionId) -> (u64, oneshot::Receiver<Option<QueuedPrompt>>) {
@@ -199,6 +246,78 @@ mod tests {
             device: "d".into(),
             id: None,
         }
+    }
+
+    /// A prompt waiting for its agent is still there after styrd restarts; one for
+    /// a session that ended meanwhile isn't put back.
+    #[tokio::test]
+    async fn a_queued_prompt_survives_a_restart() {
+        use crate::store::Store;
+        use styr_core::event::EventSource;
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("styrd.sqlite");
+        let native = NativeSessionRef::new(AgentKind::Claude, "n");
+        let session = {
+            let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+            d.ingest(
+                &SessionUpdate::for_native(native.clone()),
+                EventSource::Daemon,
+                vec![],
+            )
+            .unwrap();
+            let s = d.set_sharing(&native, true).unwrap();
+            d.send_prompt(&s, "run the tests", "phone".into(), Some("p1".into()))
+                .unwrap();
+            d.send_prompt(&s, "then commit", "phone".into(), None)
+                .unwrap();
+            // The writer keeps it a moment later.
+            let check = Store::open(&db).unwrap();
+            for _ in 0..100 {
+                if check.queued_prompts().unwrap().len() == 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(check.queued_prompts().unwrap().len(), 2);
+            s
+        };
+        let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        assert_eq!(d.prompts.queued(&session), 2, "put back after the restart");
+        // The phone sending it again (it never heard back): not taken twice.
+        d.send_prompt(&session, "run the tests", "phone".into(), Some("p1".into()))
+            .unwrap();
+        assert_eq!(d.prompts.queued(&session), 2);
+        let first = d
+            .wait_for_prompt(&session, Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            (first.text.as_str(), first.id.as_deref()),
+            ("run the tests", Some("p1"))
+        );
+        // Taking it is kept too.
+        let check = Store::open(&db).unwrap();
+        for _ in 0..100 {
+            if check.queued_prompts().unwrap().len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(check.queued_prompts().unwrap().len(), 1);
+        // Ended meanwhile: not put back, and no longer kept.
+        d.set_sharing(&native, false).unwrap();
+        drop(d);
+        let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        assert_eq!(d.prompts.queued(&session), 0);
+        assert!(
+            Store::open(&db)
+                .unwrap()
+                .queued_prompts()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

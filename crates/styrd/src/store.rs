@@ -174,6 +174,17 @@ impl Store {
                  ALTER TABLE devices ADD COLUMN notify_finished INTEGER NOT NULL DEFAULT 1;",
             )?;
         }
+        // Prompts from the phone waiting for their agent (kept through a restart).
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS queued_prompts (
+                session TEXT NOT NULL,
+                queue TEXT NOT NULL,
+                pos INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                device TEXT NOT NULL,
+                prompt_id TEXT
+            );",
+        )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
     }
@@ -565,6 +576,56 @@ impl Store {
             params![id, token, env],
         )?;
         Ok(())
+    }
+
+    /// Keep a session's queue (`queue`: "hook" or "terminal") as it now is.
+    pub fn save_queue(
+        &mut self,
+        session: &SessionId,
+        queue: &str,
+        prompts: &[crate::prompts::QueuedPrompt],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM queued_prompts WHERE session = ?1 AND queue = ?2",
+            params![session.as_str(), queue],
+        )?;
+        for (pos, p) in prompts.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO queued_prompts (session, queue, pos, text, device, prompt_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    session.as_str(),
+                    queue,
+                    pos as i64,
+                    p.text,
+                    p.device.as_str(),
+                    p.id
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every kept queue, in order: (session, queue, prompt).
+    pub fn queued_prompts(&self) -> Result<Vec<(SessionId, String, crate::prompts::QueuedPrompt)>> {
+        let mut st = self.conn.prepare(
+            "SELECT session, queue, text, device, prompt_id FROM queued_prompts
+             ORDER BY session, queue, pos",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                SessionId::from(r.get::<_, String>(0)?.as_str()),
+                r.get::<_, String>(1)?,
+                crate::prompts::QueuedPrompt {
+                    text: r.get(2)?,
+                    device: r.get::<_, String>(3)?.as_str().into(),
+                    id: r.get(4)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Which notifications a device wants.

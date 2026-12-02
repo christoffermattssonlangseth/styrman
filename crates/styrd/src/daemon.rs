@@ -178,7 +178,60 @@ impl Daemon {
         for (session, launch) in relink {
             daemon.terminals.link(&session, &launch);
         }
+        daemon.keep_queues()?;
         Ok(daemon)
+    }
+
+    /// Prompts from the phone waiting for their agent survive a restart: put back
+    /// the ones kept from before (for sessions still shared and running), then keep
+    /// every change to the queues. A writer thread does the keeping, so a queue
+    /// never waits on the store.
+    fn keep_queues(self: &Arc<Self>) -> Result<()> {
+        let kept = self.lock().store.queued_prompts()?;
+        let mut stale = std::collections::HashSet::new();
+        for (session, queue, p) in kept {
+            let open = self
+                .summary(&session)?
+                .is_some_and(|s| s.shared && s.status != styr_core::SessionStatus::Done);
+            if !open {
+                stale.insert((session, queue));
+                continue;
+            }
+            let id = p.id.clone();
+            let n = if queue == "terminal" {
+                self.terminals.enqueue(&session, p)
+            } else {
+                match self.prompts.submit(&session, p) {
+                    crate::prompts::Delivery::Queued(n) => n,
+                    crate::prompts::Delivery::Delivered => 0,
+                }
+            };
+            if let Some(id) = id {
+                self.prompts
+                    .remember(&id, crate::prompts::Delivery::Queued(n.max(1)));
+            }
+        }
+        {
+            let mut g = self.lock();
+            for (session, queue) in &stale {
+                g.store.save_queue(session, queue, &[])?;
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<crate::prompts::SavedQueue>();
+        self.prompts.saver.connect(tx.clone());
+        self.terminals.saver.connect(tx);
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("styrd-queues".into())
+            .spawn(move || {
+                for q in rx {
+                    let Some(d) = weak.upgrade() else { break };
+                    if let Err(e) = d.lock().store.save_queue(&q.session, q.queue, &q.prompts) {
+                        tracing::warn!(session = %q.session, "couldn't keep the prompt queue: {e:#}");
+                    }
+                }
+            })?;
+        Ok(())
     }
 
     pub fn adapter(&self, agent: AgentKind) -> Option<&Arc<dyn AgentAdapter>> {

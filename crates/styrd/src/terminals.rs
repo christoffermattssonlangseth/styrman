@@ -79,6 +79,7 @@ struct ScreenPermission {
 #[derive(Default)]
 pub struct Terminals {
     inner: Mutex<Inner>,
+    pub(crate) saver: crate::prompts::QueueSaver,
 }
 
 #[derive(Default)]
@@ -242,12 +243,17 @@ impl Terminals {
         let mut g = self.lock();
         let q = g.queue.entry(session.clone()).or_default();
         q.push_back(p);
-        q.len()
+        let n = q.len();
+        self.saver.save(session, "terminal", g.queue.get(session));
+        n
     }
 
     /// Take a queued prompt back (the wrapper is gone; deliver another way).
     pub fn take_queued(&self, session: &SessionId) -> Option<QueuedPrompt> {
-        self.lock().queue.get_mut(session)?.pop_front()
+        let mut g = self.lock();
+        let p = g.queue.get_mut(session)?.pop_front()?;
+        self.saver.save(session, "terminal", g.queue.get(session));
+        Some(p)
     }
 
     /// Record which actions a wrapper understands (sent with every attach).
@@ -402,6 +408,7 @@ impl Terminals {
         match tx.send(TerminalAction::Type(p.text.clone())) {
             Ok(()) => {
                 g.typed.entry(session.clone()).or_default().push_back(p);
+                self.saver.save(session, "terminal", g.queue.get(session));
                 true
             }
             Err(_) => {
@@ -597,7 +604,9 @@ impl Terminals {
         let mut g = self.lock();
         g.launch_of.remove(session);
         g.typed.remove(session);
-        g.queue.remove(session).map(Vec::from).unwrap_or_default()
+        let back = g.queue.remove(session).map(Vec::from).unwrap_or_default();
+        self.saver.save(session, "terminal", None);
+        back
     }
 
     pub fn forget(&self, session: &SessionId) {
@@ -605,7 +614,9 @@ impl Terminals {
         if let Some(l) = g.launch_of.remove(session) {
             g.on_screen.remove(&l);
         }
-        g.queue.remove(session);
+        if g.queue.remove(session).is_some() {
+            self.saver.save(session, "terminal", None);
+        }
         g.typed.remove(session);
         g.last_tool.remove(session);
     }
