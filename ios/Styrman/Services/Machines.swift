@@ -20,6 +20,19 @@ final class Machines {
     var requestedSession: String?
     /// A session to open on top of the one shown (a helper's chat).
     var pushedSession: String?
+    /// Menu-bar command for the session list on the Mac (bumping `id` so repeats fire).
+    enum MacCommand: Equatable, Sendable {
+        case newSession
+        case open(Int)
+        case refresh
+    }
+    var macCommand: (id: Int, command: MacCommand)?
+    @ObservationIgnored private var macCommandSeq = 0
+
+    func perform(_ command: MacCommand) {
+        macCommandSeq &+= 1
+        macCommand = (macCommandSeq, command)
+    }
     /// Whether the app is in front (only then are the machines connected).
     @ObservationIgnored private var active = false
     /// Sessions whose machine is known before its list arrives (opened from a
@@ -62,6 +75,9 @@ final class Machines {
     /// Which machine each listed session is on.
     @ObservationIgnored private var ownerOf: [String: DaemonConnection] = [:]
     @ObservationIgnored private var pending = false
+    /// Active sessions the list asked to keep preloaded (paired with a few newest Done ones).
+    @ObservationIgnored private var activePreload: [String] = []
+    private static let donePreloadLimit = 6
 
     /// A machine's sessions changed. One update from the Mac changes them in a few
     /// steps: the list is worked out once, after the last.
@@ -95,6 +111,7 @@ final class Machines {
             if ids(g) != ids(grouped) { layout &+= 1 }
             grouped = g
         }
+        syncPreload()
     }
 
     /// The machine a session is on.
@@ -194,11 +211,24 @@ final class Machines {
 
     func retryAll() { all.forEach { $0.retryNow() } }
 
-    /// Fetch these sessions' conversations ahead, each from its machine.
+    /// Fetch these sessions' conversations ahead, each from its machine, along with
+    /// the newest few finished sessions so opening them is instant too.
     func preload(_ ids: [String]) {
+        activePreload = ids
+        syncPreload()
+    }
+
+    private func syncPreload() {
+        let want = activePreload + grouped.done.prefix(Self.donePreloadLimit).map(\.id)
+        var byMachine: [ObjectIdentifier: [String]] = [:]
+        var seen: Set<String> = []
+        for id in want where seen.insert(id).inserted {
+            if let c = ownerOf[id] ?? all.first(where: { $0.session(id) != nil }) {
+                byMachine[ObjectIdentifier(c), default: []].append(id)
+            }
+        }
         for c in all {
-            let mine = ids.filter { c.session($0) != nil }
-            c.preload(mine)
+            c.preload(byMachine[ObjectIdentifier(c)] ?? [])
         }
     }
 }

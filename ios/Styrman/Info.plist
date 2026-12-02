@@ -66,6 +66,11 @@
 	<string>group.$(STYRMAN_BUNDLE_ID)</string>
 	<key>StyrmanKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(STYRMAN_BUNDLE_ID)</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<true/>
+	</dict>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

@@ -46,8 +46,14 @@ final class DaemonConnection {
     }
     private(set) var credentials: Credentials?
     private(set) var sessions: [SessionSummary] = [] {
-        didSet { if sessions != oldValue { machines?.sessionsChanged() } }
+        didSet {
+            if sessions != oldValue {
+                sessionById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                machines?.sessionsChanged()
+            }
+        }
     }
+    @ObservationIgnored private var sessionById: [String: SessionSummary] = [:]
     /// The Mac has sent its session list since connecting (empty means really empty).
     private(set) var sessionsLoaded = false
     private(set) var host: String = ""
@@ -87,6 +93,10 @@ final class DaemonConnection {
 
     @ObservationIgnored private var timelines: [String: SessionTimeline] = [:]
     @ObservationIgnored private var watched: Set<String> = []
+    /// Recently opened sessions kept subscribed (most recent first) so switching
+    /// back doesn't wait on a round trip or flip `isLive`.
+    @ObservationIgnored private var recent: [String] = []
+    private static let recentLimit = 12
     /// Connected anew: subscribe again when the session list arrives.
     @ObservationIgnored private var resubscribe = false
     @ObservationIgnored private var task: URLSessionWebSocketTask?
@@ -95,6 +105,8 @@ final class DaemonConnection {
     @ObservationIgnored private var backoff: Duration = .seconds(1)
     @ObservationIgnored private let pinner = LanPinner()
     @ObservationIgnored private let session: URLSession
+    @ObservationIgnored private let frameDecoder = FrameDecoder()
+    @ObservationIgnored private let encoder = JSONEncoder()
     /// How the live connection reaches the Mac (nil while not connected).
     private(set) var route: Route?
     @ObservationIgnored private var activeURL: URL?
@@ -179,6 +191,9 @@ final class DaemonConnection {
         host = creds.host
         sessions = []
         timelines = [:]
+        watched = []
+        preloaded = []
+        recent = []
         usage = nil
         usageSupported = false
         restoreOutbox()
@@ -195,6 +210,9 @@ final class DaemonConnection {
         credentials = nil
         sessions = []
         timelines = [:]
+        watched = []
+        preloaded = []
+        recent = []
         usage = nil
         usageSupported = false
         state = .unpaired
@@ -294,10 +312,12 @@ final class DaemonConnection {
             while !Task.isCancelled {
                 let msg = try await t.receive()
                 guard !Task.isCancelled else { return greeted }
-                guard case .string(let text) = msg, let data = text.data(using: .utf8) else { continue }
+                guard case .string(let text) = msg else { continue }
+                // Decode off the main actor so big history pages don't stall switching.
                 // One unreadable message must not drop the connection (it would come
                 // back on reconnect and drop it again, forever).
-                guard let decoded = try? JSONDecoder().decode(ServerMsg.self, from: data) else { continue }
+                guard let decoded = await frameDecoder.decode(text) else { continue }
+                guard !Task.isCancelled else { return greeted }
                 if case .hello = decoded {
                     greeted = true
                     activeURL = url
@@ -335,7 +355,7 @@ final class DaemonConnection {
 
     /// Send a message; `failed` runs (on the main actor) if it didn't leave the phone.
     private func send(_ msg: ClientMsg, failed: (@MainActor () -> Void)? = nil) {
-        guard let task, let data = try? JSONEncoder().encode(msg), let text = String(data: data, encoding: .utf8) else {
+        guard let task, let data = try? encoder.encode(msg), let text = String(data: data, encoding: .utf8) else {
             failed?()
             return
         }
@@ -366,9 +386,10 @@ final class DaemonConnection {
             let ids = Set(list.map(\.id))
             watched.formIntersection(ids)
             preloaded.formIntersection(ids)
+            recent.removeAll { !ids.contains($0) }
             if resubscribe {
                 resubscribe = false
-                let live = watched.union(preloaded)
+                let live = watched.union(preloaded).union(recent)
                 for id in live { subscribe(id) }
                 // Messages still to go for a session that isn't open: subscribing
                 // sends them (see `.subscribed`). One no longer shared can't take them.
@@ -382,22 +403,36 @@ final class DaemonConnection {
                 }
             }
         case .sessionUpdated(let s):
-            sessions.removeAll { $0.id == s.id }
-            sessions.append(s)
-            sessions.sort { $0.updatedMs > $1.updatedMs }
+            var next = sessions
+            next.removeAll { $0.id == s.id }
+            next.append(s)
+            next.sort { $0.updatedMs > $1.updatedMs }
+            if next != sessions { sessions = next }
         case .sessionRemoved(let id):
             sessions.removeAll { $0.id == id }
             watched.remove(id)
             preloaded.remove(id)
+            recent.removeAll { $0 == id }
+            timelines[id]?.isLive = false
         case .events(let sid, let events):
             timelines[sid]?.apply(events)
         case .subscribed(let sid, _):
-            timelines[sid]?.isLive = true
-            // Its history is in (what the agent took is off the pending list): send
-            // what's left over from before the connection came back.
-            if let tl = timelines[sid], tl.hasResendable {
-                for p in tl.takeResendable() { transmit(session: sid, tl, p) }
-                saveOutbox()
+            if let tl = timelines[sid] {
+                tl.isLive = true
+                // Warm cached display rows for background-preloaded sessions so
+                // opening them doesn't build the history on the click.
+                if !watched.contains(sid) {
+                    Task { @MainActor [weak tl] in
+                        await Task.yield()
+                        tl?.warmHistory()
+                    }
+                }
+                // Its history is in (what the agent took is off the pending list): send
+                // what's left over from before the connection came back.
+                if tl.hasResendable {
+                    for p in tl.takeResendable() { transmit(session: sid, tl, p) }
+                    saveOutbox()
+                }
             }
         case .event(let e):
             timelines[e.session]?.apply([e])
@@ -453,39 +488,60 @@ final class DaemonConnection {
     }
 
     func watch(_ id: String) {
-        let already = preloaded.contains(id) && timelines[id]?.isLive == true
+        touchRecent(id)
+        let alreadyLive = timelines[id]?.isLive == true
         watched.insert(id)
-        if state == .connected, !already { subscribe(id) }
+        if state == .connected, !alreadyLive { subscribe(id) }
     }
 
     func unwatch(_ id: String) {
         watched.remove(id)
-        // Preloaded sessions stay subscribed, so going back in is instant.
-        guard !preloaded.contains(id) else { return }
-        send(.unsubscribe(session: id))
-        timelines[id]?.isLive = false
+        // Keep recently opened sessions subscribed (up to `recentLimit`), so
+        // switching away and back is instant even for Done sessions.
+        touchRecent(id)
     }
 
-    /// Sessions whose conversation is fetched before you open them (the active ones).
+    /// Record `id` as most-recently-opened and drop any evicted tail that isn't
+    /// still watched or preloaded.
+    private func touchRecent(_ id: String) {
+        recent.removeAll { $0 == id }
+        recent.insert(id, at: 0)
+        while recent.count > Self.recentLimit {
+            let evicted = recent.removeLast()
+            if !watched.contains(evicted) && !preloaded.contains(evicted) {
+                send(.unsubscribe(session: evicted))
+                timelines[evicted]?.isLive = false
+            }
+        }
+    }
+
+    /// Sessions whose conversation is fetched before you open them (the active ones
+    /// plus a few newest finished ones).
     @ObservationIgnored private var preloaded: Set<String> = []
 
     /// Keep the conversations of `ids` loaded and live; drop the ones no longer in it.
     func preload(_ ids: [String]) {
         let want = Set(ids)
-        for id in preloaded.subtracting(want) where !watched.contains(id) {
+        let kept = watched.union(recent)
+        for id in preloaded.subtracting(want) where !kept.contains(id) {
             send(.unsubscribe(session: id))
             timelines[id]?.isLive = false
         }
-        let new = want.subtracting(preloaded).subtracting(watched)
+        let new = want.subtracting(preloaded)
         preloaded = want
-        if state == .connected { for id in new { subscribe(id) } }
+        if state == .connected {
+            for id in new where timelines[id]?.isLive != true { subscribe(id) }
+        }
     }
 
     private func subscribe(_ id: String) {
         send(.subscribe(session: id, sinceSeq: timeline(for: id).lastSeq))
     }
 
-    func session(_ id: String) -> SessionSummary? { sessions.first { $0.id == id } }
+    func session(_ id: String) -> SessionSummary? {
+        _ = sessions // keep `@Observable` dependency on the session list
+        return sessionById[id]
+    }
 
     /// Whether this machine has (or had, while this app ran) the session.
     func knows(_ id: String) -> Bool { session(id) != nil || timelines[id] != nil }
@@ -819,6 +875,16 @@ final class DaemonConnection {
             failed()
         }
         return true
+    }
+}
+
+/// Decodes WebSocket frames off the main actor, reusing one decoder in FIFO order.
+private actor FrameDecoder {
+    private let decoder = JSONDecoder()
+
+    func decode(_ text: String) -> ServerMsg? {
+        guard let data = text.data(using: .utf8) else { return nil }
+        return try? decoder.decode(ServerMsg.self, from: data)
     }
 }
 

@@ -7,7 +7,15 @@ struct SessionListView: View {
     @State private var showAbout = false
     @State private var showNewSession = false
     @State private var showUsage = false
+    #if targetEnvironment(macCatalyst)
+    @State private var sidebarNavigation = SidebarNavigation()
+    private var path: [String] {
+        get { sidebarNavigation.path }
+        nonmutating set { sidebarNavigation.path = newValue }
+    }
+    #else
     @State private var path: [String] = []
+    #endif
     /// Sections folded shut (Done starts so).
     @State private var folded: Set<String> = ["Done"]
     /// Sessions whose older helpers are unfolded.
@@ -16,6 +24,10 @@ struct SessionListView: View {
     @State private var shutHelpers: Set<String> = []
     @State private var ending: SessionSummary?
     @State private var renaming: SessionSummary?
+    @State private var order = SessionOrder.shared
+    #if targetEnvironment(macCatalyst)
+    @Environment(\.openWindow) private var openWindow
+    #endif
 
     // Every machine's sessions together (worked out once per change, in Machines):
     // what needs you comes first wherever it runs.
@@ -35,7 +47,8 @@ struct SessionListView: View {
         // opened on top of it (a helper's chat).
         NavigationSplitView {
             sessions
-                .navigationSplitViewColumnWidth(min: 300, ideal: 360, max: 480)
+                .navigationSplitViewColumnWidth(min: 260, ideal: SidebarWidth.saved, max: 720)
+                .background(SidebarWidth())
                 // The list's buttons in a bar of their own: in the Mac's toolbar
                 // they crash its layout once a session is open beside them.
                 .safeAreaInset(edge: .bottom) { macBar }
@@ -150,9 +163,16 @@ struct SessionListView: View {
                         .font(.footnote).foregroundStyle(.orange).plainRow()
                 }
             }
-            group("Working", working)
-            group("Needs attention", needsYou)
-            group("Done", done)
+            if order.mode == .fixed {
+                // One list in your order: nothing moves unless you move it.
+                let tops = order.ordered(all)
+                let topIds = Set(tops.map(\.id))
+                cards(tops + all.filter { !topIds.contains($0.id) })
+            } else {
+                group("Working", working)
+                group("Needs attention", needsYou)
+                group("Done", done)
+            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -203,7 +223,13 @@ struct SessionListView: View {
     #if targetEnvironment(macCatalyst)
     /// The sessions in the order the list shows them (folded sections and helpers left out).
     private var shownOrder: [String] {
-        [("Working", working), ("Needs attention", needsYou), ("Done", done)]
+        if order.mode == .fixed {
+            let tops = order.ordered(all)
+            let topIds = Set(tops.map(\.id))
+            return SessionLine.lines(tops + all.filter { !topIds.contains($0.id) }, open: openHelpers, shut: shutHelpers)
+                .compactMap { if case .session(let s, _) = $0 { s.id } else { nil } }
+        }
+        return [("Working", working), ("Needs attention", needsYou), ("Done", done)]
             .filter { !folded.contains($0.0) }
             .flatMap { title, items in
                 SessionLine.lines(items, open: openHelpers, shut: shutHelpers).compactMap { line in
@@ -216,23 +242,22 @@ struct SessionListView: View {
     private var macBar: some View {
         HStack(spacing: 4) {
             Button { showNewSession = true } label: { Label("New session", systemImage: "plus") }
-                .keyboardShortcut("n", modifiers: .command)
                 .disabled(!machines.all.contains { $0.state == .connected })
             Spacer()
             Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
                 .labelStyle(.iconOnly)
-            Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+            Button { openWindow(id: "settings") } label: { Label("Settings", systemImage: "gearshape") }
                 .labelStyle(.iconOnly)
-                .keyboardShortcut(",", modifiers: .command)
             Button { showAbout = true } label: { Label("About Styrman", systemImage: "info.circle") }
                 .labelStyle(.iconOnly)
         }
-        // ⌘1…⌘9: the sessions as the list shows them, top to bottom.
-        .background {
-            ForEach(1...9, id: \.self) { n in
-                Button("") { if let id = shownOrder.dropFirst(n - 1).first { path = [id] } }
-                    .keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command)
-                    .hidden()
+        // The menu bar's New Session (⌘N) and Session 1…9 (⌘1…⌘9, the sessions as
+        // the list shows them, top to bottom).
+        .onChange(of: machines.macCommand?.id) { _, _ in
+            switch machines.macCommand?.command {
+            case .newSession: showNewSession = true
+            case .open(let n): if let id = shownOrder.dropFirst(n - 1).first { path = [id] }
+            default: break
             }
         }
         .buttonStyle(.borderless)
@@ -283,21 +308,41 @@ struct SessionListView: View {
             .buttonStyle(.plain)
             .accessibilityValue(shut ? "Folded" : "Open")
             .plainRow(top: 16, bottom: 6)
-            if !shut {
-                let lines = SessionLine.lines(items, open: openHelpers, shut: shutHelpers)
-                // Each session, with its helpers, is a card of its own.
-                ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
-                    let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
-                    let gap: CGFloat = first && i > 0 ? 8 : 0
-                    switch line {
-                    case .session(let s, let parent):
-                        row(s, under: parent, helpers: SessionLine.helpers(of: s.id, in: items),
-                            first: first, last: last, gap: gap)
-                    case .more(let parent, let hidden): moreRow(parent, hidden, last: last)
-                    case .less(let parent): lessRow(parent, last: last)
-                    }
-                }
+            if !shut { cards(items) }
+        }
+    }
+
+    /// Each session, with its helpers, as a card of its own.
+    @ViewBuilder
+    private func cards(_ items: [SessionSummary]) -> some View {
+        let lines = SessionLine.lines(items, open: openHelpers, shut: shutHelpers)
+        ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
+            let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
+            let gap: CGFloat = first && i > 0 ? 8 : 0
+            switch line {
+            case .session(let s, let parent):
+                row(s, under: parent, helpers: SessionLine.helpers(of: s.id, in: items),
+                    first: first, last: last, gap: gap)
+            case .more(let parent, let hidden): moreRow(parent, hidden, last: last)
+            case .less(let parent): lessRow(parent, last: last)
             }
+        }
+    }
+
+    /// In your own order, a session's card can be dragged onto another (it goes
+    /// above that one); helpers stay with their session.
+    @ViewBuilder
+    private func arrangeable(_ content: some View, _ s: SessionSummary, top: Bool) -> some View {
+        if order.mode == .fixed, top {
+            content
+                .draggable(s.id)
+                .dropDestination(for: String.self) { ids, _ in
+                    guard let id = ids.first, id != s.id else { return false }
+                    withAnimation(.snappy) { order.move(id, before: s.id) }
+                    return true
+                }
+        } else {
+            content
         }
     }
 
@@ -367,6 +412,11 @@ struct SessionListView: View {
     /// One line a session, the section's rows sharing one rounded block.
     private func row(_ s: SessionSummary, under parent: SessionSummary?, helpers: Int,
                      first: Bool, last: Bool, gap: CGFloat) -> some View {
+        arrangeable(card(s, under: parent, helpers: helpers, first: first, last: last, gap: gap), s, top: parent == nil)
+    }
+
+    private func card(_ s: SessionSummary, under parent: SessionSummary?, helpers: Int,
+                      first: Bool, last: Bool, gap: CGFloat) -> some View {
         let connection = owner(s.id)
         let timeline = connection.timeline(for: s.id)
         let asker = s.helperOf.flatMap { connection.session($0) }
@@ -384,10 +434,7 @@ struct SessionListView: View {
             .background {
                 // The Mac's open session, marked in the list beside it.
                 #if targetEnvironment(macCatalyst)
-                if path.first == s.id {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent.opacity(0.12))
-                        .padding(.horizontal, 4)
-                }
+                SidebarSelectionHighlight(navigation: sidebarNavigation, session: s.id)
                 #endif
             }
             if s.status == .needsApproval, timeline.isLive,
@@ -412,6 +459,15 @@ struct SessionListView: View {
             Button("Rename") { renaming = s }.tint(.blue)
         }
         .contextMenu {
+            if order.mode == .fixed, parent == nil {
+                Button { withAnimation(.snappy) { order.moveToTop(s.id) } } label: {
+                    Label("Move to top", systemImage: "arrow.up.to.line")
+                }
+                Button { withAnimation(.snappy) { order.moveToBottom(s.id) } } label: {
+                    Label("Move to bottom", systemImage: "arrow.down.to.line")
+                }
+                Divider()
+            }
             Button { renaming = s } label: { Label("Rename…", systemImage: "pencil") }
             if s.canEnd {
                 Button(role: .destructive) { ending = s } label: {
@@ -424,6 +480,32 @@ struct SessionListView: View {
         }
     }
 }
+
+#if targetEnvironment(macCatalyst)
+/// The row background observes selection independently of the session list.
+@Observable
+private final class SidebarNavigation {
+    var path: [String] = [] {
+        didSet {
+            if selected != path.first { selected = path.first }
+        }
+    }
+
+    private(set) var selected: String?
+}
+
+private struct SidebarSelectionHighlight: View {
+    let navigation: SidebarNavigation
+    let session: String
+
+    var body: some View {
+        if navigation.selected == session {
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent.opacity(0.12))
+                .padding(.horizontal, 4)
+        }
+    }
+}
+#endif
 
 private struct SessionQuickApproval: View {
     @Environment(DaemonConnection.self) private var connection
@@ -1164,3 +1246,41 @@ extension View {
         modifier(RenameSession(session: session))
     }
 }
+
+#if targetEnvironment(macCatalyst)
+/// Lets you drag the Mac's sidebar wider or narrower (SwiftUI alone gives it a
+/// fixed width there), and remembers where you left it.
+struct SidebarWidth: UIViewControllerRepresentable {
+    private static let key = "sidebarWidth"
+    static var saved: CGFloat {
+        let w = UserDefaults.standard.double(forKey: key)
+        return w >= 260 && w <= 720 ? w : 360
+    }
+
+    func makeUIViewController(context: Context) -> Probe { Probe() }
+    func updateUIViewController(_ probe: Probe, context: Context) {}
+
+    /// Sits behind the sidebar's list, so its width is the sidebar's.
+    final class Probe: UIViewController {
+        private var set = false
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard let split = splitViewController, !set else { return }
+            set = true
+            split.minimumPrimaryColumnWidth = 260
+            split.maximumPrimaryColumnWidth = 720
+            split.preferredPrimaryColumnWidth = SidebarWidth.saved
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            // Keep the width you drag to.
+            let w = view.bounds.width
+            if set, w >= 260, w <= 720, abs(w - SidebarWidth.saved) >= 1 {
+                UserDefaults.standard.set(Double(w), forKey: SidebarWidth.key)
+            }
+        }
+    }
+}
+#endif

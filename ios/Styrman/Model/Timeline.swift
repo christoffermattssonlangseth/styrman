@@ -93,7 +93,12 @@ final class SessionTimeline {
     /// History caught up and live events flowing.
     var isLive = false {
         didSet {
-            if isLive { loaded = true } else { preview = nil; status = nil }
+            if isLive {
+                if !loaded { loaded = true }
+            } else {
+                if preview != nil { preview = nil }
+                if status != nil { status = nil }
+            }
         }
     }
     /// The reply the agent is writing right now, as its terminal shows it. Gone when
@@ -108,7 +113,7 @@ final class SessionTimeline {
     private(set) var tasks: [AgentTask] = []
     var runningTasks: [AgentTask] { tasks.filter { $0.ended == nil } }
 
-    private func trackTask(_ e: Event) {
+    private func trackTask(_ e: Event, into tasks: inout [AgentTask]) -> Bool {
         switch e.kind {
         case .toolCall(let call, let tool, let status, _)
             where tool.input["run_in_background"]?.bool == true && !call.isEmpty && e.at >= Self.tasksRecordedSince:
@@ -119,16 +124,24 @@ final class SessionTimeline {
                 tasks.append(AgentTask(id: call, tool: tool, started: e.at,
                                             ended: status == .failed ? (e.at, "failed", nil) : nil))
             }
+            return true
         case .taskEnded(let call, let status, let summary):
             if let i = tasks.firstIndex(where: { $0.id == call }), tasks[i].ended == nil {
                 tasks[i].ended = (e.at, status, summary)
+                return true
             }
+            return false
         case .sessionEnded, .sessionStarted(_, _, "new"), .sessionStarted(_, _, "resume"):
             // Claude Code's background tasks don't outlive it (they do outlive a
             // compaction or /clear, which start anew in the same process).
-            for i in tasks.indices where tasks[i].ended == nil { tasks[i].ended = (e.at, "ended", nil) }
+            var changed = false
+            for i in tasks.indices where tasks[i].ended == nil {
+                tasks[i].ended = (e.at, "ended", nil)
+                changed = true
+            }
+            return changed
         default:
-            break
+            return false
         }
     }
 
@@ -393,9 +406,12 @@ final class SessionTimeline {
         return nil
     }
 
+    @ObservationIgnored private var _hasContent = false
+
     /// Anything beyond start/share markers.
     var hasContent: Bool {
-        items.contains { if case .divider = $0 { false } else { true } }
+        _ = itemsRevision
+        return _hasContent
     }
 
     /// Tool calls that just arrived live, shown a moment later: the text the agent
@@ -469,22 +485,54 @@ final class SessionTimeline {
         }
     }
 
-    var openPermissions: [PermissionItem] {
-        items.compactMap { if case .permission(_, let p) = $0, p.isOpen { p } else { nil } }
-    }
+    /// Precompute `conversationHistory` ahead of opening this session.
+    func warmHistory() { _ = conversationHistory }
 
-    func apply(_ events: [Event]) {
-        for e in events where e.seq > lastSeq {
-            apply(e)
-            lastSeq = e.seq
+    var openPermissions: [PermissionItem] {
+        _ = itemsRevision
+        guard !permissionIndex.isEmpty else { return [] }
+        return permissionIndex.values.sorted().compactMap { i in
+            if i < items.count, case .permission(_, let p) = items[i], p.isOpen { return p }
+            return nil
         }
     }
 
-    private func append(_ item: TimelineItem) { items.append(item) }
+    /// Apply a batch of events in one mutation of `@Observable` state so history
+    /// pages don't invalidate observers once per event.
+    func apply(_ events: [Event]) {
+        guard events.contains(where: { $0.seq > lastSeq }) else { return }
+        var newItems = items
+        var newTasks = tasks
+        var newLastSeq = lastSeq
+        var newPreview = preview
+        var newStatus = status
+        var itemsChanged = false
+        var tasksChanged = false
+
+        for e in events where e.seq > newLastSeq {
+            if trackTask(e, into: &newTasks) { tasksChanged = true }
+            if apply(e, items: &newItems, preview: &newPreview, status: &newStatus) {
+                itemsChanged = true
+            }
+            newLastSeq = e.seq
+        }
+
+        if itemsChanged { items = newItems }
+        if tasksChanged { tasks = newTasks }
+        if newLastSeq != lastSeq { lastSeq = newLastSeq }
+        if newPreview != preview { preview = newPreview }
+        if newStatus != status { status = newStatus }
+    }
+
+    private func append(_ item: TimelineItem, to items: inout [TimelineItem]) {
+        if case .divider = item {} else { _hasContent = true }
+        items.append(item)
+    }
 
     /// Insert at `i`, keeping the position indexes right.
-    private func insert(_ item: TimelineItem, at i: Int) {
-        guard i < items.count else { return append(item) }
+    private func insert(_ item: TimelineItem, at i: Int, in items: inout [TimelineItem]) {
+        guard i < items.count else { return append(item, to: &items) }
+        if case .divider = item {} else { _hasContent = true }
         items.insert(item, at: i)
         func shift(_ d: inout [String: Int]) { for (k, v) in d where v >= i { d[k] = v + 1 } }
         shift(&toolIndex); shift(&permissionIndex); shift(&messageIndex)
@@ -494,7 +542,7 @@ final class SessionTimeline {
     /// Where text the agent wrote goes when it's read from the transcript: Claude
     /// announces a tool (by hook) just before it writes the text that came first, so
     /// it goes above the tool calls that showed up in the last two seconds.
-    private func placeForTranscriptText(at: Date) -> Int {
+    private func placeForTranscriptText(at: Date, in items: [TimelineItem]) -> Int {
         var i = items.count
         while i > 0, case .tool(_, let t) = items[i - 1],
               let seen = toolSeen[t.call], seen >= at.addingTimeInterval(-2) {
@@ -503,8 +551,7 @@ final class SessionTimeline {
         return i
     }
 
-    private func apply(_ e: Event) {
-        trackTask(e)
+    private func apply(_ e: Event, items: inout [TimelineItem], preview: inout String?, status: inout WorkStatus?) -> Bool {
         let key = "\(e.seq)"
         switch e.kind {
         case .assistantMessage, .userMessage, .permissionRequested, .turnEnded, .sessionEnded:
@@ -528,11 +575,14 @@ final class SessionTimeline {
             case "clear": "Conversation cleared"
             default: "Session started"
             }
-            append(.divider(id: key, text: text, at: e.at))
+            append(.divider(id: key, text: text, at: e.at), to: &items)
+            return true
         case .sessionEnded:
-            append(.divider(id: key, text: "Session ended", at: e.at))
+            append(.divider(id: key, text: "Session ended", at: e.at), to: &items)
+            return true
         case .sharingChanged(let shared):
-            append(.divider(id: key, text: shared ? "Shared with this phone" : "Sharing stopped", at: e.at))
+            append(.divider(id: key, text: shared ? "Shared with this phone" : "Sharing stopped", at: e.at), to: &items)
+            return true
         case .userMessage(var text, let fromPhone, let promptId):
             // Stored before styrd unwrapped Claude's long pastes.
             if text.contains("<pasted_content id=") {
@@ -543,18 +593,20 @@ final class SessionTimeline {
             // Match by text too: if the Mac lost track (restart), the prompt we
             // typed comes back looking like terminal input.
             dropPending(text, fromPhone: fromPhone, promptId: promptId)
-            append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at))
+            append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at), to: &items)
+            return true
         case .assistantMessage(let id, let text, let delta):
             if let i = messageIndex[id], case .assistant(let iid, let old, let at) = items[i] {
                 items[i] = .assistant(id: iid, text: delta ? old + text : text, at: at)
             } else if e.source == "transcript" {
-                let i = placeForTranscriptText(at: e.at)
-                insert(.assistant(id: key, text: text, at: e.at), at: i)
+                let i = placeForTranscriptText(at: e.at, in: items)
+                insert(.assistant(id: key, text: text, at: e.at), at: i, in: &items)
                 messageIndex[id] = i
             } else {
                 messageIndex[id] = items.count
-                append(.assistant(id: key, text: text, at: e.at))
+                append(.assistant(id: key, text: text, at: e.at), to: &items)
             }
+            return true
         case .toolCall(let call, let tool, let status, let output):
             let item = ToolItem(call: call, tool: tool, status: status, output: output)
             if !call.isEmpty, let i = toolIndex[call], case .tool(let iid, _) = items[i] {
@@ -565,32 +617,40 @@ final class SessionTimeline {
                     toolSeen[call] = e.at
                 }
                 if isLive { hold(key) }
-                append(.tool(id: key, item))
+                append(.tool(id: key, item), to: &items)
             }
+            return true
         case .permissionRequested(let request, let tool, let reason, let options, let expires):
             permissionIndex[request] = items.count
             let exp = expires.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-            append(.permission(id: key, PermissionItem(request: request, tool: tool, reason: reason, options: options, expiresAt: exp)))
+            append(.permission(id: key, PermissionItem(request: request, tool: tool, reason: reason, options: options, expiresAt: exp)), to: &items)
+            return true
         case .permissionResolved(let request, let outcome, let by):
             if let i = permissionIndex[request], case .permission(let iid, var p) = items[i] {
                 p.resolution = (outcome, by)
                 items[i] = .permission(id: iid, p)
+                return true
             }
+            return false
         case .plan(let entries):
             if let i = planIndex, case .plan(let iid, _) = items[i] {
                 items[i] = .plan(id: iid, entries)
             } else {
                 planIndex = items.count
-                append(.plan(id: key, entries))
+                append(.plan(id: key, entries), to: &items)
             }
+            return true
         case .notice(let text, let warning):
-            append(.notice(id: key, text: text, warning: warning, at: e.at))
+            append(.notice(id: key, text: text, warning: warning, at: e.at), to: &items)
+            return true
         case .fileShared(let f):
-            append(.file(id: key, f))
+            append(.file(id: key, f), to: &items)
+            return true
         case .error(let message, _):
-            append(.notice(id: key, text: message, warning: true))
+            append(.notice(id: key, text: message, warning: true), to: &items)
+            return true
         case .turnStarted, .turnEnded, .reasoning, .unknown, .taskEnded:
-            break
+            return false
         }
     }
 }

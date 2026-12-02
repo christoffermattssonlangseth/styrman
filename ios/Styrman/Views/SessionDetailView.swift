@@ -7,7 +7,7 @@ struct SessionDetailView: View {
     let sessionId: String
     @State private var speaker = Speaker.shared
     /// Hands-free replies and dictation for this session (off until switched on here).
-    @State private var walk = WalkMode()
+    @State private var walk: WalkMode?
     /// Set once the history has loaded: the newest reply at that point. Only replies
     /// after it are read aloud automatically.
     @State private var baseline: String??
@@ -35,14 +35,6 @@ struct SessionDetailView: View {
     private static let page = 150
     @Environment(\.dismiss) private var dismiss
 
-    /// The approval waiting for an answer, if any: it's pinned above the message box.
-    private func openPermission(_ timeline: SessionTimeline) -> PermissionItem? {
-        for item in timeline.items.reversed() {
-            if case .permission(_, let p) = item, p.isOpen { return p }
-        }
-        return nil
-    }
-
     private func latestReply(_ timeline: SessionTimeline) -> (id: String, text: String)? {
         for item in timeline.items.reversed() {
             if case .assistant(let id, let text, _) = item { return (id, text) }
@@ -52,10 +44,18 @@ struct SessionDetailView: View {
 
     /// Walk mode, switched on: catch up with where the session is (a request to
     /// answer, or the reply that's waiting for you).
+    private func voiceControls() -> WalkMode {
+        if let walk { return walk }
+        let controls = WalkMode()
+        walk = controls
+        return controls
+    }
+
     private func startWalk(_ timeline: SessionTimeline, summary: SessionSummary) {
+        let walk = voiceControls()
         walk.turnOn(agent: summary.agent)
         Task { await speaker.refreshMac() }
-        if let p = openPermission(timeline) {
+        if let p = timeline.openPermissions.last {
             walk.approvalNeeded(request: p.request, spoken: approvalSpeech(p, summary: summary))
         } else if summary.status == .waiting, let r = latestReply(timeline) {
             walk.turnEnded(replyId: r.id, text: r.text)
@@ -87,7 +87,9 @@ struct SessionDetailView: View {
         let timeline = connection.timeline(for: sessionId)
         let summary = connection.session(sessionId)
         let agent = summary?.agent ?? .unknown
-        conversation(timeline, summary: summary, agent: agent)
+        let permission = timeline.openPermissions.last
+        let latest = latestReply(timeline)
+        conversation(timeline, summary: summary, agent: agent, latestReplyId: latest?.id)
         // A PDF or image a reply names: fetched from the Mac and opened full screen.
         .environment(\.openURL, OpenURLAction { url in
             guard let path = FileMention.path(of: url) else { return .systemAction }
@@ -162,8 +164,8 @@ struct SessionDetailView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            bottomBar(timeline, summary: summary)
-            .animation(.snappy, value: openPermission(timeline)?.request)
+            bottomBar(timeline, summary: summary, permission: permission)
+            .animation(.snappy, value: permission?.request)
         }
 
         .onAppear {
@@ -175,38 +177,37 @@ struct SessionDetailView: View {
         // follow it on the machine that turned out to have it.
         .onChange(of: ObjectIdentifier(connection)) { _, _ in connection.watch(sessionId) }
         .onChange(of: timeline.isLive, initial: true) { _, live in
-            if live, baseline == nil { baseline = .some(latestReply(timeline)?.id) }
+            if live, baseline == nil { baseline = .some(latest?.id) }
         }
         .onDisappear {
-            walk.turnOff()
+            walk?.turnOff()
             connection.unwatch(sessionId)
             speaker.stop()
         }
         // Read new replies aloud as they arrive (when switched on; walk mode reads
         // at the end of the turn instead).
-        .onChange(of: latestReply(timeline)?.id) { _, id in
-            guard let seen = baseline, let id, id != seen, let r = latestReply(timeline) else { return }
+        .onChange(of: latest?.id) { _, id in
+            guard let seen = baseline, let id, id != seen, let latest else { return }
             baseline = .some(id)
-            if speaker.autoRead, !walk.isOn { speaker.speak(r.text, id: r.id, agent: agent) }
+            if speaker.autoRead, walk?.isOn != true { speaker.speak(latest.text, id: id, agent: agent) }
         }
-        .modifier(walkTriggers(timeline, summary: summary))
+        .modifier(walkTriggers(summary: summary, reply: latest, permission: permission))
     }
 
     /// What walk mode follows: the turn ending (the session waits for you, with its
     /// latest reply), a request to answer on screen, the agent starting again.
-    private func walkTriggers(_ timeline: SessionTimeline, summary: SessionSummary?) -> WalkTriggers {
-        let reply = latestReply(timeline)
-        let p = openPermission(timeline)
-        return WalkTriggers(
+    private func walkTriggers(summary: SessionSummary?, reply: (id: String, text: String)?,
+                              permission p: PermissionItem?) -> WalkTriggers {
+        WalkTriggers(
             turnEnded: summary?.status == .waiting ? reply?.id : nil,
             approval: p?.request,
             working: summary?.status == .working,
-            onTurnEnded: { if let reply { walk.turnEnded(replyId: reply.id, text: reply.text) } },
-            onApproval: { if let p, let summary { walk.approvalNeeded(request: p.request, spoken: approvalSpeech(p, summary: summary)) } },
-            onWorking: { walk.agentStarted() })
+            onTurnEnded: { if let reply { walk?.turnEnded(replyId: reply.id, text: reply.text) } },
+            onApproval: { if let p, let summary { walk?.approvalNeeded(request: p.request, spoken: approvalSpeech(p, summary: summary)) } },
+            onWorking: { walk?.agentStarted() })
     }
 
-    private func conversation(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind) -> some View {
+    private func conversation(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind, latestReplyId: String?) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 if !timeline.loaded {
@@ -218,7 +219,7 @@ struct SessionDetailView: View {
                     }
                     .frame(maxWidth: .infinity).padding(.top, 160)
                 } else {
-                    messages(timeline, summary: summary, agent: agent)
+                    messages(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .transition(.opacity)
@@ -235,17 +236,14 @@ struct SessionDetailView: View {
             .onScrollGeometryChange(for: ScrollSpot.self) { g in
                 // The visible part ends above the input bar (the bottom inset); offsets
                 // alone leave out the space under the navigation bar.
-                ScrollSpot(near: g.visibleRect.maxY - g.contentInsets.bottom >= g.contentSize.height - 120,
-                           height: g.contentSize.height)
+                let remaining = g.contentSize.height - (g.visibleRect.maxY - g.contentInsets.bottom)
+                return ScrollSpot(near: remaining <= 120, atEnd: remaining <= 1, height: g.contentSize.height)
             } action: { old, new in
                 // Your scrolling counts; the jump's own animation (passing through
                 // "not at the end") doesn't.
                 let yours = scrollPhase == .interacting || scrollPhase == .decelerating
                 if new.near || yours || (scrollPhase == .idle && new.height == old.height) { atBottom = new.near }
-            }
-            // Following: keep the end in view whenever the content grows.
-            .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { old, new in
-                if atBottom, scrollPhase == .idle, new > old {
+                if atBottom, scrollPhase == .idle, new.height > old.height, !new.atEnd {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
@@ -287,24 +285,17 @@ struct SessionDetailView: View {
                 atBottom = true
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            // Land on the latest message when it opens and when the history arrives
-            // (again once it's laid out: right away, the end may not be there yet).
-            .onChange(of: timeline.loaded, initial: true) { _, loaded in
-                guard loaded else { return }
-                Task { @MainActor in
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                    try? await Task.sleep(for: .milliseconds(150))
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                    atBottom = true
-                    // Then the older rows, above what shows (the end stays in place).
-                    try? await Task.sleep(for: .milliseconds(250))
-                    if atBottom, shown < Self.page { shown = Self.page }
-                }
+            // The scroll anchors place the first page. Fill in the older rows
+            // after the switch, and cancel the fill if this session closes first.
+            .task(id: timeline.loaded) {
+                guard timeline.loaded else { return }
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                if atBottom, shown < Self.page { shown = Self.page }
             }
         }
     }
 
-    private func messages(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind) -> some View {
+    private func messages(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind, latestReplyId: String?) -> some View {
             // A plain (not lazy) stack: a lazy one anchored to the bottom sometimes
             // left its scroll position past the content, a blank screen until you
             // scrolled. Only the latest rows are drawn, so long sessions stay quick.
@@ -312,7 +303,7 @@ struct SessionDetailView: View {
                 // The actions under the latest reply wait until the turn is over: moving them
                 // from reply to reply while it works would shift everything each time.
                 let busy = summary?.status == .working || summary?.status == .needsApproval
-                let latest = busy ? nil : latestReply(timeline)?.id
+                let latest = busy ? nil : latestReplyId
                 let history = timeline.conversationHistory
                 let rows = history.rows
                 if rows.count > shown {
@@ -443,8 +434,8 @@ struct SessionDetailView: View {
                         Label("Read replies aloud", systemImage: "speaker.wave.2")
                     }
                     if summary.acceptsPrompts, summary.status != .done {
-                        Toggle(isOn: Binding(get: { walk.isOn }, set: { on in
-                            if on { startWalk(connection.timeline(for: sessionId), summary: summary) } else { walk.turnOff() }
+                        Toggle(isOn: Binding(get: { walk?.isOn == true }, set: { on in
+                            if on { startWalk(connection.timeline(for: sessionId), summary: summary) } else { walk?.turnOff() }
                         })) {
                             Label {
                                 Text("Walk mode")
@@ -507,13 +498,13 @@ struct SessionDetailView: View {
                         Label(summary.status == .done ? "Remove" : "Stop sharing", systemImage: "eye.slash")
                     }
                 } label: {
-                    Image(systemName: walk.isOn ? "figure.walk.circle" : speaker.autoRead ? "speaker.wave.2.circle" : "ellipsis.circle")
+                    Image(systemName: walk?.isOn == true ? "figure.walk.circle" : speaker.autoRead ? "speaker.wave.2.circle" : "ellipsis.circle")
                 }
                 .accessibilityLabel("More")
             }
     }
 
-    private func bottomBar(_ timeline: SessionTimeline, summary: SessionSummary?) -> some View {
+    private func bottomBar(_ timeline: SessionTimeline, summary: SessionSummary?, permission: PermissionItem?) -> some View {
         VStack(spacing: 0) {
             if connection.troubled && connection.state != .unauthorized {
                 ConnectionPill()
@@ -527,7 +518,7 @@ struct SessionDetailView: View {
                     .frame(maxWidth: .infinity).padding(10).background(Theme.canvas)
             } else if let summary {
                 HelperLinks(summary: summary)
-                if let p = openPermission(timeline) {
+                if let p = permission {
                     Group {
                         if p.isQuestion {
                             QuestionCard(item: p, sessionId: sessionId, pinned: true)
@@ -544,12 +535,12 @@ struct SessionDetailView: View {
                         .background(Theme.canvas)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                if walk.isOn, summary.acceptsPrompts {
+                if let walk, walk.isOn, summary.acceptsPrompts {
                     WalkBanner(walk: walk)
                 }
                 if summary.acceptsPrompts {
                     Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName,
-                             walk: walk,
+                             walk: walk, voiceControls: voiceControls,
                              canStop: summary.hasLiveControls,
                              usage: connection.usage?.first { $0.agent == summary.agent })
                         .onChange(of: speaker.autoRead) { _, on in
@@ -1246,7 +1237,8 @@ struct Composer: View {
     let status: SessionStatus
     let agent: String
     /// Walk mode: it starts dictation here, and has the box send or drop it.
-    let walk: WalkMode
+    let walk: WalkMode?
+    let voiceControls: () -> WalkMode
     /// Runs in `styr`: its turn can be stopped from here.
     var canStop = false
     /// The agent's usage limits, shown quietly in the box's bottom row.
@@ -1254,7 +1246,8 @@ struct Composer: View {
     @State private var text = ""
     @FocusState private var focused: Bool
     /// Shared with walk mode, so the words it listens for land in this box.
-    private var dictation: Dictation { walk.dictation }
+    private var dictation: Dictation? { walk?.dictation }
+    private var isDictating: Bool { dictation?.isListening == true }
     /// What was in the box when dictation started; the transcript is added to it.
     @State private var beforeDictation = ""
     /// Dictation's words go into the box: from starting it until the message is
@@ -1286,8 +1279,8 @@ struct Composer: View {
     /// Upload the attachments to the Mac, then send the message with their paths.
     private func send() {
         takesTranscript = false
-        dictation.stop()
-        walk.boxSent()
+        dictation?.stop()
+        walk?.boxSent()
         guard !attachments.isEmpty else {
             if connection.sendPrompt(session: sessionId, text: text) { text = "" }
             return
@@ -1381,6 +1374,8 @@ struct Composer: View {
                     Spacer(minLength: 4)
                     Button {
                         // Walk mode listening: stop it here and finish the message by hand.
+                        let walk = voiceControls()
+                        let dictation = walk.dictation
                         if walk.phase == .listening { return walk.takeOver() }
                         walk.takeOver()
                         if !dictation.isListening {
@@ -1390,15 +1385,15 @@ struct Composer: View {
                         }
                         Task { await dictation.toggle() }
                     } label: {
-                        Image(systemName: dictation.isListening ? "stop.circle.fill" : "mic")
+                        Image(systemName: isDictating ? "stop.circle.fill" : "mic")
                             .font(.system(size: 17, weight: .medium))
-                            .symbolEffect(.pulse, isActive: dictation.isListening)
+                            .symbolEffect(.pulse, isActive: isDictating)
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
-                    .tint(dictation.isListening ? Theme.accent : Theme.textSecondary)
+                    .tint(isDictating ? Theme.accent : Theme.textSecondary)
                     .disabled(status == .done)
-                    .accessibilityLabel(dictation.isListening ? "Stop dictation" : "Dictate")
+                    .accessibilityLabel(isDictating ? "Stop dictation" : "Dictate")
                     if showsStop {
                         // Nothing typed while it works: stop its turn instead (Esc on the Mac).
                         Button { connection.interrupt(sessionId) } label: {
@@ -1440,19 +1435,24 @@ struct Composer: View {
         }
         .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 6)
         .background(Theme.canvas)
-        .onChange(of: dictation.transcript) { _, t in
-            if takesTranscript, dictation.isListening || !t.isEmpty { text = beforeDictation + t }
+        .onChange(of: dictation?.transcript) { _, transcript in
+            if takesTranscript, let transcript, isDictating || !transcript.isEmpty {
+                text = beforeDictation + transcript
+            }
         }
         // Typing takes over from walk mode for this message.
-        .onChange(of: focused) { _, f in if f { walk.takeOver() } }
-        .onChange(of: walk.request) { _, r in
+        .onChange(of: focused) { _, f in if f { walk?.takeOver() } }
+        .onChange(of: walk?.request) { _, r in
             switch r?.action {
             case .listen:
                 // You're typing: that's yours, not the microphone's.
-                if focused { return walk.takeOver() }
+                if focused {
+                    walk?.takeOver()
+                    return
+                }
                 beforeDictation = text.isEmpty || text.hasSuffix(" ") ? text : text + " "
                 takesTranscript = true
-                Task { await dictation.start() }
+                Task { await dictation?.start() }
             case .send:
                 send()
             case .discard:
@@ -1462,14 +1462,14 @@ struct Composer: View {
                 break
             }
         }
-        .onChange(of: dictation.state) { _, s in
+        .onChange(of: dictation?.state) { _, s in
             switch s {
             case .denied: connection.lastError = "Allow Microphone and Speech Recognition for Styrman in Settings to dictate."
             case .unavailable: connection.lastError = "Dictation isn't available right now."
             default: break
             }
         }
-        .onDisappear { dictation.stop() }
+        .onDisappear { dictation?.stop() }
         .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, maxSelectionCount: 5, matching: .images)
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
@@ -1975,6 +1975,7 @@ struct SessionBackground: View {
 /// Where the conversation is scrolled: near its end or not, and how tall it is.
 struct ScrollSpot: Equatable {
     var near: Bool
+    var atEnd: Bool
     var height: CGFloat
 }
 

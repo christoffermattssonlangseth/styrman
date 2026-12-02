@@ -266,13 +266,17 @@ struct InlineSelectableText: UIViewRepresentable {
         guard coordinator.text != text || coordinator.dynamicTypeSize != dynamicTypeSize else { return }
         coordinator.text = text
         coordinator.dynamicTypeSize = dynamicTypeSize
+        coordinator.measuredSize = nil
         view.attributedText = SelectableText.render(text)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView v: UITextView, context: Context) -> CGSize? {
         let width = proposal.width ?? UIScreen.main.bounds.width - 32
+        if let size = context.coordinator.measuredSize, size.width == width { return size }
         let fit = v.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: ceil(fit.height))
+        let size = CGSize(width: width, height: ceil(fit.height))
+        context.coordinator.measuredSize = size
+        return size
     }
 }
 
@@ -282,6 +286,7 @@ final class LinkTaps: NSObject, UITextViewDelegate {
     var open: OpenURLAction?
     var text: AttributedString?
     var dynamicTypeSize: DynamicTypeSize?
+    var measuredSize: CGSize?
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,
                   defaultAction: UIAction) -> UIAction? {

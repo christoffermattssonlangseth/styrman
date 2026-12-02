@@ -6,6 +6,9 @@ struct StyrmanApp: App {
     @State private var machines = Machines()
     @State private var pendingLink: PairingLink?
     @Environment(\.scenePhase) private var scenePhase
+    #if targetEnvironment(macCatalyst)
+    @Environment(\.openWindow) private var openWindow
+    #endif
 
     private var connection: DaemonConnection { machines.current }
 
@@ -50,6 +53,39 @@ struct StyrmanApp: App {
                     }
                 }
         }
+        #if targetEnvironment(macCatalyst)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { openWindow(id: "settings") }
+                    .keyboardShortcut(",")
+            }
+            CommandGroup(replacing: .newItem) {
+                Button("New Session") { machines.perform(.newSession) }
+                    .keyboardShortcut("n")
+                    .disabled(!machines.paired)
+            }
+            CommandMenu("Sessions") {
+                Button("Refresh") { machines.retryAll() }
+                    .keyboardShortcut("r")
+                    .disabled(!machines.paired)
+                Divider()
+                ForEach(1...9, id: \.self) { n in
+                    Button("Session \(n)") { machines.perform(.open(n)) }
+                        .keyboardShortcut(KeyEquivalent(Character("\(n)")))
+                        .disabled(!machines.paired)
+                }
+            }
+        }
+        #endif
+        #if targetEnvironment(macCatalyst)
+        WindowGroup("Settings", id: "settings") {
+            SettingsView()
+                .environment(machines)
+                .environment(connection)
+                .tint(Theme.accent)
+        }
+        .defaultSize(width: 560, height: 640)
+        #endif
     }
 }
 

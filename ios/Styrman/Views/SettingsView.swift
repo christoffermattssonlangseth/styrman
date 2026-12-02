@@ -3,48 +3,82 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(Machines.self) private var machines
     @Environment(\.dismiss) private var dismiss
+    #if !targetEnvironment(macCatalyst)
     @State private var liveActivity = LiveActivities.shared.enabled
+    #endif
 
     var body: some View {
+        #if targetEnvironment(macCatalyst)
+        form
+            .formStyle(.grouped)
+        #else
         NavigationStack {
-            Form {
-                ForEach(machines.all, id: \.credentials?.deviceId) { connection in
-                    MachineSettings(connection: connection, several: machines.several)
-                }
-                Section {
-                    Button {
-                        dismiss()
-                        // After Settings has gone: one sheet can't open while another closes.
-                        Task {
-                            try? await Task.sleep(for: .milliseconds(600))
-                            machines.adding = true
-                        }
-                    } label: {
-                        Label("Add a machine…", systemImage: "plus")
+            form
+                .navigationTitle("Settings")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        #endif
+    }
+
+    private var form: some View {
+        Form {
+            ForEach(machines.all, id: \.credentials?.deviceId) { connection in
+                MachineSettings(connection: connection, several: machines.several)
+            }
+            Section {
+                Button {
+                    #if targetEnvironment(macCatalyst)
+                    machines.adding = true
+                    #else
+                    dismiss()
+                    // After Settings has gone: one sheet can't open while another closes.
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(600))
+                        machines.adding = true
                     }
+                    #endif
+                } label: {
+                    Label("Add a machine…", systemImage: "plus")
                 }
-                IconSettings()
-                VoiceSettings()
-                Section {
-                    Toggle("Live Activity", isOn: $liveActivity)
-                        .onChange(of: liveActivity) { _, on in
-                            LiveActivities.shared.enabled = on
-                            if on {
-                                LiveActivities.shared.update(machines.current.sessions, host: machines.current.host)
-                            }
+            }
+            #if !targetEnvironment(macCatalyst)
+            IconSettings()
+            #endif
+            Section {
+                Picker("Order", selection: Binding(
+                    get: { SessionOrder.shared.mode },
+                    set: { SessionOrder.shared.mode = $0 }
+                )) {
+                    Text("By status").tag(SessionOrder.Mode.byStatus)
+                    Text("Fixed").tag(SessionOrder.Mode.fixed)
+                }
+            } header: {
+                Text("Session list")
+            } footer: {
+                Text(SessionOrder.shared.mode == .byStatus
+                     ? "Sessions sort into Working, Needs attention and Done as they change."
+                     : "One list in the order you choose: drag to rearrange (Arrange), or Move to top / bottom from a session's menu. New sessions start at the top.")
+            }
+            VoiceSettings()
+            #if !targetEnvironment(macCatalyst)
+            Section {
+                Toggle("Live Activity", isOn: $liveActivity)
+                    .onChange(of: liveActivity) { _, on in
+                        LiveActivities.shared.enabled = on
+                        if on {
+                            LiveActivities.shared.update(machines.current.sessions, host: machines.current.host)
                         }
-                } footer: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Shows which agents are working or need you on the Lock Screen and in the Dynamic Island. When the app is closed, updates usually show agent, folder and status. To include command and reply previews in direct pushes, run `styr push details on` on your Mac. Previews may be visible on your Lock Screen.")
-                        if machines.several {
-                            Text("The Live Activity follows \(machines.current.host).")
-                        }
+                    }
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Shows which agents are working or need you on the Lock Screen and in the Dynamic Island. When the app is closed, updates usually show agent, folder and status. To include command and reply previews in direct pushes, run `styr push details on` on your Mac. Previews may be visible on your Lock Screen.")
+                    if machines.several {
+                        Text("The Live Activity follows \(machines.current.host).")
                     }
                 }
             }
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            #endif
         }
     }
 }
