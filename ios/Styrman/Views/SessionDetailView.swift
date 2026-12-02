@@ -156,6 +156,10 @@ struct SessionDetailView: View {
         }
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar { if let summary { toolbarItems(summary) } }
+        #if targetEnvironment(macCatalyst)
+        .navigationTitle(summary.map { $0.name ?? $0.repoName } ?? "")
+        .navigationSubtitle(summary.map(macSubtitle) ?? "")
+        #endif
         .overlay(alignment: .top) {
             if let error = connection.lastError {
                 Text(error)
@@ -369,8 +373,28 @@ struct SessionDetailView: View {
             }
     }
 
+    /// The Mac window's subtitle: "Claude · Working", with the folder when it has a name.
+    private func macSubtitle(_ s: SessionSummary) -> String {
+        var parts = [s.agent.displayName, Theme.label(for: s.status)]
+        if s.name != nil { parts.insert(s.repoName, at: 0) }
+        if let mode = s.mode.flatMap(PermissionMode.init), mode != .manual { parts.append(mode.short) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Where the ⋯ menu goes: the Mac's toolbar takes it as a primary action.
+    private static var menuPlacement: ToolbarItemPlacement {
+        #if targetEnvironment(macCatalyst)
+        .primaryAction
+        #else
+        .topBarTrailing
+        #endif
+    }
+
     @ToolbarContentBuilder
     private func toolbarItems(_ summary: SessionSummary) -> some ToolbarContent {
+            // The Mac's toolbar can't take a custom title that changes size (it
+            // crashes laying it out): there the window's title and subtitle say it.
+            #if !targetEnvironment(macCatalyst)
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
                     VStack(alignment: .center, spacing: 0) {
@@ -404,7 +428,8 @@ struct SessionDetailView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            #endif
+            ToolbarItem(placement: Self.menuPlacement) {
                 Menu {
                     if summary.status != .done, let mode = summary.mode.flatMap(PermissionMode.init) {
                         Picker(selection: Binding(get: { mode }, set: { connection.setMode(sessionId, to: $0) })) {

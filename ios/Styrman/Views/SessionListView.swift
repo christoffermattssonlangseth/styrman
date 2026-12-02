@@ -35,6 +35,9 @@ struct SessionListView: View {
         NavigationSplitView {
             sessions
                 .navigationSplitViewColumnWidth(min: 300, ideal: 360, max: 480)
+                // The list's buttons in a bar of their own: in the Mac's toolbar
+                // they crash its layout once a session is open beside them.
+                .safeAreaInset(edge: .bottom) { macBar }
         } detail: {
             NavigationStack(path: Binding(get: { Array(path.dropFirst()) },
                                           set: { path = Array(path.prefix(1)) + $0 })) {
@@ -87,7 +90,9 @@ struct SessionListView: View {
                 }
                 .renameSession($renaming)
                 .navigationTitle("Styrman")
+                #if !targetEnvironment(macCatalyst)
                 .toolbar { toolbar }
+                #endif
                 .sheet(isPresented: $showUsage) { UsageView() }
                 .sheet(isPresented: $showSettings) { SettingsView() }
                 .sheet(isPresented: $showAbout) { AboutView() }
@@ -192,6 +197,28 @@ struct SessionListView: View {
                 .disabled(!machines.all.contains { $0.state == .connected })
         }
     }
+
+    #if targetEnvironment(macCatalyst)
+    /// The Mac's buttons under the list (with ⌘N and ⌘,).
+    private var macBar: some View {
+        HStack(spacing: 4) {
+            Button { showNewSession = true } label: { Label("New session", systemImage: "plus") }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(!machines.all.contains { $0.state == .connected })
+            Spacer()
+            Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
+                .labelStyle(.iconOnly)
+            Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                .labelStyle(.iconOnly)
+                .keyboardShortcut(",", modifiers: .command)
+            Button { showAbout = true } label: { Label("About Styrman", systemImage: "info.circle") }
+                .labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(.bar)
+    }
+    #endif
 
     private var endingShown: Binding<Bool> {
         Binding(get: { ending != nil }, set: { if !$0 { ending = nil } })
