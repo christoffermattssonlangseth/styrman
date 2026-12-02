@@ -1195,6 +1195,10 @@ struct Composer: View {
     @State private var dictation = Dictation()
     /// What was in the box when dictation started; the transcript is added to it.
     @State private var beforeDictation = ""
+    /// Dictation's words go into the box: from starting it until the message is
+    /// sent. Recognition hands over its final words a moment after it stops; once
+    /// sent, they'd put the message back in the box.
+    @State private var takesTranscript = false
     @State private var attachments: [Attachment] = []
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var pickingFiles = false
@@ -1219,6 +1223,7 @@ struct Composer: View {
 
     /// Upload the attachments to the Mac, then send the message with their paths.
     private func send() {
+        takesTranscript = false
         dictation.stop()
         guard !attachments.isEmpty else {
             if connection.sendPrompt(session: sessionId, text: text) { text = "" }
@@ -1304,6 +1309,7 @@ struct Composer: View {
                     Button {
                         if !dictation.isListening {
                             beforeDictation = text.isEmpty || text.hasSuffix(" ") ? text : text + " "
+                            takesTranscript = true
                             focused = false
                         }
                         Task { await dictation.toggle() }
@@ -1359,7 +1365,7 @@ struct Composer: View {
         .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 6)
         .background(Theme.canvas)
         .onChange(of: dictation.transcript) { _, t in
-            if dictation.isListening || !t.isEmpty { text = beforeDictation + t }
+            if takesTranscript, dictation.isListening || !t.isEmpty { text = beforeDictation + t }
         }
         .onChange(of: dictation.state) { _, s in
             switch s {
