@@ -18,7 +18,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         original = request.content
         let info = request.content.userInfo
         guard let session = info["session"] as? String,
-              let creds = CredentialStore.load(),
+              !CredentialStore.loadAll().machines.isEmpty,
               let mutable = request.content.mutableCopy() as? UNMutableNotificationContent else {
             contentHandler(request.content)
             return
@@ -27,6 +27,10 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         let box = Box(service: self, content: mutable, unchanged: request.content)
         let req = info["request"] as? String
         Task.detached {
+            // Paired with several machines: the one that has this session.
+            guard let creds = await CredentialStore.machine(for: session) else {
+                return box.finish(with: nil, brief: nil, machine: nil)
+            }
             async let refresh: Void = Self.refreshWidget(creds)
             async let brief = try? QuickAnswer.brief(creds, session: session)
             let details: QuickAnswer.Details?
@@ -37,7 +41,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             }
             let b = await brief
             await refresh
-            box.finish(with: details, brief: b)
+            box.finish(with: details, brief: b, machine: creds.deviceId)
         }
     }
 
@@ -70,8 +74,13 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             self.unchanged = unchanged
         }
 
-        func finish(with d: QuickAnswer.Details?, brief b: QuickAnswer.Brief?) {
+        func finish(with d: QuickAnswer.Details?, brief b: QuickAnswer.Brief?, machine: String?) {
             var changed = false
+            // Which machine it came from, for the app (opening it, answering from here).
+            if let machine, CredentialStore.loadAll().machines.count > 1 {
+                content.userInfo["machine"] = machine
+                changed = true
+            }
             if let b {
                 content.title = "\(b.agent) · \(b.repo)"
                 if let asked = b.asked { content.subtitle = "“\(asked)”" }

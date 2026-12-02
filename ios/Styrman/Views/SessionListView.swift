@@ -389,19 +389,42 @@ private struct HomeBackground: View {
     }
 }
 
-/// The Mac and the connection, quietly, under the title.
+/// The Mac and the connection, quietly, under the title. A tap switches to another
+/// paired machine, or adds one.
 private struct SummaryHeader: View {
     @Environment(DaemonConnection.self) private var connection
+    @Environment(Machines.self) private var machines
 
     var body: some View {
-        HStack(spacing: 7) {
-            ConnectionDot()
-            Text(connection.host.isEmpty ? "Your Mac" : connection.host)
-                .font(.footnote.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+        Menu {
+            Section("Machines") {
+                ForEach(machines.all, id: \.credentials?.deviceId) { c in
+                    Button { machines.select(c) } label: {
+                        if c === connection {
+                            Label(Self.name(c), systemImage: "checkmark")
+                        } else {
+                            Text(Self.name(c))
+                        }
+                    }
+                }
+            }
+            Button("Add a machine…", systemImage: "plus") { machines.adding = true }
+        } label: {
+            HStack(spacing: 7) {
+                ConnectionDot()
+                Text(Self.name(connection))
+                    .font(.footnote.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Machine: \(Self.name(connection))")
+        .accessibilityHint("Switch to another machine, or add one")
     }
+
+    static func name(_ c: DaemonConnection) -> String { c.host.isEmpty ? "Your Mac" : c.host }
 }
 
 /// Green when connected; amber while (re)connecting; grey after a while offline.

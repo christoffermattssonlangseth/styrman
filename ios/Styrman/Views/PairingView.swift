@@ -3,6 +3,9 @@ import VisionKit
 
 /// First run: scan the QR code from `styr pair`, or type the address and code.
 struct PairingView: View {
+    /// Pairing one more machine (in a sheet, with a way back).
+    var adding = false
+    @Environment(\.dismiss) private var dismiss
     @State private var scanned: PairingLink?
     @State private var showManual = false
     @State private var scannerFailed = false
@@ -13,8 +16,10 @@ struct PairingView: View {
             VStack(spacing: 24) {
                 VStack(spacing: 12) {
                     WheelMark(size: 72)
-                    Text("Pair with your Mac").font(.title.bold())
-                    Text("On your Mac, run **styr pair** and point the camera at the QR code.")
+                    Text(adding ? "Add a machine" : "Pair with your Mac").font(.title.bold())
+                    Text(adding
+                         ? "On the other machine, run **styr pair** and point the camera at the QR code."
+                         : "On your Mac, run **styr pair** and point the camera at the QR code.")
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
                 }
@@ -41,6 +46,9 @@ struct PairingView: View {
             .padding(.horizontal, 24)
             .navigationTitle("Styrman")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if adding { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            }
             .sheet(item: $scanned, onDismiss: { scanAttempt += 1 }) { link in ConfirmPairingView(link: link) }
             .sheet(isPresented: $showManual) { ManualPairingView() }
         }
@@ -48,7 +56,7 @@ struct PairingView: View {
 }
 
 struct ConfirmPairingView: View {
-    @Environment(DaemonConnection.self) private var connection
+    @Environment(Machines.self) private var machines
     @Environment(\.dismiss) private var dismiss
     let link: PairingLink
     @State private var working = false
@@ -84,7 +92,7 @@ struct ConfirmPairingView: View {
         working = true
         defer { working = false }
         do {
-            try await connection.pair(with: link, deviceName: UIDevice.current.name)
+            try await machines.pair(with: link, deviceName: UIDevice.current.name)
             dismiss()
         } catch {
             self.error = error.localizedDescription

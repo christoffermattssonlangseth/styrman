@@ -98,7 +98,11 @@ final class DaemonConnection {
         case localNetwork
     }
 
-    init(credentials: Credentials? = CredentialStore.load()) {
+    /// The machines this one is among (pairing and forgetting go through them).
+    @ObservationIgnored weak var machines: Machines?
+
+    /// `nil` credentials: a connection about to be paired.
+    init(credentials: Credentials?) {
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 15
@@ -120,23 +124,34 @@ final class DaemonConnection {
         let unconfirmed: Bool
     }
 
-    private static let outboxKey = "outbox"
+    /// Each machine's outbox apart (session ids are unique, but one machine's
+    /// connection mustn't hold another's messages).
+    private var outboxKey: String? { credentials.map { "outbox-\($0.deviceId)" } }
+    /// Before several machines: the one Mac's outbox.
+    private static let oldOutboxKey = "outbox"
 
     /// Keep what hasn't reached the Mac yet (written offline, or not confirmed).
     func saveOutbox() {
+        guard let key = outboxKey else { return }
         let all = timelines.flatMap { sid, tl in
             tl.pending.filter { $0.outbox || $0.unconfirmed }
                 .map { Unsent(session: sid, id: $0.id, text: $0.text, unconfirmed: $0.unconfirmed) }
         }
         if all.isEmpty {
-            UserDefaults.standard.removeObject(forKey: Self.outboxKey)
+            UserDefaults.standard.removeObject(forKey: key)
         } else if let data = try? JSONEncoder().encode(all) {
-            UserDefaults.standard.set(data, forKey: Self.outboxKey)
+            UserDefaults.standard.set(data, forKey: key)
         }
     }
 
     private func restoreOutbox() {
-        guard let data = UserDefaults.standard.data(forKey: Self.outboxKey),
+        guard let key = outboxKey else { return }
+        let defaults = UserDefaults.standard
+        if defaults.data(forKey: key) == nil, let old = defaults.data(forKey: Self.oldOutboxKey) {
+            defaults.set(old, forKey: key)
+            defaults.removeObject(forKey: Self.oldOutboxKey)
+        }
+        guard let data = defaults.data(forKey: key),
               let all = try? JSONDecoder().decode([Unsent].self, from: data) else { return }
         for u in all { timeline(for: u.session).restore(id: u.id, text: u.text, unconfirmed: u.unconfirmed) }
     }
@@ -151,7 +166,7 @@ final class DaemonConnection {
 
     func pair(with link: PairingLink, deviceName: String) async throws {
         let creds = try await Pairing.pair(link, deviceName: deviceName)
-        try CredentialStore.save(creds)
+        try CredentialStore.change { $0.add(creds) }
         disconnect()
         credentials = creds
         host = creds.host
@@ -159,18 +174,24 @@ final class DaemonConnection {
         timelines = [:]
         usage = nil
         usageSupported = false
+        restoreOutbox()
+        machines?.adopt(self)
         connect()
     }
 
     func forget() {
         disconnect()
-        CredentialStore.delete()
+        if let creds = credentials {
+            try? CredentialStore.change { $0.remove(creds.deviceId) }
+            UserDefaults.standard.removeObject(forKey: "outbox-\(creds.deviceId)")
+        }
         credentials = nil
         sessions = []
         timelines = [:]
         usage = nil
         usageSupported = false
         state = .unpaired
+        machines?.drop(self)
     }
 
     // MARK: Connection lifecycle
@@ -301,7 +322,7 @@ final class DaemonConnection {
               creds.lanURLs != lan.urls || creds.lanCert != lan.cert else { return }
         creds.lanURLs = lan.urls
         creds.lanCert = lan.cert
-        try? CredentialStore.save(creds)
+        try? CredentialStore.change { $0.update(creds) }
         credentials = creds
     }
 

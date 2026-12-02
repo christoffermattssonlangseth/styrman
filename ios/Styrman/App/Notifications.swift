@@ -6,18 +6,19 @@ import UserNotifications
 
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
-    /// Set by StyrmanApp so callbacks can reach the connection.
-    var connection: DaemonConnection? {
+    /// Set by StyrmanApp so callbacks can reach the machines.
+    var machines: Machines? {
         didSet { openPendingSession() }
     }
-    /// A tapped notification's session, held until the connection exists: when a tap
-    /// launches the app, iOS often delivers it before the scene is active.
-    private var pendingSession: String?
+    /// A tapped notification's session (and machine, when known), held until the
+    /// machines exist: when a tap launches the app, iOS often delivers it before the
+    /// scene is active.
+    private var pendingSession: (id: String, machine: String?)?
 
     private func openPendingSession() {
-        guard let connection, let id = pendingSession else { return }
+        guard let machines, let p = pendingSession else { return }
         pendingSession = nil
-        connection.requestedSession = id
+        machines.open(session: p.id, machine: p.machine)
     }
 
     func application(_ application: UIApplication,
@@ -49,11 +50,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        connection?.pushToken = deviceToken.map { String(format: "%02x", $0) }.joined()
+        machines?.pushToken = deviceToken.map { String(format: "%02x", $0) }.joined()
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        connection?.lastError = "Notifications unavailable: \(error.localizedDescription)"
+        machines?.current.lastError = "Notifications unavailable: \(error.localizedDescription)"
     }
 
     /// Ask once (after pairing), then register with APNs on every launch.
@@ -81,19 +82,22 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let content = response.notification.request.content
         let info = content.userInfo
         let session = info["session"] as? String
+        let machine = info["machine"] as? String
         let action = response.actionIdentifier
         if action == "REPLY", let session,
            let text = (response as? UNTextInputNotificationResponse)?.userText
                .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
             do {
-                guard let creds = CredentialStore.load() else { throw QuickAnswer.Failure.status(0, "This phone isn't paired.") }
+                guard let creds = await CredentialStore.machine(for: session, named: machine) else {
+                    throw QuickAnswer.Failure.status(0, "None of the paired machines has this session.")
+                }
                 try await QuickAnswer.reply(creds, session: session, text: text)
             } catch {
                 // Your words aren't lost: they're in the notice, to copy.
                 let n = UNMutableNotificationContent()
                 n.title = content.title
                 n.body = "Couldn't send “\(text)”: \(error.localizedDescription) Tap to open the session."
-                n.userInfo = ["session": session]
+                n.userInfo = ["session": session, "machine": machine ?? ""]
                 n.threadIdentifier = content.threadIdentifier
                 try? await center.add(UNNotificationRequest(identifier: "reply-failed-\(UUID().uuidString)",
                                                             content: n, trigger: nil))
@@ -104,7 +108,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             // Answered from the notification: send it to the Mac without opening the app.
             guard let session, let request = info["request"] as? String,
                   let option = info[action == "ALLOW" ? "allow" : "deny"] as? String,
-                  let creds = CredentialStore.load() else { return }
+                  let creds = await CredentialStore.machine(for: session, named: machine) else { return }
             do {
                 try await QuickAnswer.answer(creds, session: session, request: request, option: option)
             } catch {
@@ -112,7 +116,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 let n = UNMutableNotificationContent()
                 n.title = content.title
                 n.body = "Couldn't answer from here: \(error.localizedDescription) Tap to open the session."
-                n.userInfo = ["session": session]
+                n.userInfo = ["session": session, "machine": machine ?? ""]
                 n.threadIdentifier = content.threadIdentifier
                 try? await center.add(UNNotificationRequest(identifier: "answer-failed-\(request)", content: n, trigger: nil))
             }
@@ -120,7 +124,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         guard let session else { return }
         await MainActor.run {
-            self.pendingSession = session
+            self.pendingSession = (session, machine?.isEmpty == false ? machine : nil)
             self.openPendingSession()
         }
     }

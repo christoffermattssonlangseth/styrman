@@ -26,6 +26,31 @@ struct Credentials: Codable, Equatable, Sendable {
     }
 }
 
+/// The machines this phone is paired with, and the one the app shows.
+struct Paired: Codable, Equatable, Sendable {
+    var machines: [Credentials] = []
+    /// The shown machine's `deviceId`.
+    var current: String?
+
+    var shown: Credentials? { machines.first { $0.deviceId == current } ?? machines.first }
+
+    /// Add a pairing (a Mac paired again replaces its old entry) and show it.
+    mutating func add(_ c: Credentials) {
+        machines.removeAll { $0.deviceId == c.deviceId || $0.wsURL == c.wsURL }
+        machines.append(c)
+        current = c.deviceId
+    }
+
+    mutating func update(_ c: Credentials) {
+        if let i = machines.firstIndex(where: { $0.deviceId == c.deviceId }) { machines[i] = c }
+    }
+
+    mutating func remove(_ deviceId: String) {
+        machines.removeAll { $0.deviceId == deviceId }
+        if current == deviceId { current = machines.first?.deviceId }
+    }
+}
+
 /// Device credentials in the Keychain (this device only, available after first unlock).
 /// Stored in the app's own keychain group, which the notification extension shares.
 enum CredentialStore {
@@ -35,9 +60,11 @@ enum CredentialStore {
     /// The app's bundle id, also from the extension (same value as before, so existing pairings stay).
     private static var service: String { info("StyrmanAppBundleID") ?? Bundle.main.bundleIdentifier ?? "styrman" }
     private static var group: String? { info("StyrmanKeychainGroup") }
-    private static let account = "daemon"
+    /// Before several machines: one Mac's credentials.
+    private static let single = "daemon"
+    private static let all = "daemons"
 
-    private static func base() -> [String: Any] {
+    private static func base(_ account: String) -> [String: Any] {
         var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -47,25 +74,59 @@ enum CredentialStore {
         return q
     }
 
-    static func load() -> Credentials? {
-        var q = base()
+    private static func read(_ account: String) -> Data? {
+        var q = base(account)
         q[kSecReturnData as String] = true
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return try? JSONDecoder().decode(Credentials.self, from: data)
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+        return out as? Data
     }
 
-    static func save(_ c: Credentials) throws {
-        delete()
-        var add = base()
+    /// Every paired machine (a phone paired before several machines has its one Mac).
+    static func loadAll() -> Paired {
+        if let data = read(all), let p = try? JSONDecoder().decode(Paired.self, from: data) { return p }
+        if let data = read(single), let c = try? JSONDecoder().decode(Credentials.self, from: data) {
+            return Paired(machines: [c], current: c.deviceId)
+        }
+        return Paired()
+    }
+
+    /// The machine the app shows.
+    static func load() -> Credentials? { loadAll().shown }
+
+    static func saveAll(_ p: Paired) throws {
+        SecItemDelete(base(all) as CFDictionary)
+        SecItemDelete(base(single) as CFDictionary)
+        guard !p.machines.isEmpty else { return }
+        var add = base(all)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        add[kSecValueData as String] = try JSONEncoder().encode(c)
+        add[kSecValueData as String] = try JSONEncoder().encode(p)
         let status = SecItemAdd(add as CFDictionary, nil)
         guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
 
-    static func delete() {
-        SecItemDelete(base() as CFDictionary)
+    static func change(_ edit: (inout Paired) -> Void) throws {
+        var p = loadAll()
+        edit(&p)
+        try saveAll(p)
+    }
+
+    /// Which machine a session is on: the one named (`deviceId`), the only one, or
+    /// the one that knows it (asked all at once).
+    static func machine(for session: String, named: String? = nil) async -> Credentials? {
+        let machines = loadAll().machines
+        if let named, let c = machines.first(where: { $0.deviceId == named }) { return c }
+        if machines.count <= 1 { return machines.first }
+        return await withTaskGroup(of: Credentials?.self) { group in
+            for c in machines {
+                group.addTask { (try? await QuickAnswer.brief(c, session: session)) != nil ? c : nil }
+            }
+            for await found in group where found != nil {
+                group.cancelAll()
+                return found
+            }
+            return nil
+        }
     }
 }
 
