@@ -53,21 +53,7 @@ struct SessionListView: View {
                 // they crash its layout once a session is open beside them.
                 .safeAreaInset(edge: .bottom) { macBar }
         } detail: {
-            NavigationStack(path: Binding(get: { Array(path.dropFirst()) },
-                                          set: { path = Array(path.prefix(1)) + $0 })) {
-                if let id = path.first {
-                    SessionDetailView(sessionId: id).environment(owner(id)).id(id)
-                        .navigationDestination(for: String.self) { id in
-                            SessionDetailView(sessionId: id).environment(owner(id))
-                        }
-                } else {
-                    ContentUnavailableView {
-                        Label { Text("No session open") } icon: { WheelMark(size: 48) }
-                    } description: {
-                        Text("Choose one on the left.")
-                    }
-                }
-            }
+            CatalystSessionDetail(navigation: sidebarNavigation)
         }
         #else
         NavigationStack(path: $path) {
@@ -167,7 +153,7 @@ struct SessionListView: View {
                 // One list in your order: nothing moves unless you move it.
                 let tops = order.ordered(all)
                 let topIds = Set(tops.map(\.id))
-                cards(tops + all.filter { !topIds.contains($0.id) })
+                cards(tops + all.filter { !topIds.contains($0.id) }, arranging: true)
             } else {
                 group("Working", working)
                 group("Needs attention", needsYou)
@@ -313,37 +299,33 @@ struct SessionListView: View {
     }
 
     /// Each session, with its helpers, as a card of its own.
+    /// `arranging`: your own order, where a session's top line can be dragged
+    /// up or down (its helpers go with it).
     @ViewBuilder
-    private func cards(_ items: [SessionSummary]) -> some View {
+    private func cards(_ items: [SessionSummary], arranging: Bool = false) -> some View {
         let lines = SessionLine.lines(items, open: openHelpers, shut: shutHelpers)
         ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
             let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
             let gap: CGFloat = first && i > 0 ? 8 : 0
-            switch line {
-            case .session(let s, let parent):
-                row(s, under: parent, helpers: SessionLine.helpers(of: s.id, in: items),
-                    first: first, last: last, gap: gap)
-            case .more(let parent, let hidden): moreRow(parent, hidden, last: last)
-            case .less(let parent): lessRow(parent, last: last)
-            }
-        }
-    }
-
-    /// In your own order, a session's card can be dragged onto another (it goes
-    /// above that one); helpers stay with their session.
-    @ViewBuilder
-    private func arrangeable(_ content: some View, _ s: SessionSummary, top: Bool) -> some View {
-        if order.mode == .fixed, top {
-            content
-                .draggable(s.id)
-                .dropDestination(for: String.self) { ids, _ in
-                    guard let id = ids.first, id != s.id else { return false }
-                    withAnimation(.snappy) { order.move(id, before: s.id) }
-                    return true
+            Group {
+                switch line {
+                case .session(let s, let parent):
+                    row(s, under: parent, helpers: SessionLine.helpers(of: s.id, in: items),
+                        first: first, last: last, gap: gap)
+                case .more(let parent, let hidden): moreRow(parent, hidden, last: last)
+                case .less(let parent): lessRow(parent, last: last)
                 }
-        } else {
-            content
+            }
+            .moveDisabled(!arranging || SessionLine.top(line) == nil)
         }
+        .onMove(perform: arranging ? { from, to in
+            guard let i = from.first, let id = SessionLine.top(lines[i]) else { return }
+            // Above the first session at or after where it was dropped; else last.
+            let below = lines[to...].lazy.compactMap(SessionLine.top).first { $0 != id }
+            withAnimation(.snappy) {
+                if let below { order.move(id, before: below) } else { order.moveToBottom(id) }
+            }
+        } : nil)
     }
 
     /// "6 more helpers": a session's older helpers, folded under its newest two.
@@ -412,7 +394,7 @@ struct SessionListView: View {
     /// One line a session, the section's rows sharing one rounded block.
     private func row(_ s: SessionSummary, under parent: SessionSummary?, helpers: Int,
                      first: Bool, last: Bool, gap: CGFloat) -> some View {
-        arrangeable(card(s, under: parent, helpers: helpers, first: first, last: last, gap: gap), s, top: parent == nil)
+        card(s, under: parent, helpers: helpers, first: first, last: last, gap: gap)
     }
 
     private func card(_ s: SessionSummary, under parent: SessionSummary?, helpers: Int,
@@ -492,6 +474,30 @@ private final class SidebarNavigation {
     }
 
     private(set) var selected: String?
+}
+
+/// Keep navigation changes in the detail column and the row highlight.
+private struct CatalystSessionDetail: View {
+    @Environment(Machines.self) private var machines
+    let navigation: SidebarNavigation
+
+    var body: some View {
+        NavigationStack(path: Binding(get: { Array(navigation.path.dropFirst()) },
+                                      set: { navigation.path = Array(navigation.path.prefix(1)) + $0 })) {
+            if let id = navigation.selected {
+                SessionDetailView(sessionId: id).environment(machines.connection(for: id)).id(id)
+                    .navigationDestination(for: String.self) { id in
+                        SessionDetailView(sessionId: id).environment(machines.connection(for: id))
+                    }
+            } else {
+                ContentUnavailableView {
+                    Label { Text("No session open") } icon: { WheelMark(size: 48) }
+                } description: {
+                    Text("Choose one on the left.")
+                }
+            }
+        }
+    }
 }
 
 private struct SidebarSelectionHighlight: View {
@@ -670,6 +676,11 @@ enum SessionLine: Identifiable, Equatable {
     case more(parent: String, hidden: Int)
     /// Under a session's unfolded helpers: fold them again.
     case less(parent: String)
+
+    /// The session a line starts, if it's a session's top line (not a helper's).
+    static func top(_ line: SessionLine) -> String? {
+        if case .session(let s, nil) = line { s.id } else { nil }
+    }
 
     var id: String {
         switch self {

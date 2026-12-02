@@ -1470,6 +1470,13 @@ struct Composer: View {
             }
         }
         .onDisappear { dictation?.stop() }
+        #if targetEnvironment(macCatalyst)
+        // The Mac: a session you switch to is ready to type into.
+        .task {
+            try? await Task.sleep(for: .milliseconds(50))
+            if status != .done { focused = true }
+        }
+        #endif
         .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, maxSelectionCount: 5, matching: .images)
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
