@@ -1854,6 +1854,7 @@ pub fn run(
             detector,
             codex: agent == Some(styr_core::ids::AgentKind::Codex),
             agy: agent == Some(styr_core::ids::AgentKind::Antigravity),
+            agy_typed: Arc::new(AtomicBool::new(false)),
         };
         let launch_id = launch_id.to_owned();
         std::thread::spawn(move || inject_loop(agent, &launch_id, &ctx, mode_reader));
@@ -1980,55 +1981,67 @@ pub fn agy_ready(screen: &str) -> bool {
             .any(|l| l.contains("? for shortcuts"))
 }
 
-/// Where agy stands with a message typed into it: sent (a `> ` line above its input
-/// box starts with it), still in the box (Enter didn't land), or lost (typed while agy
-/// was starting over: it shows neither, and is idle at its input box).
+/// What became of the first message typed into a freshly started agy. Only `Lost`
+/// leads to typing it again, so it's strict: agy's banner still on screen with
+/// nothing under it but its notices, its input box just as it was before typing
+/// (`box_before`), and agy idle at it. Anything else (it scrolled, it's replying,
+/// the terminal is narrow) is never taken for lost.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AgyTook {
-    Sent,
+    /// Still in the input box: Enter didn't land.
     InBox,
+    /// Typed while agy was starting over: gone without a trace.
     Lost,
-    /// Can't tell (busy, a dialog, or the screen doesn't say): leave it.
-    Unsure,
+    /// Taken, or can't tell: leave it.
+    Other,
 }
 
-pub fn agy_took(screen: &str, text: &str) -> AgyTook {
+pub fn agy_took(screen: &str, text: &str, box_before: &str) -> AgyTook {
     let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-    // What a `> ` line would start with: the start of the message's first line.
-    let first = words(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
-    let head: String = first.chars().take(40).collect();
-    if head.is_empty() {
-        return AgyTook::Unsure;
-    }
-    let quoted: Vec<(usize, String)> = screen
-        .lines()
-        .enumerate()
-        .filter_map(|(i, l)| l.trim_start().strip_prefix("> ").map(|r| (i, words(r))))
-        .collect();
-    // The input box is the last `> ` line.
-    let Some((box_line, in_box)) = quoted.last() else {
-        return AgyTook::Unsure;
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(box_at) = lines.iter().rposition(|l| l.trim_start().starts_with("> ")) else {
+        return AgyTook::Other;
     };
-    if quoted[..quoted.len() - 1]
+    let in_box = lines[box_at].trim();
+    if in_box != box_before.trim() {
+        // The box shows the start of the message (as much as fits its width).
+        let first = words(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
+        let shown = words(in_box.trim_start_matches('>'));
+        let n = shown.chars().count().min(first.chars().count()).min(30);
+        let same = n >= 6 && shown.chars().take(n).eq(first.chars().take(n));
+        return if same { AgyTook::InBox } else { AgyTook::Other };
+    }
+    // A slash command may leave nothing on screen even when it ran.
+    if text.trim_start().starts_with('/') || !agy_ready(screen) {
+        return AgyTook::Other;
+    }
+    let Some(banner) = lines[..box_at]
         .iter()
-        .any(|(_, r)| r.starts_with(&head))
-    {
-        return AgyTook::Sent;
-    }
-    if in_box.starts_with(&head) {
-        return AgyTook::InBox;
-    }
-    let below_box = screen
+        .position(|l| l.contains("Antigravity CLI"))
+    else {
+        return AgyTook::Other;
+    };
+    // Past the banner's own lines (art, account, model, folder): only blanks, its
+    // notices (`┃ …`) and the rule over the box.
+    let after = lines[banner..box_at]
+        .iter()
+        .skip_while(|l| !l.trim().is_empty());
+    let empty = after.clone().all(|l| {
+        let t = l.trim();
+        t.is_empty() || t.starts_with('┃') || t.chars().all(|c| c == '─')
+    });
+    if empty { AgyTook::Lost } else { AgyTook::Other }
+}
+
+/// The input box line on agy's screen (its last `> ` line), as it is now.
+fn agy_box(screen: &str) -> String {
+    screen
         .lines()
-        .skip(box_line + 1)
-        .take(4)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if agy_ready(screen) && below_box.contains("? for shortcuts") {
-        AgyTook::Lost
-    } else {
-        AgyTook::Unsure
-    }
+        .rev()
+        .find(|l| l.trim_start().starts_with("> "))
+        .unwrap_or("")
+        .trim()
+        .to_owned()
 }
 
 /// Whether the agent's input box shows text: `Some(true)` if it does, `Some(false)`
@@ -2139,6 +2152,8 @@ struct Ctx<W> {
     detector: Option<PromptDetector>,
     codex: bool,
     agy: bool,
+    /// A phone prompt has been typed into this agy (the first one is checked).
+    agy_typed: Arc<AtomicBool>,
 }
 
 impl<W> Clone for Ctx<W> {
@@ -2153,6 +2168,7 @@ impl<W> Clone for Ctx<W> {
             detector: self.detector,
             codex: self.codex,
             agy: self.agy,
+            agy_typed: self.agy_typed.clone(),
         }
     }
 }
@@ -2195,46 +2211,44 @@ impl<W: Write> Ctx<W> {
     ///
     /// The check and the typing happen with the keyboard held off, through to Enter.
     fn type_prompt(&self, text: &str) {
-        // agy can drop a message typed while it starts over: once, type it again.
-        for attempt in 0..2 {
-            if !self.type_prompt_once(text) || !self.agy {
-                return;
-            }
-            if attempt > 0 || self.await_agy(text) != AgyTook::Lost {
-                return;
-            }
+        // The first message into a fresh agy can be dropped while it starts over:
+        // then it's typed once more. Later ones go as they are.
+        let first = self.agy && !self.agy_typed.swap(true, Ordering::Relaxed);
+        let Some(box_before) = self.type_prompt_once(text, first) else {
+            return;
+        };
+        if first && self.await_agy(text, &box_before) == AgyTook::Lost {
+            self.type_prompt_once(text, true);
         }
     }
 
-    /// After typing into agy: what became of it. A message left in the box gets its
-    /// Enter again (unless you've typed since).
-    fn await_agy(&self, text: &str) -> AgyTook {
+    /// After typing the first message into agy: what became of it. One left in the
+    /// box gets its Enter again, unless you've typed since.
+    fn await_agy(&self, text: &str, box_before: &str) -> AgyTook {
         let until = std::time::Instant::now() + AGY_CONFIRM;
-        let mut last = AgyTook::Unsure;
+        let mut last = AgyTook::Other;
         while !self.done() && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(300));
-            last = agy_took(&self.contents(), text);
-            if last == AgyTook::Sent {
-                return last;
-            }
+            last = agy_took(&self.contents(), text, box_before);
         }
         if last == AgyTook::InBox {
             let mut w = lock(&self.w);
-            if self.menu(&self.contents()).is_none() {
+            if self.menu(&self.contents()).is_none() && !lock(&self.line).dirty() {
                 Self::write(&mut w, &keystrokes(text).1);
             }
         }
         last
     }
 
-    /// Type it once it's safe. False if the wrapper ended first.
-    fn type_prompt_once(&self, text: &str) -> bool {
+    /// Type it once it's safe; `settle`: wait until agy has shown its box a while.
+    /// Returns agy's input box as it was just before (None if the wrapper ended).
+    fn type_prompt_once(&self, text: &str, settle: bool) -> Option<String> {
         let since = std::time::Instant::now();
         let mut agy_since: Option<std::time::Instant> = None;
         let mut dumped = false;
         loop {
             if self.done() {
-                return false;
+                return None;
             }
             {
                 let mut w = lock(&self.w);
@@ -2253,7 +2267,9 @@ impl<W: Write> Ctx<W> {
                     codex_ready(&contents)
                 } else if self.agy {
                     let now = std::time::Instant::now();
-                    if agy_ready(&contents) {
+                    if !settle {
+                        agy_ready(&contents)
+                    } else if agy_ready(&contents) {
                         now - *agy_since.get_or_insert(now) >= AGY_SETTLE
                     } else {
                         agy_since = None;
@@ -2264,17 +2280,18 @@ impl<W: Write> Ctx<W> {
                 };
                 let waited = since.elapsed();
                 if !typing && !menu_open && (ready || waited > CODEX_READY_WAIT) {
+                    let box_before = agy_box(&contents);
                     let (body, enter) = keystrokes(text);
                     Self::write(&mut w, &body);
                     std::thread::sleep(Duration::from_millis(150));
                     // A menu that opened just now would take the Enter as its answer.
                     if self.menu(&self.contents()).is_none() {
                         Self::write(&mut w, &enter);
-                        return true;
+                        return Some(box_before);
                     }
                     drop(w);
                     self.enter_after_menu(&enter);
-                    return true;
+                    return Some(box_before);
                 }
                 if self.codex && !dumped && waited > Duration::from_secs(5) && !typing {
                     dumped = true;
@@ -3184,31 +3201,43 @@ mod tests {
     }
 
     /// agy (Dec 2026): a message typed while it started over showed above its banner
-    /// and never reached it; one it took shows as a `> ` line above the box.
+    /// and never reached it. Only that is "lost"; nothing else may look like it, or
+    /// the message would be typed twice.
     #[test]
     fn whether_agy_took_a_typed_message() {
         let msg = "Message from Claude (styrman), sent through Styrman:\n\nWe're brainstorming new features";
         let rule = "─".repeat(60);
-        let box_ = format!(
-            "{rule}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n{rule}\n? for shortcuts      auto · Gemini 4 Neon · medium\n"
+        let empty_box = "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+        let banner = "      ▄▀▀▄        Antigravity CLI 1.5.21\n     ▀▀▀▀▀▀       me@example.com\n   ▄▀▀    ▀▀▄     ~/work/styrman\n";
+        let notice = " ┃ Gemini 4 Carbon now available!\n ┃ esc to dismiss\n";
+        let foot = format!(
+            "{rule}\n{empty_box}\n{rule}\n? for shortcuts      auto · Gemini 4 Neon · medium\n"
         );
+        let took = |screen: &str| agy_took(screen, msg, empty_box);
+
         let lost = format!(
-            "% agy\n^[[200~Message from Claude (styrman), sent through Styrman:\n\n      ▄▀▀▄   Antigravity CLI\n\n{box_}"
+            "% agy\n^[[200~Message from Claude (styrman), sent through Styrman:\n{banner}\n\n{notice}{foot}"
         );
-        assert_eq!(agy_took(&lost, msg), AgyTook::Lost);
+        assert_eq!(took(&lost), AgyTook::Lost);
+        // Sent: the conversation under the banner.
         let sent = format!(
-            "      ▄▀▀▄   Antigravity CLI\n{rule}\n> Message from Claude (styrman), sent through Styrman:\n  \n  We're brainstorming\n\n  Thinking…\n{box_}"
+            "{banner}\n{rule}\n> Message from Claude (styrman), sent through Styrman:\n  We're\n\n  Thinking…\n{foot}"
         );
-        assert_eq!(agy_took(&sent, msg), AgyTook::Sent);
-        let in_box = format!(
-            "{rule}\n> Message from Claude (styrman), sent through Styrman: We're\n{rule}\n? for shortcuts\n"
+        assert_eq!(took(&sent), AgyTook::Other);
+        // Sent, the banner scrolled away (long message, short pane): not lost either.
+        let scrolled = format!("  features in a narrow pane\n  more of it\n{foot}");
+        assert_eq!(took(&scrolled), AgyTook::Other);
+        // Still in the box, even cut short by a narrow terminal.
+        let narrow = format!(
+            "{banner}\n{rule}\n> Message from Claude (styrman), se\n{rule}\n? for shortcuts\n"
         );
-        assert_eq!(agy_took(&in_box, msg), AgyTook::InBox);
-        // Working, the box not showing yet: not lost, so never typed twice.
-        assert_eq!(
-            agy_took("      ▄▀▀▄   Antigravity CLI\n  Thinking…\n", msg),
-            AgyTook::Unsure
-        );
+        assert_eq!(took(&narrow), AgyTook::InBox);
+        // A paste chip in the box: changed, not ours to judge.
+        let chip =
+            format!("{banner}\n{rule}\n> [Pasted text #1 +4 lines]\n{rule}\n? for shortcuts\n");
+        assert_eq!(took(&chip), AgyTook::Other);
+        // A slash command may leave nothing behind: never typed again.
+        assert_eq!(agy_took(&lost, "/clear", empty_box), AgyTook::Other);
     }
 
     #[test]
@@ -3526,6 +3555,7 @@ mod wrapper_tests {
             detector: Some(detect_codex_prompt),
             codex: true,
             agy: false,
+            agy_typed: Arc::new(AtomicBool::new(false)),
         }
     }
 
