@@ -28,7 +28,51 @@ struct SessionListView: View {
     private var erring: DaemonConnection? { machines.all.first { $0.lastError != nil } }
 
     var body: some View {
+        #if targetEnvironment(macCatalyst)
+        // The Mac: sessions on the left, the open one on the right. `path` is the
+        // same as on the phone: its first id is the open session, the rest are
+        // opened on top of it (a helper's chat).
+        NavigationSplitView {
+            sessions
+                .navigationSplitViewColumnWidth(min: 300, ideal: 360, max: 480)
+        } detail: {
+            NavigationStack(path: Binding(get: { Array(path.dropFirst()) },
+                                          set: { path = Array(path.prefix(1)) + $0 })) {
+                if let id = path.first {
+                    SessionDetailView(sessionId: id).environment(owner(id)).id(id)
+                        .navigationDestination(for: String.self) { id in
+                            SessionDetailView(sessionId: id).environment(owner(id))
+                        }
+                } else {
+                    ContentUnavailableView {
+                        Label { Text("No session open") } icon: { WheelMark(size: 48) }
+                    } description: {
+                        Text("Choose one on the left.")
+                    }
+                }
+            }
+        }
+        #else
         NavigationStack(path: $path) {
+            sessions
+                // Each session talks to its own machine.
+                .navigationDestination(for: String.self) { id in
+                    SessionDetailView(sessionId: id).environment(owner(id))
+                }
+        }
+        #endif
+    }
+
+    /// Opening a session from the list: on its own on the Mac, on top on the phone.
+    private func show(_ id: String) {
+        #if targetEnvironment(macCatalyst)
+        path = [id]
+        #else
+        path.append(id)
+        #endif
+    }
+
+    private var sessions: some View {
             list
                 .confirmationDialog("End this session?", isPresented: endingShown, titleVisibility: .visible,
                                     presenting: ending) { s in
@@ -44,10 +88,6 @@ struct SessionListView: View {
                 .renameSession($renaming)
                 .navigationTitle("Styrman")
                 .toolbar { toolbar }
-                // Each session talks to its own machine.
-                .navigationDestination(for: String.self) { id in
-                    SessionDetailView(sessionId: id).environment(owner(id))
-                }
                 .sheet(isPresented: $showUsage) { UsageView() }
                 .sheet(isPresented: $showSettings) { SettingsView() }
                 .sheet(isPresented: $showAbout) { AboutView() }
@@ -85,7 +125,6 @@ struct SessionListView: View {
                     }
                 }
                 #endif
-        }
     }
 
     // Kept apart from `body`: in one expression it's too much for the type checker.
@@ -286,13 +325,22 @@ struct SessionListView: View {
         return VStack(alignment: .leading, spacing: 0) {
             if !first { Divider().padding(.leading, 62) }
             HStack(spacing: 0) {
-                Button { path.append(s.id) } label: {
+                Button { show(s.id) } label: {
                     // The repo shows unless the parent right above already says it.
                     SessionCard(session: s, helping: parent != nil, machine: machines.machineName(of: s.id))
                 }
                 .buttonStyle(RowPressStyle())
                 .accessibilityHint(asker.map { "Helping \($0.agent.displayName) in \($0.repoName)" } ?? "")
                 if helpers > 0 { helperToggle(s.id, count: helpers) }
+            }
+            .background {
+                // The Mac's open session, marked in the list beside it.
+                #if targetEnvironment(macCatalyst)
+                if path.first == s.id {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent.opacity(0.12))
+                        .padding(.horizontal, 4)
+                }
+                #endif
             }
             if s.status == .needsApproval, timeline.isLive,
                let permission = timeline.openPermissions.last {

@@ -2,7 +2,9 @@
 // to keep it current (and start one) while the app is closed. Also keeps the
 // home-screen widget's snapshot fresh.
 
+#if !targetEnvironment(macCatalyst)
 import ActivityKit
+#endif
 import Foundation
 import WidgetKit
 
@@ -34,6 +36,7 @@ final class LiveActivities {
     private var startToken: Data?
 
     private init() {
+        #if !targetEnvironment(macCatalyst)
         // Push-to-start: lets styrd start the activity while the app is closed.
         Task { [weak self] in
             for await data in Activity<StyrmanActivityAttributes>.pushToStartTokenUpdates {
@@ -55,6 +58,7 @@ final class LiveActivities {
                 }
             }
         }
+        #endif
     }
 
     /// A finished agent waiting this long for your next message leaves the activity
@@ -106,6 +110,7 @@ final class LiveActivities {
             WidgetSnapshot(state: state, updated: .now, host: host).save()
             WidgetCenter.shared.reloadAllTimelines()
         }
+        #if !targetEnvironment(macCatalyst)
         guard enabled, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         #if DEBUG
         // Screenshots (simulator): starting one asks for notifications over the app.
@@ -125,6 +130,7 @@ final class LiveActivities {
                                                  pushType: .token) {
             observe(a)
         }
+        #endif
     }
 
     private func endAll() async {
@@ -133,11 +139,14 @@ final class LiveActivities {
     }
 
     nonisolated private static func endEverything() async {
+        #if !targetEnvironment(macCatalyst)
         for a in Activity<StyrmanActivityAttributes>.activities {
             await a.end(nil, dismissalPolicy: .immediate)
         }
+        #endif
     }
 
+    #if !targetEnvironment(macCatalyst)
     private func observe(_ activity: Activity<StyrmanActivityAttributes>) {
         guard !observing.contains(activity.id) else { return }
         observing.insert(activity.id)
@@ -147,6 +156,7 @@ final class LiveActivities {
             }
         }
     }
+    #endif
 
     private func register(kind: String, _ data: Data?) {
         connection?.registerActivityToken(kind: kind, token: data.map { $0.map { String(format: "%02x", $0) }.joined() })

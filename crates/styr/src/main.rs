@@ -778,18 +778,35 @@ pub(crate) fn pair(url_override: Option<String>, json: bool) -> Result<()> {
         .light_color(qrcode::render::unicode::Dense1x2::Dark)
         .quiet_zone(true)
         .build();
-    println!("\nScan with the iPhone camera to pair Styrman with {host}:\n");
-    println!("{art}");
-    println!("Or enter manually in the app:");
-    println!("  address  {url}");
-    println!("  code     {}-{}", &code[..5], &code[5..]);
-    println!("\nThe code works once and expires in 5 minutes.");
+    print!("{}", format_pair_output(&host, &url, &code, &link, &art));
+    Ok(())
+}
+
+fn format_pair_output(host: &str, url: &str, code: &str, link: &str, art: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\nScan with the iPhone camera to pair Styrman with {host}:\n"
+    );
+    let _ = writeln!(out, "{art}");
+    let _ = writeln!(out, "Or enter manually in the app:");
+    let _ = writeln!(out, "  address  {url}");
+    let _ = writeln!(out, "  code     {}-{}", &code[..5], &code[5..]);
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  On this Mac: open the link below (or Cmd-click it) to pair the Styrman app here:"
+    );
+    let _ = writeln!(out, "  {link}");
+    let _ = writeln!(out, "\nThe code works once and expires in 5 minutes.");
     if url.contains("127.0.0.1") {
-        println!(
+        let _ = writeln!(
+            out,
             "Note: Tailscale was not detected, so this address only works on this Mac (e.g. the iOS Simulator)."
         );
     }
-    Ok(())
+    out
 }
 
 fn push(action: PushCmd) -> Result<()> {
@@ -912,4 +929,34 @@ fn push(action: PushCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_output_includes_mac_link_under_manual_details() {
+        let url = "ws://mac.tail.ts.net:4719/v1/ws";
+        let code = "ABCDE12345";
+        let host = "my-mac";
+        let link = styr_core::phone::pair_link(url, code, host);
+        let out = format_pair_output(host, url, code, &link, "[QR]");
+
+        let expected_section = format!(
+            "Or enter manually in the app:\n\
+             \x20\x20address  {url}\n\
+             \x20\x20code     ABCDE-12345\n\
+             \n\
+             \x20\x20On this Mac: open the link below (or Cmd-click it) to pair the Styrman app here:\n\
+             \x20\x20{link}\n\
+             \n\
+             The code works once and expires in 5 minutes.\n"
+        );
+        assert!(out.contains(&expected_section), "got:\n{out}");
+        assert!(!out.contains("Tailscale was not detected"));
+
+        let local = format_pair_output(host, "ws://127.0.0.1:4719/v1/ws", code, &link, "[QR]");
+        assert!(local.contains("Tailscale was not detected"));
+    }
 }

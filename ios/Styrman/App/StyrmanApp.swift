@@ -77,7 +77,7 @@ struct RootView: View {
         .task {
             if let s = ProcessInfo.processInfo.environment["STYR_AUTOPAIR"], let url = URL(string: s),
                let link = PairingLink(url: url), !machines.all.contains(where: { $0.credentials?.wsURL == link.wsURL }) {
-                try? await machines.pair(with: link, deviceName: "Simulator")
+                try? await machines.pair(with: link, deviceName: Pairing.deviceName)
             }
         }
         #endif

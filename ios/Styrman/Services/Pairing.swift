@@ -60,6 +60,17 @@ enum PairingError: LocalizedError {
 }
 
 enum Pairing {
+    /// What the Mac lists this device as (`styr devices`).
+    @MainActor static var deviceName: String {
+        #if targetEnvironment(macCatalyst)
+        // UIDevice names a Mac "iPad"; its own name says which Mac.
+        let host = ProcessInfo.processInfo.hostName
+        return host.components(separatedBy: ".").first.flatMap { $0.isEmpty ? nil : $0 } ?? "Mac"
+        #else
+        UIDevice.current.name
+        #endif
+    }
+
     static func pair(_ link: PairingLink, deviceName: String) async throws -> Credentials {
         var req = URLRequest(url: link.httpBase.appending(path: "v1/pair"))
         req.httpMethod = "POST"

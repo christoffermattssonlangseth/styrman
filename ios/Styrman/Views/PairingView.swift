@@ -11,15 +11,22 @@ struct PairingView: View {
     @State private var scannerFailed = false
     @State private var scanAttempt = 0
 
+    private var intro: LocalizedStringKey {
+        #if targetEnvironment(macCatalyst)
+        "Steer the agents on your Macs from here, like from your iPhone."
+        #else
+        adding ? "On the other machine, run **styr pair** and point the camera at the QR code."
+               : "On your Mac, run **styr pair** and point the camera at the QR code."
+        #endif
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 24) {
                 VStack(spacing: 12) {
                     WheelMark(size: 72)
                     Text(adding ? "Add a machine" : "Pair with your Mac").font(.title.bold())
-                    Text(adding
-                         ? "On the other machine, run **styr pair** and point the camera at the QR code."
-                         : "On your Mac, run **styr pair** and point the camera at the QR code.")
+                    Text(intro)
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
                 }
@@ -32,11 +39,20 @@ struct PairingView: View {
                         .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.quaternary))
                         .frame(maxHeight: 360)
                 } else {
+                    #if targetEnvironment(macCatalyst)
+                    // No camera to scan with: `styr pair` prints a link that opens here.
+                    ContentUnavailableView(
+                        "Open the pairing link",
+                        systemImage: "link",
+                        description: Text("In Terminal, run **styr pair** on the machine and open the link it prints, or enter the address and code."))
+                        .frame(maxHeight: 260)
+                    #else
                     ContentUnavailableView(
                         "Camera unavailable",
                         systemImage: "qrcode.viewfinder",
                         description: Text("Scan the code with the Camera app, or enter it by hand."))
                         .frame(maxHeight: 260)
+                    #endif
                 }
 
                 Button("Enter address and code") { showManual = true }
@@ -92,7 +108,7 @@ struct ConfirmPairingView: View {
         working = true
         defer { working = false }
         do {
-            try await machines.pair(with: link, deviceName: UIDevice.current.name)
+            try await machines.pair(with: link, deviceName: Pairing.deviceName)
             dismiss()
         } catch {
             self.error = error.localizedDescription
@@ -135,6 +151,15 @@ struct ManualPairingView: View {
     }
 }
 
+#if targetEnvironment(macCatalyst)
+/// The Mac has no camera scanner: pair by address and code (or the link).
+struct QRScanner: View {
+    let onLink: (PairingLink) -> Void
+    let onFailure: () -> Void
+    static var isAvailable: Bool { false }
+    var body: some View { EmptyView() }
+}
+#else
 /// VisionKit QR scanner that reports the first valid pairing link.
 struct QRScanner: UIViewControllerRepresentable {
     let onLink: (PairingLink) -> Void
@@ -178,3 +203,4 @@ struct QRScanner: UIViewControllerRepresentable {
         }
     }
 }
+#endif

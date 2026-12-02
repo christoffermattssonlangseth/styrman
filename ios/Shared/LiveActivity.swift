@@ -1,11 +1,13 @@
 // Shared by the app and the widget extension: the Live Activity's model (must match
 // styrd's `live::LiveState`), the home-screen widget's snapshot, and agent styling.
 
+#if !targetEnvironment(macCatalyst)
 import ActivityKit
+#endif
 import Foundation
 import SwiftUI
 
-struct StyrmanActivityAttributes: ActivityAttributes {
+struct StyrmanActivityAttributes {
     struct Row: Codable, Hashable, Sendable {
         var agent: String
         var repo: String
@@ -30,6 +32,11 @@ struct StyrmanActivityAttributes: ActivityAttributes {
         static let idle = ContentState(working: 0, needs: 0, rows: [])
     }
 }
+
+// Live Activities are the phone's (the Mac app has none).
+#if !targetEnvironment(macCatalyst)
+extension StyrmanActivityAttributes: ActivityAttributes {}
+#endif
 
 typealias LiveState = StyrmanActivityAttributes.ContentState
 typealias LiveRow = StyrmanActivityAttributes.Row
