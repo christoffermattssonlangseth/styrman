@@ -3,8 +3,9 @@ import SwiftUI
 /// Start a new session on the Mac: pick an agent and a folder in your home directory.
 /// It opens in a new cmux tab, already shared with this phone.
 struct NewSessionView: View {
-    @Environment(DaemonConnection.self) private var connection
+    @Environment(Machines.self) private var machines
     @Environment(\.dismiss) private var dismiss
+    @State private var machine: DaemonConnection?
     @State private var agent: AgentKind?
     @State private var folder: String?
     @State private var firstMessage = ""
@@ -15,10 +16,36 @@ struct NewSessionView: View {
     /// Select the folder that the next listing is about (just created).
     @State private var selectNext = false
 
+    private var connection: DaemonConnection { machine ?? machines.current }
+
+    private var machineSelection: Binding<ObjectIdentifier> {
+        Binding(
+            get: { ObjectIdentifier(connection) },
+            set: { id in
+                if let picked = machines.all.first(where: { ObjectIdentifier($0) == id }) {
+                    selectMachine(picked)
+                }
+            }
+        )
+    }
+
     var body: some View {
         let listing = connection.folders
         NavigationStack {
             Form {
+                if machines.several {
+                    Section("Machine") {
+                        if machines.all.count > 3 {
+                            Picker("Machine", selection: machineSelection) { machinePickerOptions }
+                                .pickerStyle(.menu)
+                        } else {
+                            Picker("Machine", selection: machineSelection) { machinePickerOptions }
+                                .pickerStyle(.segmented)
+                                .listRowBackground(Color.clear)
+                        }
+                    }
+                }
+
                 Section("Agent") {
                     if let agents = listing?.agents, !agents.isEmpty {
                         Picker("Agent", selection: $agent) {
@@ -110,7 +137,7 @@ struct NewSessionView: View {
                     TextField("First message (optional)", text: $firstMessage, axis: .vertical)
                         .lineLimit(1...5)
                 } footer: {
-                    Text("Opens a new terminal on your Mac (a cmux tab, or tmux or a Terminal window without cmux) running \(agent?.displayName ?? "the agent") in this folder, shared with this phone. Approvals work as usual.")
+                    Text("Opens a new terminal on \(machines.several ? connection.host : "your Mac") (a cmux tab, or tmux or a Terminal window without cmux) running \(agent?.displayName ?? "the agent") in this folder, shared with this phone. Approvals work as usual.")
                 }
             }
             .navigationTitle("New session")
@@ -128,6 +155,10 @@ struct NewSessionView: View {
                 }
             }
             .onAppear { connection.listFolders(nil) }
+            // A machine still connecting drops the request: ask again once it's there.
+            .onChange(of: connection.state) { _, state in
+                if state == .connected, connection.folders == nil { connection.listFolders(browsing) }
+            }
             .onChange(of: listing?.path) { _, path in
                 showFiles = false
                 if selectNext, let path { folder = path; selectNext = false }
@@ -149,6 +180,26 @@ struct NewSessionView: View {
                 if agent == nil { agent = agents?.first }
             }
         }
+    }
+
+    @ViewBuilder
+    private var machinePickerOptions: some View {
+        ForEach(machines.all.indices, id: \.self) { i in
+            let m = machines.all[i]
+            Text(m.host).tag(ObjectIdentifier(m))
+        }
+    }
+
+    private func selectMachine(_ picked: DaemonConnection) {
+        guard picked !== connection else { return }
+        machine = picked
+        machines.select(picked)
+        folder = nil
+        agent = picked.folders?.agents.first
+        browsing = nil
+        showFiles = false
+        selectNext = false
+        connection.listFolders(nil)
     }
 
     private func open(_ path: String) {

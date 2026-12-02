@@ -1,6 +1,6 @@
 // The machines this phone is paired with (your Mac, a remote one…): one connection
-// each, and the one the app shows. Only the shown one stays connected; the others
-// push their notifications, and tapping one shows its machine.
+// each, all of them live while the app is open. The list shows every machine's
+// sessions together, and each session talks to its own machine.
 
 import Foundation
 import Observation
@@ -10,13 +10,21 @@ import Observation
 final class Machines {
     /// Paired machines, in the order they were paired.
     private(set) var all: [DaemonConnection]
-    /// The machine shown: one of `all`, or a connection about to be paired when
-    /// there are none.
+    /// The machine things without one of their own go to (new sessions start here
+    /// first, usage, the Live Activity): the last one chosen. Before any pairing, a
+    /// connection about to be paired.
     private(set) var current: DaemonConnection
     /// "Add a machine" is open (the pairing screen, in a sheet).
     var adding = false
-    /// Whether the app is in front (only then is the shown machine connected).
-    @ObservationIgnored var active = false
+    /// A session to open on top of everything (a notification, a link, one just started).
+    var requestedSession: String?
+    /// A session to open on top of the one shown (a helper's chat).
+    var pushedSession: String?
+    /// Whether the app is in front (only then are the machines connected).
+    @ObservationIgnored private var active = false
+    /// Sessions whose machine is known before its list arrives (opened from a
+    /// notification as the app starts).
+    @ObservationIgnored private var owners: [String: DaemonConnection] = [:]
 
     /// APNs token (hex): every machine gets it, so each can notify.
     @ObservationIgnored var pushToken: String? {
@@ -33,14 +41,28 @@ final class Machines {
     }
 
     var paired: Bool { current.credentials != nil }
+    /// More than one machine: sessions say which they're on.
+    var several: Bool { all.count > 1 }
 
-    /// Show another machine.
+    /// Every machine's sessions.
+    var sessions: [SessionSummary] { all.flatMap(\.sessions) }
+
+    /// The machine a session is on.
+    func connection(for session: String) -> DaemonConnection {
+        if let c = owners[session] { return c }
+        return all.first { $0.session(session) != nil } ?? all.first { $0.knows(session) } ?? current
+    }
+
+    /// Its name, when there's more than one to tell apart.
+    func machineName(of session: String) -> String? {
+        several ? connection(for: session).host : nil
+    }
+
+    /// The machine new things go to by default.
     func select(_ c: DaemonConnection) {
         guard c !== current, all.contains(where: { $0 === c }) else { return }
-        current.disconnect()
         current = c
         if let id = c.credentials?.deviceId { try? CredentialStore.change { $0.current = id } }
-        if active { c.connect() }
     }
 
     /// Pair with a machine: the first, or one more (a Mac already paired is paired
@@ -57,59 +79,74 @@ final class Machines {
         return c
     }
 
-    /// A connection was just paired (by the first-run screen, a link, or "Add a
-    /// machine"): it joins, replacing an earlier pairing with the same Mac, and is shown.
+    /// A connection was just paired: it joins, replacing an earlier pairing with
+    /// the same Mac.
     func adopt(_ c: DaemonConnection) {
         guard let creds = c.credentials else { return }
         let replaced = all.filter { $0 !== c && ($0.credentials?.deviceId == creds.deviceId || $0.credentials?.wsURL == creds.wsURL) }
         replaced.forEach { $0.disconnect() }
+        owners = owners.filter { o in !replaced.contains { $0 === o.value } }
         all.removeAll { r in replaced.contains { $0 === r } }
         if !all.contains(where: { $0 === c }) { all.append(c) }
         c.pushToken = pushToken
-        if current !== c {
-            current.disconnect()
-            current = c
-        }
+        if current.credentials == nil || replaced.contains(where: { $0 === current }) { current = c }
         adding = false
     }
 
-    /// A machine was forgotten: show another (or pairing, with none left).
+    /// A machine was forgotten.
     func drop(_ c: DaemonConnection) {
         all.removeAll { $0 === c }
+        owners = owners.filter { $0.value !== c }
         guard current === c else { return }
         if let next = all.first {
             current = next
             if let id = next.credentials?.deviceId { try? CredentialStore.change { $0.current = id } }
-            if active { next.connect() }
         } else {
             current = blank()
         }
     }
 
-    /// Open a session (from a notification, a link…): on its machine when known,
-    /// else the one that has it.
+    /// Open a session (from a notification, a link…) on its machine: the one named,
+    /// the one that has it, or (asked) the one that knows it.
     func open(session: String, machine: String? = nil) {
         if let machine, let c = all.first(where: { $0.credentials?.deviceId == machine }) {
-            select(c)
-            c.requestedSession = session
-            return
+            return request(session, on: c)
         }
-        // The shown machine has it, or there's no other to look on.
-        if all.count <= 1 || current.session(session) != nil {
-            current.requestedSession = session
+        if !several || all.contains(where: { $0.knows(session) }) {
+            requestedSession = session
             return
         }
         Task {
             let found = await CredentialStore.machine(for: session)
-            let c = all.first { $0.credentials?.deviceId == found?.deviceId } ?? current
-            select(c)
-            c.requestedSession = session
+            if let c = all.first(where: { $0.credentials?.deviceId == found?.deviceId }) { owners[session] = c }
+            requestedSession = session
         }
     }
 
-    /// The app came to the front, or went away.
+    func request(_ session: String, on c: DaemonConnection) {
+        owners[session] = c
+        requestedSession = session
+    }
+
+    func push(_ session: String, on c: DaemonConnection) {
+        owners[session] = c
+        pushedSession = session
+    }
+
+    /// The app came to the front, or went away: every machine connects, or lets go
+    /// (each then notifies instead).
     func setActive(_ on: Bool) {
         active = on
-        if on { current.connect() } else { current.disconnect() }
+        for c in all { if on { c.connect() } else { c.disconnect() } }
+    }
+
+    func retryAll() { all.forEach { $0.retryNow() } }
+
+    /// Fetch these sessions' conversations ahead, each from its machine.
+    func preload(_ ids: [String]) {
+        for c in all {
+            let mine = ids.filter { c.session($0) != nil }
+            c.preload(mine)
+        }
     }
 }

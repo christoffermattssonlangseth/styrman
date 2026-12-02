@@ -55,10 +55,15 @@ final class DaemonConnection {
     private(set) var warnings: [String] = []
     /// Last error the daemon reported for something this phone asked (shown briefly).
     var lastError: String?
-    /// Set when a notification was tapped: the list opens this session.
-    var requestedSession: String?
+    /// Set when a session should open (one just started here): the list, over
+    /// every machine, opens it.
+    var requestedSession: String? {
+        didSet { if let id = requestedSession { machines?.request(id, on: self); requestedSession = nil } }
+    }
     /// Set from inside a session (say, a helper's chat): the list opens this one on top.
-    var pushedSession: String?
+    var pushedSession: String? {
+        didSet { if let id = pushedSession { machines?.push(id, on: self); pushedSession = nil } }
+    }
     /// The new-session picker's current folder listing.
     private(set) var folders: FolderListing?
     /// Uncommitted changes asked for, per session.
@@ -479,6 +484,9 @@ final class DaemonConnection {
     }
 
     func session(_ id: String) -> SessionSummary? { sessions.first { $0.id == id } }
+
+    /// Whether this machine has (or had, while this app ran) the session.
+    func knows(_ id: String) -> Bool { session(id) != nil || timelines[id] != nil }
 
     /// Live Activity tokens, kept so they're sent again after reconnecting.
     @ObservationIgnored private var activityTokens: [String: String?] = [:]

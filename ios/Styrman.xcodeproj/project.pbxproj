@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		07652890E9187F4B2E265C61 /* LiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56426288A6A544796DA60352 /* LiveActivity.swift */; };
 		1142749435003E48C220B395 /* Diagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5400673BDAC5704AA1541937 /* Diagnostics.swift */; };
+		14B3EDE8B3320BC0BDD15D8A /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F792F0291E195739A8245FAC /* SettingsView.swift */; };
 		1D9D997137F56F8060EC41B0 /* ChangesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B081D03C8D53B10EB9B1D01 /* ChangesTests.swift */; };
 		1F63FB95C075744F6F42ED3A /* StyrmanWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1DB3BDE7EC7B072612F6FAC /* StyrmanWidgets.swift */; };
 		2830F59013F4FC426AFE065E /* LiveActivities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E738BBCCAD6BD6F08131886 /* LiveActivities.swift */; };
@@ -145,8 +146,9 @@
 		E25ACD30D61B8467E406440F /* VoiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceTests.swift; sourceTree = "<group>"; };
 		ECC7E94075932B81BE650100 /* Styrman.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Styrman.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F445AC68CBE4228A0508CEB6 /* WalkMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkMode.swift; sourceTree = "<group>"; };
+		F792F0291E195739A8245FAC /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		FA26C9FF4515CF1421F98E98 /* WalkBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkBanner.swift; sourceTree = "<group>"; };
-		"TEMP_91B0EF70-DF69-4AEB-AE3B-457055859FB0" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		"TEMP_03F99794-D387-4178-BA5C-D86609B46A86" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -267,6 +269,7 @@
 				3E4FFAC5B1892A6EE938FC27 /* ReplyText.swift */,
 				9A494FA97E73F2292F21D283 /* SessionDetailView.swift */,
 				6D0ACD1C6115207E5344249C /* SessionListView.swift */,
+				F792F0291E195739A8245FAC /* SettingsView.swift */,
 				BC79B387242A76E7C0AC47B3 /* SharedFileRow.swift */,
 				50302E8310390E8436DF850A /* TerminalWaiting.swift */,
 				45DBF7130A3704CEE2895C33 /* Theme.swift */,
@@ -295,10 +298,10 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		"TEMP_2E22E141-80A9-4F48-AFB5-63908F664596" /* ios */ = {
+		"TEMP_FB3663A7-7586-4579-94FC-3E50412F3AF4" /* ios */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_91B0EF70-DF69-4AEB-AE3B-457055859FB0" /* Signing.xcconfig */,
+				"TEMP_03F99794-D387-4178-BA5C-D86609B46A86" /* Signing.xcconfig */,
 			);
 			path = ios;
 			sourceTree = "<group>";
@@ -488,6 +491,7 @@
 				29DE7E1BE34F1CD996C85CEC /* ReplyText.swift in Sources */,
 				49C3228F71AD43C16091C244 /* SessionDetailView.swift in Sources */,
 				F7DAEB408231CFB5BC40E109 /* SessionListView.swift in Sources */,
+				14B3EDE8B3320BC0BDD15D8A /* SettingsView.swift in Sources */,
 				DF15B66F72B97D307A22D2F1 /* SharedFileRow.swift in Sources */,
 				706EB106558B1B609DC45E2B /* StyrmanApp.swift in Sources */,
 				CBE23F066E04C564E93DCB76 /* TerminalWaiting.swift in Sources */,
@@ -613,7 +617,7 @@
 		};
 		BAA986BF9E9D340762FAAD97 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_91B0EF70-DF69-4AEB-AE3B-457055859FB0" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_03F99794-D387-4178-BA5C-D86609B46A86" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -713,7 +717,7 @@
 		};
 		ED1BF44AF1A5A2C8867941FD /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_91B0EF70-DF69-4AEB-AE3B-457055859FB0" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_03F99794-D387-4178-BA5C-D86609B46A86" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;

@@ -63,9 +63,7 @@ struct RootView: View {
             if !machines.paired {
                 PairingView()
             } else {
-                // A machine of its own: switching starts its list afresh.
                 SessionListView()
-                    .id(ObjectIdentifier(machines.current))
             }
         }
         .sheet(item: $pendingLink) { link in

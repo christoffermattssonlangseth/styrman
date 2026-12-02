@@ -178,6 +178,9 @@ struct SessionDetailView: View {
             // Wake the Mac's voice now, so a reply read aloud starts without a wait.
             if speaker.autoRead { Task { await speaker.refreshMac() } }
         }
+        // Opened before its machine was known (a notification as the app starts):
+        // follow it on the machine that turned out to have it.
+        .onChange(of: ObjectIdentifier(connection)) { _, _ in connection.watch(sessionId) }
         .onChange(of: timeline.isLive, initial: true) { _, live in
             if live, baseline == nil { baseline = .some(latestReply(timeline)?.id) }
         }

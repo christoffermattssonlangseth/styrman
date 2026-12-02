@@ -2,7 +2,7 @@ import AVFoundation
 import SwiftUI
 
 struct SessionListView: View {
-    @Environment(DaemonConnection.self) private var connection
+    @Environment(Machines.self) private var machines
     @State private var showSettings = false
     @State private var showAbout = false
     @State private var showNewSession = false
@@ -17,55 +17,64 @@ struct SessionListView: View {
     @State private var ending: SessionSummary?
     @State private var renaming: SessionSummary?
 
-    private var needsYou: [SessionSummary] { connection.sessions.filter { SessionSection.of($0, in: connection.sessions) == .needsYou } }
-    private var working: [SessionSummary] { connection.sessions.filter { SessionSection.of($0, in: connection.sessions) == .working } }
-    private var done: [SessionSummary] { connection.sessions.filter { SessionSection.of($0, in: connection.sessions) == .done } }
+    // Every machine's sessions together: what needs you comes first wherever it runs.
+    private var all: [SessionSummary] { machines.sessions }
+    private var needsYou: [SessionSummary] { all.filter { SessionSection.of($0, in: all) == .needsYou } }
+    private var working: [SessionSummary] { all.filter { SessionSection.of($0, in: all) == .working } }
+    private var done: [SessionSummary] { all.filter { SessionSection.of($0, in: all) == .done } }
+    /// The machine a session is on.
+    private func owner(_ id: String) -> DaemonConnection { machines.connection(for: id) }
+    /// A machine with something to say (an error from what you asked of it).
+    private var erring: DaemonConnection? { machines.all.first { $0.lastError != nil } }
 
     var body: some View {
         NavigationStack(path: $path) {
             list
                 .confirmationDialog("End this session?", isPresented: endingShown, titleVisibility: .visible,
                                     presenting: ending) { s in
-                    Button("End session", role: .destructive) { connection.endSession(s.id) }
+                    Button("End session", role: .destructive) { owner(s.id).endSession(s.id) }
                 } message: { s in
                     Text(EndSessionText.message(s))
                 }
                 .alert("Styrman", isPresented: errorShown) {
-                    Button("OK") { connection.lastError = nil }
+                    Button("OK") { erring?.lastError = nil }
                 } message: {
-                    Text(connection.lastError ?? "")
+                    Text(erring.map { e in machines.several ? "\(e.host): \(e.lastError ?? "")" : e.lastError ?? "" } ?? "")
                 }
                 .renameSession($renaming)
                 .navigationTitle("Styrman")
                 .toolbar { toolbar }
-                .navigationDestination(for: String.self) { id in SessionDetailView(sessionId: id) }
+                // Each session talks to its own machine.
+                .navigationDestination(for: String.self) { id in
+                    SessionDetailView(sessionId: id).environment(owner(id))
+                }
                 .sheet(isPresented: $showUsage) { UsageView() }
                 .sheet(isPresented: $showSettings) { SettingsView() }
                 .sheet(isPresented: $showAbout) { AboutView() }
                 .sheet(isPresented: $showNewSession) { NewSessionView() }
-                .refreshable { connection.retryNow() }
-                .onChange(of: connection.requestedSession, initial: true) { _, id in open(id) }
-                .onChange(of: connection.pushedSession) { _, id in
+                .refreshable { machines.retryAll() }
+                .onChange(of: machines.requestedSession, initial: true) { _, id in open(id) }
+                .onChange(of: machines.pushedSession) { _, id in
                     guard let id else { return }
                     if path.last != id { path.append(id) }
-                    connection.pushedSession = nil
+                    machines.pushedSession = nil
                 }
                 .task { await AppDelegate.enablePush() }
                 // Fetch the active sessions' conversations ahead, so opening one is instant.
-                .onChange(of: activeIds, initial: true) { _, ids in connection.preload(ids) }
+                .onChange(of: activeIds, initial: true) { _, ids in machines.preload(ids) }
                 #if DEBUG
                 // UI automation (simulator): STYR_OPEN_FIRST=1 opens the first session once it appears.
-                .onChange(of: connection.sessions.first?.id) { _, id in
+                .onChange(of: all.first?.id) { _, id in
                     if let id, path.isEmpty, ProcessInfo.processInfo.environment["STYR_OPEN_FIRST"] == "1" {
                         path = [id]
                     }
                 }
                 // Screenshots (simulator): STYR_OPEN=<part of a session's native id> opens it;
                 // STYR_SHOW=new|usage|settings opens that sheet.
-                .onChange(of: connection.sessions.count, initial: true) { _, _ in
+                .onChange(of: all.count, initial: true) { _, _ in
                     let env = ProcessInfo.processInfo.environment
                     if let want = env["STYR_OPEN"], path.isEmpty,
-                       let s = connection.sessions.first(where: { $0.nativeId.contains(want) }) {
+                       let s = all.first(where: { $0.nativeId.contains(want) }) {
                         path = [s.id]
                     }
                     switch env["STYR_SHOW"] {
@@ -84,11 +93,17 @@ struct SessionListView: View {
         List {
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
-            if connection.state == .unauthorized {
-                UnpairedCard().plainRow()
-            }
-            ForEach(connection.warnings, id: \.self) { w in
-                Label(w, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange).plainRow()
+            ForEach(machines.all, id: \.credentials?.deviceId) { c in
+                if c.state == .unauthorized {
+                    UnpairedCard().environment(c).plainRow()
+                } else if machines.several, c.troubled {
+                    // One machine down: say so here; the others carry on.
+                    OfflineRow().environment(c).plainRow()
+                }
+                ForEach(c.warnings, id: \.self) { w in
+                    Label(machines.several ? "\(c.host): \(w)" : w, systemImage: "exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(.orange).plainRow()
+                }
             }
             group("Working", working)
             group("Needs attention", needsYou)
@@ -97,13 +112,13 @@ struct SessionListView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(HomeBackground())
-        .animation(.snappy, value: connection.sessions.map { "\($0.id)\($0.status)" })
+        .animation(.snappy, value: all.map { "\($0.id)\($0.status)" })
         .overlay {
-            if connection.sessions.isEmpty && connection.state == .connected && connection.sessionsLoaded {
+            if all.isEmpty && machines.all.contains(where: { $0.state == .connected && $0.sessionsLoaded }) {
                 ContentUnavailableView {
                     Label { Text("No shared sessions") } icon: { WheelMark(size: 56) }
                 } description: {
-                    Text("Type **/styr** in Claude Code, Codex or agy on \(connection.host), or start one with **+**.")
+                    Text("Type **/styr** in Claude Code, Codex or agy on \(machines.several ? "your machines" : machines.current.host), or start one with **+**.")
                 }
                 .padding(.top, 120)
             }
@@ -111,12 +126,12 @@ struct SessionListView: View {
         // Only a connection that stays down gets a word; quick reconnects (coming
         // back to the app) don't.
         .overlay(alignment: .bottom) {
-            if connection.troubled, connection.state != .unauthorized {
-                ConnectionPill().padding(.bottom, 12)
+            if !machines.several, machines.current.troubled, machines.current.state != .unauthorized {
+                ConnectionPill().environment(machines.current).padding(.bottom, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.snappy, value: connection.troubled)
+        .animation(.snappy, value: machines.all.map(\.troubled))
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
@@ -135,7 +150,7 @@ struct SessionListView: View {
         ToolbarItem(placement: .topBarTrailing) {
             Button { showNewSession = true } label: { Image(systemName: "plus") }
                 .accessibilityLabel("New session")
-                .disabled(connection.state != .connected)
+                .disabled(!machines.all.contains { $0.state == .connected })
         }
     }
 
@@ -144,8 +159,8 @@ struct SessionListView: View {
     }
 
     private var errorShown: Binding<Bool> {
-        Binding(get: { connection.lastError != nil && path.isEmpty },
-                set: { if !$0 { connection.lastError = nil } })
+        Binding(get: { erring != nil && path.isEmpty },
+                set: { if !$0 { erring?.lastError = nil } })
     }
 
     private var activeIds: [String] { (working + needsYou).prefix(8).map(\.id) }
@@ -157,7 +172,7 @@ struct SessionListView: View {
         showUsage = false
         showNewSession = false
         path = [id]
-        connection.requestedSession = nil
+        machines.requestedSession = nil
     }
 
     @ViewBuilder
@@ -265,6 +280,7 @@ struct SessionListView: View {
     /// One line a session, the section's rows sharing one rounded block.
     private func row(_ s: SessionSummary, under parent: SessionSummary?, helpers: Int,
                      first: Bool, last: Bool, gap: CGFloat) -> some View {
+        let connection = owner(s.id)
         let timeline = connection.timeline(for: s.id)
         let asker = s.helperOf.flatMap { connection.session($0) }
         return VStack(alignment: .leading, spacing: 0) {
@@ -272,7 +288,7 @@ struct SessionListView: View {
             HStack(spacing: 0) {
                 Button { path.append(s.id) } label: {
                     // The repo shows unless the parent right above already says it.
-                    SessionCard(session: s, helping: parent != nil)
+                    SessionCard(session: s, helping: parent != nil, machine: machines.machineName(of: s.id))
                 }
                 .buttonStyle(RowPressStyle())
                 .accessibilityHint(asker.map { "Helping \($0.agent.displayName) in \($0.repoName)" } ?? "")
@@ -281,6 +297,7 @@ struct SessionListView: View {
             if s.status == .needsApproval, timeline.isLive,
                let permission = timeline.openPermissions.last {
                 SessionQuickApproval(session: s.id, cwd: s.cwd, permission: permission)
+                    .environment(connection)
                     .id(permission.request)
                     .padding(.horizontal, 12).padding(.bottom, 10)
             }
@@ -389,42 +406,43 @@ private struct HomeBackground: View {
     }
 }
 
-/// The Mac and the connection, quietly, under the title. A tap switches to another
-/// paired machine, or adds one.
+/// The machines and their connections, quietly, under the title.
 private struct SummaryHeader: View {
-    @Environment(DaemonConnection.self) private var connection
     @Environment(Machines.self) private var machines
 
     var body: some View {
-        Menu {
-            Section("Machines") {
-                ForEach(machines.all, id: \.credentials?.deviceId) { c in
-                    Button { machines.select(c) } label: {
-                        if c === connection {
-                            Label(Self.name(c), systemImage: "checkmark")
-                        } else {
-                            Text(Self.name(c))
-                        }
-                    }
+        HStack(spacing: 14) {
+            ForEach(machines.all, id: \.credentials?.deviceId) { c in
+                HStack(spacing: 7) {
+                    ConnectionDot().environment(c)
+                    Text(c.host.isEmpty ? "Your Mac" : c.host)
+                        .font(.footnote.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
                 }
+                .accessibilityElement(children: .combine)
             }
-            Button("Add a machine…", systemImage: "plus") { machines.adding = true }
-        } label: {
-            HStack(spacing: 7) {
-                ConnectionDot()
-                Text(Self.name(connection))
-                    .font(.footnote.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-            }
-            .contentShape(Rectangle())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityLabel("Machine: \(Self.name(connection))")
-        .accessibilityHint("Switch to another machine, or add one")
     }
+}
 
-    static func name(_ c: DaemonConnection) -> String { c.host.isEmpty ? "Your Mac" : c.host }
+/// One machine of several has been unreachable for a while.
+private struct OfflineRow: View {
+    @Environment(DaemonConnection.self) private var connection
+    var body: some View {
+        HStack(spacing: 8) {
+            if case .connecting = connection.state {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: "wifi.slash")
+            }
+            Text("\(connection.host) is offline").lineLimit(1)
+            Spacer(minLength: 4)
+            Button("Retry") { connection.retryNow() }.buttonStyle(.borderless)
+        }
+        .font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+        .padding(.horizontal, 14).padding(.vertical, 9)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
 }
 
 /// Green when connected; amber while (re)connecting; grey after a while offline.
@@ -587,6 +605,8 @@ private struct RowPressStyle: ButtonStyle {
 struct SessionCard: View {
     let session: SessionSummary
     var helping = false
+    /// The machine it's on, when there's more than one.
+    var machine: String? = nil
 
     private var tint: Color { Theme.color(for: session.agent) }
 
@@ -604,10 +624,21 @@ struct SessionCard: View {
                 .accessibilityLabel(session.agent.displayName)
             // The folder (or the name you gave it) on top; what it's about under it.
             VStack(alignment: .leading, spacing: 1) {
-                Text(heading)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(heading)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    if let machine {
+                        Text(machine)
+                            .font(.caption2.weight(.medium)).foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(Theme.textSecondary.opacity(0.12), in: Capsule())
+                            .layoutPriority(-1)
+                            .accessibilityLabel("on \(machine)")
+                    }
+                }
                 if let about {
                     Text(about)
                         .font(.caption).foregroundStyle(Theme.textSecondary)
@@ -838,79 +869,6 @@ struct AboutView: View {
     }
 }
 
-struct SettingsView: View {
-    @Environment(DaemonConnection.self) private var connection
-    @Environment(\.dismiss) private var dismiss
-    @State private var confirmForget = false
-    @State private var liveActivity = LiveActivities.shared.enabled
-    @State private var notify = true
-    @State private var notifyFinished = true
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Mac") {
-                    LabeledContent("Name", value: connection.host)
-                    LabeledContent("Address", value: connection.credentials?.wsURL.host() ?? "—")
-                    if connection.route == .localNetwork {
-                        LabeledContent("Connected", value: "Over Wi-Fi (Tailscale unreachable)")
-                    }
-                    LabeledContent("Status", value: statusText)
-                }
-                IconSettings()
-                VoiceSettings()
-                Section {
-                    Toggle("Notifications", isOn: $notify)
-                        .onChange(of: notify) { _, on in connection.notify = on }
-                    Toggle("When a turn finishes", isOn: $notifyFinished)
-                        .onChange(of: notifyFinished) { _, on in connection.notifyFinished = on }
-                        .disabled(!notify)
-                } footer: {
-                    Text(notify
-                         ? (notifyFinished
-                            ? "Approvals, errors, finished turns and newly shared sessions. Not for turns one agent asked of another."
-                            : "Only when an agent needs your approval or stops with an error.")
-                         : "No notifications from this Mac. Open the app to see what your agents are doing.")
-                }
-                Section {
-                    Toggle("Live Activity", isOn: $liveActivity)
-                        .onChange(of: liveActivity) { _, on in
-                            LiveActivities.shared.enabled = on
-                            if on { LiveActivities.shared.update(connection.sessions, host: connection.host) }
-                        }
-                } footer: {
-                    Text("Shows which agents are working or need you on the Lock Screen and in the Dynamic Island. When the app is closed, updates usually show agent, folder and status. To include command and reply previews in direct pushes, run `styr push details on` on your Mac. Previews may be visible on your Lock Screen.")
-                }
-                Section {
-                    Button("Forget this Mac", role: .destructive) { confirmForget = true }
-                } footer: {
-                    Text("To revoke this phone from the Mac side, run `styr devices revoke`.")
-                }
-            }
-            .onAppear {
-                notify = connection.notify
-                notifyFinished = connection.notifyFinished
-            }
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .confirmationDialog("Forget \(connection.host)?", isPresented: $confirmForget, titleVisibility: .visible) {
-                Button("Forget", role: .destructive) { connection.forget(); dismiss() }
-            }
-        }
-    }
-
-    private var statusText: String {
-        switch connection.state {
-        case .connected: "Connected"
-        case .connecting: "Connecting"
-        case .offline: "Offline"
-        case .unauthorized: "Not authorized"
-        case .unpaired: "Not paired"
-        }
-    }
-}
-
 /// Read-aloud settings: auto-read, and which voice each agent speaks with.
 struct VoiceSettings: View {
     @State private var speaker = Speaker.shared
@@ -1053,7 +1011,7 @@ enum EndSessionText {
 /// "Rename…": an alert with the session's name to edit. Empty gives it its own
 /// title back. The name shows on every phone and on its cmux tab.
 struct RenameSession: ViewModifier {
-    @Environment(DaemonConnection.self) private var connection
+    @Environment(Machines.self) private var machines
     @Binding var session: SessionSummary?
     @State private var text = ""
 
@@ -1062,9 +1020,9 @@ struct RenameSession: ViewModifier {
                       presenting: session) { s in
             TextField(s.repoName, text: $text)
                 .textInputAutocapitalization(.sentences)
-            Button("Save") { connection.rename(s.id, to: text) }
+            Button("Save") { machines.connection(for: s.id).rename(s.id, to: text) }
             if s.name != nil {
-                Button("Clear name", role: .destructive) { connection.rename(s.id, to: "") }
+                Button("Clear name", role: .destructive) { machines.connection(for: s.id).rename(s.id, to: "") }
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in

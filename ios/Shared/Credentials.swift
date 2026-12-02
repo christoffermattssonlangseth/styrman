@@ -94,15 +94,24 @@ enum CredentialStore {
     /// The machine the app shows.
     static func load() -> Credentials? { loadAll().shown }
 
+    /// Written in place (never deleted first), so a failed write or a crash keeps
+    /// the pairings there were; the old single-Mac item goes only once the list is in.
     static func saveAll(_ p: Paired) throws {
-        SecItemDelete(base(all) as CFDictionary)
-        SecItemDelete(base(single) as CFDictionary)
-        guard !p.machines.isEmpty else { return }
-        var add = base(all)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        add[kSecValueData as String] = try JSONEncoder().encode(p)
-        let status = SecItemAdd(add as CFDictionary, nil)
+        guard !p.machines.isEmpty else {
+            SecItemDelete(base(all) as CFDictionary)
+            SecItemDelete(base(single) as CFDictionary)
+            return
+        }
+        let data = try JSONEncoder().encode(p)
+        var status = SecItemUpdate(base(all) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = base(all)
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            add[kSecValueData as String] = data
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
         guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        SecItemDelete(base(single) as CFDictionary)
     }
 
     static func change(_ edit: (inout Paired) -> Void) throws {
