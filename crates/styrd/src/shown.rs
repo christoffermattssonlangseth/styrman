@@ -118,7 +118,9 @@ impl Daemon {
     /// A file the session mentions (a PDF or an image named in a reply), for the phone
     /// to open: `path` as written, relative to the session's folder or absolute. A
     /// bare name not found there is looked for in its subfolders (agents often name
-    /// just the file). Only kinds the phone can show, only inside the session's folder.
+    /// just the file). Not there: the folders of the other shared sessions, newest
+    /// first (a file one agent made is often talked about in another session); the
+    /// phone already sees those. Only kinds the phone can show, only inside them.
     pub fn mentioned_file(
         &self,
         session: &SessionId,
@@ -128,33 +130,28 @@ impl Daemon {
             .summary(session)?
             .filter(|s| s.shared)
             .context("no such session")?;
-        let root = s
-            .cwd
-            .context("this session has no folder")?
-            .canonicalize()
-            .context("its folder is gone")?;
-        let here = root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let missing = || anyhow::anyhow!("it isn't in {here}, this session's folder");
         let path = path.trim().trim_start_matches("./");
         let mime = mime_of(Path::new(path)).context("not a PDF or an image")?;
-        let wanted = if let Some(rest) = path.strip_prefix("~/") {
-            dirs_home()
-                .map(|h| h.join(rest))
-                .context("no home folder")?
-        } else {
-            root.join(path)
-        };
-        let found = match wanted.canonicalize() {
-            Ok(p) => p,
-            Err(_) if !path.contains('/') => find_below(&root, path).ok_or_else(missing)?,
-            Err(_) => return Err(missing()),
-        };
-        if !found.starts_with(&root) {
-            return Err(missing());
+        let own = s.cwd.clone().context("this session has no folder")?;
+        let mut roots = vec![own.clone()];
+        for p in self.peers(Some(&s.id))? {
+            if let Some(c) = p.cwd
+                && !roots.contains(&c)
+            {
+                roots.push(c);
+            }
         }
+        let found = roots
+            .iter()
+            .filter_map(|r| r.canonicalize().ok())
+            .find_map(|root| find_in(&root, path))
+            .with_context(|| {
+                let here = own
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("it isn't in {here} or the other shared sessions' folders")
+            })?;
         let meta = std::fs::metadata(&found).context("not found")?;
         if !meta.is_file() {
             bail!("not a file");
@@ -175,6 +172,21 @@ impl Daemon {
             let _ = std::fs::remove_dir_all(folder(&d, session));
         }
     }
+}
+
+/// `path` inside the (canonical) folder `root`, or a bare name a few levels down;
+/// never anything outside it (symlinks resolved).
+fn find_in(root: &Path, path: &str) -> Option<PathBuf> {
+    let wanted = match path.strip_prefix("~/") {
+        Some(rest) => dirs_home()?.join(rest),
+        None => root.join(path),
+    };
+    let found = match wanted.canonicalize() {
+        Ok(p) => p,
+        Err(_) if !path.contains('/') => find_below(root, path)?,
+        Err(_) => return None,
+    };
+    found.starts_with(root).then_some(found)
 }
 
 fn dirs_home() -> Option<PathBuf> {
@@ -309,6 +321,25 @@ mod tests {
         let out = tmp.path().join("outside.pdf");
         assert!(d.mentioned_file(&s, out.to_str().unwrap()).is_err());
         assert!(d.mentioned_file(&s, "nope.pdf").is_err());
+
+        // Named in another shared session (one in another folder): found there.
+        let other = tmp.path().join("styrman");
+        std::fs::create_dir_all(&other).unwrap();
+        let native2 = NativeSessionRef::new(AgentKind::Claude, "m");
+        let mut up2 = SessionUpdate::for_native(native2.clone());
+        up2.cwd = Some(other.clone());
+        d.ingest(&up2, EventSource::Daemon, vec![]).unwrap();
+        let s2 = d.set_sharing(&native2, true).unwrap();
+        assert_eq!(d.mentioned_file(&s2, "BOOK.pdf").unwrap().2, "BOOK.pdf");
+        assert!(
+            d.mentioned_file(&s2, "../outside.pdf").is_err(),
+            "still nothing outside"
+        );
+        d.set_sharing(&native, false).unwrap();
+        assert!(
+            d.mentioned_file(&s2, "BOOK.pdf").is_err(),
+            "not once that session isn't shared"
+        );
     }
 
     #[test]

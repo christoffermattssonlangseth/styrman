@@ -254,8 +254,13 @@ impl Store {
         let id = match existing {
             Some(id) => {
                 tx.execute(
+                    // A `cd` into a subfolder (the agent's shell moved) keeps the
+                    // session's own folder; anywhere else is a new folder.
                     "UPDATE sessions SET
-                        cwd = COALESCE(?2, cwd),
+                        cwd = CASE
+                            WHEN ?2 IS NULL THEN cwd
+                            WHEN cwd IS NOT NULL AND substr(?2, 1, length(cwd) + 1) = cwd || '/' THEN cwd
+                            ELSE ?2 END,
                         transcript_path = COALESCE(?3, transcript_path),
                         model = COALESCE(?4, model),
                         title = COALESCE(?5, title),
@@ -642,6 +647,24 @@ mod tests {
             )
             .unwrap();
         assert_ne!(a.id, c.id);
+    }
+
+    /// An agent's shell going into a subfolder (`cd ios`) doesn't rename the session.
+    #[test]
+    fn a_cd_into_a_subfolder_keeps_the_folder() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.upsert_session(&upd("x"), 1).unwrap();
+        let mut u = upd("x");
+        u.cwd = Some("/repo/ios".into());
+        let (r, _) = s.upsert_session(&u, 2).unwrap();
+        assert_eq!(r.cwd.as_deref(), Some(Path::new("/repo")));
+        u.cwd = Some("/repo-two".into());
+        let (r, _) = s.upsert_session(&u, 3).unwrap();
+        assert_eq!(
+            r.cwd.as_deref(),
+            Some(Path::new("/repo-two")),
+            "not a subfolder"
+        );
     }
 
     #[test]
