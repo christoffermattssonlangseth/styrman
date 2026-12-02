@@ -6,6 +6,8 @@ struct SessionDetailView: View {
     @Environment(DaemonConnection.self) private var connection
     let sessionId: String
     @State private var speaker = Speaker.shared
+    /// Hands-free replies and dictation for this session (off until switched on here).
+    @State private var walk = WalkMode()
     /// Set once the history has loaded: the newest reply at that point. Only replies
     /// after it are read aloud automatically.
     @State private var baseline: String??
@@ -57,6 +59,25 @@ struct SessionDetailView: View {
             if case .assistant(let id, let text, _) = item { return (id, text) }
         }
         return nil
+    }
+
+    /// Walk mode, switched on: catch up with where the session is (a request to
+    /// answer, or the reply that's waiting for you).
+    private func startWalk(_ timeline: SessionTimeline, summary: SessionSummary) {
+        walk.turnOn(agent: summary.agent)
+        Task { await speaker.refreshMac() }
+        if let p = openPermission(timeline) {
+            walk.approvalNeeded(request: p.request, spoken: approvalSpeech(p, summary: summary))
+        } else if summary.status == .waiting, let r = latestReply(timeline) {
+            walk.turnEnded(replyId: r.id, text: r.text)
+        }
+    }
+
+    private func approvalSpeech(_ p: PermissionItem, summary: SessionSummary) -> String {
+        WalkLoop.approvalText(agent: summary.agent.displayName, tool: p.tool.kind,
+                              title: displayTitle(p.tool, cwd: summary.cwd),
+                              question: p.isQuestion ? AgentQuestion.all(in: p.tool.input).first?.question : nil,
+                              inTerminal: p.isTerminalWait)
     }
 
     private func openMentioned(_ path: String) {
@@ -161,15 +182,32 @@ struct SessionDetailView: View {
             if live, baseline == nil { baseline = .some(latestReply(timeline)?.id) }
         }
         .onDisappear {
+            walk.turnOff()
             connection.unwatch(sessionId)
             speaker.stop()
         }
-        // Read new replies aloud as they arrive (when switched on).
+        // Read new replies aloud as they arrive (when switched on; walk mode reads
+        // at the end of the turn instead).
         .onChange(of: latestReply(timeline)?.id) { _, id in
             guard let seen = baseline, let id, id != seen, let r = latestReply(timeline) else { return }
             baseline = .some(id)
-            if speaker.autoRead { speaker.speak(r.text, id: r.id, agent: agent) }
+            if speaker.autoRead, !walk.isOn { speaker.speak(r.text, id: r.id, agent: agent) }
         }
+        .modifier(walkTriggers(timeline, summary: summary))
+    }
+
+    /// What walk mode follows: the turn ending (the session waits for you, with its
+    /// latest reply), a request to answer on screen, the agent starting again.
+    private func walkTriggers(_ timeline: SessionTimeline, summary: SessionSummary?) -> WalkTriggers {
+        let reply = latestReply(timeline)
+        let p = openPermission(timeline)
+        return WalkTriggers(
+            turnEnded: summary?.status == .waiting ? reply?.id : nil,
+            approval: p?.request,
+            working: summary?.status == .working,
+            onTurnEnded: { if let reply { walk.turnEnded(replyId: reply.id, text: reply.text) } },
+            onApproval: { if let p, let summary { walk.approvalNeeded(request: p.request, spoken: approvalSpeech(p, summary: summary)) } },
+            onWorking: { walk.agentStarted() })
     }
 
     private func conversation(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind) -> some View {
@@ -394,6 +432,18 @@ struct SessionDetailView: View {
                     })) {
                         Label("Read replies aloud", systemImage: "speaker.wave.2")
                     }
+                    if summary.acceptsPrompts, summary.status != .done {
+                        Toggle(isOn: Binding(get: { walk.isOn }, set: { on in
+                            if on { startWalk(connection.timeline(for: sessionId), summary: summary) } else { walk.turnOff() }
+                        })) {
+                            Label {
+                                Text("Walk mode")
+                                Text("Hear replies, answer by voice")
+                            } icon: {
+                                Image(systemName: "figure.walk")
+                            }
+                        }
+                    }
                     if connection.usage?.contains(where: { $0.agent == summary.agent }) == true {
                         Button { showUsage = true } label: { Label("Usage limits", systemImage: "gauge.with.dots.needle.33percent") }
                     }
@@ -447,7 +497,7 @@ struct SessionDetailView: View {
                         Label(summary.status == .done ? "Remove" : "Stop sharing", systemImage: "eye.slash")
                     }
                 } label: {
-                    Image(systemName: speaker.autoRead ? "speaker.wave.2.circle" : "ellipsis.circle")
+                    Image(systemName: walk.isOn ? "figure.walk.circle" : speaker.autoRead ? "speaker.wave.2.circle" : "ellipsis.circle")
                 }
                 .accessibilityLabel("More")
             }
@@ -484,8 +534,12 @@ struct SessionDetailView: View {
                         .background(Theme.canvas)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+                if walk.isOn, summary.acceptsPrompts {
+                    WalkBanner(walk: walk)
+                }
                 if summary.acceptsPrompts {
                     Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName,
+                             walk: walk,
                              canStop: summary.hasLiveControls,
                              usage: connection.usage?.first { $0.agent == summary.agent })
                         .onChange(of: speaker.autoRead) { _, on in
@@ -1186,13 +1240,16 @@ struct Composer: View {
     let sessionId: String
     let status: SessionStatus
     let agent: String
+    /// Walk mode: it starts dictation here, and has the box send or drop it.
+    let walk: WalkMode
     /// Runs in `styr`: its turn can be stopped from here.
     var canStop = false
     /// The agent's usage limits, shown quietly in the box's bottom row.
     var usage: UsageProvider? = nil
     @State private var text = ""
     @FocusState private var focused: Bool
-    @State private var dictation = Dictation()
+    /// Shared with walk mode, so the words it listens for land in this box.
+    private var dictation: Dictation { walk.dictation }
     /// What was in the box when dictation started; the transcript is added to it.
     @State private var beforeDictation = ""
     /// Dictation's words go into the box: from starting it until the message is
@@ -1225,6 +1282,7 @@ struct Composer: View {
     private func send() {
         takesTranscript = false
         dictation.stop()
+        walk.boxSent()
         guard !attachments.isEmpty else {
             if connection.sendPrompt(session: sessionId, text: text) { text = "" }
             return
@@ -1307,6 +1365,9 @@ struct Composer: View {
                     }
                     Spacer(minLength: 4)
                     Button {
+                        // Walk mode listening: stop it here and finish the message by hand.
+                        if walk.phase == .listening { return walk.takeOver() }
+                        walk.takeOver()
                         if !dictation.isListening {
                             beforeDictation = text.isEmpty || text.hasSuffix(" ") ? text : text + " "
                             takesTranscript = true
@@ -1366,6 +1427,25 @@ struct Composer: View {
         .background(Theme.canvas)
         .onChange(of: dictation.transcript) { _, t in
             if takesTranscript, dictation.isListening || !t.isEmpty { text = beforeDictation + t }
+        }
+        // Typing takes over from walk mode for this message.
+        .onChange(of: focused) { _, f in if f { walk.takeOver() } }
+        .onChange(of: walk.request) { _, r in
+            switch r?.action {
+            case .listen:
+                // You're typing: that's yours, not the microphone's.
+                if focused { return walk.takeOver() }
+                beforeDictation = text.isEmpty || text.hasSuffix(" ") ? text : text + " "
+                takesTranscript = true
+                Task { await dictation.start() }
+            case .send:
+                send()
+            case .discard:
+                takesTranscript = false
+                text = beforeDictation
+            case nil:
+                break
+            }
         }
         .onChange(of: dictation.state) { _, s in
             switch s {
