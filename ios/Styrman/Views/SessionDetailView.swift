@@ -706,7 +706,11 @@ struct SelectableText: UIViewRepresentable {
             var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(Theme.textPrimary),
                                                          .paragraphStyle: para]
             if intent.contains(.code) { attrs[.backgroundColor] = UIColor(Theme.codeFill) }
-            if let link = run.link { attrs[.link] = link }
+            if let link = run.link {
+                attrs[.link] = link
+                // A file it names: underlined, so it reads as something to tap.
+                if link.scheme == FileMention.scheme { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+            }
             out.append(NSAttributedString(string: piece, attributes: attrs))
         }
         return out

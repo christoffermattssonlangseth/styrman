@@ -663,7 +663,7 @@ final class DaemonConnection {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             let message = (try? JSONDecoder().decode([String: String].self, from: body))?["error"]
-            throw QuickAnswer.Failure.status(status, message.map { "the Mac says \($0)." } ?? "Couldn't load it (\(status)).")
+            throw QuickAnswer.Failure.status(status, message.map { "\($0)." } ?? "Couldn't load it (\(status)).")
         }
         let name = (resp as? HTTPURLResponse)?.suggestedFilename ?? (path as NSString).lastPathComponent
         let safe = (name as NSString).lastPathComponent

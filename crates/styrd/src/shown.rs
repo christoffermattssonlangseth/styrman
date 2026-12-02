@@ -133,6 +133,11 @@ impl Daemon {
             .context("this session has no folder")?
             .canonicalize()
             .context("its folder is gone")?;
+        let here = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let missing = || anyhow::anyhow!("it isn't in {here}, this session's folder");
         let path = path.trim().trim_start_matches("./");
         let mime = mime_of(Path::new(path)).context("not a PDF or an image")?;
         let wanted = if let Some(rest) = path.strip_prefix("~/") {
@@ -144,11 +149,11 @@ impl Daemon {
         };
         let found = match wanted.canonicalize() {
             Ok(p) => p,
-            Err(_) if !path.contains('/') => find_below(&root, path).context("not found")?,
-            Err(_) => bail!("not found"),
+            Err(_) if !path.contains('/') => find_below(&root, path).ok_or_else(missing)?,
+            Err(_) => return Err(missing()),
         };
         if !found.starts_with(&root) {
-            bail!("only files in the session's folder can be opened");
+            return Err(missing());
         }
         let meta = std::fs::metadata(&found).context("not found")?;
         if !meta.is_file() {
