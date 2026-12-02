@@ -311,6 +311,11 @@ final class DaemonConnection {
             timelines[sid]?.apply(events)
         case .subscribed(let sid, _):
             timelines[sid]?.isLive = true
+            // Its history is in (what the agent took is off the pending list): send
+            // what's left over from before the connection came back.
+            if let tl = timelines[sid] {
+                for p in tl.takeResendable() { transmit(session: sid, tl, p) }
+            }
         case .event(let e):
             timelines[e.session]?.apply([e])
         case .promptQueued(let sid, let text, _, let id):
@@ -591,19 +596,31 @@ final class DaemonConnection {
         return dir.appending(path: "shown").appending(path: safe(session)).appending(path: safe(file))
     }
 
+    /// Send a message to a session. While the Mac isn't connected it waits on the
+    /// phone and goes once it is.
     func sendPrompt(session: String, text: String) -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard state == .connected, !text.isEmpty else { return false }
+        guard !text.isEmpty else { return false }
         let tl = timeline(for: session)
+        guard state == .connected, tl.isLive else {
+            tl.addPending(text, outbox: true)
+            return true
+        }
         let id = tl.addPending(text)
-        send(.sendPrompt(session: session, text: text, id: id.uuidString)) {
+        if let p = tl.pending.first(where: { $0.id == id }) { transmit(session: session, tl, p) }
+        return true
+    }
+
+    /// Send a pending prompt with its id; unconfirmed if the Mac doesn't answer.
+    private func transmit(session: String, _ tl: SessionTimeline, _ p: SessionTimeline.PendingPrompt) {
+        let id = p.id
+        send(.sendPrompt(session: session, text: p.text, id: p.wireId)) {
             tl.markUnconfirmed(id)
         }
         Task { @MainActor [weak tl] in
             try? await Task.sleep(for: .seconds(15))
             tl?.markUnconfirmed(id)
         }
-        return true
     }
 
     /// Whether the Mac reads aloud (`styr voice setup`), and its voices. Asking
@@ -665,8 +682,10 @@ final class DaemonConnection {
     /// Send a message that failed or went unconfirmed once more.
     @discardableResult
     func retryPrompt(session: String, _ id: UUID) -> Bool {
-        guard state == .connected, let p = timeline(for: session).removePending(id) else { return false }
-        return sendPrompt(session: session, text: p.text)
+        let tl = timeline(for: session)
+        guard state == .connected, tl.isLive, let p = tl.prepareRetry(id) else { return false }
+        transmit(session: session, tl, p)
+        return true
     }
 
     /// Answer a permission request. The card closes when the daemon's

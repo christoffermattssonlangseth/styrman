@@ -215,6 +215,8 @@ final class SessionTimeline {
         /// submits it when it gets to it.
         var delivered = false
         var unconfirmed = false
+        /// Written while the Mac wasn't connected: it goes when it is.
+        var outbox = false
         /// Why the Mac refused it (session ended, not started through Styrman, …).
         var failed: String?
 
@@ -245,10 +247,34 @@ final class SessionTimeline {
     }
 
     @discardableResult
-    func addPending(_ text: String) -> UUID {
-        let prompt = PendingPrompt(text: text)
+    func addPending(_ text: String, outbox: Bool = false) -> UUID {
+        var prompt = PendingPrompt(text: text)
+        prompt.outbox = outbox
         pending.append(prompt)
         return prompt.id
+    }
+
+    /// Prompts to send (again) now that the Mac is back: written offline, or sent
+    /// without hearing back. The Mac knows their ids, so one it already took isn't
+    /// taken twice.
+    func takeResendable() -> [PendingPrompt] {
+        var out: [PendingPrompt] = []
+        for i in pending.indices where pending[i].outbox || pending[i].unconfirmed {
+            pending[i].outbox = false
+            pending[i].unconfirmed = false
+            pending[i].failed = nil
+            out.append(pending[i])
+        }
+        return out
+    }
+
+    /// Ready to go again (Retry): the same prompt, the same id.
+    func prepareRetry(_ id: UUID) -> PendingPrompt? {
+        guard let i = pending.firstIndex(where: { $0.id == id }) else { return nil }
+        pending[i].outbox = false
+        pending[i].unconfirmed = false
+        pending[i].failed = nil
+        return pending[i]
     }
 
     func markQueued(_ text: String, id: String? = nil) {
@@ -268,7 +294,7 @@ final class SessionTimeline {
     }
 
     func dismissUnconfirmed(_ id: UUID) {
-        pending.removeAll { $0.id == id && ($0.unconfirmed || $0.failed != nil || $0.stale) }
+        pending.removeAll { $0.id == id && ($0.unconfirmed || $0.outbox || $0.failed != nil || $0.stale) }
     }
 
     /// Take a prompt back (to send it again).

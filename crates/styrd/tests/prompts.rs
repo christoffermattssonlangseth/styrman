@@ -147,6 +147,41 @@ async fn prompts_sent_while_busy_are_queued_for_the_next_stop() {
     d.stop().await;
 }
 
+/// A phone that lost its connection before hearing back sends a prompt again with
+/// the same id: it's answered as before, and the agent gets it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_sent_again_with_its_id_goes_once() {
+    let d = Daemon::start().await;
+    share(&d, "s9").await;
+    let (mut ws, sid) = phone(&d, "s9").await;
+    let again = json!({"type": "command", "session": sid,
+        "command": {"type": "send_prompt", "text": "only once", "id": "p-1"}});
+    send(&mut ws, again.clone()).await;
+    send(&mut ws, again).await;
+    let mut acks = vec![];
+    while acks.len() < 2 {
+        if let ServerMsg::PromptQueued { position, id, .. } = recv(&mut ws).await {
+            acks.push((position, id));
+        }
+    }
+    let one = (1, Some("p-1".to_owned()));
+    assert_eq!(
+        acks,
+        vec![one.clone(), one],
+        "queued once, acknowledged twice"
+    );
+    assert_wakes(&spawn_hook(&d, stop_wait("s9")).await.unwrap(), "only once");
+    // Nothing else queued: the next stop waits.
+    let next = spawn_hook(&d, stop_wait("s9"));
+    settle().await;
+    assert!(
+        !next.is_finished(),
+        "the second copy never reached the agent"
+    );
+    next.abort();
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typing_in_the_terminal_stands_the_wait_down() {
     let d = Daemon::start().await;

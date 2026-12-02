@@ -122,6 +122,23 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.pending.isEmpty)
     }
 
+    /// Written offline, or sent without hearing back: sent again on reconnecting,
+    /// with the same id (the Mac drops a second copy); what was handed over stays.
+    @Test func leftoversGoAgainWithTheirIds() {
+        let t = SessionTimeline(sessionId: "S")
+        let offline = t.addPending("written offline", outbox: true)
+        let lost = t.addPending("sent, no answer")
+        t.addPending("handed over")
+        t.markUnconfirmed(lost)
+        t.markDelivered("handed over")
+        let ids = t.pending.prefix(2).map(\.wireId)
+        let again = t.takeResendable()
+        #expect(again.map(\.wireId) == ids)
+        #expect(t.pending.allSatisfy { !$0.outbox && !$0.unconfirmed })
+        #expect(t.takeResendable().isEmpty, "once")
+        #expect(t.prepareRetry(offline)?.wireId == ids[0], "Retry keeps the id")
+    }
+
     /// A figure the agent showed (`styr show`) lands in the conversation, in order.
     @Test func aShownFigureIsInTheConversation() throws {
         let t = SessionTimeline(sessionId: "S")

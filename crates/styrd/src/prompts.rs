@@ -37,7 +37,14 @@ type Waiter = (u64, oneshot::Sender<Option<QueuedPrompt>>);
 #[derive(Default)]
 pub struct Prompts {
     inner: Mutex<Inner>,
+    /// The ids of prompts recently taken, and what became of them: a phone that
+    /// lost its connection before hearing back sends a prompt again with the same
+    /// id, and it must not reach the agent twice.
+    seen: Mutex<VecDeque<(String, Delivery)>>,
 }
+
+/// How many prompt ids are remembered.
+const SEEN_IDS: usize = 256;
 
 #[derive(Default)]
 struct Inner {
@@ -49,6 +56,20 @@ struct Inner {
 impl Prompts {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What became of the prompt with this id, if it was taken before.
+    pub fn already(&self, id: &str) -> Option<Delivery> {
+        let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        seen.iter().find(|(i, _)| i == id).map(|(_, d)| *d)
+    }
+
+    pub fn remember(&self, id: &str, delivery: Delivery) {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() >= SEEN_IDS {
+            seen.pop_front();
+        }
+        seen.push_back((id.to_owned(), delivery));
     }
 
     pub fn submit(&self, session: &SessionId, prompt: QueuedPrompt) -> Delivery {

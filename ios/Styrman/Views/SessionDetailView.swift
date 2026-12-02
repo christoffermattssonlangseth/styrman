@@ -1138,10 +1138,16 @@ struct Composer: View {
     @State private var pickingPhotos = false
     @State private var sending = false
 
+    /// Text goes even while the Mac isn't connected (it waits on the phone);
+    /// attachments must be uploaded first.
     private var canSend: Bool {
-        connection.state == .connected && status != .done && !sending
-            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+        status != .done && !sending
+            && (attachments.isEmpty ? !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    : connection.state == .connected)
     }
+
+    /// What you were writing, kept per session until it's sent.
+    private var draftKey: String { "draft.\(sessionId)" }
 
     private var showsStop: Bool {
         canStop && (status == .working || status == .needsApproval) && !sending
@@ -1200,6 +1206,17 @@ struct Composer: View {
                     .foregroundStyle(Theme.textPrimary)
                     .padding(.horizontal, 14).padding(.top, 12)
                     .disabled(status == .done)
+                    .onAppear {
+                        if text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
+                    }
+                    .onChange(of: text) { _, t in
+                        let d = UserDefaults.standard
+                        if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            d.removeObject(forKey: draftKey)
+                        } else {
+                            d.set(t, forKey: draftKey)
+                        }
+                    }
                 HStack(spacing: 6) {
                     Menu {
                         // A PhotosPicker inside a Menu often never opens (the menu closes
@@ -1433,6 +1450,7 @@ struct PendingPromptRow: View {
 
     private var label: String {
         if let why = prompt.failed { return "Not sent: \(why)" }
+        if prompt.outbox { return "Sends when your Mac is connected" }
         if prompt.delivered { return "Handed to agent" }
         if prompt.queued { return "Queued on Mac" }
         if prompt.unconfirmed { return "Delivery unconfirmed" }
@@ -1463,9 +1481,9 @@ struct PendingPromptRow: View {
                         Button("Dismiss", action: dismiss).font(.footnote)
                     }
                 }
-                if prompt.unconfirmed || prompt.failed != nil {
+                if prompt.unconfirmed || prompt.failed != nil || prompt.outbox {
                     HStack(spacing: 14) {
-                        if let retry { Button("Retry", action: retry).fontWeight(.semibold) }
+                        if let retry, !prompt.outbox { Button("Retry", action: retry).fontWeight(.semibold) }
                         Button("Copy") { UIPasteboard.general.string = prompt.text }
                         Button("Dismiss", action: dismiss)
                     }

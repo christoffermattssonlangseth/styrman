@@ -940,6 +940,25 @@ impl Daemon {
             text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS,
             "prompt too long"
         );
+        // Sent again after a lost connection: it already went (once is enough).
+        if let Some(d) = id.as_deref().and_then(|i| self.prompts.already(i)) {
+            tracing::info!(%session, ?d, "prompt from the phone again; already taken");
+            return Ok(d);
+        }
+        let delivery = self.send_prompt_once(session, text, device, id.clone())?;
+        if let Some(i) = &id {
+            self.prompts.remember(i, delivery);
+        }
+        Ok(delivery)
+    }
+
+    fn send_prompt_once(
+        &self,
+        session: &SessionId,
+        text: &str,
+        device: styr_core::ids::DeviceId,
+        id: Option<String>,
+    ) -> Result<crate::prompts::Delivery> {
         let summary = self
             .summary(session)?
             .filter(|s| s.shared)
