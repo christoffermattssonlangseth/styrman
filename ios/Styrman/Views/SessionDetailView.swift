@@ -1335,6 +1335,14 @@ struct Composer: View {
                     .foregroundStyle(Theme.textPrimary)
                     .padding(.horizontal, 14).padding(.top, 12)
                     .disabled(status == .done)
+                    #if targetEnvironment(macCatalyst)
+                    // The Mac: Return sends; Shift-Return (or Option-Return) starts a new line.
+                    .onKeyPress(.return, phases: .down) { press in
+                        guard press.modifiers.isEmpty else { return .ignored }
+                        if canSend { send() }
+                        return .handled
+                    }
+                    #endif
                     .onAppear {
                         if text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
                     }
