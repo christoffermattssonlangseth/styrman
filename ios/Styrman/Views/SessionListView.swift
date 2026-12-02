@@ -1,5 +1,29 @@
 import AVFoundation
 import SwiftUI
+#if DEBUG
+import os
+
+@MainActor
+enum SwitchSignpost {
+    private static let signposter = OSSignposter(subsystem: "styrman", category: "switch")
+    private static var active: (id: String, state: OSSignpostIntervalState)?
+
+    static func begin(_ id: String) {
+        if let prev = active {
+            signposter.endInterval("switch", prev.state)
+            active = nil
+        }
+        let state = signposter.beginInterval("switch", "\(id, privacy: .public)")
+        active = (id, state)
+    }
+
+    static func end(_ id: String) {
+        guard let cur = active, cur.id == id else { return }
+        signposter.endInterval("switch", cur.state)
+        active = nil
+    }
+}
+#endif
 
 struct SessionListView: View {
     @Environment(Machines.self) private var machines
@@ -69,6 +93,9 @@ struct SessionListView: View {
     /// Opening a session from the list: on its own on the Mac, on top on the phone.
     private func show(_ id: String) {
         #if targetEnvironment(macCatalyst)
+        #if DEBUG
+        SwitchSignpost.begin(id)
+        #endif
         path = [id]
         #else
         path.append(id)
@@ -107,6 +134,26 @@ struct SessionListView: View {
                 .task { await AppDelegate.enablePush() }
                 // Fetch the active sessions' conversations ahead, so opening one is instant.
                 .onChange(of: activeIds, initial: true) { _, ids in machines.preload(ids) }
+                #if DEBUG && targetEnvironment(macCatalyst)
+                // Profiling hook: STYR_CYCLE=1 switches through the first 6 sessions every 1.2s.
+                .task {
+                    guard ProcessInfo.processInfo.environment["STYR_CYCLE"] == "1" else { return }
+                    var i = 0
+                    while !Task.isCancelled {
+                        let top = all.filter { $0.helperOf == nil }
+                        let picks = Array((top.isEmpty ? all : top).prefix(6))
+                        if !picks.isEmpty {
+                            let id = picks[i % picks.count].id
+                            if path != [id] {
+                                SwitchSignpost.begin(id)
+                                path = [id]
+                            }
+                            i += 1
+                        }
+                        try? await Task.sleep(for: .milliseconds(1200))
+                    }
+                }
+                #endif
                 #if DEBUG
                 // UI automation (simulator): STYR_OPEN_FIRST=1 opens the first session once it appears.
                 .onChange(of: all.first?.id) { _, id in

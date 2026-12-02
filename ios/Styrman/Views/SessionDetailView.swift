@@ -31,7 +31,11 @@ struct SessionDetailView: View {
     /// with the newest few, so switching sessions is instant, and fills in the rest
     /// above, out of sight, a moment later.
     @State private var shown = Self.firstRows
+    #if targetEnvironment(macCatalyst)
+    private static let firstRows = 40
+    #else
     private static let firstRows = 30
+    #endif
     private static let page = 150
     @Environment(\.dismiss) private var dismiss
 
@@ -173,6 +177,11 @@ struct SessionDetailView: View {
             // Wake the Mac's voice now, so a reply read aloud starts without a wait.
             if speaker.autoRead { Task { await speaker.refreshMac() } }
         }
+        #if DEBUG
+        .task(id: sessionId) {
+            SwitchSignpost.end(sessionId)
+        }
+        #endif
         // Opened before its machine was known (a notification as the app starts):
         // follow it on the machine that turned out to have it.
         .onChange(of: ObjectIdentifier(connection)) { _, _ in connection.watch(sessionId) }
@@ -288,6 +297,11 @@ struct SessionDetailView: View {
             // The scroll anchors place the first page. Fill in the older rows
             // after the switch, and cancel the fill if this session closes first.
             .task(id: timeline.loaded) {
+                // The Mac switches sessions often: it keeps to the first rows (older
+                // ones with "Show earlier"), with no second layout after the switch.
+                #if targetEnvironment(macCatalyst)
+                return
+                #endif
                 guard timeline.loaded else { return }
                 do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
                 if atBottom, shown < Self.page { shown = Self.page }

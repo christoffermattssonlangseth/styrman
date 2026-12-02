@@ -152,7 +152,7 @@
 		F445AC68CBE4228A0508CEB6 /* WalkMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkMode.swift; sourceTree = "<group>"; };
 		F792F0291E195739A8245FAC /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		FA26C9FF4515CF1421F98E98 /* WalkBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkBanner.swift; sourceTree = "<group>"; };
-		"TEMP_499F918E-7F71-4CC3-824C-2401674A3AB4" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		"TEMP_617984F4-0EF6-440F-AA47-E3C12B5AFF5A" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -304,10 +304,10 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		"TEMP_04AA7AA8-0BC9-40A0-8509-175080A10211" /* ios */ = {
+		"TEMP_C82982DB-C9FD-4C16-8251-9AA91D51D76C" /* ios */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_499F918E-7F71-4CC3-824C-2401674A3AB4" /* Signing.xcconfig */,
+				"TEMP_617984F4-0EF6-440F-AA47-E3C12B5AFF5A" /* Signing.xcconfig */,
 			);
 			path = ios;
 			sourceTree = "<group>";
@@ -640,7 +640,7 @@
 		};
 		BAA986BF9E9D340762FAAD97 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_499F918E-7F71-4CC3-824C-2401674A3AB4" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_617984F4-0EF6-440F-AA47-E3C12B5AFF5A" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -752,7 +752,7 @@
 		};
 		ED1BF44AF1A5A2C8867941FD /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_499F918E-7F71-4CC3-824C-2401674A3AB4" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_617984F4-0EF6-440F-AA47-E3C12B5AFF5A" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;

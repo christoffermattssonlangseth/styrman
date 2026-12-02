@@ -29,7 +29,16 @@ struct ReplyText: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .text(let text) where selectable:
+                    #if targetEnvironment(macCatalyst)
+                    // The Mac: SwiftUI's text selects ranges there, and a UIKit text
+                    // view per reply made opening a session stall (~0.3 s for 30).
+                    Text(text).font(Self.prose).lineSpacing(3)
+                        .foregroundStyle(Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    #else
                     InlineSelectableText(text: text)
+                    #endif
                 case .text(let text):
                     Text(text).font(Self.prose).lineSpacing(3)
                         .foregroundStyle(Theme.textPrimary)
