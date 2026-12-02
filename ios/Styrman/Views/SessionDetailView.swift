@@ -27,8 +27,12 @@ struct SessionDetailView: View {
     @State private var atBottom = true
     /// Whether you're scrolling (dragging, or it's still gliding).
     @State private var scrollPhase: ScrollPhase = .idle
-    /// How many of the latest rows to draw (more with "Show earlier").
-    @State private var shown = 150
+    /// How many of the latest rows to draw (more with "Show earlier"). It opens
+    /// with the newest few, so switching sessions is instant, and fills in the rest
+    /// above, out of sight, a moment later.
+    @State private var shown = Self.firstRows
+    private static let firstRows = 30
+    private static let page = 150
     @Environment(\.dismiss) private var dismiss
 
     /// The approval waiting for an answer, if any: it's pinned above the message box.
@@ -292,6 +296,9 @@ struct SessionDetailView: View {
                     try? await Task.sleep(for: .milliseconds(150))
                     proxy.scrollTo("bottom", anchor: .bottom)
                     atBottom = true
+                    // Then the older rows, above what shows (the end stays in place).
+                    try? await Task.sleep(for: .milliseconds(250))
+                    if atBottom, shown < Self.page { shown = Self.page }
                 }
             }
         }
@@ -309,7 +316,7 @@ struct SessionDetailView: View {
                 let history = timeline.conversationHistory
                 let rows = history.rows
                 if rows.count > shown {
-                    Button("Show earlier") { shown += 150 }
+                    Button("Show earlier") { shown += Self.page }
                         .font(.footnote.weight(.medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
