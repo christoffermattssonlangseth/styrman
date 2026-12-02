@@ -321,6 +321,7 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             )),
         )
         .route("/v1/file/{session}/{file}", get(shown_file))
+        .route("/v1/mentioned/{session}", get(mentioned_file))
         .route(
             "/v1/speech",
             get(speech_status)
@@ -741,6 +742,43 @@ async fn shown_file(
         )
             .into_response(),
         Err(_) => error(StatusCode::NOT_FOUND, "no such file"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MentionedQuery {
+    path: String,
+}
+
+/// A PDF or image a session's reply names, for the phone to open (see `shown`).
+async fn mentioned_file(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(session): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<MentionedQuery>,
+) -> Response {
+    if let Err(r) = authed(&st, &headers) {
+        return r;
+    }
+    let daemon = st.daemon.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        daemon.mentioned_file(&SessionId::from(session.as_str()), &q.path)
+    })
+    .await;
+    match found {
+        Ok(Ok((bytes, mime, name))) => (
+            [
+                (axum::http::header::CONTENT_TYPE, mime.to_owned()),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    format!("inline; filename=\"{}\"", name.replace('"', "")),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read it"),
     }
 }
 

@@ -30,8 +30,54 @@ struct ReplyText: View {
     static let prose = Font.system(.body, design: .serif)
 
     static func inline(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(s)
+        FileMention.linked((try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(s))
+    }
+}
+
+/// A PDF or image a reply names (`VILMAS_SKRIVBOK.pdf`, `out/umap.png`): a link that
+/// opens it from the Mac (`styrman-file:` URLs, handled by the session's screen).
+enum FileMention {
+    static let scheme = "styrman-file"
+
+    /// A file name or path ending in a kind the phone can show; not part of a web address.
+    private nonisolated(unsafe) static let pattern = #/(?i)(?:^|[^\w/.:~-])((?:~/|\.{0,2}/)?\w[\w./~-]*\.(?:pdf|png|jpe?g|gif|webp|heic|svg|tiff?))(?![\w/-])/#
+
+    static func url(path: String) -> URL? {
+        var c = URLComponents()
+        c.scheme = scheme
+        c.host = "open"
+        c.queryItems = [URLQueryItem(name: "path", value: path)]
+        return c.url
+    }
+
+    static func path(of url: URL) -> String? {
+        guard url.scheme == scheme else { return nil }
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "path" }?.value
+    }
+
+    /// The paths `text` names, in order.
+    static func paths(in text: String) -> [String] {
+        text.matches(of: pattern).map { String($0.output.1) }
+    }
+
+    /// `a` with each file it names made a link (leaving links it already has).
+    static func linked(_ a: AttributedString) -> AttributedString {
+        var out = a
+        let plain = String(a.characters)
+        guard plain.contains(".") else { return out }
+        for m in plain.matches(of: pattern) {
+            let r = m.output.1.startIndex..<m.output.1.endIndex
+            let start = plain.distance(from: plain.startIndex, to: r.lowerBound)
+            let length = plain.distance(from: r.lowerBound, to: r.upperBound)
+            let lo = out.characters.index(out.startIndex, offsetBy: start)
+            let hi = out.characters.index(lo, offsetBy: length)
+            guard out[lo..<hi].runs.allSatisfy({ $0.link == nil }),
+                  let url = url(path: String(plain[r])) else { continue }
+            out[lo..<hi].link = url
+        }
+        return out
     }
 }
 
@@ -91,8 +137,12 @@ struct TableBlock: View {
 struct InlineSelectableText: UIViewRepresentable {
     let text: AttributedString
 
+    func makeCoordinator() -> LinkTaps { LinkTaps() }
+
     func makeUIView(context: Context) -> UITextView {
         let v = UITextView()
+        v.delegate = context.coordinator
+        context.coordinator.open = context.environment.openURL
         v.isEditable = false
         v.isSelectable = true
         v.isScrollEnabled = false
@@ -106,6 +156,7 @@ struct InlineSelectableText: UIViewRepresentable {
     }
 
     func updateUIView(_ v: UITextView, context: Context) {
+        context.coordinator.open = context.environment.openURL
         let new = SelectableText.render(text)
         if v.attributedText != new { v.attributedText = new }
     }
@@ -114,5 +165,17 @@ struct InlineSelectableText: UIViewRepresentable {
         let width = proposal.width ?? UIScreen.main.bounds.width - 32
         let fit = v.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         return CGSize(width: width, height: ceil(fit.height))
+    }
+}
+
+/// A link tapped in a UITextView goes where a SwiftUI link would: the screen's
+/// `openURL` (file mentions open from the Mac; web links in the browser).
+final class LinkTaps: NSObject, UITextViewDelegate {
+    var open: OpenURLAction?
+
+    func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,
+                  defaultAction: UIAction) -> UIAction? {
+        guard case .link(let url) = textItem.content, let open else { return defaultAction }
+        return UIAction { _ in open(url) }
     }
 }

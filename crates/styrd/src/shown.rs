@@ -115,12 +115,102 @@ impl Daemon {
         Ok((bytes, mime))
     }
 
+    /// A file the session mentions (a PDF or an image named in a reply), for the phone
+    /// to open: `path` as written, relative to the session's folder or absolute. A
+    /// bare name not found there is looked for in its subfolders (agents often name
+    /// just the file). Only kinds the phone can show, only inside the session's folder.
+    pub fn mentioned_file(
+        &self,
+        session: &SessionId,
+        path: &str,
+    ) -> Result<(Vec<u8>, &'static str, String)> {
+        let s = self
+            .summary(session)?
+            .filter(|s| s.shared)
+            .context("no such session")?;
+        let root = s
+            .cwd
+            .context("this session has no folder")?
+            .canonicalize()
+            .context("its folder is gone")?;
+        let path = path.trim().trim_start_matches("./");
+        let mime = mime_of(Path::new(path)).context("not a PDF or an image")?;
+        let wanted = if let Some(rest) = path.strip_prefix("~/") {
+            dirs_home()
+                .map(|h| h.join(rest))
+                .context("no home folder")?
+        } else {
+            root.join(path)
+        };
+        let found = match wanted.canonicalize() {
+            Ok(p) => p,
+            Err(_) if !path.contains('/') => find_below(&root, path).context("not found")?,
+            Err(_) => bail!("not found"),
+        };
+        if !found.starts_with(&root) {
+            bail!("only files in the session's folder can be opened");
+        }
+        let meta = std::fs::metadata(&found).context("not found")?;
+        if !meta.is_file() {
+            bail!("not a file");
+        }
+        if meta.len() > MAX_BYTES {
+            bail!("too big to open on the phone");
+        }
+        let name = found
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        Ok((std::fs::read(&found)?, mime, name))
+    }
+
     /// Remove a forgotten session's shown files.
     pub fn forget_shown(&self, session: &SessionId) {
         if let Some(d) = self.data_dir_path() {
             let _ = std::fs::remove_dir_all(folder(&d, session));
         }
     }
+}
+
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// The newest file called `name` a few levels below `root`, skipping hidden folders
+/// and build output; gives up after a few thousand entries.
+fn find_below(root: &Path, name: &str) -> Option<PathBuf> {
+    const SKIP: [&str; 5] = ["node_modules", "target", "build", "DerivedData", "venv"];
+    let mut todo = vec![(root.to_path_buf(), 0)];
+    let mut seen = 0;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    while let Some((dir, depth)) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > 5000 {
+                return best.map(|(_, p)| p);
+            }
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                if depth < 4 && !n.starts_with('.') && !SKIP.contains(&n.as_ref()) {
+                    todo.push((e.path(), depth + 1));
+                }
+            } else if n == name {
+                let at = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(t, _)| at > *t) {
+                    best = Some((at, e.path()));
+                }
+            }
+        }
+    }
+    best.and_then(|(_, p)| p.canonicalize().ok())
 }
 
 #[cfg(test)]
@@ -165,6 +255,55 @@ mod tests {
 
         d.forget_session(&s).unwrap();
         assert!(d.shown_file(&s, &file).is_err());
+    }
+
+    /// A PDF a reply names opens on the phone: by its path, or by its bare name from
+    /// a subfolder; nothing outside the session's folder, nothing but PDFs and images.
+    #[test]
+    fn a_mentioned_pdf_opens_and_nothing_else_does() {
+        use crate::store::Store;
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("skrivbok");
+        std::fs::create_dir_all(repo.join("out")).unwrap();
+        std::fs::write(repo.join("out/BOOK.pdf"), b"%PDF-1.7").unwrap();
+        std::fs::write(repo.join("notes.txt"), b"secret").unwrap();
+        std::fs::write(tmp.path().join("outside.pdf"), b"%PDF").unwrap();
+        let native = NativeSessionRef::new(AgentKind::Antigravity, "n");
+        let mut up = SessionUpdate::for_native(native.clone());
+        up.cwd = Some(repo.clone());
+        d.ingest(&up, EventSource::Daemon, vec![]).unwrap();
+        let s = d.set_sharing(&native, false).unwrap();
+        assert!(d.mentioned_file(&s, "out/BOOK.pdf").is_err(), "not shared");
+        d.set_sharing(&native, true).unwrap();
+
+        let (bytes, mime, name) = d.mentioned_file(&s, "./out/BOOK.pdf").unwrap();
+        assert_eq!(
+            (bytes.as_slice(), mime, name.as_str()),
+            (&b"%PDF-1.7"[..], "application/pdf", "BOOK.pdf")
+        );
+        assert_eq!(
+            d.mentioned_file(&s, "BOOK.pdf").unwrap().2,
+            "BOOK.pdf",
+            "found by name"
+        );
+        let abs = repo.join("out/BOOK.pdf");
+        assert!(
+            d.mentioned_file(&s, abs.to_str().unwrap()).is_ok(),
+            "absolute, inside"
+        );
+        assert!(
+            d.mentioned_file(&s, "notes.txt").is_err(),
+            "not a PDF or image"
+        );
+        assert!(
+            d.mentioned_file(&s, "../outside.pdf").is_err(),
+            "outside the folder"
+        );
+        let out = tmp.path().join("outside.pdf");
+        assert!(d.mentioned_file(&s, out.to_str().unwrap()).is_err());
+        assert!(d.mentioned_file(&s, "nope.pdf").is_err());
     }
 
     #[test]

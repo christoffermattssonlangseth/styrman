@@ -588,6 +588,35 @@ final class DaemonConnection {
         return body
     }
 
+    /// A PDF or image a session's reply names, fetched from the Mac (only files in the
+    /// session's folder) into a temporary file under its own name, for Quick Look.
+    func mentionedFile(session: String, path: String) async throws -> URL {
+        guard let creds = credentials, state == .connected else {
+            throw QuickAnswer.Failure.status(0, "Your Mac isn't connected.")
+        }
+        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        var c = URLComponents(url: base.appending(path: "v1/mentioned").appending(path: session),
+                              resolvingAgainstBaseURL: false)
+        c?.queryItems = [URLQueryItem(name: "path", value: path)]
+        guard let url = c?.url else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 60
+        let (body, resp) = try await self.session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let message = (try? JSONDecoder().decode([String: String].self, from: body))?["error"]
+            throw QuickAnswer.Failure.status(status, message.map { "the Mac says \($0)." } ?? "Couldn't load it (\(status)).")
+        }
+        let name = (resp as? HTTPURLResponse)?.suggestedFilename ?? (path as NSString).lastPathComponent
+        let safe = (name as NSString).lastPathComponent
+        let dir = FileManager.default.temporaryDirectory.appending(path: "mentioned").appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appending(path: safe.isEmpty || safe == ".." ? "file" : safe)
+        try body.write(to: file)
+        return file
+    }
+
     /// Where a shown file is kept on the phone (Caches: iOS may clear it; it's fetched again).
     nonisolated static func sharedFileCache(session: String, file: String) -> URL? {
         let safe = { (s: String) in s.filter { $0.isLetter || $0.isNumber || "._-".contains($0) } }

@@ -139,6 +139,19 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.prepareRetry(offline)?.wireId == ids[0], "Retry keeps the id")
     }
 
+    /// A PDF or image a reply names becomes a link that opens it from the Mac; web
+    /// addresses and other files don't.
+    @Test func mentionedFilesAreLinks() {
+        #expect(FileMention.paths(in: "and `VILMAS_SKRIVBOK.pdf` (92 pages) is rebuilt") == ["VILMAS_SKRIVBOK.pdf"])
+        #expect(FileMention.paths(in: "Saved figs/umap.PNG and ./out/a.jpeg, see ~/x/b.svg.") == ["figs/umap.PNG", "./out/a.jpeg", "~/x/b.svg"])
+        #expect(FileMention.paths(in: "https://example.com/paper.pdf and notes.txt and a.pdfx").isEmpty)
+        let a = ReplyText.inline("Open `BOOK.pdf` or [the site](https://x.org/a.pdf)")
+        let links = a.runs.compactMap(\.link)
+        #expect(links.count == 2)
+        #expect(FileMention.path(of: links[0]) == "BOOK.pdf")
+        #expect(links[1].absoluteString == "https://x.org/a.pdf", "a link it already has stays")
+    }
+
     /// A figure the agent showed (`styr show`) lands in the conversation, in order.
     @Test func aShownFigureIsInTheConversation() throws {
         let t = SessionTimeline(sessionId: "S")

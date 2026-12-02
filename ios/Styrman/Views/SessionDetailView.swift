@@ -1,4 +1,5 @@
 import PhotosUI
+import QuickLook
 import SwiftUI
 
 struct SessionDetailView: View {
@@ -15,6 +16,8 @@ struct SessionDetailView: View {
     @State private var showModel = false
     @State private var showUsage = false
     @State private var renaming: SessionSummary?
+    /// A file a reply names, fetched from the Mac, open in Quick Look.
+    @State private var mentioned: URL?
     /// Scrolled to (near) the end: new text is followed. Scrolled up to read, the
     /// conversation stays where you are while the reply is written.
     @State private var atBottom = true
@@ -54,11 +57,28 @@ struct SessionDetailView: View {
         return nil
     }
 
+    private func openMentioned(_ path: String) {
+        Task {
+            do {
+                mentioned = try await connection.mentionedFile(session: sessionId, path: path)
+            } catch {
+                connection.lastError = "Couldn't open \((path as NSString).lastPathComponent): \(error.localizedDescription)"
+            }
+        }
+    }
+
     var body: some View {
         let timeline = connection.timeline(for: sessionId)
         let summary = connection.session(sessionId)
         let agent = summary?.agent ?? .unknown
         conversation(timeline, summary: summary, agent: agent)
+        // A PDF or image a reply names: fetched from the Mac and opened full screen.
+        .environment(\.openURL, OpenURLAction { url in
+            guard let path = FileMention.path(of: url) else { return .systemAction }
+            openMentioned(path)
+            return .handled
+        })
+        .quickLookPreview($mentioned)
         .navigationTitle(summary.map { $0.name ?? $0.repoName } ?? "Session")
         .renameSession($renaming)
         .navigationBarTitleDisplayMode(.inline)
