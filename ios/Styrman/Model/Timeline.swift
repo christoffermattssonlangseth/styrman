@@ -90,10 +90,12 @@ final class SessionTimeline {
     }
     private var itemsRevision = 0
     private(set) var lastSeq: UInt64 = 0
+    private var restoredOffline = false
     /// History caught up and live events flowing.
     var isLive = false {
         didSet {
             if isLive {
+                if restoredOffline { restoredOffline = false }
                 if !loaded { loaded = true }
             } else {
                 if preview != nil { preview = nil }
@@ -473,11 +475,12 @@ final class SessionTimeline {
     }
 
     private func hold(_ id: String) {
-        holdUntil[id] = Date().addingTimeInterval(1.3)
+        let until = Date().addingTimeInterval(1.3)
+        holdUntil[id] = until
         let before = preview
         Task { [weak self] in
             try? await Task.sleep(for: Self.toolHold + .milliseconds(20))
-            guard let self else { return }
+            guard let self, self.holdUntil[id] == until else { return }
             // The step shows now: the text before it is done, if it's still here.
             if before != nil, self.preview == before { self.shrinkTask?.cancel(); self.preview = nil }
             self.holdUntil[id] = nil
@@ -490,16 +493,45 @@ final class SessionTimeline {
 
     var openPermissions: [PermissionItem] {
         _ = itemsRevision
-        guard !permissionIndex.isEmpty else { return [] }
+        guard !restoredOffline, !permissionIndex.isEmpty else { return [] }
         return permissionIndex.values.sorted().compactMap { i in
             if i < items.count, case .permission(_, let p) = items[i], p.isOpen { return p }
             return nil
         }
     }
 
+    /// Cached history can be read offline. Reconcile its prompt IDs only once
+    /// the daemon confirms the cursor, since this history could be stale.
+    func restoreHistory(_ events: [Event]) {
+        guard lastSeq == 0, !events.isEmpty else { return }
+        restoredOffline = true
+        apply(events, reconcilePending: false)
+        loaded = true
+    }
+
+    func resetHistory() {
+        isLive = false
+        loaded = false
+        restoredOffline = false
+        shrinkTask?.cancel()
+        items = []
+        lastSeq = 0
+        tasks = []
+        thinkingSince = nil
+        _hasContent = false
+        toolIndex.removeAll()
+        permissionIndex.removeAll()
+        messageIndex.removeAll()
+        toolSeen.removeAll()
+        planIndex = nil
+        holdUntil.removeAll()
+        recentReplies.removeAll()
+        lastPreview = nil
+    }
+
     /// Apply a batch of events in one mutation of `@Observable` state so history
     /// pages don't invalidate observers once per event.
-    func apply(_ events: [Event]) {
+    func apply(_ events: [Event], reconcilePending: Bool = true) {
         guard events.contains(where: { $0.seq > lastSeq }) else { return }
         var newItems = items
         var newTasks = tasks
@@ -511,7 +543,7 @@ final class SessionTimeline {
 
         for e in events where e.seq > newLastSeq {
             if trackTask(e, into: &newTasks) { tasksChanged = true }
-            if apply(e, items: &newItems, preview: &newPreview, status: &newStatus) {
+            if apply(e, items: &newItems, preview: &newPreview, status: &newStatus, reconcilePending: reconcilePending) {
                 itemsChanged = true
             }
             newLastSeq = e.seq
@@ -551,7 +583,7 @@ final class SessionTimeline {
         return i
     }
 
-    private func apply(_ e: Event, items: inout [TimelineItem], preview: inout String?, status: inout WorkStatus?) -> Bool {
+    private func apply(_ e: Event, items: inout [TimelineItem], preview: inout String?, status: inout WorkStatus?, reconcilePending: Bool) -> Bool {
         let key = "\(e.seq)"
         switch e.kind {
         case .assistantMessage, .userMessage, .permissionRequested, .turnEnded, .sessionEnded:
@@ -592,7 +624,7 @@ final class SessionTimeline {
             }
             // Match by text too: if the Mac lost track (restart), the prompt we
             // typed comes back looking like terminal input.
-            dropPending(text, fromPhone: fromPhone, promptId: promptId)
+            if reconcilePending { dropPending(text, fromPhone: fromPhone, promptId: promptId) }
             append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at), to: &items)
             return true
         case .assistantMessage(let id, let text, let delta):

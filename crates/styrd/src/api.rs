@@ -1200,13 +1200,25 @@ impl Connection {
             }
 
             ClientMsg::Subscribe { session, since_seq } => {
-                let visible = self.daemon.summary(&session)?.is_some_and(|s| s.shared);
-                if !visible {
+                let Some(summary) = self.daemon.summary(&session)?.filter(|s| s.shared) else {
                     return send(
                         tx,
                         &ServerMsg::Error {
                             message: format!("unknown session {session}"),
                             id: None,
+                        },
+                    )
+                    .await;
+                };
+                if since_seq > summary.last_seq {
+                    // A client retained history beyond this database's head.
+                    // Report the real head before sending any events for this session.
+                    self.subs.remove(&session);
+                    return send(
+                        tx,
+                        &ServerMsg::Subscribed {
+                            session,
+                            last_seq: summary.last_seq,
                         },
                     )
                     .await;

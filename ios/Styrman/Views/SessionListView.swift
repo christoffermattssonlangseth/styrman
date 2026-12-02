@@ -5,7 +5,7 @@ import os
 
 @MainActor
 enum SwitchSignpost {
-    private static let signposter = OSSignposter(subsystem: "styrman", category: "switch")
+    private static let signposter = OSSignposter(subsystem: "styrman", category: .pointsOfInterest)
     private static var active: (id: String, state: OSSignpostIntervalState)?
 
     static func begin(_ id: String) {
@@ -532,7 +532,7 @@ private struct CatalystSessionDetail: View {
         NavigationStack(path: Binding(get: { Array(navigation.path.dropFirst()) },
                                       set: { navigation.path = Array(navigation.path.prefix(1)) + $0 })) {
             if let id = navigation.selected {
-                SessionDetailView(sessionId: id).environment(machines.connection(for: id)).id(id)
+                SessionDetailView(sessionId: id).environment(machines.connection(for: id))
                     .navigationDestination(for: String.self) { id in
                         SessionDetailView(sessionId: id).environment(machines.connection(for: id))
                     }

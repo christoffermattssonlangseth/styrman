@@ -92,6 +92,10 @@ final class DaemonConnection {
     }
 
     @ObservationIgnored private var timelines: [String: SessionTimeline] = [:]
+    @ObservationIgnored private var cacheLoads: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var cachedPromptIDs: [String: Set<String>] = [:]
+    @ObservationIgnored private var cacheWork: Task<Void, Never>?
+    @ObservationIgnored private var subscriptions: [String: UInt64] = [:]
     @ObservationIgnored private var watched: Set<String> = []
     /// Recently opened sessions kept subscribed (most recent first) so switching
     /// back doesn't wait on a round trip or flip `isLive`.
@@ -187,6 +191,7 @@ final class DaemonConnection {
         let creds = try await Pairing.pair(link, deviceName: deviceName)
         try CredentialStore.change { $0.add(creds) }
         disconnect()
+        cancelCacheLoads()
         credentials = creds
         host = creds.host
         sessions = []
@@ -203,7 +208,10 @@ final class DaemonConnection {
 
     func forget() {
         disconnect()
+        cancelCacheLoads()
         if let creds = credentials {
+            let machine = creds.deviceId
+            queueCacheWork { await $0.forget(machine: machine) }
             try? CredentialStore.change { $0.remove(creds.deviceId) }
             UserDefaults.standard.removeObject(forKey: "outbox-\(creds.deviceId)")
         }
@@ -244,6 +252,8 @@ final class DaemonConnection {
         loop = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
+        subscriptions.removeAll()
+        queueCacheWork { await $0.flushAll() }
         sessionsLoaded = false
         timelines.values.forEach { $0.isLive = false }
         if credentials != nil, state != .unauthorized { state = .offline("Disconnected") }
@@ -316,14 +326,14 @@ final class DaemonConnection {
                 // Decode off the main actor so big history pages don't stall switching.
                 // One unreadable message must not drop the connection (it would come
                 // back on reconnect and drop it again, forever).
-                guard let decoded = await frameDecoder.decode(text) else { continue }
+                guard let (decoded, frame) = await frameDecoder.decode(text) else { continue }
                 guard !Task.isCancelled else { return greeted }
                 if case .hello = decoded {
                     greeted = true
                     activeURL = url
                     route = url == creds.wsURL ? .tailscale : .localNetwork
                 }
-                handle(decoded)
+                handle(decoded, frame: frame)
             }
         } catch {
             guard !Task.isCancelled else { return greeted }
@@ -334,6 +344,8 @@ final class DaemonConnection {
             }
         }
         sessionsLoaded = false
+        subscriptions.removeAll()
+        queueCacheWork { await $0.flushAll() }
         for tl in timelines.values {
             tl.isLive = false
             tl.markInFlightUnconfirmed()
@@ -365,7 +377,7 @@ final class DaemonConnection {
         }
     }
 
-    private func handle(_ msg: ServerMsg) {
+    private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
         case .hello(_, _, _, let host, let warnings, let usageSupported, let lan):
             remember(lan)
@@ -389,6 +401,14 @@ final class DaemonConnection {
             recent.removeAll { !ids.contains($0) }
             if resubscribe {
                 resubscribe = false
+                // Older daemons echo an oversized cursor in Subscribed. Their first
+                // session snapshot still gives us the actual head before we subscribe.
+                for summary in list {
+                    if let tl = timelines[summary.id],
+                       SessionEventCache.needsReset(requested: tl.lastSeq, reported: summary.lastSeq) {
+                        resetHistory(summary.id, timeline: tl)
+                    }
+                }
                 let live = watched.union(preloaded).union(recent)
                 for id in live { subscribe(id) }
                 // Messages still to go for a session that isn't open: subscribing
@@ -401,6 +421,8 @@ final class DaemonConnection {
                         saveOutbox()
                     }
                 }
+            } else {
+                for id in watched.union(preloaded).union(recent) where ids.contains(id) { subscribe(id) }
             }
         case .sessionUpdated(let s):
             var next = sessions
@@ -408,16 +430,36 @@ final class DaemonConnection {
             next.append(s)
             next.sort { $0.updatedMs > $1.updatedMs }
             if next != sessions { sessions = next }
+            if wantsSubscription(s.id), timelines[s.id]?.isLive != true { subscribe(s.id) }
         case .sessionRemoved(let id):
             sessions.removeAll { $0.id == id }
             watched.remove(id)
             preloaded.remove(id)
             recent.removeAll { $0 == id }
-            timelines[id]?.isLive = false
+            subscriptions.removeValue(forKey: id)
+            cacheLoads.removeValue(forKey: id)?.cancel()
+            if let tl = timelines[id] {
+                resetHistory(id, timeline: tl)
+            } else if let key = cacheKey(id) {
+                queueCacheWork { await $0.remove(key) }
+            }
         case .events(let sid, let events):
-            timelines[sid]?.apply(events)
-        case .subscribed(let sid, _):
-            if let tl = timelines[sid] {
+            applyEvents(events, session: sid, frame: frame)
+        case .subscribed(let sid, let lastSeq):
+            if let requested = subscriptions.removeValue(forKey: sid), let tl = timelines[sid] {
+                if SessionEventCache.needsReset(requested: requested, reported: lastSeq) {
+                    resetHistory(sid, timeline: tl)
+                    subscribe(sid)
+                    break
+                }
+                if let ids = cachedPromptIDs.removeValue(forKey: sid) {
+                    for id in ids { tl.dropPending("", promptId: id) }
+                    saveOutbox()
+                }
+                guard wantsSubscription(sid) else {
+                    send(.unsubscribe(session: sid))
+                    break
+                }
                 tl.isLive = true
                 // Warm cached display rows for background-preloaded sessions so
                 // opening them doesn't build the history on the click.
@@ -435,7 +477,7 @@ final class DaemonConnection {
                 }
             }
         case .event(let e):
-            timelines[e.session]?.apply([e])
+            applyEvents([e], session: e.session, frame: frame)
         case .promptQueued(let sid, let text, _, let id):
             timelines[sid]?.markQueued(text, id: id)
             saveOutbox()
@@ -484,12 +526,13 @@ final class DaemonConnection {
         if let t = timelines[id] { return t }
         let t = SessionTimeline(sessionId: id)
         timelines[id] = t
+        loadHistory(id, timeline: t)
         return t
     }
 
     func watch(_ id: String) {
         touchRecent(id)
-        let alreadyLive = timelines[id]?.isLive == true
+        let alreadyLive = timeline(for: id).isLive
         watched.insert(id)
         if state == .connected, !alreadyLive { subscribe(id) }
     }
@@ -509,8 +552,7 @@ final class DaemonConnection {
         while recent.count > Self.recentLimit {
             let evicted = recent.removeLast()
             if !watched.contains(evicted) && !preloaded.contains(evicted) {
-                send(.unsubscribe(session: evicted))
-                timelines[evicted]?.isLive = false
+                unsubscribe(evicted)
             }
         }
     }
@@ -524,18 +566,100 @@ final class DaemonConnection {
         let want = Set(ids)
         let kept = watched.union(recent)
         for id in preloaded.subtracting(want) where !kept.contains(id) {
-            send(.unsubscribe(session: id))
-            timelines[id]?.isLive = false
+            unsubscribe(id)
         }
         let new = want.subtracting(preloaded)
         preloaded = want
-        if state == .connected {
-            for id in new where timelines[id]?.isLive != true { subscribe(id) }
+        for id in new {
+            if !timeline(for: id).isLive { subscribe(id) }
         }
     }
 
+    private func wantsSubscription(_ id: String) -> Bool {
+        watched.contains(id) || preloaded.contains(id) || recent.contains(id) || timelines[id]?.hasResendable == true
+    }
+
+    private func unsubscribe(_ id: String) {
+        // Let the outstanding acknowledgement distinguish this request from a
+        // new watch of the same session on this socket.
+        if subscriptions[id] == nil { send(.unsubscribe(session: id)) }
+        timelines[id]?.isLive = false
+    }
+
     private func subscribe(_ id: String) {
-        send(.subscribe(session: id, sinceSeq: timeline(for: id).lastSeq))
+        guard state == .connected, sessionsLoaded, let socket = task, let summary = session(id),
+              wantsSubscription(id), subscriptions[id] == nil else { return }
+        let tl = timeline(for: id)
+        guard cacheLoads[id] == nil, !tl.isLive else { return }
+        if cachedPromptIDs[id] != nil,
+           SessionEventCache.needsReset(requested: tl.lastSeq, reported: summary.lastSeq) {
+            resetHistory(id, timeline: tl)
+        }
+        let since = tl.lastSeq
+        subscriptions[id] = since
+        send(.subscribe(session: id, sinceSeq: since)) { [weak self, weak socket] in
+            guard let self, let socket, self.task === socket else { return }
+            self.subscriptions.removeValue(forKey: id)
+        }
+    }
+
+    // MARK: Disk history
+
+    private func cacheKey(_ id: String) -> SessionEventCache.Key? {
+        credentials.map { .init(machine: $0.deviceId, session: id) }
+    }
+
+    private func queueCacheWork(_ operation: @escaping @Sendable (SessionEventCache) async -> Void) {
+        let previous = cacheWork
+        cacheWork = Task.detached {
+            _ = await previous?.value
+            await operation(.shared)
+        }
+    }
+
+    private func cancelCacheLoads() {
+        for load in cacheLoads.values { load.cancel() }
+        cacheLoads.removeAll()
+        cachedPromptIDs.removeAll()
+    }
+
+    private func loadHistory(_ id: String, timeline: SessionTimeline) {
+        guard let key = cacheKey(id) else { return }
+        let previous = cacheWork
+        cacheLoads[id] = Task { [weak self, weak timeline] in
+            _ = await previous?.value
+            guard !Task.isCancelled else { return }
+            let events = await SessionEventCache.shared.load(key)
+            guard !Task.isCancelled, let self, let timeline, self.timelines[id] === timeline else { return }
+            self.cacheLoads.removeValue(forKey: id)
+            if let last = events.last, !self.sessionsLoaded ||
+                !SessionEventCache.needsReset(requested: last.seq, reported: self.session(id)?.lastSeq ?? last.seq) {
+                timeline.restoreHistory(events)
+                let pending = Set(timeline.pending.map(\.wireId))
+                self.cachedPromptIDs[id] = pending.isEmpty ? [] : Set(events.compactMap {
+                    if case .userMessage(_, _, let promptId?) = $0.kind, pending.contains(promptId) { return promptId }
+                    return nil
+                })
+            } else if !events.isEmpty {
+                self.queueCacheWork { await $0.remove(key) }
+            }
+            self.subscribe(id)
+        }
+    }
+
+    private func resetHistory(_ id: String, timeline: SessionTimeline) {
+        cachedPromptIDs.removeValue(forKey: id)
+        timeline.resetHistory()
+        if let key = cacheKey(id) { queueCacheWork { await $0.remove(key) } }
+    }
+
+    private func applyEvents(_ events: [Event], session id: String, frame: Data) {
+        guard let tl = timelines[id], tl.isLive || subscriptions[id] != nil else { return }
+        let before = tl.lastSeq
+        tl.apply(events)
+        let after = tl.lastSeq
+        guard after > before, let key = cacheKey(id) else { return }
+        queueCacheWork { await $0.append(frame, to: key, after: before, through: after) }
     }
 
     func session(_ id: String) -> SessionSummary? {
@@ -882,9 +1006,10 @@ final class DaemonConnection {
 private actor FrameDecoder {
     private let decoder = JSONDecoder()
 
-    func decode(_ text: String) -> ServerMsg? {
-        guard let data = text.data(using: .utf8) else { return nil }
-        return try? decoder.decode(ServerMsg.self, from: data)
+    func decode(_ text: String) -> (ServerMsg, Data)? {
+        guard let data = text.data(using: .utf8),
+              let message = try? decoder.decode(ServerMsg.self, from: data) else { return nil }
+        return (message, data)
     }
 }
 

@@ -177,6 +177,17 @@ async fn phone_api_end_to_end() {
     send(&mut ws, json!({"type": "subscribe", "session": "nope"})).await;
     assert!(matches!(recv(&mut ws).await, ServerMsg::Error { .. }));
 
+    // A cached cursor beyond the daemon's head gets the real head, without backfill.
+    send(
+        &mut ws,
+        json!({"type": "subscribe", "session": sid, "since_seq": 99}),
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut ws).await,
+        ServerMsg::Subscribed { last_seq: 3, .. }
+    ));
+
     // Subscribe from seq 1: backfill the rest, then live events.
     send(
         &mut ws,

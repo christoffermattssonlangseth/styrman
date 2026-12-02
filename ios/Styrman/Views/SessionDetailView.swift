@@ -32,11 +32,14 @@ struct SessionDetailView: View {
     /// above, out of sight, a moment later.
     @State private var shown = Self.firstRows
     #if targetEnvironment(macCatalyst)
-    private static let firstRows = 40
+    private static let firstRows = 14
     #else
     private static let firstRows = 30
     #endif
     private static let page = 150
+    /// Which (session, machine) we last called `watch` on, so switching without
+    /// destroying the view unsubscribes the right pair.
+    @State private var watchedTarget: (id: String, connection: DaemonConnection)?
     @Environment(\.dismiss) private var dismiss
 
     private func latestReply(_ timeline: SessionTimeline) -> (id: String, text: String)? {
@@ -173,7 +176,7 @@ struct SessionDetailView: View {
         }
 
         .onAppear {
-            connection.watch(sessionId)
+            syncWatch()
             // Wake the Mac's voice now, so a reply read aloud starts without a wait.
             if speaker.autoRead { Task { await speaker.refreshMac() } }
         }
@@ -182,15 +185,38 @@ struct SessionDetailView: View {
             SwitchSignpost.end(sessionId)
         }
         #endif
+        .onChange(of: sessionId) { _, _ in
+            walk?.turnOff()
+            speaker.stop()
+            shown = Self.firstRows
+            atBottom = true
+            scrollPhase = .idle
+            opening = nil
+            mentioned = nil
+            showTerminal = false
+            showChanges = false
+            showModel = false
+            showUsage = false
+            confirmEnd = false
+            renaming = nil
+            let tl = connection.timeline(for: sessionId)
+            baseline = tl.isLive ? .some(latestReply(tl)?.id) : nil
+            syncWatch()
+        }
         // Opened before its machine was known (a notification as the app starts):
         // follow it on the machine that turned out to have it.
-        .onChange(of: ObjectIdentifier(connection)) { _, _ in connection.watch(sessionId) }
+        .onChange(of: ObjectIdentifier(connection)) { _, _ in syncWatch() }
         .onChange(of: timeline.isLive, initial: true) { _, live in
             if live, baseline == nil { baseline = .some(latest?.id) }
         }
         .onDisappear {
             walk?.turnOff()
-            connection.unwatch(sessionId)
+            if let prev = watchedTarget {
+                prev.connection.unwatch(prev.id)
+                watchedTarget = nil
+            } else {
+                connection.unwatch(sessionId)
+            }
             speaker.stop()
         }
         // Read new replies aloud as they arrive (when switched on; walk mode reads
@@ -201,6 +227,13 @@ struct SessionDetailView: View {
             if speaker.autoRead, walk?.isOn != true { speaker.speak(latest.text, id: id, agent: agent) }
         }
         .modifier(walkTriggers(summary: summary, reply: latest, permission: permission))
+    }
+
+    private func syncWatch() {
+        if let prev = watchedTarget, prev.id == sessionId, prev.connection === connection { return }
+        if let prev = watchedTarget { prev.connection.unwatch(prev.id) }
+        connection.watch(sessionId)
+        watchedTarget = (sessionId, connection)
     }
 
     /// What walk mode follows: the turn ending (the session waits for you, with its
@@ -293,6 +326,11 @@ struct SessionDetailView: View {
                 guard new > old else { return }
                 atBottom = true
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            // Switching sessions without recreating the ScrollView: land at the bottom.
+            .onChange(of: sessionId) { _, _ in
+                atBottom = true
+                proxy.scrollTo("bottom", anchor: .bottom)
             }
             // The scroll anchors place the first page. Fill in the older rows
             // after the switch, and cancel the fill if this session closes first.
@@ -1273,6 +1311,8 @@ struct Composer: View {
     @State private var pickingFiles = false
     @State private var pickingPhotos = false
     @State private var sending = false
+    /// The session an attachment send is for (nil once you switch away).
+    @State private var sendingFor: String?
 
     /// Text goes even while the Mac isn't connected (it waits on the phone);
     /// attachments must be uploaded first.
@@ -1300,6 +1340,8 @@ struct Composer: View {
             return
         }
         sending = true
+        sendingFor = sessionId
+        let target = sessionId
         let files = attachments
         let message = text
         Task {
@@ -1307,15 +1349,21 @@ struct Composer: View {
             var paths: [String] = []
             for f in files {
                 do {
-                    paths.append(try await connection.upload(session: sessionId, name: f.name, data: f.data))
+                    paths.append(try await connection.upload(session: target, name: f.name, data: f.data))
                 } catch {
                     connection.lastError = "Couldn't send \(f.name): \(error.localizedDescription)"
                     return
                 }
             }
-            if connection.sendPrompt(session: sessionId, text: AttachedFiles.compose(message, paths: paths)) {
-                text = ""
-                attachments = []
+            if connection.sendPrompt(session: target, text: AttachedFiles.compose(message, paths: paths)) {
+                // Switched away meanwhile: the box now holds the other session's
+                // draft, so only the sent session's saved draft goes.
+                if sendingFor == target {
+                    text = ""
+                    attachments = []
+                } else {
+                    UserDefaults.standard.removeObject(forKey: "draft.\(target)")
+                }
             }
         }
     }
@@ -1356,6 +1404,14 @@ struct Composer: View {
                     #endif
                     .onAppear {
                         if text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
+                    }
+                    .onChange(of: sessionId) { _, _ in
+                        sendingFor = nil
+                        takesTranscript = false
+                        dictation?.stop()
+                        beforeDictation = ""
+                        attachments = []
+                        text = UserDefaults.standard.string(forKey: draftKey) ?? ""
                     }
                     .onChange(of: text) { _, t in
                         let d = UserDefaults.standard
@@ -1485,8 +1541,9 @@ struct Composer: View {
         }
         .onDisappear { dictation?.stop() }
         #if targetEnvironment(macCatalyst)
-        // The Mac: a session you switch to is ready to type into.
-        .task {
+        // The Mac: a session you switch to is ready to type into (the box is reused
+        // from session to session, so this runs on each switch).
+        .task(id: sessionId) {
             try? await Task.sleep(for: .milliseconds(50))
             if status != .done { focused = true }
         }
@@ -1957,25 +2014,36 @@ struct Shimmer: View {
     let text: String
     var color: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sweep = false
 
     var body: some View {
         if reduceMotion {
             Text(text).foregroundStyle(color)
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 20)) { ctx in
-                let n = text.count
-                // One pass about every two seconds, with a pause off the end.
-                let head = (ctx.date.timeIntervalSinceReferenceDate / 0.07)
-                    .truncatingRemainder(dividingBy: Double(n + 14)) - 3
-                var out = AttributedString()
-                for (i, ch) in text.enumerated() {
-                    var a = AttributedString(String(ch))
-                    let d = abs(Double(i) - head)
-                    a.foregroundColor = color.opacity(d < 2.5 ? 0.45 + 0.2 * d : 1)
-                    out += a
+            // GPU-composited gradient mask instead of rebuilding per-character
+            // AttributedStrings on a 20 Hz TimelineView.
+            Text(text)
+                .foregroundStyle(color)
+                .overlay {
+                    GeometryReader { geo in
+                        let w = max(geo.size.width, 40)
+                        LinearGradient(
+                            colors: [.clear, .white.opacity(0.55), .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: w * 0.45)
+                        .offset(x: sweep ? w * 1.15 : -w * 0.6)
+                    }
+                    .blendMode(.sourceAtop)
+                    .allowsHitTesting(false)
                 }
-                return Text(out)
-            }
+                .compositingGroup()
+                .onAppear {
+                    withAnimation(.linear(duration: 1.8).repeatForever(autoreverses: false)) {
+                        sweep = true
+                    }
+                }
         }
     }
 }
@@ -2744,15 +2812,23 @@ struct ExchangeCard: View {
                 AgentAvatar(agent: asker, size: 20)
                 Image(systemName: "arrow.left.arrow.right").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                 AgentAvatar(agent: exchange.agent, size: 20)
-                (Text(exchange.agent.displayName).fontWeight(.semibold)
-                 + Text(" · \(exchange.repo)").foregroundColor(.secondary))
-                    .font(.footnote).lineLimit(1)
+                // The helper's name and "Open" always show in full; the folder
+                // and the count give way on a narrow screen.
+                Text(exchange.agent.displayName).fontWeight(.semibold)
+                    .font(.footnote).lineLimit(1).fixedSize()
+                Text("· \(exchange.repo)").foregroundStyle(.secondary)
+                    .font(.footnote).lineLimit(1).truncationMode(.tail)
+                    .layoutPriority(-1)
                 Spacer(minLength: 4)
                 let n = thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo }.count
                 if n > 1 {
                     let r = PeerExchange.rounds(thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo }).count
-                    Text(r > 1 ? "\(n) exchanges · \(r) rounds" : "\(n) exchanges")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                    ViewThatFits(in: .horizontal) {
+                        Text(r > 1 ? "\(n) exchanges · \(r) rounds" : "\(n) exchanges")
+                        if r > 1 { Text("\(n) · \(r) rounds") }
+                        Text("\(n)")
+                    }
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if let helper {
                     NavigationLink(value: helper.id) {
@@ -2761,6 +2837,7 @@ struct ExchangeCard: View {
                             Image(systemName: "chevron.right").font(.caption2.weight(.bold))
                         }
                         .font(.footnote.weight(.medium)).foregroundStyle(c)
+                        .fixedSize()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open \(exchange.agent.displayName)'s session")
