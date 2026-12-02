@@ -198,14 +198,34 @@ fn tailscale_dns_name_from_cli() -> Option<String> {
         if !out.status.success() {
             continue;
         }
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        let name = v["Self"]["DNSName"]
-            .as_str()?
-            .trim_end_matches('.')
-            .to_owned();
-        return (name.ends_with(".ts.net") && !name.contains('/')).then_some(name);
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            continue;
+        };
+        if let Some(name) = own_dns_name(&v, &tailscale_addrs()) {
+            return Some(name);
+        }
     }
     None
+}
+
+/// `Self.DNSName` from `tailscale status --json`, if that Tailscale is the one with
+/// our addresses: a Mac can have two (the app, and a stale Homebrew daemon whose
+/// CLI answers for another, older node), and the phone must get this one's name.
+fn own_dns_name(status: &serde_json::Value, ours: &[IpAddr]) -> Option<String> {
+    let me = &status["Self"];
+    let ips: Vec<IpAddr> = me["TailscaleIPs"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|ip| ip.as_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !ours.is_empty() && !ips.iter().any(|ip| ours.contains(ip)) {
+        return None;
+    }
+    let name = me["DNSName"].as_str()?.trim_end_matches('.').to_owned();
+    (name.ends_with(".ts.net") && !name.contains('/')).then_some(name)
 }
 
 /// Close listeners whose address is gone.
@@ -1614,5 +1634,26 @@ mod heal_tests {
             "tried recently"
         );
         assert!(should_heal(at(631), t0, Some(at(30)), true));
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn another_tailscales_name_is_not_ours() {
+        let status = |ip: &str| serde_json::json!({"Self": {"DNSName": "mac-1.tailnet.ts.net.", "TailscaleIPs": [ip]}});
+        let ours: Vec<IpAddr> = vec!["100.115.223.38".parse().unwrap()];
+        assert_eq!(own_dns_name(&status("100.103.80.11"), &ours), None);
+        assert_eq!(
+            own_dns_name(&status("100.115.223.38"), &ours).as_deref(),
+            Some("mac-1.tailnet.ts.net")
+        );
+        assert_eq!(
+            own_dns_name(&status("100.103.80.11"), &[]).as_deref(),
+            Some("mac-1.tailnet.ts.net"),
+            "no addresses to check against: take its word"
+        );
     }
 }
