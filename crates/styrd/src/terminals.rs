@@ -609,6 +609,22 @@ impl Terminals {
         back
     }
 
+    /// Drop the prompts waiting to be typed for it (no longer shared).
+    pub fn clear_queue(&self, session: &SessionId) {
+        if self.lock().queue.remove(session).is_some() {
+            self.saver.save(session, "terminal", None);
+        }
+    }
+
+    /// What's waiting to be typed for it, left in place.
+    pub fn queued(&self, session: &SessionId) -> Vec<QueuedPrompt> {
+        self.lock()
+            .queue
+            .get(session)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn forget(&self, session: &SessionId) {
         let mut g = self.lock();
         if let Some(l) = g.launch_of.remove(session) {

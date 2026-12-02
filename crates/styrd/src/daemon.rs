@@ -189,7 +189,14 @@ impl Daemon {
     fn keep_queues(self: &Arc<Self>) -> Result<()> {
         let kept = self.lock().store.queued_prompts()?;
         let mut stale = std::collections::HashSet::new();
+        let mut back = std::collections::HashSet::new();
         for (session, queue, p) in kept {
+            // Kept in both queues (moved between them as styrd stopped): once.
+            if let Some(id) = &p.id
+                && !back.insert(id.clone())
+            {
+                continue;
+            }
             let open = self
                 .summary(&session)?
                 .is_some_and(|s| s.shared && s.status != styr_core::SessionStatus::Done);
@@ -217,21 +224,35 @@ impl Daemon {
                 g.store.save_queue(session, queue, &[])?;
             }
         }
-        let (tx, rx) = std::sync::mpsc::channel::<crate::prompts::SavedQueue>();
+        let (tx, rx) = std::sync::mpsc::channel::<crate::prompts::QueueWrite>();
         self.prompts.saver.connect(tx.clone());
         self.terminals.saver.connect(tx);
         let weak = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("styrd-queues".into())
             .spawn(move || {
-                for q in rx {
-                    let Some(d) = weak.upgrade() else { break };
-                    if let Err(e) = d.lock().store.save_queue(&q.session, q.queue, &q.prompts) {
-                        tracing::warn!(session = %q.session, "couldn't keep the prompt queue: {e:#}");
+                for msg in rx {
+                    match msg {
+                        crate::prompts::QueueWrite::Save(q) => {
+                            let Some(d) = weak.upgrade() else { break };
+                            if let Err(e) =
+                                d.lock().store.save_queue(&q.session, q.queue, &q.prompts)
+                            {
+                                tracing::warn!(session = %q.session, "couldn't keep the prompt queue: {e:#}");
+                            }
+                        }
+                        crate::prompts::QueueWrite::Flush(done) => {
+                            let _ = done.send(());
+                        }
                     }
                 }
             })?;
         Ok(())
+    }
+
+    /// Before stopping: every change to the queues so far is in the store.
+    pub fn flush_queues(&self) {
+        self.prompts.saver.flush();
     }
 
     pub fn adapter(&self, agent: AgentKind) -> Option<&Arc<dyn AgentAdapter>> {
@@ -638,6 +659,7 @@ impl Daemon {
         )?;
         if !shared {
             self.prompts.clear(&id);
+            self.terminals.clear_queue(&id);
         }
         Ok(id)
     }
@@ -1361,12 +1383,15 @@ impl Daemon {
     /// (here and on disk); prompts waiting to be typed go to its Stop hook instead.
     fn unlink_terminal(&self, session: &SessionId) -> Result<()> {
         let launch = self.terminals.launch_of(session);
-        let waiting = self.terminals.unlink(session);
+        // Into the hook's queue first, then out of the terminal's: kept on disk in
+        // that order, a crash between can't lose them (a copy kept twice is put back once).
+        let waiting = self.terminals.queued(session);
+        for p in &waiting {
+            self.prompts.submit(session, p.clone());
+        }
+        self.terminals.unlink(session);
         self.lock().store.clear_launch(session)?;
         tracing::info!(%session, ?launch, n = waiting.len(), "session is not in its terminal; unlinked");
-        for p in waiting {
-            self.prompts.submit(session, p);
-        }
         Ok(())
     }
 

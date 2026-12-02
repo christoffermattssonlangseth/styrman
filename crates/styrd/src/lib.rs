@@ -145,6 +145,7 @@ pub async fn run_with(
     };
     let api = tokio::spawn(api::run_listeners(daemon.clone(), api_cfg, stop_rx));
     tracing::info!(socket = %paths.socket.display(), db = %paths.db.display(), "styrd {} ready", styr_core::VERSION);
+    let keeper = daemon.clone();
     let result = ipc::serve(daemon, listener, shutdown).await;
     let _ = stop_tx.send(true);
     let _ = api.await;
@@ -152,6 +153,8 @@ pub async fn run_with(
     let _ = live.await;
     let _ = follower.await;
     let _ = reaper.await;
+    // Every change to the prompt queues is in the store before stopping.
+    keeper.flush_queues();
     let _ = std::fs::remove_file(&paths.socket);
     tracing::info!("styrd stopped");
     result

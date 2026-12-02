@@ -43,13 +43,19 @@ pub struct SavedQueue {
     pub prompts: Vec<QueuedPrompt>,
 }
 
+/// What the queue writer is told: keep a queue, or say when all before is kept.
+pub enum QueueWrite {
+    Save(SavedQueue),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
 /// Where a queue reports its changes: a channel to the writer, so the queue's own
 /// lock is never held while the store's is taken.
 #[derive(Default)]
-pub struct QueueSaver(std::sync::OnceLock<std::sync::mpsc::Sender<SavedQueue>>);
+pub struct QueueSaver(std::sync::OnceLock<std::sync::mpsc::Sender<QueueWrite>>);
 
 impl QueueSaver {
-    pub fn connect(&self, tx: std::sync::mpsc::Sender<SavedQueue>) {
+    pub fn connect(&self, tx: std::sync::mpsc::Sender<QueueWrite>) {
         let _ = self.0.set(tx);
     }
 
@@ -60,11 +66,21 @@ impl QueueSaver {
         now: Option<&VecDeque<QueuedPrompt>>,
     ) {
         if let Some(tx) = self.0.get() {
-            let _ = tx.send(SavedQueue {
+            let _ = tx.send(QueueWrite::Save(SavedQueue {
                 session: session.clone(),
                 queue,
                 prompts: now.map(|q| q.iter().cloned().collect()).unwrap_or_default(),
-            });
+            }));
+        }
+    }
+
+    /// Wait (a little) until every change so far is in the store: before stopping.
+    pub fn flush(&self) {
+        if let Some(tx) = self.0.get() {
+            let (done, wait) = std::sync::mpsc::channel();
+            if tx.send(QueueWrite::Flush(done)).is_ok() {
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+            }
         }
     }
 }
@@ -272,7 +288,8 @@ mod tests {
                 .unwrap();
             d.send_prompt(&s, "then commit", "phone".into(), None)
                 .unwrap();
-            // The writer keeps it a moment later.
+            // Kept by the writer; a flush waits for it (as styrd does when stopping).
+            d.flush_queues();
             let check = Store::open(&db).unwrap();
             for _ in 0..100 {
                 if check.queued_prompts().unwrap().len() == 2 {
@@ -311,6 +328,40 @@ mod tests {
         drop(d);
         let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
         assert_eq!(d.prompts.queued(&session), 0);
+        assert!(
+            Store::open(&db)
+                .unwrap()
+                .queued_prompts()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// No longer shared: nothing still waits to be typed into its terminal, here or
+    /// on disk.
+    #[test]
+    fn unsharing_drops_what_waits_for_the_terminal() {
+        use crate::store::Store;
+        use styr_core::event::EventSource;
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("styrd.sqlite");
+        let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "t");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let s = d.set_sharing(&native, true).unwrap();
+        d.terminals.enqueue(&s, p("typed later"));
+        d.flush_queues();
+        assert_eq!(Store::open(&db).unwrap().queued_prompts().unwrap().len(), 1);
+        d.set_sharing(&native, false).unwrap();
+        d.flush_queues();
+        assert!(d.terminals.queued(&s).is_empty());
         assert!(
             Store::open(&db)
                 .unwrap()
