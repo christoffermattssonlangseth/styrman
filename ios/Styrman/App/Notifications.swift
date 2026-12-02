@@ -78,7 +78,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         [.banner, .list, .sound]
     }
 
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+    // The completion-handler form, called back on the main thread: with the async
+    // form iOS finishes the tap from a background thread, and UIKit stops the app
+    // (an assertion in its state-restoration snapshot).
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping @Sendable () -> Void) {
+        let tap = TappedNotification(response: response, center: center)
+        Task { @MainActor in
+            await self.handle(tap.response, center: tap.center)
+            completionHandler()
+        }
+    }
+
+    private nonisolated func handle(_ response: UNNotificationResponse, center: UNUserNotificationCenter) async {
         let content = response.notification.request.content
         let info = content.userInfo
         let session = info["session"] as? String
@@ -128,4 +140,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             self.openPendingSession()
         }
     }
+}
+
+/// A tapped notification handed to the task that answers it (UIKit doesn't mark
+/// the response Sendable; it's only read).
+private struct TappedNotification: @unchecked Sendable {
+    let response: UNNotificationResponse
+    let center: UNUserNotificationCenter
 }
