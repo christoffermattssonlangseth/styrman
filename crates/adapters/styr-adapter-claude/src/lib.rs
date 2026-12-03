@@ -445,6 +445,9 @@ impl AgentAdapter for ClaudeAdapter {
 
     fn render_reply(&self, hook: &RawHook, decision: &HookDecision) -> Option<Value> {
         match (hook.event.as_str(), decision) {
+            ("SessionStart", HookDecision::SessionContext(text)) => Some(json!({
+                "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}
+            })),
             (_, HookDecision::PassThrough) => None,
             ("UserPromptSubmit", HookDecision::Consume { message }) => {
                 Some(json!({"continue": false, "stopReason": message}))

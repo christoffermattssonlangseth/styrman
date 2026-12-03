@@ -20,6 +20,8 @@ use tokio::sync::broadcast;
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // short-lived broadcast values
 pub enum BusMsg {
+    TasksChanged,
+    PipelineWake,
     /// A persisted event of a shared session.
     Event(Event),
     /// A session's summary (status, metadata, sharing) may have changed.
@@ -36,6 +38,9 @@ pub enum BusMsg {
     Screen(SessionId, String, u16),
 }
 
+#[path = "pipeline.rs"]
+pub(crate) mod pipeline;
+
 pub struct Daemon {
     inner: Mutex<Inner>,
     bus: broadcast::Sender<BusMsg>,
@@ -48,6 +53,7 @@ pub struct Daemon {
     pub revoked: broadcast::Sender<String>,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
     pub(crate) broker: crate::permissions::Broker,
+    prompt_gate: Mutex<()>,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// `/styr` typed in a `styr <agent>` terminal before its session's first hook.
@@ -131,6 +137,7 @@ impl Daemon {
             said: HashMap::new(),
         };
         let now = now_ms();
+        inner.store.fail_interrupted_tasks(now)?;
         let mut relink = Vec::new();
         for rec in inner.store.sessions()? {
             let kinds = inner.store.event_kinds(&rec.id)?;
@@ -165,6 +172,7 @@ impl Daemon {
             lan: Mutex::new((Vec::new(), None)),
             adapters: adapters.into_iter().map(|a| (a.kind(), a)).collect(),
             broker: Default::default(),
+            prompt_gate: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
             pending_shares: Mutex::new(HashMap::new()),
@@ -472,6 +480,12 @@ impl Daemon {
             self.follower.catch_up(self, &view.id);
         }
         self.ingest(&update, EventSource::Hook, events)?;
+        if hook.event == "SessionStart"
+            && hook.payload["source"].as_str() != Some("compact")
+            && let Some(text) = self.applicable_rules(update.cwd.as_deref())?
+        {
+            return Ok(HookDecision::SessionContext(text));
+        }
         if gone {
             self.prompts.clear(&view.id);
             self.terminals.forget(&view.id);
@@ -485,6 +499,16 @@ impl Daemon {
         if let (true, Some(WaitFor::NextPrompt { timeout })) = (shared_now, &plan.wait) {
             return Ok(match self.wait_for_prompt(&view.id, *timeout).await {
                 Some(p) => {
+                    let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+                    if p.device.as_str() == pipeline::DEVICE
+                        && !self
+                            .lock()
+                            .store
+                            .assigned_task(&view.id)?
+                            .is_some_and(|task| p.id.as_deref() == Some(&task.prompt_id))
+                    {
+                        return Ok(HookDecision::PassThrough);
+                    }
                     tracing::info!(session = %view.id, "delivering a prompt from the phone");
                     let ev = vec![
                         EventKind::TurnStarted { turn: None },
@@ -579,8 +603,10 @@ impl Daemon {
         let mut seqs = Vec::new();
         let mut published = Vec::new();
         let tracker = inner.trackers.entry(rec.id.clone()).or_default();
+        let old_status = tracker.status();
         let mut shared = rec.shared;
         let mut title: Option<String> = None;
+        let mut discarded = Vec::new();
         for kind in events {
             match &kind {
                 EventKind::UserMessage { .. } => {
@@ -616,6 +642,11 @@ impl Daemon {
             if shared || always_persisted(&kind) {
                 let ev = inner.store.append(&rec.id, source, kind, now)?;
                 seqs.push(ev.seq);
+                if let Some(prompt) =
+                    pipeline::on_event(&mut inner.store, &rec.id, Some(ev.seq), &ev.kind)?
+                {
+                    discarded.push(prompt);
+                }
                 if shared {
                     published.push(ev);
                 }
@@ -624,7 +655,17 @@ impl Daemon {
         if let Some(t) = title {
             inner.store.set_title_if_empty(&rec.id, &t)?;
         }
+        let wake_pipeline = rec.worker && (old_status != tracker.status() || shared != rec.shared);
         drop(g);
+        if wake_pipeline {
+            self.wake_pipeline();
+        }
+        if !discarded.is_empty() {
+            for prompt in discarded {
+                self.discard_task_prompt(&rec.id, &prompt);
+            }
+            self.pipeline_changed();
+        }
         // No subscribers is fine.
         for ev in published {
             let _ = self.bus.send(BusMsg::Event(ev));
@@ -682,6 +723,7 @@ impl Daemon {
             title: rec.title,
             model: rec.model,
             shared: rec.shared,
+            worker: rec.worker,
             status,
             created_ms: rec.created_ms,
             updated_ms: rec.updated_ms,
@@ -761,6 +803,17 @@ impl Daemon {
 
     /// Delete a session and its history; phones drop it from their list.
     pub fn forget_session(&self, id: &SessionId) -> Result<bool> {
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let assignment = self.lock().store.assigned_task(id)?;
+        if let Some(assignment) = assignment {
+            self.lock().store.finish_task(
+                &assignment.id,
+                styr_core::phone::TaskState::Failed,
+                Some("Worker session was removed"),
+                now_ms(),
+            )?;
+            self.pipeline_changed();
+        }
         self.terminals.forget(id);
         let existed = {
             let mut g = self.lock();
@@ -1015,6 +1068,7 @@ impl Daemon {
             text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS,
             "prompt too long"
         );
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
         // Sent again after a lost connection: it already went (once is enough).
         let Some(key) = id.clone() else {
             return self.send_prompt_once(session, text, device, None);
@@ -1638,6 +1692,67 @@ impl Daemon {
     /// Answer one IPC request.
     pub async fn handle(self: &Arc<Self>, req: Request) -> Response {
         let result: Result<Response> = match req {
+            Request::RulesFor { cwd } => self
+                .applicable_rules(Some(&cwd))
+                .map(|text| Response::Rules { text }),
+            Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::ListTasks => self
+                .task_snapshot()
+                .map(|(tasks, paused)| Response::Tasks { tasks, paused }),
+            Request::SetPipelinePaused { paused } => self
+                .set_pipeline_paused(paused)
+                .and_then(|_| self.task_snapshot())
+                .map(|(tasks, paused)| Response::Tasks { tasks, paused }),
+            Request::AddTask {
+                folder,
+                text,
+                launch_id,
+            } => {
+                let by = launch_id
+                    .as_deref()
+                    .and_then(|l| self.session_of_launch(l))
+                    .map_or_else(|| "mac".to_owned(), |s| format!("agent:{}", s.id));
+                self.add_task(&folder, &text, &by)
+                    .map(|id| Response::TaskAdded { id })
+            }
+            Request::FinishTask {
+                id,
+                failed,
+                result,
+                launch_id,
+            } => {
+                let worker = launch_id.as_deref().and_then(|l| self.session_of_launch(l));
+                if launch_id.is_some() && worker.is_none() {
+                    Err(anyhow::anyhow!("this terminal has no shared session"))
+                } else {
+                    let state = if failed {
+                        styr_core::phone::TaskState::Failed
+                    } else {
+                        styr_core::phone::TaskState::Done
+                    };
+                    self.finish_pipeline_task(
+                        &id,
+                        state,
+                        result.as_deref(),
+                        worker.as_ref().map(|w| &w.id),
+                    )
+                    .map(|_| Response::Ok)
+                }
+            }
+            Request::SetWorker {
+                session,
+                launch_id,
+                on,
+            } => session
+                .or_else(|| {
+                    launch_id
+                        .as_deref()
+                        .and_then(|l| self.session_of_launch(l))
+                        .map(|s| s.id)
+                })
+                .context("run this inside a shared Styrman session or pass --session")
+                .and_then(|id| self.set_worker(&id, on))
+                .map(|_| Response::Ok),
             Request::Hello => Ok(Response::Hello {
                 protocol: styr_core::ipc::PROTOCOL_VERSION,
                 daemon_version: styr_core::VERSION.to_owned(),

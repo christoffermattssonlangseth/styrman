@@ -562,3 +562,65 @@ async fn all_sessions(d: &Daemon) -> Vec<styr_core::ipc::SessionSummary> {
     };
     sessions
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_and_pipeline_phone_protocol() {
+    let d = Daemon::start().await;
+    let (code, _, urls) = d.pairing().await;
+    let url = &urls[0];
+    let paired: PairResponse = pair(&d, &http_base(url), &code).await.json().await.unwrap();
+    let mut ws = connect(url, &paired.token).await.unwrap();
+    let mut observer = connect(url, &paired.token).await.unwrap();
+    for socket in [&mut ws, &mut observer] {
+        assert!(matches!(recv(socket).await, ServerMsg::Hello { .. }));
+        assert!(matches!(recv(socket).await, ServerMsg::Sessions { .. }));
+    }
+    send(&mut ws, json!({"type":"get_rules"})).await;
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Rules { rules } if rules.is_empty()));
+    send(
+        &mut ws,
+        json!({"type":"set_rule","scope":"","text":"Use local fixtures"}),
+    )
+    .await;
+    let ServerMsg::Rules { rules } = recv(&mut ws).await else {
+        panic!("expected rules")
+    };
+    assert_eq!(rules[0].text, "Use local fixtures");
+
+    send(&mut ws, json!({"type":"list_tasks"})).await;
+    assert!(
+        matches!(recv(&mut ws).await, ServerMsg::Tasks { tasks, paused: true } if tasks.is_empty())
+    );
+    send(
+        &mut ws,
+        json!({"type":"add_task","folder":"/fixture/project","text":"Write tests"}),
+    )
+    .await;
+    let ServerMsg::Tasks {
+        tasks,
+        paused: true,
+    } = recv(&mut ws).await
+    else {
+        panic!("expected queued task")
+    };
+    assert_eq!(tasks[0].created_by, format!("phone:{}", paired.device_id));
+    let wire = serde_json::to_value(&tasks[0]).unwrap();
+    assert_eq!(wire["state"], "queued");
+    assert!(wire.get("position").is_none());
+    assert!(
+        matches!(recv(&mut observer).await, ServerMsg::Tasks { tasks: pushed, paused: true } if pushed == tasks)
+    );
+    // The mutating phone also receives the push.
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Tasks { .. }));
+    send(
+        &mut ws,
+        json!({"type":"update_task","id":tasks[0].id,"text":"Add a regression suite","position":0}),
+    )
+    .await;
+    assert!(
+        matches!(recv(&mut ws).await, ServerMsg::Tasks { tasks, .. } if tasks[0].text == "Add a regression suite")
+    );
+    drop(ws);
+    drop(observer);
+    d.stop().await;
+}

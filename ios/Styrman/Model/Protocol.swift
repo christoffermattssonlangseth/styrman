@@ -116,6 +116,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var helperOf: String? = nil
     /// The name you gave it (Rename), shown in place of its title.
     var name: String? = nil
+    /// Marked to take queued tasks from the pipeline when free.
+    var worker: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -123,7 +125,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
         case activity, mode, outdated, effort
         case helperOf = "helper_of"
-        case name
+        case name, worker
     }
 
     init(from decoder: Decoder) throws {
@@ -148,6 +150,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         effort = (try? c.decodeIfPresent(String.self, forKey: .effort)) ?? nil
         helperOf = (try? c.decodeIfPresent(String.self, forKey: .helperOf)) ?? nil
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+        worker = (try? c.decodeIfPresent(Bool.self, forKey: .worker)) ?? false
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).
@@ -452,12 +455,17 @@ enum ServerMsg: Decodable, Sendable {
     case models(session: String, models: [ModelChoice])
     /// A commit from the phone went through ("abc1234 Subject"), maybe pushed.
     case committed(session: String, commit: String?, pushed: Bool)
+    /// Standing instructions for this machine (global + per-folder).
+    case rules([Rule])
+    /// The task pipeline for this machine, and whether dispatch is paused.
+    case tasks([PipelineTask], paused: Bool)
     case unknown(type: String)
 
     private enum K: String, CodingKey {
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
+        case rules, tasks, paused
     }
 
     init(from decoder: Decoder) throws {
@@ -510,6 +518,9 @@ enum ServerMsg: Decodable, Sendable {
         case "preview": self = .preview(session: try c.decode(String.self, forKey: .session),
                                         text: try c.decodeIfPresent(String.self, forKey: .text),
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
+        case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
+        case "tasks": self = .tasks(try c.decode(Lossy<PipelineTask>.self, forKey: .tasks).values,
+                                    paused: (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? true)
         default: self = .unknown(type: type)
         }
     }
@@ -543,8 +554,20 @@ enum ClientMsg: Encodable, Sendable {
     case getModels(session: String)
     case setModel(session: String, model: String?, effort: String?)
     case setNotifications(on: Bool, finished: Bool)
+    case getRules
+    case setRule(scope: String, text: String)
+    case listTasks
+    case addTask(folder: String, text: String)
+    case updateTask(id: String, text: String? = nil, position: Int? = nil)
+    case cancelTask(id: String)
+    case requeueTask(id: String)
+    case setPipelinePaused(paused: Bool)
+    case setWorker(session: String, on: Bool)
 
-    private enum K: String, CodingKey { case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys }
+    private enum K: String, CodingKey {
+        case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
+        case scope, folder, position, paused
+    }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: K.self)
@@ -630,7 +653,123 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encode("send_prompt", forKey: .type)
             try cmd.encode(text, forKey: .text)
             try cmd.encodeIfPresent(id, forKey: .id)
+        case .getRules:
+            try c.encode("get_rules", forKey: .type)
+        case .setRule(let scope, let text):
+            try c.encode("set_rule", forKey: .type)
+            try c.encode(scope, forKey: .scope)
+            try c.encode(text, forKey: .text)
+        case .listTasks:
+            try c.encode("list_tasks", forKey: .type)
+        case .addTask(let folder, let text):
+            try c.encode("add_task", forKey: .type)
+            try c.encode(folder, forKey: .folder)
+            try c.encode(text, forKey: .text)
+        case .updateTask(let id, let text, let position):
+            try c.encode("update_task", forKey: .type)
+            try c.encode(id, forKey: .id)
+            try c.encodeIfPresent(text, forKey: .text)
+            try c.encodeIfPresent(position, forKey: .position)
+        case .cancelTask(let id):
+            try c.encode("cancel_task", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .requeueTask(let id):
+            try c.encode("requeue_task", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .setPipelinePaused(let paused):
+            try c.encode("set_pipeline_paused", forKey: .type)
+            try c.encode(paused, forKey: .paused)
+        case .setWorker(let session, let on):
+            try c.encode("set_worker", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(on, forKey: .on)
         }
+    }
+}
+
+// MARK: - Rules & Pipeline
+
+/// Standing instructions given to agents at SessionStart (`scope == ""` = everywhere).
+struct Rule: Codable, Hashable, Identifiable, Sendable {
+    let scope: String
+    let text: String
+    let updatedMs: Int64
+
+    var id: String { scope }
+    var isGlobal: Bool { scope.isEmpty }
+    var scopeName: String {
+        isGlobal ? "Everywhere" : URL(fileURLWithPath: scope).lastPathComponent
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope, text
+        case updatedMs = "updated_ms"
+    }
+
+    init(scope: String, text: String, updatedMs: Int64 = 0) {
+        self.scope = scope
+        self.text = text
+        self.updatedMs = updatedMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        scope = try c.decode(String.self, forKey: .scope)
+        text = try c.decode(String.self, forKey: .text)
+        updatedMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedMs)) ?? 0
+    }
+}
+
+/// A task in a machine's pipeline queue.
+struct PipelineTask: Codable, Hashable, Identifiable, Sendable {
+    enum State: String, Codable, Hashable, Sendable {
+        case queued, assigned, done, failed, cancelled, unknown
+        init(from decoder: Decoder) throws {
+            self = State(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+        }
+    }
+
+    let id: String
+    let folder: String
+    let text: String
+    let state: State
+    let assignee: String?
+    let createdBy: String
+    let createdMs: Int64
+    let assignedMs: Int64?
+    let finishedMs: Int64?
+    let result: String?
+    let position: Int
+
+    var folderName: String {
+        folder.isEmpty ? "~" : URL(fileURLWithPath: folder).lastPathComponent
+    }
+
+    var isFinished: Bool {
+        state == .done || state == .failed || state == .cancelled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, folder, text, state, assignee, result, position
+        case createdBy = "created_by"
+        case createdMs = "created_ms"
+        case assignedMs = "assigned_ms"
+        case finishedMs = "finished_ms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        folder = try c.decode(String.self, forKey: .folder)
+        text = try c.decode(String.self, forKey: .text)
+        state = try c.decode(State.self, forKey: .state)
+        assignee = try? c.decodeIfPresent(String.self, forKey: .assignee)
+        createdBy = (try? c.decodeIfPresent(String.self, forKey: .createdBy)) ?? ""
+        createdMs = (try? c.decodeIfPresent(Int64.self, forKey: .createdMs)) ?? 0
+        assignedMs = try? c.decodeIfPresent(Int64.self, forKey: .assignedMs)
+        finishedMs = try? c.decodeIfPresent(Int64.self, forKey: .finishedMs)
+        result = try? c.decodeIfPresent(String.self, forKey: .result)
+        position = (try? c.decodeIfPresent(Int.self, forKey: .position)) ?? 0
     }
 }
 

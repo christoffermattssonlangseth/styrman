@@ -52,6 +52,28 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<NetAction>,
     },
+    /// Print applicable standing rules, or set a rule.
+    Rules {
+        #[command(subcommand)]
+        action: Option<RulesCmd>,
+    },
+    /// Add, inspect, or finish a pipeline task.
+    Task {
+        #[command(subcommand)]
+        action: TaskCmd,
+    },
+    /// Pause the pipeline (no new tasks handed out) or resume it.
+    Pipeline {
+        #[arg(value_parser = ["pause", "resume"])]
+        state: String,
+    },
+    /// Allow this shared session to take pipeline tasks.
+    Worker {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// List sessions known to styrd.
     Status {
         /// Include sessions that are not shared with the phone.
@@ -205,6 +227,46 @@ enum NetAction {
 }
 
 #[derive(Subcommand)]
+enum RulesCmd {
+    /// Set the global rule, or a rule for a folder. Pass empty text to clear it.
+    Set {
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+        text: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCmd {
+    /// Queue a task for a folder (the current folder by default).
+    Add {
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+        text: String,
+    },
+    /// List tasks.
+    List,
+    /// Mark an assigned task done, optionally giving a result.
+    Done { id: String, summary: Option<String> },
+    /// Mark an assigned task failed.
+    Fail { id: String, why: String },
+}
+
+fn absolute_folder(folder: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    Ok(match folder {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => std::env::current_dir()?.join(p),
+        None => std::env::current_dir()?,
+    })
+}
+
+fn launch_id() -> Option<String> {
+    std::env::var("STYR_LAUNCH_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Subcommand)]
 enum VoiceCmd {
     /// Install Kokoro and its Python environment (uv needed; about 1 GB in all).
     Setup,
@@ -308,6 +370,91 @@ fn main() -> Result<()> {
             }
             other => bail!("unexpected response: {other:?}"),
         },
+        Cmd::Rules { action } => match action {
+            None => {
+                let Response::Rules { text } = call(Request::RulesFor {
+                    cwd: absolute_folder(None)?,
+                })?
+                else {
+                    bail!("unexpected response");
+                };
+                if let Some(text) = text {
+                    println!("{text}");
+                }
+            }
+            Some(RulesCmd::Set { folder, text }) => {
+                let scope = folder
+                    .map(|p| absolute_folder(Some(p)))
+                    .transpose()?
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                call(Request::SetRule { scope, text })?;
+            }
+        },
+        Cmd::Task { action } => match action {
+            TaskCmd::Add { folder, text } => {
+                let folder = absolute_folder(folder)?.to_string_lossy().into_owned();
+                let Response::TaskAdded { id } = call(Request::AddTask {
+                    folder,
+                    text,
+                    launch_id: launch_id(),
+                })?
+                else {
+                    bail!("unexpected response");
+                };
+                println!("{id}");
+            }
+            TaskCmd::List => {
+                let Response::Tasks { tasks, paused } = call(Request::ListTasks)? else {
+                    bail!("unexpected response");
+                };
+                println!("Pipeline {}", if paused { "paused" } else { "on" });
+                for task in tasks {
+                    println!(
+                        "{}  {}  {}  {}",
+                        task.id,
+                        serde_json::to_value(task.state)?
+                            .as_str()
+                            .unwrap_or_default(),
+                        task.folder,
+                        task.text.lines().next().unwrap_or_default()
+                    );
+                }
+            }
+            TaskCmd::Done { id, summary } => {
+                call(Request::FinishTask {
+                    id,
+                    failed: false,
+                    result: summary,
+                    launch_id: launch_id(),
+                })?;
+            }
+            TaskCmd::Fail { id, why } => {
+                call(Request::FinishTask {
+                    id,
+                    failed: true,
+                    result: Some(why),
+                    launch_id: launch_id(),
+                })?;
+            }
+        },
+        Cmd::Pipeline { state } => {
+            let Response::Tasks { paused, .. } = call(Request::SetPipelinePaused {
+                paused: state == "pause",
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            println!("Pipeline {}", if paused { "paused" } else { "on" });
+        }
+        Cmd::Worker { state, session } => {
+            let session = session.as_deref().map(resolve_session).transpose()?;
+            call(Request::SetWorker {
+                session,
+                launch_id: launch_id(),
+                on: state == "on",
+            })?;
+        }
         Cmd::Status { all, json } => {
             let Response::Sessions { sessions } = call(Request::ListSessions {
                 include_unshared: all,

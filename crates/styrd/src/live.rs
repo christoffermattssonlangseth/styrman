@@ -168,7 +168,7 @@ pub async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<boo
             _ = stop.wait_for(|v| *v) => return,
             _ = recheck.tick() => {}
             m = bus.recv() => match m {
-                Ok(BusMsg::SessionChanged(_) | BusMsg::LiveTokens | BusMsg::Preview(..) | BusMsg::Screen(..)) => {}
+                Ok(BusMsg::PipelineWake | BusMsg::TasksChanged | BusMsg::SessionChanged(_) | BusMsg::LiveTokens | BusMsg::Preview(..) | BusMsg::Screen(..)) => {}
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => return,
             },

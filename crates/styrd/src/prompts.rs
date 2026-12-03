@@ -151,6 +151,21 @@ impl Prompts {
         Delivery::Queued(n)
     }
 
+    pub fn remove_prompt(&self, session: &SessionId, id: &str) {
+        let mut g = self.lock();
+        if let Some(queue) = g.queues.get_mut(session) {
+            let before = queue.len();
+            queue.retain(|p| p.id.as_deref() != Some(id));
+            if queue.len() != before {
+                self.saver.save(session, "hook", Some(queue));
+            }
+        }
+    }
+
+    pub fn is_waiting(&self, session: &SessionId) -> bool {
+        self.lock().waiters.contains_key(session)
+    }
+
     /// Let a waiting hook go without a prompt.
     pub fn release(&self, session: &SessionId) {
         if let Some((_, tx)) = self.lock().waiters.remove(session) {
@@ -188,8 +203,16 @@ impl Prompts {
         let mut g = self.lock();
         g.next_gen += 1;
         let generation = g.next_gen;
-        if let Some((_, old)) = g.waiters.insert(session.clone(), (generation, tx)) {
+        if let Some((_, old)) = g.waiters.remove(session) {
             let _ = old.send(None); // only the newest wait for a session stays
+        }
+        // A prompt can arrive between checking the queue and registering the hook.
+        // Take it while holding the same lock used to install the waiter.
+        if let Some(prompt) = g.queues.get_mut(session).and_then(VecDeque::pop_front) {
+            self.saver.save(session, "hook", g.queues.get(session));
+            let _ = tx.send(Some(prompt));
+        } else {
+            g.waiters.insert(session.clone(), (generation, tx));
         }
         (generation, rx)
     }
@@ -239,6 +262,7 @@ impl Daemon {
             return Some(p);
         }
         let (generation, rx) = self.prompts.register(session);
+        self.wake_pipeline();
         let mut guard = WaitGuard {
             prompts: &self.prompts,
             session: session.clone(),
@@ -401,5 +425,16 @@ mod tests {
         let (_, rx) = ps.register(&s);
         drop(rx);
         assert_eq!(ps.submit(&s, p("hi")), Delivery::Queued(1));
+    }
+
+    #[test]
+    fn registering_takes_a_prompt_that_arrived_before_the_waiter() {
+        let ps = Prompts::default();
+        let s = SessionId::from("S");
+        assert!(ps.take_queued(&s).is_none());
+        assert_eq!(ps.submit(&s, p("first")), Delivery::Queued(1));
+        let (_, mut waiter) = ps.register(&s);
+        assert_eq!(waiter.try_recv(), Ok(Some(p("first"))));
+        assert_eq!(ps.queued(&s), 0);
     }
 }

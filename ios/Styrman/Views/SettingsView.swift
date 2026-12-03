@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(Machines.self) private var machines
     @Environment(\.dismiss) private var dismiss
+    @State private var showRules = false
     #if !targetEnvironment(macCatalyst)
     @State private var liveActivity = LiveActivities.shared.enabled
     #endif
@@ -11,12 +12,14 @@ struct SettingsView: View {
         #if targetEnvironment(macCatalyst)
         form
             .formStyle(.grouped)
+            .sheet(isPresented: $showRules) { RulesView() }
         #else
         NavigationStack {
             form
                 .navigationTitle("Settings")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+                .sheet(isPresented: $showRules) { RulesView() }
         }
         #endif
     }
@@ -59,6 +62,22 @@ struct SettingsView: View {
                 Text(SessionOrder.shared.mode == .byStatus
                      ? "Sessions sort into Working, Needs attention and Done as they change."
                      : "One list in the order you choose: drag to rearrange (Arrange), or Move to top / bottom from a session's menu. New sessions start at the top.")
+            }
+            Section {
+                Button {
+                    showRules = true
+                } label: {
+                    HStack {
+                        Label("Rules", systemImage: "list.bullet.rectangle")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            } footer: {
+                Text("Standing instructions given to every agent Styrman starts or wraps. Rules apply from an agent's next start.")
             }
             VoiceSettings()
             #if !targetEnvironment(macCatalyst)

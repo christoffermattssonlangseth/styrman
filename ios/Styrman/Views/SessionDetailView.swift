@@ -504,6 +504,11 @@ struct SessionDetailView: View {
                         Label("Read replies aloud", systemImage: "speaker.wave.2")
                     }
                     if summary.acceptsPrompts, summary.status != .done {
+                        Toggle(isOn: Binding(get: { summary.worker }, set: { on in
+                            connection.setWorker(sessionId, on: on)
+                        })) {
+                            Label("Takes tasks from the pipeline", systemImage: "checklist")
+                        }
                         Toggle(isOn: Binding(get: { walk?.isOn == true }, set: { on in
                             if on { startWalk(connection.timeline(for: sessionId), summary: summary) } else { walk?.turnOff() }
                         })) {
@@ -1331,6 +1336,10 @@ struct Composer: View {
     @State private var sending = false
     /// The session an attachment send is for (nil once you switch away).
     @State private var sendingFor: String?
+    #if targetEnvironment(macCatalyst)
+    /// Registration token for ⌘V image paste while this box is active.
+    @State private var pasteToken = UUID()
+    #endif
 
     /// Text goes even while the Mac isn't connected (it waits on the phone);
     /// attachments must be uploaded first.
@@ -1557,7 +1566,12 @@ struct Composer: View {
             default: break
             }
         }
-        .onDisappear { dictation?.stop() }
+        .onDisappear {
+            dictation?.stop()
+            #if targetEnvironment(macCatalyst)
+            MacImagePaste.unregister(id: pasteToken)
+            #endif
+        }
         #if targetEnvironment(macCatalyst)
         // The Mac: a session you switch to is ready to type into (the box is reused
         // from session to session, so this runs on each switch).
@@ -1565,6 +1579,9 @@ struct Composer: View {
             try? await Task.sleep(for: .milliseconds(50))
             if status != .done { focused = true }
         }
+        // ⌘V with an image on the pasteboard attaches it as PNG (text still goes to the TextField).
+        .onAppear { syncImagePaste() }
+        .onChange(of: status) { _, _ in syncImagePaste() }
         #endif
         .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, maxSelectionCount: 5, matching: .images)
         .onChange(of: photoItems) { _, items in
@@ -1627,6 +1644,23 @@ extension Composer {
         }
         return scaled.jpegData(compressionQuality: 0.85)
     }
+
+    #if targetEnvironment(macCatalyst)
+    private func syncImagePaste() {
+        if status == .done {
+            MacImagePaste.unregister(id: pasteToken)
+        } else {
+            MacImagePaste.register(id: pasteToken) { images in
+                let base = MacImagePaste.baseName(at: .now)
+                for image in images {
+                    guard let png = image.pngData() else { continue }
+                    let name = Self.unique(base, in: attachments)
+                    attachments.append(Attachment(name: name, data: png, isImage: true))
+                }
+            }
+        }
+    }
+    #endif
 }
 
 /// An image or file waiting to go with the next message.
@@ -3043,6 +3077,45 @@ struct BubbleShape: Shape {
 #if targetEnvironment(macCatalyst)
 import GameController
 
+/// Receives ⌘V / Edit → Paste from the Mac responder chain when the pasteboard holds
+/// images that `UITextView` doesn't handle (text pastes still go straight to `TextField`).
+@MainActor
+enum MacImagePaste {
+    private static var active: (id: UUID, handle: ([UIImage]) -> Void)?
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HHmmss"
+        return f
+    }()
+
+    static func baseName(at date: Date) -> String {
+        "pasted-\(timeFormatter.string(from: date)).png"
+    }
+
+    static func register(id: UUID, handle: @escaping ([UIImage]) -> Void) {
+        active = (id, handle)
+    }
+
+    static func unregister(id: UUID) {
+        if active?.id == id { active = nil }
+    }
+
+    static var canPaste: Bool {
+        active != nil && UIPasteboard.general.hasImages
+    }
+
+    @discardableResult
+    static func paste() -> Bool {
+        guard let handle = active?.handle, UIPasteboard.general.hasImages else { return false }
+        let images = UIPasteboard.general.images ?? UIPasteboard.general.image.map { [$0] } ?? []
+        guard !images.isEmpty else { return false }
+        handle(images)
+        return true
+    }
+}
+
 /// Return in the Mac app's message box.
 enum ReturnKey {
     /// The only change is one line break typed (not pasted text that has some).
@@ -3051,8 +3124,16 @@ enum ReturnKey {
             && new.filter { $0 == "\n" }.count == old.filter { $0 == "\n" }.count + 1
     }
 
-    /// Shift or Option held: Return starts a new line instead of sending.
+    /// Shift or Option held: Return starts a new line instead of sending. Read from
+    /// AppKit's `NSEvent.modifierFlags`, the window server's live state: the game
+    /// controller keyboard can miss a key's release (say, after ⌘⇧4 took the
+    /// screen), and then every Return looked like Shift-Return.
     @MainActor static var newLineHeld: Bool {
+        if let event = NSClassFromString("NSEvent") as? NSObject.Type,
+           let flags = event.value(forKey: "modifierFlags") as? UInt {
+            let shift: UInt = 1 << 17, option: UInt = 1 << 19
+            return flags & (shift | option) != 0
+        }
         guard let keys = GCKeyboard.coalesced?.keyboardInput else { return false }
         return [GCKeyCode.leftShift, .rightShift, .leftAlt, .rightAlt]
             .contains { keys.button(forKeyCode: $0)?.isPressed == true }

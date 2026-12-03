@@ -33,11 +33,73 @@ pub struct ModelChoice {
     pub efforts: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    pub scope: String,
+    pub text: String,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Queued,
+    Assigned,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub folder: String,
+    pub text: String,
+    pub state: TaskState,
+    pub assignee: Option<SessionId>,
+    pub created_by: String,
+    pub created_ms: i64,
+    pub assigned_ms: Option<i64>,
+    pub finished_ms: Option<i64>,
+    pub result: Option<String>,
+    /// Order within its folder's queue (lower first).
+    #[serde(default)]
+    pub position: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
     ListSessions,
     GetUsage,
+    GetRules,
+    SetRule {
+        scope: String,
+        text: String,
+    },
+    ListTasks,
+    AddTask {
+        folder: String,
+        text: String,
+    },
+    UpdateTask {
+        id: String,
+        text: Option<String>,
+        position: Option<i64>,
+    },
+    CancelTask {
+        id: String,
+    },
+    RequeueTask {
+        id: String,
+    },
+    SetPipelinePaused {
+        paused: bool,
+    },
+    SetWorker {
+        session: SessionId,
+        on: bool,
+    },
     Subscribe {
         session: SessionId,
         #[serde(default)]
@@ -201,6 +263,13 @@ pub struct UsagePace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Rules {
+        rules: Vec<Rule>,
+    },
+    Tasks {
+        tasks: Vec<Task>,
+        paused: bool,
+    },
     Hello {
         protocol: u32,
         daemon_version: String,

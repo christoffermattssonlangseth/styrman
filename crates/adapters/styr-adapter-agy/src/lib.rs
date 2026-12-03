@@ -347,6 +347,9 @@ impl AgentAdapter for AntigravityAdapter {
 
     fn render_reply(&self, hook: &RawHook, decision: &HookDecision) -> Option<Value> {
         match (hook.event.as_str(), decision) {
+            ("SessionStart", HookDecision::SessionContext(text)) => Some(json!({
+                "injectSteps": [{"systemMessage": {"systemMessage": text}}]
+            })),
             // Never `{}` for PreToolUse: agy reads a reply without `decision` as deny.
             (_, HookDecision::PassThrough) => None,
             ("PreInvocation", HookDecision::Consume { message }) => Some(json!({

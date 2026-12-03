@@ -31,6 +31,7 @@ struct SessionListView: View {
     @State private var showAbout = false
     @State private var showNewSession = false
     @State private var showUsage = false
+    @State private var showPipeline = false
     #if targetEnvironment(macCatalyst)
     @State private var sidebarNavigation = SidebarNavigation()
     private var path: [String] {
@@ -124,6 +125,7 @@ struct SessionListView: View {
                 .toolbar { toolbar }
                 #endif
                 .sheet(isPresented: $showUsage) { UsageView() }
+                .sheet(isPresented: $showPipeline) { PipelineView() }
                 .sheet(isPresented: $showSettings) { SettingsView() }
                 .sheet(isPresented: $showAbout) { AboutView() }
                 .sheet(isPresented: $showNewSession) { NewSessionView() }
@@ -242,6 +244,10 @@ struct SessionListView: View {
                 .accessibilityLabel("About Styrman")
         }
         ToolbarItem(placement: .topBarTrailing) {
+            Button { showPipeline = true } label: { Image(systemName: "checklist") }
+                .accessibilityLabel("Pipeline")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
             Button { showUsage = true } label: { Image(systemName: "chart.bar") }
                 .accessibilityLabel("Usage")
         }
@@ -280,6 +286,8 @@ struct SessionListView: View {
             Button { showNewSession = true } label: { Label("New session", systemImage: "plus") }
                 .disabled(!machines.all.contains { $0.state == .connected })
             Spacer()
+            Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
+                .labelStyle(.iconOnly)
             Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
                 .labelStyle(.iconOnly)
             Button { openWindow(id: "settings") } label: { Label("Settings", systemImage: "gearshape") }
@@ -907,6 +915,15 @@ struct SessionCard: View {
                             .background(Theme.textSecondary.opacity(0.12), in: Capsule())
                             .layoutPriority(-1)
                             .accessibilityLabel("on \(machine)")
+                    }
+                    if session.worker {
+                        Label("Worker", systemImage: "checklist")
+                            .labelStyle(.iconOnly)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(Theme.accent.opacity(0.14), in: Capsule())
+                            .accessibilityLabel("Pipeline worker")
                     }
                 }
                 if let about {

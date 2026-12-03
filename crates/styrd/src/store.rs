@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use styr_core::event::{Event, EventKind, EventSource, TimestampMs};
 use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
+use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -84,6 +85,7 @@ pub struct SessionRecord {
     pub model: Option<String>,
     pub title: Option<String>,
     pub shared: bool,
+    pub worker: bool,
     pub created_ms: TimestampMs,
     pub updated_ms: TimestampMs,
     pub last_seq: u64,
@@ -185,8 +187,276 @@ impl Store {
                 prompt_id TEXT
             );",
         )?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if version < 4 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN worker INTEGER NOT NULL DEFAULT 0;
+                 CREATE TABLE rules (
+                    scope TEXT PRIMARY KEY NOT NULL, text TEXT NOT NULL, updated_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY NOT NULL, folder TEXT NOT NULL, text TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('queued','assigned','done','failed','cancelled')),
+                    assignee TEXT, created_by TEXT NOT NULL, created_ms INTEGER NOT NULL,
+                    assigned_ms INTEGER, finished_ms INTEGER, result TEXT, position INTEGER NOT NULL,
+                    prompt_id TEXT, delivery_seq INTEGER, reply_id TEXT, reply TEXT
+                 );
+                 CREATE INDEX tasks_queue ON tasks(state, folder, position, id);
+                 CREATE UNIQUE INDEX tasks_one_per_worker ON tasks(assignee) WHERE state = 'assigned';",
+            )?;
+            tx.pragma_update(None, "user_version", 4)?;
+            tx.commit()?;
+        }
+
         Ok(Self { conn })
+    }
+
+    pub fn rules(&self) -> Result<Vec<styr_core::phone::Rule>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope, text, updated_ms FROM rules ORDER BY scope")?;
+        Ok(stmt
+            .query_map([], |row| {
+                Ok(styr_core::phone::Rule {
+                    scope: row.get(0)?,
+                    text: row.get(1)?,
+                    updated_ms: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_rule(&mut self, scope: &str, text: &str, now: i64) -> Result<()> {
+        if text.trim().is_empty() {
+            self.conn
+                .execute("DELETE FROM rules WHERE scope = ?1", [scope])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO rules(scope,text,updated_ms) VALUES (?1,?2,?3)
+                 ON CONFLICT(scope) DO UPDATE SET text=excluded.text, updated_ms=excluded.updated_ms",
+                params![scope, text, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_worker(&mut self, session: &SessionId, on: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE sessions SET worker = ?2 WHERE id = ?1",
+            params![session.as_str(), on],
+        )? != 0)
+    }
+
+    pub fn has_queued_tasks(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE state='queued')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn tasks(&self) -> Result<Vec<Task>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM tasks ORDER BY folder, position, id")?;
+        Ok(stmt
+            .query_map([], |r| {
+                let state: String = r.get("state")?;
+                let state = match state.as_str() {
+                    "queued" => TaskState::Queued,
+                    "assigned" => TaskState::Assigned,
+                    "done" => TaskState::Done,
+                    "failed" => TaskState::Failed,
+                    "cancelled" => TaskState::Cancelled,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
+                Ok(Task {
+                    id: r.get("id")?,
+                    folder: r.get("folder")?,
+                    text: r.get("text")?,
+                    state,
+                    assignee: r.get::<_, Option<String>>("assignee")?.map(SessionId),
+                    created_by: r.get("created_by")?,
+                    created_ms: r.get("created_ms")?,
+                    assigned_ms: r.get("assigned_ms")?,
+                    finished_ms: r.get("finished_ms")?,
+                    result: r.get("result")?,
+                    position: r.get("position")?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_task(
+        &mut self,
+        id: &str,
+        folder: &str,
+        text: &str,
+        by: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO tasks(id,folder,text,state,created_by,created_ms,position)
+             VALUES (?1,?2,?3,'queued',?4,?5,(SELECT COALESCE(MAX(position)+1,0) FROM tasks WHERE folder=?2))",
+            params![id, folder, text, by, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task(
+        &mut self,
+        id: &str,
+        text: Option<&str>,
+        position: Option<usize>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let folder: Option<String> = tx
+            .query_row(
+                "SELECT folder FROM tasks WHERE id=?1 AND state='queued'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let folder = folder.context("task is not queued")?;
+        if let Some(text) = text {
+            tx.execute("UPDATE tasks SET text=?2 WHERE id=?1", params![id, text])?;
+        }
+        if let Some(position) = position {
+            let mut ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM tasks WHERE folder=?1 AND state='queued' AND id<>?2 ORDER BY position,id",
+                )?;
+                stmt.query_map(params![folder, id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            ids.insert(position.min(ids.len()), id.to_owned());
+            for (pos, task) in ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE tasks SET position=?2 WHERE id=?1",
+                    params![task, pos as i64],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn requeue_task(&mut self, id: &str) -> Result<()> {
+        anyhow::ensure!(self.conn.execute(
+            "UPDATE tasks AS t SET state='queued',assignee=NULL,assigned_ms=NULL,finished_ms=NULL,
+             result=NULL,prompt_id=NULL,delivery_seq=NULL,reply_id=NULL,reply=NULL,
+             position=(SELECT COALESCE(MAX(position)+1,0) FROM tasks WHERE folder=t.folder)
+             WHERE id=?1 AND state IN ('failed','cancelled','done')", [id],
+        )? != 0, "task is not finished");
+        Ok(())
+    }
+
+    pub fn claim_task(
+        &mut self,
+        session: &SessionId,
+        cwd: &std::path::Path,
+        now: i64,
+    ) -> Result<Option<(String, String, String)>> {
+        let next = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,folder,text FROM tasks WHERE state='queued' AND NOT EXISTS
+                 (SELECT 1 FROM tasks WHERE assignee=?1 AND state='assigned') ORDER BY position,id",
+            )?;
+            let mut rows = stmt.query([session.as_str()])?;
+            let mut next = None;
+            while let Some(row) = rows.next()? {
+                if cwd.starts_with(row.get::<_, String>(1)?) {
+                    next = Some((row.get::<_, String>(0)?, row.get::<_, String>(2)?));
+                    break;
+                }
+            }
+            next
+        };
+        let Some((id, text)) = next else {
+            return Ok(None);
+        };
+        let prompt = format!("pipeline:{}", SessionId::generate());
+        self.conn.execute(
+            "UPDATE tasks SET state='assigned',assignee=?2,assigned_ms=?3,prompt_id=?4 WHERE id=?1",
+            params![id, session.as_str(), now, prompt],
+        )?;
+        Ok(Some((id, text, prompt)))
+    }
+
+    pub fn finish_task(
+        &mut self,
+        id: &str,
+        state: TaskState,
+        result: Option<&str>,
+        now: i64,
+    ) -> Result<Option<(SessionId, String)>> {
+        let allowed = match state {
+            TaskState::Done => "done",
+            TaskState::Failed => "failed",
+            TaskState::Cancelled => "cancelled",
+            _ => anyhow::bail!("invalid task outcome"),
+        };
+        let pending = self.conn.query_row(
+            "UPDATE tasks SET state=?2,result=CASE WHEN ?2='done' THEN COALESCE(?3, reply) ELSE ?3 END,finished_ms=?4 WHERE id=?1
+             AND (state='assigned' OR (state='queued' AND ?2='cancelled'))
+             RETURNING assignee,prompt_id",
+            params![id, allowed, result, now],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        ).optional()?.context("task cannot change to that state")?;
+        Ok(pending
+            .0
+            .zip(pending.1)
+            .map(|(session, prompt)| (SessionId(session), prompt)))
+    }
+
+    pub fn task_assignee(&self, id: &str) -> Result<Option<SessionId>> {
+        Ok(self
+            .conn
+            .query_row("SELECT assignee FROM tasks WHERE id=?1", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .map(SessionId))
+    }
+
+    pub fn fail_interrupted_tasks(&mut self, now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM queued_prompts WHERE device='pipeline'", [])?;
+        tx.execute(
+            "UPDATE tasks SET state='failed',finished_ms=?1,result='styrd restarted before the task finished'
+             WHERE state='assigned'", [now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn assigned_task(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<crate::daemon::pipeline::Assignment>> {
+        Ok(self.conn.query_row(
+            "SELECT id,prompt_id,delivery_seq,reply_id,reply FROM tasks WHERE state='assigned' AND assignee=?1",
+            [session.as_str()], |r| Ok(crate::daemon::pipeline::Assignment {
+                id: r.get(0)?, prompt_id: r.get(1)?, delivery_seq: r.get(2)?, reply_id: r.get(3)?, reply: r.get(4)?,
+            }),
+        ).optional()?)
+    }
+
+    pub fn note_task_delivery(&mut self, id: &str, seq: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET delivery_seq=?2 WHERE id=?1",
+            params![id, seq as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn note_task_reply(&mut self, id: &str, message: &str, reply: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET reply_id=?2,reply=?3 WHERE id=?1",
+            params![id, message, reply],
+        )?;
+        Ok(())
     }
 
     fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -204,6 +474,7 @@ impl Store {
             model: r.get("model")?,
             title: r.get("title")?,
             shared: r.get::<_, i64>("shared")? != 0,
+            worker: r.get::<_, i64>("worker")? != 0,
             created_ms: r.get("created_ms")?,
             updated_ms: r.get("updated_ms")?,
             last_seq: r.get::<_, i64>("last_seq")? as u64,

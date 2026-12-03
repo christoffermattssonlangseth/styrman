@@ -30,6 +30,33 @@ pub const WRAPPER_LEVEL_FULL: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    RulesFor {
+        cwd: PathBuf,
+    },
+    SetRule {
+        scope: String,
+        text: String,
+    },
+    ListTasks,
+    SetPipelinePaused {
+        paused: bool,
+    },
+    AddTask {
+        folder: String,
+        text: String,
+        launch_id: Option<String>,
+    },
+    FinishTask {
+        id: String,
+        failed: bool,
+        result: Option<String>,
+        launch_id: Option<String>,
+    },
+    SetWorker {
+        session: Option<SessionId>,
+        launch_id: Option<String>,
+        on: bool,
+    },
     Hello,
     ListSessions {
         #[serde(default)]
@@ -216,6 +243,16 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
+    Rules {
+        text: Option<String>,
+    },
+    Tasks {
+        tasks: Vec<crate::phone::Task>,
+        paused: bool,
+    },
+    TaskAdded {
+        id: String,
+    },
     Hello {
         protocol: u32,
         daemon_version: String,
@@ -370,6 +407,8 @@ pub struct SessionSummary {
     pub title: Option<String>,
     pub model: Option<String>,
     pub shared: bool,
+    #[serde(default)]
+    pub worker: bool,
     pub status: SessionStatus,
     pub created_ms: TimestampMs,
     pub updated_ms: TimestampMs,

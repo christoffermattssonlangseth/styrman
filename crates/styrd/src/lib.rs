@@ -125,6 +125,7 @@ pub async fn run_with(
         Ok(false) => tracing::info!("push notifications off (run `styr push setup`)"),
         Err(e) => tracing::warn!("push notifications off: {e:#}"),
     }
+    let dispatcher = tokio::spawn(daemon::pipeline::run(daemon.clone(), stop_rx.clone()));
     let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
     let live = tokio::spawn(live::run(daemon.clone(), stop_rx.clone()));
     let follower = tokio::spawn(follow::run(daemon.clone(), stop_rx.clone()));
@@ -150,6 +151,7 @@ pub async fn run_with(
     let _ = stop_tx.send(true);
     let _ = api.await;
     let _ = notifier.await;
+    let _ = dispatcher.await;
     let _ = live.await;
     let _ = follower.await;
     let _ = reaper.await;

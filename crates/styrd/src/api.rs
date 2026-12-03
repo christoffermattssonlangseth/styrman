@@ -1076,7 +1076,8 @@ impl Connection {
                             }
                     }
                     Ok(BusMsg::SessionChanged(id)) => self.on_session_changed(&mut tx, id).await?,
-                    Ok(BusMsg::LiveTokens) => {}
+                    Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
+                    Ok(BusMsg::TasksChanged) => send(&mut tx, &self.daemon.tasks_message()?).await?,
                     Ok(BusMsg::Screen(session, text, cols)) => {
                         if self.subs.contains_key(&session) {
                             send(&mut tx, &ServerMsg::Screen { session, text, cols }).await?;
@@ -1090,6 +1091,7 @@ impl Connection {
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(device = %self.device, "phone lagged {n} messages; resyncing");
                         self.send_sessions(&mut tx).await?;
+                        send(&mut tx, &self.daemon.tasks_message()?).await?;
                         let subs: Vec<_> = self.subs.keys().cloned().collect();
                         for s in subs {
                             self.backfill(&mut tx, &s).await?;
@@ -1162,8 +1164,75 @@ impl Connection {
         Ok(())
     }
 
+    async fn orchestration_reply(
+        &self,
+        tx: &mut Tx,
+        result: anyhow::Result<ServerMsg>,
+    ) -> anyhow::Result<()> {
+        let reply = result.unwrap_or_else(|e| ServerMsg::Error {
+            message: e.to_string(),
+            id: None,
+        });
+        send(tx, &reply).await
+    }
+
+    async fn task_reply(&self, tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        self.orchestration_reply(tx, result.and_then(|_| self.daemon.tasks_message()))
+            .await
+    }
+
     async fn on_client(&mut self, tx: &mut Tx, msg: ClientMsg) -> anyhow::Result<()> {
         match msg {
+            ClientMsg::GetRules => {
+                self.orchestration_reply(
+                    tx,
+                    self.daemon.rules().map(|rules| ServerMsg::Rules { rules }),
+                )
+                .await
+            }
+            ClientMsg::SetRule { scope, text } => {
+                let reply = self
+                    .daemon
+                    .set_rule(&scope, &text)
+                    .and_then(|_| self.daemon.rules())
+                    .map(|rules| ServerMsg::Rules { rules });
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::ListTasks => self.task_reply(tx, Ok(())).await,
+            ClientMsg::AddTask { folder, text } => {
+                let result = self
+                    .daemon
+                    .add_task(&folder, &text, &format!("phone:{}", self.device))
+                    .map(|_| ());
+                self.task_reply(tx, result).await
+            }
+            ClientMsg::UpdateTask { id, text, position } => {
+                self.task_reply(tx, self.daemon.update_task(&id, text.as_deref(), position))
+                    .await
+            }
+            ClientMsg::CancelTask { id } => {
+                self.task_reply(
+                    tx,
+                    self.daemon.finish_pipeline_task(
+                        &id,
+                        styr_core::phone::TaskState::Cancelled,
+                        None,
+                        None,
+                    ),
+                )
+                .await
+            }
+            ClientMsg::RequeueTask { id } => {
+                self.task_reply(tx, self.daemon.requeue_task(&id)).await
+            }
+            ClientMsg::SetPipelinePaused { paused } => {
+                self.task_reply(tx, self.daemon.set_pipeline_paused(paused))
+                    .await
+            }
+            ClientMsg::SetWorker { session, on } => {
+                self.task_reply(tx, self.daemon.set_worker(&session, on))
+                    .await
+            }
             ClientMsg::ListSessions => self.send_sessions(tx).await,
             ClientMsg::SetNotifications { on, finished } => {
                 self.daemon.set_notify(&self.device, on, finished)?;

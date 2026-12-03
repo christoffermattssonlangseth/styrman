@@ -5,7 +5,21 @@ import SwiftUI
 import UserNotifications
 
 @MainActor
-final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    #if targetEnvironment(macCatalyst)
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)), MacImagePaste.canPaste {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        if !MacImagePaste.paste() {
+            super.paste(sender)
+        }
+    }
+    #endif
     /// Set by StyrmanApp so callbacks can reach the machines.
     var machines: Machines? {
         didSet { openPendingSession() }

@@ -84,6 +84,13 @@ final class DaemonConnection {
     private(set) var screens: [String: (text: String, cols: Int)] = [:]
     /// Models each session's agent can be switched to, as asked for.
     private(set) var models: [String: [ModelChoice]] = [:]
+    /// Standing rules on this machine (global + per-folder).
+    private(set) var rules: [Rule] = []
+    private(set) var rulesLoaded = false
+    /// Pipeline tasks on this machine, and whether dispatch is paused.
+    private(set) var tasks: [PipelineTask] = []
+    private(set) var tasksLoaded = false
+    private(set) var pipelinePaused = true
     /// The first message of a session being started, shown as pending once it opens.
     @ObservationIgnored private var startPrompt: String?
     /// APNs device token (hex), sent to the daemon on every connection.
@@ -201,6 +208,11 @@ final class DaemonConnection {
         recent = []
         usage = nil
         usageSupported = false
+        rules = []
+        rulesLoaded = false
+        tasks = []
+        tasksLoaded = false
+        pipelinePaused = true
         restoreOutbox()
         machines?.adopt(self)
         connect()
@@ -223,6 +235,11 @@ final class DaemonConnection {
         recent = []
         usage = nil
         usageSupported = false
+        rules = []
+        rulesLoaded = false
+        tasks = []
+        tasksLoaded = false
+        pipelinePaused = true
         state = .unpaired
         machines?.drop(self)
     }
@@ -495,6 +512,13 @@ final class DaemonConnection {
         case .committed(let sid, let commit, let pushed):
             committing.remove(sid)
             commitResult[sid] = CommitText.result(commit: commit, pushed: pushed)
+        case .rules(let list):
+            rules = list
+            rulesLoaded = true
+        case .tasks(let list, let paused):
+            tasks = list
+            pipelinePaused = paused
+            tasksLoaded = true
         case .screen(let sid, let text, let cols):
             screens[sid] = (text, cols)
         case .preview(let sid, let text, let status):
@@ -518,6 +542,59 @@ final class DaemonConnection {
 
     func refreshUsage() {
         if state == .connected && usageSupported { send(.getUsage) }
+    }
+
+    // MARK: Rules & Pipeline
+
+    func getRules() {
+        guard state == .connected else { return }
+        send(.getRules)
+    }
+
+    /// Empty `text` deletes the rule for `scope`.
+    func setRule(scope: String, text: String) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        send(.setRule(scope: scope, text: text))
+    }
+
+    func listTasks() {
+        guard state == .connected else { return }
+        send(.listTasks)
+    }
+
+    func addTask(folder: String, text: String) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        send(.addTask(folder: folder, text: text))
+    }
+
+    func updateTask(id: String, text: String? = nil, position: Int? = nil) {
+        guard state == .connected else { return }
+        send(.updateTask(id: id, text: text, position: position))
+    }
+
+    func cancelTask(id: String) {
+        guard state == .connected else { return }
+        send(.cancelTask(id: id))
+    }
+
+    func requeueTask(id: String) {
+        guard state == .connected else { return }
+        send(.requeueTask(id: id))
+    }
+
+    func setPipelinePaused(_ paused: Bool) {
+        guard state == .connected else { return }
+        pipelinePaused = paused
+        send(.setPipelinePaused(paused: paused))
+    }
+
+    /// Mark or unmark a session as taking queued tasks from the pipeline.
+    func setWorker(_ session: String, on: Bool) {
+        guard state == .connected else { return }
+        if let i = sessions.firstIndex(where: { $0.id == session }) {
+            sessions[i].worker = on
+        }
+        send(.setWorker(session: session, on: on))
     }
 
     // MARK: Timelines

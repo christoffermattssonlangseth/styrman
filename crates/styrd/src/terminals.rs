@@ -385,7 +385,7 @@ impl Terminals {
         self.lock().dialog.remove(session);
     }
 
-    pub fn try_deliver(&self, session: &SessionId) -> bool {
+    pub fn try_deliver(&self, session: &SessionId, pipeline_idle: bool) -> bool {
         let mut g = self.lock();
         match g.dialog.get(session) {
             Some(Some(until)) if *until <= Instant::now() => {
@@ -398,6 +398,14 @@ impl Terminals {
             return false;
         };
         if !g.attached.contains_key(&launch) || g.on_screen.contains_key(&launch) {
+            return false;
+        }
+        if !pipeline_idle
+            && g.queue
+                .get(session)
+                .and_then(|q| q.front())
+                .is_some_and(|p| p.device.as_str() == crate::daemon::pipeline::DEVICE)
+        {
             return false;
         }
         let Some(p) = g.queue.get_mut(session).and_then(VecDeque::pop_front) else {
@@ -609,6 +617,23 @@ impl Terminals {
         back
     }
 
+    pub fn remove_prompt(&self, session: &SessionId, id: &str) {
+        let mut g = self.lock();
+        if let Some(queue) = g.queue.get_mut(session) {
+            let before = queue.len();
+            queue.retain(|p| p.id.as_deref() != Some(id));
+            if queue.len() != before {
+                self.saver.save(session, "terminal", Some(queue));
+            }
+        }
+    }
+
+    pub fn has_pending_prompt(&self, session: &SessionId) -> bool {
+        let g = self.lock();
+        g.queue.get(session).is_some_and(|q| !q.is_empty())
+            || g.typed.get(session).is_some_and(|q| !q.is_empty())
+    }
+
     /// Drop the prompts waiting to be typed for it (no longer shared).
     pub fn clear_queue(&self, session: &SessionId) {
         if self.lock().queue.remove(session).is_some() {
@@ -645,29 +670,28 @@ fn native_of(s: &styr_core::ipc::SessionSummary) -> SessionUpdate {
 impl Daemon {
     /// Type the next queued phone prompt into the session's terminal, if it's safe now.
     pub fn pump_terminal(&self, session: &SessionId) -> bool {
-        let safe = matches!(
-            self.summary(session)
-                .ok()
-                .flatten()
-                .map(|s| (s.shared, s.status)),
-            Some((
-                true,
+        let Some(summary) = self.summary(session).ok().flatten() else {
+            return false;
+        };
+        if !summary.shared
+            || !matches!(
+                summary.status,
                 SessionStatus::Waiting | SessionStatus::Working | SessionStatus::Error
-            ))
-        );
-        // A session started from the phone: Claude announces itself once it's up
-        // (after any "trust this folder?" question), so its first message waits for
-        // that. Codex only creates its session with the first message, and agy, after
-        // its trust question, announces itself only with the first message too: their
-        // wrappers wait for the input box instead (and never type into a menu).
-        let started = self.summary(session).ok().flatten().is_some_and(|s| {
-            !s.native_id.starts_with("launch:")
-                || matches!(
-                    s.agent,
-                    styr_core::ids::AgentKind::Codex | styr_core::ids::AgentKind::Antigravity
-                )
-        });
-        let typed = safe && started && self.terminals.try_deliver(session);
+            )
+        {
+            return false;
+        }
+        // Claude's placeholder must acquire a native session before it takes its
+        // first message. Codex and agy start their native sessions with that message.
+        let started = !summary.native_id.starts_with("launch:")
+            || matches!(
+                summary.agent,
+                styr_core::ids::AgentKind::Codex | styr_core::ids::AgentKind::Antigravity
+            );
+        let typed = started
+            && self
+                .terminals
+                .try_deliver(session, summary.status == SessionStatus::Waiting);
         if typed {
             tracing::info!(%session, "typing a phone prompt into the terminal");
         }
@@ -690,6 +714,7 @@ impl Daemon {
             if !live {
                 // The phone shows whether a session can take prompts: refresh it.
                 self.notify_session_changed(&s);
+                self.wake_pipeline();
             }
             self.pump_terminal(&s);
         }
@@ -920,9 +945,9 @@ mod tests {
         t.link(&s, "L");
         assert!(t.is_live(&s), "freshly linked counts as live");
         t.enqueue(&s, p("one"));
-        assert!(!t.try_deliver(&s), "no wrapper attached yet");
+        assert!(!t.try_deliver(&s, true), "no wrapper attached yet");
         let mut rx = t.attach("L");
-        assert!(t.try_deliver(&s));
+        assert!(t.try_deliver(&s, true));
         assert_eq!(rx.try_recv().unwrap(), TerminalAction::Type("one".into()));
         let got = t.claim_typed(&s, "  one ").unwrap();
         assert_eq!(
@@ -940,7 +965,7 @@ mod tests {
         let long = "Task: build a state-level, evidence-graded cell-type atlas.\n\nWhy. About 700 analyses.";
         t.enqueue(&s, p(long));
         let _rx = t.attach("L");
-        assert!(t.try_deliver(&s));
+        assert!(t.try_deliver(&s, true));
         let wrapped =
             format!("<pasted_content id=\"2487\">\n{long}\n</pasted_content id=\"2487\">");
         assert_eq!(
@@ -952,7 +977,7 @@ mod tests {
         t.link(&s, "L");
         t.enqueue(&s, p("ok"));
         let _rx = t.attach("L");
-        assert!(t.try_deliver(&s));
+        assert!(t.try_deliver(&s, true));
         assert_eq!(t.claim_typed(&s, "ok, and also this"), None);
     }
 
@@ -964,11 +989,14 @@ mod tests {
         let _rx = t.attach("L");
         t.dialog_shown(&s);
         t.enqueue(&s, p("Sorry just go"));
-        assert!(!t.try_deliver(&s), "the dialog would take it as its answer");
+        assert!(
+            !t.try_deliver(&s, true),
+            "the dialog would take it as its answer"
+        );
         t.dialog_closing(&s, Duration::from_millis(50));
-        assert!(!t.try_deliver(&s), "it's still closing");
+        assert!(!t.try_deliver(&s, true), "it's still closing");
         std::thread::sleep(Duration::from_millis(80));
-        assert!(t.try_deliver(&s), "closed by now");
+        assert!(t.try_deliver(&s, true), "closed by now");
     }
 
     #[test]
@@ -978,7 +1006,7 @@ mod tests {
         t.link(&s, "L");
         drop(t.attach("L"));
         t.enqueue(&s, p("x"));
-        assert!(!t.try_deliver(&s));
+        assert!(!t.try_deliver(&s, true));
         assert_eq!(t.take_queued(&s), Some(p("x")));
     }
 

@@ -48,6 +48,9 @@ pub struct StatusTracker {
     /// A permission or question the phone didn't answer in time: the agent now asks
     /// in its terminal, and waits for you there until it moves on.
     asking_in_terminal: Option<String>,
+    /// The open requests came between turns (a dialog of the agent's own, say
+    /// "switch to a cheaper model?"): answering them leaves it waiting, not working.
+    asked_while_waiting: bool,
 }
 
 /// The first non-empty line of `text`, at most 120 characters.
@@ -75,6 +78,7 @@ impl Default for StatusTracker {
             activity: None,
             asking: None,
             asking_in_terminal: None,
+            asked_while_waiting: false,
         }
     }
 }
@@ -98,6 +102,7 @@ impl StatusTracker {
             }
             SharingChanged { shared } => self.shared = *shared,
             UserMessage { .. } | TurnStarted { .. } => {
+                self.asked_while_waiting = false;
                 self.phase = Phase::Working;
                 self.activity = None;
                 self.asking_in_terminal = None;
@@ -119,6 +124,9 @@ impl StatusTracker {
                 }
             }
             PermissionRequested { request, tool, .. } => {
+                if self.open_requests.is_empty() {
+                    self.asked_while_waiting = self.phase == Phase::Waiting;
+                }
                 self.phase = Phase::Working;
                 self.open_requests.insert(request.clone());
                 self.asking = first_line(&tool.title);
@@ -139,6 +147,9 @@ impl StatusTracker {
                 }
                 if self.open_requests.is_empty() {
                     self.asking = None;
+                    if std::mem::take(&mut self.asked_while_waiting) {
+                        self.phase = Phase::Waiting;
+                    }
                 }
             }
             TurnEnded {
@@ -220,6 +231,32 @@ mod tests {
 
     /// Unanswered on the phone, the agent asks in its terminal: that needs you until
     /// it moves on, though no request is open anymore.
+    #[test]
+    fn a_dialog_answered_between_turns_leaves_it_waiting() {
+        let mut t = StatusTracker::default();
+        t.apply(&EventKind::TurnStarted { turn: None });
+        t.apply(&EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::EndTurn,
+            last_message: None,
+        });
+        t.apply(&EventKind::PermissionRequested {
+            request: RequestId("d".into()),
+            call: None,
+            tool: tool("Switch to a cheaper model?"),
+            reason: None,
+            options: vec![],
+            expires_at_ms: None,
+        });
+        assert_eq!(t.status(), SessionStatus::NeedsApproval);
+        t.apply(&EventKind::PermissionResolved {
+            request: RequestId("d".into()),
+            outcome: PermissionOutcome::Cancelled,
+            by: Resolver::Daemon,
+        });
+        assert_eq!(t.status(), SessionStatus::Waiting);
+    }
+
     #[test]
     fn a_question_left_to_the_terminal_still_needs_you() {
         let mut t = StatusTracker::default();
