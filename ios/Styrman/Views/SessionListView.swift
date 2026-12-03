@@ -44,8 +44,11 @@ struct SessionListView: View {
     @State private var folded: Set<String> = ["Done"]
     /// Sessions whose older helpers are unfolded.
     @State private var openHelpers: Set<String> = []
-    /// Sessions whose helpers are all hidden.
-    @State private var shutHelpers: Set<String> = []
+    /// Sessions whose helpers you've shown (helpers start folded away, behind the
+    /// count next to their session).
+    @State private var shownHelpers: Set<String> = []
+    /// Sessions whose helpers are all hidden: every one you haven't shown.
+    private var shutHelpers: Set<String> { Set(all.map(\.id)).subtracting(shownHelpers) }
     @State private var ending: SessionSummary?
     @State private var renaming: SessionSummary?
     @State private var order = SessionOrder.shared
@@ -400,7 +403,7 @@ struct SessionListView: View {
         let shut = shutHelpers.contains(id)
         return Button {
             withAnimation(.snappy) {
-                if shut { shutHelpers.remove(id) } else { shutHelpers.insert(id) }
+                if shut { shownHelpers.insert(id) } else { shownHelpers.remove(id) }
             }
         } label: {
             HStack(spacing: 3) {

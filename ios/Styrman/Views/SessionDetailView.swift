@@ -37,6 +37,10 @@ struct SessionDetailView: View {
     private static let firstRows = 30
     #endif
     private static let page = 150
+    /// How many older rows "Show earlier" adds.
+    private static let earlier = 12
+    /// The row that was on top before "Show earlier": it stays where it was.
+    @State private var keepAt: String?
     /// Which (session, machine) we last called `watch` on, so switching without
     /// destroying the view unsubscribes the right pair.
     @State private var watchedTarget: (id: String, connection: DaemonConnection)?
@@ -327,6 +331,11 @@ struct SessionDetailView: View {
                 atBottom = true
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
+            .onChange(of: shown) {
+                guard let id = keepAt else { return }
+                keepAt = nil
+                proxy.scrollTo(id, anchor: .top)
+            }
             // Only the latest `shown` rows are drawn. Scrolled up, a new row must not
             // push the oldest out at the top: that moves what you're reading.
             .onChange(of: timeline.conversationHistory.rows.count) { old, new in
@@ -364,7 +373,11 @@ struct SessionDetailView: View {
                 let history = timeline.conversationHistory
                 let rows = history.rows
                 if rows.count > shown {
-                    Button("Show earlier") { shown += Self.page }
+                    Button("Show earlier") {
+                        // A few messages more, and the one you were at stays put.
+                        keepAt = rows.suffix(shown).first?.id
+                        shown += Self.earlier
+                    }
                         .font(.footnote.weight(.medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
