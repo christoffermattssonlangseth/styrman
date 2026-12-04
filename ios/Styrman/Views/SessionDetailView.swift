@@ -3241,16 +3241,25 @@ enum MacImagePaste {
         if active?.id == id { active = nil }
     }
 
-    static var canPaste: Bool {
-        active != nil && UIPasteboard.general.hasImages && !UIPasteboard.general.hasStrings
+    private static let imageTypes: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "heif", "tiff", "tif", "bmp", "webp"]
+
+    /// Image files copied in Finder (the pasteboard holds their URLs, and their names
+    /// as text).
+    private static func imageFiles() -> [URL] {
+        (UIPasteboard.general.urls ?? []).filter { $0.isFileURL && imageTypes.contains($0.pathExtension.lowercased()) }
     }
 
+    /// Attaches what's on the pasteboard to the message box, if it's images: image
+    /// files from Finder, or image data without text (a screenshot, Copy Image). Text,
+    /// or text that comes with a picture (a web page, a note), pastes as text: false.
     @discardableResult
     static func paste() -> Bool {
-        guard let handle = active?.handle,
-              UIPasteboard.general.hasImages,
-              !UIPasteboard.general.hasStrings else { return false }
-        let images = UIPasteboard.general.images ?? UIPasteboard.general.image.map { [$0] } ?? []
+        guard let handle = active?.handle else { return false }
+        let pasteboard = UIPasteboard.general
+        var images = imageFiles().compactMap { UIImage(contentsOfFile: $0.path) }
+        if images.isEmpty, pasteboard.hasImages, !pasteboard.hasStrings {
+            images = pasteboard.images ?? pasteboard.image.map { [$0] } ?? []
+        }
         guard !images.isEmpty else { return false }
         handle(images)
         return true

@@ -7,15 +7,29 @@ import UserNotifications
 @MainActor
 final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     #if targetEnvironment(macCatalyst)
-    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
-            return MacImagePaste.canPaste
+    /// ⌘V is Styrman's own: a focused text box takes any paste, even of an image it
+    /// then drops, so an image never got past it to the message box's attachments.
+    /// Images (or image files copied in Finder) attach; anything else is pasted as usual.
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard builder.system == .main else { return }
+        func swap(_ elements: [UIMenuElement]) -> [UIMenuElement] {
+            elements.map { element in
+                if let menu = element as? UIMenu {
+                    return menu.replacingChildren(swap(menu.children))
+                }
+                guard let command = element as? UICommand,
+                      command.action == #selector(UIResponderStandardEditActions.paste(_:)) else { return element }
+                return UIKeyCommand(title: command.title, image: command.image,
+                                    action: #selector(styrmanPaste(_:)), input: "v", modifierFlags: .command)
+            }
         }
-        return super.canPerformAction(action, withSender: sender)
+        builder.replaceChildren(ofMenu: .standardEdit) { swap($0) }
     }
 
-    override func paste(_ sender: Any?) {
-        _ = MacImagePaste.paste()
+    @objc func styrmanPaste(_ sender: Any?) {
+        if MacImagePaste.paste() { return }
+        UIApplication.shared.sendAction(#selector(UIResponderStandardEditActions.paste(_:)), to: nil, from: sender, for: nil)
     }
     #endif
     /// Set by StyrmanApp so callbacks can reach the machines.
