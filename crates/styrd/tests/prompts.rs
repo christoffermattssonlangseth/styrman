@@ -915,14 +915,29 @@ async fn codex_styr_caught_by_the_terminal_shares_its_session() {
                 hook: codex_hook("s1", event, extra, l),
             })
             .await;
-        assert_eq!(
-            r,
-            Response::HookReply {
-                stdout: None,
-                exit: None
-            },
-            "Codex hooks print nothing"
-        );
+        match (event, &r) {
+            // A shared session hears how the phone shows next steps.
+            (
+                "SessionStart",
+                Response::HookReply {
+                    stdout: Some(out),
+                    exit: None,
+                },
+            ) => assert!(
+                out["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Next:")),
+                "{out}"
+            ),
+            _ => assert_eq!(
+                r,
+                Response::HookReply {
+                    stdout: None,
+                    exit: None
+                },
+                "Codex hooks print nothing else"
+            ),
+        }
     }
     assert_eq!(
         shared_codex(&d).await,

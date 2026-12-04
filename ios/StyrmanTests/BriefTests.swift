@@ -29,6 +29,22 @@ import Testing
         #expect(members.map(\.id) == ["lead", "h1", "h2"])
     }
 
+    @Test func agentsSentTheGoalByHandJoinAndCandidatesAreTheRest() throws {
+        let lead = try session("lead", createdMs: 100)
+        let helper = try session("h", helperOf: "lead", createdMs: 200)
+        let added = try session("added", agent: "codex", createdMs: 300, cwd: "/elsewhere")
+        let sameRepo = try session("same", agent: "antigravity", createdMs: 50)
+        let elsewhere = try session("far", agent: "codex", createdMs: 400, cwd: "/elsewhere")
+        let mute = try session("mute", acceptsPrompts: false)
+        let brief = Brief(session: "lead", text: "goal", rev: 1, updatedMs: 1, sent: ["lead": 1, "added": 1])
+        let all = [lead, helper, added, sameRepo, elsewhere, mute]
+
+        let members = BriefModel.members(lead: "lead", in: all, brief: brief)
+        #expect(members.map(\.id) == ["lead", "h", "added"])
+        let candidates = BriefModel.candidates(lead: lead, members: members, in: all)
+        #expect(candidates.map(\.id) == ["same", "far"])
+    }
+
     @Test func sendTargetsIncludesOnlyPromptAcceptingMembers() throws {
         let lead = try session("lead", acceptsPrompts: true)
         let h1 = try session("h1", helperOf: "lead", acceptsPrompts: false)

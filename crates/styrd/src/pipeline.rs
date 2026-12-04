@@ -10,6 +10,8 @@ use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Rule, ServerMsg, Task, TaskState, UsageProvider, UsageWindow};
 
 const RULE_HEADING: &str = "Rules from Styrman (the user's standing instructions):";
+/// Told to every session the phone shows: the phone turns these lines into buttons.
+pub(crate) const NEXT_STEPS: &str = "Styrman (the user's phone app): when you finish a turn and there is a real choice of what to do next, end your answer with a line `Next:` followed by 1 to 3 short bullets, each an instruction the user could give you (for example `- Have Codex review the change`). The phone shows them as buttons. Leave it out when there's no real choice; never invent options.";
 const PAUSED: &str = "pipeline_paused";
 const DEFAULT_SHORT_LIMIT: f64 = 0.90;
 const DEFAULT_WEEKLY_LIMIT: f64 = 0.85;

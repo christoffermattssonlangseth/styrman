@@ -794,8 +794,9 @@ struct TimelineRow: View {
             }
         case .assistant(let id, let text, _) where terminal:
             TerminalReplyRow(id: id, raw: text, agent: agent, isLatest: id == latestReplyId)
+                .environment(\.replySessionId, sessionId)
         case .assistant(let id, let text, _):
-            ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId)
+            ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, sessionId: sessionId)
         case .tool(_, let tool) where terminal:
             TerminalToolRow(item: tool, cwd: cwd, agent: agent)
         case .tool(_, let tool):
@@ -844,14 +845,28 @@ struct ReplyView: View {
     let raw: String
     let agent: AgentKind
     var isLatest = true
+    var sessionId: String = ""
+    @Environment(DaemonConnection.self) private var connection: DaemonConnection?
+    @Environment(\.replySessionId) private var envSessionId
     @State private var speaker = Speaker.shared
     @State private var copied = false
+    @State private var pickedFor: String? = nil
 
     var body: some View {
         let playing = speaker.speakingId == id
         let tint = Theme.color(for: agent)
+        let parsed = NextSteps.split(raw)
+        let displayText = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : raw
+        let sid = sessionId.isEmpty ? envSessionId : sessionId
+        let summary = sid.isEmpty ? nil : connection?.session(sid)
+        let showSteps = isLatest
+            && !parsed.steps.isEmpty
+            && pickedFor != raw
+            && summary?.status != .working
+            && (summary?.acceptsPrompts ?? false)
+
         VStack(alignment: .leading, spacing: 6) {
-            ReplyText(raw: raw, selectable: true)
+            ReplyText(raw: displayText, selectable: true)
             // Under every reply, as in the Claude app (a long-press selects text).
             HStack(spacing: 2) {
                 ActionIcon(
@@ -859,7 +874,7 @@ struct ReplyView: View {
                     label: copied ? "Copied" : "Copy",
                     tint: copied ? tint : .secondary
                 ) {
-                    UIPasteboard.general.string = raw
+                    UIPasteboard.general.string = displayText
                     copied = true
                     Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
                 }
@@ -869,10 +884,20 @@ struct ReplyView: View {
                     tint: playing ? tint : .secondary,
                     animating: playing
                 ) {
-                    speaker.toggle(raw, id: id, agent: agent)
+                    speaker.toggle(displayText, id: id, agent: agent)
                 }
             }
             .padding(.leading, -8)
+
+            if showSteps {
+                NextStepsBar(steps: parsed.steps, agent: agent) { step in
+                    if let connection, !sid.isEmpty, connection.sendPrompt(session: sid, text: step) {
+                        withAnimation(.snappy(duration: 0.2)) { pickedFor = raw }
+                    }
+                }
+                .padding(.top, 2)
+                .transition(.opacity)
+            }
         }
         .padding(.leading, playing ? 12 : 0)
         // An edge in the agent's colour while it's read aloud.

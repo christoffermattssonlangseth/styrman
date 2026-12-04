@@ -531,11 +531,18 @@ impl Daemon {
             self.follower.catch_up(self, &view.id);
         }
         self.ingest(&update, EventSource::Hook, events)?;
-        if hook.event == "SessionStart"
-            && hook.payload["source"].as_str() != Some("compact")
-            && let Some(text) = self.applicable_context(update.cwd.as_deref())?
-        {
-            return Ok(HookDecision::SessionContext(text));
+        if hook.event == "SessionStart" && hook.payload["source"].as_str() != Some("compact") {
+            // Next steps as buttons on the phone: only for sessions it shows.
+            let next = (plan.set_sharing.unwrap_or(view.shared)
+                || self.summary(&view.id)?.is_some_and(|s| s.shared))
+            .then_some(pipeline::NEXT_STEPS);
+            let text = match (self.applicable_context(update.cwd.as_deref())?, next) {
+                (Some(context), Some(next)) => Some(format!("{context}\n\n{next}")),
+                (context, next) => context.or(next.map(str::to_owned)),
+            };
+            if let Some(text) = text {
+                return Ok(HookDecision::SessionContext(text));
+            }
         }
         if gone {
             self.prompts.clear(&view.id);

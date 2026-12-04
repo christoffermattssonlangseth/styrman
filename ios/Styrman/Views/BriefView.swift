@@ -46,20 +46,35 @@ enum BriefRevState: Equatable, Sendable {
 
 /// Pure helpers for Goal Brief membership, send targets, and revision staleness.
 enum BriefModel {
-    /// Lead session first (when present), followed by its helpers in creation order.
-    static func members(lead: String, in sessions: [SessionSummary]) -> [SessionSummary] {
+    /// Lead session first (when present), followed by its helpers and the agents the
+    /// goal was sent to by hand, in creation order.
+    static func members(lead: String, in sessions: [SessionSummary], brief: Brief? = nil) -> [SessionSummary] {
         var result: [SessionSummary] = []
         if let leadSession = sessions.first(where: { $0.id == lead }) {
             result.append(leadSession)
         }
+        let added = Set(brief?.sent.keys.map { $0 } ?? [])
         let helpers = sessions
-            .filter { $0.helperOf == lead && $0.id != lead }
+            .filter { ($0.helperOf == lead || added.contains($0.id)) && $0.id != lead }
             .sorted { a, b in
                 if a.createdMs != b.createdMs { return a.createdMs < b.createdMs }
                 return a.id < b.id
             }
         result.append(contentsOf: helpers)
         return result
+    }
+
+    /// Running agents that could join the work: shared, taking messages, not already
+    /// in it; the same repo first.
+    static func candidates(lead: SessionSummary?, members: [SessionSummary], in sessions: [SessionSummary]) -> [SessionSummary] {
+        let ids = Set(members.map(\.id))
+        return sessions
+            .filter { $0.shared && $0.acceptsPrompts && $0.status != .done && !ids.contains($0.id) }
+            .sorted { a, b in
+                let sameA = a.cwd == lead?.cwd, sameB = b.cwd == lead?.cwd
+                if sameA != sameB { return sameA }
+                return a.updatedMs > b.updatedMs
+            }
     }
 
     /// Member session ids that can receive the goal text as a user message.
@@ -97,7 +112,11 @@ struct BriefView: View {
     }
 
     private var members: [SessionSummary] {
-        BriefModel.members(lead: session, in: connection.sessions)
+        BriefModel.members(lead: session, in: connection.sessions, brief: connection.briefs[session])
+    }
+
+    private var candidates: [SessionSummary] {
+        BriefModel.candidates(lead: leadSession, members: members, in: connection.sessions)
     }
 
     private var leadSession: SessionSummary? {
@@ -165,11 +184,28 @@ struct BriefView: View {
 
     private var membersSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Agents")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.textSecondary)
-                .textCase(.uppercase)
-                .padding(.horizontal, 4)
+            HStack {
+                Text("Agents")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .textCase(.uppercase)
+                Spacer()
+                if let brief, !candidates.isEmpty {
+                    // Joining = being sent the goal: the brief remembers who has it.
+                    Menu {
+                        ForEach(candidates) { s in
+                            Button("\(s.agent.displayName) · \(s.name ?? s.repoName)") {
+                                connection.setBrief(session: session, text: brief.text, sendTo: [s.id])
+                            }
+                        }
+                    } label: {
+                        Label("Add agent", systemImage: "plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .help("Send the goal to another running agent; it joins this work")
+                }
+            }
+            .padding(.horizontal, 4)
 
             ForEach(members) { member in
                 BriefMemberRow(
@@ -417,6 +453,7 @@ private struct BriefMemberRow: View {
     @State private var reply = ""
     @State private var expanded = false
     @State private var sent = false
+    @State private var pickedStepsFor: String? = nil
 
     private var timeline: SessionTimeline {
         connection.timeline(for: member.id)
@@ -570,9 +607,16 @@ private struct BriefMemberRow: View {
     @ViewBuilder
     private var answerBody: some View {
         if let text = latestAnswer {
-            let needsMore = text.count > 320 || text.components(separatedBy: .newlines).count > 7
+            let parsed = NextSteps.split(text)
+            let bodyText = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : text
+            let needsMore = bodyText.count > 320 || bodyText.components(separatedBy: .newlines).count > 7
+            let showSteps = !parsed.steps.isEmpty
+                && member.acceptsPrompts
+                && member.status != .working
+                && pickedStepsFor != text
+                && !sent
             VStack(alignment: .leading, spacing: 8) {
-                ReplyText(raw: text, selectable: true)
+                ReplyText(raw: bodyText, selectable: true)
                     .lineLimit(expanded ? nil : 8)
                     .frame(maxHeight: expanded ? nil : 210, alignment: .top)
                     .clipped()
@@ -583,6 +627,18 @@ private struct BriefMemberRow: View {
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
                     .buttonStyle(.plain)
+                }
+                if showSteps {
+                    NextStepsBar(steps: parsed.steps, agent: member.agent) { step in
+                        if connection.sendPrompt(session: member.id, text: step) {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                pickedStepsFor = text
+                                sent = true
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                    .transition(.opacity)
                 }
             }
         } else if member.status != .working {

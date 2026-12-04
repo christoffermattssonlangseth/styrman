@@ -164,6 +164,7 @@ private struct InboxCard: View {
     @State private var reply = ""
     @State private var expanded = false
     @State private var sent = false
+    @State private var pickedStepsFor: String? = nil
 
     private var timeline: SessionTimeline {
         connection.timeline(for: session.id)
@@ -277,9 +278,16 @@ private struct InboxCard: View {
     @ViewBuilder
     private var answerBody: some View {
         if let text = latestAnswer, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let needsMore = text.count > 320 || text.components(separatedBy: .newlines).count > 7
+            let parsed = NextSteps.split(text)
+            let bodyText = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : text
+            let needsMore = bodyText.count > 320 || bodyText.components(separatedBy: .newlines).count > 7
+            let showSteps = !parsed.steps.isEmpty
+                && session.acceptsPrompts
+                && session.status != .working
+                && pickedStepsFor != text
+                && !sent
             VStack(alignment: .leading, spacing: 8) {
-                ReplyText(raw: text, selectable: true)
+                ReplyText(raw: bodyText, selectable: true)
                     .lineLimit(expanded ? nil : 8)
                     .frame(maxHeight: expanded ? nil : 210, alignment: .top)
                     .clipped()
@@ -290,6 +298,18 @@ private struct InboxCard: View {
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
                     .buttonStyle(.plain)
+                }
+                if showSteps {
+                    NextStepsBar(steps: parsed.steps, agent: session.agent) { step in
+                        if connection.sendPrompt(session: session.id, text: step) {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                pickedStepsFor = text
+                                sent = true
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                    .transition(.opacity)
                 }
             }
         } else {
