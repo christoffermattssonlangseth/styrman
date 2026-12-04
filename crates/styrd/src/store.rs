@@ -636,6 +636,16 @@ impl Store {
         Ok(())
     }
 
+    /// Move an existing session to a new wrapper. Its old agent PID cannot
+    /// be used to reap it while the new agent is starting.
+    pub fn replace_terminal(&mut self, id: &SessionId, launch: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET launch_id = ?2, agent_pid = NULL WHERE id = ?1",
+            params![id.as_str(), launch],
+        )?;
+        Ok(())
+    }
+
     /// Give a placeholder session (see `Daemon::share_launch`) its real native id.
     pub fn rename_native(&mut self, id: &SessionId, native_id: &str) -> Result<()> {
         self.conn.execute(

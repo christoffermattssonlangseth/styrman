@@ -82,6 +82,10 @@ final class DaemonConnection {
     var commitResult: [String: String] = [:]
     /// Terminal screens being watched: session → (text, columns).
     private(set) var screens: [String: (text: String, cols: Int)] = [:]
+    /// Sessions whose Mac sends the live terminal (its frames arrived).
+    private(set) var liveTerminals: Set<String> = []
+    /// Who draws each session's live terminal (the open terminal view).
+    @ObservationIgnored private var terminalSinks: [String: (_ data: Data, _ full: Bool) -> Void] = [:]
     /// Models each session's agent can be switched to, as asked for.
     private(set) var models: [String: [ModelChoice]] = [:]
     /// Standing rules on this machine (global + per-folder).
@@ -521,6 +525,9 @@ final class DaemonConnection {
             tasksLoaded = true
         case .screen(let sid, let text, let cols):
             screens[sid] = (text, cols)
+        case .terminalFrame(let sid, let data, let full, _, _):
+            if !liveTerminals.contains(sid) { liveTerminals.insert(sid) }
+            if let bytes = Data(base64Encoded: data) { terminalSinks[sid]?(bytes, full) }
         case .preview(let sid, let text, let status):
             timelines[sid]?.showPreview(text)
             timelines[sid]?.showStatus(status)
@@ -826,6 +833,30 @@ final class DaemonConnection {
     func watchScreen(_ session: String) {
         guard state == .connected else { return }
         send(.watchScreen(session: session))
+    }
+
+    /// Restart a session whose wrapper is older than the Mac's Styrman: the same
+    /// conversation, resumed in a new wrapper with the live terminal.
+    func reopenSession(_ session: String) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.reopenSession(session: session))
+    }
+
+    /// Draw a session's live terminal frames (nil: stop).
+    func setTerminalSink(_ session: String, _ sink: ((_ data: Data, _ full: Bool) -> Void)?) {
+        terminalSinks[session] = sink
+    }
+
+    /// Typed in the live terminal: straight to the agent's terminal.
+    func terminalInput(_ session: String, _ bytes: Data) {
+        guard state == .connected, !bytes.isEmpty else { return }
+        send(.terminalInput(session: session, data: bytes.base64EncodedString()))
+    }
+
+    /// Size the agent's terminal to the live terminal view; 0×0 gives it back to the Mac.
+    func terminalResize(_ session: String, cols: Int, rows: Int) {
+        guard state == .connected else { return }
+        send(.terminalResize(session: session, cols: cols, rows: rows))
     }
 
     /// Press keys in the agent's terminal, to answer what the app can't show as a card.

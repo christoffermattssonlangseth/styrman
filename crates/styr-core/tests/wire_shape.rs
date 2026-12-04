@@ -287,3 +287,43 @@ fn new_session_shapes() {
         json!({"type": "session_starting", "session": "S"})
     );
 }
+
+#[test]
+fn live_terminal_phone_shapes() {
+    use styr_core::phone::{ClientMsg, ServerMsg};
+
+    let input = json!({"type": "terminal_input", "session": "s1", "data": "G1tI"});
+    assert!(matches!(
+        serde_json::from_value::<ClientMsg>(input).unwrap(),
+        ClientMsg::TerminalInput { session, data } if session.as_str() == "s1" && data == "G1tI"
+    ));
+
+    let resize = json!({"type": "terminal_resize", "session": "s1", "cols": 44, "rows": 30});
+    assert!(matches!(
+        serde_json::from_value::<ClientMsg>(resize).unwrap(),
+        ClientMsg::TerminalResize { session, cols: 44, rows: 30 } if session.as_str() == "s1"
+    ));
+
+    assert_eq!(
+        serde_json::to_value(ServerMsg::TerminalFrame {
+            session: "s1".into(),
+            data: "G1tI".into(),
+            full: true,
+            cols: 44,
+            rows: 30,
+        })
+        .unwrap(),
+        json!({"type": "terminal_frame", "session": "s1", "data": "G1tI", "full": true, "cols": 44, "rows": 30})
+    );
+}
+
+#[test]
+fn reopen_session_phone_shape() {
+    use styr_core::phone::ClientMsg;
+
+    let reopen = json!({"type": "reopen_session", "session": "s1"});
+    assert!(matches!(
+        serde_json::from_value::<ClientMsg>(reopen).unwrap(),
+        ClientMsg::ReopenSession { session } if session.as_str() == "s1"
+    ));
+}

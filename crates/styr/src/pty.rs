@@ -2,19 +2,19 @@
 //! that we control, passes every keystroke and byte of output through untouched,
 //! and types phone prompts into the agent's prompt box when the daemon hands us one.
 //!
-//! The agent sees a normal terminal (same size, kept in sync); the user sees the
-//! agent exactly as without Styrman. If styrd is not running, prompts simply never
-//! arrive. A phone prompt is held while the user is halfway through typing a line.
+//! The PTY follows the local terminal size unless a phone is sizing it. The daemon
+//! hands phone prompts to the wrapper, which waits for the user to finish typing.
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::ffi::{CString, OsString};
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use styr_core::ipc::{Client, IpcError, Request, Response, TerminalPrompt};
 use styr_core::paths::Paths;
 use styr_core::phone::WorkStatus;
@@ -533,14 +533,119 @@ pub static END_REQUESTED: AtomicBool = AtomicBool::new(false);
 pub static RESTART: Mutex<Option<crate::restart::Restart>> = Mutex::new(None);
 /// The agent's pid, once forked.
 static CHILD: AtomicI32 = AtomicI32::new(0);
-/// Send the screen until this time (ms since the epoch): a phone is watching.
-static SCREEN_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const WATCH_DURATION: Duration = Duration::from_secs(20);
+const FULL_FRAME_INTERVAL: Duration = Duration::from_secs(5);
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+struct LiveTerminal {
+    master: std::fs::File,
+    state: Mutex<LiveTerminalState>,
+}
+
+struct LiveTerminalState {
+    watch_until: Option<Instant>,
+    /// Changes on every watch request and PTY resize, invalidating the diff base.
+    revision: u64,
+    phone_size: Option<(libc::winsize, Instant)>,
+    outer_size: libc::winsize,
+    applied_size: libc::winsize,
+}
+
+impl LiveTerminalState {
+    fn new(size: libc::winsize) -> Self {
+        Self {
+            watch_until: None,
+            revision: 0,
+            phone_size: None,
+            outer_size: size,
+            applied_size: size,
+        }
+    }
+
+    fn watch(&mut self, now: Instant) {
+        let until = now + WATCH_DURATION;
+        self.phone_size = self
+            .phone_size
+            .filter(|&(_, expires)| now < expires)
+            .map(|(size, _)| (size, until));
+        self.watch_until = Some(until);
+        self.revision += 1;
+    }
+
+    fn watching(&self, now: Instant) -> bool {
+        self.watch_until.is_some_and(|until| now < until)
+    }
+
+    fn set_phone_size(&mut self, cols: u16, rows: u16, now: Instant) {
+        self.phone_size = ((cols, rows) != (0, 0)).then(|| {
+            let size = libc::winsize {
+                ws_row: rows.clamp(5, 200),
+                ws_col: cols.clamp(20, 400),
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // The phone's layout can send its initial size before WatchScreen.
+            let expires = self
+                .watch_until
+                .filter(|&until| now < until)
+                .unwrap_or(now + WATCH_DURATION);
+            (size, expires)
+        });
+    }
+
+    fn target_size(&mut self, outer: Option<libc::winsize>, now: Instant) -> libc::winsize {
+        if let Some(size) = outer {
+            self.outer_size = size;
+        }
+        self.phone_size = self.phone_size.filter(|&(_, expires)| now < expires);
+        self.phone_size.map_or(self.outer_size, |(size, _)| size)
+    }
+
+    fn sync_size(&mut self, master: RawFd, parser: &Mutex<vt100::Parser>) {
+        let size = self.target_size(winsize(0), Instant::now());
+        let last = self.applied_size;
+        if (size.ws_row, size.ws_col, size.ws_xpixel, size.ws_ypixel)
+            == (last.ws_row, last.ws_col, last.ws_xpixel, last.ws_ypixel)
+        {
+            return;
+        }
+        let mut parser = parser.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: master is the open PTY master and size lives through the call.
+        if unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) } == 0 {
+            parser
+                .screen_mut()
+                .set_size(nz(size.ws_row), nz(size.ws_col));
+            self.applied_size = size;
+            self.revision += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct TerminalFrames {
+    previous: Option<vt100::Screen>,
+    full_at: Option<(Instant, u64)>,
+}
+
+impl TerminalFrames {
+    fn next(&self, screen: &vt100::Screen, revision: u64, now: Instant) -> Option<(String, bool)> {
+        if let Some(previous) = &self.previous
+            && self.full_at.is_some_and(|(at, rev)| {
+                rev == revision && now.duration_since(at) < FULL_FRAME_INTERVAL
+            })
+            && previous.size() == screen.size()
+        {
+            let diff = screen.state_diff(previous);
+            return (!diff.is_empty()).then_some((diff, false));
+        }
+        Some((screen.state_formatted(), true))
+    }
+
+    fn sent(&mut self, screen: vt100::Screen, revision: u64, now: Instant, full: bool) {
+        self.previous = Some(screen);
+        if full {
+            self.full_at = Some((now, revision));
+        }
+    }
 }
 
 /// Reads the agent's permission mode off its screen.
@@ -1672,6 +1777,10 @@ pub fn run(
     // SAFETY: `master` is a fresh descriptor we own; dup it for the writer side.
     let master_read = unsafe { std::fs::File::from_raw_fd(master) };
     let master_write = Arc::new(Mutex::new(master_read.try_clone()?));
+    let live_terminal = Arc::new(LiveTerminal {
+        master: master_read.try_clone()?,
+        state: Mutex::new(LiveTerminalState::new(ws)),
+    });
     let line = Arc::new(Mutex::new(LineState::default()));
     let done = Arc::new(AtomicBool::new(false));
     // A terminal emulator over the agent's output, to read its screen.
@@ -1758,7 +1867,6 @@ pub fn run(
         let mut r = master_read;
         let screen = screen.clone();
         let blocked = blocked.clone();
-        let emulate = emulate_screen;
         std::thread::spawn(move || {
             let mut out = std::io::stdout();
             let mut buf = [0u8; 16384];
@@ -1774,12 +1882,10 @@ pub fn run(
                         Ordering::Relaxed,
                     );
                 }
-                if emulate {
-                    screen
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .process(&buf[..n]);
-                }
+                screen
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .process(chunk);
             }
         })
     };
@@ -1848,8 +1954,9 @@ pub fn run(
         });
     }
     // The screen → daemon while a phone watches it (twice a second, when it changed).
-    if emulate_screen {
+    {
         let (screen, done) = (screen.clone(), done.clone());
+        let live_terminal = live_terminal.clone();
         let launch_id = launch_id.to_owned();
         std::thread::spawn(move || {
             let client =
@@ -1858,7 +1965,12 @@ pub fn run(
             let mut sent_at = std::time::Instant::now();
             while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
-                if now_ms() > SCREEN_UNTIL.load(Ordering::Relaxed) {
+                if !live_terminal
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .watching(Instant::now())
+                {
                     last.clear();
                     continue;
                 }
@@ -1877,6 +1989,53 @@ pub fn run(
                 });
                 last = text;
                 sent_at = std::time::Instant::now();
+            }
+        });
+    }
+    // ANSI frames go out independently of legacy screen reports.
+    {
+        let (screen, done) = (screen.clone(), done.clone());
+        let live_terminal = live_terminal.clone();
+        let launch_id = launch_id.to_owned();
+        std::thread::spawn(move || {
+            let client =
+                Client::new(Paths::resolve().socket).with_timeout(Some(Duration::from_secs(2)));
+            let mut frames = TerminalFrames::default();
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+                let now = Instant::now();
+                let (snapshot, revision, ansi, full) = {
+                    let state = live_terminal
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if !state.watching(now) {
+                        frames = TerminalFrames::default();
+                        continue;
+                    }
+                    let parser = screen.lock().unwrap_or_else(|p| p.into_inner());
+                    let snapshot = parser.screen();
+                    let Some((ansi, full)) = frames.next(snapshot, state.revision, now) else {
+                        continue;
+                    };
+                    (snapshot.clone(), state.revision, ansi, full)
+                };
+                let (rows, cols) = snapshot.size();
+                if matches!(
+                    client.call(&Request::TerminalFrame {
+                        launch_id: launch_id.clone(),
+                        data: STANDARD.encode(ansi),
+                        full,
+                        cols: cols.get(),
+                        rows: rows.get(),
+                    }),
+                    Ok(Response::Ok)
+                ) {
+                    frames.sent(snapshot, revision, now, full);
+                } else {
+                    // The daemon may have relayed the frame before the IPC failed.
+                    frames = TerminalFrames::default();
+                }
             }
         });
     }
@@ -1958,26 +2117,19 @@ pub fn run(
             }
         });
     }
-    // Window size follows the real terminal.
+    // Follow the local terminal, or restore it when the phone's watch expires.
     {
         let done = done.clone();
-        let screen_for_resize = screen.clone();
+        let screen = screen.clone();
+        let live_terminal = live_terminal.clone();
         std::thread::spawn(move || {
-            let mut last = winsize(0).map(|w| (w.ws_row, w.ws_col));
             while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
-                if let Some(w) = winsize(0)
-                    && Some((w.ws_row, w.ws_col)) != last
-                {
-                    last = Some((w.ws_row, w.ws_col));
-                    // SAFETY: TIOCSWINSZ on our pty master; the kernel signals the agent.
-                    unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &w) };
-                    screen_for_resize
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .screen_mut()
-                        .set_size(nz(w.ws_row), nz(w.ws_col));
-                }
+                live_terminal
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .sync_size(live_terminal.master.as_raw_fd(), &screen);
             }
         });
     }
@@ -1999,7 +2151,9 @@ pub fn run(
             agy_typed: Arc::new(AtomicBool::new(false)),
         };
         let launch_id = launch_id.to_owned();
-        std::thread::spawn(move || inject_loop(agent, &launch_id, &ctx, mode_reader));
+        std::thread::spawn(move || {
+            inject_loop(agent, &launch_id, &ctx, mode_reader, &live_terminal)
+        });
     }
 
     // Wait for the agent to exit.
@@ -2582,6 +2736,7 @@ fn inject_loop(
     launch_id: &str,
     ctx: &Ctx<std::fs::File>,
     mode_reader: Option<ModeReader>,
+    live_terminal: &LiveTerminal,
 ) {
     let (w, done, on_screen, screen) = (&*ctx.w, &*ctx.done, &*ctx.on_screen, &*ctx.screen);
     let client = Client::new(Paths::resolve().socket).with_timeout(None);
@@ -2607,7 +2762,35 @@ fn inject_loop(
                 ctx.select_option(index);
             }
             Ok(Response::WatchScreen) => {
-                SCREEN_UNTIL.store(now_ms() + 20_000, Ordering::Relaxed);
+                let mut state = live_terminal
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                state.watch(Instant::now());
+                state.sync_size(live_terminal.master.as_raw_fd(), screen);
+            }
+            Ok(Response::TerminalInput { data }) => {
+                let max = styr_core::ipc::MAX_TERMINAL_INPUT_BYTES;
+                if data.len() <= max.div_ceil(3) * 4
+                    && let Ok(bytes) = STANDARD.decode(data)
+                    && bytes.len() <= max
+                {
+                    ctx.line
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .feed(&bytes);
+                    let mut f = w.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = f.write_all(&bytes);
+                    let _ = f.flush();
+                }
+            }
+            Ok(Response::TerminalResize { cols, rows }) => {
+                let mut state = live_terminal
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                state.set_phone_size(cols, rows, Instant::now());
+                state.sync_size(live_terminal.master.as_raw_fd(), screen);
             }
             Ok(Response::PressKeys { keys }) => {
                 // Keys from the phone, to answer what Styrman can't read; a short
@@ -2771,6 +2954,81 @@ pub fn menu_keys(from: usize, to: usize) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_frames_follow_the_last_sent_screen_and_resync() {
+        let start = Instant::now();
+        let mut parser = vt100::Parser::new(nz(10), nz(40), 0);
+        let mut phone = vt100::Parser::new(nz(10), nz(40), 0);
+        let mut frames = TerminalFrames::default();
+
+        parser.process(b"\x1b[31mred");
+        let (ansi, full) = frames.next(parser.screen(), 1, start).unwrap();
+        assert!(full);
+        assert_eq!(ansi, parser.screen().state_formatted());
+        phone.process(ansi.as_bytes());
+        frames.sent(parser.screen().clone(), 1, start, full);
+        assert!(frames.next(parser.screen(), 1, start).is_none());
+
+        // The text stays the same while the cursor and input mode change.
+        parser.process(b"\x1b[H\x1b[?2004h");
+        let (ansi, full) = frames.next(parser.screen(), 1, start).unwrap();
+        assert!(!full);
+        phone.process(ansi.as_bytes());
+        assert_eq!(
+            phone.screen().state_formatted(),
+            parser.screen().state_formatted()
+        );
+        frames.sent(parser.screen().clone(), 1, start, full);
+
+        // A watch refresh or the periodic reset sends a full frame even when idle.
+        assert!(frames.next(parser.screen(), 2, start).unwrap().1);
+        assert!(
+            frames
+                .next(parser.screen(), 1, start + FULL_FRAME_INTERVAL)
+                .unwrap()
+                .1
+        );
+
+        parser.screen_mut().set_size(nz(30), nz(44));
+        assert!(frames.next(parser.screen(), 1, start).unwrap().1);
+    }
+
+    #[test]
+    fn live_terminal_size_override_survives_local_resize_and_releases() {
+        fn size(cols: u16, rows: u16) -> libc::winsize {
+            libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }
+        }
+
+        let start = Instant::now();
+        let mut state = LiveTerminalState::new(size(80, 24));
+        state.set_phone_size(500, 2, start);
+        assert!(!state.watching(start));
+        let target = state.target_size(Some(size(100, 40)), start);
+        assert_eq!((target.ws_col, target.ws_row), (400, 5));
+
+        state.watch(start);
+        let target = state.target_size(None, start);
+        assert_eq!((target.ws_col, target.ws_row), (400, 5));
+
+        state.set_phone_size(0, 0, start);
+        let target = state.target_size(None, start);
+        assert_eq!((target.ws_col, target.ws_row), (100, 40));
+
+        state.set_phone_size(44, 30, start);
+        let refresh = start + Duration::from_secs(10);
+        state.watch(refresh);
+        let target = state.target_size(Some(size(120, 45)), start + WATCH_DURATION);
+        assert_eq!((target.ws_col, target.ws_row), (44, 30));
+        let target = state.target_size(None, refresh + WATCH_DURATION);
+        assert_eq!((target.ws_col, target.ws_row), (120, 45));
+        assert!(state.phone_size.is_none());
+    }
 
     /// Real Claude Code 2.1.332 screens (100 columns), mid-reply and done.
     #[test]

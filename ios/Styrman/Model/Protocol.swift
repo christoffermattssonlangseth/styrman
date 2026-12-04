@@ -110,6 +110,9 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var mode: String? = nil
     /// Started before Styrman was updated: no Stop or Terminal until it's started again.
     var outdated: Bool = false
+    /// Its wrapper is older than the Mac's Styrman: restarting it (reopenSession)
+    /// brings the live terminal.
+    var behind: Bool = false
     /// The reasoning effort chosen from the phone, if any.
     var effort: String? = nil
     /// The session that started this one to ask it something: this is its helper.
@@ -123,7 +126,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case id, agent, cwd, title, model, shared, status
         case nativeId = "native_id", createdMs = "created_ms", updatedMs = "updated_ms", lastSeq = "last_seq"
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
-        case activity, mode, outdated, effort
+        case activity, mode, outdated, effort, behind
         case helperOf = "helper_of"
         case name, worker
     }
@@ -147,6 +150,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         activity = (try? c.decodeIfPresent(String.self, forKey: .activity)) ?? nil
         mode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? nil
         outdated = (try? c.decodeIfPresent(Bool.self, forKey: .outdated)) ?? false
+        behind = (try? c.decodeIfPresent(Bool.self, forKey: .behind)) ?? false
         effort = (try? c.decodeIfPresent(String.self, forKey: .effort)) ?? nil
         helperOf = (try? c.decodeIfPresent(String.self, forKey: .helperOf)) ?? nil
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
@@ -449,6 +453,9 @@ enum ServerMsg: Decodable, Sendable {
     case preview(session: String, text: String?, status: WorkStatus?)
     /// The session's terminal screen, while this phone watches it.
     case screen(session: String, text: String, cols: Int)
+    /// The live terminal: ANSI bytes (base64) to feed a terminal emulator; `full`
+    /// redraws the whole screen, else it changes the last one.
+    case terminalFrame(session: String, data: String, full: Bool, cols: Int, rows: Int)
     /// The session folder's uncommitted changes (a unified diff).
     case changes(session: String, branch: String?, diff: String, truncated: Bool, ahead: Int?)
     /// What a session's agent can be switched to.
@@ -466,6 +473,7 @@ enum ServerMsg: Decodable, Sendable {
         case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused
+        case data, full, rows
     }
 
     init(from decoder: Decoder) throws {
@@ -512,6 +520,11 @@ enum ServerMsg: Decodable, Sendable {
         case "committed": self = .committed(session: try c.decode(String.self, forKey: .session),
                                             commit: try? c.decodeIfPresent(String.self, forKey: .commit),
                                             pushed: (try? c.decode(Bool.self, forKey: .pushed)) ?? false)
+        case "terminal_frame": self = .terminalFrame(session: try c.decode(String.self, forKey: .session),
+                                                      data: try c.decode(String.self, forKey: .data),
+                                                      full: try c.decode(Bool.self, forKey: .full),
+                                                      cols: try c.decode(Int.self, forKey: .cols),
+                                                      rows: try c.decode(Int.self, forKey: .rows))
         case "screen": self = .screen(session: try c.decode(String.self, forKey: .session),
                                       text: try c.decode(String.self, forKey: .text),
                                       cols: try c.decode(Int.self, forKey: .cols))
@@ -563,10 +576,17 @@ enum ClientMsg: Encodable, Sendable {
     case requeueTask(id: String)
     case setPipelinePaused(paused: Bool)
     case setWorker(session: String, on: Bool)
+    /// End the session's old wrapper and resume its conversation in a new one.
+    case reopenSession(session: String)
+    /// Typed in the live terminal: raw bytes (base64) for the agent's terminal.
+    case terminalInput(session: String, data: String)
+    /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
+    case terminalResize(session: String, cols: Int, rows: Int)
 
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused
+        case data, cols, rows
     }
 
     func encode(to encoder: Encoder) throws {
@@ -597,6 +617,14 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(message, forKey: .message); try c.encode(push, forKey: .push)
         case .watchScreen(let s):
             try c.encode("watch_screen", forKey: .type); try c.encode(s, forKey: .session)
+        case .reopenSession(let s):
+            try c.encode("reopen_session", forKey: .type); try c.encode(s, forKey: .session)
+        case .terminalInput(let s, let data):
+            try c.encode("terminal_input", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(data, forKey: .data)
+        case .terminalResize(let s, let cols, let rows):
+            try c.encode("terminal_resize", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(cols, forKey: .cols); try c.encode(rows, forKey: .rows)
         case .interrupt(let s):
             try c.encode("command", forKey: .type); try c.encode(s, forKey: .session)
             var cmd = c.nestedContainer(keyedBy: K.self, forKey: .command)

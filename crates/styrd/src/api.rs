@@ -964,6 +964,22 @@ struct Connection {
 
 type Tx = futures_util::stream::SplitSink<WebSocket, Message>;
 
+async fn terminal_reply(tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            send(
+                tx,
+                &ServerMsg::Error {
+                    message: format!("{e:#}"),
+                    id: None,
+                },
+            )
+            .await
+        }
+    }
+}
+
 async fn send(tx: &mut Tx, msg: &ServerMsg) -> anyhow::Result<()> {
     tx.send(Message::Text(serde_json::to_string(msg)?.into()))
         .await?;
@@ -1081,6 +1097,11 @@ impl Connection {
                     Ok(BusMsg::Screen(session, text, cols)) => {
                         if self.subs.contains_key(&session) {
                             send(&mut tx, &ServerMsg::Screen { session, text, cols }).await?;
+                        }
+                    }
+                    Ok(BusMsg::TerminalFrame(session, data, full, cols, rows)) => {
+                        if self.subs.contains_key(&session) {
+                            send(&mut tx, &ServerMsg::TerminalFrame { session, data, full, cols, rows }).await?;
                         }
                     }
                     Ok(BusMsg::Preview(session, text, status)) => {
@@ -1347,6 +1368,20 @@ impl Connection {
                     }
                 }
             }
+            ClientMsg::ReopenSession { session } => {
+                let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
+                tokio::spawn(async move {
+                    let reply = match daemon.reopen_session(&session).await {
+                        Ok(session) => ServerMsg::SessionStarting { session },
+                        Err(e) => ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    };
+                    let _ = jobs.send(vec![reply]);
+                });
+                Ok(())
+            }
             ClientMsg::StartSession { agent, cwd, prompt } => {
                 match self
                     .daemon
@@ -1534,35 +1569,21 @@ impl Connection {
                 });
                 Ok(())
             }
-            ClientMsg::WatchScreen { session } => match self.daemon.watch_screen(&session) {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    send(
-                        tx,
-                        &ServerMsg::Error {
-                            message: format!("{e:#}"),
-                            id: None,
-                        },
-                    )
-                    .await
-                }
-            },
+            ClientMsg::TerminalInput { session, data } => {
+                terminal_reply(tx, self.daemon.terminal_input(&session, data)).await
+            }
+            ClientMsg::TerminalResize {
+                session,
+                cols,
+                rows,
+            } => terminal_reply(tx, self.daemon.terminal_resize(&session, cols, rows)).await,
+            ClientMsg::WatchScreen { session } => {
+                terminal_reply(tx, self.daemon.watch_screen(&session)).await
+            }
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::PressKeys { keys },
-            } => match self.daemon.press_keys(&session, &keys) {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    send(
-                        tx,
-                        &ServerMsg::Error {
-                            message: format!("{e:#}"),
-                            id: None,
-                        },
-                    )
-                    .await
-                }
-            },
+            } => terminal_reply(tx, self.daemon.press_keys(&session, &keys)).await,
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::Interrupt,

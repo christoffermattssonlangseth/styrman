@@ -17,13 +17,16 @@ use std::time::Duration;
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Upper bound for one framed message (hook payloads can carry large tool output).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound for the decoded bytes in a live terminal input message.
+pub const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
 
 /// The terminal actions a wrapper understands, sent with every `AttachTerminal`.
 /// 1: stop a turn (`Response::Interrupt`) and show the screen (`Response::WatchScreen`).
 /// 2: restart with another model or effort (`Response::Restart`).
 /// 3: title its terminal tab (`Response::SetTitle`).
 /// 4: press keys the phone sends (`Response::PressKeys`).
-pub const WRAPPER_LEVEL: u32 = 4;
+/// 5: a live terminal for the app (`Request::TerminalFrame`, `Response::TerminalInput`, `Response::TerminalResize`).
+pub const WRAPPER_LEVEL: u32 = 5;
 /// Below this a wrapper lacks Stop or Terminal: the phone says to restart it.
 pub const WRAPPER_LEVEL_FULL: u32 = 2;
 
@@ -123,6 +126,14 @@ pub enum Request {
         launch_id: String,
         text: String,
         cols: u16,
+    },
+    /// A base64-encoded ANSI snapshot or diff, while a phone watches.
+    TerminalFrame {
+        launch_id: String,
+        data: String,
+        full: bool,
+        cols: u16,
+        rows: u16,
     },
     /// From a terminal wrapper: the reply its agent is writing, read off the screen.
     TerminalPreview {
@@ -340,6 +351,15 @@ pub enum Response {
     },
     /// Send the screen for the next 20 s (a phone is watching).
     WatchScreen,
+    /// Base64-encoded raw bytes to write to the PTY.
+    TerminalInput {
+        data: String,
+    },
+    /// Resize the PTY for the phone, or restore its local size with (0, 0).
+    TerminalResize {
+        cols: u16,
+        rows: u16,
+    },
     /// Quit the agent and start it again in the same terminal, resuming conversation
     /// `resume` with this model and effort (see `Command::SetModel`). `mode`: Claude's
     /// permission mode to keep.
@@ -444,6 +464,9 @@ pub struct SessionSummary {
     /// (stop, terminal): starting the session again brings them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outdated: bool,
+    /// Its running terminal wrapper predates the current wrapper level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub behind: bool,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

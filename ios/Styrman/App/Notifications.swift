@@ -8,16 +8,14 @@ import UserNotifications
 final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     #if targetEnvironment(macCatalyst)
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(UIResponderStandardEditActions.paste(_:)), MacImagePaste.canPaste {
-            return true
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            return MacImagePaste.canPaste
         }
         return super.canPerformAction(action, withSender: sender)
     }
 
     override func paste(_ sender: Any?) {
-        if !MacImagePaste.paste() {
-            super.paste(sender)
-        }
+        _ = MacImagePaste.paste()
     }
     #endif
     /// Set by StyrmanApp so callbacks can reach the machines.

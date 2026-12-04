@@ -163,6 +163,21 @@ pub enum ClientMsg {
     WatchScreen {
         session: SessionId,
     },
+    /// Send base64-encoded raw input to the live terminal.
+    TerminalInput {
+        session: SessionId,
+        data: String,
+    },
+    /// Size the live terminal for the phone. (0, 0) releases the size override.
+    TerminalResize {
+        session: SessionId,
+        cols: u16,
+        rows: u16,
+    },
+    /// Reopen the same conversation in a fresh terminal wrapper.
+    ReopenSession {
+        session: SessionId,
+    },
     /// Start `agent` in `cwd` in a new cmux tab on the Mac, shared with the phone.
     StartSession {
         agent: AgentKind,
@@ -373,6 +388,14 @@ pub enum ServerMsg {
         session: SessionId,
         text: String,
         cols: u16,
+    },
+    /// A base64-encoded ANSI snapshot or diff for the live terminal. Never stored.
+    TerminalFrame {
+        session: SessionId,
+        data: String,
+        full: bool,
+        cols: u16,
+        rows: u16,
     },
     /// The reply the agent is writing right now, as its terminal shows it (only to
     /// phones viewing the session; never stored). `None`: no reply in progress.

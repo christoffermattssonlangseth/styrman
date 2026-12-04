@@ -324,12 +324,16 @@ struct SessionDetailView: View {
             .animation(.easeOut(duration: 0.2), value: atBottom)
             .animation(.easeOut(duration: 0.2), value: timeline.loaded)
             .background(SessionBackground(agent: agent))
+            #if !targetEnvironment(macCatalyst)
             // Like the Claude app: drag the conversation down to pull the keyboard away,
-            // or tap the conversation to dismiss it.
+            // or tap the conversation to dismiss it. On the Mac there's no keyboard to
+            // dismiss, and resigning first responder on every click breaks text selection
+            // (⌘C / Edit → Copy) and strips focus from the message box (⌘V / Edit → Paste).
             .scrollDismissesKeyboard(.interactively)
             .simultaneousGesture(TapGesture().onEnded {
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             })
+            #endif
             // A message you send always brings you to the end.
             .onChange(of: timeline.pending.count) { old, new in
                 guard new > old else { return }
@@ -561,6 +565,20 @@ struct SessionDetailView: View {
                     }
                     if summary.hasLiveControls {
                         Button { showTerminal = true } label: { Label("Terminal", systemImage: "terminal") }
+                    }
+                    if summary.behind && summary.inTerminalWrapper {
+                        // A wrapper from before an update: the same conversation in a new one.
+                        Button { connection.reopenSession(sessionId) } label: {
+                            Label {
+                                Text("Restart with live terminal")
+                                Text(summary.status == .working || summary.status == .needsApproval
+                                     ? "Once it's done: it's working now."
+                                     : "Resumes this conversation in an up-to-date terminal.")
+                            } icon: {
+                                Image(systemName: "arrow.clockwise.circle")
+                            }
+                        }
+                        .disabled(summary.status == .working || summary.status == .needsApproval)
                     }
                     if summary.outdated && summary.inTerminalWrapper {
                         // Explains why Stop, Terminal and Model are missing here.
@@ -2383,38 +2401,41 @@ struct TerminalSheet: View {
     @Environment(\.dismiss) private var dismiss
     let sessionId: String
     let agent: AgentKind
-    @State private var zoom: CGFloat = 1
-    @GestureState private var pinch: CGFloat = 1
+    @AppStorage("liveTerminalFontSize") private var fontSize: Double = Self.defaultSize
+
+    #if targetEnvironment(macCatalyst)
+    private static let defaultSize: Double = 13
+    #else
+    private static let defaultSize: Double = 11
+    #endif
 
     var body: some View {
         NavigationStack {
-            GeometryReader { geo in
-                let screen = connection.screens[sessionId]
-                let cols = CGFloat(max(screen?.cols ?? 80, 20))
-                // A monospaced character is about 0.6 of the font size wide.
-                let fit = max(5, (geo.size.width - 16) / (cols * 0.6))
-                ScrollView([.vertical, .horizontal]) {
-                    Text(screen?.text.trimmingCharacters(in: .newlines) ?? "")
-                        .font(.system(size: fit * zoom * pinch, design: .monospaced))
-                        .foregroundStyle(Color(white: 0.9))
-                        .fixedSize()
-                        .padding(8)
-                        .textSelection(.enabled)
+            Group {
+                if connection.liveTerminals.contains(sessionId) {
+                    LiveTerminal(sessionId: sessionId, fontSize: fontSize)
+                        .padding(.horizontal, 4)
+                        .toolbar {
+                            ToolbarItemGroup(placement: .topBarLeading) {
+                                Button { fontSize = max(7, fontSize - 1) } label: { Image(systemName: "textformat.size.smaller") }
+                                    .accessibilityLabel("Smaller text")
+                                Button { fontSize = min(24, fontSize + 1) } label: { Image(systemName: "textformat.size.larger") }
+                                    .accessibilityLabel("Larger text")
+                            }
+                        }
+                } else if let screen = connection.screens[sessionId] {
+                    // A session started before the live terminal: its screen as text,
+                    // answered with the key pad.
+                    PlainScreen(text: screen.text, cols: screen.cols)
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            OldTerminalNote(sessionId: sessionId)
+                        }
+                        .safeAreaInset(edge: .bottom, spacing: 0) { TerminalKeys(sessionId: sessionId) }
+                } else {
+                    ProgressView("Asking the Mac for the screen…").tint(.white).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .defaultScrollAnchor(.bottomLeading)
-                .overlay {
-                    if screen == nil {
-                        ProgressView("Asking the Mac for the screen…").tint(.white).foregroundStyle(.white)
-                    }
-                }
-                .simultaneousGesture(
-                    MagnifyGesture()
-                        .updating($pinch) { v, s, _ in s = v.magnification }
-                        .onEnded { v in zoom = min(4, max(0.6, zoom * v.magnification)) }
-                )
             }
-            // Keys, to answer whatever waits there (menus, questions, setup screens).
-            .safeAreaInset(edge: .bottom, spacing: 0) { TerminalKeys(sessionId: sessionId) }
             .background(Color(red: 0.07, green: 0.07, blue: 0.08))
             .navigationTitle("Terminal")
             .navigationBarTitleDisplayMode(.inline)
@@ -2431,6 +2452,70 @@ struct TerminalSheet: View {
                 connection.watchScreen(sessionId)
                 try? await Task.sleep(for: .seconds(8))
             }
+        }
+    }
+}
+
+/// Over an old session's screen: why it's only a picture, and a way to the real thing.
+private struct OldTerminalNote: View {
+    @Environment(DaemonConnection.self) private var connection
+    let sessionId: String
+    @State private var asked = false
+
+    var body: some View {
+        let summary = connection.session(sessionId)
+        let busy = summary?.status == .working || summary?.status == .needsApproval
+        VStack(alignment: .leading, spacing: 8) {
+            Label("This session started before Styrman's update, so this is a picture of its screen, answered with the keys below.",
+                  systemImage: "info.circle")
+                .font(.footnote).foregroundStyle(.secondary)
+            if summary?.behind == true {
+                Button {
+                    asked = true
+                    connection.reopenSession(sessionId)
+                } label: {
+                    Label(asked ? "Restarting…" : "Restart with live terminal", systemImage: "arrow.clockwise")
+                        .font(.footnote.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy || asked)
+                if busy {
+                    Text("It's working: restart it once it's done.").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.06))
+    }
+}
+
+/// The screen as plain text, as a session started before the live terminal sends it:
+/// fitted to the width, pinch to zoom.
+private struct PlainScreen: View {
+    let text: String
+    let cols: Int
+    @State private var zoom: CGFloat = 1
+    @GestureState private var pinch: CGFloat = 1
+
+    var body: some View {
+        GeometryReader { geo in
+            // A monospaced character is about 0.6 of the font size wide.
+            let fit = max(5, (geo.size.width - 16) / (CGFloat(max(cols, 20)) * 0.6))
+            ScrollView([.vertical, .horizontal]) {
+                Text(text.trimmingCharacters(in: .newlines))
+                    .font(.system(size: fit * zoom * pinch, design: .monospaced))
+                    .foregroundStyle(Color(white: 0.9))
+                    .fixedSize()
+                    .padding(8)
+                    .textSelection(.enabled)
+            }
+            .defaultScrollAnchor(.bottomLeading)
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .updating($pinch) { v, s, _ in s = v.magnification }
+                    .onEnded { v in zoom = min(4, max(0.6, zoom * v.magnification)) }
+            )
         }
     }
 }
@@ -3157,12 +3242,14 @@ enum MacImagePaste {
     }
 
     static var canPaste: Bool {
-        active != nil && UIPasteboard.general.hasImages
+        active != nil && UIPasteboard.general.hasImages && !UIPasteboard.general.hasStrings
     }
 
     @discardableResult
     static func paste() -> Bool {
-        guard let handle = active?.handle, UIPasteboard.general.hasImages else { return false }
+        guard let handle = active?.handle,
+              UIPasteboard.general.hasImages,
+              !UIPasteboard.general.hasStrings else { return false }
         let images = UIPasteboard.general.images ?? UIPasteboard.general.image.map { [$0] } ?? []
         guard !images.isEmpty else { return false }
         handle(images)

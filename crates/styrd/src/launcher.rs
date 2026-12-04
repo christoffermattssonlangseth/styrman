@@ -15,7 +15,7 @@ use styr_core::ids::{AgentKind, DeviceId, SessionId};
 use styr_core::phone::{FolderEntry, FolderListing};
 
 /// The phone's first message waits at most this long for the agent to start.
-const START_GRACE: Duration = Duration::from_secs(90);
+pub(crate) const START_GRACE: Duration = Duration::from_secs(90);
 const MAX_ENTRIES: usize = 400;
 const MAX_RECENT: usize = 12;
 const MAX_FILES: usize = 200;
@@ -84,6 +84,35 @@ fn command_name(agent: AgentKind) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn resume_command(agent: AgentKind, native: &str, mode: Option<&str>) -> Result<String> {
+    anyhow::ensure!(
+        !native.starts_with("launch:"),
+        "This session doesn't have a conversation to resume yet."
+    );
+    anyhow::ensure!(
+        !native.is_empty()
+            && native.len() <= 128
+            && !native.starts_with('-')
+            && native
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)),
+        "This session has an invalid conversation id."
+    );
+    let command = match agent {
+        AgentKind::Claude => {
+            let mut command = format!("styr claude --resume {native}");
+            if let Some(mode) = mode.filter(|m| crate::terminals::MODES.contains(m)) {
+                command.push_str(&format!(" --permission-mode {mode}"));
+            }
+            command
+        }
+        AgentKind::Codex => format!("styr codex resume {native}"),
+        AgentKind::Antigravity => format!("styr agy --conversation={native}"),
+        AgentKind::Pty => bail!("This agent can't be reopened from the phone."),
+    };
+    Ok(command)
+}
+
 fn cmux_bin() -> Option<PathBuf> {
     let app = PathBuf::from("/Applications/cmux.app/Contents/Resources/bin/cmux");
     if app.exists() {
@@ -96,7 +125,7 @@ fn cmux_bin() -> Option<PathBuf> {
     })
 }
 
-fn random_hex() -> String {
+pub(crate) fn random_hex() -> String {
     let mut b = [0u8; 8];
     rand::fill(&mut b);
     hex::encode(b)
@@ -287,7 +316,7 @@ impl Daemon {
 /// shell, so its and Styrman's routing apply as when you type the command), else a
 /// tmux session (`tmux attach` to see it), else a Terminal window. Returns what was
 /// opened, for messages.
-fn open_terminal(
+pub(crate) fn open_terminal(
     title: &str,
     cwd: &Path,
     command: &str,
@@ -443,7 +472,7 @@ fn terminal_script(cwd: &Path, command: &str) -> String {
     format!("tell application \"Terminal\" to do script \"{escaped}\"")
 }
 
-fn agent_label(agent: AgentKind) -> &'static str {
+pub(crate) fn agent_label(agent: AgentKind) -> &'static str {
     match agent {
         AgentKind::Claude => "Claude",
         AgentKind::Codex => "Codex",
@@ -455,6 +484,40 @@ fn agent_label(agent: AgentKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_reopen_uses_each_agents_resume_arguments() {
+        let id = "conversation_id.v2:abc-123";
+        assert_eq!(
+            resume_command(AgentKind::Claude, id, Some("plan")).unwrap(),
+            format!("styr claude --resume {id} --permission-mode plan")
+        );
+        assert_eq!(
+            resume_command(AgentKind::Claude, id, Some("plan;echo no")).unwrap(),
+            format!("styr claude --resume {id}")
+        );
+        assert_eq!(
+            resume_command(AgentKind::Codex, id, Some("plan")).unwrap(),
+            format!("styr codex resume {id}")
+        );
+        assert_eq!(
+            resume_command(AgentKind::Antigravity, id, None).unwrap(),
+            format!("styr agy --conversation={id}")
+        );
+        for bad in [
+            "",
+            "-example",
+            "abc def",
+            "abc;def",
+            "launch:old",
+            &"x".repeat(129),
+        ] {
+            assert!(
+                resume_command(AgentKind::Codex, bad, None).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_cmux_id_reaches_its_command_line() {

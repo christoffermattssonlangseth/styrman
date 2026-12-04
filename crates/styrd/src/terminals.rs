@@ -44,6 +44,11 @@ pub enum TerminalAction {
     PressKeys(Vec<String>),
     /// Send the screen for a while (a phone is watching).
     WatchScreen,
+    TerminalInput(String),
+    TerminalResize {
+        cols: u16,
+        rows: u16,
+    },
     Restart(Restart),
 }
 
@@ -89,6 +94,8 @@ struct Inner {
     /// Launch → its open AttachTerminal request.
     attached: HashMap<String, oneshot::Sender<TerminalAction>>,
     last_seen: HashMap<String, Instant>,
+    /// Last attach or delivered End for a wrapper a phone is replacing.
+    closing: HashMap<String, Instant>,
     /// Prompts waiting for a safe moment, per session.
     queue: HashMap<SessionId, VecDeque<QueuedPrompt>>,
     /// Typed into the terminal, not yet reported back by the agent.
@@ -113,6 +120,8 @@ struct Inner {
     keys: HashMap<String, Vec<String>>,
     /// Launches asked for their screen, not yet told.
     screens: std::collections::HashSet<String>,
+    /// Live terminal input and resize requests, in phone message order.
+    live_actions: HashMap<String, VecDeque<TerminalAction>>,
     /// The permission mode the agent shows, per launch.
     modes: HashMap<String, String>,
     /// The permission menu currently on screen, per launch.
@@ -264,6 +273,25 @@ impl Terminals {
             .or_insert_with(Instant::now);
     }
 
+    /// Associate a fresh launch before it starts polling or sending hooks.
+    pub fn link_pending(&self, session: &SessionId, launch: &str) {
+        let mut g = self.lock();
+        g.launch_of.insert(session.clone(), launch.to_owned());
+        g.dialog.remove(session);
+        g.typed.remove(session);
+    }
+
+    pub fn unlink_pending(&self, session: &SessionId, launch: &str) -> bool {
+        let mut g = self.lock();
+        if !g.last_seen.contains_key(launch)
+            && g.launch_of.get(session).is_some_and(|l| l == launch)
+        {
+            g.launch_of.remove(session);
+            return true;
+        }
+        false
+    }
+
     pub fn note_tool(&self, session: &SessionId, tool: &ToolInfo) {
         self.lock().last_tool.insert(session.clone(), tool.clone());
     }
@@ -282,7 +310,7 @@ impl Terminals {
     pub fn wrapper_gone_for(&self, session: &SessionId, after: Duration) -> bool {
         let g = self.lock();
         g.launch_of.get(session).is_some_and(|l| {
-            !g.attached.contains_key(l) && g.last_seen.get(l).is_none_or(|t| t.elapsed() >= after)
+            !g.attached.contains_key(l) && g.last_seen.get(l).is_some_and(|t| t.elapsed() >= after)
         })
     }
 
@@ -304,8 +332,16 @@ impl Terminals {
     }
 
     /// Record which actions a wrapper understands (sent with every attach).
-    pub fn note_level(&self, launch: &str, level: u32) {
-        self.lock().levels.insert(launch.to_owned(), level);
+    pub fn note_level(&self, launch: &str, level: u32) -> bool {
+        let mut g = self.lock();
+        let previous = g
+            .levels
+            .insert(launch.to_owned(), level)
+            .unwrap_or_default();
+        if level < 5 {
+            g.live_actions.remove(launch);
+        }
+        level != previous
     }
 
     /// Which actions `launch` understands: 0 if it's from before levels were sent.
@@ -374,6 +410,9 @@ impl Terminals {
         let (tx, rx) = oneshot::channel();
         let mut g = self.lock();
         g.last_seen.insert(launch.to_owned(), Instant::now());
+        if let Some(at) = g.closing.get_mut(launch) {
+            *at = Instant::now();
+        }
         // A pending menu selection goes out first, then a mode change.
         if g.ends.remove(launch) {
             let _ = tx.send(TerminalAction::End);
@@ -387,6 +426,11 @@ impl Terminals {
             let _ = tx.send(TerminalAction::PressKeys(k));
         } else if g.screens.remove(launch) {
             let _ = tx.send(TerminalAction::WatchScreen);
+        } else if let Some(action) = g.live_actions.get_mut(launch).and_then(VecDeque::pop_front) {
+            if g.live_actions[launch].is_empty() {
+                g.live_actions.remove(launch);
+            }
+            let _ = tx.send(action);
         } else if let Some(i) = g.selects.remove(launch).and_then(|(r, i)| {
             // Only into the menu it answers: never a later one.
             g.on_screen
@@ -444,7 +488,10 @@ impl Terminals {
         let Some(launch) = g.launch_of.get(session).cloned() else {
             return false;
         };
-        if !g.attached.contains_key(&launch) || g.on_screen.contains_key(&launch) {
+        if g.closing.contains_key(&launch)
+            || !g.attached.contains_key(&launch)
+            || g.on_screen.contains_key(&launch)
+        {
             return false;
         }
         if !pipeline_idle
@@ -605,12 +652,72 @@ impl Terminals {
         g.keys.entry(launch.to_owned()).or_default().extend(keys);
     }
 
+    /// Deliver live terminal input or a resize, or queue it until the wrapper polls.
+    pub fn live_action(&self, launch: &str, action: TerminalAction) -> anyhow::Result<()> {
+        let mut g = self.lock();
+        anyhow::ensure!(
+            g.levels.get(launch).copied().unwrap_or_default() >= 5,
+            "This session was started before Styrman was updated. Start it again to use the live terminal."
+        );
+        let action = match g.attached.remove(launch) {
+            Some(tx) => match tx.send(action) {
+                Ok(()) => return Ok(()),
+                Err(action) => action,
+            },
+            None => action,
+        };
+        let queue = g.live_actions.entry(launch.to_owned()).or_default();
+        anyhow::ensure!(queue.len() < 64, "The live terminal is busy. Try again.");
+        queue.push_back(action);
+        Ok(())
+    }
+
     /// Ask the wrapper to quit its agent.
     pub fn end(&self, launch: &str) {
+        Self::send_end(&mut self.lock(), launch);
+    }
+
+    pub fn end_for_reopen(&self, launch: &str) -> anyhow::Result<()> {
         let mut g = self.lock();
+        anyhow::ensure!(
+            !g.closing.contains_key(launch),
+            "Its terminal is already restarting."
+        );
+        anyhow::ensure!(
+            Self::launch_live(&g, launch),
+            "Its terminal is no longer running."
+        );
+        anyhow::ensure!(
+            !g.restarting
+                .get(launch)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60)),
+            "Its terminal is already restarting."
+        );
+        g.closing.insert(launch.to_owned(), Instant::now());
+        Self::send_end(&mut g, launch);
+        Ok(())
+    }
+
+    pub fn stopped_for_reopen(&self, launch: &str, quiet: Duration) -> bool {
+        let g = self.lock();
+        !g.ends.contains(launch)
+            && !g.attached.get(launch).is_some_and(|tx| !tx.is_closed())
+            && g.closing
+                .get(launch)
+                .is_some_and(|at| at.elapsed() >= quiet)
+    }
+
+    pub fn finish_reopen(&self, launch: &str) {
+        let mut g = self.lock();
+        g.closing.remove(launch);
+        g.ends.remove(launch);
+    }
+
+    fn send_end(g: &mut Inner, launch: &str) {
         g.last_seen.insert(launch.to_owned(), Instant::now());
         g.selects.remove(launch);
         g.mode_sets.remove(launch);
+        g.live_actions.remove(launch);
         let sent = g
             .attached
             .remove(launch)
@@ -746,7 +853,11 @@ impl Daemon {
     }
 
     /// Long-poll from a wrapper: resolves with the next thing to do in its terminal.
-    pub async fn attach_terminal(self: &Arc<Self>, launch: &str) -> Option<TerminalAction> {
+    pub async fn attach_terminal(
+        self: &Arc<Self>,
+        launch: &str,
+        level_changed: bool,
+    ) -> Option<TerminalAction> {
         let was_live: Vec<(SessionId, bool)> = self
             .terminals
             .sessions_of(launch)
@@ -758,9 +869,10 @@ impl Daemon {
             .collect();
         let rx = self.terminals.attach(launch);
         for (s, live) in was_live {
-            if !live {
-                // The phone shows whether a session can take prompts: refresh it.
+            if !live || level_changed {
                 self.notify_session_changed(&s);
+            }
+            if !live {
                 self.wake_pipeline();
             }
             self.pump_terminal(&s);

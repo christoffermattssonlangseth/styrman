@@ -6,9 +6,11 @@
 //! in-memory status and are otherwise dropped; nothing of them reaches the phone.
 
 use crate::store::{SessionRecord, Store};
+use crate::terminals::TerminalAction;
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use styr_core::StatusTracker;
 use styr_core::adapter::{AgentAdapter, HookDecision, RawHook, SessionView, WaitFor};
 use styr_core::event::{Event, EventKind, EventSource, PermissionOutcome, Resolver, now_ms};
@@ -36,6 +38,7 @@ pub enum BusMsg {
     ),
     /// A session's terminal screen, while a phone watches (see `ServerMsg::Screen`).
     Screen(SessionId, String, u16),
+    TerminalFrame(SessionId, String, bool, u16, u16),
 }
 
 #[path = "pipeline.rs"]
@@ -72,6 +75,10 @@ pub struct Daemon {
 struct Inner {
     store: Store,
     trackers: HashMap<SessionId, StatusTracker>,
+    /// Sessions whose wrappers are being replaced.
+    reopening: HashSet<SessionId>,
+    /// Ignore an explicitly attributed late SessionEnd from the replaced wrapper.
+    reopened_from: HashMap<SessionId, String>,
     /// The agent's texts this turn, per session: the same reply can come from the
     /// transcript (as it's written) and from the end-of-turn hook; keep the first.
     said: HashMap<SessionId, std::collections::HashSet<String>>,
@@ -111,6 +118,25 @@ const WRAPPER_GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(6
 /// Why a session can't take an action its wrapper doesn't know yet.
 const OLDER_WRAPPER: &str = "This session was started before Styrman was updated. Start it again";
 
+// End has no acknowledgement from older wrappers. Wait for their polls to stop
+// for the same interval normally used to consider a wrapper no longer live.
+const REOPEN_QUIET: Duration = Duration::from_secs(15);
+const REOPEN_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct ReopenGuard<'a> {
+    daemon: &'a Daemon,
+    session: &'a SessionId,
+    old_launch: &'a str,
+}
+
+impl Drop for ReopenGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.daemon.lock();
+        self.daemon.terminals.finish_reopen(self.old_launch);
+        inner.reopening.remove(self.session);
+    }
+}
+
 /// Marks the agent's own dialog closed if a permission wait is dropped mid-way
 /// (the hook went away: answered in the terminal).
 struct DialogGuard {
@@ -137,6 +163,8 @@ impl Daemon {
         let mut inner = Inner {
             store,
             trackers: HashMap::new(),
+            reopening: HashSet::new(),
+            reopened_from: HashMap::new(),
             said: HashMap::new(),
         };
         let now = now_ms();
@@ -302,6 +330,20 @@ impl Daemon {
         let Some(adapter) = self.adapter(hook.agent).cloned() else {
             return Default::default();
         };
+        if hook.event == "SessionEnd"
+            && let Some(native) = adapter.native_session(&hook)
+        {
+            let g = self.lock();
+            if let Ok(Some(rec)) = g.store.session_by_native(&native)
+                && (g.reopening.contains(&rec.id)
+                    || hook
+                        .launch_id
+                        .as_ref()
+                        .is_some_and(|launch| g.reopened_from.get(&rec.id) == Some(launch)))
+            {
+                return Default::default();
+            }
+        }
         let hook = self.fix_codex_launch(adapter.as_ref(), hook);
         let decision = match self.process_hook(adapter.as_ref(), &hook).await {
             Ok(d) => d,
@@ -599,9 +641,33 @@ impl Daemon {
         source: EventSource,
         events: Vec<EventKind>,
     ) -> Result<(SessionId, Vec<u64>)> {
+        self.ingest_current(update, source, events, None)
+    }
+
+    fn ingest_current(
+        &self,
+        update: &SessionUpdate,
+        source: EventSource,
+        events: Vec<EventKind>,
+        reaping: Option<&SessionRecord>,
+    ) -> Result<(SessionId, Vec<u64>)> {
         let now = now_ms();
         let mut g = self.lock();
         let inner = &mut *g;
+        if let Some(previous) = reaping
+            && (inner.reopening.contains(&previous.id)
+                || inner.store.session(&previous.id)?.is_none_or(|current| {
+                    current.agent_pid != previous.agent_pid
+                        || current.launch_id != previous.launch_id
+                        || current.native != previous.native
+                })
+                || inner
+                    .trackers
+                    .get(&previous.id)
+                    .is_some_and(|t| t.status() == styr_core::SessionStatus::Done))
+        {
+            return Ok((previous.id.clone(), vec![]));
+        }
         let (rec, _) = inner.store.upsert_session(update, now)?;
         let mut seqs = Vec::new();
         let mut published = Vec::new();
@@ -610,7 +676,11 @@ impl Daemon {
         let mut shared = rec.shared;
         let mut title: Option<String> = None;
         let mut discarded = Vec::new();
+        let reopening = inner.reopening.contains(&rec.id);
         for kind in events {
+            if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
+                continue;
+            }
             match &kind {
                 EventKind::UserMessage { .. } => {
                     inner.said.remove(&rec.id);
@@ -739,6 +809,7 @@ impl Daemon {
             name: None,
             effort: None,
             outdated: false,
+            behind: false,
         }
     }
 
@@ -756,14 +827,12 @@ impl Daemon {
                 s.model = model;
             }
             s.effort = effort;
+            let level = self.terminals.level_of(&launch);
+            s.outdated = level < styr_core::ipc::WRAPPER_LEVEL_FULL;
+            s.behind = level < styr_core::ipc::WRAPPER_LEVEL;
         }
         s.helper_of = self.helper_of(&s.id);
         s.name = self.name_of(&s.id);
-        s.outdated = s.in_terminal_wrapper
-            && self
-                .terminals
-                .launch_of(&s.id)
-                .is_some_and(|l| self.terminals.level_of(&l) < styr_core::ipc::WRAPPER_LEVEL_FULL);
         // Claude can also take prompts through its background Stop hook.
         s.accepts_prompts = s.in_terminal_wrapper || s.agent == AgentKind::Claude;
         s
@@ -821,6 +890,7 @@ impl Daemon {
         let existed = {
             let mut g = self.lock();
             g.trackers.remove(id);
+            g.reopened_from.remove(id);
             g.said.remove(id);
             g.store.delete_meta(&format!("name.{id}"))?;
             g.store.delete_session(id)?
@@ -872,6 +942,7 @@ impl Daemon {
                     r.agent_pid.is_some()
                         || self.terminals.wrapper_gone_for(&r.id, WRAPPER_GONE_AFTER)
                 })
+                .filter(|r| !g.reopening.contains(&r.id))
                 .filter(|r| {
                     g.trackers.get(&r.id).map(|t| t.status())
                         != Some(styr_core::SessionStatus::Done)
@@ -891,14 +962,20 @@ impl Daemon {
             if alive {
                 continue;
             }
-            tracing::info!(session = %rec.id, pid = ?rec.agent_pid, "agent process is gone; ending the session");
-            self.ingest(
+            // Revalidate under the store lock. A replacement could have reserved its
+            // launch and cleared the old PID since the reaper collected this record.
+            let (_, ended) = self.ingest_current(
                 &SessionUpdate::for_native(rec.native.clone()),
                 EventSource::Daemon,
                 vec![EventKind::SessionEnded {
                     reason: Some("the agent process exited".into()),
                 }],
+                Some(&rec),
             )?;
+            if ended.is_empty() {
+                continue;
+            }
+            tracing::info!(session = %rec.id, pid = ?rec.agent_pid, "agent process is gone; ending the session");
             self.prompts.clear(&rec.id);
             n += 1;
         }
@@ -1294,6 +1371,137 @@ impl Daemon {
         Ok(())
     }
 
+    /// Reopen an existing conversation in a fresh wrapper running the current binary.
+    pub async fn reopen_session(self: &Arc<Self>, session: &SessionId) -> Result<SessionId> {
+        self.reopen_session_with(
+            session,
+            REOPEN_QUIET,
+            REOPEN_TIMEOUT,
+            |cwd, title, command, launch| {
+                crate::launcher::open_terminal(&title, &cwd, &command, &launch, None)
+            },
+        )
+        .await
+    }
+
+    async fn reopen_session_with(
+        self: &Arc<Self>,
+        session: &SessionId,
+        quiet: Duration,
+        timeout: Duration,
+        open: impl FnOnce(std::path::PathBuf, String, String, String) -> Result<&'static str>
+        + Send
+        + 'static,
+    ) -> Result<SessionId> {
+        let (old_launch, cwd, title, command) = {
+            let mut g = self.lock();
+            let rec = g
+                .store
+                .session(session)?
+                .filter(|r| r.shared)
+                .context("unknown session")?;
+            let summary = Self::summary_of(&g, rec);
+            anyhow::ensure!(
+                !matches!(
+                    summary.status,
+                    styr_core::SessionStatus::Working | styr_core::SessionStatus::NeedsApproval
+                ),
+                "It's working: restart it once it's done (or stop it first)."
+            );
+            let old_launch = self
+                .terminals
+                .launch_of(session)
+                .context("This session isn't running in a Styrman terminal.")?;
+            let mode = self.terminals.mode_of(session);
+            let command = crate::launcher::resume_command(
+                summary.agent,
+                &summary.native_id,
+                mode.as_deref(),
+            )?;
+            let cwd = summary
+                .cwd
+                .filter(|cwd| cwd.is_absolute() && cwd.is_dir())
+                .context("This session's working folder is unavailable.")?;
+            let folder = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy();
+            let title = format!("{} · {folder}", crate::launcher::agent_label(summary.agent));
+            anyhow::ensure!(
+                !g.reopening.contains(session),
+                "Its terminal is already restarting."
+            );
+            self.terminals.end_for_reopen(&old_launch)?;
+            g.reopening.insert(session.clone());
+            (old_launch, cwd, title, command)
+        };
+        let _guard = ReopenGuard {
+            daemon: self,
+            session,
+            old_launch: &old_launch,
+        };
+        tokio::time::timeout(timeout, async {
+            while !self.terminals.stopped_for_reopen(&old_launch, quiet) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("The old terminal didn't close in time.")?;
+
+        let launch = crate::launcher::random_hex();
+        {
+            // Reserve the launch against the existing native session before opening it.
+            // AttachTerminal or the agent's first hook can arrive before open returns.
+            let mut g = self.lock();
+            let rec = g
+                .store
+                .session(session)?
+                .filter(|r| r.shared)
+                .context("unknown session")?;
+            anyhow::ensure!(
+                self.terminals.launch_of(session).as_deref() == Some(&old_launch),
+                "This session moved to another terminal."
+            );
+            g.store.replace_terminal(&rec.id, Some(&launch))?;
+            g.reopened_from.insert(session.clone(), old_launch.clone());
+            self.terminals.link_pending(session, &launch);
+        }
+        self.notify_session_changed(session);
+        let command = format!("STYR_PRESET_LAUNCH_ID={launch} {command}");
+        let launch_for_open = launch.clone();
+        let opened =
+            tokio::task::spawn_blocking(move || open(cwd, title, command, launch_for_open))
+                .await
+                .context("couldn't open the replacement terminal")
+                .and_then(|result| result);
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                self.clear_unattached_reopen(session, &launch)?;
+                return Err(e);
+            }
+        };
+        tracing::info!(%session, %launch, %opened, "reopened in a new terminal");
+        let (d, id) = (self.clone(), session.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::launcher::START_GRACE).await;
+            if let Err(e) = d.clear_unattached_reopen(&id, &launch) {
+                tracing::warn!(session = %id, "couldn't clear an unstarted terminal: {e:#}");
+            }
+        });
+        Ok(session.clone())
+    }
+
+    fn clear_unattached_reopen(&self, session: &SessionId, launch: &str) -> Result<()> {
+        let mut g = self.lock();
+        if self.terminals.unlink_pending(session, launch) {
+            if let Err(e) = g.store.replace_terminal(session, None) {
+                self.terminals.link_pending(session, launch);
+                return Err(e);
+            }
+            drop(g);
+            self.notify_session_changed(session);
+        }
+        Ok(())
+    }
+
     /// From the phone: send this session's terminal screen for the next 20 s.
     pub fn watch_screen(&self, session: &SessionId) -> Result<()> {
         self.summary(session)?
@@ -1319,16 +1527,7 @@ impl Daemon {
         if let Some(k) = keys.iter().find(|k| styr_core::ipc::key_bytes(k).is_none()) {
             anyhow::bail!("'{k}' isn't a key the phone can press");
         }
-        self.summary(session)?
-            .filter(|s| s.shared)
-            .context("unknown session")?;
-        let launch = self
-            .terminals
-            .launch_of(session)
-            .filter(|_| self.terminals.is_live(session))
-            .context(
-                "Its terminal isn't one Styrman runs (start it with `styr` or from the phone).",
-            )?;
+        let launch = self.keypress_launch(session)?;
         anyhow::ensure!(
             self.terminals.level_of(&launch) >= 4,
             "{OLDER_WRAPPER} to press keys in it from here."
@@ -1336,6 +1535,44 @@ impl Daemon {
         tracing::info!(%session, ?keys, "keys from the phone");
         self.terminals.press_keys(&launch, keys.to_vec());
         Ok(())
+    }
+
+    fn keypress_launch(&self, session: &SessionId) -> Result<String> {
+        self.summary(session)?
+            .filter(|s| s.shared)
+            .context("unknown session")?;
+        self.terminals
+            .launch_of(session)
+            .filter(|_| self.terminals.is_live(session))
+            .context(
+                "Its terminal isn't one Styrman runs (start it with `styr` or from the phone).",
+            )
+    }
+
+    pub fn terminal_input(&self, session: &SessionId, data: String) -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use styr_core::ipc::MAX_TERMINAL_INPUT_BYTES;
+
+        let launch = self.keypress_launch(session)?;
+        anyhow::ensure!(
+            data.len() <= MAX_TERMINAL_INPUT_BYTES.div_ceil(3) * 4,
+            "Terminal input exceeds 64 KiB."
+        );
+        let bytes = STANDARD
+            .decode(&data)
+            .context("Invalid base64 terminal input")?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_TERMINAL_INPUT_BYTES,
+            "Terminal input exceeds 64 KiB."
+        );
+        self.terminals
+            .live_action(&launch, TerminalAction::TerminalInput(data))
+    }
+
+    pub fn terminal_resize(&self, session: &SessionId, cols: u16, rows: u16) -> Result<()> {
+        let launch = self.keypress_launch(session)?;
+        self.terminals
+            .live_action(&launch, TerminalAction::TerminalResize { cols, rows })
     }
 
     /// From the phone: stop the current turn (Esc in the agent's terminal). The turn is
@@ -1931,11 +2168,11 @@ impl Daemon {
                 cwd,
                 level,
             } => {
-                self.terminals.note_level(&launch_id, level);
+                let level_changed = self.terminals.note_level(&launch_id, level);
                 if let (Some(agent), Some(cwd)) = (agent, &cwd) {
                     self.terminals.note_wrapper(&launch_id, agent, cwd);
                 }
-                match self.attach_terminal(&launch_id).await {
+                match self.attach_terminal(&launch_id, level_changed).await {
                     Some(crate::terminals::TerminalAction::Type(text)) => {
                         Ok(Response::TypePrompt { text })
                     }
@@ -1962,6 +2199,12 @@ impl Daemon {
                     Some(crate::terminals::TerminalAction::WatchScreen) => {
                         Ok(Response::WatchScreen)
                     }
+                    Some(TerminalAction::TerminalInput(data)) => {
+                        Ok(Response::TerminalInput { data })
+                    }
+                    Some(TerminalAction::TerminalResize { cols, rows }) => {
+                        Ok(Response::TerminalResize { cols, rows })
+                    }
                     None => Err(anyhow::anyhow!("detached")),
                 }
             }
@@ -1976,6 +2219,26 @@ impl Daemon {
                 for id in self.terminals.sessions_of(&launch_id) {
                     if self.summary(&id).ok().flatten().is_some_and(|s| s.shared) {
                         let _ = self.bus.send(BusMsg::Screen(id, text.clone(), cols));
+                    }
+                }
+                Ok(Response::Ok)
+            }
+            Request::TerminalFrame {
+                launch_id,
+                data,
+                full,
+                cols,
+                rows,
+            } => {
+                for id in self.terminals.sessions_of(&launch_id) {
+                    if self.summary(&id).ok().flatten().is_some_and(|s| s.shared) {
+                        let _ = self.bus.send(BusMsg::TerminalFrame(
+                            id,
+                            data.clone(),
+                            full,
+                            cols,
+                            rows,
+                        ));
                     }
                 }
                 Ok(Response::Ok)
@@ -2085,6 +2348,283 @@ mod tests {
         )
         .unwrap();
         d.set_sharing(&native, shared).unwrap()
+    }
+
+    fn reopen_fixture(d: &Daemon, native: &str, shared: bool) -> (SessionId, NativeSessionRef) {
+        let native = NativeSessionRef::new(AgentKind::Claude, native);
+        let update = SessionUpdate {
+            cwd: Some(std::env::current_dir().unwrap()),
+            launch_id: Some("old".into()),
+            agent_pid: Some(i32::MAX as u32),
+            ..SessionUpdate::for_native(native.clone())
+        };
+        let (id, _) = d.ingest(&update, EventSource::Daemon, vec![]).unwrap();
+        d.set_sharing(&native, shared).unwrap();
+        d.terminals.link(&id, "old");
+        d.terminals.note_level("old", 4);
+        (id, native)
+    }
+
+    #[tokio::test]
+    async fn reopen_checks_the_session_before_ending_anything() {
+        for (native, shared, working, error) in [
+            (
+                "working",
+                true,
+                true,
+                "It's working: restart it once it's done (or stop it first).",
+            ),
+            ("launch:stub", true, false, "doesn't have a conversation"),
+            ("bad;id", true, false, "invalid conversation id"),
+            ("unshared", false, false, "unknown session"),
+        ] {
+            let d = daemon();
+            let (id, native) = reopen_fixture(&d, native, shared);
+            if working {
+                d.ingest(
+                    &SessionUpdate::for_native(native),
+                    EventSource::Daemon,
+                    vec![EventKind::TurnStarted { turn: None }],
+                )
+                .unwrap();
+            }
+            let mut attached = d.terminals.attach("old");
+            let result = d.reopen_session(&id).await.unwrap_err();
+            assert!(result.to_string().contains(error), "{result:#}");
+            assert!(matches!(
+                attached.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_preserves_history_and_reassigns_the_existing_session_before_launch() {
+        let d = Daemon::open(
+            Store::open_in_memory().unwrap(),
+            vec![Arc::new(styr_adapter_claude::ClaudeAdapter::default())],
+        )
+        .unwrap();
+        let (id, native) = reopen_fixture(&d, "conversation", true);
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Hook,
+            vec![EventKind::AssistantMessage {
+                message: "old-message".into(),
+                text: "saved reply".into(),
+                mode: styr_core::event::TextMode::Final,
+            }],
+        )
+        .unwrap();
+        let before = d.summary(&id).unwrap().unwrap();
+        assert!(before.behind && !before.outdated);
+        assert_eq!(serde_json::to_value(&before).unwrap()["behind"], true);
+        d.terminals.note_mode("old", Some("plan".into()));
+        let mut bus = d.subscribe();
+        let old = d.terminals.attach("old");
+        let (opened, launch) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let attempt = {
+            let d = d.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                d.reopen_session_with(&id, Duration::from_millis(100), Duration::from_secs(2),
+                    move |_, _, command, launch| {
+                        assert_eq!(command, format!("STYR_PRESET_LAUNCH_ID={launch} styr claude --resume conversation --permission-mode plan"));
+                        opened.send(launch).unwrap();
+                        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                        Ok("test terminal")
+                    }).await
+            })
+        };
+        assert_eq!(old.await.unwrap(), TerminalAction::End);
+        let hook = |event: &str, launch: &str, pid| RawHook {
+            agent: AgentKind::Claude,
+            event: event.into(),
+            payload: serde_json::json!({"session_id":"conversation","source":"resume","reason":"other"}),
+            launched_by_styr: true,
+            agent_pid: Some(pid),
+            launch_id: Some(launch.into()),
+            agent_version: None,
+            hook_timeout_secs: None,
+        };
+        d.handle_hook(hook("SessionEnd", "old", i32::MAX as u32))
+            .await;
+        assert_eq!(d.reap_dead_sessions().unwrap(), 0);
+        let launch = launch.await.unwrap();
+        assert_eq!(d.terminals.launch_of(&id).as_deref(), Some(launch.as_str()));
+        let rec = d.session_by_native(&native).unwrap().unwrap();
+        assert_eq!(rec.id, id);
+        assert!(rec.agent_pid.is_none());
+        assert!(!d.summary(&id).unwrap().unwrap().in_terminal_wrapper);
+        assert_eq!(d.reap_dead_sessions().unwrap(), 0);
+
+        let attach = {
+            let d = d.clone();
+            let launch = launch.clone();
+            tokio::spawn(async move {
+                d.handle(Request::AttachTerminal {
+                    launch_id: launch,
+                    agent: Some(AgentKind::Claude),
+                    cwd: None,
+                    level: styr_core::ipc::WRAPPER_LEVEL,
+                })
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !d.summary(&id).unwrap().unwrap().in_terminal_wrapper {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        d.handle_hook(hook("SessionStart", &launch, std::process::id()))
+            .await;
+        release.send(()).unwrap();
+        assert_eq!(attempt.await.unwrap().unwrap(), id);
+        d.handle_hook(hook("SessionEnd", "old", i32::MAX as u32))
+            .await;
+        let after = d.summary(&id).unwrap().unwrap();
+        assert!(after.shared && after.in_terminal_wrapper && !after.behind);
+        assert!(
+            serde_json::to_value(&after)
+                .unwrap()
+                .get("behind")
+                .is_none()
+        );
+        assert_eq!(after.status, styr_core::SessionStatus::Waiting);
+        assert_eq!(d.summaries(true).unwrap().len(), 1);
+        assert!(d.lock().store.event_kinds(&id).unwrap().iter().any(
+            |e| matches!(e, EventKind::AssistantMessage { text, .. } if text == "saved reply")
+        ));
+        while let Ok(msg) = bus.try_recv() {
+            assert!(!matches!(
+                msg,
+                BusMsg::Event(Event {
+                    kind: EventKind::SessionEnded { .. },
+                    ..
+                })
+            ));
+        }
+        attach.abort();
+    }
+
+    #[tokio::test]
+    async fn reopen_times_out_if_the_old_wrapper_is_still_polling() {
+        let d = daemon();
+        let (id, _) = reopen_fixture(&d, "conversation", true);
+        let old = d.terminals.attach("old");
+        let attempt = {
+            let d = d.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                d.reopen_session_with(
+                    &id,
+                    Duration::from_millis(100),
+                    Duration::from_millis(250),
+                    |_, _, _, _| panic!("the old wrapper is still running"),
+                )
+                .await
+            })
+        };
+        assert_eq!(old.await.unwrap(), TerminalAction::End);
+        let _still_attached = d.terminals.attach("old");
+        assert!(!d.terminals.stopped_for_reopen("old", Duration::ZERO));
+        assert!(
+            attempt
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("didn't close")
+        );
+        assert_eq!(d.terminals.launch_of(&id).as_deref(), Some("old"));
+        assert_eq!(
+            d.summary(&id).unwrap().unwrap().status,
+            styr_core::SessionStatus::Waiting
+        );
+    }
+
+    #[tokio::test]
+    async fn live_terminal_frames_relay_only_for_shared_sessions() {
+        let d = daemon();
+        let shared = session(&d, "shared", true);
+        let hidden = session(&d, "hidden", false);
+        d.terminals.link(&shared, "launch");
+        d.terminals.link(&hidden, "launch");
+        let mut bus = d.bus.subscribe();
+
+        for full in [true, false] {
+            let result = d
+                .handle(Request::TerminalFrame {
+                    launch_id: "launch".into(),
+                    data: "G1tI".into(),
+                    full,
+                    cols: 44,
+                    rows: 30,
+                })
+                .await;
+            assert!(matches!(result, Response::Ok));
+            assert!(matches!(
+                bus.try_recv().unwrap(),
+                BusMsg::TerminalFrame(id, data, reset, 44, 30)
+                    if id == shared && data == "G1tI" && reset == full
+            ));
+            assert!(bus.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn live_terminal_actions_require_a_shared_level_five_wrapper() {
+        let d = daemon();
+        let shared = session(&d, "shared", true);
+        let hidden = session(&d, "hidden", false);
+        let unlinked = session(&d, "unlinked", true);
+        d.terminals.link(&shared, "launch");
+        d.terminals.link(&hidden, "launch");
+        d.terminals.note_level("launch", 4);
+        let prior = d.terminals.attach("launch");
+        for error in [
+            d.terminal_input(&shared, "G1tI".into()).unwrap_err(),
+            d.terminal_resize(&shared, 44, 30).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("Start it again to use the live terminal")
+            );
+        }
+        d.press_keys(&shared, &["enter".into()]).unwrap();
+        assert!(matches!(prior.await.unwrap(), TerminalAction::PressKeys(_)));
+
+        d.terminals.note_level("launch", 5);
+        assert!(d.terminal_input(&hidden, "G1tI".into()).is_err());
+        assert!(d.terminal_resize(&unlinked, 44, 30).is_err());
+        assert!(d.terminal_input(&shared, "%%%".into()).is_err());
+        d.terminal_resize(&shared, 44, 30).unwrap();
+        d.terminal_input(&shared, "G1tI".into()).unwrap();
+        d.terminal_resize(&shared, 0, 0).unwrap();
+        for expected in [
+            Response::TerminalResize { cols: 44, rows: 30 },
+            Response::TerminalInput {
+                data: "G1tI".into(),
+            },
+            Response::TerminalResize { cols: 0, rows: 0 },
+        ] {
+            let response = d
+                .handle(Request::AttachTerminal {
+                    launch_id: "launch".into(),
+                    agent: None,
+                    cwd: None,
+                    level: 5,
+                })
+                .await;
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
     }
 
     #[test]

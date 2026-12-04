@@ -48,6 +48,8 @@
 		9ED66E21B5E3DA0E70F364E6 /* ModelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0B96ABF8B49C638533AAE57 /* ModelView.swift */; };
 		A8E466578293CA7ED3E90314 /* DiffView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCECD309CC4A5AD3E872D83F /* DiffView.swift */; };
 		ADB3687475557B845C142F81 /* RulesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DAC1EEBF1E2FC04AA00D0E1 /* RulesView.swift */; };
+		B176A77A9248A71BFB61219D /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = 9ACB89A3AC2FB9404524753B /* SwiftTerm */; };
+		B36FCA697986990EDF4837B9 /* LiveTerminal.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6CF4946AFF7A56760D950A7 /* LiveTerminal.swift */; };
 		B8D51CFCC604595F377799B0 /* SessionOrderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 075DFA2F9E92477A8492EF1B /* SessionOrderTests.swift */; };
 		BDE45DF7CDBA8C9EF541BCDE /* Machines.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24B2EA045ABA8B01BFBCE84E /* Machines.swift */; };
 		CB4F6383A961C1DC7C0E4EFB /* SessionOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83F231773782022E94736828 /* SessionOrder.swift */; };
@@ -161,13 +163,25 @@
 		D4D877A57441234BC54A95F1 /* StyrmanWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = StyrmanWidgets.entitlements; sourceTree = "<group>"; };
 		D95CAE56BF07FC430D45799F /* QuestionCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuestionCard.swift; sourceTree = "<group>"; };
 		E25ACD30D61B8467E406440F /* VoiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceTests.swift; sourceTree = "<group>"; };
+		E6CF4946AFF7A56760D950A7 /* LiveTerminal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveTerminal.swift; sourceTree = "<group>"; };
 		ECC7E94075932B81BE650100 /* Styrman.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Styrman.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F445AC68CBE4228A0508CEB6 /* WalkMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkMode.swift; sourceTree = "<group>"; };
 		F792F0291E195739A8245FAC /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		F9305409ADC8C88178B12E75 /* SessionEventCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionEventCache.swift; sourceTree = "<group>"; };
 		FA26C9FF4515CF1421F98E98 /* WalkBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkBanner.swift; sourceTree = "<group>"; };
-		"TEMP_5A0BD5D3-AB15-4ACF-9776-16E299638CC5" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		"TEMP_D0DADF83-ABD6-4537-9D4F-FC977D6E5650" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		45E070ED3428017AB7488527 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B176A77A9248A71BFB61219D /* SwiftTerm in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		16608040CDB8D4DD84289826 /* Styrman */ = {
@@ -286,6 +300,7 @@
 				CCECD309CC4A5AD3E872D83F /* DiffView.swift */,
 				7C1C49ABF48C14FC47F88778 /* FilesView.swift */,
 				5232F7F0256CCBB7A99143F7 /* IconSettings.swift */,
+				E6CF4946AFF7A56760D950A7 /* LiveTerminal.swift */,
 				A0B96ABF8B49C638533AAE57 /* ModelView.swift */,
 				26784D644CF00DF837CCAA4B /* NewSessionView.swift */,
 				2B27AED31838D3975D0DCEFA /* PairingView.swift */,
@@ -325,10 +340,10 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		"TEMP_E83FF3C0-0F01-4DB4-8E1A-6590C686ED3D" /* ios */ = {
+		"TEMP_2B5AE6C5-E947-4B71-BD23-0ED5F4DDD412" /* ios */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_5A0BD5D3-AB15-4ACF-9776-16E299638CC5" /* Signing.xcconfig */,
+				"TEMP_D0DADF83-ABD6-4537-9D4F-FC977D6E5650" /* Signing.xcconfig */,
 			);
 			path = ios;
 			sourceTree = "<group>";
@@ -377,6 +392,7 @@
 			buildPhases = (
 				3832EB8025FCF8E6324D7E3D /* Sources */,
 				D47323E1FD42A0BC2B73E6F8 /* Resources */,
+				45E070ED3428017AB7488527 /* Frameworks */,
 				E6DD6603E785455AFC716936 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
@@ -387,6 +403,7 @@
 			);
 			name = Styrman;
 			packageProductDependencies = (
+				9ACB89A3AC2FB9404524753B /* SwiftTerm */,
 			);
 			productName = Styrman;
 			productReference = ECC7E94075932B81BE650100 /* Styrman.app */;
@@ -446,6 +463,9 @@
 			);
 			mainGroup = 626F1212395FC15C6758DA87;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				EE60BE85880E24DDB7043845 /* XCRemoteSwiftPackageReference "SwiftTerm" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = EE5E3A00E7D8D5E5F29437F2 /* Products */;
 			projectDirPath = "";
@@ -509,6 +529,7 @@
 				8C682A8094F98C11F99D6AB7 /* IconSettings.swift in Sources */,
 				2830F59013F4FC426AFE065E /* LiveActivities.swift in Sources */,
 				E30E53A9A11B15D50CA33B40 /* LiveActivity.swift in Sources */,
+				B36FCA697986990EDF4837B9 /* LiveTerminal.swift in Sources */,
 				69E3F759CACFCAA78D040693 /* MacVoice.swift in Sources */,
 				BDE45DF7CDBA8C9EF541BCDE /* Machines.swift in Sources */,
 				9ED66E21B5E3DA0E70F364E6 /* ModelView.swift in Sources */,
@@ -668,7 +689,7 @@
 		};
 		BAA986BF9E9D340762FAAD97 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_5A0BD5D3-AB15-4ACF-9776-16E299638CC5" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_D0DADF83-ABD6-4537-9D4F-FC977D6E5650" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -780,7 +801,7 @@
 		};
 		ED1BF44AF1A5A2C8867941FD /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_5A0BD5D3-AB15-4ACF-9776-16E299638CC5" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_D0DADF83-ABD6-4537-9D4F-FC977D6E5650" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -931,6 +952,25 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		EE60BE85880E24DDB7043845 /* XCRemoteSwiftPackageReference "SwiftTerm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/migueldeicaza/SwiftTerm";
+			requirement = {
+				kind = exactVersion;
+				version = 1.18.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		9ACB89A3AC2FB9404524753B /* SwiftTerm */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = EE60BE85880E24DDB7043845 /* XCRemoteSwiftPackageReference "SwiftTerm" */;
+			productName = SwiftTerm;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 9A77FE4A79ED82E5B0470C02 /* Project object */;
 }
