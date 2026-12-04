@@ -1503,6 +1503,12 @@ struct Composer: View {
                     .tint(Theme.textSecondary)
                     .disabled(status == .done || sending)
                     .accessibilityLabel("Attach images or files")
+                    // Ideas kept for later: one goes into this box.
+                    IdeasButton(folder: connection.sessions.first { $0.id == sessionId }?.cwd,
+                                machine: connection.credentials?.deviceId) { idea in
+                        text = text.isEmpty ? idea : text + "\n" + idea
+                        focused = true
+                    }
                     if let usage, !usage.windows.isEmpty {
                         // Only to read: right under the text field, a button here took
                         // taps meant for the field. The full view is in the ••• menu.

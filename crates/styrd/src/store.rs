@@ -8,7 +8,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -208,7 +208,57 @@ impl Store {
             tx.commit()?;
         }
 
+        if version < 5 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE ideas (
+                    id TEXT PRIMARY KEY NOT NULL, folder TEXT NOT NULL, text TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL
+                );",
+            )?;
+            tx.pragma_update(None, "user_version", 5)?;
+            tx.commit()?;
+        }
+
         Ok(Self { conn })
+    }
+
+    pub fn ideas(&self) -> Result<Vec<styr_core::phone::Idea>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, folder, text, created_ms FROM ideas ORDER BY created_ms, id")?;
+        Ok(stmt
+            .query_map([], |row| {
+                Ok(styr_core::phone::Idea {
+                    id: row.get(0)?,
+                    folder: row.get(1)?,
+                    text: row.get(2)?,
+                    created_ms: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_idea(&mut self, idea: &styr_core::phone::Idea) -> Result<bool> {
+        anyhow::ensure!(
+            Path::new(&idea.folder).is_absolute(),
+            "folder must be an absolute path"
+        );
+        anyhow::ensure!(!idea.text.trim().is_empty(), "idea text is empty");
+        anyhow::ensure!(
+            idea.text.chars().count() <= 4000,
+            "idea text is too long (maximum 4000 characters)"
+        );
+        Ok(self.conn.execute(
+            "INSERT INTO ideas(id, folder, text, created_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET folder=excluded.folder, text=excluded.text, created_ms=excluded.created_ms
+             WHERE ideas.folder != excluded.folder OR ideas.text != excluded.text OR ideas.created_ms != excluded.created_ms",
+            params![idea.id, idea.folder, idea.text, idea.created_ms],
+        )? != 0)
+    }
+
+    pub fn delete_idea(&mut self, id: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM ideas WHERE id = ?1", [id])? != 0)
     }
 
     pub fn rules(&self) -> Result<Vec<styr_core::phone::Rule>> {

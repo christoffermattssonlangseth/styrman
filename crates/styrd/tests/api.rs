@@ -625,3 +625,43 @@ async fn rules_and_pipeline_phone_protocol() {
     drop(observer);
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ideas_sync_phone_and_cli_changes_to_all_connections() {
+    let d = Daemon::start().await;
+    let (url, token) = paired_phone(&d).await;
+    let mut phone = connect(&url, &token).await.unwrap();
+    let mut observer = connect(&url, &token).await.unwrap();
+    for ws in [&mut phone, &mut observer] {
+        assert!(matches!(recv(ws).await, ServerMsg::Hello { .. }));
+        assert!(matches!(recv(ws).await, ServerMsg::Sessions { .. }));
+    }
+
+    send(&mut phone, json!({"type": "get_ideas"})).await;
+    assert!(matches!(recv(&mut phone).await, ServerMsg::Ideas { ideas } if ideas.is_empty()));
+    let mut idea = styr_core::phone::Idea {
+        id: "c5164ccf-ce67-4798-aede-06199b4d25b7".into(),
+        folder: "/work/repo".into(),
+        text: "Add a fixture".into(),
+        created_ms: 123,
+    };
+    send(&mut phone, json!({"type": "save_idea", "idea": idea})).await;
+    for ws in [&mut phone, &mut observer] {
+        assert!(matches!(recv(ws).await, ServerMsg::Ideas { ideas } if ideas == [idea.clone()]));
+    }
+
+    idea.text = "Update an existing fixture".into();
+    assert!(matches!(
+        d.call(Request::SaveIdea { idea: idea.clone() }).await,
+        Response::Ok
+    ));
+    for ws in [&mut phone, &mut observer] {
+        assert!(matches!(recv(ws).await, ServerMsg::Ideas { ideas } if ideas == [idea.clone()]));
+    }
+
+    send(&mut phone, json!({"type": "delete_idea", "id": idea.id})).await;
+    for ws in [&mut phone, &mut observer] {
+        assert!(matches!(recv(ws).await, ServerMsg::Ideas { ideas } if ideas.is_empty()));
+    }
+    d.stop().await;
+}

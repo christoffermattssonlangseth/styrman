@@ -23,6 +23,7 @@ use tokio::sync::broadcast;
 #[allow(clippy::large_enum_variant)] // short-lived broadcast values
 pub enum BusMsg {
     TasksChanged,
+    IdeasChanged,
     PipelineWake,
     /// A persisted event of a shared session.
     Event(Event),
@@ -41,6 +42,8 @@ pub enum BusMsg {
     TerminalFrame(SessionId, String, bool, u16, u16),
 }
 
+#[path = "ideas.rs"]
+mod ideas;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;
 
@@ -527,7 +530,7 @@ impl Daemon {
         self.ingest(&update, EventSource::Hook, events)?;
         if hook.event == "SessionStart"
             && hook.payload["source"].as_str() != Some("compact")
-            && let Some(text) = self.applicable_rules(update.cwd.as_deref())?
+            && let Some(text) = self.applicable_context(update.cwd.as_deref())?
         {
             return Ok(HookDecision::SessionContext(text));
         }
@@ -1941,9 +1944,16 @@ impl Daemon {
     pub async fn handle(self: &Arc<Self>, req: Request) -> Response {
         let result: Result<Response> = match req {
             Request::RulesFor { cwd } => self
-                .applicable_rules(Some(&cwd))
+                .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
             Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::IdeasFor { cwd } => {
+                self.ideas_for(&cwd).map(|ideas| Response::Ideas { ideas })
+            }
+            Request::SaveIdea { idea } => self.save_idea(idea).map(|_| Response::Ok),
+            Request::CompleteIdea { cwd, idea } => {
+                self.complete_idea(&cwd, &idea).map(|_| Response::Ok)
+            }
             Request::ListTasks => self
                 .task_snapshot()
                 .map(|(tasks, paused)| Response::Tasks { tasks, paused }),

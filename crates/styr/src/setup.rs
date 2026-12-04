@@ -910,23 +910,22 @@ pub fn doctor(live: bool) -> Result<bool> {
     Ok(healthy)
 }
 
-fn uuid_v4() -> String {
+pub(crate) fn uuid_v4() -> Result<String> {
+    use std::io::Read;
+
     let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut b);
-    }
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!(
+    Ok(format!(
         "{}-{}-{}-{}-{}",
         &h[0..8],
         &h[8..12],
         &h[12..16],
         &h[16..20],
         &h[20..32]
-    )
+    ))
 }
 
 fn run_claude(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
@@ -963,7 +962,7 @@ fn run_claude(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
 fn live_check() -> Result<bool> {
     let dir = std::env::temp_dir().join(format!("styr-doctor-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let session = uuid_v4();
+    let session = uuid_v4()?;
     let model = "claude-haiku-5-5";
     let mut ok = true;
     let c = client();

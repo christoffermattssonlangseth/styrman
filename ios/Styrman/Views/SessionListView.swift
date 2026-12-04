@@ -68,7 +68,21 @@ struct SessionListView: View {
     /// A machine with something to say (an error from what you asked of it).
     private var erring: DaemonConnection? { machines.all.first { $0.lastError != nil } }
 
+    /// Command instead of the chats: every agent in one feed, one message box.
+    @AppStorage("commandMode") private var commandMode = false
+
     var body: some View {
+        if commandMode {
+            CommandView(open: { id in
+                commandMode = false
+                show(id)
+            }, close: { commandMode = false })
+        } else {
+            chats
+        }
+    }
+
+    @ViewBuilder private var chats: some View {
         #if targetEnvironment(macCatalyst)
         // The Mac: sessions on the left, the open one on the right. `path` is the
         // same as on the phone: its first id is the open session, the rest are
@@ -244,6 +258,10 @@ struct SessionListView: View {
                 .accessibilityLabel("About Styrman")
         }
         ToolbarItem(placement: .topBarTrailing) {
+            Button { commandMode = true } label: { Image(systemName: "sparkles") }
+                .accessibilityLabel("Command")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
             Button { showPipeline = true } label: { Image(systemName: "checklist") }
                 .accessibilityLabel("Pipeline")
         }
@@ -286,6 +304,9 @@ struct SessionListView: View {
             Button { showNewSession = true } label: { Label("New session", systemImage: "plus") }
                 .disabled(!machines.all.contains { $0.state == .connected })
             Spacer()
+            Button { commandMode = true } label: { Label("Command", systemImage: "sparkles") }
+                .labelStyle(.iconOnly)
+                .help("Command: all agents in one feed")
             Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
                 .labelStyle(.iconOnly)
             Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }

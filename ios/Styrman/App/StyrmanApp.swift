@@ -46,6 +46,7 @@ struct StyrmanApp: App {
                     switch phase {
                     case .active:
                         appDelegate.machines = machines
+                        IdeasStore.shared.machines = machines
                         machines.setActive(true)
                         if machines.paired { Task { await AppDelegate.enablePush() } }
                     case .background: machines.setActive(false)

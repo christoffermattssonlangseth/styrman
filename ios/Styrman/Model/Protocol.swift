@@ -466,13 +466,15 @@ enum ServerMsg: Decodable, Sendable {
     case rules([Rule])
     /// The task pipeline for this machine, and whether dispatch is paused.
     case tasks([PipelineTask], paused: Bool)
+    /// The ideas kept on this machine, per folder.
+    case ideas([RemoteIdea])
     case unknown(type: String)
 
     private enum K: String, CodingKey {
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case rules, tasks, paused
+        case rules, tasks, paused, ideas
         case data, full, rows
     }
 
@@ -532,6 +534,7 @@ enum ServerMsg: Decodable, Sendable {
                                         text: try c.decodeIfPresent(String.self, forKey: .text),
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
+        case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
         case "tasks": self = .tasks(try c.decode(Lossy<PipelineTask>.self, forKey: .tasks).values,
                                     paused: (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? true)
         default: self = .unknown(type: type)
@@ -569,6 +572,9 @@ enum ClientMsg: Encodable, Sendable {
     case setNotifications(on: Bool, finished: Bool)
     case getRules
     case setRule(scope: String, text: String)
+    case getIdeas
+    case saveIdea(RemoteIdea)
+    case deleteIdea(id: String)
     case listTasks
     case addTask(folder: String, text: String)
     case updateTask(id: String, text: String? = nil, position: Int? = nil)
@@ -585,7 +591,7 @@ enum ClientMsg: Encodable, Sendable {
 
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
-        case scope, folder, position, paused
+        case scope, folder, position, paused, idea
         case data, cols, rows
     }
 
@@ -683,6 +689,14 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encodeIfPresent(id, forKey: .id)
         case .getRules:
             try c.encode("get_rules", forKey: .type)
+        case .getIdeas:
+            try c.encode("get_ideas", forKey: .type)
+        case .saveIdea(let idea):
+            try c.encode("save_idea", forKey: .type)
+            try c.encode(idea, forKey: .idea)
+        case .deleteIdea(let id):
+            try c.encode("delete_idea", forKey: .type)
+            try c.encode(id, forKey: .id)
         case .setRule(let scope, let text):
             try c.encode("set_rule", forKey: .type)
             try c.encode(scope, forKey: .scope)
@@ -716,6 +730,19 @@ enum ClientMsg: Encodable, Sendable {
 }
 
 // MARK: - Rules & Pipeline
+
+/// An idea as the Mac keeps it: for one folder, given to agents that start there.
+struct RemoteIdea: Codable, Hashable, Sendable {
+    let id: String
+    let folder: String
+    let text: String
+    let createdMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, folder, text
+        case createdMs = "created_ms"
+    }
+}
 
 /// Standing instructions given to agents at SessionStart (`scope == ""` = everywhere).
 struct Rule: Codable, Hashable, Identifiable, Sendable {

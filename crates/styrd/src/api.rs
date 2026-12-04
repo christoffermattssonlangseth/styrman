@@ -964,7 +964,7 @@ struct Connection {
 
 type Tx = futures_util::stream::SplitSink<WebSocket, Message>;
 
-async fn terminal_reply(tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
+async fn action_reply(tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
     match result {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -1094,6 +1094,7 @@ impl Connection {
                     Ok(BusMsg::SessionChanged(id)) => self.on_session_changed(&mut tx, id).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(&mut tx, &self.daemon.tasks_message()?).await?,
+                    Ok(BusMsg::IdeasChanged) => send(&mut tx, &self.daemon.ideas_message()?).await?,
                     Ok(BusMsg::Screen(session, text, cols)) => {
                         if self.subs.contains_key(&session) {
                             send(&mut tx, &ServerMsg::Screen { session, text, cols }).await?;
@@ -1113,6 +1114,7 @@ impl Connection {
                         tracing::warn!(device = %self.device, "phone lagged {n} messages; resyncing");
                         self.send_sessions(&mut tx).await?;
                         send(&mut tx, &self.daemon.tasks_message()?).await?;
+                        send(&mut tx, &self.daemon.ideas_message()?).await?;
                         let subs: Vec<_> = self.subs.keys().cloned().collect();
                         for s in subs {
                             self.backfill(&mut tx, &s).await?;
@@ -1219,6 +1221,12 @@ impl Connection {
                     .map(|rules| ServerMsg::Rules { rules });
                 self.orchestration_reply(tx, reply).await
             }
+            ClientMsg::GetIdeas => {
+                self.orchestration_reply(tx, self.daemon.ideas_message())
+                    .await
+            }
+            ClientMsg::SaveIdea { idea } => action_reply(tx, self.daemon.save_idea(idea)).await,
+            ClientMsg::DeleteIdea { id } => action_reply(tx, self.daemon.delete_idea(&id)).await,
             ClientMsg::ListTasks => self.task_reply(tx, Ok(())).await,
             ClientMsg::AddTask { folder, text } => {
                 let result = self
@@ -1570,20 +1578,20 @@ impl Connection {
                 Ok(())
             }
             ClientMsg::TerminalInput { session, data } => {
-                terminal_reply(tx, self.daemon.terminal_input(&session, data)).await
+                action_reply(tx, self.daemon.terminal_input(&session, data)).await
             }
             ClientMsg::TerminalResize {
                 session,
                 cols,
                 rows,
-            } => terminal_reply(tx, self.daemon.terminal_resize(&session, cols, rows)).await,
+            } => action_reply(tx, self.daemon.terminal_resize(&session, cols, rows)).await,
             ClientMsg::WatchScreen { session } => {
-                terminal_reply(tx, self.daemon.watch_screen(&session)).await
+                action_reply(tx, self.daemon.watch_screen(&session)).await
             }
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::PressKeys { keys },
-            } => terminal_reply(tx, self.daemon.press_keys(&session, &keys)).await,
+            } => action_reply(tx, self.daemon.press_keys(&session, &keys)).await,
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::Interrupt,

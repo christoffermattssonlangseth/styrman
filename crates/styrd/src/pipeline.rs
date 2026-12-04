@@ -18,7 +18,7 @@ pub(crate) const DEVICE: &str = "pipeline";
 
 /// Resolve symlinks for real folders; normalize absolute paths even when a
 /// folder is currently unavailable.
-fn folder(path: &Path) -> Result<PathBuf> {
+pub(super) fn folder(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "folder must be an absolute path");
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
@@ -79,7 +79,7 @@ impl Daemon {
         self.lock().store.set_rule(&scope, text, now_ms())
     }
 
-    pub(super) fn applicable_rules(&self, cwd: Option<&Path>) -> Result<Option<String>> {
+    fn applicable_rules(&self, cwd: Option<&Path>) -> Result<Option<String>> {
         let cwd = cwd.map(folder).transpose()?;
         let mut rules = self.rules()?;
         rules.retain(|rule| {
@@ -95,6 +95,18 @@ impl Daemon {
             .collect::<Vec<_>>()
             .join("\n\n");
         Ok(Some(format!("{RULE_HEADING}\n\n{text}")))
+    }
+
+    pub(super) fn applicable_context(&self, cwd: Option<&Path>) -> Result<Option<String>> {
+        let rules = self.applicable_rules(cwd)?;
+        let ideas = cwd
+            .map(|path| self.idea_context(path))
+            .transpose()?
+            .flatten();
+        Ok(match (rules, ideas) {
+            (Some(rules), Some(ideas)) => Some(format!("{rules}\n\n{ideas}")),
+            (rules, ideas) => rules.or(ideas),
+        })
     }
 
     pub(crate) fn task_snapshot(&self) -> Result<(Vec<Task>, bool)> {
@@ -539,40 +551,59 @@ mod tests {
     #[tokio::test]
     async fn session_start_uses_each_agents_native_context_output() {
         let d = Daemon::open(Store::open_in_memory().unwrap(), crate::default_adapters()).unwrap();
-        d.set_rule("", "global").unwrap();
-        d.set_rule("/test-rules/repo", "folder").unwrap();
-        let text = format!("{RULE_HEADING}\n\nglobal\n\nfolder");
-        for (agent, payload) in [
-            (
-                AgentKind::Claude,
-                serde_json::json!({"session_id":"claude", "cwd":"/test-rules/repo"}),
-            ),
-            (
-                AgentKind::Codex,
-                serde_json::json!({"session_id":"codex", "cwd":"/test-rules/repo"}),
-            ),
-            (
-                AgentKind::Antigravity,
-                serde_json::json!({"conversationId":"agy", "cwd":"/test-rules/repo"}),
-            ),
-        ] {
-            let hook = styr_core::adapter::RawHook {
-                agent,
-                payload,
-                event: "SessionStart".into(),
-                launched_by_styr: false,
-                agent_pid: None,
-                launch_id: None,
-                agent_version: None,
-                hook_timeout_secs: None,
-            };
-            let output = d.handle_hook(hook).await.stdout.unwrap();
-            let expected = if agent == AgentKind::Antigravity {
-                serde_json::json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]})
+        let cwd = Path::new("/test-rules/repo");
+        d.save_idea(styr_core::phone::Idea {
+            id: "idea".into(),
+            folder: "/test-rules".into(),
+            text: "add a fixture".into(),
+            created_ms: 1,
+        })
+        .unwrap();
+        let ideas = d.idea_context(cwd).unwrap().unwrap();
+        for with_rules in [false, true] {
+            let text = if with_rules {
+                d.set_rule("", "global").unwrap();
+                d.set_rule("/test-rules/repo", "folder").unwrap();
+                format!("{RULE_HEADING}\n\nglobal\n\nfolder\n\n{ideas}")
             } else {
-                serde_json::json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":text}})
+                ideas.clone()
             };
-            assert_eq!(output, expected);
+            for (agent, payload) in [
+                (
+                    AgentKind::Claude,
+                    serde_json::json!({"session_id":"claude", "cwd":cwd}),
+                ),
+                (
+                    AgentKind::Codex,
+                    serde_json::json!({"session_id":"codex", "cwd":cwd}),
+                ),
+                (
+                    AgentKind::Antigravity,
+                    serde_json::json!({"conversationId":"agy", "cwd":cwd}),
+                ),
+            ] {
+                let hook = styr_core::adapter::RawHook {
+                    agent,
+                    payload,
+                    event: "SessionStart".into(),
+                    launched_by_styr: false,
+                    agent_pid: None,
+                    launch_id: None,
+                    agent_version: None,
+                    hook_timeout_secs: None,
+                };
+                let output = d.handle_hook(hook).await.stdout.unwrap();
+                let expected = if agent == AgentKind::Antigravity {
+                    serde_json::json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]})
+                } else {
+                    serde_json::json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":text}})
+                };
+                assert_eq!(output, expected);
+            }
+            assert!(matches!(
+                d.handle(styr_core::ipc::Request::RulesFor { cwd: cwd.into() }).await,
+                styr_core::ipc::Response::Rules { text: Some(context) } if context == text
+            ));
         }
     }
 

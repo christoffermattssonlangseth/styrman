@@ -327,3 +327,38 @@ fn reopen_session_phone_shape() {
         ClientMsg::ReopenSession { session } if session.as_str() == "s1"
     ));
 }
+
+#[test]
+fn ideas_phone_shapes() {
+    use styr_core::phone::{ClientMsg, Idea, ServerMsg};
+
+    let idea = Idea {
+        id: "c5164ccf-ce67-4798-aede-06199b4d25b7".into(),
+        folder: "/work/repo".into(),
+        text: "Write more tests".into(),
+        created_ms: 123,
+    };
+    let wire_idea = json!({
+        "id": idea.id, "folder": "/work/repo", "text": "Write more tests", "created_ms": 123
+    });
+    for (message, value) in [
+        (ClientMsg::GetIdeas, json!({"type": "get_ideas"})),
+        (
+            ClientMsg::SaveIdea { idea: idea.clone() },
+            json!({"type": "save_idea", "idea": wire_idea}),
+        ),
+        (
+            ClientMsg::DeleteIdea {
+                id: idea.id.clone(),
+            },
+            json!({"type": "delete_idea", "id": idea.id}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&message).unwrap(), value);
+        assert_eq!(serde_json::from_value::<ClientMsg>(value).unwrap(), message);
+    }
+    assert_eq!(
+        serde_json::to_value(ServerMsg::Ideas { ideas: vec![idea] }).unwrap(),
+        json!({"type": "ideas", "ideas": [wire_idea]})
+    );
+}

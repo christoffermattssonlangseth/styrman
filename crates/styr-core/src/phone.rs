@@ -40,6 +40,14 @@ pub struct Rule {
     pub updated_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Idea {
+    pub id: String,
+    pub folder: String,
+    pub text: String,
+    pub created_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
@@ -76,6 +84,13 @@ pub enum ClientMsg {
     SetRule {
         scope: String,
         text: String,
+    },
+    GetIdeas,
+    SaveIdea {
+        idea: Idea,
+    },
+    DeleteIdea {
+        id: String,
     },
     ListTasks,
     AddTask {
@@ -280,6 +295,9 @@ pub struct UsagePace {
 pub enum ServerMsg {
     Rules {
         rules: Vec<Rule>,
+    },
+    Ideas {
+        ideas: Vec<Idea>,
     },
     Tasks {
         tasks: Vec<Task>,

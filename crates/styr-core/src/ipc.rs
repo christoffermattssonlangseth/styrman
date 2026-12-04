@@ -40,6 +40,16 @@ pub enum Request {
         scope: String,
         text: String,
     },
+    IdeasFor {
+        cwd: PathBuf,
+    },
+    SaveIdea {
+        idea: crate::phone::Idea,
+    },
+    CompleteIdea {
+        cwd: PathBuf,
+        idea: String,
+    },
     ListTasks,
     SetPipelinePaused {
         paused: bool,
@@ -260,6 +270,9 @@ fn default_limit() -> u32 {
 pub enum Response {
     Rules {
         text: Option<String>,
+    },
+    Ideas {
+        ideas: Vec<crate::phone::Idea>,
     },
     Tasks {
         tasks: Vec<crate::phone::Task>,

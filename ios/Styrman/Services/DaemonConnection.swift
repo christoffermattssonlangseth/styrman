@@ -412,6 +412,7 @@ final class DaemonConnection {
             registerPush()
             sendNotificationSettings()
             for (kind, token) in activityTokens { send(.registerActivityToken(kind: kind, token: token ?? nil)) }
+            send(.getIdeas)
         case .sessions(let list):
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
             sessionsLoaded = true
@@ -519,6 +520,8 @@ final class DaemonConnection {
         case .rules(let list):
             rules = list
             rulesLoaded = true
+        case .ideas(let list):
+            if let machine = credentials?.deviceId { IdeasStore.shared.received(list, machine: machine) }
         case .tasks(let list, let paused):
             tasks = list
             pipelinePaused = paused
@@ -552,6 +555,9 @@ final class DaemonConnection {
     }
 
     // MARK: Rules & Pipeline
+
+    /// Ideas to or from this Mac (IdeasStore keeps them).
+    func sendIdeas(_ msg: ClientMsg) { send(msg) }
 
     func getRules() {
         guard state == .connected else { return }

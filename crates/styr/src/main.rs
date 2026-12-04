@@ -52,10 +52,15 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<NetAction>,
     },
-    /// Print applicable standing rules, or set a rule.
+    /// Print applicable rules and ideas, or set a rule.
     Rules {
         #[command(subcommand)]
         action: Option<RulesCmd>,
+    },
+    /// List this folder's ideas, add one, or mark one done.
+    Ideas {
+        #[command(subcommand)]
+        action: Option<IdeasCmd>,
     },
     /// Add, inspect, or finish a pipeline task.
     Task {
@@ -237,6 +242,22 @@ enum RulesCmd {
 }
 
 #[derive(Subcommand)]
+enum IdeasCmd {
+    /// Add an idea for the current folder.
+    Add {
+        text: String,
+        #[arg(short = 'C', long)]
+        dir: Option<std::path::PathBuf>,
+    },
+    /// Remove an idea by its number in the current folder's list or its exact ID.
+    Done {
+        idea: String,
+        #[arg(short = 'C', long)]
+        dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum TaskCmd {
     /// Queue a task for a folder (the current folder by default).
     Add {
@@ -389,6 +410,38 @@ fn main() -> Result<()> {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 call(Request::SetRule { scope, text })?;
+            }
+        },
+        Cmd::Ideas { action } => match action {
+            None => {
+                let Response::Ideas { ideas } = call(Request::IdeasFor {
+                    cwd: absolute_folder(None)?,
+                })?
+                else {
+                    bail!("unexpected response");
+                };
+                for (index, idea) in ideas.iter().enumerate() {
+                    let text = idea.text.trim().replace('\n', "\n   ");
+                    println!("{}. {text}", index + 1);
+                }
+            }
+            Some(IdeasCmd::Add { text, dir }) => {
+                let id = setup::uuid_v4()?;
+                call(Request::SaveIdea {
+                    idea: styr_core::phone::Idea {
+                        id: id.clone(),
+                        folder: absolute_folder(dir)?.to_string_lossy().into_owned(),
+                        text,
+                        created_ms: now_ms(),
+                    },
+                })?;
+                println!("{id}");
+            }
+            Some(IdeasCmd::Done { idea, dir }) => {
+                call(Request::CompleteIdea {
+                    cwd: absolute_folder(dir)?,
+                    idea,
+                })?;
             }
         },
         Cmd::Task { action } => match action {
@@ -1098,6 +1151,24 @@ fn push(action: PushCmd) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ideas_cli_accepts_a_folder_for_add_and_done() {
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "ideas"]).unwrap().cmd,
+            Cmd::Ideas { action: None }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "ideas", "add", "new idea", "-C", "repo"]).unwrap().cmd,
+            Cmd::Ideas { action: Some(IdeasCmd::Add { text, dir: Some(dir) }) }
+                if text == "new idea" && dir == std::path::Path::new("repo")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "ideas", "done", "2", "-C", "repo"]).unwrap().cmd,
+            Cmd::Ideas { action: Some(IdeasCmd::Done { idea, dir: Some(dir) }) }
+                if idea == "2" && dir == std::path::Path::new("repo")
+        ));
+    }
 
     #[test]
     fn pair_output_includes_mac_link_under_manual_details() {
