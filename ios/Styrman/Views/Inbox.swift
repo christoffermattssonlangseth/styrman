@@ -1,0 +1,343 @@
+// Inbox: one text-first list of everything that needs you across all connected Macs —
+// open approvals and questions first, then agents waiting with their latest answer,
+// each with an inline reply box and a Done button that hides it until it changes again.
+
+import SwiftUI
+
+/// Remembers which sessions the user dismissed from the Inbox (`updatedMs` at the
+/// time they tapped Done). A session reappears as soon as its `updatedMs` advances.
+struct InboxCleared: Equatable {
+    static let defaultsKey = "inbox.cleared"
+
+    private(set) var timestamps: [String: Int64]
+
+    init(timestamps: [String: Int64] = [:]) {
+        self.timestamps = timestamps
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> InboxCleared {
+        guard let raw = defaults.dictionary(forKey: defaultsKey) else {
+            return InboxCleared()
+        }
+        var map: [String: Int64] = [:]
+        for (k, v) in raw {
+            if let n = v as? NSNumber {
+                map[k] = n.int64Value
+            }
+        }
+        return InboxCleared(timestamps: map)
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        let boxed = timestamps.mapValues { NSNumber(value: $0) }
+        defaults.set(boxed, forKey: Self.defaultsKey)
+    }
+
+    func isCleared(sessionId: String, updatedMs: Int64) -> Bool {
+        guard let seen = timestamps[sessionId] else { return false }
+        return updatedMs <= seen
+    }
+
+    mutating func markDone(sessionId: String, updatedMs: Int64, saveTo defaults: UserDefaults? = .standard) {
+        timestamps[sessionId] = updatedMs
+        if let defaults { save(to: defaults) }
+    }
+}
+
+/// Pure filtering and ordering for the Inbox list.
+enum InboxFilter {
+    static func visible(
+        _ sessions: [SessionSummary],
+        openPermissions: Set<String> = [],
+        cleared: InboxCleared
+    ) -> [SessionSummary] {
+        sessions
+            .filter { s in
+                s.shared
+                    && s.status != .done
+                    && s.status.needsUser
+                    && !cleared.isCleared(sessionId: s.id, updatedMs: s.updatedMs)
+                    // Helpers and workers answer other agents: here only when they ask you.
+                    && ((s.helperOf == nil && !s.worker) || s.status == .needsApproval || openPermissions.contains(s.id))
+            }
+            .sorted { a, b in
+                let aUrgent = openPermissions.contains(a.id) || a.status == .needsApproval
+                let bUrgent = openPermissions.contains(b.id) || b.status == .needsApproval
+                if aUrgent != bUrgent { return aUrgent }
+                if a.updatedMs != b.updatedMs { return a.updatedMs > b.updatedMs }
+                return a.id < b.id
+            }
+    }
+}
+
+struct InboxView: View {
+    @Environment(Machines.self) private var machines
+    let open: (String) -> Void
+
+    @State private var cleared = InboxCleared.load()
+
+    private var connectedSessions: [SessionSummary] {
+        machines.all
+            .filter { $0.state == .connected }
+            .flatMap(\.sessions)
+    }
+
+    private var openPermissionIds: Set<String> {
+        var ids = Set<String>()
+        for s in connectedSessions {
+            let tl = machines.connection(for: s.id).timeline(for: s.id)
+            if !tl.openPermissions.isEmpty {
+                ids.insert(s.id)
+            }
+        }
+        return ids
+    }
+
+    private var items: [SessionSummary] {
+        InboxFilter.visible(
+            connectedSessions,
+            openPermissions: openPermissionIds,
+            cleared: cleared
+        )
+    }
+
+    var body: some View {
+        Group {
+            if items.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 16) {
+                        ForEach(items) { session in
+                            let connection = machines.connection(for: session.id)
+                            InboxCard(
+                                session: session,
+                                open: { open(session.id) },
+                                markDone: {
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs)
+                                    }
+                                }
+                            )
+                            .environment(connection)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 18)
+                    .frame(maxWidth: 720)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .background(Theme.canvas)
+        .navigationTitle("Inbox")
+        .onAppear { cleared = InboxCleared.load() }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(Theme.textSecondary.opacity(0.7))
+            Text("Nothing needs you")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+            Text("Open approvals, questions, and answers waiting for a reply appear here.")
+                .font(.subheadline)
+                .foregroundStyle(Theme.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 300)
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// One session's card in the Inbox: header, open permission or latest answer, and
+/// an inline reply box.
+private struct InboxCard: View {
+    @Environment(DaemonConnection.self) private var connection
+    let session: SessionSummary
+    let open: () -> Void
+    let markDone: () -> Void
+
+    @State private var reply = ""
+    @State private var expanded = false
+    @State private var sent = false
+
+    private var timeline: SessionTimeline {
+        connection.timeline(for: session.id)
+    }
+
+    private var openPermission: PermissionItem? {
+        timeline.openPermissions.last
+    }
+
+    private var latestAnswer: String? {
+        for item in timeline.items.reversed() {
+            if case .assistant(_, let text, _) = item { return text }
+        }
+        return nil
+    }
+
+    private var updatedDate: Date {
+        Date(timeIntervalSince1970: Double(session.updatedMs) / 1000)
+    }
+
+    private var canSend: Bool {
+        session.acceptsPrompts
+            && !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func send() {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard session.acceptsPrompts, !trimmed.isEmpty else { return }
+        if connection.sendPrompt(session: session.id, text: trimmed) {
+            reply = ""
+            withAnimation(.snappy(duration: 0.2)) { sent = true }
+        }
+    }
+
+    var body: some View {
+        let permission = openPermission
+        let tint = Theme.color(for: session.agent)
+
+        VStack(alignment: .leading, spacing: 14) {
+            header(tint: tint)
+
+            if let p = permission {
+                Group {
+                    if p.isQuestion {
+                        QuestionCard(item: p, sessionId: session.id, pinned: true)
+                    } else if p.isTerminalWait {
+                        TerminalWaitingCard(item: p, sessionId: session.id, agent: session.agent)
+                    } else {
+                        PermissionCard(
+                            item: p,
+                            title: displayTitle(p.tool, cwd: session.cwd),
+                            sessionId: session.id,
+                            cwd: session.cwd,
+                            pinned: true
+                        )
+                    }
+                }
+                .id(p.request)
+            } else {
+                answerBody
+            }
+
+            if session.acceptsPrompts {
+                replyBar
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(permission != nil ? Theme.attention.opacity(0.45) : Theme.hairline, lineWidth: 1)
+        )
+        .onChange(of: session.updatedMs) { _, _ in
+            if sent { sent = false }
+        }
+    }
+
+    private func header(tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(tint)
+                .frame(width: 8, height: 8)
+            Text(CommandView.label(session))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+            Text(updatedDate, format: .relative(presentation: .named))
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button(action: markDone) {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.bubble, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Done")
+            .help("Hide until this session updates")
+
+            Button("Open", action: open)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private var answerBody: some View {
+        if let text = latestAnswer, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let needsMore = text.count > 320 || text.components(separatedBy: .newlines).count > 7
+            VStack(alignment: .leading, spacing: 8) {
+                ReplyText(raw: text, selectable: true)
+                    .lineLimit(expanded ? nil : 8)
+                    .frame(maxHeight: expanded ? nil : 210, alignment: .top)
+                    .clipped()
+                if needsMore {
+                    Button(expanded ? "Less" : "More") {
+                        withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .buttonStyle(.plain)
+                }
+            }
+        } else {
+            let fallback = session.activity?.trimmingCharacters(in: .whitespacesAndNewlines)
+            Text((fallback?.isEmpty == false ? fallback! : "Waiting for you"))
+                .font(.callout)
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    private var replyBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if sent {
+                Label("Sent", systemImage: "checkmark.circle.fill")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.live)
+                    .transition(.opacity)
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Reply to \(session.agent.displayName)…", text: $reply, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1...5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .onChange(of: reply) { _, new in
+                        if !new.isEmpty, sent { sent = false }
+                    }
+                    #if targetEnvironment(macCatalyst)
+                    .onChange(of: reply) { old, new in
+                        guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
+                        reply = old
+                        send()
+                    }
+                    #endif
+                Button(action: send) {
+                    Image(systemName: "arrow.up")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(canSend ? Theme.onSolid : Theme.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .background(canSend ? Theme.solid : Theme.bubble, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel("Send reply")
+            }
+        }
+    }
+}

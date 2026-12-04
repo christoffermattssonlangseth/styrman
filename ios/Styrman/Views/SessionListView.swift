@@ -31,6 +31,7 @@ struct SessionListView: View {
     @State private var showAbout = false
     @State private var showNewSession = false
     @State private var showUsage = false
+    @State private var showInbox = false
     @State private var showPipeline = false
     #if targetEnvironment(macCatalyst)
     @State private var sidebarNavigation = SidebarNavigation()
@@ -139,6 +140,14 @@ struct SessionListView: View {
                 .toolbar { toolbar }
                 #endif
                 .sheet(isPresented: $showUsage) { UsageView() }
+                .sheet(isPresented: $showInbox) {
+                    NavigationStack {
+                        InboxView(open: { id in showInbox = false; show(id) })
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) { Button("Close") { showInbox = false } }
+                            }
+                    }
+                }
                 .sheet(isPresented: $showPipeline) { PipelineView() }
                 .sheet(isPresented: $showSettings) { SettingsView() }
                 .sheet(isPresented: $showAbout) { AboutView() }
@@ -252,10 +261,34 @@ struct SessionListView: View {
         .animation(.snappy, value: machines.all.map(\.troubled))
     }
 
+    /// Agents waiting for you, as the Inbox lists them.
+    private var inboxCount: Int {
+        InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
+                            cleared: InboxCleared.load()).count
+    }
+
+    private var inboxIcon: some View {
+        Image(systemName: inboxCount == 0 ? "tray" : "tray.full")
+            .overlay(alignment: .topTrailing) {
+                if inboxCount > 0 {
+                    Text("\(inboxCount)")
+                        .font(.system(size: 9, weight: .bold)).monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Theme.attention, in: Capsule())
+                        .offset(x: 8, y: -6)
+                }
+            }
+    }
+
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             Button { showAbout = true } label: { WheelMark(size: 26) }
                 .accessibilityLabel("About Styrman")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { showInbox = true } label: { inboxIcon }
+                .accessibilityLabel(inboxCount == 0 ? "Inbox" : "Inbox, \(inboxCount) waiting")
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button { commandMode = true } label: { Image(systemName: "sparkles") }
@@ -304,6 +337,8 @@ struct SessionListView: View {
             Button { showNewSession = true } label: { Label("New session", systemImage: "plus") }
                 .disabled(!machines.all.contains { $0.state == .connected })
             Spacer()
+            Button { showInbox = true } label: { inboxIcon }
+                .help("Inbox: everything waiting for you")
             Button { commandMode = true } label: { Label("Command", systemImage: "sparkles") }
                 .labelStyle(.iconOnly)
                 .help("Command: all agents in one feed")
@@ -355,6 +390,7 @@ struct SessionListView: View {
         guard let id else { return }
         showSettings = false
         showUsage = false
+        showInbox = false
         showNewSession = false
         path = [id]
         machines.requestedSession = nil
