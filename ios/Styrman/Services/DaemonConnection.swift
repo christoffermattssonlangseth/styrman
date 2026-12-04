@@ -59,6 +59,8 @@ final class DaemonConnection {
     private(set) var host: String = ""
     /// Notes from the Mac (e.g. an agent version Styrman hasn't been checked with).
     private(set) var usageSupported = false
+    /// This Mac's Styrman knows ideas (one that predates them refuses the messages).
+    private(set) var ideasSupported = true
     private(set) var usage: [UsageProvider]?
     private(set) var warnings: [String] = []
     /// Last error the daemon reported for something this phone asked (shown briefly).
@@ -412,6 +414,7 @@ final class DaemonConnection {
             registerPush()
             sendNotificationSettings()
             for (kind, token) in activityTokens { send(.registerActivityToken(kind: kind, token: token ?? nil)) }
+            ideasSupported = true
             send(.getIdeas)
         case .sessions(let list):
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
@@ -540,6 +543,11 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            // A Mac whose Styrman predates ideas: keep them on the phone, no alert.
+            if Self.ideaMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
+                ideasSupported = false
+                break
+            }
             // A refused message says so on its own bubble, with Retry.
             if let id, timelines.values.contains(where: { $0.markFailed(id: id, message) }) { break }
             lastError = message
@@ -557,7 +565,11 @@ final class DaemonConnection {
     // MARK: Rules & Pipeline
 
     /// Ideas to or from this Mac (IdeasStore keeps them).
-    func sendIdeas(_ msg: ClientMsg) { send(msg) }
+    func sendIdeas(_ msg: ClientMsg) {
+        if ideasSupported { send(msg) }
+    }
+
+    private static let ideaMessages = ["get_ideas", "save_idea", "delete_idea"]
 
     func getRules() {
         guard state == .connected else { return }
