@@ -118,6 +118,7 @@ pub fn exec(agent: AgentKind, args: Vec<OsString>) -> Result<std::convert::Infal
     let detector: Option<crate::pty::PromptDetector> = match agent {
         AgentKind::Antigravity => Some(crate::pty::detect_agy_prompt),
         AgentKind::Codex => Some(crate::pty::detect_codex_prompt),
+        AgentKind::Claude => Some(crate::pty::detect_claude_prompt),
         _ => None,
     };
     let wrappable = matches!(

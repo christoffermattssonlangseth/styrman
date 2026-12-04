@@ -26,10 +26,12 @@ struct TerminalWaitingCard: View {
                     .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
             }
             if item.isOpen {
-                Text(screen)
+                // The bottom of the screen, where the question is; short, so the
+                // message box below keeps its room with the keyboard up.
+                Text(screen.split(separator: "\n", omittingEmptySubsequences: true).suffix(6).joined(separator: "\n"))
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(12)
+                    .lineLimit(6)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                     .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: 10))

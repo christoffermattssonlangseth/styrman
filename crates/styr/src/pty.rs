@@ -1360,6 +1360,70 @@ pub fn detect_agy_prompt(screen: &str) -> Option<TerminalPrompt> {
     })
 }
 
+/// Claude's "trust this folder?" question, the one menu of Claude's that comes before
+/// any hook can ask the phone (its other questions do come through hooks):
+/// ` Accessing workspace:` / the folder / `❯ No, exit` / `  Yes, I trust this folder` /
+/// `Enter to confirm · Esc to cancel`, or the older `Do you trust the files in this
+/// folder?` / `❯ 1. Yes, proceed` / `  2. No, exit`.
+pub fn detect_claude_prompt(screen: &str) -> Option<TerminalPrompt> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let footer = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let foot = lines[footer].to_lowercase();
+    if !foot.contains("enter to confirm") {
+        return None;
+    }
+    let mut end = footer;
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let mut first = end;
+    while first > 0 && !lines[first - 1].trim().is_empty() {
+        first -= 1;
+    }
+    let mut options = Vec::new();
+    let mut selected = None;
+    for l in &lines[first..end] {
+        let mut t = l.trim();
+        if let Some(rest) = t.strip_prefix('❯').or_else(|| t.strip_prefix('>')) {
+            selected = Some(options.len());
+            t = rest.trim();
+        }
+        // "1. Yes, proceed" → "Yes, proceed"
+        if let Some((n, rest)) = t.split_once(". ")
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+        {
+            t = rest.trim();
+        }
+        options.push(t.to_owned());
+    }
+    let selected = selected?;
+    let above = &lines[first.saturating_sub(20)..first];
+    let about_trust = options.iter().any(|o| o.to_lowercase().contains("trust"))
+        || above
+            .iter()
+            .any(|l| l.to_lowercase().contains("do you trust"));
+    if options.len() < 2 || !about_trust {
+        return None;
+    }
+    let folder = above
+        .iter()
+        .position(|l| l.contains("Accessing workspace:"))
+        .and_then(|i| {
+            above[i + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+        });
+    Some(TerminalPrompt {
+        title: "Do you trust this folder?".into(),
+        detail: folder.unwrap_or_default().to_owned(),
+        options,
+        selected,
+        keys: Vec::new(),
+    })
+}
+
 /// Live footer at the bottom of an agy menu (case-insensitive):
 /// `↑/↓ Navigate · tab Amend · …`, `↑/↓ Navigate · enter Confirm`,
 /// `↑/↓ navigate · 1-3 select · enter confirm · esc dismiss`,
@@ -3674,6 +3738,23 @@ mod tests {
                 .is_none(),
             "gone"
         );
+    }
+
+    #[test]
+    fn claude_trust_folder_screen_is_a_menu() {
+        let s = "────────────────────────────────────────\n Accessing workspace:\n\n /Users/me/styr-trust-test\n\n Quick safety check: Is this a project you created or one you trust? (Like your\n own code, a well-known open source project, or work from your team).\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n";
+        let p = detect_claude_prompt(s).expect("the trust question is a menu");
+        assert_eq!(p.title, "Do you trust this folder?");
+        assert_eq!(p.detail, "/Users/me/styr-trust-test");
+        assert_eq!(p.options, ["No, exit", "Yes, I trust this folder"]);
+        assert_eq!(p.selected, 0);
+        let old = " Do you trust the files in this folder?\n\n /Users/me/x\n\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to exit\n";
+        let p = detect_claude_prompt(old).expect("the older wording too");
+        assert_eq!(p.options, ["Yes, proceed", "No, exit"]);
+        // Claude's own questions (asked through its hooks) are not this menu.
+        let q = " Which new tests should I add?\n\n ❯ 1. Unit\n   2. Both\n\n Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+        assert!(detect_claude_prompt(q).is_none());
+        assert!(detect_claude_prompt("❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n").is_none());
     }
 
     #[test]
