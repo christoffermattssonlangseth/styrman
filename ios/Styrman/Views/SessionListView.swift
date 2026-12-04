@@ -295,12 +295,20 @@ struct SessionListView: View {
             Button { showAbout = true } label: { Label("About Styrman", systemImage: "info.circle") }
                 .labelStyle(.iconOnly)
         }
-        // The menu bar's New Session (⌘N) and Session 1…9 (⌘1…⌘9, the sessions as
-        // the list shows them, top to bottom).
+        // The menu bar's New Session (⌘N), Session 1…9 (⌘1…⌘9, the sessions as the
+        // list shows them, top to bottom) and Previous/Next Session (⌘↑/⌘↓).
         .onChange(of: machines.macCommand?.id) { _, _ in
             switch machines.macCommand?.command {
             case .newSession: showNewSession = true
             case .open(let n): if let id = shownOrder.dropFirst(n - 1).first { path = [id] }
+            case .step(let by):
+                let ids = shownOrder
+                guard !ids.isEmpty else { break }
+                // From the open session to its neighbour, stopping at the ends; with
+                // none open, the first (down) or the last (up).
+                let next = path.first.flatMap { ids.firstIndex(of: $0) }
+                    .map { min(max($0 + by, 0), ids.count - 1) } ?? (by > 0 ? 0 : ids.count - 1)
+                if path.first != ids[next] { path = [ids[next]] }
             default: break
             }
         }

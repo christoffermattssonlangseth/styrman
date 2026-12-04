@@ -69,6 +69,13 @@ struct StyrmanApp: App {
                     .keyboardShortcut("r")
                     .disabled(!machines.paired)
                 Divider()
+                Button("Previous Session") { machines.perform(.step(-1)) }
+                    .keyboardShortcut(.upArrow)
+                    .disabled(!machines.paired)
+                Button("Next Session") { machines.perform(.step(1)) }
+                    .keyboardShortcut(.downArrow)
+                    .disabled(!machines.paired)
+                Divider()
                 ForEach(1...9, id: \.self) { n in
                     Button("Session \(n)") { machines.perform(.open(n)) }
                         .keyboardShortcut(KeyEquivalent(Character("\(n)")))

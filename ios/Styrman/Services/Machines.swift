@@ -24,6 +24,8 @@ final class Machines {
     enum MacCommand: Equatable, Sendable {
         case newSession
         case open(Int)
+        /// The session above (-1) or below (+1) the open one in the list.
+        case step(Int)
         case refresh
     }
     var macCommand: (id: Int, command: MacCommand)?
