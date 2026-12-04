@@ -351,9 +351,11 @@ impl LineState {
 }
 
 /// How a phone prompt is typed: bracketed paste for multi-line text (so newlines
-/// don't submit early), then Enter.
-pub fn keystrokes(text: &str) -> (Vec<u8>, Vec<u8>) {
-    let body = if text.contains('\n') {
+/// don't submit early), then Enter. Codex gets every prompt as a paste: it takes a
+/// fast run of typed keys for a paste of its own, and an Enter in one for a new
+/// line, so a typed prompt stayed in its box unsent (and the next one joined it).
+pub fn keystrokes(text: &str, codex: bool) -> (Vec<u8>, Vec<u8>) {
+    let body = if codex || text.contains('\n') {
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
         text.as_bytes().to_vec()
@@ -2590,7 +2592,7 @@ impl<W: Write> Ctx<W> {
         if last == AgyTook::InBox {
             let mut w = lock(&self.w);
             if self.menu(&self.contents()).is_none() && !lock(&self.line).dirty() {
-                Self::write(&mut w, &keystrokes(text).1);
+                Self::write(&mut w, &keystrokes(text, self.codex).1);
             }
         }
         last
@@ -2637,7 +2639,7 @@ impl<W: Write> Ctx<W> {
                 let waited = since.elapsed();
                 if !typing && !menu_open && (ready || waited > CODEX_READY_WAIT) {
                     let box_before = agy_box(&contents);
-                    let (body, enter) = keystrokes(text);
+                    let (body, enter) = keystrokes(text, self.codex);
                     Self::write(&mut w, &body);
                     std::thread::sleep(Duration::from_millis(150));
                     // A menu that opened just now would take the Enter as its answer.
@@ -3413,9 +3415,17 @@ mod tests {
 
     #[test]
     fn multi_line_prompts_are_pasted() {
-        assert_eq!(keystrokes("hi"), (b"hi".to_vec(), b"\r".to_vec()));
-        let (body, _) = keystrokes("a\nb");
+        assert_eq!(keystrokes("hi", false), (b"hi".to_vec(), b"\r".to_vec()));
+        let (body, _) = keystrokes("a\nb", false);
         assert_eq!(body, b"\x1b[200~a\nb\x1b[201~".to_vec());
+    }
+
+    #[test]
+    fn codex_prompts_are_always_pasted() {
+        assert_eq!(
+            keystrokes("hi", true),
+            (b"\x1b[200~hi\x1b[201~".to_vec(), b"\r".to_vec())
+        );
     }
 
     /// Rendered by agy 1.5.17 (captured through a pseudo-terminal).
@@ -4210,8 +4220,14 @@ mod wrapper_tests {
         assert!(c.select_option(0));
         assert_eq!(written(&c), b"\r");
         redraw(&c.screen, CODEX_IDLE);
-        wait_for("both prompts", || written(&c).ends_with(b"second\r"));
-        assert_eq!(written(&c), b"\rfirst\rsecond\r", "in order");
+        wait_for("both prompts", || {
+            written(&c).ends_with(b"second\x1b[201~\r")
+        });
+        assert_eq!(
+            written(&c),
+            b"\r\x1b[200~first\x1b[201~\r\x1b[200~second\x1b[201~\r",
+            "in order"
+        );
         c.done.store(true, Ordering::Relaxed);
         typer.join().unwrap();
     }
@@ -4238,7 +4254,7 @@ mod wrapper_tests {
         // terminal is free with the prompt in it, the Enter is there too.
         wait_for("the prompt", || !written(&c).is_empty());
         lock(&c.w).extend_from_slice(b"x");
-        assert_eq!(written(&c), b"from the phone\rx");
+        assert_eq!(written(&c), b"\x1b[200~from the phone\x1b[201~\rx");
         typer.join().unwrap();
     }
 
