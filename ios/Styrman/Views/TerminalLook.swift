@@ -212,3 +212,10 @@ struct TerminalToolRow: View {
         }
     }
 }
+
+/// The text-first conversation: your messages and the agents' answers large, the work
+/// between them folded into one line (see TextFirst.swift).
+enum TextFirst {
+    static let key = "textFirst"
+    static let defaultOn = true
+}

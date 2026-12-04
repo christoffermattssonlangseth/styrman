@@ -13,6 +13,7 @@ struct SessionDetailView: View {
     @State private var baseline: String??
     @State private var showReadOnlyHelp = false
     @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     @State private var confirmEnd = false
     @State private var showTerminal = false
@@ -380,16 +381,32 @@ struct SessionDetailView: View {
                 let busy = summary?.status == .working || summary?.status == .needsApproval
                 let latest = busy ? nil : latestReplyId
                 let history = timeline.conversationHistory
-                let rows = history.rows
-                if rows.count > shown {
+                // Text first: your message and the agent's answer, the work between them one line.
+                let textRows = textFirst ? TextRow.rows(history.items, working: busy) : nil
+                let rows: [DisplayRow] = textRows == nil ? history.rows : []
+                let count = textRows?.count ?? rows.count
+                if count > shown {
                     Button("Show earlier") {
                         // A few messages more, and the one you were at stays put.
-                        keepAt = rows.suffix(shown).first?.id
+                        keepAt = textRows?.suffix(shown).first?.id ?? rows.suffix(shown).first?.id
                         shown += Self.earlier
                     }
                         .font(.footnote.weight(.medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
+                }
+                if let textRows {
+                    let lastWork = textRows.last { if case .work = $0 { true } else { false } }?.id
+                    ForEach(textRows.suffix(shown)) { row in
+                        switch row {
+                        case .item(let item):
+                            TimelineRow(item: item, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
+                                        latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
+                        case .work(let id, let items):
+                            WorkLine(items: items, cwd: summary?.cwd,
+                                     running: summary?.status == .working && id == lastWork).id(id)
+                        }
+                    }
                 }
                 ForEach(rows.suffix(shown)) { row in
                     switch row {

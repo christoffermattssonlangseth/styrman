@@ -5,6 +5,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showRules = false
     @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     #if !targetEnvironment(macCatalyst)
     @State private var liveActivity = LiveActivities.shared.enabled
@@ -80,6 +81,11 @@ struct SettingsView: View {
                 }
             } footer: {
                 Text("Standing instructions given to every agent Styrman starts or wraps. Rules apply from an agent's next start.")
+            }
+            Section {
+                Toggle("Text first", isOn: $textFirst)
+            } footer: {
+                Text("Your messages and the agents' answers, large. What an agent did in between (files read, edits, commands, its notes along the way) folds into one line under your message: tap it for every step.")
             }
             Section {
                 Toggle("Terminal look", isOn: $terminalLook)

@@ -426,6 +426,8 @@ final class SessionTimeline {
 
     struct ConversationHistory {
         let rows: [DisplayRow]
+        /// The items the rows were made from (the text-first layout groups them by turn).
+        let items: [TimelineItem]
         let exchanges: [PeerExchange]
         let openAsks: Set<String>
     }
@@ -442,8 +444,9 @@ final class SessionTimeline {
         let visible = shownItems
         let exchanges = PeerNote.exchanges(visible)
         let answered = Set(exchanges.map(\.askId))
-        let rows = DisplayRow.rows(Self.merged(visible.filter { !answered.contains($0.id) }))
-        let value = ConversationHistory(rows: rows, exchanges: exchanges, openAsks: PeerNote.openAsks(visible))
+        let items = Self.merged(visible.filter { !answered.contains($0.id) })
+        let rows = DisplayRow.rows(items)
+        let value = ConversationHistory(rows: rows, items: items, exchanges: exchanges, openAsks: PeerNote.openAsks(visible))
         cachedHistory = (revision, revealed, value)
         return value
     }
