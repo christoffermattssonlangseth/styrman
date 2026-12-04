@@ -1,0 +1,653 @@
+// BriefView: one pinned goal in the user's own words, open decisions on top,
+// and one signed row per participating agent (lead + helpers) showing which
+// revision it is working from and its latest answer.
+
+import SwiftUI
+
+/// How a member agent's last-received brief revision compares to the current goal.
+enum BriefRevState: Equatable, Sendable {
+    case none
+    case notSent(current: Int)
+    case behind(sent: Int, current: Int)
+    case workingOnLatest(rev: Int, hasAnswer: Bool)
+    case current(rev: Int)
+
+    var badgeText: String? {
+        switch self {
+        case .none: nil
+        case .notSent: "not sent"
+        case .behind(let sent, _): "rev \(sent)"
+        case .workingOnLatest(let rev, _): "rev \(rev)"
+        case .current(let rev): "rev \(rev)"
+        }
+    }
+
+    /// True when this agent has not been sent the latest revision at all.
+    var isStale: Bool {
+        switch self {
+        case .notSent, .behind: true
+        case .none, .workingOnLatest, .current: false
+        }
+    }
+
+    var note: String? {
+        switch self {
+        case .none, .current:
+            nil
+        case .notSent(let current):
+            "rev \(current) not sent yet"
+        case .behind(let sent, let current):
+            "working from rev \(sent) — rev \(current) not sent yet"
+        case .workingOnLatest(let rev, let hasAnswer):
+            hasAnswer ? "rev \(rev) sent; answer below may predate it" : nil
+        }
+    }
+}
+
+/// Pure helpers for Goal Brief membership, send targets, and revision staleness.
+enum BriefModel {
+    /// Lead session first (when present), followed by its helpers in creation order.
+    static func members(lead: String, in sessions: [SessionSummary]) -> [SessionSummary] {
+        var result: [SessionSummary] = []
+        if let leadSession = sessions.first(where: { $0.id == lead }) {
+            result.append(leadSession)
+        }
+        let helpers = sessions
+            .filter { $0.helperOf == lead && $0.id != lead }
+            .sorted { a, b in
+                if a.createdMs != b.createdMs { return a.createdMs < b.createdMs }
+                return a.id < b.id
+            }
+        result.append(contentsOf: helpers)
+        return result
+    }
+
+    /// Member session ids that can receive the goal text as a user message.
+    static func sendTargets(for members: [SessionSummary]) -> [String] {
+        members.filter(\.acceptsPrompts).map(\.id)
+    }
+
+    /// Revision status for one member relative to `brief`.
+    static func revState(brief: Brief?, member: SessionSummary, hasAnswer: Bool) -> BriefRevState {
+        guard let brief else { return .none }
+        guard let sentRev = brief.sent[member.id] else {
+            return .notSent(current: brief.rev)
+        }
+        if sentRev < brief.rev {
+            return .behind(sent: sentRev, current: brief.rev)
+        }
+        if member.status == .working {
+            return .workingOnLatest(rev: sentRev, hasAnswer: hasAnswer)
+        }
+        return .current(rev: sentRev)
+    }
+
+    static func title(lead: SessionSummary?) -> String {
+        lead?.repoName ?? "Brief"
+    }
+}
+
+struct BriefView: View {
+    @Environment(Machines.self) private var machines
+    let session: String
+    let open: (String) -> Void
+
+    private var connection: DaemonConnection {
+        machines.connection(for: session)
+    }
+
+    private var members: [SessionSummary] {
+        BriefModel.members(lead: session, in: connection.sessions)
+    }
+
+    private var leadSession: SessionSummary? {
+        members.first { $0.id == session }
+    }
+
+    private var brief: Brief? {
+        connection.briefs[session]
+    }
+
+    private var openDecisions: [(member: SessionSummary, permission: PermissionItem)] {
+        members.flatMap { member in
+            connection.timeline(for: member.id).openPermissions.map { (member, $0) }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if !openDecisions.isEmpty {
+                    decisionsSection
+                }
+
+                BriefGoalCard(
+                    session: session,
+                    brief: brief,
+                    members: members
+                )
+                .environment(connection)
+
+                if members.isEmpty {
+                    emptyMembers
+                } else {
+                    membersSection
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 18)
+            .frame(maxWidth: 740)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Theme.canvas)
+        .navigationTitle(BriefModel.title(lead: leadSession))
+    }
+
+    private var decisionsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Needs you")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.attention)
+                .textCase(.uppercase)
+                .padding(.horizontal, 4)
+
+            ForEach(openDecisions, id: \.permission.request) { entry in
+                BriefDecisionCard(
+                    member: entry.member,
+                    isHelper: entry.member.id != session,
+                    permission: entry.permission,
+                    open: { open(entry.member.id) }
+                )
+                .environment(connection)
+            }
+        }
+    }
+
+    private var membersSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Agents")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .textCase(.uppercase)
+                .padding(.horizontal, 4)
+
+            ForEach(members) { member in
+                BriefMemberRow(
+                    member: member,
+                    brief: brief,
+                    isHelper: member.id != session,
+                    open: { open(member.id) }
+                )
+                .environment(connection)
+            }
+        }
+    }
+
+    private var emptyMembers: some View {
+        Text("This session is no longer available.")
+            .font(.callout)
+            .foregroundStyle(Theme.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.vertical, 24)
+    }
+}
+
+/// Open approval or question from one member agent, pinned at the top of the Brief.
+private struct BriefDecisionCard: View {
+    @Environment(DaemonConnection.self) private var connection
+    let member: SessionSummary
+    let isHelper: Bool
+    let permission: PermissionItem
+    let open: () -> Void
+
+    var body: some View {
+        let tint = Theme.color(for: member.agent)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 8, height: 8)
+                Text(memberLabel(member))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                if isHelper {
+                    HelperTag()
+                }
+                Spacer(minLength: 8)
+                Button("Open chat", action: open)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+
+            Group {
+                if permission.isQuestion {
+                    QuestionCard(item: permission, sessionId: member.id, pinned: true)
+                } else if permission.isTerminalWait {
+                    TerminalWaitingCard(item: permission, sessionId: member.id, agent: member.agent)
+                } else {
+                    PermissionCard(
+                        item: permission,
+                        title: displayTitle(permission.tool, cwd: member.cwd),
+                        sessionId: member.id,
+                        cwd: member.cwd,
+                        pinned: true
+                    )
+                }
+            }
+            .id(permission.request)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Theme.attention.opacity(0.45), lineWidth: 1)
+        )
+    }
+}
+
+/// The pinned goal card: displays the user's goal text and revision metadata,
+/// or a multi-line editor to write/amend it.
+private struct BriefGoalCard: View {
+    @Environment(DaemonConnection.self) private var connection
+    let session: String
+    let brief: Brief?
+    let members: [SessionSummary]
+
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+
+    private var sendTargets: [SessionSummary] {
+        members.filter(\.acceptsPrompts)
+    }
+
+    private var canSave: Bool {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, connection.state == .connected, connection.briefsSupported else {
+            return false
+        }
+        if let brief, trimmed == brief.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return false
+        }
+        return true
+    }
+
+    private var sendHint: String {
+        if !connection.briefsSupported {
+            return "Update Styrman on this Mac to save briefs."
+        }
+        if connection.state != .connected {
+            return "Reconnect to your Mac to save."
+        }
+        let names = sendTargets.map(\.agent.displayName)
+        if names.isEmpty {
+            return brief == nil ? "Saves as rev 1" : "Saves as rev \((brief?.rev ?? 0) + 1)"
+        }
+        return "Sends to " + names.joined(separator: ", ")
+    }
+
+    private func beginEdit() {
+        draft = brief?.text ?? ""
+        editing = true
+        focused = true
+    }
+
+    private func cancelEdit() {
+        draft = brief?.text ?? ""
+        editing = false
+        focused = false
+    }
+
+    private func save() {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let targetIds = BriefModel.sendTargets(for: members)
+        if connection.setBrief(session: session, text: trimmed, sendTo: targetIds) {
+            editing = false
+            focused = false
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let brief, !editing {
+                displayBody(brief)
+            } else {
+                editorBody
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 1)
+        )
+    }
+
+    private func displayBody(_ brief: Brief) -> some View {
+        let updatedDate = Date(timeIntervalSince1970: Double(brief.updatedMs) / 1000)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Goal")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .textCase(.uppercase)
+                Text("rev \(brief.rev) · edited \(updatedDate, format: .relative(presentation: .named))")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("Edit", action: beginEdit)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(connection.state != .connected || !connection.briefsSupported)
+            }
+
+            Text(brief.text)
+                .font(.title3)
+                .foregroundStyle(Theme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+    }
+
+    private var editorBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(brief == nil ? "What's the goal?" : "Edit goal")
+                    .font(.headline)
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 8)
+                if let brief {
+                    Text("rev \(brief.rev) → \(brief.rev + 1)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+
+            TextField("Write the goal in your own words…", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(3...10)
+                .focused($focused)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            HStack(spacing: 10) {
+                Text(sendHint)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(2)
+                Spacer(minLength: 8)
+                if brief != nil {
+                    Button("Cancel", action: cancelEdit)
+                        .font(.subheadline)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                Button("Save", action: save)
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.solid)
+                    .foregroundStyle(Theme.onSolid)
+                    .controlSize(.small)
+                    .disabled(!canSave)
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+        }
+    }
+}
+
+/// One signed row for a participating agent: identity, status, rev badge,
+/// staleness flag, activity/latest answer, inline reply box, and Open chat.
+private struct BriefMemberRow: View {
+    @Environment(DaemonConnection.self) private var connection
+    let member: SessionSummary
+    let brief: Brief?
+    let isHelper: Bool
+    let open: () -> Void
+
+    @State private var reply = ""
+    @State private var expanded = false
+    @State private var sent = false
+
+    private var timeline: SessionTimeline {
+        connection.timeline(for: member.id)
+    }
+
+    private var latestAnswer: String? {
+        for item in timeline.items.reversed() {
+            if case .assistant(_, let text, _) = item {
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return text
+                }
+            }
+        }
+        return nil
+    }
+
+    private var revState: BriefRevState {
+        BriefModel.revState(brief: brief, member: member, hasAnswer: latestAnswer != nil)
+    }
+
+    private var canSend: Bool {
+        member.acceptsPrompts
+            && !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func send() {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard member.acceptsPrompts, !trimmed.isEmpty else { return }
+        if connection.sendPrompt(session: member.id, text: trimmed) {
+            reply = ""
+            withAnimation(.snappy(duration: 0.2)) { sent = true }
+        }
+    }
+
+    var body: some View {
+        let tint = Theme.color(for: member.agent)
+        let state = revState
+
+        VStack(alignment: .leading, spacing: 12) {
+            header(tint: tint, state: state)
+
+            if let note = state.note {
+                staleBanner(note: note, isStale: state.isStale)
+            }
+
+            if member.status == .working {
+                workingLine(tint: tint)
+            }
+
+            answerBody
+
+            if member.acceptsPrompts {
+                replyBar
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(state.isStale ? Theme.attention.opacity(0.35) : Theme.hairline, lineWidth: 1)
+        )
+        .onChange(of: member.updatedMs) { _, _ in
+            if sent { sent = false }
+        }
+    }
+
+    private func header(tint: Color, state: BriefRevState) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(tint)
+                .frame(width: 9, height: 9)
+
+            Text(memberLabel(member))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+
+            if isHelper {
+                HelperTag()
+            }
+
+            statusView(tint: tint)
+
+            Spacer(minLength: 6)
+
+            if let badge = state.badgeText {
+                Text(badge)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(state.isStale ? Theme.attention : Theme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        state.isStale ? Theme.attention.opacity(0.14) : Theme.bubble,
+                        in: Capsule()
+                    )
+                    .lineLimit(1)
+            }
+
+            Button("Open chat", action: open)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private func statusView(tint: Color) -> some View {
+        if member.status == .working {
+            HStack(spacing: 3) {
+                WorkingDots(color: tint)
+                Text(Theme.label(for: .working))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        } else {
+            Text(Theme.label(for: member.status))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.color(for: member.status))
+                .lineLimit(1)
+        }
+    }
+
+    private func staleBanner(note: String, isStale: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: isStale ? "exclamationmark.circle" : "clock")
+                .font(.caption.weight(.semibold))
+            Text(note)
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(Theme.attention)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func workingLine(tint: Color) -> some View {
+        let activity = member.activity?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let line = (activity?.isEmpty == false) ? activity! : "Working…"
+        return HStack(spacing: 6) {
+            WorkingDots(color: tint)
+            Text(line)
+                .font(.footnote)
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var answerBody: some View {
+        if let text = latestAnswer {
+            let needsMore = text.count > 320 || text.components(separatedBy: .newlines).count > 7
+            VStack(alignment: .leading, spacing: 8) {
+                ReplyText(raw: text, selectable: true)
+                    .lineLimit(expanded ? nil : 8)
+                    .frame(maxHeight: expanded ? nil : 210, alignment: .top)
+                    .clipped()
+                if needsMore {
+                    Button(expanded ? "Less" : "More") {
+                        withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .buttonStyle(.plain)
+                }
+            }
+        } else if member.status != .working {
+            Text("No answer yet")
+                .font(.callout)
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    private var replyBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if sent {
+                Label("Sent", systemImage: "checkmark.circle.fill")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.live)
+                    .transition(.opacity)
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Reply to \(member.agent.displayName)…", text: $reply, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1...5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .onChange(of: reply) { _, new in
+                        if !new.isEmpty, sent { sent = false }
+                    }
+                    #if targetEnvironment(macCatalyst)
+                    .onChange(of: reply) { old, new in
+                        guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
+                        reply = old
+                        send()
+                    }
+                    #endif
+                Button(action: send) {
+                    Image(systemName: "arrow.up")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(canSend ? Theme.onSolid : Theme.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .background(canSend ? Theme.solid : Theme.bubble, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel("Send reply")
+            }
+        }
+    }
+}
+
+private struct HelperTag: View {
+    var body: some View {
+        Text("helper")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(Theme.textSecondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Theme.bubble, in: Capsule())
+    }
+}
+
+private func memberLabel(_ session: SessionSummary) -> String {
+    if let name = session.name, !name.isEmpty {
+        return "\(session.agent.displayName) · \(name)"
+    }
+    return session.agent.displayName
+}

@@ -8,7 +8,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -220,6 +220,22 @@ impl Store {
             tx.commit()?;
         }
 
+        if version < 6 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE briefs (
+                    session TEXT PRIMARY KEY NOT NULL, text TEXT NOT NULL,
+                    rev INTEGER NOT NULL, updated_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE brief_sent (
+                    session TEXT NOT NULL, member TEXT NOT NULL, rev INTEGER NOT NULL,
+                    PRIMARY KEY (session, member)
+                 );",
+            )?;
+            tx.pragma_update(None, "user_version", 6)?;
+            tx.commit()?;
+        }
+
         Ok(Self { conn })
     }
 
@@ -255,6 +271,86 @@ impl Store {
              WHERE ideas.folder != excluded.folder OR ideas.text != excluded.text OR ideas.created_ms != excluded.created_ms",
             params![idea.id, idea.folder, idea.text, idea.created_ms],
         )? != 0)
+    }
+
+    pub fn briefs(&self) -> Result<Vec<styr_core::phone::Brief>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT session, text, rev, updated_ms FROM briefs ORDER BY session")?;
+        let mut briefs: Vec<styr_core::phone::Brief> = stmt
+            .query_map([], |row| {
+                Ok(styr_core::phone::Brief {
+                    session: SessionId::new(row.get::<_, String>(0)?),
+                    text: row.get(1)?,
+                    rev: row.get(2)?,
+                    updated_ms: row.get(3)?,
+                    sent: Default::default(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT session, member, rev FROM brief_sent")?;
+        let sent = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (session, member, rev) in sent {
+            if let Some(b) = briefs.iter_mut().find(|b| b.session.as_str() == session) {
+                b.sent.insert(SessionId::new(member), rev);
+            }
+        }
+        Ok(briefs)
+    }
+
+    /// Stores `text` as the next revision of `session`'s brief; returns that revision
+    /// (the same one if the text didn't change).
+    pub fn set_brief(&mut self, session: &SessionId, text: &str, now: i64) -> Result<u32> {
+        let text = text.trim();
+        anyhow::ensure!(!text.is_empty(), "the goal is empty");
+        anyhow::ensure!(
+            text.chars().count() <= 8000,
+            "the goal is too long (maximum 8000 characters)"
+        );
+        let current: Option<(String, u32)> = self
+            .conn
+            .query_row(
+                "SELECT text, rev FROM briefs WHERE session = ?1",
+                [session.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((old, rev)) = &current
+            && old == text
+        {
+            return Ok(*rev);
+        }
+        let rev = current.map_or(1, |(_, rev)| rev + 1);
+        self.conn.execute(
+            "INSERT INTO briefs(session, text, rev, updated_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session) DO UPDATE SET text=excluded.text, rev=excluded.rev, updated_ms=excluded.updated_ms",
+            params![session.as_str(), text, rev, now],
+        )?;
+        Ok(rev)
+    }
+
+    pub fn mark_brief_sent(
+        &mut self,
+        session: &SessionId,
+        member: &SessionId,
+        rev: u32,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO brief_sent(session, member, rev) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session, member) DO UPDATE SET rev=excluded.rev",
+            params![session.as_str(), member.as_str(), rev],
+        )?;
+        Ok(())
     }
 
     pub fn delete_idea(&mut self, id: &str) -> Result<bool> {

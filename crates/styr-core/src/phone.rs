@@ -48,6 +48,20 @@ pub struct Idea {
     pub created_ms: i64,
 }
 
+/// The goal of a piece of work, in the user's words: kept per lead session, with a
+/// revision, and the revision each agent of the work was last sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Brief {
+    /// The lead session (its helpers belong to the same work).
+    pub session: SessionId,
+    pub text: String,
+    pub rev: u32,
+    pub updated_ms: i64,
+    /// Session → the revision last sent to it.
+    #[serde(default)]
+    pub sent: std::collections::BTreeMap<SessionId, u32>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
@@ -91,6 +105,14 @@ pub enum ClientMsg {
     },
     DeleteIdea {
         id: String,
+    },
+    GetBriefs,
+    /// A new revision of the goal of the work `session` leads, sent to `send_to`.
+    SetBrief {
+        session: SessionId,
+        text: String,
+        #[serde(default)]
+        send_to: Vec<SessionId>,
     },
     ListTasks,
     AddTask {
@@ -298,6 +320,9 @@ pub enum ServerMsg {
     },
     Ideas {
         ideas: Vec<Idea>,
+    },
+    Briefs {
+        briefs: Vec<Brief>,
     },
     Tasks {
         tasks: Vec<Task>,

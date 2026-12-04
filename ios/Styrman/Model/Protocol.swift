@@ -468,13 +468,15 @@ enum ServerMsg: Decodable, Sendable {
     case tasks([PipelineTask], paused: Bool)
     /// The ideas kept on this machine, per folder.
     case ideas([RemoteIdea])
+    /// The goal briefs kept on this machine.
+    case briefs([Brief])
     case unknown(type: String)
 
     private enum K: String, CodingKey {
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case rules, tasks, paused, ideas
+        case rules, tasks, paused, ideas, briefs
         case data, full, rows
     }
 
@@ -535,6 +537,7 @@ enum ServerMsg: Decodable, Sendable {
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
+        case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
         case "tasks": self = .tasks(try c.decode(Lossy<PipelineTask>.self, forKey: .tasks).values,
                                     paused: (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? true)
         default: self = .unknown(type: type)
@@ -575,6 +578,9 @@ enum ClientMsg: Encodable, Sendable {
     case getIdeas
     case saveIdea(RemoteIdea)
     case deleteIdea(id: String)
+    case getBriefs
+    /// Sets the goal of the work `session` leads (a new revision) and sends it to `sendTo`.
+    case setBrief(session: String, text: String, sendTo: [String])
     case listTasks
     case addTask(folder: String, text: String)
     case updateTask(id: String, text: String? = nil, position: Int? = nil)
@@ -591,7 +597,7 @@ enum ClientMsg: Encodable, Sendable {
 
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
-        case scope, folder, position, paused, idea
+        case scope, folder, position, paused, idea, sendTo = "send_to"
         case data, cols, rows
     }
 
@@ -697,6 +703,13 @@ enum ClientMsg: Encodable, Sendable {
         case .deleteIdea(let id):
             try c.encode("delete_idea", forKey: .type)
             try c.encode(id, forKey: .id)
+        case .getBriefs:
+            try c.encode("get_briefs", forKey: .type)
+        case .setBrief(let session, let text, let sendTo):
+            try c.encode("set_brief", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(text, forKey: .text)
+            try c.encode(sendTo, forKey: .sendTo)
         case .setRule(let scope, let text):
             try c.encode("set_rule", forKey: .type)
             try c.encode(scope, forKey: .scope)
@@ -741,6 +754,25 @@ struct RemoteIdea: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, folder, text
         case createdMs = "created_ms"
+    }
+}
+
+/// The goal of a piece of work, kept on the Mac: the lead session's goal in the
+/// user's words, its revision, and the revision each agent was last sent.
+struct Brief: Codable, Hashable, Sendable, Identifiable {
+    /// The lead session (its helpers are part of the same work).
+    let session: String
+    let text: String
+    let rev: Int
+    let updatedMs: Int64
+    /// Session id → the revision last sent to it.
+    let sent: [String: Int]
+
+    var id: String { session }
+
+    enum CodingKeys: String, CodingKey {
+        case session, text, rev, sent
+        case updatedMs = "updated_ms"
     }
 }
 

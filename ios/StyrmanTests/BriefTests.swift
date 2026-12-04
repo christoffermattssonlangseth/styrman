@@ -1,0 +1,89 @@
+import Foundation
+import Testing
+@testable import Styrman
+
+@Suite struct BriefTests {
+    private func session(
+        _ id: String,
+        agent: String = "claude",
+        status: String = "waiting",
+        helperOf: String? = nil,
+        acceptsPrompts: Bool = true,
+        createdMs: Int64 = 1_000,
+        cwd: String? = "/tmp/styrman"
+    ) throws -> SessionSummary {
+        let helperField = helperOf.map { #","helper_of":"\#($0)""# } ?? ""
+        let cwdField = cwd.map { #","cwd":"\#($0)""# } ?? ""
+        let json = #"{"id":"\#(id)","agent":"\#(agent)","native_id":"n-\#(id)","title":"\#(id)","shared":true,"status":"\#(status)","created_ms":\#(createdMs),"updated_ms":\#(createdMs),"last_seq":1,"accepts_prompts":\#(acceptsPrompts)\#(helperField)\#(cwdField)}"#
+        return try JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+    }
+
+    @Test func membersPlacesLeadFirstThenHelpersByCreationTime() throws {
+        let h2 = try session("h2", agent: "antigravity", helperOf: "lead", createdMs: 300)
+        let other = try session("other", agent: "codex", createdMs: 100)
+        let otherHelper = try session("oh", agent: "claude", helperOf: "other", createdMs: 250)
+        let lead = try session("lead", agent: "claude", createdMs: 200)
+        let h1 = try session("h1", agent: "codex", helperOf: "lead", createdMs: 250)
+
+        let members = BriefModel.members(lead: "lead", in: [h2, other, otherHelper, lead, h1])
+        #expect(members.map(\.id) == ["lead", "h1", "h2"])
+    }
+
+    @Test func sendTargetsIncludesOnlyPromptAcceptingMembers() throws {
+        let lead = try session("lead", acceptsPrompts: true)
+        let h1 = try session("h1", helperOf: "lead", acceptsPrompts: false)
+        let h2 = try session("h2", helperOf: "lead", acceptsPrompts: true)
+
+        #expect(BriefModel.sendTargets(for: [lead, h1, h2]) == ["lead", "h2"])
+    }
+
+    @Test func revStateCoversNoBriefNotSentBehindWorkingAndCurrent() throws {
+        let lead = try session("lead", status: "waiting")
+        let working = try session("work", status: "working", helperOf: "lead")
+        let brief = Brief(
+            session: "lead",
+            text: "Ship Goal Brief",
+            rev: 3,
+            updatedMs: 5_000,
+            sent: ["lead": 3, "old": 2, "work": 3]
+        )
+
+        #expect(BriefModel.revState(brief: nil, member: lead, hasAnswer: true) == .none)
+
+        let unsent = try session("fresh", status: "waiting", helperOf: "lead")
+        let unsentState = BriefModel.revState(brief: brief, member: unsent, hasAnswer: false)
+        #expect(unsentState == .notSent(current: 3))
+        #expect(unsentState.badgeText == "not sent")
+        #expect(unsentState.isStale)
+        #expect(unsentState.note == "rev 3 not sent yet")
+
+        let behind = try session("old", status: "waiting", helperOf: "lead")
+        let behindState = BriefModel.revState(brief: brief, member: behind, hasAnswer: true)
+        #expect(behindState == .behind(sent: 2, current: 3))
+        #expect(behindState.badgeText == "rev 2")
+        #expect(behindState.isStale)
+        #expect(behindState.note == "working from rev 2 — rev 3 not sent yet")
+
+        let workingWithAnswer = BriefModel.revState(brief: brief, member: working, hasAnswer: true)
+        #expect(workingWithAnswer == .workingOnLatest(rev: 3, hasAnswer: true))
+        #expect(workingWithAnswer.badgeText == "rev 3")
+        #expect(!workingWithAnswer.isStale)
+        #expect(workingWithAnswer.note == "rev 3 sent; answer below may predate it")
+
+        let workingNoAnswer = BriefModel.revState(brief: brief, member: working, hasAnswer: false)
+        #expect(workingNoAnswer == .workingOnLatest(rev: 3, hasAnswer: false))
+        #expect(workingNoAnswer.note == nil)
+
+        let current = BriefModel.revState(brief: brief, member: lead, hasAnswer: true)
+        #expect(current == .current(rev: 3))
+        #expect(current.badgeText == "rev 3")
+        #expect(!current.isStale)
+        #expect(current.note == nil)
+    }
+
+    @Test func titleUsesLeadRepoNameWithFallback() throws {
+        let lead = try session("lead", cwd: "/Users/dev/work/styrman")
+        #expect(BriefModel.title(lead: lead) == "styrman")
+        #expect(BriefModel.title(lead: nil) == "Brief")
+    }
+}

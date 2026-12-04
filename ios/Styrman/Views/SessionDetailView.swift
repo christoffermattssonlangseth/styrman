@@ -4,6 +4,7 @@ import SwiftUI
 
 struct SessionDetailView: View {
     @Environment(DaemonConnection.self) private var connection
+    @Environment(Machines.self) private var machines
     let sessionId: String
     @State private var speaker = Speaker.shared
     /// Hands-free replies and dictation for this session (off until switched on here).
@@ -17,6 +18,7 @@ struct SessionDetailView: View {
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     @State private var confirmEnd = false
     @State private var showTerminal = false
+    @State private var showBrief = false
     @State private var showChanges = false
     @State private var showFiles = false
     @State private var showModel = false
@@ -133,6 +135,15 @@ struct SessionDetailView: View {
         .sheet(isPresented: $showTerminal) { TerminalSheet(sessionId: sessionId, agent: agent) }
         .sheet(isPresented: $showModel) { ModelSheet(sessionId: sessionId, agent: agent) }
         .sheet(isPresented: $showUsage) { UsageView() }
+        .sheet(isPresented: $showBrief) {
+            NavigationStack {
+                BriefView(session: briefLead, open: { id in
+                    showBrief = false
+                    if id != sessionId { machines.requestedSession = id }
+                })
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { showBrief = false } } }
+            }
+        }
         // The usage rings in the toolbar stay current while you're here.
         .task(id: connection.state) {
             guard connection.state == .connected else { return }
@@ -450,6 +461,11 @@ struct SessionDetailView: View {
             .environment(\.terminalFont, terminalSize.font)
     }
 
+    /// The session whose goal brief this one shares: its asker, if it's a helper.
+    private var briefLead: String {
+        connection.sessions.first { $0.id == sessionId }?.helperOf ?? sessionId
+    }
+
     /// The Mac window's subtitle: "Claude · Working", with the folder when it has a name.
     private func macSubtitle(_ s: SessionSummary) -> String {
         var parts = [s.agent.displayName, Theme.label(for: s.status)]
@@ -580,6 +596,7 @@ struct SessionDetailView: View {
                             Label("Ask another agent", systemImage: "person.2")
                         }
                     }
+                    Button { showBrief = true } label: { Label("Goal brief", systemImage: "scope") }
                     if summary.hasLiveControls {
                         Button { showTerminal = true } label: { Label("Terminal", systemImage: "terminal") }
                     }
@@ -642,6 +659,9 @@ struct SessionDetailView: View {
                     .frame(maxWidth: .infinity).padding(10).background(Theme.canvas)
             } else if let summary {
                 HelperLinks(summary: summary)
+                if let brief = connection.briefs[briefLead] {
+                    GoalStrip(brief: brief) { showBrief = true }
+                }
                 if let p = permission {
                     Group {
                         if p.isQuestion {
@@ -3313,3 +3333,31 @@ enum ReturnKey {
     }
 }
 #endif
+
+/// The work's goal, one line above the message box: what every agent here works toward.
+struct GoalStrip: View {
+    let brief: Brief
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 8) {
+                Image(systemName: "scope").font(.footnote).foregroundStyle(Theme.textSecondary)
+                Text(brief.text.split(separator: "\n").first.map(String.init) ?? brief.text)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 4)
+                Text("rev \(brief.rev)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(Theme.canvas)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Goal, revision \(brief.rev): \(brief.text)")
+        .accessibilityHint("Opens the goal brief")
+    }
+}

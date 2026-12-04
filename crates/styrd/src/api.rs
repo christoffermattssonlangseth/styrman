@@ -1095,6 +1095,7 @@ impl Connection {
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(&mut tx, &self.daemon.tasks_message()?).await?,
                     Ok(BusMsg::IdeasChanged) => send(&mut tx, &self.daemon.ideas_message()?).await?,
+                    Ok(BusMsg::BriefsChanged) => send(&mut tx, &self.daemon.briefs_message()?).await?,
                     Ok(BusMsg::Screen(session, text, cols)) => {
                         if self.subs.contains_key(&session) {
                             send(&mut tx, &ServerMsg::Screen { session, text, cols }).await?;
@@ -1227,6 +1228,27 @@ impl Connection {
             }
             ClientMsg::SaveIdea { idea } => action_reply(tx, self.daemon.save_idea(idea)).await,
             ClientMsg::DeleteIdea { id } => action_reply(tx, self.daemon.delete_idea(&id)).await,
+            ClientMsg::GetBriefs => {
+                self.orchestration_reply(tx, self.daemon.briefs_message())
+                    .await
+            }
+            ClientMsg::SetBrief {
+                session,
+                text,
+                send_to,
+            } => {
+                let result = self
+                    .daemon
+                    .set_brief(&session, &text, &send_to, self.device.as_str().into())
+                    .and_then(|failed| match failed.first() {
+                        None => Ok(()),
+                        Some((s, e)) => Err(anyhow::anyhow!(
+                            "The goal is saved, but it couldn't be sent to {} of the agents ({s}: {e})",
+                            failed.len()
+                        )),
+                    });
+                action_reply(tx, result).await
+            }
             ClientMsg::ListTasks => self.task_reply(tx, Ok(())).await,
             ClientMsg::AddTask { folder, text } => {
                 let result = self

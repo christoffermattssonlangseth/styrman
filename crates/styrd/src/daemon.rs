@@ -24,6 +24,7 @@ use tokio::sync::broadcast;
 pub enum BusMsg {
     TasksChanged,
     IdeasChanged,
+    BriefsChanged,
     PipelineWake,
     /// A persisted event of a shared session.
     Event(Event),
@@ -42,6 +43,8 @@ pub enum BusMsg {
     TerminalFrame(SessionId, String, bool, u16, u16),
 }
 
+#[path = "briefs.rs"]
+mod briefs;
 #[path = "ideas.rs"]
 mod ideas;
 #[path = "pipeline.rs"]
