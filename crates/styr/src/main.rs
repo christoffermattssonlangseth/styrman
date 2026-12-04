@@ -726,12 +726,29 @@ fn main() -> Result<()> {
             let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
             let cmux_workspace = std::env::var("CMUX_WORKSPACE_ID").ok();
             let here = cmux_workspace.is_some();
-            match call(Request::StartSession {
-                agent,
-                cwd,
-                prompt,
-                cmux_workspace,
-            })? {
+            // Opening the tab can take longer than the usual 5 s (no cmux: tmux or
+            // Terminal instead); timing out here said "failed" for a session that started.
+            let started = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
+                .with_timeout(Some(std::time::Duration::from_secs(60)))
+                .call(&Request::StartSession {
+                    agent,
+                    cwd,
+                    prompt,
+                    cmux_workspace,
+                    launch_id: std::env::var("STYR_LAUNCH_ID")
+                        .ok()
+                        .filter(|s| !s.is_empty()),
+                })
+                .map_err(|e| {
+                    if e.is_not_running() {
+                        anyhow::anyhow!(
+                            "{e}\nstart it with `styrd` (or load the launchd agent, see README)"
+                        )
+                    } else {
+                        e.into()
+                    }
+                })?;
+            match started {
                 Response::SessionStarting { session } if here => {
                     println!(
                         "started {session} in a new tab in this cmux workspace (shared with your phone)"

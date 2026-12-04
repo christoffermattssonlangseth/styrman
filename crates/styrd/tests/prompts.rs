@@ -705,6 +705,7 @@ fn menu() -> styr_core::ipc::TerminalPrompt {
             "No, cancel".into(),
         ],
         selected: 0,
+        keys: Vec::new(),
     }
 }
 
@@ -783,6 +784,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
         launch_id: l.into(),
         prompt: Some(styr_core::ipc::TerminalPrompt {
             selected: 1,
+            keys: Vec::new(),
             ..menu()
         }),
     })

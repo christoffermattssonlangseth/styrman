@@ -204,12 +204,50 @@ pub fn menu_tool(p: &styr_core::ipc::TerminalPrompt) -> ToolInfo {
 /// Map a menu label onto ACP's option kinds.
 pub fn option_kind(label: &str) -> OptionKind {
     let l = label.to_lowercase();
+    let lasting = [
+        "always",
+        "don't ask",
+        "persist to",
+        "in this conversation",
+        "this session",
+    ];
+    // Codex's "Hooks need review": "Review hooks" only opens a screen answered in the
+    // terminal; agy's "Write-in" opens a text field. No one-tap answer picks them.
+    if l.starts_with("review ") || l == "back" || l.starts_with("write-in") {
+        return OptionKind::Other;
+    }
+    if l.contains("without trusting") {
+        return OptionKind::RejectOnce;
+    }
     if l.starts_with("no") || l.contains("cancel") || l.contains("deny") || l.contains("reject") {
-        OptionKind::RejectOnce
-    } else if l.contains("always") || l.contains("don't ask") {
-        OptionKind::AllowAlways
-    } else {
+        // "No, and always deny … (Persist to …)" leaves a rule behind.
+        return if lasting.iter().any(|w| l.contains(w)) {
+            OptionKind::RejectAlways
+        } else {
+            OptionKind::RejectOnce
+        };
+    }
+    // agy's "Yes, and tell agy what to do next" opens a text field the phone can't type into.
+    if l.contains(" tell ") {
+        return OptionKind::Other;
+    }
+    // Trusting a folder or hook, a rule kept, or Auto mode for the session: lasting.
+    if l.starts_with("trust ")
+        || l.contains("trust this")
+        || l.contains("until you exit")
+        || l.contains("auto mode")
+        || lasting.iter().any(|w| l.contains(w))
+    {
+        return OptionKind::AllowAlways;
+    }
+    const YES: [&str; 8] = [
+        "yes", "allow", "approve", "accept", "proceed", "continue", "run", "ok",
+    ];
+    if YES.iter().any(|w| l.starts_with(w)) {
         OptionKind::AllowOnce
+    } else {
+        // A choice that neither allows nor denies ("Select login method", …).
+        OptionKind::Other
     }
 }
 
@@ -236,6 +274,15 @@ impl Terminals {
         g.launch_of.get(session).is_some_and(|l| {
             g.attached.contains_key(l)
                 || g.last_seen.get(l).is_some_and(|t| t.elapsed() < LIVE_GRACE)
+        })
+    }
+
+    /// The session's wrapper was linked but hasn't been attached for `after`: its
+    /// terminal closed or its agent quit (e.g. to update) before reporting a pid.
+    pub fn wrapper_gone_for(&self, session: &SessionId, after: Duration) -> bool {
+        let g = self.lock();
+        g.launch_of.get(session).is_some_and(|l| {
+            !g.attached.contains_key(l) && g.last_seen.get(l).is_none_or(|t| t.elapsed() >= after)
         })
     }
 
@@ -884,8 +931,18 @@ impl Daemon {
             p.answered = true;
             (l.clone(), p.clone(), index)
         };
-        self.terminals.select(&launch, request, index);
-        tracing::info!(%session, %request, index, "selecting a menu option for the phone");
+        // A screen answered by keys (Codex's one-hook review) gets its key; a list,
+        // its option picked.
+        match perm.prompt.keys.get(index) {
+            Some(key) => {
+                tracing::info!(%session, %request, key, "pressing a menu's key for the phone");
+                self.terminals.press_keys(&launch, vec![key.clone()]);
+            }
+            None => {
+                self.terminals.select(&launch, request, index);
+                tracing::info!(%session, %request, index, "selecting a menu option for the phone");
+            }
+        }
         let Ok(Some(s)) = self.summary(session) else {
             return Some(Ok(()));
         };
@@ -910,6 +967,29 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A linked terminal that went away for good counts as gone; an attached
+    /// one, or a session without a terminal, doesn't.
+    #[test]
+    fn a_terminal_that_went_away_is_gone() {
+        let t = Terminals::default();
+        let s = SessionId::from("S");
+        assert!(
+            !t.wrapper_gone_for(&s, Duration::ZERO),
+            "no terminal: not for this check"
+        );
+        t.link(&s, "L");
+        assert!(
+            !t.wrapper_gone_for(&s, Duration::from_secs(60)),
+            "just linked"
+        );
+        assert!(
+            t.wrapper_gone_for(&s, Duration::ZERO),
+            "detached past the limit"
+        );
+        let _rx = t.attach("L");
+        assert!(!t.wrapper_gone_for(&s, Duration::ZERO), "attached now");
+    }
 
     /// A name given while the wrapper is busy waits for its next attach.
     #[test]
@@ -1021,6 +1101,7 @@ mod tests {
                     detail: String::new(),
                     options: vec!["Yes".into(), "No".into()],
                     selected: 0,
+                    keys: Vec::new(),
                 },
                 options: vec![],
                 answered: false,
@@ -1086,6 +1167,7 @@ mod tests {
             detail: "$ touch x".into(),
             options: vec!["Yes".into(), "No".into()],
             selected: 0,
+            keys: Vec::new(),
         };
         d.terminal_prompt("L", Some(menu)).unwrap();
         let request = d.terminals.lock().on_screen["L"].request.clone();
@@ -1100,6 +1182,31 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no second keypress");
     }
 
+    /// Codex's one-hook review is answered with the option's key, not by picking a line.
+    #[test]
+    fn a_menu_with_keys_is_answered_by_its_key() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(styr_core::ids::AgentKind::Codex, "cx");
+        let sid = d.set_sharing(&native, true).unwrap();
+        d.terminals.link(&sid, "L");
+        let menu = TerminalPrompt {
+            title: "Trust this hook?".into(),
+            detail: "PreToolUse hook: styr-hook codex PreToolUse".into(),
+            options: vec!["Trust this hook".into(), "Back".into()],
+            selected: 0,
+            keys: vec!["t".into(), "esc".into()],
+        };
+        d.terminal_prompt("L", Some(menu)).unwrap();
+        let request = d.terminals.lock().on_screen["L"].request.clone();
+        let answer = d.resolve_screen_permission(&sid, &request, "opt-0", "phone".into());
+        assert!(matches!(answer, Some(Ok(()))), "{answer:?}");
+        let mut rx = d.terminals.attach("L");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TerminalAction::PressKeys(vec!["t".into()])
+        );
+    }
+
     #[test]
     fn option_kinds_from_labels() {
         assert_eq!(option_kind("Yes, run command"), OptionKind::AllowOnce);
@@ -1110,6 +1217,53 @@ mod tests {
             OptionKind::AllowAlways
         );
         assert_eq!(option_kind("No, cancel"), OptionKind::RejectOnce);
+        // Codex's hook menu offers no plain allow, so no one-tap approve picks "Review hooks".
+        assert_eq!(option_kind("Review hooks"), OptionKind::Other);
+        assert_eq!(option_kind("Back"), OptionKind::Other);
+        assert_eq!(option_kind("Trust this hook"), OptionKind::AllowAlways);
+        assert_eq!(
+            option_kind("Trust all and continue"),
+            OptionKind::AllowAlways
+        );
+        assert_eq!(
+            option_kind("Continue without trusting (hooks won't run)"),
+            OptionKind::RejectOnce
+        );
+        // agy's labels (from its program): lasting grants are not "allow once".
+        assert_eq!(
+            option_kind("Yes, I trust this folder"),
+            OptionKind::AllowAlways
+        );
+        assert_eq!(
+            option_kind("Yes, grant permission for git (Persist to settings.json)"),
+            OptionKind::AllowAlways
+        );
+        assert_eq!(
+            option_kind("Yes, grant permission for git in this conversation"),
+            OptionKind::AllowAlways
+        );
+        assert_eq!(
+            option_kind(
+                "Yes, and use Auto mode until you exit (auto-approve edits and safe commands)"
+            ),
+            OptionKind::AllowAlways
+        );
+        assert_eq!(
+            option_kind("Yes, and tell agy what to do next"),
+            OptionKind::Other
+        );
+        assert_eq!(option_kind("Write-in..."), OptionKind::Other);
+        assert_eq!(option_kind("Google account"), OptionKind::Other);
+        assert_eq!(
+            option_kind("No, and always deny git (Persist to settings.json)"),
+            OptionKind::RejectAlways
+        );
+        // Codex's "No" declines and goes back to its input box: still a plain no.
+        assert_eq!(
+            option_kind("No, and tell Codex what to do differently (esc)"),
+            OptionKind::RejectOnce
+        );
+        assert_eq!(option_kind("Yes, proceed (y)"), OptionKind::AllowOnce);
     }
 }
 
@@ -1125,6 +1279,7 @@ mod menu_tool_tests {
                 .into(),
             options: vec!["Yes, proceed".into(), "No".into()],
             selected: 0,
+            keys: Vec::new(),
         };
         let t = menu_tool(&p);
         assert_eq!(
@@ -1136,6 +1291,7 @@ mod menu_tool_tests {
             detail: "6 hooks are new or changed.".into(),
             options: vec![],
             selected: 0,
+            keys: Vec::new(),
         };
         assert_eq!(menu_tool(&hooks).title, "6 hooks are new or changed.");
         // A file edit, with the destination path wrapped like on a real 100-column screen.
@@ -1144,6 +1300,7 @@ mod menu_tool_tests {
             detail: "Description: Apply proposed file edits\nDestination:\n/private/tmp/w/637c37c2/scr\natchpad/cap/notes.txt".into(),
             options: vec!["Yes, proceed".into(), "No".into()],
             selected: 0,
+            keys: Vec::new(),
         };
         let t = menu_tool(&edits);
         assert_eq!(

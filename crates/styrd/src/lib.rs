@@ -6,6 +6,7 @@ pub mod changes;
 pub mod daemon;
 pub mod diagnostics;
 pub mod follow;
+pub mod gatekeeper;
 pub mod ipc;
 pub mod lan;
 pub mod launcher;

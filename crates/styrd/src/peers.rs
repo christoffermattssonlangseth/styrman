@@ -334,6 +334,34 @@ impl Daemon {
         outcome
     }
 
+    /// `styr new`. Run by an agent (`launch` is its terminal), the new session is
+    /// that agent's helper, as if it had asked it: its first prompt comes from the
+    /// agent and phones show it under the agent's session.
+    pub fn start_from_cli(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: &str,
+        prompt: Option<String>,
+        launch: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Result<SessionId> {
+        let from = launch.and_then(|l| self.session_of_launch(l));
+        let device = match &from {
+            Some(f) => DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", f.id).as_str()),
+            None => "cli".into(),
+        };
+        let id = self.start_session_in(agent, cwd, prompt, device, workspace)?;
+        if let Some(f) = &from {
+            self.peer_state
+                .helpers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((f.id.clone(), agent), id.clone());
+            self.notify_session_changed(&id);
+        }
+        Ok(id)
+    }
+
     /// The session `helper` is working for: the one that started it to ask it
     /// something, or else the agent that sent its latest prompt (a session you
     /// started can become another agent's reviewer). From the history, so it

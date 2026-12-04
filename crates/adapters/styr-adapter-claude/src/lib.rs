@@ -200,7 +200,9 @@ fn permission_options(payload: &Value) -> Vec<PermissionOption> {
     if payload.get("tool_name").and_then(Value::as_str) == Some("AskUserQuestion") {
         return vec![PermissionOption {
             id: styr_core::event::ANSWER_OPTION.into(),
-            kind: OptionKind::AllowOnce,
+            // Not a yes: no one-tap approve (list, notification) may send it bare,
+            // which closed the question unanswered. Only the question card answers.
+            kind: OptionKind::Other,
             label: "Answer".into(),
         }];
     }

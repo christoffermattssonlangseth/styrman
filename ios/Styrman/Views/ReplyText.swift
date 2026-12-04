@@ -7,6 +7,8 @@ struct ReplyText: View {
     private let selectable: Bool
     private let preview: Prepared?
     private let revealed: Int?
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
 
     init(raw: String, selectable: Bool = false) {
         self.raw = raw
@@ -28,6 +30,11 @@ struct ReplyText: View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
+                case .text(let text) where terminal:
+                    Text(text).font(terminalFont).lineSpacing(2)
+                        .foregroundStyle(Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 case .text(let text) where selectable:
                     #if targetEnvironment(macCatalyst)
                     // The Mac: SwiftUI's text selects ranges there, and a UIKit text
@@ -148,13 +155,14 @@ struct ReplyText: View {
     }
 }
 
-/// A PDF or image a reply names (`VILMAS_SKRIVBOK.pdf`, `out/umap.png`): a link that
+/// A file a reply names (`VILMAS_SKRIVBOK.pdf`, `out/umap.png`, `report.docx`): a link that
 /// opens it from the Mac (`styrman-file:` URLs, handled by the session's screen).
 enum FileMention {
     static let scheme = "styrman-file"
 
-    /// A file name or path ending in a kind the phone can show; not part of a web address.
-    private nonisolated(unsafe) static let pattern = #/(?i)(?:^|[^\w/.:~-])((?:~/|\.{0,2}/)?\w[\w./~-]*\.(?:pdf|png|jpe?g|gif|webp|heic|svg|tiff?))(?![\w/-])/#
+    /// A file name or path ending in a kind the phone can open (the Mac serves the
+    /// same kinds, see styrd's `mime_of`); not part of a web address.
+    private nonisolated(unsafe) static let pattern = #/(?i)(?:^|[^\w/.:~-])((?:~/|\.{0,2}/)?\w[\w./~-]*\.(?:pdf|png|jpe?g|gif|webp|heic|svg|tiff?|txt|log|md|markdown|csv|tsv|json|html?|rtf|docx?|xlsx?|pptx?|key|pages|numbers|epub|mp4|mov|mp3|m4a|wav))(?![\w/-])/#
 
     static func url(path: String) -> URL? {
         var c = URLComponents()

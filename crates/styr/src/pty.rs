@@ -1211,7 +1211,7 @@ pub fn claude_mode(contents: &str) -> Option<&'static str> {
         .then_some("default")
 }
 
-/// agy's permission menu:
+/// agy's menus (permissions, file edits, plan approvals, questions, workspace trust):
 ///
 /// ```text
 /// Requesting permission for:
@@ -1220,127 +1220,252 @@ pub fn claude_mode(contents: &str) -> Option<&'static str> {
 /// > 1. Yes, run command
 ///   2. Yes, and always allow in this conversation for …
 ///   4. No, cancel
+///
+///   ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
 /// ```
+///
+/// Anchored on the live footer at the bottom of the screen and parsed upward, so
+/// wrapped options stay intact, a `?` in the command/detail never cuts the prompt
+/// short, and past transcript text that looks like a menu is ignored.
 pub fn detect_agy_prompt(screen: &str) -> Option<TerminalPrompt> {
     let lines: Vec<&str> = screen.lines().collect();
-    let Some(start) = lines
-        .iter()
-        .rposition(|l| l.contains("Requesting permission for:"))
-    else {
-        return detect_agy_question(&lines);
-    };
-    let mut detail = Vec::new();
-    let mut title = None;
-    let mut i = start + 1;
-    while i < lines.len() {
-        let t = lines[i].trim();
-        i += 1;
-        if t.ends_with('?') {
-            title = Some(t.to_owned());
-            break;
-        }
-        if !t.is_empty() {
-            detail.push(t.to_owned());
-        }
-    }
-    let title = title?;
-    let mut options = Vec::new();
-    let mut selected = 0;
-    for l in &lines[i..] {
-        let t = l.trim_start();
-        let (marked, rest) = match t.strip_prefix('>') {
-            Some(r) => (true, r.trim_start()),
-            None => (false, t),
-        };
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let label = (!digits.is_empty())
-            .then(|| rest[digits.len()..].strip_prefix(". "))
-            .flatten();
-        match label {
-            Some(label) => {
-                if marked {
-                    selected = options.len();
-                }
-                options.push(label.trim().to_owned());
-            }
-            None if options.is_empty() && t.is_empty() => continue,
-            None => break,
-        }
-    }
-    (options.len() >= 2).then(|| TerminalPrompt {
-        title,
-        detail: detail.join("\n"),
-        options,
-        selected,
-    })
-}
-
-/// agy's other menus: a question line ending in `?`, then unnumbered options with
-/// `>` on the chosen one, then its footer. First seen on a folder agy hasn't been
-/// trusted in (1.5.20), which in a session started from the phone waited for an
-/// answer nobody could see:
-///
-/// ```text
-/// Accessing workspace:
-/// /Users/me/work/bylta
-/// Do you trust the contents of this project?
-/// Antigravity CLI requires permission to read, edit, and execute files here.
-/// > Yes, I trust this folder
-///   No, exit
-///   ↑/↓ Navigate · enter Confirm
-/// ```
-fn detect_agy_question(lines: &[&str]) -> Option<TerminalPrompt> {
-    let footer = lines
-        .iter()
-        .rposition(|l| l.contains("Navigate") && l.contains("enter Confirm"))?;
-    // Options: the block of lines right above the footer, one marked with `>`.
+    let footer = agy_footer(&lines)?;
+    // Options sit directly above the footer (blank lines aside).
     let mut end = footer;
     while end > 0 && lines[end - 1].trim().is_empty() {
         end -= 1;
     }
+    if end == 0 {
+        return None;
+    }
+    let (first_option, options, selected) =
+        parse_agy_numbered(&lines, end).or_else(|| parse_agy_unnumbered(&lines, end))?;
+    let block_start = first_option.saturating_sub(30);
+    let title_at = find_agy_title(&lines, block_start, first_option)?;
+    let title = lines[title_at].trim().to_owned();
+    let detail = agy_detail(&lines, block_start, title_at, first_option);
+    Some(TerminalPrompt {
+        title,
+        detail: detail.join("\n"),
+        options,
+        selected,
+        keys: Vec::new(),
+    })
+}
+
+/// Live footer at the bottom of an agy menu (case-insensitive):
+/// `↑/↓ Navigate · tab Amend · …`, `↑/↓ Navigate · enter Confirm`,
+/// `↑/↓ navigate · 1-3 select · enter confirm · esc dismiss`,
+/// `y/enter confirm · n/esc cancel`.
+/// Nothing like `? for shortcuts` (the idle input box) may sit below it.
+fn agy_footer(lines: &[&str]) -> Option<usize> {
+    let footer = lines.iter().rposition(|l| {
+        let lower = l.to_lowercase();
+        (lower.contains("↑/↓") && lower.contains("navigate")) || lower.contains("enter confirm")
+    })?;
+    let below = &lines[footer + 1..];
+    if below.iter().any(|l| l.contains("? for shortcuts")) {
+        return None;
+    }
+    // At most agy's status bar (mode · model · effort) may appear below the footer.
+    if below.iter().filter(|l| !l.trim().is_empty()).count() > 3 {
+        return None;
+    }
+    Some(footer)
+}
+
+/// Numbered agy options above `end` (`> 1. Label` / `  2. Label`), joining wrapped
+/// continuation lines onto their option.
+fn parse_agy_numbered(lines: &[&str], end: usize) -> Option<(usize, Vec<String>, usize)> {
+    let continuation = |l: &str| {
+        let t = l.trim_start();
+        !t.is_empty() && l.len() - t.len() >= 4 && numbered(l).is_none()
+    };
+    let mut first = end;
+    while first > 0 && (numbered(lines[first - 1]).is_some() || continuation(lines[first - 1])) {
+        first -= 1;
+    }
+    while first < end && numbered(lines[first]).is_none() {
+        first += 1;
+    }
+    let mut options: Vec<String> = Vec::new();
+    let mut selected = None;
+    for l in &lines[first..end] {
+        match numbered(l) {
+            Some((marked, label)) => {
+                if marked {
+                    selected = Some(options.len());
+                }
+                options.push(label.trim().to_owned());
+            }
+            None => {
+                let last = options.last_mut()?;
+                if !last.ends_with('-') && !last.ends_with('/') {
+                    last.push(' ');
+                }
+                last.push_str(l.trim());
+            }
+        }
+    }
+    let selected = selected?;
+    (options.len() >= 2).then_some((first, options, selected))
+}
+
+/// Unnumbered agy options above `end` (`> Yes, I trust this folder` / `  No, exit`),
+/// joining deeper-indented wrapped lines onto the option above them.
+fn parse_agy_unnumbered(lines: &[&str], end: usize) -> Option<(usize, Vec<String>, usize)> {
     let mut first = end;
     while first > 0 && !lines[first - 1].trim().is_empty() {
         first -= 1;
     }
-    let options: Vec<(bool, String)> = lines[first..end]
-        .iter()
-        .map(|l| l.trim())
-        .filter(|t| !t.is_empty())
-        .map(|t| match t.strip_prefix('>') {
-            Some(r) => (true, r.trim().to_owned()),
-            None => (false, t.to_owned()),
-        })
-        .collect();
-    let selected = options.iter().position(|(m, _)| *m)?;
-    if options.len() < 2 {
-        return None;
+    let block = &lines[first..end];
+    // Find the column where option text starts (from the `> ` marked line, or the
+    // shallowest non-empty line in the block).
+    let marker_col = block.iter().find_map(|l| {
+        let lead = l.len() - l.trim_start().len();
+        l.trim_start().starts_with('>').then_some(lead)
+    })?;
+    let text_col = marker_col + 2;
+    let mut options: Vec<String> = Vec::new();
+    let mut selected = None;
+    for l in block {
+        let t = l.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lead = l.len() - l.trim_start().len();
+        if let Some(rest) = t.strip_prefix('>') {
+            selected = Some(options.len());
+            options.push(rest.trim().to_owned());
+        } else if !options.is_empty() && lead >= text_col + 2 {
+            let last = options.last_mut().expect("checked");
+            if !last.ends_with('-') && !last.ends_with('/') {
+                last.push(' ');
+            }
+            last.push_str(t);
+        } else {
+            options.push(t.to_owned());
+        }
     }
-    // The question: the last line ending in `?` above the options; what follows it
-    // (and the workspace path before it) is the detail.
-    let q = lines[..first]
+    let selected = selected?;
+    (options.len() >= 2).then_some((first, options, selected))
+}
+
+/// The heading line of a permission block (`Requesting permission for:`,
+/// `Requesting your permission to open URL:`, `Requesting permission for a one-time
+/// admin escalation. …`), not the question itself.
+fn is_agy_permission_heading(t: &str) -> bool {
+    t.starts_with("Requesting permission") || t.starts_with("Requesting your permission")
+}
+
+/// The question or prompt title above `first_option`: prefers the last `?` line,
+/// else a `Question …` line or a `…:` prompt (such as `Select login method:`) that
+/// isn't a section header like `Accessing workspace:`.
+fn find_agy_title(lines: &[&str], block_start: usize, first_option: usize) -> Option<usize> {
+    let slice = &lines[block_start..first_option];
+    if let Some(rel) = slice.iter().rposition(|l| l.trim().ends_with('?')) {
+        return Some(block_start + rel);
+    }
+    slice
         .iter()
-        .rposition(|l| l.trim().ends_with('?'))?;
-    let mut detail: Vec<String> = lines[q + 1..first]
+        .rposition(|l| {
+            let t = l.trim();
+            t.starts_with("Question ")
+                || (t.ends_with(':')
+                    && !is_agy_permission_heading(t)
+                    && !t.contains("Accessing workspace:"))
+        })
+        .map(|rel| block_start + rel)
+}
+
+/// Detail lines for an agy menu: what sits under a permission/workspace/plan heading
+/// above `title_at`, plus any explanatory lines between `title_at` and the options.
+fn agy_detail(
+    lines: &[&str],
+    block_start: usize,
+    title_at: usize,
+    first_option: usize,
+) -> Vec<String> {
+    let mut detail: Vec<String> = Vec::new();
+    let above = &lines[block_start..title_at];
+    if let Some(rel) = above
         .iter()
-        .map(|l| l.trim().to_owned())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if let Some(ws) = lines[..q]
+        .rposition(|l| is_agy_permission_heading(l.trim()))
+    {
+        let req = block_start + rel;
+        let from = if lines[req].trim().ends_with(':') {
+            req + 1
+        } else {
+            req
+        };
+        for l in &lines[from..title_at] {
+            let t = l.trim();
+            if !t.is_empty() {
+                detail.push(t.to_owned());
+            }
+        }
+    } else if let Some(rel) = above
         .iter()
         .rposition(|l| l.contains("Accessing workspace:"))
-        && let Some(path) = lines[ws + 1..q]
+    {
+        let ws = block_start + rel;
+        if let Some(path) = lines[ws + 1..title_at]
             .iter()
             .map(|l| l.trim())
             .find(|p| !p.is_empty())
+        {
+            detail.push(path.to_owned());
+        }
+    } else if let Some(rel) = above
+        .iter()
+        .rposition(|l| l.trim().starts_with("Your Plan:"))
     {
-        detail.insert(0, path.to_owned());
+        let plan = block_start + rel;
+        for l in &lines[plan..title_at] {
+            let t = l.trim();
+            if !t.is_empty() {
+                detail.push(t.to_owned());
+            }
+        }
+    } else {
+        // E.g. "Edit: src/main.rs" / "New file: foo.txt" right above the question.
+        let mut cur = title_at;
+        while cur > block_start && lines[cur - 1].trim().is_empty() {
+            cur -= 1;
+        }
+        let mut top = cur;
+        while top > block_start && !lines[top - 1].trim().is_empty() {
+            top -= 1;
+        }
+        let labelled = |t: &str| {
+            [
+                "Edit: ",
+                "New file: ",
+                "File: ",
+                "Path: ",
+                "URL: ",
+                "Tool: ",
+                "Reason: ",
+            ]
+            .iter()
+            .any(|p| t.starts_with(p))
+        };
+        if lines[top..cur].iter().any(|l| labelled(l.trim())) {
+            for l in &lines[top..cur] {
+                let t = l.trim();
+                if !t.is_empty() {
+                    detail.push(t.to_owned());
+                }
+            }
+        }
     }
-    Some(TerminalPrompt {
-        title: lines[q].trim().to_owned(),
-        detail: detail.join("\n"),
-        options: options.into_iter().map(|(_, o)| o).collect(),
-        selected,
-    })
+    for l in &lines[title_at + 1..first_option] {
+        let t = l.trim();
+        if !t.is_empty() {
+            detail.push(t.to_owned());
+        }
+    }
+    detail
 }
 
 /// Codex's approval menu (0.172.0), as `styr codex` sees it on screen:
@@ -1356,6 +1481,9 @@ fn detect_agy_question(lines: &[&str]) -> Option<TerminalPrompt> {
 /// ```
 /// Only an open menu counts: the footer must follow the options.
 pub fn detect_codex_prompt(screen: &str) -> Option<TerminalPrompt> {
+    if let Some(p) = detect_codex_hook_review(screen) {
+        return Some(p);
+    }
     let lines: Vec<&str> = screen.lines().collect();
     // "Press enter to confirm or esc to cancel" (approvals), "enter confirm · esc
     // skip" (e.g. "Hooks need review" at startup), "enter continue · esc back"
@@ -1444,6 +1572,7 @@ pub fn detect_codex_prompt(screen: &str) -> Option<TerminalPrompt> {
             detail: detail.join("\n"),
             options,
             selected,
+            keys: Vec::new(),
         });
     }
     let title_at =
@@ -1469,6 +1598,7 @@ pub fn detect_codex_prompt(screen: &str) -> Option<TerminalPrompt> {
         detail: detail.join("\n"),
         options,
         selected,
+        keys: Vec::new(),
     })
 }
 
@@ -1887,6 +2017,49 @@ pub fn run(
     Ok(code)
 }
 
+/// Codex's review of one hook (0.173.0), after "Review hooks" at startup:
+/// ```text
+///   PreToolUse hooks
+///   1 hook needs review before it can run.
+/// › [!]  1  Unnamed hook · new
+///   Event     PreToolUse
+///   Source    User config - ~/.codex/hooks.json
+///   Command   /Users/me/.styrman/codex/styr-hook codex PreToolUse
+///   Trust     New hook - review required
+///   t trust · esc back
+/// ```
+/// Answered with keys, not by picking a line: "Trust this hook" presses `t`, "Back" Esc.
+fn detect_codex_hook_review(screen: &str) -> Option<TerminalPrompt> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let footer = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let f = lines[footer].trim();
+    if !(f.starts_with("t trust") && f.contains("esc back")) {
+        return None;
+    }
+    let field = |name: &str| {
+        lines[..footer].iter().rev().find_map(|l| {
+            let rest = l.trim().strip_prefix(name)?;
+            rest.starts_with(char::is_whitespace)
+                .then(|| rest.trim().to_owned())
+        })
+    };
+    let event = field("Event").unwrap_or_else(|| "A".into());
+    let mut detail = vec![format!(
+        "{event} hook: {}",
+        field("Command").unwrap_or_default()
+    )];
+    if let Some(src) = field("Source") {
+        detail.push(format!("From {src}"));
+    }
+    Some(TerminalPrompt {
+        title: "Trust this hook?".into(),
+        detail: detail.join("\n"),
+        options: vec!["Trust this hook".into(), "Back".into()],
+        selected: 0,
+        keys: vec!["t".into(), "esc".into()],
+    })
+}
+
 /// Codex is at its input box: no menu open, and the box or its footer is on screen.
 /// The footer changes with the width (a narrow pane drops "? for shortcuts" and shows
 /// "← for agents  ⚠ 3 warnings"), so any of these marks counts.
@@ -1920,14 +2093,30 @@ pub fn waiting_dialog(screen: &str) -> Option<String> {
         "tab/arrow keys",
         "(y/n)",
         "[y/n]",
-        "navigate",
+        "to navigate",
+    ];
+    // A status line at work, such as a spinner's "(esc to cancel)", is no dialog.
+    const AT_WORK: [&str; 4] = [
+        "continuing automatically",
+        "continuing shortly",
+        "thinking",
+        "…",
     ];
     let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let bottom = &lines[lines.len().saturating_sub(16)..];
     let tail = &bottom[bottom.len().saturating_sub(4)..];
+    // The agent's own input box is showing: anything typed there is no dialog.
+    if tail.iter().any(|l| {
+        let l = l.to_lowercase();
+        ["for shortcuts", "shift+tab to cycle", "esc to interrupt"]
+            .iter()
+            .any(|w| l.contains(w))
+    }) {
+        return None;
+    }
     let footer = tail.iter().any(|l| {
         let l = l.to_lowercase();
-        FOOTERS.iter().any(|f| l.contains(f))
+        FOOTERS.iter().any(|f| l.contains(f)) && !AT_WORK.iter().any(|w| l.contains(w))
     });
     footer.then(|| {
         bottom
@@ -1974,6 +2163,7 @@ impl Waiting {
                 detail,
                 options: vec![],
                 selected: 0,
+                keys: Vec::new(),
             });
         }
         self.shown.clone()
@@ -2998,7 +3188,9 @@ mod tests {
     fn reads_the_menu_through_a_terminal_emulator() {
         // Cursor-positioned output, as a TUI draws it.
         let mut parser = vt100::Parser::new(nz(20), nz(100), 0);
-        parser.process(b"\x1b[2J\x1b[3;1HRequesting permission for:\x1b[4;4Hrm -rf build\x1b[6;1HRun this command?\x1b[7;1H> 1. Yes, run command\x1b[8;3H2. No, cancel");
+        parser.process(
+            b"\x1b[2J\x1b[3;1HRequesting permission for:\x1b[4;4Hrm -rf build\x1b[6;1HRun this command?\x1b[7;1H> 1. Yes, run command\x1b[8;3H2. No, cancel\x1b[10;3H\xe2\x86\x91/\xe2\x86\x93 Navigate \xc2\xb7 tab Amend",
+        );
         let p = detect_agy_prompt(&parser.screen().contents()).unwrap();
         assert_eq!((p.detail.as_str(), p.options.len()), ("rm -rf build", 2));
     }
@@ -3134,6 +3326,20 @@ mod tests {
     }
 
     #[test]
+    fn codex_one_hook_review_is_answered_by_keys() {
+        // The screen the phone got stuck on: no numbered options, only "t trust".
+        let s = "  >_ OpenAI Codex (v0.173.0)\n     ~/work/reCORD\n  PreToolUse hooks\n  1 hook needs review before it can run.\n› [!]  1  Unnamed hook · new\n  Event     PreToolUse\n  Source    User config - ~/.codex/hooks.json\n  Command   /Users/me/.styrman/codex/styr-hook codex PreToolUse\n  Mode      Sync\n  Timeout   30s\n  Trust     New hook - review required\n  t trust · esc back\n";
+        let p = detect_codex_prompt(s).expect("menu");
+        assert_eq!(p.options, vec!["Trust this hook", "Back"]);
+        assert_eq!(p.keys, vec!["t", "esc"]);
+        assert_eq!(
+            p.detail,
+            "PreToolUse hook: /Users/me/.styrman/codex/styr-hook codex PreToolUse\nFrom User config - ~/.codex/hooks.json"
+        );
+        assert!(!codex_ready(s), "no phone prompt is typed into it");
+    }
+
+    #[test]
     fn codex_options_wrapped_in_a_narrow_pane() {
         let s = "• Running curl -sI https://example.com\n\n  Would you like to run the following command?\n\n  Reason: Do you want to allow network access to\n  example.com?\n\n  $ curl -sI https://example.com\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that\n     start with `curl -sI https://example.com` (p)\n  3. No, and tell Codex what to do differently\n     (esc)\n\n  Press enter to confirm or esc to cancel\n";
         let p = detect_codex_prompt(s).expect("menu");
@@ -3172,6 +3378,13 @@ mod tests {
         assert!(waiting_dialog(codex_idle).is_none());
         let agy_idle = "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n? for shortcuts      auto · Gemini 4 Neon · medium\n";
         assert!(waiting_dialog(agy_idle).is_none());
+        // Typed into the input box, or a status line that waits on its own.
+        let typed = "─────\n❯ How do I navigate the codebase? (y/n)\n─────\n  ? for shortcuts\n";
+        assert!(waiting_dialog(typed).is_none());
+        let limit = "  Usage limit reached\n  Continuing automatically at 14:00 · Esc to cancel\n";
+        assert!(waiting_dialog(limit).is_none());
+        assert!(waiting_dialog("  Thinking... (Enter/Esc to cancel)\n").is_none());
+        assert!(waiting_dialog("  Reading files… (esc to cancel)\n").is_none());
     }
 
     #[test]
@@ -3215,6 +3428,138 @@ mod tests {
         assert!(agy_ready(
             "> Auto mode: edits & safe commands auto-approved\n? for shortcuts    auto · Gemini\n"
         ));
+    }
+
+    #[test]
+    fn agy_other_permission_headings_are_menus() {
+        let url = "Requesting your permission to open URL:\n   https://example.com/docs\n\nAllow access to this URL?\n> 1. Yes, allow access\n  2. Yes, and always allow access to 'https://example.com' in this conversation\n  3. No, deny access\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(url).expect("url permission");
+        assert_eq!(p.title, "Allow access to this URL?");
+        assert_eq!(p.detail, "https://example.com/docs");
+        assert_eq!(
+            p.options,
+            [
+                "Yes, allow access",
+                "Yes, and always allow access to 'https://example.com' in this conversation",
+                "No, deny access",
+            ]
+        );
+        assert_eq!(p.selected, 0);
+
+        let js = "Requesting your permission to execute JavaScript:\n   document.title\n\nAllow calling this tool?\n> 1. Yes, allow tool call\n  2. No, deny tool call\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(js).expect("js permission");
+        assert_eq!(p.title, "Allow calling this tool?");
+        assert_eq!(p.detail, "document.title");
+        assert_eq!(p.options, ["Yes, allow tool call", "No, deny tool call"]);
+
+        let term = "Requesting your permission in Terminal:\n   git push origin main\n\nRun this command?\n> 1. Yes, run command\n  2. No, cancel\n\n  ↑/↓ Navigate · tab Amend\n";
+        let p = detect_agy_prompt(term).expect("terminal permission");
+        assert_eq!(p.title, "Run this command?");
+        assert_eq!(p.detail, "git push origin main");
+
+        let admin = "Requesting permission for a one-time admin escalation. Administrator privileges are required to set up sandboxing.\n\nAllow administrator elevation?\n> 1. Yes, elevate\n  2. No, cancel\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(admin).expect("admin elevation");
+        assert_eq!(p.title, "Allow administrator elevation?");
+        assert!(p.detail.contains("one-time admin escalation"));
+        assert_eq!(p.options, ["Yes, elevate", "No, cancel"]);
+
+        let sandbox = "🔓 Allow sandbox bypass for command execution?\n> 1. Yes, run command\n  2. No, cancel\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(sandbox).expect("sandbox bypass");
+        assert_eq!(p.title, "🔓 Allow sandbox bypass for command execution?");
+        assert_eq!(p.options, ["Yes, run command", "No, cancel"]);
+    }
+
+    #[test]
+    fn agy_file_edit_and_creation_dialogs_are_menus() {
+        let edit = "Edit: src/main.rs\n\nAccept this file edit?\n> 1. Yes, accept this change\n  2. Yes, and always allow access to 'src/main.rs' in this conversation\n  3. No, reject this change\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(edit).expect("file edit");
+        assert_eq!(p.title, "Accept this file edit?");
+        assert_eq!(p.detail, "Edit: src/main.rs");
+        assert_eq!(
+            p.options,
+            [
+                "Yes, accept this change",
+                "Yes, and always allow access to 'src/main.rs' in this conversation",
+                "No, reject this change",
+            ]
+        );
+
+        let create = "New file: notes.txt\n\nAllow creation of this file?\n> 1. Yes, allow creation\n  2. No, deny creation\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(create).expect("file creation");
+        assert_eq!(p.title, "Allow creation of this file?");
+        assert_eq!(p.detail, "New file: notes.txt");
+        assert_eq!(p.options, ["Yes, allow creation", "No, deny creation"]);
+    }
+
+    #[test]
+    fn agy_plan_and_question_dialogs_are_menus() {
+        // Lowercase footer ("↑/↓ navigate · 1-3 select · enter confirm · esc dismiss").
+        let plan = "Your Plan: Refactor menu detector\n\nDo you want to proceed?\n> 1. Yes, approve\n  2. Yes, and use Auto mode until you exit (auto-approve edits and safe commands)\n  3. No, and tell Antigravity what to do differently\n\n  ↑/↓ navigate · 1-3 select · enter confirm · esc dismiss\n";
+        let p = detect_agy_prompt(plan).expect("plan approval");
+        assert_eq!(p.title, "Do you want to proceed?");
+        assert_eq!(p.detail, "Your Plan: Refactor menu detector");
+        assert_eq!(p.options.len(), 3);
+        assert_eq!(p.options[0], "Yes, approve");
+        assert_eq!(
+            p.options[2],
+            "No, and tell Antigravity what to do differently"
+        );
+
+        let question = "Question 1/2: Which storage format should we use?\n\n> 1. SQLite\n  2. JSONL\n  3. Write-in\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(question).expect("question dialog");
+        assert_eq!(p.title, "Question 1/2: Which storage format should we use?");
+        assert_eq!(p.options, ["SQLite", "JSONL", "Write-in"]);
+
+        let login = "Select login method:\n\n> 1. Sign in with Google\n  2. Use a Google Cloud project\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(login).expect("login dialog");
+        assert_eq!(p.title, "Select login method:");
+        assert_eq!(
+            p.options,
+            ["Sign in with Google", "Use a Google Cloud project"]
+        );
+    }
+
+    #[test]
+    fn agy_wrapped_options_and_question_mark_in_detail() {
+        // Narrow pane wraps long options, and the command itself ends a line with '?'.
+        let s = "Requesting permission for:\n   curl 'https://api.example.com/search?\n   q=test'\n\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with\n     'curl'\n  3. Yes, and always allow for commands that start with 'curl' (Persist to\n     settings.json)\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n";
+        let p = detect_agy_prompt(s).expect("wrapped menu");
+        assert_eq!(p.title, "Run this command?");
+        assert_eq!(p.detail, "curl 'https://api.example.com/search?\nq=test'");
+        assert_eq!(
+            p.options,
+            [
+                "Yes, run command",
+                "Yes, and always allow in this conversation for commands that start with 'curl'",
+                "Yes, and always allow for commands that start with 'curl' (Persist to settings.json)",
+                "No, cancel",
+            ]
+        );
+        assert_eq!(p.selected, 0);
+
+        // Unnumbered menu with a wrapped option doesn't create a phantom option.
+        let trust = "Do you trust the contents of this project?\n\n> Yes, I trust this folder and its\n    subdirectories\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n";
+        let p = detect_agy_prompt(trust).expect("wrapped unnumbered");
+        assert_eq!(
+            p.options,
+            [
+                "Yes, I trust this folder and its subdirectories",
+                "No, exit"
+            ]
+        );
+        assert_eq!(p.selected, 0);
+    }
+
+    #[test]
+    fn no_agy_menu_without_live_footer() {
+        // Transcript output that looks like a permission menu, without the live footer.
+        let no_footer = "Requesting permission for:\n   touch agy-probe2.txt\n\nRun this command?\n> 1. Yes, run command\n  2. No, cancel\n";
+        assert_eq!(detect_agy_prompt(no_footer), None);
+        // Pasted menu including a footer, but the idle input box is back below it.
+        let pasted = format!(
+            "{AGY_PROMPT}\n> Auto mode: edits & safe commands auto-approved\n? for shortcuts      auto · Gemini 4 Neon · medium\n"
+        );
+        assert_eq!(detect_agy_prompt(&pasted), None);
     }
 
     /// agy (Dec 2026): a message typed while it started over showed above its banner
@@ -3457,6 +3802,7 @@ mod wrapper_tests {
             detail: String::new(),
             options: vec!["Yes".into(), "No".into()],
             selected: 0,
+            keys: Vec::new(),
         }
     }
 

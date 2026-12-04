@@ -136,6 +136,11 @@ pub fn exec(agent: AgentKind, args: Vec<OsString>) -> Result<std::convert::Infal
         unsafe { std::env::remove_var("STYR_PRESET_LAUNCH_ID") };
         let mut all: Vec<OsString> = spec.extra_args.iter().map(OsString::from).collect();
         all.extend(args);
+        // A Codex that Styrman started (a helper, or from the phone) mustn't stop at
+        // the "Update available" dialog: updating quits it with the work unread.
+        if from_phone && agent == AgentKind::Codex {
+            all.extend(["-c".into(), "check_for_update_on_startup=false".into()]);
+        }
         let readers = match agent {
             AgentKind::Claude => crate::pty::ScreenReaders {
                 mode: Some(crate::pty::claude_mode),

@@ -12,9 +12,12 @@ struct SessionDetailView: View {
     /// after it are read aloud automatically.
     @State private var baseline: String??
     @State private var showReadOnlyHelp = false
+    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     @State private var confirmEnd = false
     @State private var showTerminal = false
     @State private var showChanges = false
+    @State private var showFiles = false
     @State private var showModel = false
     @State private var showUsage = false
     @State private var renaming: SessionSummary?
@@ -138,6 +141,7 @@ struct SessionDetailView: View {
             }
         }
         .sheet(isPresented: $showChanges) { ChangesSheet(sessionId: sessionId, agent: agent, cwd: summary?.cwd) }
+        .sheet(isPresented: $showFiles) { FilesSheet(sessionId: sessionId, cwd: summary?.cwd) }
         #if DEBUG
         // Screenshots (simulator): STYR_SHOW=terminal opens the terminal of the opened session.
         .task {
@@ -199,6 +203,7 @@ struct SessionDetailView: View {
             mentioned = nil
             showTerminal = false
             showChanges = false
+            showFiles = false
             showModel = false
             showUsage = false
             confirmEnd = false
@@ -387,13 +392,19 @@ struct SessionDetailView: View {
                     case .item(let item):
                         TimelineRow(item: item, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
                                     latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
+                    case .tools(let id, let tools) where terminalLook:
+                        // A terminal shows every call, not a summary of the run.
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: summary?.cwd, agent: agent) }
+                        }
+                        .id(id)
                     case .tools(let id, let tools):
                         StepsRow(tools: tools, cwd: summary?.cwd).id(id)
                     }
                 }
                 ForEach(timeline.pending) { p in
                     PendingPromptRow(prompt: p, retry: connection.state == .connected
-                                     ? { connection.retryPrompt(session: sessionId, p.id) } : nil) {
+                                     ? { connection.retryPrompt(session: sessionId, p.id) } : nil, agent: agent) {
                         connection.dismissPending(session: sessionId, p.id)
                     }
                 }
@@ -414,6 +425,8 @@ struct SessionDetailView: View {
                 }
                 Color.clear.frame(height: 1).id("bottom")
             }
+            .environment(\.terminalLook, terminalLook)
+            .environment(\.terminalFont, terminalSize.font)
     }
 
     /// The Mac window's subtitle: "Claude · Working", with the folder when it has a name.
@@ -526,6 +539,7 @@ struct SessionDetailView: View {
                     if summary.cwd != nil {
                         Button { showChanges = true } label: { Label("Changes", systemImage: "plusminus") }
                     }
+                    Button { showFiles = true } label: { Label("Files", systemImage: "doc.on.doc") }
                     let others = AskAnother.agents(for: summary)
                     if !others.isEmpty {
                         Menu {
@@ -687,6 +701,7 @@ struct TimelineRow: View {
     var openAsks: Set<String> = []
     /// Asks and their replies, paired.
     var exchanges: [PeerExchange] = []
+    @Environment(\.terminalLook) private var terminal
 
     var body: some View {
         switch item {
@@ -700,6 +715,9 @@ struct TimelineRow: View {
             .padding(.vertical, 2)
         case .user(_, let text, _, _) where AgentMessage(text) != nil:
             AgentMessageRow(message: AgentMessage(text)!)
+        case .user(_, let raw, let fromPhone, _) where terminal:
+            let parts = AttachedFiles.split(raw)
+            TerminalUserRow(text: parts?.text ?? raw, files: parts?.files, fromPhone: fromPhone, agent: agent)
         case .user(_, let raw, let fromPhone, _):
             let parts = AttachedFiles.split(raw)
             let text = parts?.text ?? raw
@@ -719,8 +737,12 @@ struct TimelineRow: View {
                     }
                 }
             }
+        case .assistant(let id, let text, _) where terminal:
+            TerminalReplyRow(id: id, raw: text, agent: agent, isLatest: id == latestReplyId)
         case .assistant(let id, let text, _):
             ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId)
+        case .tool(_, let tool) where terminal:
+            TerminalToolRow(item: tool, cwd: cwd, agent: agent)
         case .tool(_, let tool):
             // Runs of tool calls sit close together (the list's spacing is 12).
             ToolCallRow(item: tool, title: displayTitle(tool.tool, cwd: cwd))
@@ -1740,7 +1762,9 @@ struct PendingPromptRow: View {
     let prompt: SessionTimeline.PendingPrompt
     /// Send it again (nil while disconnected).
     var retry: (() -> Void)?
+    var agent: AgentKind = .unknown
     let dismiss: () -> Void
+    @Environment(\.terminalLook) private var terminal
 
     private var label: String {
         if let why = prompt.failed { return "Not sent: \(why)" }
@@ -1752,6 +1776,20 @@ struct PendingPromptRow: View {
     }
 
     var body: some View {
+        if terminal {
+            // As it will show once the agent has it, dimmed, with its status under it.
+            VStack(alignment: .leading, spacing: 4) {
+                TerminalUserRow(text: AttachedFiles.split(prompt.text)?.text ?? prompt.text,
+                                files: AttachedFiles.split(prompt.text)?.files, fromPhone: true, agent: agent)
+                    .opacity(0.7)
+                status(alignment: .leading)
+            }
+        } else {
+            bubble
+        }
+    }
+
+    private var bubble: some View {
         HStack {
             Spacer(minLength: 56)
             VStack(alignment: .trailing, spacing: 4) {
@@ -1766,9 +1804,17 @@ struct PendingPromptRow: View {
                         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
+                status(alignment: .trailing)
+            }
+        }
+    }
+
+    /// Where it is ("Sending…", "Queued on Mac", …) and what to do if it's stuck.
+    private func status(alignment: HorizontalAlignment) -> some View {
+            VStack(alignment: alignment, spacing: 4) {
                 Text(label).font(.caption2)
                     .foregroundStyle(prompt.failed != nil ? AnyShapeStyle(Theme.attention) : AnyShapeStyle(.secondary))
-                    .multilineTextAlignment(.trailing)
+                    .multilineTextAlignment(alignment == .leading ? .leading : .trailing)
                 // Re-checked every 15 s, so a bubble that stays gets its Dismiss.
                 TimelineView(.periodic(from: .now, by: 15)) { _ in
                     if prompt.stale && !prompt.unconfirmed && prompt.failed == nil {
@@ -1784,7 +1830,6 @@ struct PendingPromptRow: View {
                     .font(.footnote)
                 }
             }
-        }
     }
 }
 
@@ -2160,14 +2205,23 @@ struct LivePreviewRow: View {
         let reduceMotion: Bool
     }
 
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let chunk {
-                if let table = chunk.table {
-                    ReplyText(preview: table, revealed: reduceMotion ? nil : revealed)
-                } else {
-                    Text(Self.reveal(chunk.formatted, upTo: reduceMotion ? chunk.count : revealed))
-                        .font(ReplyText.prose).lineSpacing(3)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            // Drawn as the reply will be once it's done, so it doesn't change look.
+            if terminal, chunk != nil {
+                Text(TerminalLook.reply(agent)).font(terminalFont)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                if let chunk {
+                    if let table = chunk.table {
+                        ReplyText(preview: table, revealed: reduceMotion ? nil : revealed)
+                    } else {
+                        Text(Self.reveal(chunk.formatted, upTo: reduceMotion ? chunk.count : revealed))
+                            .font(terminal ? terminalFont : ReplyText.prose).lineSpacing(terminal ? 2 : 3)
+                    }
                 }
             }
         }

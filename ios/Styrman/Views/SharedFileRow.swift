@@ -49,7 +49,7 @@ struct SharedFileRow: View {
 
     private var card: some View {
         HStack(spacing: 12) {
-            Image(systemName: file.mime == "application/pdf" ? "doc.richtext" : "photo")
+            Image(systemName: file.mime == "application/pdf" ? "doc.richtext" : file.mime.hasPrefix("image/") ? "photo" : "doc.text")
                 .font(.title2).foregroundStyle(.secondary)
                 .frame(width: 44, height: 44)
                 .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))

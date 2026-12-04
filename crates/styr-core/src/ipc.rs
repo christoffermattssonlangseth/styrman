@@ -219,6 +219,10 @@ pub enum Request {
         /// agent opens as a tab there instead of in a workspace of its own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cmux_workspace: Option<String>,
+        /// The terminal `styr new` ran in (`STYR_LAUNCH_ID`): an agent starting a
+        /// helper, which phones then show under that agent's session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
     },
     /// `/styr` caught by a `styr <agent>` terminal wrapper (Codex rejects unknown
     /// slash commands before any hook sees them).
@@ -470,6 +474,11 @@ pub fn key_bytes(name: &str) -> Option<&'static [u8]> {
         "space" => b" ",
         "y" => b"y",
         "n" => b"n",
+        // Codex's hook review: "t trust" for the hook on screen.
+        "t" => b"t",
+        "r" => b"r",
+        "q" => b"q",
+        "delete" => b"\x7f",
         "1" => b"1",
         "2" => b"2",
         "3" => b"3",
@@ -498,6 +507,11 @@ pub struct TerminalPrompt {
     pub options: Vec<String>,
     /// The highlighted option.
     pub selected: usize,
+    /// When set, the key (a `key_bytes` name) that answers with each option, for a
+    /// screen answered by keys rather than by picking from a list (Codex's
+    /// one-hook review: `t` trusts, Esc goes back).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

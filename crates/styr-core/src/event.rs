@@ -267,6 +267,9 @@ pub enum OptionKind {
     AllowAlways,
     RejectOnce,
     RejectAlways,
+    /// Neither allows nor denies: a step in the agent's own menu, such as Codex's
+    /// "Review hooks". The phone shows it by its label and never as a one-tap approve.
+    Other,
 }
 
 /// The option a question (Claude's AskUserQuestion) offers: the phone answers it

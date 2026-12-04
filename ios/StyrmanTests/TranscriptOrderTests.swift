@@ -165,12 +165,28 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
     @Test func mentionedFilesAreLinks() {
         #expect(FileMention.paths(in: "and `VILMAS_SKRIVBOK.pdf` (92 pages) is rebuilt") == ["VILMAS_SKRIVBOK.pdf"])
         #expect(FileMention.paths(in: "Saved figs/umap.PNG and ./out/a.jpeg, see ~/x/b.svg.") == ["figs/umap.PNG", "./out/a.jpeg", "~/x/b.svg"])
-        #expect(FileMention.paths(in: "https://example.com/paper.pdf and notes.txt and a.pdfx").isEmpty)
+        #expect(FileMention.paths(in: "https://example.com/paper.pdf and main.rs and a.pdfx").isEmpty)
         let a = ReplyText.inline("Open `BOOK.pdf` or [the site](https://x.org/a.pdf)")
         let links = a.runs.compactMap(\.link)
         #expect(links.count == 2)
         #expect(FileMention.path(of: links[0]) == "BOOK.pdf")
         #expect(links[1].absoluteString == "https://x.org/a.pdf", "a link it already has stays")
+    }
+
+    /// The Files list: shown, written and mentioned files, each once, newest first,
+    /// only kinds the phone opens.
+    @Test func filesListsWhatTheSessionMadeAndNamed() throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.apply([
+            try event(1, ms: 1_000, #"{"type":"tool_call","call":"w1","tool":{"name":"Write","kind":"edit","title":"Write report.docx","input":{},"locations":["/r/out/report.docx"]},"status":"completed"}"#),
+            try event(2, ms: 1_100, #"{"type":"tool_call","call":"w2","tool":{"name":"Edit","kind":"edit","title":"Edit main.rs","input":{},"locations":["/r/src/main.rs"]},"status":"completed"}"#),
+            try event(3, ms: 1_200, source: "daemon", #"{"type":"file_shared","file":"ab12-umap.png","name":"umap.png","mime":"image/png","bytes":2048}"#),
+            try event(4, ms: 1_300, #"{"type":"assistant_message","message":"m1","text":"Wrote `out/report.docx` and the summary in notes.md.","mode":"final"}"#),
+        ])
+        let files = SessionFile.collect(t.items, cwd: "/r")
+        #expect(files.map(\.name) == ["report.docx", "notes.md", "umap.png"], "in the order the reply names them")
+        #expect(files[0].source == .changed, "written, then named: still written")
+        #expect(files[0].place(in: "/r") == "out")
     }
 
     /// A figure the agent showed (`styr show`) lands in the conversation, in order.

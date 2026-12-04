@@ -4,6 +4,8 @@ struct SettingsView: View {
     @Environment(Machines.self) private var machines
     @Environment(\.dismiss) private var dismiss
     @State private var showRules = false
+    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     #if !targetEnvironment(macCatalyst)
     @State private var liveActivity = LiveActivities.shared.enabled
     #endif
@@ -78,6 +80,16 @@ struct SettingsView: View {
                 }
             } footer: {
                 Text("Standing instructions given to every agent Styrman starts or wraps. Rules apply from an agent's next start.")
+            }
+            Section {
+                Toggle("Terminal look", isOn: $terminalLook)
+                if terminalLook {
+                    Picker("Text size", selection: $terminalSize) {
+                        ForEach(TerminalLook.Size.allCases) { Text($0.label).tag($0) }
+                    }
+                }
+            } footer: {
+                Text("Conversations look like the agents' own terminals: monospaced, each tool call on its own line, with each CLI's markers.")
             }
             VoiceSettings()
             #if !targetEnvironment(macCatalyst)

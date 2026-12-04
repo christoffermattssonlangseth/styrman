@@ -461,6 +461,7 @@ async fn screen_permission_reaches_a_watching_phone_live() {
             "No, and tell Codex what to do differently".into(),
         ],
         selected: 0,
+        keys: Vec::new(),
     };
     d.call(Request::TerminalPrompt {
         launch_id: "L".into(),
@@ -606,7 +607,7 @@ async fn rules_and_pipeline_phone_protocol() {
     assert_eq!(tasks[0].created_by, format!("phone:{}", paired.device_id));
     let wire = serde_json::to_value(&tasks[0]).unwrap();
     assert_eq!(wire["state"], "queued");
-    assert!(wire.get("position").is_none());
+    assert_eq!(wire["position"], 0, "its place in the folder's queue");
     assert!(
         matches!(recv(&mut observer).await, ServerMsg::Tasks { tasks: pushed, paused: true } if pushed == tasks)
     );

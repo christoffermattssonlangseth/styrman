@@ -105,6 +105,9 @@ fn always_persisted(kind: &EventKind) -> bool {
     )
 }
 
+/// How long a session's terminal may stay detached, when its agent never reported
+/// its process, before the session counts as ended (it closed, or its agent quit).
+const WRAPPER_GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 /// Why a session can't take an action its wrapper doesn't know yet.
 const OLDER_WRAPPER: &str = "This session was started before Styrman was updated. Start it again";
 
@@ -865,7 +868,10 @@ impl Daemon {
             g.store
                 .sessions()?
                 .into_iter()
-                .filter(|r| r.agent_pid.is_some())
+                .filter(|r| {
+                    r.agent_pid.is_some()
+                        || self.terminals.wrapper_gone_for(&r.id, WRAPPER_GONE_AFTER)
+                })
                 .filter(|r| {
                     g.trackers.get(&r.id).map(|t| t.status())
                         != Some(styr_core::SessionStatus::Done)
@@ -874,14 +880,18 @@ impl Daemon {
         };
         let mut n = 0;
         for rec in candidates {
-            let pid = rec.agent_pid.expect("filtered") as libc::pid_t;
-            // SAFETY: kill with signal 0 only checks that the process exists.
-            let alive = unsafe { libc::kill(pid, 0) } == 0
-                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            let alive = match rec.agent_pid {
+                // SAFETY: kill with signal 0 only checks that the process exists.
+                Some(pid) => {
+                    (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
+                        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                }
+                None => false,
+            };
             if alive {
                 continue;
             }
-            tracing::info!(session = %rec.id, pid, "agent process is gone; ending the session");
+            tracing::info!(session = %rec.id, pid = ?rec.agent_pid, "agent process is gone; ending the session");
             self.ingest(
                 &SessionUpdate::for_native(rec.native.clone()),
                 EventSource::Daemon,
@@ -969,6 +979,7 @@ impl Daemon {
                 };
                 format!("{name} {} hasn't been checked with Styrman yet. Run `styr doctor --live` on the Mac.", a.version)
             })
+            .chain(crate::gatekeeper::codex_warning())
             .collect()
     }
 
@@ -1792,12 +1803,13 @@ impl Daemon {
                 cwd,
                 prompt,
                 cmux_workspace,
+                launch_id,
             } => self
-                .start_session_in(
+                .start_from_cli(
                     agent,
                     &cwd.to_string_lossy(),
                     prompt,
-                    "cli".into(),
+                    launch_id.as_deref(),
                     cmux_workspace.as_deref(),
                 )
                 .map(|session| Response::SessionStarting { session }),

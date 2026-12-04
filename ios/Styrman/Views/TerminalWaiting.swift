@@ -65,7 +65,8 @@ struct TerminalKeys: View {
 
     private static let rows: [[(String, String)]] = [
         [("esc", "Esc"), ("tab", "Tab"), ("up", "↑"), ("down", "↓"), ("left", "←"), ("right", "→"), ("enter", "Enter")],
-        [("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("space", "Space"), ("y", "y"), ("n", "n")],
+        [("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("space", "Space"), ("y", "y"), ("n", "n"), ("t", "t")],
+        [("6", "6"), ("7", "7"), ("8", "8"), ("9", "9"), ("r", "r"), ("q", "q"), ("delete", "⌫")],
     ]
 
     var body: some View {

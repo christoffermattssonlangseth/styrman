@@ -29,6 +29,29 @@ pub fn mime_of(path: &Path) -> Option<&'static str> {
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
         "pdf" => "application/pdf",
+        // Documents and data an agent makes, for Quick Look on the phone.
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "rtf" => "application/rtf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "doc" => "application/msword",
+        "xls" => "application/vnd.ms-excel",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "key" => "application/vnd.apple.keynote",
+        "pages" => "application/vnd.apple.pages",
+        "numbers" => "application/vnd.apple.numbers",
+        "epub" => "application/epub+zip",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
         _ => return None,
     })
 }
@@ -52,7 +75,7 @@ impl Daemon {
         };
         let mime = mime_of(path).with_context(|| {
             format!(
-                "{} isn't a kind the phone can show (images: png, jpg, gif, webp, heic, tiff, svg; or pdf)",
+                "{} isn't a kind the phone can show (images, pdf, text, markdown, csv, json, html, Office and iWork documents, epub, audio, video)",
                 path.display()
             )
         })?;
@@ -115,7 +138,7 @@ impl Daemon {
         Ok((bytes, mime))
     }
 
-    /// A file the session mentions (a PDF or an image named in a reply), for the phone
+    /// A file the session mentions or changed (a PDF, image or document), for the phone
     /// to open: `path` as written, relative to the session's folder or absolute. A
     /// bare name not found there is looked for in its subfolders (agents often name
     /// just the file). Not there: the folders of the other shared sessions, newest
@@ -131,7 +154,7 @@ impl Daemon {
             .filter(|s| s.shared)
             .context("no such session")?;
         let path = path.trim().trim_start_matches("./");
-        let mime = mime_of(Path::new(path)).context("not a PDF or an image")?;
+        let mime = mime_of(Path::new(path)).context("not a kind of file the phone can open")?;
         let own = s.cwd.clone().context("this session has no folder")?;
         let mut roots = vec![own.clone()];
         for p in self.peers(Some(&s.id))? {
@@ -250,13 +273,16 @@ mod tests {
         .unwrap();
         let fig = tmp.path().join("umap.png");
         std::fs::write(&fig, b"\x89PNG fake").unwrap();
-        let other = tmp.path().join("notes.csv");
+        let other = tmp.path().join("build.rs");
         std::fs::write(&other, b"a,b").unwrap();
 
         let s = d.set_sharing(&native, false).unwrap();
         assert!(d.show_file(&s, &fig, None).is_err(), "not shared");
         d.set_sharing(&native, true).unwrap();
-        assert!(d.show_file(&s, &other, None).is_err(), "not an image");
+        assert!(
+            d.show_file(&s, &other, None).is_err(),
+            "not a kind the phone opens"
+        );
 
         let file = d.show_file(&s, &fig, Some(" UMAP ".into())).unwrap();
         std::fs::remove_file(&fig).unwrap();
@@ -285,7 +311,8 @@ mod tests {
         let repo = tmp.path().join("skrivbok");
         std::fs::create_dir_all(repo.join("out")).unwrap();
         std::fs::write(repo.join("out/BOOK.pdf"), b"%PDF-1.7").unwrap();
-        std::fs::write(repo.join("notes.txt"), b"secret").unwrap();
+        std::fs::write(repo.join("notes.txt"), b"notes").unwrap();
+        std::fs::write(repo.join(".env"), b"secret").unwrap();
         std::fs::write(tmp.path().join("outside.pdf"), b"%PDF").unwrap();
         let native = NativeSessionRef::new(AgentKind::Antigravity, "n");
         let mut up = SessionUpdate::for_native(native.clone());
@@ -310,9 +337,10 @@ mod tests {
             d.mentioned_file(&s, abs.to_str().unwrap()).is_ok(),
             "absolute, inside"
         );
+        assert!(d.mentioned_file(&s, "notes.txt").is_ok(), "a document");
         assert!(
-            d.mentioned_file(&s, "notes.txt").is_err(),
-            "not a PDF or image"
+            d.mentioned_file(&s, ".env").is_err(),
+            "not a kind the phone opens"
         );
         assert!(
             d.mentioned_file(&s, "../outside.pdf").is_err(),
@@ -346,7 +374,8 @@ mod tests {
     fn only_kinds_a_phone_can_show() {
         assert_eq!(mime_of(Path::new("fig/umap.PNG")), Some("image/png"));
         assert_eq!(mime_of(Path::new("report.pdf")), Some("application/pdf"));
-        assert_eq!(mime_of(Path::new("data.csv")), None);
+        assert_eq!(mime_of(Path::new("data.csv")), Some("text/csv"));
+        assert_eq!(mime_of(Path::new("main.rs")), None);
         assert_eq!(mime_of(Path::new("Makefile")), None);
     }
 }

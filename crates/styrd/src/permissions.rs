@@ -66,9 +66,12 @@ impl Broker {
             .options
             .iter()
             .find(|o| {
-                o.id == option
-                    || (o.id == styr_core::event::ANSWER_OPTION
-                        && styr_core::event::answers_of(option).is_some())
+                // A question's option counts only with the answers in it.
+                if o.id == styr_core::event::ANSWER_OPTION {
+                    styr_core::event::answers_of(option).is_some()
+                } else {
+                    o.id == option
+                }
             })
             .map(|o| o.kind)
             .ok_or_else(|| ResolveError::BadOption(option.to_owned()))?;
@@ -179,5 +182,45 @@ impl Daemon {
                 PermissionOutcome::TimedOut
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A question is answered only with what was picked: a bare "answer" (a one-tap
+    /// approve) closed Claude's question unanswered.
+    #[test]
+    fn a_question_needs_its_answers() {
+        let b = Broker::default();
+        let session = SessionId::from("S");
+        let request = RequestId::generate();
+        let (tx, _rx) = oneshot::channel();
+        b.lock().insert(
+            request.clone(),
+            Pending {
+                session: session.clone(),
+                options: vec![PermissionOption {
+                    id: styr_core::event::ANSWER_OPTION.into(),
+                    kind: OptionKind::Other,
+                    label: "Answer".into(),
+                }],
+                tx,
+            },
+        );
+        assert_eq!(
+            b.resolve(&session, &request, "answer", "phone".into()),
+            Err(ResolveError::BadOption("answer".into()))
+        );
+        assert_eq!(
+            b.resolve(
+                &session,
+                &request,
+                r#"answer:{"Which?":"A"}"#,
+                "phone".into()
+            ),
+            Ok(())
+        );
     }
 }
