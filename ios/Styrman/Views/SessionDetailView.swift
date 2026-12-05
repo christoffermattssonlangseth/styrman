@@ -19,6 +19,7 @@ struct SessionDetailView: View {
     @State private var confirmEnd = false
     @State private var showTerminal = false
     @State private var showBrief = false
+    @State private var showAskPeers = false
     @State private var showChanges = false
     @State private var showFiles = false
     @State private var showModel = false
@@ -136,6 +137,9 @@ struct SessionDetailView: View {
         .sheet(isPresented: $showTerminal) { TerminalSheet(sessionId: sessionId, agent: agent) }
         .sheet(isPresented: $showModel) { ModelSheet(sessionId: sessionId, agent: agent) }
         .sheet(isPresented: $showUsage) { UsageView() }
+        .sheet(isPresented: $showAskPeers) {
+            AskPeersSheet(sessionId: sessionId) { prefix in composerPrefill = prefix }
+        }
         .sheet(isPresented: $showBrief) {
             NavigationStack {
                 BriefView(session: briefLead, open: { id in
@@ -581,8 +585,10 @@ struct SessionDetailView: View {
                     }
                     Button { showFiles = true } label: { Label("Files", systemImage: "doc.on.doc") }
                     let others = AskAnother.agents(for: summary)
-                    let peerSessions = AskAnother.others(for: summary, in: connection.sessions)
-                    if !others.isEmpty || !peerSessions.isEmpty {
+                    // Agents in other repos are listed in a sheet, not here: reading every
+                    // session in this menu redrew it whenever any agent's status changed,
+                    // and a menu redrawn under your finger closes or never opens.
+                    if !others.isEmpty || connection.sessions.count > 1 {
                         Menu {
                             ForEach(others, id: \.self) { a in
                                 Section(a.displayName) {
@@ -596,27 +602,9 @@ struct SessionDetailView: View {
                                     }
                                 }
                             }
-                            if !peerSessions.isEmpty {
-                                Section("In other repos") {
-                                    ForEach(peerSessions) { peer in
-                                        Menu {
-                                            Button {
-                                                _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(from: peer))
-                                            } label: {
-                                                Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
-                                            }
-                                            Button {
-                                                composerPrefill = AskAnother.askPrefix(peer)
-                                            } label: {
-                                                Label("Ask…", systemImage: "text.bubble")
-                                            }
-                                        } label: {
-                                            Text("\(AskAnother.repo(of: peer)) · \(peer.agent.displayName)")
-                                            if let subtitle = AskAnother.subtitle(of: peer) {
-                                                Text(subtitle)
-                                            }
-                                        }
-                                    }
+                            Section {
+                                Button { showAskPeers = true } label: {
+                                    Label("In other repos…", systemImage: "folder.badge.person.crop")
                                 }
                             }
                         } label: {
@@ -2489,11 +2477,32 @@ struct WorkingRow: View {
 /// real and stays.
 enum Seaway {
     static let words = [
-        "Steering", "Tacking", "Trimming the sails", "Taking soundings", "Plotting a course",
-        "Hauling in", "Reefing", "Charting", "Coiling lines", "Keeping watch",
-        "Weighing anchor", "Hoisting sail", "Holding course", "Beating to windward",
-        "Making way", "Splicing", "Reading the stars", "Running before the wind",
-        "Rounding the mark", "Heaving to",
+        "Steering", "Tacking", "Jibing", "Trimming the sails", "Easing the sheets", "Hauling in", "Reefing",
+        "Shaking out a reef", "Hoisting sail", "Dousing the spinnaker", "Setting the jib", "Furling",
+        "Taking soundings", "Plotting a course", "Charting", "Reading the chart", "Taking a bearing",
+        "Shooting the sun", "Reading the stars", "Dead reckoning", "Checking the compass",
+        "Logging the knots", "Swinging the lead", "Coiling lines", "Splicing", "Whipping a rope end",
+        "Tying a bowline", "Belaying", "Making fast", "Casting off", "Weighing anchor", "Dropping anchor",
+        "Kedging", "Warping out", "Heaving to", "Holding course", "Keeping watch", "Standing the dog watch",
+        "Ringing eight bells", "Making way", "Beating to windward", "Close-hauled", "Reaching",
+        "Running before the wind", "Wing on wing", "Rounding the mark", "Riding the swell",
+        "Catching the tide", "Waiting for the tide", "Crossing the bar", "Clearing the headland",
+        "Threading the channel", "Following the leading lights", "Giving way", "Hailing a passing ship",
+        "Raising the burgee", "Signalling with flags", "Scrubbing the deck", "Swabbing the deck", "Bailing",
+        "Pumping the bilge", "Tarring the seams", "Caulking", "Mending sails", "Polishing the brass",
+        "Stowing the gear", "Lashing down", "Battening the hatches", "Checking the rigging",
+        "Climbing the ratlines", "Up in the crow's nest", "Spotting land", "Sighting a lighthouse",
+        "Spotting dolphins", "Feeding the gulls", "Fishing off the stern", "Brewing ship's coffee",
+        "Stirring the galley pot", "Sharing a tot", "Singing a shanty", "Spinning a yarn", "Tying knots",
+        "Sailing by the lee", "Hove to for a think", "Coming about", "Bearing away", "Luffing up", "Pinching",
+        "Surfing a wave", "Ghosting along", "Drifting on the current", "Setting the storm jib",
+        "Riding out a squall", "Reading the clouds", "Feeling the wind shift", "Checking the barometer",
+        "Listening to the shipping forecast", "Trimming the ballast", "Rowing ashore", "Paddling",
+        "Mooring up", "Picking up a buoy", "Rafting up", "Entering the harbour", "Docking",
+        "Setting the anchor watch", "Drying the oilskins", "Taking a reef in", "Lowering the dinghy",
+        "Sculling", "Inspecting the hull", "Polishing the binnacle", "Calling the helm",
+        "Adjusting the trim tab", "Watching the telltales", "Counting the waves", "Sounding the foghorn",
+        "Ringing the ship's bell", "Checking the tide tables", "Navigating by moonlight", "Sailing home",
     ]
 
     nonisolated static func label(_ agent: String?) -> String {
@@ -2502,8 +2511,11 @@ enum Seaway {
         guard !word.isEmpty else { return "Under way…" }
         // One word (hyphens allowed): the agent's whimsy. More: real words, kept.
         guard !word.contains(" ") else { return raw }
-        // A stable pick (Swift's hashValue changes per launch).
-        let h = word.lowercased().unicodeScalars.reduce(UInt64(5381)) { ($0 &* 33) &+ UInt64($1.value) }
+        // A stable pick (Swift's hashValue changes per launch): FNV-1a, which mixes
+        // every letter in whatever the list's length (djb2's ×33 didn't with 121 words).
+        let h = word.lowercased().unicodeScalars.reduce(UInt64(0xcbf29ce484222325)) {
+            ($0 ^ UInt64($1.value)) &* 0x100000001b3
+        }
         return words[Int(h % UInt64(words.count))] + "…"
     }
 }
@@ -3559,5 +3571,58 @@ struct GoalStrip: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Goal, revision \(brief.rev): \(brief.text)")
         .accessibilityHint("Opens the goal brief")
+    }
+}
+
+
+/// Agents in other repos to ask, from ⋯ → Ask another agent → In other repos….
+/// A sheet rather than a submenu, so the list can follow every agent's status
+/// without redrawing the ⋯ menu.
+struct AskPeersSheet: View {
+    let sessionId: String
+    let ask: (String) -> Void
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let me = connection.sessions.first(where: { $0.id == sessionId }) {
+                    let peers = AskAnother.others(for: me, in: connection.sessions)
+                    if peers.isEmpty {
+                        ContentUnavailableView("No agents in other repos",
+                                               systemImage: "person.2.slash",
+                                               description: Text("Share an agent in another repo and it shows up here."))
+                    } else {
+                        List(peers) { peer in
+                            VStack(alignment: .leading, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(AskAnother.repo(of: peer)) · \(peer.agent.displayName)").font(.headline)
+                                    if let subtitle = AskAnother.subtitle(of: peer) {
+                                        Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                    }
+                                }
+                                HStack {
+                                    Button {
+                                        _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(from: peer))
+                                        dismiss()
+                                    } label: { Label("Second opinion", systemImage: "bubble.left.and.bubble.right") }
+                                    Button {
+                                        ask(AskAnother.askPrefix(peer))
+                                        dismiss()
+                                    } label: { Label("Ask…", systemImage: "text.bubble") }
+                                }
+                                .buttonStyle(.bordered)
+                                .font(.subheadline)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Ask an agent in another repo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+        }
     }
 }

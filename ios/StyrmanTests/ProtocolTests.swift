@@ -718,7 +718,7 @@ struct FixesTests {
         #expect(Seaway.label(nil) == "Under way…")
         #expect(Seaway.label("  ") == "Under way…")
         let picks = Set(["Crunching…", "Forming…", "Clauding…", "Pondering…", "Brewing…", "Noodling…"].map(Seaway.label))
-        #expect(picks.count > 2, "different verbs, different words")
+        #expect(picks.count >= 5, "different verbs, different words")
     }
 
     /// An option kind from a newer Mac doesn't hide the whole approval.
