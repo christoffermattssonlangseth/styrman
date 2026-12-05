@@ -259,6 +259,35 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_pid: Option<u32>,
     },
+    Audit {
+        since_ms: i64,
+        limit: usize,
+        person: Option<String>,
+    },
+    /// Start pairing a phone and link it to `person` (id or name) when redeemed.
+    CreatePairingFor {
+        person: String,
+    },
+    ListPeople,
+    AddPerson {
+        name: String,
+        role: String,
+    },
+    SetPersonRole {
+        person: String,
+        role: String,
+    },
+    RemovePerson {
+        person: String,
+    },
+    LinkDevice {
+        device: String,
+        person: String,
+    },
+    GetTeamMode,
+    SetTeamMode {
+        mode: String,
+    },
 }
 
 fn default_limit() -> u32 {
@@ -409,6 +438,27 @@ pub enum Response {
     Error {
         message: String,
     },
+    Audit {
+        entries: Vec<crate::audit::AuditEntry>,
+    },
+    People {
+        people: Vec<PersonInfo>,
+    },
+    PersonAdded {
+        person: PersonInfo,
+    },
+    TeamMode {
+        mode: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonInfo {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 /// Metadata an adapter learned about a session; `None` fields leave stored values alone.

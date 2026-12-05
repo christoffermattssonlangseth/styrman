@@ -665,3 +665,97 @@ async fn ideas_sync_phone_and_cli_changes_to_all_connections() {
     }
     d.stop().await;
 }
+
+/// Team mode: a phone acts as its person, with that person's role. An unlinked
+/// phone and a viewer are refused anything that steers agents, and each refusal is
+/// in the audit log; personal mode (the default) refuses nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_mode_checks_the_person_behind_each_phone() {
+    let d = Daemon::start().await;
+    let add = |name: &'static str, role: &'static str| Request::AddPerson {
+        name: name.into(),
+        role: role.into(),
+    };
+    let Response::PersonAdded { person: owner } = d.call(add("Ana", "owner")).await else {
+        panic!("owner not added")
+    };
+    let Response::PersonAdded { person: viewer } = d.call(add("Vik", "viewer")).await else {
+        panic!("viewer not added")
+    };
+    let (owner_dev, mut owner_ws) = team_phone(&d).await;
+    let (viewer_dev, mut viewer_ws) = team_phone(&d).await;
+    let (_, mut stranger_ws) = team_phone(&d).await;
+    for (device, person) in [(&owner_dev, &owner.id), (&viewer_dev, &viewer.id)] {
+        d.call(Request::LinkDevice {
+            device: device.clone(),
+            person: person.clone(),
+        })
+        .await;
+    }
+    let rule = json!({"type":"set_rule","scope":"","text":"Use local fixtures"});
+
+    // Personal mode: an unlinked phone may still do everything.
+    send(&mut stranger_ws, rule.clone()).await;
+    assert!(matches!(
+        recv(&mut stranger_ws).await,
+        ServerMsg::Rules { .. }
+    ));
+
+    d.call(Request::SetTeamMode {
+        mode: "team".into(),
+    })
+    .await;
+    let refused = |m: ServerMsg| matches!(m, ServerMsg::Error { message, .. } if message.starts_with("Not allowed"));
+    send(&mut stranger_ws, rule.clone()).await;
+    assert!(refused(recv(&mut stranger_ws).await), "unlinked phone");
+    send(&mut viewer_ws, rule.clone()).await;
+    assert!(refused(recv(&mut viewer_ws).await), "viewer");
+    send(&mut viewer_ws, json!({"type":"get_rules"})).await;
+    assert!(
+        matches!(recv(&mut viewer_ws).await, ServerMsg::Rules { .. }),
+        "a viewer may read"
+    );
+    send(&mut owner_ws, rule).await;
+    assert!(
+        matches!(recv(&mut owner_ws).await, ServerMsg::Rules { .. }),
+        "owner"
+    );
+
+    let Response::Audit { entries } = d
+        .call(Request::Audit {
+            since_ms: 0,
+            limit: 50,
+            person: None,
+        })
+        .await
+    else {
+        panic!("no audit")
+    };
+    let denied: Vec<_> = entries
+        .iter()
+        .filter(|e| e.kind == styr_core::audit::AuditKind::Denied)
+        .collect();
+    assert_eq!(denied.len(), 2, "{entries:?}");
+    assert!(
+        denied
+            .iter()
+            .any(|e| e.person_id.as_deref() == Some(viewer.id.as_str()))
+    );
+    assert!(denied.iter().any(|e| e.person_id.is_none()));
+    drop((owner_ws, viewer_ws, stranger_ws));
+    d.stop().await;
+}
+
+/// Pair a phone and connect it: (device id, socket past hello and sessions).
+async fn team_phone(d: &Daemon) -> (String, Ws) {
+    let (code, _, urls) = d.pairing().await;
+    let paired: PairResponse = pair(d, &http_base(&urls[0]), &code)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let mut ws = connect(&urls[0], &paired.token).await.unwrap();
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Hello { .. }));
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Sessions { .. }));
+    (paired.device_id, ws)
+}

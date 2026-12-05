@@ -368,7 +368,7 @@ fn is_tty(fd: RawFd) -> bool {
     unsafe { libc::isatty(fd) == 1 }
 }
 
-fn winsize(fd: RawFd) -> Option<libc::winsize> {
+pub(crate) fn winsize(fd: RawFd) -> Option<libc::winsize> {
     // SAFETY: TIOCGWINSZ fills a winsize we own.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0).then_some(ws)

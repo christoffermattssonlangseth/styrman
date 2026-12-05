@@ -14,6 +14,7 @@ pub mod live;
 pub mod models;
 pub mod peers;
 pub mod permissions;
+pub mod policy;
 pub mod prompts;
 pub mod push;
 pub mod quick;

@@ -43,6 +43,8 @@ pub enum BusMsg {
     TerminalFrame(SessionId, String, bool, u16, u16),
 }
 
+#[path = "audit.rs"]
+pub mod audit;
 #[path = "briefs.rs"]
 mod briefs;
 #[path = "digest.rs"]
@@ -51,6 +53,7 @@ pub(crate) mod digest;
 mod ideas;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;
+pub use crate::policy;
 
 pub struct Daemon {
     inner: Mutex<Inner>,
@@ -176,6 +179,10 @@ impl Daemon {
             said: HashMap::new(),
         };
         let now = now_ms();
+        const AUDIT_RETENTION_MS: i64 = 180 * 24 * 60 * 60 * 1_000;
+        if let Err(error) = inner.store.prune_audit(now - AUDIT_RETENTION_MS) {
+            tracing::warn!(%error, "could not prune audit log");
+        }
         inner.store.fail_interrupted_tasks(now)?;
         let mut relink = Vec::new();
         for rec in inner.store.sessions()? {
@@ -1872,9 +1879,9 @@ impl Daemon {
         code: &str,
         device_name: &str,
     ) -> Result<Option<styr_core::phone::PairResponse>> {
-        if !self.auth.redeem(code) {
+        let Some(person_id) = self.auth.redeem_with_person(code) else {
             return Ok(None);
-        }
+        };
         let id = SessionId::generate().0; // a ULID
         let secret = crate::auth::new_secret();
         let name: String = device_name.trim().chars().take(64).collect();
@@ -1883,13 +1890,15 @@ impl Daemon {
         } else {
             name
         };
-        self.lock().store.insert_device(
-            &id,
-            &name,
-            &crate::auth::hash_secret(&secret),
-            now_ms(),
-        )?;
-        tracing::info!(device = %id, %name, "paired a new device");
+        {
+            let mut g = self.lock();
+            g.store
+                .insert_device(&id, &name, &crate::auth::hash_secret(&secret), now_ms())?;
+            if let Some(pid) = person_id.as_deref() {
+                let _ = g.store.link_device_to_person(&id, Some(pid));
+            }
+        }
+        tracing::info!(device = %id, %name, person = ?person_id, "paired a new device");
         Ok(Some(styr_core::phone::PairResponse {
             token: crate::auth::make_token(&id, &secret),
             device_id: id,
@@ -1934,6 +1943,108 @@ impl Daemon {
             .collect())
     }
 
+    pub fn mode(&self) -> policy::Mode {
+        self.lock()
+            .store
+            .team_mode()
+            .unwrap_or(policy::Mode::Personal)
+    }
+
+    pub fn person_for_device(&self, device_id: &str) -> Option<policy::Person> {
+        self.lock()
+            .store
+            .person_for_device(device_id)
+            .ok()
+            .flatten()
+    }
+
+    pub fn session_owner(&self, session: &SessionId) -> Option<String> {
+        self.lock().store.session_started_by(session).ok().flatten()
+    }
+
+    /// Record who started a session from the phone (the owner team mode checks).
+    pub fn set_started_by(&self, session: &SessionId, person_id: &str) {
+        if let Err(error) = self
+            .lock()
+            .store
+            .set_session_started_by(session, Some(person_id))
+        {
+            tracing::warn!(%error, %session, "could not record who started the session");
+        }
+    }
+
+    pub fn authorize(
+        &self,
+        device_id: &str,
+        action: &policy::Action<'_>,
+    ) -> Result<(), policy::Denied> {
+        let g = self.lock();
+        let mode = match g.store.team_mode() {
+            Ok(m) => m,
+            Err(_) => return Err(policy::Denied::new("couldn't read team mode")),
+        };
+        if mode == policy::Mode::Personal {
+            return Ok(());
+        }
+        let person = match g.store.person_for_device(device_id) {
+            Ok(p) => p,
+            Err(_) => {
+                return Err(policy::Denied::new(
+                    "couldn't look up person for this device",
+                ));
+            }
+        };
+        policy::authorize(mode, person.as_ref(), action)
+    }
+
+    fn resolve_person_id(store: &Store, query: &str) -> Result<policy::Person> {
+        let q = query.trim();
+        let people = store.people()?;
+        if let Some(exact) = people.iter().find(|p| p.id == q) {
+            return Ok(exact.clone());
+        }
+        let by_name: Vec<_> = people
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case(q))
+            .cloned()
+            .collect();
+        if by_name.len() == 1 {
+            return Ok(by_name.into_iter().next().unwrap());
+        }
+        if by_name.len() > 1 {
+            anyhow::bail!("more than one person named '{q}' — use the person id");
+        }
+        let by_prefix: Vec<_> = people
+            .iter()
+            .filter(|p| p.id.starts_with(q))
+            .cloned()
+            .collect();
+        match by_prefix.len() {
+            1 => Ok(by_prefix.into_iter().next().unwrap()),
+            0 => anyhow::bail!("no person matching '{q}'"),
+            _ => anyhow::bail!("more than one person matches '{q}' — give more of the id"),
+        }
+    }
+
+    fn resolve_device_id(store: &Store, query: &str) -> Result<String> {
+        let q = query.trim();
+        let up = q.to_ascii_uppercase();
+        let devices = store.devices()?;
+        let active: Vec<_> = devices.into_iter().filter(|d| !d.revoked).collect();
+        if let Some(exact) = active.iter().find(|d| d.id == q || d.id == up) {
+            return Ok(exact.id.clone());
+        }
+        let hits: Vec<_> = active
+            .into_iter()
+            .filter(|d| d.id.starts_with(&up) || d.id.ends_with(&up))
+            .collect();
+        match hits.len() {
+            1 => Ok(hits.into_iter().next().unwrap().id),
+            0 => anyhow::bail!("no active device matching '{q}'"),
+            _ => anyhow::bail!("more than one device matches '{q}' — give more of its id"),
+        }
+    }
+
     /// Whether `request` of `session` is still waiting for an answer.
     pub fn is_open_request(
         &self,
@@ -1952,9 +2063,24 @@ impl Daemon {
             .events_since(session, since_seq, limit.min(5000))
     }
 
+    pub fn audit(&self, entry: audit::AuditEntry) {
+        if let Err(error) = self.lock().store.insert_audit(&entry) {
+            tracing::warn!(%error, "could not write audit entry");
+        }
+    }
+
     /// Answer one IPC request.
     pub async fn handle(self: &Arc<Self>, req: Request) -> Response {
         let result: Result<Response> = match req {
+            Request::Audit {
+                since_ms,
+                limit,
+                person,
+            } => self
+                .lock()
+                .store
+                .audit_entries(since_ms, limit, person.as_deref())
+                .map(|entries| Response::Audit { entries }),
             Request::RulesFor { cwd } => self
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
@@ -2057,6 +2183,98 @@ impl Daemon {
                     host: Self::host_name(),
                 })
             }
+            Request::CreatePairingFor { person } => (|| -> Result<Response> {
+                let p = {
+                    let g = self.lock();
+                    Self::resolve_person_id(&g.store, &person)?
+                };
+                let (code, expires_ms) = self.auth.new_code_for_person(Some(p.id));
+                Ok(Response::Pairing {
+                    code,
+                    expires_ms,
+                    urls: self.api_urls(),
+                    host: Self::host_name(),
+                })
+            })(),
+            Request::ListPeople => (|| -> Result<Response> {
+                let g = self.lock();
+                let people = g
+                    .store
+                    .people()?
+                    .into_iter()
+                    .map(|p| {
+                        let devices = g
+                            .store
+                            .devices_for_person(&p.id)?
+                            .into_iter()
+                            .map(|(id, name)| {
+                                let short: String = id.chars().take(8).collect();
+                                format!("{short} ({name})")
+                            })
+                            .collect();
+                        Ok(styr_core::ipc::PersonInfo {
+                            id: p.id,
+                            name: p.name,
+                            role: p.role.as_str().to_owned(),
+                            devices,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Response::People { people })
+            })(),
+            Request::AddPerson { name, role } => (|| -> Result<Response> {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("person name cannot be empty");
+                }
+                let role: policy::Role = role.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+                let id = SessionId::generate().0;
+                let p = self.lock().store.add_person(&id, trimmed, role, now_ms())?;
+                Ok(Response::PersonAdded {
+                    person: styr_core::ipc::PersonInfo {
+                        id: p.id,
+                        name: p.name,
+                        role: p.role.as_str().to_owned(),
+                        devices: Vec::new(),
+                    },
+                })
+            })(),
+            Request::SetPersonRole { person, role } => (|| -> Result<Response> {
+                let role: policy::Role = role.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+                let mut g = self.lock();
+                let p = Self::resolve_person_id(&g.store, &person)?;
+                g.store.set_person_role(&p.id, role)?;
+                Ok(Response::Ok)
+            })(),
+            Request::RemovePerson { person } => (|| -> Result<Response> {
+                let mut g = self.lock();
+                let p = Self::resolve_person_id(&g.store, &person)?;
+                g.store.remove_person(&p.id)?;
+                Ok(Response::Ok)
+            })(),
+            Request::LinkDevice { device, person } => (|| -> Result<Response> {
+                let mut g = self.lock();
+                let device_id = Self::resolve_device_id(&g.store, &device)?;
+                let p = Self::resolve_person_id(&g.store, &person)?;
+                g.store.link_device_to_person(&device_id, Some(&p.id))?;
+                Ok(Response::Ok)
+            })(),
+            Request::GetTeamMode => Ok(Response::TeamMode {
+                mode: self.mode().as_str().to_owned(),
+            }),
+            Request::SetTeamMode { mode } => (|| -> Result<Response> {
+                let mode: policy::Mode = mode.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+                let mut g = self.lock();
+                if mode == policy::Mode::Team && !g.store.has_owner()? {
+                    anyhow::bail!(
+                        "cannot turn team mode on without at least one owner (run `styr people add <name> --role owner` first)"
+                    );
+                }
+                g.store.set_team_mode(mode)?;
+                Ok(Response::TeamMode {
+                    mode: mode.as_str().to_owned(),
+                })
+            })(),
             Request::StartSession {
                 agent,
                 cwd,
@@ -2359,6 +2577,31 @@ mod tests {
 
     fn daemon() -> Arc<Daemon> {
         Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn audit_ipc_reads_new_entries_and_startup_prunes_old_ones() {
+        use audit::{AuditEntry, AuditKind};
+
+        let store = Store::open_in_memory().unwrap();
+        let mut old = AuditEntry::new(AuditKind::StartSession, "old").person("ada");
+        old.at_ms -= 181 * 24 * 60 * 60 * 1_000;
+        store.insert_audit(&old).unwrap();
+        let daemon = Daemon::open(store, vec![]).unwrap();
+        let recent = AuditEntry::new(AuditKind::Prompt, "recent").person("ada");
+        daemon.audit(recent.clone());
+        assert_eq!(
+            daemon
+                .handle(Request::Audit {
+                    since_ms: 0,
+                    limit: 100,
+                    person: Some("ada".into()),
+                })
+                .await,
+            Response::Audit {
+                entries: vec![recent],
+            }
+        );
     }
 
     fn session(d: &Daemon, native: &str, shared: bool) -> SessionId {
@@ -2708,5 +2951,127 @@ mod tests {
             !d.summary(&done).unwrap().unwrap().shared,
             "the second one still ended"
         );
+    }
+
+    #[tokio::test]
+    async fn people_team_mode_and_pairing_link() {
+        let d = daemon();
+
+        // Personal mode by default: everything allowed even for unknown device.
+        assert_eq!(d.mode(), policy::Mode::Personal);
+        assert!(d.authorize("unknown", &policy::Action::Manage).is_ok());
+
+        // Cannot turn team mode on without an owner.
+        let err = d
+            .handle(Request::SetTeamMode {
+                mode: "team".into(),
+            })
+            .await;
+        assert!(matches!(err, Response::Error { .. }), "{err:?}");
+
+        // Add an owner and a member.
+        let Response::PersonAdded { person: owner } = d
+            .handle(Request::AddPerson {
+                name: "Alice".into(),
+                role: "owner".into(),
+            })
+            .await
+        else {
+            panic!("expected PersonAdded")
+        };
+        let Response::PersonAdded { person: member } = d
+            .handle(Request::AddPerson {
+                name: "Bob".into(),
+                role: "member".into(),
+            })
+            .await
+        else {
+            panic!("expected PersonAdded")
+        };
+
+        // Turn team mode on now that an owner exists.
+        let Response::TeamMode { mode } = d
+            .handle(Request::SetTeamMode {
+                mode: "team".into(),
+            })
+            .await
+        else {
+            panic!("expected TeamMode")
+        };
+        assert_eq!(mode, "team");
+        assert_eq!(d.mode(), policy::Mode::Team);
+
+        // Unlinked device is denied in team mode.
+        assert!(d.authorize("unlinked", &policy::Action::Read).is_err());
+
+        // Pair with --person links the new device on redemption.
+        let Response::Pairing { code, .. } = d
+            .handle(Request::CreatePairingFor {
+                person: "Bob".into(),
+            })
+            .await
+        else {
+            panic!("expected Pairing")
+        };
+        let paired = d.pair(&code, "Bob iPhone").unwrap().unwrap();
+        let linked = d.person_for_device(&paired.device_id).unwrap();
+        assert_eq!(linked.id, member.id);
+        assert_eq!(linked.role, policy::Role::Member);
+
+        // Member can read and approve own session, not manage or approve another's.
+        assert!(
+            d.authorize(&paired.device_id, &policy::Action::Read)
+                .is_ok()
+        );
+        assert!(
+            d.authorize(
+                &paired.device_id,
+                &policy::Action::Approve {
+                    session_owner: Some(&member.id)
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            d.authorize(
+                &paired.device_id,
+                &policy::Action::Approve {
+                    session_owner: Some(&owner.id)
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            d.authorize(&paired.device_id, &policy::Action::Manage)
+                .is_err()
+        );
+
+        // Promote Bob to owner and verify Manage is now allowed.
+        let Response::Ok = d
+            .handle(Request::SetPersonRole {
+                person: "Bob".into(),
+                role: "owner".into(),
+            })
+            .await
+        else {
+            panic!("expected Ok")
+        };
+        assert!(
+            d.authorize(&paired.device_id, &policy::Action::Manage)
+                .is_ok()
+        );
+
+        // Link device to Alice using device id prefix.
+        let prefix: String = paired.device_id.chars().take(8).collect();
+        let Response::Ok = d
+            .handle(Request::LinkDevice {
+                device: prefix,
+                person: "Alice".into(),
+            })
+            .await
+        else {
+            panic!("expected Ok")
+        };
+        assert_eq!(d.person_for_device(&paired.device_id).unwrap().id, owner.id);
     }
 }

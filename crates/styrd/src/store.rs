@@ -1,5 +1,7 @@
 //! SQLite persistence: sessions and their sequenced event history.
 
+use crate::daemon::audit::AuditEntry;
+use crate::policy::{Mode, Person, Role};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -8,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -46,6 +48,19 @@ CREATE TABLE IF NOT EXISTS devices (
     last_seen_ms INTEGER,
     revoked      INTEGER NOT NULL DEFAULT 0
 );
+"#;
+
+const SCHEMA_AUDIT: &str = r#"
+CREATE TABLE IF NOT EXISTS audit_log (
+    id        INTEGER PRIMARY KEY,
+    at_ms     INTEGER NOT NULL,
+    kind      TEXT NOT NULL,
+    device_id TEXT,
+    person_id TEXT,
+    session   TEXT,
+    detail    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_log_at_ms ON audit_log (at_ms);
 "#;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -129,6 +144,7 @@ impl Store {
         }
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(SCHEMA_V2)?;
+        conn.execute_batch(SCHEMA_AUDIT)?;
         // v3: APNs device tokens.
         let has_push: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'push_token'")?
@@ -233,6 +249,23 @@ impl Store {
                  );",
             )?;
             tx.pragma_update(None, "user_version", 6)?;
+            tx.commit()?;
+        }
+
+        if version < 7 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE people (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL,
+                    removed INTEGER NOT NULL DEFAULT 0
+                 );
+                 ALTER TABLE devices ADD COLUMN person_id TEXT;
+                 ALTER TABLE sessions ADD COLUMN started_by TEXT;",
+            )?;
+            tx.pragma_update(None, "user_version", 7)?;
             tx.commit()?;
         }
 
@@ -1115,10 +1148,270 @@ impl Store {
     }
 }
 
+impl Store {
+    pub fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO audit_log (at_ms, kind, device_id, person_id, session, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                entry.at_ms,
+                enum_str(&entry.kind),
+                entry.device_id,
+                entry.person_id,
+                entry.session,
+                styr_core::audit::cap_detail(&entry.detail).as_ref(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn audit_entries(
+        &self,
+        since_ms: i64,
+        limit: usize,
+        person: Option<&str>,
+    ) -> Result<Vec<AuditEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at_ms, kind, device_id, person_id, session, detail
+             FROM audit_log WHERE at_ms >= ?1 AND (?2 IS NULL OR person_id = ?2)
+             ORDER BY at_ms DESC, id DESC LIMIT ?3",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = stmt.query(params![since_ms, person, limit])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push(AuditEntry {
+                at_ms: row.get(0)?,
+                kind: serde_json::from_value(serde_json::Value::String(row.get(1)?))?,
+                device_id: row.get(2)?,
+                person_id: row.get(3)?,
+                session: row.get(4)?,
+                detail: row.get(5)?,
+            });
+        }
+        Ok(entries)
+    }
+
+    pub fn prune_audit(&self, older_than_ms: i64) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM audit_log WHERE at_ms < ?1", [older_than_ms])?)
+    }
+}
+
+const TEAM_MODE_META_KEY: &str = "team_mode";
+
+impl Store {
+    fn row_to_person(r: &rusqlite::Row<'_>) -> rusqlite::Result<Person> {
+        let role_str: String = r.get(2)?;
+        let role = role_str.parse::<Role>().map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            )
+        })?;
+        Ok(Person {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            role,
+        })
+    }
+
+    pub fn add_person(
+        &mut self,
+        id: &str,
+        name: &str,
+        role: Role,
+        created_ms: TimestampMs,
+    ) -> Result<Person> {
+        self.conn.execute(
+            "INSERT INTO people (id, name, role, created_ms, removed) VALUES (?1, ?2, ?3, ?4, 0)",
+            params![id, name, role.as_str(), created_ms],
+        )?;
+        Ok(Person {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            role,
+        })
+    }
+
+    pub fn person(&self, id: &str) -> Result<Option<Person>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, name, role FROM people WHERE id = ?1 AND removed = 0",
+                [id],
+                Self::row_to_person,
+            )
+            .optional()?)
+    }
+
+    pub fn people(&self) -> Result<Vec<Person>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, role FROM people WHERE removed = 0 ORDER BY created_ms, id",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_person)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn remove_person(&mut self, id: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE people SET removed = 1 WHERE id = ?1 AND removed = 0",
+            [id],
+        )? > 0;
+        if changed {
+            tx.execute(
+                "UPDATE devices SET person_id = NULL WHERE person_id = ?1",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn set_person_role(&mut self, id: &str, role: Role) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE people SET role = ?2 WHERE id = ?1 AND removed = 0",
+            params![id, role.as_str()],
+        )? > 0)
+    }
+
+    pub fn link_device_to_person(
+        &mut self,
+        device_id: &str,
+        person_id: Option<&str>,
+    ) -> Result<bool> {
+        if let Some(pid) = person_id
+            && self.person(pid)?.is_none()
+        {
+            bail!("no person '{pid}'");
+        }
+        Ok(self.conn.execute(
+            "UPDATE devices SET person_id = ?2 WHERE id = ?1",
+            params![device_id, person_id],
+        )? > 0)
+    }
+
+    pub fn person_for_device(&self, device_id: &str) -> Result<Option<Person>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT p.id, p.name, p.role
+                 FROM devices d
+                 JOIN people p ON p.id = d.person_id
+                 WHERE d.id = ?1 AND d.revoked = 0 AND p.removed = 0",
+                [device_id],
+                Self::row_to_person,
+            )
+            .optional()?)
+    }
+
+    /// Non-revoked devices linked to `person_id`, as `(id, name)` pairs.
+    pub fn devices_for_person(&self, person_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name FROM devices WHERE person_id = ?1 AND revoked = 0 ORDER BY created_ms, id",
+        )?;
+        let rows = stmt.query_map([person_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn has_owner(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare("SELECT 1 FROM people WHERE role = 'owner' AND removed = 0 LIMIT 1")?
+            .exists([])?)
+    }
+
+    pub fn team_mode(&self) -> Result<Mode> {
+        match self.meta(TEAM_MODE_META_KEY)?.as_deref() {
+            Some("team") => Ok(Mode::Team),
+            _ => Ok(Mode::Personal),
+        }
+    }
+
+    pub fn set_team_mode(&mut self, mode: Mode) -> Result<()> {
+        self.set_meta(TEAM_MODE_META_KEY, mode.as_str())
+    }
+
+    pub fn set_session_started_by(
+        &mut self,
+        session: &SessionId,
+        person_id: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE sessions SET started_by = ?2 WHERE id = ?1",
+            params![session.as_str(), person_id],
+        )? > 0)
+    }
+
+    pub fn session_started_by(&self, session: &SessionId) -> Result<Option<String>> {
+        let row: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT started_by FROM sessions WHERE id = ?1",
+                [session.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.flatten())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use styr_core::event::TurnEndReason;
+
+    #[test]
+    fn audit_filters_orders_limits_and_prunes() {
+        use crate::daemon::audit::AuditKind;
+
+        let store = Store::open_in_memory().unwrap();
+        let mut old = AuditEntry::new(AuditKind::StartSession, "opened").device("phone");
+        old.at_ms = 9;
+        let mut first = AuditEntry::new(AuditKind::Prompt, "sent")
+            .person("ada")
+            .device("phone")
+            .session("session-123");
+        first.at_ms = 10;
+        let mut second = AuditEntry::new(AuditKind::Denied, "denied").person("ada");
+        second.at_ms = 10;
+        for entry in [&old, &first, &second] {
+            store.insert_audit(entry).unwrap();
+        }
+        assert_eq!(
+            store.audit_entries(0, 3, None).unwrap(),
+            vec![second.clone(), first.clone(), old]
+        );
+        assert_eq!(
+            store.audit_entries(10, 1, None).unwrap(),
+            vec![second.clone()]
+        );
+        assert_eq!(
+            store.audit_entries(0, usize::MAX, Some("ada")).unwrap(),
+            vec![second, first]
+        );
+        assert!(store.audit_entries(0, 3, Some("phone")).unwrap().is_empty());
+        assert!(store.audit_entries(0, 0, None).unwrap().is_empty());
+        assert_eq!(store.prune_audit(10).unwrap(), 1);
+        assert_eq!(store.audit_entries(0, 3, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn audit_caps_details_from_builders_and_direct_fields() {
+        use crate::daemon::audit::AuditKind;
+
+        let store = Store::open_in_memory().unwrap();
+        let long = "界".repeat(501);
+        let capped = format!("{}…", "界".repeat(499));
+        let mut entry = AuditEntry::new(AuditKind::Answer, &long);
+        assert_eq!(entry.detail, capped);
+        entry.detail = long;
+        store.insert_audit(&entry).unwrap();
+        assert_eq!(store.audit_entries(0, 1, None).unwrap()[0].detail, capped);
+    }
 
     fn upd(native: &str) -> SessionUpdate {
         SessionUpdate {
@@ -1244,5 +1537,62 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn people_roles_device_links_mode_and_session_owner() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert_eq!(s.team_mode().unwrap(), Mode::Personal);
+        assert!(!s.has_owner().unwrap());
+
+        let alice = s.add_person("p1", "Alice", Role::Owner, 100).unwrap();
+        let bob = s.add_person("p2", "Bob", Role::Member, 200).unwrap();
+        assert!(s.has_owner().unwrap());
+        assert_eq!(s.people().unwrap(), vec![alice.clone(), bob.clone()]);
+
+        assert!(s.set_person_role("p2", Role::Approver).unwrap());
+        assert_eq!(s.person("p2").unwrap().unwrap().role, Role::Approver);
+        assert!(!s.set_person_role("missing", Role::Viewer).unwrap());
+
+        s.insert_device("dev1", "Alice iPhone", b"h1", 100).unwrap();
+        s.insert_device("dev2", "Bob iPhone", b"h2", 200).unwrap();
+        assert_eq!(s.person_for_device("dev1").unwrap(), None);
+
+        assert!(s.link_device_to_person("dev1", Some("p1")).unwrap());
+        assert_eq!(s.person_for_device("dev1").unwrap(), Some(alice.clone()));
+        assert_eq!(
+            s.devices_for_person("p1").unwrap(),
+            vec![("dev1".into(), "Alice iPhone".into())]
+        );
+        assert!(s.link_device_to_person("dev1", Some("missing")).is_err());
+
+        // Revoking a device hides its person lookup.
+        s.revoke_device("dev1").unwrap();
+        assert_eq!(s.person_for_device("dev1").unwrap(), None);
+
+        // Removing a person hides them and unlinks their devices.
+        assert!(s.link_device_to_person("dev2", Some("p2")).unwrap());
+        assert!(s.remove_person("p2").unwrap());
+        assert!(!s.remove_person("p2").unwrap());
+        assert_eq!(s.person("p2").unwrap(), None);
+        assert_eq!(s.person_for_device("dev2").unwrap(), None);
+        assert_eq!(s.people().unwrap(), vec![alice]);
+
+        // Team mode persists in meta.
+        s.set_team_mode(Mode::Team).unwrap();
+        assert_eq!(s.team_mode().unwrap(), Mode::Team);
+        s.set_team_mode(Mode::Personal).unwrap();
+        assert_eq!(s.team_mode().unwrap(), Mode::Personal);
+
+        // Session started_by round-trips.
+        let (rec, _) = s.upsert_session(&upd("sess1"), 10).unwrap();
+        assert_eq!(s.session_started_by(&rec.id).unwrap(), None);
+        assert!(s.set_session_started_by(&rec.id, Some("p1")).unwrap());
+        assert_eq!(
+            s.session_started_by(&rec.id).unwrap().as_deref(),
+            Some("p1")
+        );
+        assert!(s.set_session_started_by(&rec.id, None).unwrap());
+        assert_eq!(s.session_started_by(&rec.id).unwrap(), None);
     }
 }

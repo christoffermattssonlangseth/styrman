@@ -2366,6 +2366,7 @@ dependencies = [
  "styr-core",
  "styr-testkit",
  "tempfile",
+ "unicode-width",
  "vt100",
 ]
 

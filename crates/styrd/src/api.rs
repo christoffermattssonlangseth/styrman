@@ -9,6 +9,7 @@
 //! see `lan`. See `styr_core::phone` for the message protocol.
 
 use crate::daemon::{BusMsg, Daemon};
+use crate::policy::Action;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -20,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+use styr_core::audit::{AuditEntry, AuditKind};
 use styr_core::event::Event;
 use styr_core::ids::SessionId;
 use styr_core::phone::{ClientMsg, PHONE_PROTOCOL, PairRequest, ServerMsg};
@@ -1205,7 +1207,71 @@ impl Connection {
             .await
     }
 
+    /// Every phone message passes here: in team mode it is checked against the
+    /// device's person and role (refused, and logged, when not allowed), and what
+    /// steers an agent is written to the audit log before it is carried out.
     async fn on_client(&mut self, tx: &mut Tx, msg: ClientMsg) -> anyhow::Result<()> {
+        let device = self.device.as_str().to_owned();
+        let person = self.daemon.person_for_device(&device);
+        let (need, session, cwd) = need(&msg);
+        let mut checks: Vec<(Need, Option<&SessionId>)> = vec![(need, session)];
+        if let ClientMsg::SetBrief { send_to, .. } = &msg {
+            // A goal brief is sent to every member as a message.
+            checks.extend(send_to.iter().map(|s| (Need::Prompt, Some(s))));
+        }
+        for (need, session) in checks {
+            let owner = session.and_then(|s| self.daemon.session_owner(s));
+            let owner = owner.as_deref();
+            let action = match need {
+                Need::Read => Action::Read,
+                Need::Start => Action::StartSession { cwd },
+                Need::Prompt => Action::SendPrompt {
+                    session_owner: owner,
+                },
+                Need::Answer => Action::Answer {
+                    session_owner: owner,
+                },
+                Need::Approve => Action::Approve {
+                    session_owner: owner,
+                },
+            };
+            if let Err(denied) = self.daemon.authorize(&device, &action) {
+                let mut entry = AuditEntry::new(AuditKind::Denied, format!("{need:?}: {denied}"))
+                    .device(device.clone());
+                if let Some(p) = &person {
+                    entry = entry.person(p.id.clone());
+                }
+                if let Some(s) = session {
+                    entry = entry.session(s.to_string());
+                }
+                self.daemon.audit(entry);
+                tracing::info!(%device, %denied, "refused by team policy");
+                return send(
+                    tx,
+                    &ServerMsg::Error {
+                        message: format!("Not allowed: {denied}."),
+                        id: None,
+                    },
+                )
+                .await;
+            }
+        }
+        if let Some(mut entry) = audit_entry(&msg) {
+            entry = entry.device(device.clone());
+            if let Some(p) = &person {
+                entry = entry.person(p.id.clone());
+            }
+            self.daemon.audit(entry);
+        }
+        self.handle_client(tx, msg, person.map(|p| p.id)).await
+    }
+
+    async fn handle_client(
+        &mut self,
+        tx: &mut Tx,
+        msg: ClientMsg,
+        person: Option<String>,
+    ) -> anyhow::Result<()> {
         match msg {
             ClientMsg::GetRules => {
                 self.orchestration_reply(
@@ -1435,6 +1501,9 @@ impl Connection {
                     self.device.as_str().into(),
                 ) {
                     Ok(session) => {
+                        if let Some(p) = &person {
+                            self.daemon.set_started_by(&session, p);
+                        }
                         send(
                             tx,
                             &ServerMsg::SessionStarting {
@@ -1451,7 +1520,12 @@ impl Connection {
                                 first.clone(),
                                 self.device.as_str().into(),
                             ) {
-                                Ok(s) => members.push(s),
+                                Ok(s) => {
+                                    if let Some(p) = &person {
+                                        self.daemon.set_started_by(&s, p);
+                                    }
+                                    members.push(s)
+                                }
                                 Err(e) => {
                                     problem = Some(format!("{other} couldn't be started: {e:#}"))
                                 }
@@ -1768,6 +1842,128 @@ fn changes_msg(session: SessionId, c: crate::changes::Changes) -> ServerMsg {
         truncated: c.truncated,
         ahead: c.ahead,
     }
+}
+
+/// What a phone message asks of the policy: read, start work, steer a session
+/// (message it), answer its question, or approve on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Need {
+    Read,
+    Start,
+    Prompt,
+    Answer,
+    Approve,
+}
+
+/// The policy need of a message, the session whose owner it concerns, and the
+/// folder work would start in.
+fn need(msg: &ClientMsg) -> (Need, Option<&SessionId>, &str) {
+    use styr_core::Command as C;
+    match msg {
+        ClientMsg::ListSessions
+        | ClientMsg::GetUsage
+        | ClientMsg::GetRules
+        | ClientMsg::GetIdeas
+        | ClientMsg::GetBriefs
+        | ClientMsg::GetDigest { .. }
+        | ClientMsg::ListTasks
+        | ClientMsg::RegisterPush { .. }
+        | ClientMsg::SetNotifications { .. }
+        | ClientMsg::RegisterActivityToken { .. }
+        | ClientMsg::ListFolders { .. } => (Need::Read, None, ""),
+        ClientMsg::Subscribe { session, .. }
+        | ClientMsg::Unsubscribe { session }
+        | ClientMsg::GetChanges { session }
+        | ClientMsg::GetModels { session }
+        | ClientMsg::WatchScreen { session } => (Need::Read, Some(session), ""),
+        ClientMsg::StartSession { cwd, .. } => (Need::Start, None, cwd),
+        ClientMsg::CreateFolder { parent, .. } => (Need::Start, None, parent),
+        ClientMsg::AddTask { folder, .. } => (Need::Start, None, folder),
+        ClientMsg::SaveIdea { .. }
+        | ClientMsg::DeleteIdea { .. }
+        | ClientMsg::UpdateTask { .. }
+        | ClientMsg::CancelTask { .. }
+        | ClientMsg::RequeueTask { .. } => (Need::Start, None, ""),
+        // Rules reach every agent, and the pause stops everyone's pipeline.
+        ClientMsg::SetRule { .. } | ClientMsg::SetPipelinePaused { .. } => {
+            (Need::Approve, None, "")
+        }
+        ClientMsg::SetBrief { session, .. }
+        | ClientMsg::SetWorker { session, .. }
+        | ClientMsg::ReopenSession { session }
+        | ClientMsg::TerminalInput { session, .. }
+        | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
+        ClientMsg::Commit { session, .. } => (Need::Approve, Some(session), ""),
+        ClientMsg::Command { session, command } => match command {
+            C::ResolvePermission { .. } => (Need::Approve, Some(session), ""),
+            C::PressKeys { .. } => (Need::Answer, Some(session), ""),
+            _ => (Need::Prompt, Some(session), ""),
+        },
+    }
+}
+
+/// The audit entry for a message that steers an agent, without device or person
+/// (the caller adds them); None for reads and housekeeping.
+fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
+    use styr_core::Command as C;
+    let (kind, detail, session) = match msg {
+        ClientMsg::StartSession {
+            agent,
+            cwd,
+            prompt,
+            compare,
+            ..
+        } => {
+            let mut d = format!("{agent} in {cwd}");
+            if let Some(other) = compare {
+                d.push_str(&format!(" (also {other})"));
+            }
+            if let Some(p) = prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+                d.push_str(&format!(": {}", p.trim()));
+            }
+            (AuditKind::StartSession, d, None)
+        }
+        ClientMsg::ReopenSession { session } => {
+            (AuditKind::StartSession, "reopened".into(), Some(session))
+        }
+        ClientMsg::SetBrief { session, text, .. } => {
+            (AuditKind::Prompt, format!("goal: {text}"), Some(session))
+        }
+        ClientMsg::Commit {
+            session,
+            message,
+            push,
+        } => {
+            let d = if *push {
+                format!("{message} (and push)")
+            } else {
+                message.clone()
+            };
+            (AuditKind::Commit, d, Some(session))
+        }
+        ClientMsg::Command { session, command } => match command {
+            C::SendPrompt { text, .. } => (AuditKind::Prompt, text.clone(), Some(session)),
+            C::ResolvePermission { request, option } => {
+                let o = option.to_ascii_lowercase();
+                let kind = if o.contains("deny") || o.contains("reject") || o.starts_with("no") {
+                    AuditKind::Deny
+                } else {
+                    AuditKind::Approve
+                };
+                (kind, format!("{option} ({request})"), Some(session))
+            }
+            C::PressKeys { keys } => (AuditKind::Answer, keys.join(" "), Some(session)),
+            C::Interrupt => (AuditKind::Prompt, "interrupt".into(), Some(session)),
+            C::EndSession => (AuditKind::EndSession, String::new(), Some(session)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut entry = AuditEntry::new(kind, detail);
+    if let Some(s) = session {
+        entry = entry.session(s.to_string());
+    }
+    Some(entry)
 }
 
 #[cfg(test)]

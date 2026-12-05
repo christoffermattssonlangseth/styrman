@@ -27,7 +27,7 @@ pub struct Auth {
 
 #[derive(Default)]
 struct PairState {
-    codes: HashMap<String, TimestampMs>,
+    codes: HashMap<String, (TimestampMs, Option<String>)>,
     failures: u32,
 }
 
@@ -41,6 +41,10 @@ pub fn normalize_code(code: &str) -> String {
 
 impl Auth {
     pub fn new_code(&self) -> (String, TimestampMs) {
+        self.new_code_for_person(None)
+    }
+
+    pub fn new_code_for_person(&self, person_id: Option<String>) -> (String, TimestampMs) {
         let bytes: [u8; CODE_LEN] = rand::random();
         let code: String = bytes
             .iter()
@@ -48,17 +52,22 @@ impl Auth {
             .collect();
         let expires = now_ms() + CODE_TTL_MS;
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.codes.retain(|_, exp| *exp > now_ms());
-        st.codes.insert(code.clone(), expires);
+        st.codes.retain(|_, (exp, _)| *exp > now_ms());
+        st.codes.insert(code.clone(), (expires, person_id));
         (code, expires)
     }
 
     /// Consume a code. True exactly once per valid, unexpired code.
     pub fn redeem(&self, code: &str) -> bool {
+        self.redeem_with_person(code).is_some()
+    }
+
+    /// Consume a code, returning `Some(person_id)` on success or `None` if invalid/expired.
+    pub fn redeem_with_person(&self, code: &str) -> Option<Option<String>> {
         let code = normalize_code(code);
         let now = now_ms();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.codes.retain(|_, exp| *exp > now);
+        st.codes.retain(|_, (exp, _)| *exp > now);
         // Compare against every live code in constant time per comparison.
         let hit = st
             .codes
@@ -67,9 +76,9 @@ impl Auth {
             .cloned();
         match hit {
             Some(k) => {
-                st.codes.remove(&k);
+                let (_, person_id) = st.codes.remove(&k)?;
                 st.failures = 0;
-                true
+                Some(person_id)
             }
             None => {
                 st.failures += 1;
@@ -78,7 +87,7 @@ impl Auth {
                     st.codes.clear();
                     st.failures = 0;
                 }
-                false
+                None
             }
         }
     }

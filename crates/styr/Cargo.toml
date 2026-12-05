@@ -17,6 +17,7 @@ styr-adapter-codex.workspace = true
 qrcode = { version = "0.15.0", default-features = false }
 libc = "0.2.191"
 vt100 = "0.18.1"
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"

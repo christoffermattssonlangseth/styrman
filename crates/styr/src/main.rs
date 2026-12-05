@@ -1,6 +1,7 @@
 //! `styr`: the Styrman CLI. Agent launcher (`styr claude …`), hook helper
 //! (`styr hook <agent> <event>`) and inspection commands.
 
+mod audit;
 mod cmux_access;
 mod codex_hooks;
 pub(crate) mod hook;
@@ -84,6 +85,18 @@ enum Cmd {
         /// Include sessions that are not shared with the phone.
         #[arg(short, long)]
         all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show recent audit entries.
+    Audit {
+        /// Relative age (e.g. 24h or 7d) or an absolute Unix timestamp in milliseconds.
+        #[arg(long, default_value = "24h")]
+        since: String,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        person: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -198,6 +211,9 @@ enum Cmd {
         /// Print the pairing details as JSON instead of a QR code.
         #[arg(long)]
         json: bool,
+        /// Link the newly paired device to this person (name or id) when redeemed.
+        #[arg(long)]
+        person: Option<String>,
     },
     /// Run styrd as a launchd agent (starts at login, restarted if it exits).
     Service {
@@ -213,6 +229,16 @@ enum Cmd {
     Devices {
         #[command(subcommand)]
         action: Option<DeviceCmd>,
+    },
+    /// Manage people and roles for team mode.
+    People {
+        #[command(subcommand)]
+        action: Option<PeopleCmd>,
+    },
+    /// Show or switch team mode (`styr team`, `styr team on`, `styr team off`).
+    Team {
+        #[command(subcommand)]
+        action: Option<TeamCmd>,
     },
     /// Hook helper called by agent hooks: `styr hook <agent> <event>` (stdin: payload).
     /// Exits 0 and prints nothing unless the daemon has an answer (exit 2 only to wake Claude).
@@ -338,6 +364,30 @@ enum DeviceCmd {
         /// Device id, or a unique suffix of it (the ID column of `styr devices`).
         id: String,
     },
+}
+
+#[derive(Subcommand)]
+enum PeopleCmd {
+    /// Add a person (defaults to role `member`).
+    Add {
+        name: String,
+        #[arg(long, default_value = "member")]
+        role: String,
+    },
+    /// Change a person's role (`viewer`, `member`, `approver`, `owner`).
+    Role { person: String, role: String },
+    /// Remove a person and unlink their devices.
+    Remove { person: String },
+    /// Link a paired device (id prefix/suffix from `styr devices`) to a person.
+    Link { device: String, person: String },
+}
+
+#[derive(Subcommand)]
+enum TeamCmd {
+    /// Turn team mode on (requires at least one owner).
+    On,
+    /// Turn team mode off (personal mode).
+    Off,
 }
 
 fn client() -> Client {
@@ -528,6 +578,12 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Audit {
+            since,
+            limit,
+            person,
+            json,
+        } => audit::run(&since, limit, person, json)?,
         Cmd::Events {
             session,
             since,
@@ -546,7 +602,7 @@ fn main() -> Result<()> {
                 println!("{:>5}  {}", e.seq, serde_json::to_string(&e.kind)?);
             }
         }
-        Cmd::Pair { url, json } => pair(url, json)?,
+        Cmd::Pair { url, json, person } => pair_for(url, json, person)?,
         Cmd::Setup { yes } => setup::setup(yes)?,
         Cmd::Doctor { live } => {
             if !setup::doctor(live)? {
@@ -864,6 +920,85 @@ fn main() -> Result<()> {
             call(Request::RevokeDevice { id: d.id.clone() })?;
             println!("revoked {} ({})", d.name, d.id);
         }
+        Cmd::People { action: None } => {
+            let Response::People { people } = call(Request::ListPeople)? else {
+                bail!("unexpected response");
+            };
+            if people.is_empty() {
+                println!("no people yet (run `styr people add <name> --role owner`)");
+            }
+            for p in people {
+                let short = &p.id[..p.id.len().min(8)];
+                let devs = if p.devices.is_empty() {
+                    "-".to_owned()
+                } else {
+                    p.devices.join(", ")
+                };
+                println!("{short:<10} {:<20} {:<10} {devs}", p.name, p.role);
+            }
+        }
+        Cmd::People {
+            action: Some(PeopleCmd::Add { name, role }),
+        } => {
+            let Response::PersonAdded { person } = call(Request::AddPerson { name, role })? else {
+                bail!("unexpected response");
+            };
+            println!("added {} ({}) as {}", person.name, person.id, person.role);
+        }
+        Cmd::People {
+            action: Some(PeopleCmd::Role { person, role }),
+        } => {
+            call(Request::SetPersonRole {
+                person: person.clone(),
+                role: role.clone(),
+            })?;
+            println!("set {person} role to {role}");
+        }
+        Cmd::People {
+            action: Some(PeopleCmd::Remove { person }),
+        } => {
+            call(Request::RemovePerson {
+                person: person.clone(),
+            })?;
+            println!("removed {person}");
+        }
+        Cmd::People {
+            action: Some(PeopleCmd::Link { device, person }),
+        } => {
+            call(Request::LinkDevice {
+                device: device.clone(),
+                person: person.clone(),
+            })?;
+            println!("linked device {device} to {person}");
+        }
+        Cmd::Team { action: None } => {
+            let Response::TeamMode { mode } = call(Request::GetTeamMode)? else {
+                bail!("unexpected response");
+            };
+            println!("{mode}");
+        }
+        Cmd::Team {
+            action: Some(TeamCmd::On),
+        } => {
+            let Response::TeamMode { mode } = call(Request::SetTeamMode {
+                mode: "team".into(),
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            println!("mode: {mode}");
+        }
+        Cmd::Team {
+            action: Some(TeamCmd::Off),
+        } => {
+            let Response::TeamMode { mode } = call(Request::SetTeamMode {
+                mode: "personal".into(),
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            println!("mode: {mode}");
+        }
         Cmd::Share {
             agent,
             native_id,
@@ -966,12 +1101,20 @@ fn ago(ms: i64) -> String {
 }
 
 pub(crate) fn pair(url_override: Option<String>, json: bool) -> Result<()> {
+    pair_for(url_override, json, None)
+}
+
+fn pair_for(url_override: Option<String>, json: bool, person: Option<String>) -> Result<()> {
+    let req = match person {
+        Some(person) => Request::CreatePairingFor { person },
+        None => Request::CreatePairing,
+    };
     let Response::Pairing {
         code,
         expires_ms,
         urls,
         host,
-    } = call(Request::CreatePairing)?
+    } = call(req)?
     else {
         bail!("unexpected response");
     };
