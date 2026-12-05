@@ -62,4 +62,66 @@ import Testing
         #expect(!reloaded.isCleared(sessionId: "s1", updatedMs: 3_001))
         #expect(InboxFilter.visible([s1Updated], cleared: reloaded).map(\.id) == ["s1"])
     }
+
+    private func labeledSession(
+        agent: String = "claude",
+        cwd: String? = "/Users/me/work/HagaViewer",
+        name: String? = nil,
+        title: String? = "Sorry my computer crashed"
+    ) throws -> SessionSummary {
+        var fields: [String] = [
+            #""id":"s1""#,
+            #""agent":"\#(agent)""#,
+            #""native_id":"n-1""#,
+            #""shared":true"#,
+            #""status":"waiting""#,
+            #""created_ms":500"#,
+            #""updated_ms":1000"#,
+            #""last_seq":1"#,
+        ]
+        if let cwd { fields.append(#""cwd":"\#(cwd)""#) }
+        if let name { fields.append(#""name":"\#(name)""#) }
+        if let title { fields.append(#""title":"\#(title)""#) }
+        let json = "{\(fields.joined(separator: ","))}"
+        return try JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+    }
+
+    @Test func inboxLabelRepoExtractsLastPathComponent() {
+        #expect(InboxLabel.repo(cwd: "/Users/me/work/HagaViewer") == "HagaViewer")
+        #expect(InboxLabel.repo(cwd: "/Users/me/work/HagaViewer/") == "HagaViewer")
+        #expect(InboxLabel.repo(cwd: nil) == nil)
+        #expect(InboxLabel.repo(cwd: "") == nil)
+        #expect(InboxLabel.repo(cwd: "   ") == nil)
+        #expect(InboxLabel.repo(cwd: "/") == nil)
+    }
+
+    @Test func inboxLabelPrimaryPrefersRepoAndFallsBackToNameOrTitle() throws {
+        let withCwd = try labeledSession(cwd: "/Users/me/work/HagaViewer", title: "Sorry my computer crashed")
+        #expect(InboxLabel.primary(withCwd) == "HagaViewer")
+
+        let noCwdWithName = try labeledSession(cwd: nil, name: "Release prep", title: "Some title")
+        #expect(InboxLabel.primary(noCwdWithName) == "Release prep")
+
+        let noCwdTitleOnly = try labeledSession(cwd: nil, name: nil, title: "Sorry my computer crashed")
+        #expect(InboxLabel.primary(noCwdTitleOnly) == "Sorry my computer crashed")
+
+        let noCwdNoTitle = try labeledSession(agent: "codex", cwd: nil, name: nil, title: nil)
+        #expect(InboxLabel.primary(noCwdNoTitle) == "Codex")
+    }
+
+    @Test func inboxLabelSecondaryIncludesAgentDistinctTitleAndOptionalMachine() throws {
+        let normal = try labeledSession(cwd: "/Users/me/work/HagaViewer", title: "Sorry my computer crashed")
+        #expect(InboxLabel.secondary(normal) == "Claude · Sorry my computer crashed")
+        #expect(InboxLabel.secondary(normal, machine: "studio") == "Claude · Sorry my computer crashed · studio")
+
+        // When name/title matches the repo name (case-insensitively), don't repeat it.
+        let sameName = try labeledSession(cwd: "/Users/me/work/HagaViewer", name: "hagaviewer", title: "Other")
+        #expect(InboxLabel.secondary(sameName) == "Claude")
+        #expect(InboxLabel.secondary(sameName, machine: "studio") == "Claude · studio")
+
+        // When there is no cwd, primary already shows the title, so secondary doesn't repeat it.
+        let noCwd = try labeledSession(cwd: nil, title: "Sorry my computer crashed")
+        #expect(InboxLabel.secondary(noCwd) == "Claude")
+        #expect(InboxLabel.secondary(noCwd, machine: "studio") == "Claude · studio")
+    }
 }

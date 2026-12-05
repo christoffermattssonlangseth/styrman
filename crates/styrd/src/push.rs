@@ -553,7 +553,7 @@ impl Daemon {
             if !include_connected && self.is_device_live(&d.id) {
                 continue;
             }
-            if !wants(&d, n.category) {
+            if !wants(&d, n.category) || self.check(&d.id, crate::api::Need::Read, None).is_err() {
                 continue;
             }
             let env = d.push_env.clone().unwrap_or_else(|| "sandbox".into());

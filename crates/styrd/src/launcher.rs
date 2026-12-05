@@ -215,14 +215,21 @@ impl Daemon {
     /// the phone. Returns the
     /// session (a placeholder until the agent's first hook adopts it). `prompt` is
     /// typed into the agent once it's ready for input.
+    ///
+    /// Records `sessions.started_by` before sharing or launching; in team mode, fails
+    /// closed (launching nothing) if the owner cannot be recorded.
     pub fn start_session(
         self: &Arc<Self>,
         agent: AgentKind,
         cwd: &str,
         prompt: Option<String>,
         device: DeviceId,
+        started_by: Option<&str>,
     ) -> Result<SessionId> {
-        self.start_session_in(agent, cwd, prompt, device, None)
+        if !launchable_agents().contains(&agent) {
+            bail!("{} isn't set up on the Mac (run `styr setup`)", agent);
+        }
+        self.start_session_with(agent, cwd, prompt, device, None, started_by, open_terminal)
     }
 
     /// `start_session`, as a new tab in cmux workspace `workspace` when given (an
@@ -235,17 +242,54 @@ impl Daemon {
         device: DeviceId,
         workspace: Option<&str>,
     ) -> Result<SessionId> {
-        let name = command_name(agent).context("that agent can't be started from the phone")?;
         if !launchable_agents().contains(&agent) {
             bail!("{} isn't set up on the Mac (run `styr setup`)", agent);
         }
+        self.start_session_with(agent, cwd, prompt, device, workspace, None, open_terminal)
+    }
+
+    fn start_session_with<F>(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: &str,
+        prompt: Option<String>,
+        device: DeviceId,
+        workspace: Option<&str>,
+        started_by: Option<&str>,
+        open: F,
+    ) -> Result<SessionId>
+    where
+        F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
+    {
+        let name = command_name(agent).context("that agent can't be started from the phone")?;
         let cwd = inside_home(Path::new(cwd))?;
         let launch = random_hex();
-        self.share_launch(&launch, true, Some(agent), Some(cwd.clone()), None)?;
-        let session = self
-            .session_by_native(&crate::daemon::placeholder_native(agent, &launch))?
-            .context("placeholder vanished")?
-            .id;
+        let native = crate::daemon::placeholder_native(agent, &launch);
+        let update = styr_core::ipc::SessionUpdate {
+            cwd: Some(cwd.clone()),
+            launch_id: Some(launch.clone()),
+            ..styr_core::ipc::SessionUpdate::for_native(native.clone())
+        };
+        let (session, _) = self.ingest(
+            &update,
+            EventSource::Daemon,
+            vec![EventKind::SessionStarted {
+                agent,
+                native: native.clone(),
+                cwd: Some(cwd.clone()),
+                workspace_roots: vec![],
+                model: None,
+                title: None,
+                start: styr_core::event::StartKind::New,
+            }],
+        )?;
+        if let Err(e) = self.record_launch_owner(&session, started_by) {
+            let _ = self.forget_session(&session);
+            return Err(e);
+        }
+        self.set_sharing(&native, true)?;
+        self.terminals.link(&session, &launch);
+        self.notify_session_changed(&session);
         if let Some(text) = prompt
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
@@ -267,7 +311,7 @@ impl Daemon {
         // Only fixed text and a hex id go into the command; the folder is passed
         // separately (or quoted).
         let command = format!("STYR_PRESET_LAUNCH_ID={launch} {name}");
-        let opened = match open_terminal(&title, &cwd, &command, &launch, workspace) {
+        let opened = match open(&title, &cwd, &command, &launch, workspace) {
             Ok(w) => w,
             Err(e) => {
                 self.end_unstarted(&session, &format!("{e:#}"));
@@ -584,5 +628,65 @@ mod tests {
         assert_eq!(inside_home(&home).unwrap(), home);
         // `..` can't climb out either.
         assert!(inside_home(&home.join("..")).is_err());
+    }
+
+    #[tokio::test]
+    async fn start_session_records_owner_before_launch_and_fails_closed_in_team_mode() {
+        let mut store = crate::store::Store::open_in_memory().unwrap();
+        store
+            .add_person("alice", "Alice", crate::policy::Role::Owner, 1)
+            .unwrap();
+        store.set_team_mode(crate::policy::Mode::Team).unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        let cwd = home().unwrap().to_string_lossy().into_owned();
+
+        // Missing owner in team mode fails closed before sharing or launching.
+        let launched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let launched_ref = launched.clone();
+        let err = d.start_session_with(
+            AgentKind::Claude,
+            &cwd,
+            None,
+            "dev1".into(),
+            None,
+            None,
+            move |_, _, _, _, _| {
+                launched_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok("fake")
+            },
+        );
+        assert!(err.is_err());
+        assert!(
+            !launched.load(std::sync::atomic::Ordering::SeqCst),
+            "launcher must not run when owner cannot be recorded"
+        );
+        assert!(d.summaries(true).unwrap().is_empty());
+
+        // With an owner, sessions.started_by is persisted before the launcher runs.
+        let d_check = d.clone();
+        let owner_at_launch = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let owner_slot = owner_at_launch.clone();
+        let session = d
+            .start_session_with(
+                AgentKind::Claude,
+                &cwd,
+                None,
+                "dev1".into(),
+                None,
+                Some("alice"),
+                move |_, _, _, launch, _| {
+                    let native = crate::daemon::placeholder_native(AgentKind::Claude, launch);
+                    let rec = d_check.session_by_native(&native).unwrap().unwrap();
+                    *owner_slot.lock().unwrap() = d_check.session_owner(&rec.id);
+                    Ok("fake")
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            owner_at_launch.lock().unwrap().as_deref(),
+            Some("alice"),
+            "owner must be recorded before launcher runs"
+        );
+        assert_eq!(d.session_owner(&session).as_deref(), Some("alice"));
     }
 }

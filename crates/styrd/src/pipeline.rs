@@ -1,5 +1,6 @@
 use super::{BusMsg, Daemon};
-use anyhow::{Context, Result, ensure};
+use crate::policy::{Mode, Person, Role};
+use anyhow::{Context, Result, bail, ensure};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +64,30 @@ pub(crate) struct Assignment {
     pub reply: Option<String>,
 }
 
+fn check_task_actor(
+    store: &crate::store::Store,
+    task_id: &str,
+    actor: Option<&Person>,
+) -> Result<()> {
+    if store.team_mode()? == Mode::Personal {
+        return Ok(());
+    }
+    let Some(actor) = actor else {
+        bail!("this device isn't linked to a person");
+    };
+    match actor.role {
+        Role::Owner | Role::Approver => Ok(()),
+        Role::Member => {
+            if store.task_submitter(task_id)?.as_deref() == Some(actor.id.as_str()) {
+                Ok(())
+            } else {
+                bail!("members can only modify tasks they submitted")
+            }
+        }
+        Role::Viewer => bail!("viewers have read-only access"),
+    }
+}
+
 impl Daemon {
     pub(crate) fn rules(&self) -> Result<Vec<Rule>> {
         self.lock().store.rules()
@@ -124,12 +149,23 @@ impl Daemon {
         Ok(ServerMsg::Tasks { tasks, paused })
     }
 
-    pub(crate) fn add_task(&self, path: &str, text: &str, by: &str) -> Result<String> {
+    pub(crate) fn add_task(
+        &self,
+        path: &str,
+        text: &str,
+        by: &str,
+        submitted_by: Option<&str>,
+    ) -> Result<String> {
         let path = folder(Path::new(path))?;
         let id = SessionId::generate().0;
-        self.lock()
-            .store
-            .add_task(&id, &path.to_string_lossy(), task_text(text)?, by, now_ms())?;
+        self.lock().store.add_task(
+            &id,
+            &path.to_string_lossy(),
+            task_text(text)?,
+            by,
+            submitted_by,
+            now_ms(),
+        )?;
         self.pipeline_changed();
         Ok(id)
     }
@@ -139,20 +175,26 @@ impl Daemon {
         id: &str,
         text: Option<&str>,
         position: Option<i64>,
+        actor: Option<&Person>,
     ) -> Result<()> {
         let position = position
             .map(usize::try_from)
             .transpose()
             .context("position must be non-negative")?;
-        self.lock()
-            .store
+        let mut g = self.lock();
+        check_task_actor(&g.store, id, actor)?;
+        g.store
             .update_task(id, text.map(task_text).transpose()?, position)?;
+        drop(g);
         self.pipeline_changed();
         Ok(())
     }
 
-    pub(crate) fn requeue_task(&self, id: &str) -> Result<()> {
-        self.lock().store.requeue_task(id)?;
+    pub(crate) fn requeue_task(&self, id: &str, actor: Option<&Person>) -> Result<()> {
+        let mut g = self.lock();
+        check_task_actor(&g.store, id, actor)?;
+        g.store.requeue_task(id)?;
+        drop(g);
         self.pipeline_changed();
         Ok(())
     }
@@ -186,6 +228,7 @@ impl Daemon {
         state: TaskState,
         result: Option<&str>,
         worker: Option<&SessionId>,
+        actor: Option<&Person>,
     ) -> Result<()> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
@@ -194,6 +237,8 @@ impl Daemon {
                 g.store.task_assignee(id)?.as_ref() == Some(worker),
                 "task is assigned to another session"
             );
+        } else {
+            check_task_actor(&g.store, id, actor)?;
         }
         let result = result.map(result_text);
         let discard = g
@@ -616,8 +661,10 @@ mod tests {
         let (_, other) = session(&d, "other", "/test-pipeline/repo");
         let wait = waiter(&d, &worker).await;
         let other_wait = waiter(&d, &other).await;
-        let first = d.add_task("/test-pipeline", "first", "mac").unwrap();
-        let next = d.add_task("/test-pipeline", "next", "phone:test").unwrap();
+        let first = d.add_task("/test-pipeline", "first", "mac", None).unwrap();
+        let next = d
+            .add_task("/test-pipeline", "next", "phone:test", None)
+            .unwrap();
         d.dispatch_tasks(&[]).unwrap();
         assert!(d.task_snapshot().unwrap().1);
         assert!(!wait.is_finished());
@@ -676,9 +723,10 @@ mod tests {
             let (native, id) = session(&d, "worker", "/test-pipeline/repo");
             worker = id;
             d.set_worker(&worker, true).unwrap();
-            let first = d.add_task("/test-pipeline", "first", "mac").unwrap();
-            let second = d.add_task("/test-pipeline", "second", "mac").unwrap();
-            d.update_task(&second, Some("moved"), Some(0)).unwrap();
+            let first = d.add_task("/test-pipeline", "first", "mac", None).unwrap();
+            let second = d.add_task("/test-pipeline", "second", "mac", None).unwrap();
+            d.update_task(&second, Some("moved"), Some(0), None)
+                .unwrap();
             {
                 let mut g = d.lock();
                 let (id, text, _) = g
@@ -703,8 +751,8 @@ mod tests {
             );
             let (tasks, _) = d.task_snapshot().unwrap();
             assert_eq!(tasks[0].result.as_deref(), Some("wrapper closed"));
-            d.requeue_task(&second).unwrap();
-            d.finish_pipeline_task(&first, TaskState::Cancelled, None, None)
+            d.requeue_task(&second, None).unwrap();
+            d.finish_pipeline_task(&first, TaskState::Cancelled, None, None, None)
                 .unwrap();
             interrupted = d
                 .lock()
@@ -751,5 +799,146 @@ mod tests {
             DEFAULT_SHORT_LIMIT,
             DEFAULT_WEEKLY_LIMIT
         ));
+    }
+
+    #[test]
+    fn team_mode_task_ownership_rules() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let (owner, approver, alice, bob, viewer) = {
+            let mut g = d.lock();
+            let owner = g.store.add_person("o", "Owner", Role::Owner, 1).unwrap();
+            let approver = g
+                .store
+                .add_person("ap", "Approver", Role::Approver, 2)
+                .unwrap();
+            let alice = g.store.add_person("a", "Alice", Role::Member, 3).unwrap();
+            let bob = g.store.add_person("b", "Bob", Role::Member, 4).unwrap();
+            let viewer = g.store.add_person("v", "Viewer", Role::Viewer, 5).unwrap();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            (owner, approver, alice, bob, viewer)
+        };
+
+        let t = d
+            .add_task("/test-pipeline", "alice task", "phone:d1", Some(&alice.id))
+            .unwrap();
+
+        // Another member, viewer, or unlinked device cannot update or cancel Alice's task.
+        assert!(d.update_task(&t, Some("hijack"), None, Some(&bob)).is_err());
+        assert!(
+            d.update_task(&t, Some("hijack"), None, Some(&viewer))
+                .is_err()
+        );
+        assert!(d.update_task(&t, Some("hijack"), None, None).is_err());
+        assert!(
+            d.finish_pipeline_task(&t, TaskState::Cancelled, None, None, Some(&bob))
+                .is_err()
+        );
+
+        // Alice can update, cancel, and requeue her own task.
+        d.update_task(&t, Some("alice updated"), None, Some(&alice))
+            .unwrap();
+        d.finish_pipeline_task(&t, TaskState::Cancelled, None, None, Some(&alice))
+            .unwrap();
+        assert!(d.requeue_task(&t, Some(&bob)).is_err());
+        d.requeue_task(&t, Some(&alice)).unwrap();
+
+        // Approver and owner can modify any task.
+        d.update_task(&t, Some("approver edit"), None, Some(&approver))
+            .unwrap();
+        d.finish_pipeline_task(&t, TaskState::Cancelled, None, None, Some(&approver))
+            .unwrap();
+        d.requeue_task(&t, Some(&owner)).unwrap();
+    }
+
+    #[test]
+    fn team_mode_dispatch_filters_by_submitter_and_worker_owner() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let (_, w_alice) = session(&d, "w_alice", "/test-pipeline/repo");
+        let (_, w_bob) = session(&d, "w_bob", "/test-pipeline/repo");
+        let (_, w_unowned) = session(&d, "w_unowned", "/test-pipeline/repo");
+        let (approver, alice) = {
+            let mut g = d.lock();
+            g.store.add_person("o", "Owner", Role::Owner, 1).unwrap();
+            let approver = g
+                .store
+                .add_person("ap", "Approver", Role::Approver, 2)
+                .unwrap();
+            let alice = g.store.add_person("a", "Alice", Role::Member, 3).unwrap();
+            let bob = g.store.add_person("b", "Bob", Role::Member, 4).unwrap();
+            g.store
+                .set_session_started_by(&w_alice, Some(&alice.id))
+                .unwrap();
+            g.store
+                .set_session_started_by(&w_bob, Some(&bob.id))
+                .unwrap();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            (approver, alice)
+        };
+
+        // 1. Task with no submitter is never dispatched in team mode, and notes why.
+        let orphan = d
+            .add_task("/test-pipeline", "no submitter", "mac", None)
+            .unwrap();
+        assert!(
+            d.lock()
+                .store
+                .claim_task(&w_alice, Path::new("/test-pipeline/repo"), now_ms())
+                .unwrap()
+                .is_none()
+        );
+        let (tasks, _) = d.task_snapshot().unwrap();
+        let orphan_row = tasks.iter().find(|t| t.id == orphan).unwrap();
+        assert_eq!(orphan_row.state, TaskState::Queued);
+        assert!(
+            orphan_row
+                .result
+                .as_deref()
+                .is_some_and(|r| r.contains("no submitter")),
+            "{:?}",
+            orphan_row.result
+        );
+
+        // 2. Member's task cannot go to another member's or unowned worker, only their own.
+        let alice_task = d
+            .add_task("/test-pipeline", "alice work", "phone:a", Some(&alice.id))
+            .unwrap();
+        assert!(
+            d.lock()
+                .store
+                .claim_task(&w_bob, Path::new("/test-pipeline/repo"), now_ms())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            d.lock()
+                .store
+                .claim_task(&w_unowned, Path::new("/test-pipeline/repo"), now_ms())
+                .unwrap()
+                .is_none()
+        );
+        let claimed = d
+            .lock()
+            .store
+            .claim_task(&w_alice, Path::new("/test-pipeline/repo"), now_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.0, alice_task);
+
+        // 3. Approver's task can go to any worker (including Bob's).
+        let approver_task = d
+            .add_task(
+                "/test-pipeline",
+                "approver work",
+                "phone:ap",
+                Some(&approver.id),
+            )
+            .unwrap();
+        let claimed = d
+            .lock()
+            .store
+            .claim_task(&w_bob, Path::new("/test-pipeline/repo"), now_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.0, approver_task);
     }
 }

@@ -44,6 +44,52 @@ struct InboxCleared: Equatable {
     }
 }
 
+/// Two-line labeling for Inbox cards and Digest rows so the repo is always prominent.
+enum InboxLabel {
+    /// Folder's last path component, or nil when `cwd` is missing/root.
+    static func repo(cwd: String?) -> String? {
+        guard let raw = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let stripped = raw.count > 1 ? raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : raw
+        guard !stripped.isEmpty, stripped != "/" else { return nil }
+        let last = (stripped as NSString).lastPathComponent
+        return (last.isEmpty || last == "/") ? nil : last
+    }
+
+    private static func sessionTitle(_ session: SessionSummary) -> String? {
+        if let name = session.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        return nil
+    }
+
+    /// Line 1: repo name from `cwd`, falling back to session name/title (or agent name).
+    static func primary(_ session: SessionSummary) -> String {
+        if let r = repo(cwd: session.cwd) { return r }
+        if let t = sessionTitle(session) { return t }
+        return session.agent.displayName
+    }
+
+    /// Line 2 (before the relative time): agent · session name/title (when different from
+    /// repo) · machine name (when several machines are paired).
+    static func secondary(_ session: SessionSummary, machine: String? = nil) -> String {
+        var parts = [session.agent.displayName]
+        if let r = repo(cwd: session.cwd),
+           let t = sessionTitle(session),
+           t.caseInsensitiveCompare(r) != .orderedSame {
+            parts.append(t)
+        }
+        if let m = machine?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+            parts.append(m)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// Pure filtering and ordering for the Inbox list.
 enum InboxFilter {
     static func visible(
@@ -117,8 +163,10 @@ struct InboxView: View {
                         }
                         ForEach(items) { session in
                             let connection = machines.connection(for: session.id)
+                            let machineName = machines.several && !connection.host.isEmpty ? connection.host : nil
                             InboxCard(
                                 session: session,
+                                machine: machineName,
                                 open: { open(session.id) },
                                 markDone: {
                                     withAnimation(.snappy(duration: 0.22)) {
@@ -164,7 +212,9 @@ struct InboxView: View {
                     if idx > 0 {
                         Divider().padding(.leading, 16)
                     }
-                    DigestRow(item: entry.item, session: entry.session) {
+                    let conn = machines.connection(for: entry.item.session)
+                    let machineName = machines.several && !conn.host.isEmpty ? conn.host : nil
+                    DigestRow(item: entry.item, session: entry.session, machine: machineName) {
                         open(entry.item.session)
                     }
                 }
@@ -201,6 +251,7 @@ struct InboxView: View {
 private struct InboxCard: View {
     @Environment(DaemonConnection.self) private var connection
     let session: SessionSummary
+    let machine: String?
     let open: () -> Void
     let markDone: () -> Void
 
@@ -287,34 +338,44 @@ private struct InboxCard: View {
     }
 
     private func header(tint: Color) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(tint)
-                .frame(width: 8, height: 8)
-            Text(CommandView.label(session))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-            Text(updatedDate, format: .relative(presentation: .named))
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            Button(action: markDone) {
-                Image(systemName: "checkmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                    .frame(width: 28, height: 28)
-                    .background(Theme.bubble, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Done")
-            .help("Hide until this session updates")
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 8, height: 8)
+                Text(InboxLabel.primary(session))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button(action: markDone) {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .background(Theme.bubble, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Done")
+                .help("Hide until this session updates")
 
-            Button("Open", action: open)
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                Button("Open", action: open)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+
+            HStack(spacing: 4) {
+                Text(InboxLabel.secondary(session, machine: machine))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text("·")
+                Text(updatedDate, format: .relative(presentation: .named))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .font(.caption)
+            .foregroundStyle(Theme.textSecondary)
         }
     }
 
@@ -410,11 +471,20 @@ private struct InboxCard: View {
 private struct DigestRow: View {
     let item: DigestItem
     let session: SessionSummary?
+    let machine: String?
     let open: () -> Void
 
-    private var label: String {
-        if let session { return CommandView.label(session) }
+    private var primaryLabel: String {
+        if let session { return InboxLabel.primary(session) }
         return item.session
+    }
+
+    private var secondaryLabel: String? {
+        if let session { return InboxLabel.secondary(session, machine: machine) }
+        if let m = machine?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+            return m
+        }
+        return nil
     }
 
     private var summary: String {
@@ -432,25 +502,37 @@ private struct DigestRow: View {
     var body: some View {
         Button(action: open) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    if let session {
-                        Circle()
-                            .fill(Theme.color(for: session.agent))
-                            .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        if let session {
+                            Circle()
+                                .fill(Theme.color(for: session.agent))
+                                .frame(width: 8, height: 8)
+                        }
+                        Text(primaryLabel)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary.opacity(0.6))
                     }
-                    Text(label)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    Text(Date(timeIntervalSince1970: Double(item.lastMs) / 1000),
-                         format: .relative(presentation: .named))
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary.opacity(0.6))
+
+                    HStack(spacing: 4) {
+                        if let secondary = secondaryLabel {
+                            Text(secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text("·")
+                        }
+                        Text(Date(timeIntervalSince1970: Double(item.lastMs) / 1000),
+                             format: .relative(presentation: .named))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
                 }
                 if !summary.isEmpty {
                     Text(summary)

@@ -105,12 +105,14 @@ pub enum Action<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Denied {
     pub reason: String,
+    pub(crate) person_id: Option<String>,
 }
 
 impl Denied {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
+            person_id: None,
         }
     }
 }

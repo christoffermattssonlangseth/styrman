@@ -488,7 +488,7 @@ async fn screen_permission_reaches_a_watching_phone_live() {
     // Answering on the phone selects the option in the terminal.
     send(
         &mut ws,
-        json!({"type": "command", "session": sid, "command": {"type": "resolve_permission", "request": request, "option": "opt-0"}}),
+        json!({"type": "command", "session": sid, "command": {"type": "resolve_permission", "request": request, "option": "opt-1"}}),
     )
     .await;
     let r = tokio::time::timeout(Duration::from_secs(5), wrapper)
@@ -496,7 +496,19 @@ async fn screen_permission_reaches_a_watching_phone_live() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(r, Response::SelectOption { index: 0 });
+    assert_eq!(r, Response::SelectOption { index: 1 });
+    let audit = d
+        .call(Request::Audit {
+            since_ms: 0,
+            limit: 1,
+            person: None,
+        })
+        .await;
+    let Response::Audit { entries } = audit else {
+        panic!("{audit:?}")
+    };
+    assert_eq!(entries[0].kind, styr_core::audit::AuditKind::Deny);
+    assert_eq!(entries[0].session.as_deref(), Some(sid.as_str()));
     d.stop().await;
 }
 
@@ -666,96 +678,279 @@ async fn ideas_sync_phone_and_cli_changes_to_all_connections() {
     d.stop().await;
 }
 
-/// Team mode: a phone acts as its person, with that person's role. An unlinked
-/// phone and a viewer are refused anything that steers agents, and each refusal is
-/// in the audit log; personal mode (the default) refuses nothing.
+/// Team mode checks both the initial snapshot and subsequent messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn team_mode_checks_the_person_behind_each_phone() {
     let d = Daemon::start().await;
-    let add = |name: &'static str, role: &'static str| Request::AddPerson {
-        name: name.into(),
-        role: role.into(),
-    };
-    let Response::PersonAdded { person: owner } = d.call(add("Ana", "owner")).await else {
-        panic!("owner not added")
-    };
-    let Response::PersonAdded { person: viewer } = d.call(add("Vik", "viewer")).await else {
-        panic!("viewer not added")
-    };
-    let (owner_dev, mut owner_ws) = team_phone(&d).await;
-    let (viewer_dev, mut viewer_ws) = team_phone(&d).await;
-    let (_, mut stranger_ws) = team_phone(&d).await;
-    for (device, person) in [(&owner_dev, &owner.id), (&viewer_dev, &viewer.id)] {
-        d.call(Request::LinkDevice {
-            device: device.clone(),
-            person: person.clone(),
-        })
-        .await;
-    }
+    let owner = add_team_person(&d, "Ana", "owner").await;
+    let viewer = add_team_person(&d, "Vik", "viewer").await;
+    let (url, token) = paired_phone(&d).await;
     let rule = json!({"type":"set_rule","scope":"","text":"Use local fixtures"});
 
-    // Personal mode: an unlinked phone may still do everything.
-    send(&mut stranger_ws, rule.clone()).await;
+    let mut personal_socket = open_team_socket(&url, &token).await;
+    send(&mut personal_socket, rule.clone()).await;
     assert!(matches!(
-        recv(&mut stranger_ws).await,
+        recv(&mut personal_socket).await,
         ServerMsg::Rules { .. }
     ));
 
-    d.call(Request::SetTeamMode {
-        mode: "team".into(),
-    })
-    .await;
-    let refused = |m: ServerMsg| matches!(m, ServerMsg::Error { message, .. } if message.starts_with("Not allowed"));
-    send(&mut stranger_ws, rule.clone()).await;
-    assert!(refused(recv(&mut stranger_ws).await), "unlinked phone");
-    send(&mut viewer_ws, rule.clone()).await;
-    assert!(refused(recv(&mut viewer_ws).await), "viewer");
-    send(&mut viewer_ws, json!({"type":"get_rules"})).await;
-    assert!(
-        matches!(recv(&mut viewer_ws).await, ServerMsg::Rules { .. }),
-        "a viewer may read"
-    );
-    send(&mut owner_ws, rule).await;
-    assert!(
-        matches!(recv(&mut owner_ws).await, ServerMsg::Rules { .. }),
-        "owner"
+    enable_team_mode(&d).await;
+    expect_phone_closed(&mut personal_socket).await;
+
+    let mut stranger = connect(&url, &token).await.unwrap();
+    expect_team_denial(&mut stranger).await;
+    expect_phone_closed(&mut stranger).await;
+    assert_eq!(
+        reqwest::Client::new()
+            .get(format!("{}/v1/live", http_base(&url)))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
     );
 
-    let Response::Audit { entries } = d
-        .call(Request::Audit {
-            since_ms: 0,
-            limit: 50,
-            person: None,
-        })
-        .await
-    else {
-        panic!("no audit")
-    };
-    let denied: Vec<_> = entries
-        .iter()
-        .filter(|e| e.kind == styr_core::audit::AuditKind::Denied)
-        .collect();
-    assert_eq!(denied.len(), 2, "{entries:?}");
+    let (url, viewer_phone) = pair_for_person(&d, &viewer.id).await;
+    let mut viewer_ws = open_team_socket(&url, &viewer_phone.token).await;
+    send(&mut viewer_ws, rule.clone()).await;
+    expect_team_denial(&mut viewer_ws).await;
+    send(&mut viewer_ws, json!({"type":"get_rules"})).await;
+    assert!(matches!(
+        recv(&mut viewer_ws).await,
+        ServerMsg::Rules { .. }
+    ));
+
+    let (url, owner_phone) = pair_for_person(&d, &owner.id).await;
+    let mut owner_ws = open_team_socket(&url, &owner_phone.token).await;
+    send(&mut owner_ws, rule).await;
+    assert!(matches!(recv(&mut owner_ws).await, ServerMsg::Rules { .. }));
+
+    let denied = team_denials(&d).await;
     assert!(
         denied
             .iter()
             .any(|e| e.person_id.as_deref() == Some(viewer.id.as_str()))
     );
     assert!(denied.iter().any(|e| e.person_id.is_none()));
-    drop((owner_ws, viewer_ws, stranger_ws));
     d.stop().await;
 }
 
-/// Pair a phone and connect it: (device id, socket past hello and sessions).
-async fn team_phone(d: &Daemon) -> (String, Ws) {
-    let (code, _, urls) = d.pairing().await;
-    let paired: PairResponse = pair(d, &http_base(&urls[0]), &code)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_mode_refuses_and_audits_viewer_notification_actions() {
+    let d = Daemon::start().await;
+    add_team_person(&d, "Ana", "owner").await;
+    let viewer = add_team_person(&d, "Vik", "viewer").await;
+    let session = team_test_session(&d).await;
+    enable_team_mode(&d).await;
+    let (url, phone) = pair_for_person(&d, &viewer.id).await;
+    let base = http_base(&url);
+    let http = reqwest::Client::new();
+    for (path, body) in [
+        (
+            format!("/v1/permission/{session}/request"),
+            json!({"option": "allow"}),
+        ),
+        (
+            format!("/v1/prompt/{session}"),
+            json!({"text": "private text"}),
+        ),
+    ] {
+        let response = http
+            .post(format!("{base}{path}"))
+            .bearer_auth(&phone.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        let body: Value = response.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().starts_with("Not allowed:"));
+    }
+
+    let denied = team_denials(&d).await;
+    assert_eq!(denied.len(), 2, "{denied:?}");
+    for entry in &denied {
+        assert_eq!(entry.device_id.as_deref(), Some(phone.device_id.as_str()));
+        assert_eq!(entry.person_id.as_deref(), Some(viewer.id.as_str()));
+        assert_eq!(entry.session.as_deref(), Some(session.as_str()));
+        assert!(!entry.detail.contains("private text"));
+    }
+    assert!(denied.iter().any(|e| e.detail.starts_with("Approve:")));
+    assert!(denied.iter().any(|e| e.detail.starts_with("Prompt:")));
+    let response = http
+        .post(format!("{base}/v1/upload/{session}?name=test.txt"))
+        .bearer_auth(&phone.token)
+        .body("attachment")
+        .send()
         .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_mode_closes_open_sockets_when_a_person_is_removed() {
+    let d = Daemon::start().await;
+    let owner = add_team_person(&d, "Ana", "owner").await;
+    let viewer = add_team_person(&d, "Vik", "viewer").await;
+    enable_team_mode(&d).await;
+    let (url, viewer_phone) = pair_for_person(&d, &viewer.id).await;
+    let (_, owner_phone) = pair_for_person(&d, &owner.id).await;
+    let mut viewer_ws = open_team_socket(&url, &viewer_phone.token).await;
+    let mut owner_ws = open_team_socket(&url, &owner_phone.token).await;
+
+    assert_eq!(
+        d.call(Request::RemovePerson { person: viewer.id }).await,
+        Response::Ok
+    );
+    expect_phone_closed(&mut viewer_ws).await;
+    expect_phone_closed(&mut owner_ws).await;
+    let mut denied = connect(&url, &viewer_phone.token).await.unwrap();
+    expect_team_denial(&mut denied).await;
+    expect_phone_closed(&mut denied).await;
+    open_team_socket(&url, &owner_phone.token).await;
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_mode_member_cannot_commit_even_from_their_own_session() {
+    let d = Daemon::start().await;
+    add_team_person(&d, "Ana", "owner").await;
+    let member = add_team_person(&d, "Min", "member").await;
+    let session = team_test_session(&d).await;
+    assert!(
+        styrd::store::Store::open(&d.paths.db)
+            .unwrap()
+            .set_session_started_by(&session, Some(&member.id))
+            .unwrap()
+    );
+    enable_team_mode(&d).await;
+    let (url, phone) = pair_for_person(&d, &member.id).await;
+    let mut ws = open_team_socket(&url, &phone.token).await;
+    send(
+        &mut ws,
+        json!({
+            "type": "commit", "session": session, "message": "Member commit", "push": true
+        }),
+    )
+    .await;
+    expect_team_denial(&mut ws).await;
+    let denied = team_denials(&d).await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].person_id.as_deref(), Some(member.id.as_str()));
+    assert_eq!(denied[0].session.as_deref(), Some(session.as_str()));
+    d.stop().await;
+}
+
+async fn add_team_person(d: &Daemon, name: &str, role: &str) -> styr_core::ipc::PersonInfo {
+    let response = d
+        .call(Request::AddPerson {
+            name: name.into(),
+            role: role.into(),
+        })
+        .await;
+    let Response::PersonAdded { person } = response else {
+        panic!("{response:?}")
+    };
+    person
+}
+
+async fn enable_team_mode(d: &Daemon) {
+    assert_eq!(
+        d.call(Request::SetTeamMode {
+            mode: "team".into()
+        })
+        .await,
+        Response::TeamMode {
+            mode: "team".into()
+        }
+    );
+}
+
+async fn pair_for_person(d: &Daemon, person: &str) -> (String, PairResponse) {
+    let response = d
+        .call(Request::CreatePairingFor {
+            person: person.into(),
+        })
+        .await;
+    let Response::Pairing { code, urls, .. } = response else {
+        panic!("{response:?}")
+    };
+    let paired = pair(d, &http_base(&urls[0]), &code)
+        .await
+        .error_for_status()
+        .unwrap()
         .json()
         .await
         .unwrap();
-    let mut ws = connect(&urls[0], &paired.token).await.unwrap();
+    (urls[0].clone(), paired)
+}
+
+async fn team_test_session(d: &Daemon) -> SessionId {
+    d.ingest("team-session", vec![user("work")]).await;
+    let native = NativeSessionRef::new(AgentKind::Claude, "team-session");
+    assert_eq!(
+        d.call(Request::SetSharing {
+            native,
+            shared: true
+        })
+        .await,
+        Response::Ok
+    );
+    let response = d
+        .call(Request::ListSessions {
+            include_unshared: false,
+        })
+        .await;
+    let Response::Sessions { sessions } = response else {
+        panic!("{response:?}")
+    };
+    sessions[0].id.clone()
+}
+
+async fn open_team_socket(url: &str, token: &str) -> Ws {
+    let mut ws = connect(url, token).await.unwrap();
     assert!(matches!(recv(&mut ws).await, ServerMsg::Hello { .. }));
     assert!(matches!(recv(&mut ws).await, ServerMsg::Sessions { .. }));
-    (paired.device_id, ws)
+    ws
+}
+
+async fn expect_team_denial(ws: &mut Ws) {
+    let response = recv(ws).await;
+    assert!(
+        matches!(&response, ServerMsg::Error { message, .. } if message.starts_with("Not allowed:")),
+        "{response:?}"
+    );
+}
+
+async fn expect_phone_closed(ws: &mut Ws) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_))) => return,
+                Some(Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_))) => {}
+                message => panic!("sent application data instead of closing: {message:?}"),
+            }
+        }
+    })
+    .await
+    .expect("phone connection did not close");
+}
+
+async fn team_denials(d: &Daemon) -> Vec<styr_core::audit::AuditEntry> {
+    let response = d
+        .call(Request::Audit {
+            since_ms: 0,
+            limit: 50,
+            person: None,
+        })
+        .await;
+    let Response::Audit { entries } = response else {
+        panic!("{response:?}")
+    };
+    entries
+        .into_iter()
+        .filter(|e| e.kind == styr_core::audit::AuditKind::Denied)
+        .collect()
 }

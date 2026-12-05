@@ -8,8 +8,8 @@
 //! API (without pairing) is served over TLS on private local-network addresses;
 //! see `lan`. See `styr_core::phone` for the message protocol.
 
-use crate::daemon::{BusMsg, Daemon};
-use crate::policy::Action;
+use crate::daemon::{BusMsg, Daemon, PhoneDisconnect};
+use crate::policy::{Denied, Person};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -22,8 +22,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use styr_core::audit::{AuditEntry, AuditKind};
-use styr_core::event::Event;
-use styr_core::ids::SessionId;
+use styr_core::event::{Event, OptionKind};
+use styr_core::ids::{RequestId, SessionId};
 use styr_core::phone::{ClientMsg, PHONE_PROTOCOL, PairRequest, ServerMsg};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -602,7 +602,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// The device behind the request's bearer token (with the same brake on bad tokens as the WebSocket).
 #[allow(clippy::result_large_err)] // the Err is the ready response, used once
-fn authed(st: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+fn authed(
+    st: &AppState,
+    headers: &HeaderMap,
+    need: Need,
+    session: Option<&SessionId>,
+) -> Result<(String, Option<Person>), Response> {
     if st.daemon.auth_throttle.blocked() {
         return Err(error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -610,7 +615,16 @@ fn authed(st: &AppState, headers: &HeaderMap) -> Result<String, Response> {
         ));
     }
     match bearer(headers).and_then(|t| st.daemon.authenticate(t)) {
-        Some(d) => Ok(d.to_string()),
+        Some(device) => match st.daemon.check(&device, need, session) {
+            Ok(person) => Ok((device, person)),
+            Err(denied) => {
+                audit_denial(&st.daemon, &device, need, session, &denied);
+                Err(error(
+                    StatusCode::FORBIDDEN,
+                    &format!("Not allowed: {denied}."),
+                ))
+            }
+        },
         None => {
             st.daemon.auth_throttle.failed();
             Err(error(
@@ -623,7 +637,7 @@ fn authed(st: &AppState, headers: &HeaderMap) -> Result<String, Response> {
 
 /// Refresh the widget over the paired connection. The push itself carries no snapshot.
 async fn live_snapshot(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = authed(&st, &headers) {
+    if let Err(response) = authed(&st, &headers, Need::Read, None) {
         return response;
     }
     match st.daemon.summaries(false) {
@@ -644,10 +658,11 @@ async fn session_brief(
     headers: HeaderMap,
     axum::extract::Path(session): axum::extract::Path<String>,
 ) -> Response {
-    if let Err(r) = authed(&st, &headers) {
+    let session = SessionId::from(session.as_str());
+    if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
         return r;
     }
-    match st.daemon.session_brief(&SessionId::from(session.as_str())) {
+    match st.daemon.session_brief(&session) {
         Ok(Some(b)) => Json(b).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, "no such session"),
         Err(e) => {
@@ -666,12 +681,13 @@ async fn permission_get(
     headers: HeaderMap,
     axum::extract::Path((session, request)): axum::extract::Path<(String, String)>,
 ) -> Response {
-    if let Err(r) = authed(&st, &headers) {
+    let session = SessionId::from(session.as_str());
+    if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
         return r;
     }
     match st
         .daemon
-        .permission_details(&SessionId::from(session.as_str()), &request.as_str().into())
+        .permission_details(&session, &request.as_str().into())
     {
         Ok(Some(d)) => Json(d).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, "no such request"),
@@ -698,14 +714,12 @@ async fn upload(
     axum::extract::Query(q): axum::extract::Query<UploadQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    let device = match authed(&st, &headers) {
-        Ok(d) => d,
+    let session = SessionId::from(session.as_str());
+    let (device, _) = match authed(&st, &headers, Need::Prompt, Some(&session)) {
+        Ok(auth) => auth,
         Err(r) => return r,
     };
-    match st
-        .daemon
-        .save_upload(&SessionId::from(session.as_str()), &q.name, &body)
-    {
+    match st.daemon.save_upload(&session, &q.name, &body) {
         Ok(path) => {
             tracing::info!(%device, bytes = body.len(), path = %path.display(), "upload saved");
             Json(serde_json::json!({"path": path})).into_response()
@@ -720,8 +734,8 @@ async fn diagnostics(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let device = match authed(&st, &headers) {
-        Ok(d) => d,
+    let (device, _) = match authed(&st, &headers, Need::Read, None) {
+        Ok(auth) => auth,
         Err(r) => return r,
     };
     let Some(dir) = st.daemon.data_dir_path() else {
@@ -745,13 +759,11 @@ async fn shown_file(
     headers: HeaderMap,
     axum::extract::Path((session, file)): axum::extract::Path<(String, String)>,
 ) -> Response {
-    if let Err(r) = authed(&st, &headers) {
+    let session = SessionId::from(session.as_str());
+    if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
         return r;
     }
-    match st
-        .daemon
-        .shown_file(&SessionId::from(session.as_str()), &file)
-    {
+    match st.daemon.shown_file(&session, &file) {
         Ok((bytes, mime)) => (
             [
                 (axum::http::header::CONTENT_TYPE, mime),
@@ -779,14 +791,12 @@ async fn mentioned_file(
     axum::extract::Path(session): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<MentionedQuery>,
 ) -> Response {
-    if let Err(r) = authed(&st, &headers) {
+    let session = SessionId::from(session.as_str());
+    if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
         return r;
     }
     let daemon = st.daemon.clone();
-    let found = tokio::task::spawn_blocking(move || {
-        daemon.mentioned_file(&SessionId::from(session.as_str()), &q.path)
-    })
-    .await;
+    let found = tokio::task::spawn_blocking(move || daemon.mentioned_file(&session, &q.path)).await;
     match found {
         Ok(Ok((bytes, mime, name))) => (
             [
@@ -807,7 +817,7 @@ async fn mentioned_file(
 /// Whether this Mac reads aloud, and with which voices. Asking also starts the
 /// voice so the first reply doesn't wait for it.
 async fn speech_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authed(&st, &headers) {
+    if let Err(r) = authed(&st, &headers, Need::Read, None) {
         return r;
     }
     let ready = st
@@ -837,7 +847,7 @@ async fn speech(
     headers: HeaderMap,
     Json(req): Json<styr_core::voice::SpeechRequest>,
 ) -> Response {
-    if let Err(r) = authed(&st, &headers) {
+    if let Err(r) = authed(&st, &headers, Need::Read, None) {
         return r;
     }
     let text = req.text.trim();
@@ -878,16 +888,22 @@ async fn permission_answer(
     axum::extract::Path((session, request)): axum::extract::Path<(String, String)>,
     Json(body): Json<crate::quick::AnswerBody>,
 ) -> Response {
-    let device = match authed(&st, &headers) {
-        Ok(d) => d,
+    let session = SessionId::from(session.as_str());
+    let request = RequestId::from(request.as_str());
+    let (device, person) = match authed(&st, &headers, Need::Approve, Some(&session)) {
+        Ok(auth) => auth,
         Err(r) => return r,
     };
-    match st.daemon.answer_permission(
-        &SessionId::from(session.as_str()),
-        &request.as_str().into(),
-        &body.option,
-        device.as_str().into(),
-    ) {
+    audit_as(
+        &st.daemon,
+        &device,
+        person.as_ref(),
+        permission_audit(&st.daemon, &session, &request, &body.option),
+    );
+    match st
+        .daemon
+        .answer_permission(&session, &request, &body.option, device.as_str().into())
+    {
         Ok(()) => {
             tracing::info!(%device, %request, option = %body.option, "permission answered from a notification");
             Json(serde_json::json!({"ok": true})).into_response()
@@ -903,16 +919,21 @@ async fn prompt_from_notification(
     axum::extract::Path(session): axum::extract::Path<String>,
     Json(body): Json<crate::quick::PromptBody>,
 ) -> Response {
-    let device = match authed(&st, &headers) {
-        Ok(d) => d,
+    let session = SessionId::from(session.as_str());
+    let (device, person) = match authed(&st, &headers, Need::Prompt, Some(&session)) {
+        Ok(auth) => auth,
         Err(r) => return r,
     };
-    match st.daemon.send_prompt(
-        &SessionId::from(session.as_str()),
-        &body.text,
-        device.as_str().into(),
-        None,
-    ) {
+    audit_as(
+        &st.daemon,
+        &device,
+        person.as_ref(),
+        AuditEntry::new(AuditKind::Prompt, &body.text).session(session.to_string()),
+    );
+    match st
+        .daemon
+        .send_prompt(&session, &body.text, device.as_str().into(), None)
+    {
         Ok(delivery) => {
             tracing::info!(%device, %session, ?delivery, "reply from a notification");
             let queued = matches!(delivery, crate::prompts::Delivery::Queued(_));
@@ -931,7 +952,7 @@ async fn ws(State(st): State<AppState>, headers: HeaderMap, upgrade: WebSocketUp
     }
     // Listen for revocations before checking the token: a revoke during the
     // handshake must still close the connection.
-    let revoked = st.daemon.revoked.subscribe();
+    let disconnect = st.daemon.phone_disconnect.subscribe();
     let Some(device) = bearer(&headers).and_then(|t| st.daemon.authenticate(t)) else {
         st.daemon.auth_throttle.failed();
         return error(StatusCode::UNAUTHORIZED, "missing or invalid device token");
@@ -941,7 +962,7 @@ async fn ws(State(st): State<AppState>, headers: HeaderMap, upgrade: WebSocketUp
         .on_upgrade(move |socket| async move {
             tracing::info!(%device, "phone connected");
             if let Err(e) = Connection::new(st, device.clone())
-                .run(socket, revoked)
+                .run(socket, disconnect)
                 .await
             {
                 tracing::debug!(%device, "phone connection ended: {e:#}");
@@ -1018,13 +1039,48 @@ impl Connection {
     }
 
     async fn run(
-        mut self,
+        self,
         socket: WebSocket,
-        mut revoked: broadcast::Receiver<String>,
+        mut disconnect: broadcast::Receiver<PhoneDisconnect>,
+    ) -> anyhow::Result<()> {
+        let (mut tx, rx) = socket.split();
+        let mut stop = self.stop.clone();
+        let device = self.device.clone();
+        let invalidated = async {
+            loop {
+                if !matches!(
+                    disconnect.recv().await,
+                    Ok(PhoneDisconnect::Device(id)) if id != device
+                ) {
+                    return;
+                }
+            }
+        };
+        // Cancel even an in-progress backfill when policy changes or revocation is lagged.
+        tokio::select! {
+            biased;
+            _ = until_stopped(&mut stop) => {}
+            _ = invalidated => {}
+            result = self.serve(&mut tx, rx) => return result,
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), tx.send(Message::Close(None))).await;
+        Ok(())
+    }
+
+    async fn serve(
+        mut self,
+        tx: &mut Tx,
+        mut rx: futures_util::stream::SplitStream<WebSocket>,
     ) -> anyhow::Result<()> {
         // Subscribe before reading any state so nothing falls between snapshot and stream.
         let mut bus = self.daemon.subscribe();
         let mut done = self.done.take().expect("run once");
+        if let Err(denied) = self.daemon.check(&self.device, Need::Read, None) {
+            audit_denial(&self.daemon, &self.device, Need::Read, None, &denied);
+            send(tx, &denial_message(&denied)).await?;
+            let _ = tx.send(Message::Close(None)).await;
+            return Ok(());
+        }
         self.daemon.device_connected(&self.device, true);
         struct Live(Arc<Daemon>, String);
         impl Drop for Live {
@@ -1033,10 +1089,9 @@ impl Connection {
             }
         }
         let _live = Live(self.daemon.clone(), self.device.clone());
-        let (mut tx, mut rx) = socket.split();
         let (lan_urls, lan_cert) = self.daemon.lan();
         send(
-            &mut tx,
+            tx,
             &ServerMsg::Hello {
                 protocol: PHONE_PROTOCOL,
                 daemon_version: styr_core::VERSION.into(),
@@ -1052,33 +1107,21 @@ impl Connection {
             },
         )
         .await?;
-        self.send_sessions(&mut tx).await?;
+        self.send_sessions(tx).await?;
         let mut beat = tokio::time::interval(HEARTBEAT);
         beat.tick().await;
-        let mut stop = self.stop.clone();
         // Anything from the phone (incl. pongs to our pings) proves it's still there. A
         // phone that vanished (network switch, locked) would otherwise count as "app
         // open" and its pushes would be skipped.
         let mut last_heard = tokio::time::Instant::now();
         loop {
             tokio::select! {
-                _ = until_stopped(&mut stop) => {
-                    let _ = tx.send(Message::Close(None)).await;
-                    return Ok(());
-                }
-                Ok(id) = revoked.recv() => {
-                    if id == self.device {
-                        tracing::info!(device = %self.device, "device revoked; closing");
-                        let _ = tx.send(Message::Close(None)).await;
-                        return Ok(());
-                    }
-                }
                 msg = rx.next() => {
                     last_heard = tokio::time::Instant::now();
                     match msg {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<ClientMsg>(t.as_str()) {
-                        Ok(m) => self.on_client(&mut tx, m).await?,
-                        Err(e) => send(&mut tx, &ServerMsg::Error { message: format!("bad message: {e}"), id: None }).await?,
+                        Ok(m) => self.on_client(tx, m).await?,
+                        Err(e) => send(tx, &ServerMsg::Error { message: format!("bad message: {e}"), id: None }).await?,
                     },
                     Some(Ok(Message::Close(_))) | None => return Ok(()),
                     Some(Ok(_)) => {} // ping/pong/binary
@@ -1090,44 +1133,44 @@ impl Connection {
                         if let Some(last) = self.subs.get_mut(&ev.session)
                             && ev.seq > *last {
                                 *last = ev.seq;
-                                send(&mut tx, &ServerMsg::Event { event: ev }).await?;
+                                send(tx, &ServerMsg::Event { event: ev }).await?;
                             }
                     }
-                    Ok(BusMsg::SessionChanged(id)) => self.on_session_changed(&mut tx, id).await?,
+                    Ok(BusMsg::SessionChanged(id)) => self.on_session_changed(tx, id).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
-                    Ok(BusMsg::TasksChanged) => send(&mut tx, &self.daemon.tasks_message()?).await?,
-                    Ok(BusMsg::IdeasChanged) => send(&mut tx, &self.daemon.ideas_message()?).await?,
-                    Ok(BusMsg::BriefsChanged) => send(&mut tx, &self.daemon.briefs_message()?).await?,
+                    Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
+                    Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
+                    Ok(BusMsg::BriefsChanged) => send(tx, &self.daemon.briefs_message()?).await?,
                     Ok(BusMsg::Screen(session, text, cols)) => {
                         if self.subs.contains_key(&session) {
-                            send(&mut tx, &ServerMsg::Screen { session, text, cols }).await?;
+                            send(tx, &ServerMsg::Screen { session, text, cols }).await?;
                         }
                     }
                     Ok(BusMsg::TerminalFrame(session, data, full, cols, rows)) => {
                         if self.subs.contains_key(&session) {
-                            send(&mut tx, &ServerMsg::TerminalFrame { session, data, full, cols, rows }).await?;
+                            send(tx, &ServerMsg::TerminalFrame { session, data, full, cols, rows }).await?;
                         }
                     }
                     Ok(BusMsg::Preview(session, text, status)) => {
                         if self.subs.contains_key(&session) {
-                            send(&mut tx, &ServerMsg::Preview { session, text, status }).await?;
+                            send(tx, &ServerMsg::Preview { session, text, status }).await?;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(device = %self.device, "phone lagged {n} messages; resyncing");
-                        self.send_sessions(&mut tx).await?;
-                        send(&mut tx, &self.daemon.tasks_message()?).await?;
-                        send(&mut tx, &self.daemon.ideas_message()?).await?;
+                        self.send_sessions(tx).await?;
+                        send(tx, &self.daemon.tasks_message()?).await?;
+                        send(tx, &self.daemon.ideas_message()?).await?;
                         let subs: Vec<_> = self.subs.keys().cloned().collect();
                         for s in subs {
-                            self.backfill(&mut tx, &s).await?;
+                            self.backfill(tx, &s).await?;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 },
                 Some(msgs) = done.recv() => {
                     for m in msgs {
-                        send(&mut tx, &m).await?;
+                        send(tx, &m).await?;
                     }
                 }
                 _ = beat.tick() => {
@@ -1212,66 +1255,32 @@ impl Connection {
     /// steers an agent is written to the audit log before it is carried out.
     async fn on_client(&mut self, tx: &mut Tx, msg: ClientMsg) -> anyhow::Result<()> {
         let device = self.device.as_str().to_owned();
-        let person = self.daemon.person_for_device(&device);
         let (need, session, cwd) = need(&msg);
-        let mut checks: Vec<(Need, Option<&SessionId>)> = vec![(need, session)];
+        let mut checks = vec![(need, session)];
         if let ClientMsg::SetBrief { send_to, .. } = &msg {
             // A goal brief is sent to every member as a message.
             checks.extend(send_to.iter().map(|s| (Need::Prompt, Some(s))));
         }
-        for (need, session) in checks {
-            let owner = session.and_then(|s| self.daemon.session_owner(s));
-            let owner = owner.as_deref();
-            let action = match need {
-                Need::Read => Action::Read,
-                Need::Start => Action::StartSession { cwd },
-                Need::Prompt => Action::SendPrompt {
-                    session_owner: owner,
-                },
-                Need::Answer => Action::Answer {
-                    session_owner: owner,
-                },
-                Need::Approve => Action::Approve {
-                    session_owner: owner,
-                },
-            };
-            if let Err(denied) = self.daemon.authorize(&device, &action) {
-                let mut entry = AuditEntry::new(AuditKind::Denied, format!("{need:?}: {denied}"))
-                    .device(device.clone());
-                if let Some(p) = &person {
-                    entry = entry.person(p.id.clone());
-                }
-                if let Some(s) = session {
-                    entry = entry.session(s.to_string());
-                }
-                self.daemon.audit(entry);
-                tracing::info!(%device, %denied, "refused by team policy");
-                return send(
-                    tx,
-                    &ServerMsg::Error {
-                        message: format!("Not allowed: {denied}."),
-                        id: None,
-                    },
-                )
-                .await;
+        let person = match self.daemon.check_phone_targets(&device, checks, cwd) {
+            Ok(person) => person,
+            Err((need, session, denied)) => {
+                audit_denial(&self.daemon, &device, need, session, &denied);
+                return send(tx, &denial_message(&denied)).await;
             }
+        };
+        if let Some(entry) = audit_entry(&self.daemon, &msg) {
+            audit_as(&self.daemon, &device, person.as_ref(), entry);
         }
-        if let Some(mut entry) = audit_entry(&msg) {
-            entry = entry.device(device.clone());
-            if let Some(p) = &person {
-                entry = entry.person(p.id.clone());
-            }
-            self.daemon.audit(entry);
-        }
-        self.handle_client(tx, msg, person.map(|p| p.id)).await
+        self.handle_client(tx, msg, person.as_ref()).await
     }
 
     async fn handle_client(
         &mut self,
         tx: &mut Tx,
         msg: ClientMsg,
-        person: Option<String>,
+        actor: Option<&Person>,
     ) -> anyhow::Result<()> {
+        let person = actor.map(|p| p.id.as_str());
         match msg {
             ClientMsg::GetRules => {
                 self.orchestration_reply(
@@ -1323,13 +1332,22 @@ impl Connection {
             ClientMsg::AddTask { folder, text } => {
                 let result = self
                     .daemon
-                    .add_task(&folder, &text, &format!("phone:{}", self.device))
+                    .add_task(
+                        &folder,
+                        &text,
+                        &format!("phone:{}", self.device),
+                        person.as_deref(),
+                    )
                     .map(|_| ());
                 self.task_reply(tx, result).await
             }
             ClientMsg::UpdateTask { id, text, position } => {
-                self.task_reply(tx, self.daemon.update_task(&id, text.as_deref(), position))
-                    .await
+                self.task_reply(
+                    tx,
+                    self.daemon
+                        .update_task(&id, text.as_deref(), position, actor),
+                )
+                .await
             }
             ClientMsg::CancelTask { id } => {
                 self.task_reply(
@@ -1339,12 +1357,14 @@ impl Connection {
                         styr_core::phone::TaskState::Cancelled,
                         None,
                         None,
+                        actor,
                     ),
                 )
                 .await
             }
             ClientMsg::RequeueTask { id } => {
-                self.task_reply(tx, self.daemon.requeue_task(&id)).await
+                self.task_reply(tx, self.daemon.requeue_task(&id, actor))
+                    .await
             }
             ClientMsg::SetPipelinePaused { paused } => {
                 self.task_reply(tx, self.daemon.set_pipeline_paused(paused))
@@ -1499,11 +1519,9 @@ impl Connection {
                     &cwd,
                     prompt.clone(),
                     self.device.as_str().into(),
+                    person.as_deref(),
                 ) {
                     Ok(session) => {
-                        if let Some(p) = &person {
-                            self.daemon.set_started_by(&session, p);
-                        }
                         send(
                             tx,
                             &ServerMsg::SessionStarting {
@@ -1519,13 +1537,9 @@ impl Connection {
                                 &cwd,
                                 first.clone(),
                                 self.device.as_str().into(),
+                                person.as_deref(),
                             ) {
-                                Ok(s) => {
-                                    if let Some(p) = &person {
-                                        self.daemon.set_started_by(&s, p);
-                                    }
-                                    members.push(s)
-                                }
+                                Ok(s) => members.push(s),
                                 Err(e) => {
                                     problem = Some(format!("{other} couldn't be started: {e:#}"))
                                 }
@@ -1847,12 +1861,13 @@ fn changes_msg(session: SessionId, c: crate::changes::Changes) -> ServerMsg {
 /// What a phone message asks of the policy: read, start work, steer a session
 /// (message it), answer its question, or approve on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Need {
+pub(crate) enum Need {
     Read,
     Start,
     Prompt,
     Answer,
     Approve,
+    Commit,
 }
 
 /// The policy need of a message, the session whose owner it concerns, and the
@@ -1879,21 +1894,20 @@ fn need(msg: &ClientMsg) -> (Need, Option<&SessionId>, &str) {
         ClientMsg::StartSession { cwd, .. } => (Need::Start, None, cwd),
         ClientMsg::CreateFolder { parent, .. } => (Need::Start, None, parent),
         ClientMsg::AddTask { folder, .. } => (Need::Start, None, folder),
-        ClientMsg::SaveIdea { .. }
-        | ClientMsg::DeleteIdea { .. }
-        | ClientMsg::UpdateTask { .. }
+        ClientMsg::UpdateTask { .. }
         | ClientMsg::CancelTask { .. }
         | ClientMsg::RequeueTask { .. } => (Need::Start, None, ""),
-        // Rules reach every agent, and the pause stops everyone's pipeline.
-        ClientMsg::SetRule { .. } | ClientMsg::SetPipelinePaused { .. } => {
-            (Need::Approve, None, "")
-        }
+        // Rules and ideas reach every agent in a folder, and the pause stops everyone's pipeline.
+        ClientMsg::SaveIdea { .. }
+        | ClientMsg::DeleteIdea { .. }
+        | ClientMsg::SetRule { .. }
+        | ClientMsg::SetPipelinePaused { .. } => (Need::Approve, None, ""),
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::ReopenSession { session }
         | ClientMsg::TerminalInput { session, .. }
         | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
-        ClientMsg::Commit { session, .. } => (Need::Approve, Some(session), ""),
+        ClientMsg::Commit { session, .. } => (Need::Commit, Some(session), ""),
         ClientMsg::Command { session, command } => match command {
             C::ResolvePermission { .. } => (Need::Approve, Some(session), ""),
             C::PressKeys { .. } => (Need::Answer, Some(session), ""),
@@ -1902,9 +1916,71 @@ fn need(msg: &ClientMsg) -> (Need, Option<&SessionId>, &str) {
     }
 }
 
+fn denial_message(denied: &Denied) -> ServerMsg {
+    ServerMsg::Error {
+        message: format!("Not allowed: {denied}."),
+        id: None,
+    }
+}
+
+fn audit_denial(
+    daemon: &Daemon,
+    device: &str,
+    need: Need,
+    session: Option<&SessionId>,
+    denied: &Denied,
+) {
+    let mut entry =
+        AuditEntry::new(AuditKind::Denied, format!("{need:?}: {denied}")).device(device);
+    if let Some(person) = &denied.person_id {
+        entry = entry.person(person.as_str());
+    }
+    if let Some(session) = session {
+        entry = entry.session(session.to_string());
+    }
+    daemon.audit(entry);
+    tracing::info!(%device, %denied, "refused by team policy");
+}
+
+fn audit_as(daemon: &Daemon, device: &str, person: Option<&Person>, entry: AuditEntry) {
+    let mut entry = entry.device(device);
+    if let Some(person) = person {
+        entry = entry.person(person.id.as_str());
+    }
+    daemon.audit(entry);
+}
+
+fn permission_audit(
+    daemon: &Daemon,
+    session: &SessionId,
+    request: &RequestId,
+    option: &str,
+) -> AuditEntry {
+    let kind = daemon
+        .permission_details(session, request)
+        .ok()
+        .flatten()
+        .and_then(|details| details.options.into_iter().find(|o| o.id == option))
+        .map(|option| option.kind);
+    let kind = match kind {
+        Some(OptionKind::RejectOnce | OptionKind::RejectAlways) => AuditKind::Deny,
+        Some(OptionKind::AllowOnce | OptionKind::AllowAlways) => AuditKind::Approve,
+        Some(OptionKind::Other) => AuditKind::Answer,
+        None => {
+            let option = option.to_ascii_lowercase();
+            if option.contains("deny") || option.contains("reject") || option.starts_with("no") {
+                AuditKind::Deny
+            } else {
+                AuditKind::Approve
+            }
+        }
+    };
+    AuditEntry::new(kind, format!("{option} ({request})")).session(session.to_string())
+}
+
 /// The audit entry for a message that steers an agent, without device or person
 /// (the caller adds them); None for reads and housekeeping.
-fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
+fn audit_entry(daemon: &Daemon, msg: &ClientMsg) -> Option<AuditEntry> {
     use styr_core::Command as C;
     let (kind, detail, session) = match msg {
         ClientMsg::StartSession {
@@ -1944,13 +2020,7 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::Command { session, command } => match command {
             C::SendPrompt { text, .. } => (AuditKind::Prompt, text.clone(), Some(session)),
             C::ResolvePermission { request, option } => {
-                let o = option.to_ascii_lowercase();
-                let kind = if o.contains("deny") || o.contains("reject") || o.starts_with("no") {
-                    AuditKind::Deny
-                } else {
-                    AuditKind::Approve
-                };
-                (kind, format!("{option} ({request})"), Some(session))
+                return Some(permission_audit(daemon, session, request, option));
             }
             C::PressKeys { keys } => (AuditKind::Answer, keys.join(" "), Some(session)),
             C::Interrupt => (AuditKind::Prompt, "interrupt".into(), Some(session)),

@@ -55,6 +55,12 @@ mod ideas;
 pub(crate) mod pipeline;
 pub use crate::policy;
 
+#[derive(Clone)]
+pub(crate) enum PhoneDisconnect {
+    Device(String),
+    All,
+}
+
 pub struct Daemon {
     inner: Mutex<Inner>,
     bus: broadcast::Sender<BusMsg>,
@@ -63,8 +69,7 @@ pub struct Daemon {
     api_urls: Mutex<Vec<String>>,
     /// Local-network fallback: `wss://` URLs and the certificate's SHA-256.
     lan: Mutex<(Vec<String>, Option<String>)>,
-    /// Device ids revoked while connected; their WebSockets close.
-    pub revoked: broadcast::Sender<String>,
+    pub(crate) phone_disconnect: broadcast::Sender<PhoneDisconnect>,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
     pub(crate) broker: crate::permissions::Broker,
     prompt_gate: Mutex<()>,
@@ -213,7 +218,7 @@ impl Daemon {
             bus,
             auth: crate::auth::Auth::default(),
             auth_throttle: Default::default(),
-            revoked: broadcast::channel(16).0,
+            phone_disconnect: broadcast::channel(16).0,
             api_urls: Mutex::new(Vec::new()),
             lan: Mutex::new((Vec::new(), None)),
             adapters: adapters.into_iter().map(|a| (a.kind(), a)).collect(),
@@ -1890,14 +1895,13 @@ impl Daemon {
         } else {
             name
         };
-        {
-            let mut g = self.lock();
-            g.store
-                .insert_device(&id, &name, &crate::auth::hash_secret(&secret), now_ms())?;
-            if let Some(pid) = person_id.as_deref() {
-                let _ = g.store.link_device_to_person(&id, Some(pid));
-            }
-        }
+        self.lock().store.insert_paired_device(
+            &id,
+            &name,
+            &crate::auth::hash_secret(&secret),
+            now_ms(),
+            person_id.as_deref(),
+        )?;
         tracing::info!(device = %id, %name, person = ?person_id, "paired a new device");
         Ok(Some(styr_core::phone::PairResponse {
             token: crate::auth::make_token(&id, &secret),
@@ -1943,6 +1947,8 @@ impl Daemon {
             .collect())
     }
 
+    /// Display-only helper for `styr team`. Authorization decisions must read
+    /// `store.team_mode()` directly and fail closed on error instead of falling back.
     pub fn mode(&self) -> policy::Mode {
         self.lock()
             .store
@@ -1962,14 +1968,23 @@ impl Daemon {
         self.lock().store.session_started_by(session).ok().flatten()
     }
 
-    /// Record who started a session from the phone (the owner team mode checks).
-    pub fn set_started_by(&self, session: &SessionId, person_id: &str) {
-        if let Err(error) = self
-            .lock()
-            .store
-            .set_session_started_by(session, Some(person_id))
-        {
-            tracing::warn!(%error, %session, "could not record who started the session");
+    pub(crate) fn record_launch_owner(
+        &self,
+        session: &SessionId,
+        started_by: Option<&str>,
+    ) -> Result<()> {
+        let mut g = self.lock();
+        let mode = g.store.team_mode()?;
+        match (mode, started_by) {
+            (policy::Mode::Personal, None) => Ok(()),
+            (policy::Mode::Team, None) => {
+                anyhow::bail!("team mode requires a person to start a session")
+            }
+            (_, Some(pid)) => {
+                let ok = g.store.set_session_started_by(session, Some(pid))?;
+                anyhow::ensure!(ok, "session vanished before recording owner");
+                Ok(())
+            }
         }
     }
 
@@ -1995,6 +2010,87 @@ impl Daemon {
             }
         };
         policy::authorize(mode, person.as_ref(), action)
+    }
+
+    pub(crate) fn check(
+        &self,
+        device: &str,
+        need: crate::api::Need,
+        session: Option<&SessionId>,
+    ) -> Result<Option<policy::Person>, policy::Denied> {
+        self.check_phone_targets(device, [(need, session)], "")
+            .map_err(|(_, _, denied)| denied)
+    }
+
+    pub(crate) fn check_phone_targets<'a>(
+        &self,
+        device: &str,
+        checks: impl IntoIterator<Item = (crate::api::Need, Option<&'a SessionId>)>,
+        cwd: &str,
+    ) -> Result<Option<policy::Person>, (crate::api::Need, Option<&'a SessionId>, policy::Denied)>
+    {
+        use crate::api::Need;
+        use policy::{Action, Denied};
+
+        let g = self.lock();
+        let mut checks = checks.into_iter().peekable();
+        let first = checks.peek().copied().unwrap_or((Need::Read, None));
+        let mode = g
+            .store
+            .team_mode()
+            .map_err(|_| (first.0, first.1, Denied::new("couldn't read team mode")))?;
+        let person = g
+            .store
+            .active_phone_person(device)
+            .map_err(|_| {
+                (
+                    first.0,
+                    first.1,
+                    Denied::new("couldn't look up person for this device"),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    first.0,
+                    first.1,
+                    Denied::new("this device is no longer active"),
+                )
+            })?;
+        if mode == policy::Mode::Personal {
+            return Ok(person);
+        }
+
+        for (need, session) in checks {
+            let denied = |mut reason: Denied| {
+                reason.person_id = person.as_ref().map(|p| p.id.clone());
+                (need, session, reason)
+            };
+            let owner = match (need, session) {
+                (Need::Prompt | Need::Answer | Need::Approve, Some(session)) => g
+                    .store
+                    .session_started_by(session)
+                    .map_err(|_| denied(Denied::new("couldn't look up the session owner")))?,
+                _ => None,
+            };
+            let session_owner = owner.as_deref();
+            let action = match need {
+                Need::Read => Action::Read,
+                Need::Start => Action::StartSession { cwd },
+                Need::Prompt => Action::SendPrompt { session_owner },
+                Need::Answer => Action::Answer { session_owner },
+                Need::Approve => Action::Approve { session_owner },
+                Need::Commit => Action::Approve {
+                    session_owner: None,
+                },
+            };
+            policy::authorize(mode, person.as_ref(), &action).map_err(denied)?;
+        }
+        Ok(person)
+    }
+
+    fn disconnect_all_phones(&self) {
+        let _ = self.phone_disconnect.send(PhoneDisconnect::All);
+        let _ = self.bus.send(BusMsg::LiveTokens);
     }
 
     fn resolve_person_id(store: &Store, query: &str) -> Result<policy::Person> {
@@ -2104,11 +2200,12 @@ impl Daemon {
                 text,
                 launch_id,
             } => {
-                let by = launch_id
-                    .as_deref()
-                    .and_then(|l| self.session_of_launch(l))
+                let caller = launch_id.as_deref().and_then(|l| self.session_of_launch(l));
+                let by = caller
+                    .as_ref()
                     .map_or_else(|| "mac".to_owned(), |s| format!("agent:{}", s.id));
-                self.add_task(&folder, &text, &by)
+                let submitted_by = caller.as_ref().and_then(|s| self.session_owner(&s.id));
+                self.add_task(&folder, &text, &by, submitted_by.as_deref())
                     .map(|id| Response::TaskAdded { id })
             }
             Request::FinishTask {
@@ -2131,6 +2228,7 @@ impl Daemon {
                         state,
                         result.as_deref(),
                         worker.as_ref().map(|w| &w.id),
+                        None,
                     )
                     .map(|_| Response::Ok)
                 }
@@ -2230,6 +2328,7 @@ impl Daemon {
                 let role: policy::Role = role.parse().map_err(|e: String| anyhow::anyhow!(e))?;
                 let id = SessionId::generate().0;
                 let p = self.lock().store.add_person(&id, trimmed, role, now_ms())?;
+                self.disconnect_all_phones();
                 Ok(Response::PersonAdded {
                     person: styr_core::ipc::PersonInfo {
                         id: p.id,
@@ -2244,12 +2343,14 @@ impl Daemon {
                 let mut g = self.lock();
                 let p = Self::resolve_person_id(&g.store, &person)?;
                 g.store.set_person_role(&p.id, role)?;
+                self.disconnect_all_phones();
                 Ok(Response::Ok)
             })(),
             Request::RemovePerson { person } => (|| -> Result<Response> {
                 let mut g = self.lock();
                 let p = Self::resolve_person_id(&g.store, &person)?;
                 g.store.remove_person(&p.id)?;
+                self.disconnect_all_phones();
                 Ok(Response::Ok)
             })(),
             Request::LinkDevice { device, person } => (|| -> Result<Response> {
@@ -2257,6 +2358,7 @@ impl Daemon {
                 let device_id = Self::resolve_device_id(&g.store, &device)?;
                 let p = Self::resolve_person_id(&g.store, &person)?;
                 g.store.link_device_to_person(&device_id, Some(&p.id))?;
+                self.disconnect_all_phones();
                 Ok(Response::Ok)
             })(),
             Request::GetTeamMode => Ok(Response::TeamMode {
@@ -2271,6 +2373,7 @@ impl Daemon {
                     );
                 }
                 g.store.set_team_mode(mode)?;
+                self.disconnect_all_phones();
                 Ok(Response::TeamMode {
                     mode: mode.as_str().to_owned(),
                 })
@@ -2550,7 +2653,7 @@ impl Daemon {
                 let revoked = self.lock().store.revoke_device(&id);
                 match revoked {
                     Ok(true) => {
-                        let _ = self.revoked.send(id);
+                        let _ = self.phone_disconnect.send(PhoneDisconnect::Device(id));
                         Ok(Response::Ok)
                     }
                     Ok(false) => Err(anyhow::anyhow!("no active device {id}")),

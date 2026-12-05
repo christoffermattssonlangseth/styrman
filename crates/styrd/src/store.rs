@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -269,6 +269,13 @@ impl Store {
             tx.commit()?;
         }
 
+        if version < 8 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch("ALTER TABLE tasks ADD COLUMN submitted_by TEXT;")?;
+            tx.pragma_update(None, "user_version", 8)?;
+            tx.commit()?;
+        }
+
         Ok(Self { conn })
     }
 
@@ -472,14 +479,25 @@ impl Store {
         folder: &str,
         text: &str,
         by: &str,
+        submitted_by: Option<&str>,
         now: i64,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks(id,folder,text,state,created_by,created_ms,position)
-             VALUES (?1,?2,?3,'queued',?4,?5,(SELECT COALESCE(MAX(position)+1,0) FROM tasks WHERE folder=?2))",
-            params![id, folder, text, by, now],
+            "INSERT INTO tasks(id,folder,text,state,created_by,submitted_by,created_ms,position)
+             VALUES (?1,?2,?3,'queued',?4,?5,?6,(SELECT COALESCE(MAX(position)+1,0) FROM tasks WHERE folder=?2))",
+            params![id, folder, text, by, submitted_by, now],
         )?;
         Ok(())
+    }
+
+    pub fn task_submitter(&self, id: &str) -> Result<Option<String>> {
+        let row: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT submitted_by FROM tasks WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(row.flatten())
     }
 
     pub fn update_task(
@@ -536,27 +554,58 @@ impl Store {
         cwd: &std::path::Path,
         now: i64,
     ) -> Result<Option<(String, String, String)>> {
-        let next = {
+        let mode = self.team_mode()?;
+        let worker_owner = if mode == Mode::Team {
+            self.session_started_by(session)?
+        } else {
+            None
+        };
+        let candidates: Vec<(String, String, String, Option<String>)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id,folder,text FROM tasks WHERE state='queued' AND NOT EXISTS
+                "SELECT id,folder,text,submitted_by FROM tasks WHERE state='queued' AND NOT EXISTS
                  (SELECT 1 FROM tasks WHERE assignee=?1 AND state='assigned') ORDER BY position,id",
             )?;
-            let mut rows = stmt.query([session.as_str()])?;
-            let mut next = None;
-            while let Some(row) = rows.next()? {
-                if cwd.starts_with(row.get::<_, String>(1)?) {
-                    next = Some((row.get::<_, String>(0)?, row.get::<_, String>(2)?));
-                    break;
+            let rows = stmt.query_map([session.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+
+        let mut next = None;
+        for (id, folder, text, submitted_by) in candidates {
+            if !cwd.starts_with(&folder) {
+                continue;
+            }
+            if mode == Mode::Team {
+                let Some(sub) = submitted_by.as_deref() else {
+                    let _ = self.conn.execute(
+                        "UPDATE tasks SET result = 'not dispatched in team mode: task has no submitter'
+                         WHERE id = ?1 AND state = 'queued' AND result IS NULL",
+                        [&id],
+                    );
+                    continue;
+                };
+                let Some(person) = self.person(sub)? else {
+                    continue;
+                };
+                if person.role < Role::Approver && worker_owner.as_deref() != Some(sub) {
+                    continue;
                 }
             }
-            next
-        };
+            next = Some((id, text));
+            break;
+        }
         let Some((id, text)) = next else {
             return Ok(None);
         };
         let prompt = format!("pipeline:{}", SessionId::generate());
         self.conn.execute(
-            "UPDATE tasks SET state='assigned',assignee=?2,assigned_ms=?3,prompt_id=?4 WHERE id=?1",
+            "UPDATE tasks SET state='assigned',assignee=?2,assigned_ms=?3,prompt_id=?4,result=NULL WHERE id=?1",
             params![id, session.as_str(), now, prompt],
         )?;
         Ok(Some((id, text, prompt)))
@@ -1005,10 +1054,27 @@ impl Store {
         secret_hash: &[u8],
         now: TimestampMs,
     ) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO devices (id, name, secret_hash, created_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![id, name, secret_hash, now],
+        self.insert_paired_device(id, name, secret_hash, now, None)
+    }
+
+    pub(crate) fn insert_paired_device(
+        &self,
+        id: &str,
+        name: &str,
+        secret_hash: &[u8],
+        now: TimestampMs,
+        person: Option<&str>,
+    ) -> Result<()> {
+        let inserted = self.conn.execute(
+            "INSERT INTO devices (id, name, secret_hash, created_ms, person_id)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE ?5 IS NULL OR EXISTS (SELECT 1 FROM people WHERE id = ?5 AND removed = 0)",
+            params![id, name, secret_hash, now, person],
         )?;
+        anyhow::ensure!(
+            inserted == 1,
+            "the pairing code's person is no longer active"
+        );
         Ok(())
     }
 
@@ -1295,15 +1361,26 @@ impl Store {
     }
 
     pub fn person_for_device(&self, device_id: &str) -> Result<Option<Person>> {
+        Ok(self.active_phone_person(device_id)?.flatten())
+    }
+
+    /// The outer option indicates an active device, the inner an active linked person.
+    pub(crate) fn active_phone_person(&self, device_id: &str) -> Result<Option<Option<Person>>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT p.id, p.name, p.role
                  FROM devices d
-                 JOIN people p ON p.id = d.person_id
-                 WHERE d.id = ?1 AND d.revoked = 0 AND p.removed = 0",
+                 LEFT JOIN people p ON p.id = d.person_id AND p.removed = 0
+                 WHERE d.id = ?1 AND d.revoked = 0",
                 [device_id],
-                Self::row_to_person,
+                |row| {
+                    if row.get::<_, Option<String>>(0)?.is_some() {
+                        Self::row_to_person(row).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
             )
             .optional()?)
     }
@@ -1326,8 +1403,9 @@ impl Store {
 
     pub fn team_mode(&self) -> Result<Mode> {
         match self.meta(TEAM_MODE_META_KEY)?.as_deref() {
+            None | Some("personal") => Ok(Mode::Personal),
             Some("team") => Ok(Mode::Team),
-            _ => Ok(Mode::Personal),
+            Some(other) => bail!("invalid team_mode value in store: {other:?}"),
         }
     }
 
@@ -1594,5 +1672,22 @@ mod tests {
         );
         assert!(s.set_session_started_by(&rec.id, None).unwrap());
         assert_eq!(s.session_started_by(&rec.id).unwrap(), None);
+    }
+
+    #[test]
+    fn team_mode_parsing_rejects_invalid_values() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert_eq!(s.team_mode().unwrap(), Mode::Personal);
+
+        s.set_meta("team_mode", "personal").unwrap();
+        assert_eq!(s.team_mode().unwrap(), Mode::Personal);
+
+        s.set_meta("team_mode", "team").unwrap();
+        assert_eq!(s.team_mode().unwrap(), Mode::Team);
+
+        for bad in ["", "TEAM", "Personal", "bogus", "on"] {
+            s.set_meta("team_mode", bad).unwrap();
+            assert!(s.team_mode().is_err(), "expected error for {bad:?}");
+        }
     }
 }

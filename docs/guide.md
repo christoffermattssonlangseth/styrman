@@ -19,7 +19,7 @@ From source (needs a Rust toolchain; Xcode with XcodeGen for the iPhone app, and
 
 ```sh
 git clone https://github.com/christoffermattssonlangseth/styrman && cd styrman
-cargo install --path crates/styrd && cargo install --path crates/styr   # into ~/.cargo/bin
+packaging/install-local.sh   # build, install into ~/.cargo/bin, sign, restart styrd
 
 styr setup          # guided and safe to re-run: background service, Claude/agy/Codex hooks, routing, pairing
 styr doctor         # checks every part; `styr doctor --live` also runs an end-to-end check with Claude Code
@@ -133,7 +133,7 @@ styr events <ID>              # a session's full history
 styr send <ID> <text>         # send a prompt, like the phone does
 styr new <agent> [-C dir] [text]  # start an agent in a new terminal tab, shared
 styr forget <ID>… | --ended   # delete sessions and their history
-styr service restart          # after `cargo install --path crates/styrd`
+styr service restart          # restart styrd (packaging/install-local.sh does it after a build)
 styr net [restart]            # how the phone reaches this Mac; restart Tailscale
 ```
 

@@ -201,7 +201,9 @@ pub async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<boo
             .unwrap_or(0);
         for d in devices.into_iter().filter(|d| !d.revoked) {
             // An open app runs its own activity.
-            if daemon.is_device_live(&d.id) {
+            if daemon.is_device_live(&d.id)
+                || daemon.check(&d.id, crate::api::Need::Read, None).is_err()
+            {
                 shown.remove(&d.id);
                 continue;
             }
