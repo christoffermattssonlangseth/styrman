@@ -239,9 +239,22 @@ fn new_session_shapes() {
         ClientMsg::StartSession {
             agent: styr_core::ids::AgentKind::Codex,
             cwd: "/Users/me/work/x".into(),
-            prompt: Some("hi".into())
+            prompt: Some("hi".into()),
+            compare: None,
+            goal: false,
         }
     );
+    let m: ClientMsg = serde_json::from_value(json!({"type": "start_session", "agent": "claude",
+        "cwd": "/Users/me/work/x", "prompt": "hi", "compare": "codex", "goal": true}))
+    .unwrap();
+    assert!(matches!(
+        m,
+        ClientMsg::StartSession {
+            compare: Some(styr_core::ids::AgentKind::Codex),
+            goal: true,
+            ..
+        }
+    ));
     let listing = FolderListing {
         path: "/Users/me/work".into(),
         parent: Some("/Users/me".into()),

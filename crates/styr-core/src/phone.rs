@@ -62,6 +62,21 @@ pub struct Brief {
     pub sent: std::collections::BTreeMap<SessionId, u32>,
 }
 
+/// What one shared session did while the user was away (`ServerMsg::Digest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DigestItem {
+    pub session: SessionId,
+    pub turns: u32,
+    /// File paths edited, deduplicated, at most 20.
+    #[serde(default)]
+    pub edits: Vec<String>,
+    pub commands: u32,
+    /// The latest answer since `since_ms`, at most ~600 chars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_answer: Option<String>,
+    pub last_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
@@ -113,6 +128,10 @@ pub enum ClientMsg {
         text: String,
         #[serde(default)]
         send_to: Vec<SessionId>,
+    },
+    /// What shared sessions did since `since_ms` (answered with `Digest`).
+    GetDigest {
+        since_ms: i64,
     },
     ListTasks,
     AddTask {
@@ -221,6 +240,13 @@ pub enum ClientMsg {
         cwd: String,
         #[serde(default)]
         prompt: Option<String>,
+        /// Also start this agent in `cwd` with the same first message, both in one
+        /// goal brief (its text the first message), to compare their answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compare: Option<AgentKind>,
+        /// Make the first message the new session's goal brief.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        goal: bool,
     },
 }
 
@@ -323,6 +349,10 @@ pub enum ServerMsg {
     },
     Briefs {
         briefs: Vec<Brief>,
+    },
+    Digest {
+        since_ms: i64,
+        items: Vec<DigestItem>,
     },
     Tasks {
         tasks: Vec<Task>,
@@ -594,6 +624,44 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ServerMsg::SessionRemoved { id: "S".into() }).unwrap(),
             serde_json::json!({"type": "session_removed", "id": "S"})
+        );
+    }
+
+    #[test]
+    fn digest_shapes() {
+        let m: ClientMsg =
+            serde_json::from_str(r#"{"type":"get_digest","since_ms":1700000000000}"#).unwrap();
+        assert_eq!(
+            m,
+            ClientMsg::GetDigest {
+                since_ms: 1_700_000_000_000
+            }
+        );
+        let msg = ServerMsg::Digest {
+            since_ms: 1_700_000_000_000,
+            items: vec![DigestItem {
+                session: "s1".into(),
+                turns: 3,
+                edits: vec!["src/main.rs".into()],
+                commands: 2,
+                last_answer: Some("Done.".into()),
+                last_ms: 1_700_000_005_000,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(msg).unwrap(),
+            serde_json::json!({
+                "type": "digest",
+                "since_ms": 1_700_000_000_000i64,
+                "items": [{
+                    "session": "s1",
+                    "turns": 3,
+                    "edits": ["src/main.rs"],
+                    "commands": 2,
+                    "last_answer": "Done.",
+                    "last_ms": 1_700_000_005_000i64
+                }]
+            })
         );
     }
 }

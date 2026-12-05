@@ -1232,6 +1232,10 @@ impl Connection {
                 self.orchestration_reply(tx, self.daemon.briefs_message())
                     .await
             }
+            ClientMsg::GetDigest { since_ms } => {
+                self.orchestration_reply(tx, self.daemon.digest_message(since_ms))
+                    .await
+            }
             ClientMsg::SetBrief {
                 session,
                 text,
@@ -1412,12 +1416,60 @@ impl Connection {
                 });
                 Ok(())
             }
-            ClientMsg::StartSession { agent, cwd, prompt } => {
-                match self
-                    .daemon
-                    .start_session(agent, &cwd, prompt, self.device.as_str().into())
-                {
-                    Ok(session) => send(tx, &ServerMsg::SessionStarting { session }).await,
+            ClientMsg::StartSession {
+                agent,
+                cwd,
+                prompt,
+                compare,
+                goal,
+            } => {
+                let first = prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                match self.daemon.start_session(
+                    agent,
+                    &cwd,
+                    prompt.clone(),
+                    self.device.as_str().into(),
+                ) {
+                    Ok(session) => {
+                        send(
+                            tx,
+                            &ServerMsg::SessionStarting {
+                                session: session.clone(),
+                            },
+                        )
+                        .await?;
+                        let mut members = vec![session.clone()];
+                        let mut problem = None;
+                        if let Some(other) = compare.filter(|_| first.is_some()) {
+                            match self.daemon.start_session(
+                                other,
+                                &cwd,
+                                first.clone(),
+                                self.device.as_str().into(),
+                            ) {
+                                Ok(s) => members.push(s),
+                                Err(e) => {
+                                    problem = Some(format!("{other} couldn't be started: {e:#}"))
+                                }
+                            }
+                        }
+                        if let Some(text) = first.filter(|_| goal || compare.is_some()) {
+                            if let Err(e) = self.daemon.brief_from_start(&session, &text, &members)
+                            {
+                                problem.get_or_insert(format!("The goal wasn't saved: {e:#}"));
+                            }
+                        }
+                        match problem {
+                            Some(message) => {
+                                send(tx, &ServerMsg::Error { message, id: None }).await
+                            }
+                            None => Ok(()),
+                        }
+                    }
                     Err(e) => {
                         send(
                             tx,

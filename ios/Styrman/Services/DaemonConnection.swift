@@ -64,6 +64,11 @@ final class DaemonConnection {
     /// Goal briefs on this Mac, by lead session.
     private(set) var briefs: [String: Brief] = [:]
     private(set) var briefsSupported = true
+    /// "While you were away" digest from this Mac.
+    private(set) var digest: Digest?
+    private(set) var digestSupported = true
+    /// Digest requested before the connection finished reconnecting (sent on `.hello`).
+    @ObservationIgnored private var pendingDigestSinceMs: Int64?
     private(set) var usage: [UsageProvider]?
     private(set) var warnings: [String] = []
     /// Last error the daemon reported for something this phone asked (shown briefly).
@@ -421,6 +426,11 @@ final class DaemonConnection {
             send(.getIdeas)
             briefsSupported = true
             send(.getBriefs)
+            digestSupported = true
+            if let sinceMs = pendingDigestSinceMs {
+                pendingDigestSinceMs = nil
+                send(.getDigest(sinceMs: sinceMs))
+            }
         case .sessions(let list):
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
             sessionsLoaded = true
@@ -530,6 +540,8 @@ final class DaemonConnection {
             rulesLoaded = true
         case .briefs(let list):
             briefs = Dictionary(list.map { ($0.session, $0) }, uniquingKeysWith: { $1 })
+        case .digest(let sinceMs, let items):
+            digest = items.isEmpty ? nil : Digest(sinceMs: sinceMs, items: items)
         case .ideas(let list):
             if let machine = credentials?.deviceId { IdeasStore.shared.received(list, machine: machine) }
         case .tasks(let list, let paused):
@@ -557,6 +569,10 @@ final class DaemonConnection {
             }
             if message.contains("unknown variant `get_briefs`") || message.contains("unknown variant `set_brief`") {
                 briefsSupported = false
+                break
+            }
+            if message.contains("unknown variant `get_digest`") {
+                digestSupported = false
                 break
             }
             // A refused message says so on its own bubble, with Retry.
@@ -587,6 +603,21 @@ final class DaemonConnection {
         guard state == .connected, briefsSupported else { return false }
         send(.setBrief(session: session, text: text, sendTo: sendTo))
         return true
+    }
+
+    func requestDigest(sinceMs: Int64) {
+        guard digestSupported else { return }
+        if state == .connected {
+            pendingDigestSinceMs = nil
+            send(.getDigest(sinceMs: sinceMs))
+        } else {
+            pendingDigestSinceMs = sinceMs
+        }
+    }
+
+    func clearDigest() {
+        pendingDigestSinceMs = nil
+        digest = nil
     }
 
     private static let ideaMessages = ["get_ideas", "save_idea", "delete_idea"]
@@ -947,11 +978,17 @@ final class DaemonConnection {
     }
 
     /// Start `agent` in `cwd` in a new cmux tab on the Mac.
-    func startSession(agent: AgentKind, cwd: String, prompt: String?) -> Bool {
+    /// `compare`: also start that agent in `cwd` with the same first message, both in
+    /// one goal brief. `goal`: make the first message the new session's goal brief.
+    /// Both need a first message (a daemon from before them starts just the one).
+    func startSession(agent: AgentKind, cwd: String, prompt: String?,
+                      compare: AgentKind? = nil, goal: Bool = false) -> Bool {
         guard state == .connected else { return false }
         let p = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
         startPrompt = (p?.isEmpty ?? true) ? nil : p
-        send(.startSession(agent: agent, cwd: cwd, prompt: startPrompt))
+        send(.startSession(agent: agent, cwd: cwd, prompt: startPrompt,
+                           compare: startPrompt == nil ? nil : compare,
+                           goal: startPrompt != nil && goal))
         return true
     }
 

@@ -45,6 +45,8 @@ pub enum BusMsg {
 
 #[path = "briefs.rs"]
 mod briefs;
+#[path = "digest.rs"]
+pub(crate) mod digest;
 #[path = "ideas.rs"]
 mod ideas;
 #[path = "pipeline.rs"]

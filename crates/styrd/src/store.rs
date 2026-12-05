@@ -931,6 +931,37 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Events of shared sessions with `at_ms > since_ms`, ordered by session and seq.
+    /// Rows that don't decode are skipped and logged.
+    pub fn shared_events_after(
+        &self,
+        since_ms: TimestampMs,
+    ) -> Result<Vec<(SessionId, TimestampMs, EventKind)>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.session_id, e.at_ms, e.body
+             FROM events e
+             JOIN sessions s ON s.id = e.session_id
+             WHERE s.shared = 1 AND e.at_ms > ?1
+             ORDER BY e.session_id, e.seq",
+        )?;
+        let rows = st.query_map([since_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (session, at_ms, body) = row?;
+            match serde_json::from_str(&body) {
+                Ok(kind) => out.push((SessionId::new(session), at_ms, kind)),
+                Err(e) => tracing::warn!(%session, "skipping an event that doesn't decode: {e}"),
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl Store {

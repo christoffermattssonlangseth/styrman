@@ -101,13 +101,20 @@ struct InboxView: View {
         )
     }
 
+    private var digestEntries: [(item: DigestItem, session: SessionSummary?)] {
+        machines.digestItems
+    }
+
     var body: some View {
         Group {
-            if items.isEmpty {
+            if items.isEmpty && digestEntries.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVStack(spacing: 16) {
+                        if !digestEntries.isEmpty {
+                            digestSection
+                        }
                         ForEach(items) { session in
                             let connection = machines.connection(for: session.id)
                             InboxCard(
@@ -132,6 +139,42 @@ struct InboxView: View {
         .background(Theme.canvas)
         .navigationTitle("Inbox")
         .onAppear { cleared = InboxCleared.load() }
+    }
+
+    private var digestSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("While you were away")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Button("Clear") {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        machines.clearDigest()
+                    }
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(Theme.textSecondary)
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                ForEach(Array(digestEntries.enumerated()), id: \.element.item.id) { idx, entry in
+                    if idx > 0 {
+                        Divider().padding(.leading, 16)
+                    }
+                    DigestRow(item: entry.item, session: entry.session) {
+                        open(entry.item.session)
+                    }
+                }
+            }
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 1)
+            )
+        }
     }
 
     private var emptyState: some View {
@@ -359,5 +402,75 @@ private struct InboxCard: View {
                 .accessibilityLabel("Send reply")
             }
         }
+    }
+}
+
+/// One row in the "While you were away" section: session label, activity summary,
+/// and the first lines of its latest answer. Tap opens the session.
+private struct DigestRow: View {
+    let item: DigestItem
+    let session: SessionSummary?
+    let open: () -> Void
+
+    private var label: String {
+        if let session { return CommandView.label(session) }
+        return item.session
+    }
+
+    private var summary: String {
+        item.summaryLine
+    }
+
+    private var answerPreview: String? {
+        guard let raw = item.lastAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        let parsed = NextSteps.split(raw)
+        let text = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : raw
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if let session {
+                        Circle()
+                            .fill(Theme.color(for: session.agent))
+                            .frame(width: 8, height: 8)
+                    }
+                    Text(label)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text(Date(timeIntervalSince1970: Double(item.lastMs) / 1000),
+                         format: .relative(presentation: .named))
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary.opacity(0.6))
+                }
+                if !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+                if let answer = answerPreview, !answer.isEmpty {
+                    Text(answer)
+                        .font(.callout)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

@@ -63,6 +63,23 @@ impl Daemon {
         let _ = self.bus.send(BusMsg::BriefsChanged);
         Ok(failed)
     }
+
+    /// A session started from the phone with its first message as the goal: revision 1
+    /// of `lead`'s brief, already in the hands of `members` (their first message is
+    /// that text, so it isn't sent again).
+    pub(crate) fn brief_from_start(
+        &self,
+        lead: &SessionId,
+        text: &str,
+        members: &[SessionId],
+    ) -> Result<()> {
+        let rev = self.lock().store.set_brief(lead, text, now_ms())?;
+        for member in members {
+            self.lock().store.mark_brief_sent(lead, member, rev)?;
+        }
+        let _ = self.bus.send(BusMsg::BriefsChanged);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

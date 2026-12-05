@@ -100,6 +100,14 @@ enum BriefModel {
     static func title(lead: SessionSummary?) -> String {
         lead?.repoName ?? "Brief"
     }
+
+    static let sideBySideMinWidth: CGFloat = 700
+
+    /// Show member rows as equal side-by-side columns when there are at least two
+    /// agents and enough width (Mac, iPad, landscape).
+    static func usesColumns(memberCount: Int, availableWidth: CGFloat) -> Bool {
+        memberCount >= 2 && availableWidth >= sideBySideMinWidth
+    }
 }
 
 struct BriefView: View {
@@ -134,6 +142,18 @@ struct BriefView: View {
     }
 
     var body: some View {
+        GeometryReader { proxy in
+            if BriefModel.usesColumns(memberCount: members.count, availableWidth: proxy.size.width) {
+                wideBody
+            } else {
+                stackedBody
+            }
+        }
+        .background(Theme.canvas)
+        .navigationTitle(BriefModel.title(lead: leadSession))
+    }
+
+    private var stackedBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if !openDecisions.isEmpty {
@@ -158,8 +178,45 @@ struct BriefView: View {
             .frame(maxWidth: 740)
             .frame(maxWidth: .infinity)
         }
-        .background(Theme.canvas)
-        .navigationTitle(BriefModel.title(lead: leadSession))
+    }
+
+    private var wideBody: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if !openDecisions.isEmpty {
+                decisionsSection
+            }
+
+            BriefGoalCard(
+                session: session,
+                brief: brief,
+                members: members
+            )
+            .environment(connection)
+
+            VStack(alignment: .leading, spacing: 12) {
+                membersHeader
+
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(members) { member in
+                        ScrollView {
+                            BriefMemberRow(
+                                member: member,
+                                brief: brief,
+                                isHelper: member.id != session,
+                                open: { open(member.id) }
+                            )
+                            .environment(connection)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 18)
+        .frame(maxWidth: 1400, maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private var decisionsSection: some View {
@@ -182,30 +239,34 @@ struct BriefView: View {
         }
     }
 
+    private var membersHeader: some View {
+        HStack {
+            Text("Agents")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .textCase(.uppercase)
+            Spacer()
+            if let brief, !candidates.isEmpty {
+                // Joining = being sent the goal: the brief remembers who has it.
+                Menu {
+                    ForEach(candidates) { s in
+                        Button("\(s.agent.displayName) · \(s.name ?? s.repoName)") {
+                            connection.setBrief(session: session, text: brief.text, sendTo: [s.id])
+                        }
+                    }
+                } label: {
+                    Label("Add agent", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .help("Send the goal to another running agent; it joins this work")
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
     private var membersSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Agents")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                    .textCase(.uppercase)
-                Spacer()
-                if let brief, !candidates.isEmpty {
-                    // Joining = being sent the goal: the brief remembers who has it.
-                    Menu {
-                        ForEach(candidates) { s in
-                            Button("\(s.agent.displayName) · \(s.name ?? s.repoName)") {
-                                connection.setBrief(session: session, text: brief.text, sendTo: [s.id])
-                            }
-                        }
-                    } label: {
-                        Label("Add agent", systemImage: "plus")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .help("Send the goal to another running agent; it joins this work")
-                }
-            }
-            .padding(.horizontal, 4)
+            membersHeader
 
             ForEach(members) { member in
                 BriefMemberRow(

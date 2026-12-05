@@ -196,10 +196,13 @@ enum QuickAnswer {
         let status: String
         /// Whether a message from the phone reaches it (older Macs don't say).
         let acceptsPrompts: Bool?
+        /// The options its latest answer ends with (a `Next:` list); older Macs don't say.
+        let nextSteps: [String]?
 
         enum CodingKeys: String, CodingKey {
             case agent, repo, asked, line, status
             case acceptsPrompts = "accepts_prompts"
+            case nextSteps = "next_steps"
         }
     }
 

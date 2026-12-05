@@ -48,8 +48,13 @@ struct StyrmanApp: App {
                         appDelegate.machines = machines
                         IdeasStore.shared.machines = machines
                         machines.setActive(true)
+                        if let leftAt = AwayTracker.consumeIfAway() {
+                            machines.requestDigest(sinceMs: leftAt)
+                        }
                         if machines.paired { Task { await AppDelegate.enablePush() } }
-                    case .background: machines.setActive(false)
+                    case .background:
+                        AwayTracker.recordLeft()
+                        machines.setActive(false)
                     default: break
                     }
                 }

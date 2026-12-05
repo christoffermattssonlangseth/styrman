@@ -470,6 +470,8 @@ enum ServerMsg: Decodable, Sendable {
     case ideas([RemoteIdea])
     /// The goal briefs kept on this machine.
     case briefs([Brief])
+    /// "While you were away" digest since `sinceMs`.
+    case digest(sinceMs: Int64, items: [DigestItem])
     case unknown(type: String)
 
     private enum K: String, CodingKey {
@@ -477,6 +479,7 @@ enum ServerMsg: Decodable, Sendable {
         case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs
+        case sinceMs = "since_ms", items
         case data, full, rows
     }
 
@@ -538,6 +541,8 @@ enum ServerMsg: Decodable, Sendable {
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
         case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
+        case "digest": self = .digest(sinceMs: try c.decode(Int64.self, forKey: .sinceMs),
+                                      items: try c.decode(Lossy<DigestItem>.self, forKey: .items).values)
         case "tasks": self = .tasks(try c.decode(Lossy<PipelineTask>.self, forKey: .tasks).values,
                                     paused: (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? true)
         default: self = .unknown(type: type)
@@ -557,7 +562,9 @@ enum ClientMsg: Encodable, Sendable {
     case registerPush(token: String, env: String)
     case stopSharing(session: String)
     case listFolders(path: String?)
-    case startSession(agent: AgentKind, cwd: String, prompt: String?)
+    /// `compare`: also start that agent with the same first message, both in one goal
+    /// brief. `goal`: the first message becomes the new session's goal brief.
+    case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false)
     case createFolder(parent: String, name: String)
     case registerActivityToken(kind: String, token: String?)
     case setMode(session: String, mode: String)
@@ -581,6 +588,7 @@ enum ClientMsg: Encodable, Sendable {
     case getBriefs
     /// Sets the goal of the work `session` leads (a new revision) and sends it to `sendTo`.
     case setBrief(session: String, text: String, sendTo: [String])
+    case getDigest(sinceMs: Int64)
     case listTasks
     case addTask(folder: String, text: String)
     case updateTask(id: String, text: String? = nil, position: Int? = nil)
@@ -597,8 +605,8 @@ enum ClientMsg: Encodable, Sendable {
 
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
-        case scope, folder, position, paused, idea, sendTo = "send_to"
-        case data, cols, rows
+        case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
+        case data, cols, rows, compare, goal
     }
 
     func encode(to encoder: Encoder) throws {
@@ -677,11 +685,13 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("list_folders", forKey: .type); try c.encodeIfPresent(path, forKey: .path)
         case .createFolder(let parent, let name):
             try c.encode("create_folder", forKey: .type); try c.encode(parent, forKey: .parent); try c.encode(name, forKey: .name)
-        case .startSession(let agent, let cwd, let prompt):
+        case .startSession(let agent, let cwd, let prompt, let compare, let goal):
             try c.encode("start_session", forKey: .type)
             try c.encode(agent.rawValue, forKey: .agent)
             try c.encode(cwd, forKey: .cwd)
             try c.encodeIfPresent(prompt, forKey: .prompt)
+            try c.encodeIfPresent(compare?.rawValue, forKey: .compare)
+            if goal { try c.encode(true, forKey: .goal) }
         case .registerActivityToken(let kind, let token):
             try c.encode("register_activity_token", forKey: .type); try c.encode(kind, forKey: .kind)
             try c.encodeIfPresent(token, forKey: .token)
@@ -710,6 +720,9 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(session, forKey: .session)
             try c.encode(text, forKey: .text)
             try c.encode(sendTo, forKey: .sendTo)
+        case .getDigest(let sinceMs):
+            try c.encode("get_digest", forKey: .type)
+            try c.encode(sinceMs, forKey: .sinceMs)
         case .setRule(let scope, let text):
             try c.encode("set_rule", forKey: .type)
             try c.encode(scope, forKey: .scope)
@@ -774,6 +787,48 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
         case session, text, rev, sent
         case updatedMs = "updated_ms"
     }
+}
+
+/// What one shared session did while the user was away (`ServerMsg.digest`).
+struct DigestItem: Codable, Hashable, Sendable, Identifiable {
+    let session: String
+    let turns: Int
+    let edits: [String]
+    let commands: Int
+    let lastAnswer: String?
+    let lastMs: Int64
+
+    var id: String { session }
+
+    enum CodingKeys: String, CodingKey {
+        case session, turns, edits, commands
+        case lastAnswer = "last_answer"
+        case lastMs = "last_ms"
+    }
+
+    init(session: String, turns: Int, edits: [String], commands: Int, lastAnswer: String?, lastMs: Int64) {
+        self.session = session
+        self.turns = turns
+        self.edits = edits
+        self.commands = commands
+        self.lastAnswer = lastAnswer
+        self.lastMs = lastMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        session = try c.decode(String.self, forKey: .session)
+        turns = try c.decode(Int.self, forKey: .turns)
+        edits = (try? c.decodeIfPresent([String].self, forKey: .edits)) ?? []
+        commands = try c.decode(Int.self, forKey: .commands)
+        lastAnswer = try? c.decodeIfPresent(String.self, forKey: .lastAnswer)
+        lastMs = try c.decode(Int64.self, forKey: .lastMs)
+    }
+}
+
+struct Digest: Equatable, Sendable {
+    let sinceMs: Int64
+    let items: [DigestItem]
 }
 
 /// Standing instructions given to agents at SessionStart (`scope == ""` = everywhere).

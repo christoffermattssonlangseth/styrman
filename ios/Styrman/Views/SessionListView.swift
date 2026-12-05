@@ -261,10 +261,11 @@ struct SessionListView: View {
         .animation(.snappy, value: machines.all.map(\.troubled))
     }
 
-    /// Agents waiting for you, as the Inbox lists them.
+    /// Agents waiting for you, as the Inbox lists them, plus any digest rows.
     private var inboxCount: Int {
         InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
                             cleared: InboxCleared.load()).count
+            + machines.digestItems.count
     }
 
     private var inboxIcon: some View {

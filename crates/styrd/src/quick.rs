@@ -35,6 +35,60 @@ pub struct SessionBrief {
     /// Whether a message from the phone can reach it (it runs through Styrman): the
     /// notification offers Reply only then.
     pub accepts_prompts: bool,
+    /// The options its latest answer ends with (a `Next:` list), as buttons on the
+    /// notification.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+}
+
+/// The trailing `Next:` list of an answer: a `Next:` header (markdown heading or
+/// emphasis allowed) then 1 to 3 bullets of at most 120 characters, and nothing
+/// after them. Anything else: none. (Same rules as the app's `NextSteps.split`.)
+pub(crate) fn next_steps(text: &str) -> Vec<String> {
+    fn bullet(line: &str) -> Option<&str> {
+        for b in ["- ", "* ", "• ", "-\t", "*\t", "•\t"] {
+            if let Some(rest) = line.strip_prefix(b) {
+                return Some(rest.trim());
+            }
+        }
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        let rest = &line[digits..];
+        if digits > 0 {
+            for b in [". ", ") ", ".\t", ")\t"] {
+                if let Some(r) = rest.strip_prefix(b) {
+                    return Some(r.trim());
+                }
+            }
+        }
+        None
+    }
+    fn header(line: &str) -> bool {
+        let s: String = line
+            .trim_start_matches('#')
+            .chars()
+            .filter(|c| *c != '*' && *c != '_')
+            .collect();
+        s.trim().eq_ignore_ascii_case("next:")
+    }
+    let mut steps = Vec::new();
+    for line in text.lines().rev().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(item) = bullet(line) {
+            if item.is_empty() || item.chars().count() > 120 || steps.len() == 3 {
+                return Vec::new();
+            }
+            steps.push(item.to_owned());
+            continue;
+        }
+        if header(line) && !steps.is_empty() {
+            steps.reverse();
+            return steps;
+        }
+        return Vec::new();
+    }
+    Vec::new()
 }
 
 /// One line, at most `max` characters.
@@ -112,16 +166,33 @@ impl Daemon {
             return Ok(None);
         };
         let from = s.last_seq.saturating_sub(400);
-        let asked = self
-            .events(session, from, 1000)?
-            .into_iter()
-            .rev()
-            .find_map(|e| match e.kind {
-                EventKind::UserMessage { text, .. } if !text.trim_start().starts_with('/') => {
-                    one_line(&text, 80)
+        let events = self.events(session, from, 1000)?;
+        let asked = events.iter().rev().find_map(|e| match &e.kind {
+            EventKind::UserMessage { text, .. } if !text.trim_start().starts_with('/') => {
+                one_line(text, 80)
+            }
+            _ => None,
+        });
+        // Its latest answer, for the options it ends with: only once it's waiting.
+        let mut answer: Option<String> = None;
+        if s.status == styr_core::SessionStatus::Waiting {
+            for e in &events {
+                match &e.kind {
+                    EventKind::UserMessage { .. } => answer = None,
+                    EventKind::AssistantMessage { text, mode, .. } => {
+                        answer = Some(match (mode, answer.take()) {
+                            (styr_core::event::TextMode::Delta, Some(prev)) => prev + text,
+                            _ => text.clone(),
+                        })
+                    }
+                    EventKind::TurnEnded {
+                        last_message: Some(m),
+                        ..
+                    } => answer = Some(m.clone()),
+                    _ => {}
                 }
-                _ => None,
-            });
+            }
+        }
         let cwd = s.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
         let line = s.activity.as_deref().and_then(|a| {
             let a = match &cwd {
@@ -142,6 +213,7 @@ impl Daemon {
             line,
             status: s.status,
             accepts_prompts: s.accepts_prompts,
+            next_steps: answer.as_deref().map(next_steps).unwrap_or_default(),
         }))
     }
 
@@ -167,5 +239,32 @@ impl Daemon {
         self.broker
             .resolve(session, request, option, device)
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_steps;
+
+    #[test]
+    fn a_trailing_next_list_is_the_options() {
+        let text =
+            "Done: the cache works.\n\n**Next:**\n- Have Codex review the change\n2. Ship it\n\n";
+        assert_eq!(
+            next_steps(text),
+            ["Have Codex review the change", "Ship it"]
+        );
+        assert_eq!(next_steps("### Next:\n* One"), ["One"]);
+    }
+
+    #[test]
+    fn anything_else_has_none() {
+        // Not at the end, no header, too many, too long, no bullets.
+        assert!(next_steps("Next:\n- a\n\nThen more text.").is_empty());
+        assert!(next_steps("Options:\n- a\n- b").is_empty());
+        assert!(next_steps("Next:\n- a\n- b\n- c\n- d").is_empty());
+        assert!(next_steps(&format!("Next:\n- {}", "x".repeat(121))).is_empty());
+        assert!(next_steps("Next:").is_empty());
+        assert!(next_steps("").is_empty());
     }
 }

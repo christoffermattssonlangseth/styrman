@@ -9,6 +9,8 @@ struct NewSessionView: View {
     @State private var agent: AgentKind?
     @State private var folder: String?
     @State private var firstMessage = ""
+    @State private var compare: AgentKind?
+    @State private var makeGoal = false
     @State private var browsing: String?
     @State private var newFolderName = ""
     @State private var askNewFolder = false
@@ -17,6 +19,30 @@ struct NewSessionView: View {
     @State private var selectNext = false
 
     private var connection: DaemonConnection { machine ?? machines.current }
+
+    private var hasFirstMessage: Bool {
+        !firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var otherAgents: [AgentKind] {
+        (connection.folders?.agents ?? []).filter { $0 != agent }
+    }
+
+    private var effectiveCompare: AgentKind? {
+        guard hasFirstMessage, let compare, otherAgents.contains(compare) else { return nil }
+        return compare
+    }
+
+    private var effectiveGoal: Bool {
+        hasFirstMessage && (makeGoal || effectiveCompare != nil)
+    }
+
+    private var goalBinding: Binding<Bool> {
+        Binding(
+            get: { effectiveCompare != nil ? true : makeGoal },
+            set: { makeGoal = $0 }
+        )
+    }
 
     private var machineSelection: Binding<ObjectIdentifier> {
         Binding(
@@ -136,8 +162,27 @@ struct NewSessionView: View {
                 Section {
                     TextField("First message (optional)", text: $firstMessage, axis: .vertical)
                         .lineLimit(1...5)
+                    if hasFirstMessage {
+                        if !otherAgents.isEmpty {
+                            Picker("Also run with", selection: $compare) {
+                                Text("None").tag(AgentKind?.none)
+                                ForEach(otherAgents, id: \.self) { other in
+                                    Text(other.displayName).tag(Optional(other))
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        Toggle("Make this the goal", isOn: goalBinding)
+                            .disabled(effectiveCompare != nil)
+                    }
                 } footer: {
-                    Text("Opens a new terminal on \(machines.several ? connection.host : "your Mac") (a cmux tab, or tmux or a Terminal window without cmux) running \(agent?.displayName ?? "the agent") in this folder, shared with this phone. Approvals work as usual.")
+                    if let other = effectiveCompare {
+                        Text("Both \(agent?.displayName ?? "agents") and \(other.displayName) get the same message in this folder. The Goal brief (⋯ → Goal brief) shows their answers side by side.")
+                    } else if effectiveGoal {
+                        Text("Saves this message as the Goal brief (⋯ → Goal brief) and opens a new terminal on \(machines.several ? connection.host : "your Mac") running \(agent?.displayName ?? "the agent") in this folder.")
+                    } else {
+                        Text("Opens a new terminal on \(machines.several ? connection.host : "your Mac") (a cmux tab, or tmux or a Terminal window without cmux) running \(agent?.displayName ?? "the agent") in this folder, shared with this phone. Approvals work as usual.")
+                    }
                 }
             }
             .navigationTitle("New session")
@@ -147,7 +192,13 @@ struct NewSessionView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Start") {
                         if let agent, let folder,
-                           connection.startSession(agent: agent, cwd: folder, prompt: firstMessage) {
+                           connection.startSession(
+                               agent: agent,
+                               cwd: folder,
+                               prompt: firstMessage,
+                               compare: effectiveCompare,
+                               goal: effectiveGoal
+                           ) {
                             dismiss()
                         }
                     }
@@ -178,6 +229,10 @@ struct NewSessionView: View {
             }
             .onChange(of: listing?.agents, initial: true) { _, agents in
                 if agent == nil { agent = agents?.first }
+                if let compare, !(agents ?? []).contains(compare) { self.compare = nil }
+            }
+            .onChange(of: agent) { _, newAgent in
+                if compare == newAgent { compare = nil }
             }
         }
     }
@@ -196,6 +251,8 @@ struct NewSessionView: View {
         machines.select(picked)
         folder = nil
         agent = picked.folders?.agents.first
+        compare = nil
+        makeGoal = false
         browsing = nil
         showFiles = false
         selectNext = false

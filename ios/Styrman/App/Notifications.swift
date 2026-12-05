@@ -122,9 +122,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         let session = info["session"] as? String
         let machine = info["machine"] as? String
         let action = response.actionIdentifier
-        if action == "REPLY", let session,
-           let text = (response as? UNTextInputNotificationResponse)?.userText
-               .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+        // Reply, or one of the options its answer ended with (see NextStepCategories).
+        let typed = action == "REPLY" ? (response as? UNTextInputNotificationResponse)?.userText : nil
+        let picked = action.hasPrefix("STEP_")
+            ? Int(action.dropFirst(5)).flatMap { i in (info["steps"] as? [String]).flatMap { $0.indices.contains(i) ? $0[i] : nil } }
+            : nil
+        if let session,
+           let text = (typed ?? picked)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
             do {
                 guard let creds = await CredentialStore.machine(for: session, named: machine) else {
                     throw QuickAnswer.Failure.status(0, "None of the paired machines has this session.")

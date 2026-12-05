@@ -161,6 +161,114 @@ final class TextFirstTests: XCTestCase {
             assistant("r2", "wrapping up", offset: 180),
         ]
         let label = WorkLine.label(items, cwd: nil)
-        XCTAssertEqual(label, "Read 2 files · edited a file · ran a command · 3 min")
+        XCTAssertEqual(label, "Read 2 files · edited a file · ran a command · 3m")
+    }
+
+    @MainActor
+    func testFormatDuration() {
+        XCTAssertNil(WorkLine.formatDuration(-5))
+        XCTAssertNil(WorkLine.formatDuration(0))
+        XCTAssertNil(WorkLine.formatDuration(4.9))
+        XCTAssertNil(WorkLine.formatDuration(.nan))
+        XCTAssertNil(WorkLine.formatDuration(.infinity))
+
+        XCTAssertEqual(WorkLine.formatDuration(5), "5s")
+        XCTAssertEqual(WorkLine.formatDuration(45), "45s")
+        XCTAssertEqual(WorkLine.formatDuration(59), "59s")
+        XCTAssertEqual(WorkLine.formatDuration(60), "1m")
+        XCTAssertEqual(WorkLine.formatDuration(130), "2m 10s")
+        XCTAssertEqual(WorkLine.formatDuration(180), "3m")
+        XCTAssertEqual(WorkLine.formatDuration(3599), "59m 59s")
+        XCTAssertEqual(WorkLine.formatDuration(3600), "1h")
+        XCTAssertEqual(WorkLine.formatDuration(3900), "1h 5m")
+        XCTAssertEqual(WorkLine.formatDuration(3945), "1h 5m")
+    }
+
+    @MainActor
+    func testTurnDurationFromUserToAnswer() {
+        let items = [
+            user("u1", "fix it", offset: 0),
+            tool("t1", kind: .read),
+            tool("t2", kind: .edit),
+            assistant("a1", "fixed", offset: 130),
+        ]
+        let rows = TextRow.rows(items, working: false)
+        let dur = TextRow.turnDuration(for: "t1", in: rows)
+        XCTAssertEqual(dur, 130)
+        if case .work(_, let folded) = rows[1] {
+            XCTAssertEqual(
+                WorkLine.label(folded, cwd: nil, duration: dur),
+                "Read a file · edited a file · 2m 10s"
+            )
+        } else {
+            XCTFail("expected work row")
+        }
+    }
+
+    func testTurnDurationFallbacksAndTurnBoundary() {
+        // Skips permission card in the middle of a turn.
+        let withPerm = TextRow.rows([
+            user("u1", offset: 0),
+            tool("t1"),
+            permission("p1"),
+            assistant("a1", "done", offset: 45),
+        ], working: false)
+        XCTAssertEqual(TextRow.turnDuration(for: "t1", in: withPerm), 45)
+
+        // No user message before work group: starts at first timestamped group item.
+        let noUser = TextRow.rows([
+            assistant("r1", "looking", offset: 10),
+            tool("t1"),
+            assistant("a1", "done", offset: 3910),
+        ], working: false)
+        XCTAssertEqual(TextRow.turnDuration(for: "r1", in: noUser), 3900)
+
+        // No final answer: ends at last timestamped item of the group.
+        let noAnswer = TextRow.rows([
+            user("u1", offset: 0),
+            tool("t1"),
+            assistant("r1", "still going", offset: 75),
+        ], working: true)
+        XCTAssertEqual(TextRow.turnDuration(for: "t1", in: noAnswer), 75)
+
+        // Does not cross into the next turn's answer.
+        let boundary = TextRow.rows([
+            user("u1", offset: 0),
+            tool("t1"),
+            user("u2", offset: 100),
+            assistant("a2", "next turn", offset: 200),
+        ], working: false)
+        XCTAssertNil(TextRow.turnDuration(for: "t1", in: boundary))
+    }
+
+    @MainActor
+    func testHasFileEditsRecognisesClaudeCodexAndAgyTools() {
+        XCTAssertFalse(WorkLine.hasFileEdits([
+            tool("r1", kind: .read, name: "Read"),
+            tool("b1", kind: .execute, name: "Bash"),
+            tool("todo", kind: .other, name: "TodoWrite"),
+        ]))
+
+        XCTAssertTrue(WorkLine.hasFileEdits([tool("e1", kind: .edit, name: "Edit")]))
+        XCTAssertTrue(WorkLine.hasFileEdits([tool("e2", kind: .other, name: "MultiEdit")]))
+        XCTAssertTrue(WorkLine.hasFileEdits([tool("e3", kind: .other, name: "Write")]))
+        XCTAssertTrue(WorkLine.hasFileEdits([tool("c1", kind: .other, name: "apply_patch")]))
+        XCTAssertTrue(WorkLine.hasFileEdits([tool("a1", kind: .other, name: "replace_file_content")]))
+        XCTAssertTrue(WorkLine.hasFileEdits([tool("a2", kind: .other, name: "write_to_file")]))
+        XCTAssertTrue(WorkLine.hasFileEdits([tool("a3", kind: .other, name: "edit_file")]))
+
+        let patchTool = TimelineItem.tool(id: "p1", ToolItem(
+            call: "p1",
+            tool: ToolInfo(
+                name: "custom",
+                kind: .other,
+                title: "Patch",
+                input: .object(["patch": .string("*** Begin Patch\n*** Update File: a.swift\n@@\n-a\n+b\n*** End Patch")]),
+                locations: []
+            ),
+            status: .completed,
+            output: nil
+        ))
+        XCTAssertTrue(WorkLine.hasFileEdits([patchTool]))
     }
 }

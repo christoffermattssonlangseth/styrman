@@ -414,7 +414,8 @@ struct SessionDetailView: View {
                             TimelineRow(item: item, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
                                         latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
                         case .work(let id, let items):
-                            WorkLine(items: items, cwd: summary?.cwd,
+                            WorkLine(items: items, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
+                                     duration: TextRow.turnDuration(for: id, in: textRows),
                                      running: summary?.status == .working && id == lastWork).id(id)
                         }
                     }

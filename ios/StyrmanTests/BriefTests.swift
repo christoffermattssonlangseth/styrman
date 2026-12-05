@@ -102,4 +102,12 @@ import Testing
         #expect(BriefModel.title(lead: lead) == "styrman")
         #expect(BriefModel.title(lead: nil) == "Brief")
     }
+
+    @Test func usesColumnsRequiresAtLeastTwoMembersAndWideWidth() {
+        #expect(!BriefModel.usesColumns(memberCount: 0, availableWidth: 1000))
+        #expect(!BriefModel.usesColumns(memberCount: 1, availableWidth: 1000))
+        #expect(!BriefModel.usesColumns(memberCount: 2, availableWidth: 699))
+        #expect(BriefModel.usesColumns(memberCount: 2, availableWidth: 700))
+        #expect(BriefModel.usesColumns(memberCount: 3, availableWidth: 1200))
+    }
 }

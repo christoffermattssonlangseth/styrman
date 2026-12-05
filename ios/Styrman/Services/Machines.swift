@@ -213,6 +213,26 @@ final class Machines {
 
     func retryAll() { all.forEach { $0.retryNow() } }
 
+    /// Request a "While you were away" digest from every machine since `sinceMs`.
+    func requestDigest(sinceMs: Int64) {
+        for c in all { c.requestDigest(sinceMs: sinceMs) }
+    }
+
+    /// Hide the "While you were away" section across all machines.
+    func clearDigest() {
+        for c in all { c.clearDigest() }
+    }
+
+    /// Digest items across all connected machines, newest first.
+    var digestItems: [(item: DigestItem, session: SessionSummary?)] {
+        all.filter { $0.state == .connected }
+            .flatMap { c in (c.digest?.items ?? []).map { (item: $0, session: c.session($0.session)) } }
+            .sorted { a, b in
+                if a.item.lastMs != b.item.lastMs { return a.item.lastMs > b.item.lastMs }
+                return a.item.session < b.item.session
+            }
+    }
+
     /// Fetch these sessions' conversations ahead, each from its machine, along with
     /// the newest few finished sessions so opening them is instant too.
     func preload(_ ids: [String]) {

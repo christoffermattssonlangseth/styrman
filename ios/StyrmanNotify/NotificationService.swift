@@ -104,6 +104,11 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                     if unchanged.categoryIdentifier == "TURN", let line = b.line { content.body = line }
                     if b.acceptsPrompts == true {
                         content.categoryIdentifier = "TURN_REPLY"
+                        // It ended with options: each a button (sent as your reply).
+                        if let steps = b.nextSteps, !steps.isEmpty {
+                            content.userInfo["steps"] = Array(steps.prefix(3))
+                            content.categoryIdentifier = NextStepCategories.add(Array(steps.prefix(3)))
+                        }
                         changed = true
                     }
                 }
@@ -122,5 +127,36 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         let d = deliver
         deliver = nil
         d?(content)
+    }
+}
+
+/// A notification's actions are its category's, so options that differ each time
+/// need a category of their own: registered here just before it's shown, alongside
+/// the app's fixed ones, keeping only the last few.
+enum NextStepCategories {
+    static let prefix = "TURN_STEPS_"
+
+    static func add(_ steps: [String]) -> String {
+        let id = prefix + UUID().uuidString
+        let center = UNUserNotificationCenter.current()
+        let done = DispatchSemaphore(value: 0)
+        center.getNotificationCategories { existing in
+            let kept = existing.filter { !$0.identifier.hasPrefix(prefix) }
+            let recent = existing.filter { $0.identifier.hasPrefix(prefix) }.suffix(7)
+            let reply = UNTextInputNotificationAction(identifier: "REPLY", title: "Reply",
+                                                      options: [.authenticationRequired],
+                                                      icon: .init(systemImageName: "arrowshape.turn.up.left"),
+                                                      textInputButtonTitle: "Send", textInputPlaceholder: "Message")
+            let actions = steps.enumerated().map { i, step in
+                UNNotificationAction(identifier: "STEP_\(i)", title: step, options: [.authenticationRequired],
+                                     icon: .init(systemImageName: "arrow.turn.down.right"))
+            } + [reply]
+            let category = UNNotificationCategory(identifier: id, actions: actions, intentIdentifiers: [],
+                                                  hiddenPreviewsBodyPlaceholder: "Finished", options: [])
+            center.setNotificationCategories(kept.union(recent).union([category]))
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 2)
+        return id
     }
 }

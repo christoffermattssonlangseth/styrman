@@ -91,6 +91,56 @@ enum TextRow: Identifiable {
         }
         return out
     }
+    /// Elapsed time of the turn containing the `.work` row at `index`:
+    /// from the preceding `.user` message of that turn (or the first timestamped
+    /// item in the work group) to the `.assistant` answer that follows before the
+    /// next turn (or the last timestamped item in the work group).
+    static func turnDuration(at index: Int, in rows: [TextRow]) -> TimeInterval? {
+        guard rows.indices.contains(index), case .work(_, let items) = rows[index] else {
+            return nil
+        }
+
+        let start: Date? = {
+            if index > 0, case .item(.user(_, _, _, let at)) = rows[index - 1], at > .distantPast {
+                return at
+            }
+            return items.lazy.compactMap(Self.timestamp).first
+        }()
+
+        let end: Date? = {
+            var answerEnd: Date?
+            if index + 1 < rows.endIndex {
+                for j in (index + 1)..<rows.endIndex {
+                    if case .item(.user) = rows[j] { break }
+                    if case .item(.assistant(_, _, let at)) = rows[j], at > .distantPast {
+                        answerEnd = at
+                    }
+                }
+            }
+            return answerEnd ?? items.reversed().lazy.compactMap(Self.timestamp).first
+        }()
+
+        guard let start, let end else { return nil }
+        return end.timeIntervalSince(start)
+    }
+
+    static func turnDuration(for workId: String, in rows: [TextRow]) -> TimeInterval? {
+        guard let index = rows.firstIndex(where: {
+            if case .work(let id, _) = $0 { return id == workId }
+            return false
+        }) else { return nil }
+        return turnDuration(at: index, in: rows)
+    }
+
+    static func timestamp(of item: TimelineItem) -> Date? {
+        switch item {
+        case .assistant(_, _, let at), .user(_, _, _, let at), .divider(_, _, let at),
+             .notice(_, _, _, let at):
+            return at > .distantPast ? at : nil
+        case .tool, .permission, .plan, .file:
+            return nil
+        }
+    }
 }
 
 /// One quiet line representing everything the agent did during a turn (tools and
@@ -98,6 +148,9 @@ enum TextRow: Identifiable {
 struct WorkLine: View {
     let items: [TimelineItem]
     let cwd: String?
+    var sessionId: String? = nil
+    var agent: AgentKind? = nil
+    var duration: TimeInterval? = nil
     var running = false
     @State private var open = false
 
@@ -121,7 +174,7 @@ struct WorkLine: View {
                 if isRunning {
                     Shimmer(text: activeTool.map { StepsRow.doing($0.tool.kind) } ?? "Working", color: .secondary)
                 } else {
-                    Text(Self.label(items, cwd: cwd))
+                    Text(Self.label(items, cwd: cwd, duration: duration))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     if items.count == 1, let only = tools.first,
@@ -147,10 +200,17 @@ struct WorkLine: View {
         .buttonStyle(.plain)
         .accessibilityHint("Shows the steps and notes from this turn")
         .sheet(isPresented: $open) {
-            if items.count == 1, let only = tools.first {
+            let canReviewChanges = sessionId != nil && agent != nil && Self.hasFileEdits(items)
+            if items.count == 1, let only = tools.first, !canReviewChanges {
                 ToolDetailView(item: only, title: displayTitle(only.tool, cwd: cwd))
             } else {
-                WorkSheet(items: items, cwd: cwd)
+                WorkSheet(
+                    items: items,
+                    cwd: cwd,
+                    sessionId: sessionId,
+                    agent: agent,
+                    duration: duration
+                )
             }
         }
     }
@@ -171,8 +231,8 @@ struct WorkLine: View {
     }
 
     /// Summary text for a collapsed work block, e.g.
-    /// "Read 6 files · edited 2 files · ran 3 commands · 3 min".
-    static func label(_ items: [TimelineItem], cwd: String?) -> String {
+    /// "Read 6 files · edited 2 files · ran 3 commands · 2m 10s".
+    static func label(_ items: [TimelineItem], cwd: String?, duration explicitDuration: TimeInterval? = nil) -> String {
         let tools: [ToolItem] = items.compactMap {
             if case .tool(_, let t) = $0 { return t }
             return nil
@@ -186,33 +246,57 @@ struct WorkLine: View {
             let n = items.count
             base = n == 1 ? "1 note" : "\(n) notes"
         }
-        if let dur = duration(items) {
+        let formatted = explicitDuration.flatMap(formatDuration) ?? duration(items)
+        if let dur = formatted {
             return "\(base) · \(dur)"
         }
         return base
     }
 
-    /// Elapsed time from the first to the last timestamped item, when at least 1 s.
-    static func duration(_ items: [TimelineItem]) -> String? {
-        let times: [Date] = items.compactMap { item in
-            switch item {
-            case .assistant(_, _, let at), .user(_, _, _, let at), .divider(_, _, let at):
-                return at > .distantPast ? at : nil
-            case .notice(_, _, _, let at):
-                return at > .distantPast ? at : nil
-            case .tool, .permission, .plan, .file:
-                return nil
-            }
+    /// Format a turn duration ("45s", "2m 10s", "1h 5m"). Returns nil when under 5 seconds.
+    static func formatDuration(_ seconds: TimeInterval) -> String? {
+        guard seconds.isFinite, seconds >= 5 else { return nil }
+        let total = Int(seconds.rounded())
+        guard total >= 5 else { return nil }
+        if total < 60 { return "\(total)s" }
+        if total < 3600 {
+            let m = total / 60
+            let s = total % 60
+            return s == 0 ? "\(m)m" : "\(m)m \(s)s"
         }
-        guard let first = times.first, let last = times.last else { return nil }
-        let secs = Int(last.timeIntervalSince(first).rounded())
-        guard secs >= 1 else { return nil }
-        if secs < 60 { return "\(secs)s" }
-        let mins = Int((Double(secs) / 60).rounded())
-        if mins < 60 { return "\(mins) min" }
-        let h = secs / 3600
-        let m = (secs % 3600) / 60
+        let h = total / 3600
+        let m = (total % 3600) / 60
         return m == 0 ? "\(h)h" : "\(h)h \(m)m"
+    }
+
+    /// Elapsed time from the first to the last timestamped item, when at least 5 s.
+    static func duration(_ items: [TimelineItem]) -> String? {
+        let times = items.compactMap(TextRow.timestamp)
+        guard let first = times.first, let last = times.last else { return nil }
+        return formatDuration(last.timeIntervalSince(first))
+    }
+
+    /// True if any step in the turn edited or wrote files (Claude Edit/MultiEdit/Write,
+    /// Codex apply_patch, agy's edit/write/replace tools, or anything producing a FileDiff).
+    static func hasFileEdits(_ items: [TimelineItem]) -> Bool {
+        items.contains { item in
+            guard case .tool(_, let toolItem) = item else { return false }
+            return isFileEdit(toolItem.tool)
+        }
+    }
+
+    static func isFileEdit(_ tool: ToolInfo) -> Bool {
+        if tool.kind == .edit { return true }
+        if FileDiff.from(tool) != nil { return true }
+        switch tool.name {
+        case "Edit", "MultiEdit", "Write", "NotebookEdit",
+             "apply_patch", "ApplyPatch",
+             "edit_file", "write_file", "write_to_file",
+             "replace_file_content", "multi_replace_file_content":
+            return true
+        default:
+            return false
+        }
     }
 }
 
@@ -221,12 +305,48 @@ struct WorkLine: View {
 private struct WorkSheet: View {
     let items: [TimelineItem]
     let cwd: String?
+    let sessionId: String?
+    let agent: AgentKind?
+    let duration: TimeInterval?
     @Environment(\.dismiss) private var dismiss
+    @State private var showChanges = false
+
+    private var canReviewChanges: Bool {
+        sessionId != nil && agent != nil && WorkLine.hasFileEdits(items)
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    if canReviewChanges, let agent {
+                        Button {
+                            showChanges = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .foregroundStyle(Theme.color(for: agent))
+                                Text("Review changes")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Theme.hairline, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 16)
+                    }
+
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         let isLast = index == items.count - 1
                         switch item {
@@ -242,12 +362,17 @@ private struct WorkSheet: View {
                 .padding(16)
             }
             .background(Theme.canvas)
-            .navigationTitle(WorkLine.label(items, cwd: cwd))
+            .navigationTitle(WorkLine.label(items, cwd: cwd, duration: duration))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { dismiss() } label: { Image(systemName: "xmark") }
                         .accessibilityLabel("Close")
+                }
+            }
+            .sheet(isPresented: $showChanges) {
+                if let sessionId, let agent {
+                    ChangesSheet(sessionId: sessionId, agent: agent, cwd: cwd)
                 }
             }
         }
