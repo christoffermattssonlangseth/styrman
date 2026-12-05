@@ -46,7 +46,11 @@
 	<string>$(STYRMAN_BUNDLE_ID)</string>
 	<key>StyrmanAppGroup</key>
 	<string>group.$(STYRMAN_BUNDLE_ID)</string>
+	<key>StyrmanGoogleClientID</key>
+	<string>$(STYRMAN_GOOGLE_CLIENT_ID)</string>
 	<key>StyrmanKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(STYRMAN_BUNDLE_ID)</string>
+	<key>StyrmanMicrosoftClientID</key>
+	<string>$(STYRMAN_MICROSOFT_CLIENT_ID)</string>
 </dict>
 </plist>

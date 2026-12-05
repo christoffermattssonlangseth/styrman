@@ -625,7 +625,7 @@ private struct BriefMemberRow: View {
     private func statusView(tint: Color) -> some View {
         if member.status == .working {
             HStack(spacing: 3) {
-                WorkingDots(color: tint)
+                WorkingHelm(color: tint)
                 Text(Theme.label(for: .working))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
@@ -655,9 +655,9 @@ private struct BriefMemberRow: View {
 
     private func workingLine(tint: Color) -> some View {
         let activity = member.activity?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let line = (activity?.isEmpty == false) ? activity! : "Working…"
+        let line = (activity?.isEmpty == false) ? activity! : Seaway.label(nil)
         return HStack(spacing: 6) {
-            WorkingDots(color: tint)
+            WorkingHelm(color: tint)
             Text(line)
                 .font(.footnote)
                 .foregroundStyle(Theme.textSecondary)

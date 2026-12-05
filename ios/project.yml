@@ -50,6 +50,10 @@ targets:
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIcon-White AppIcon-Black AppIcon-Grey"
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_ENTITLEMENTS: Styrman/Styrman.entitlements
+        # OIDC client IDs for Team Mode sign-in (override in Signing.local.xcconfig).
+        STYRMAN_GOOGLE_CLIENT_ID: ""
+        STYRMAN_GOOGLE_REVERSED_CLIENT_ID: ""
+        STYRMAN_MICROSOFT_CLIENT_ID: ""
         # APNs environment the app reports to styrd: development builds use the sandbox.
       configs:
         Debug:
@@ -68,6 +72,8 @@ targets:
         NSSupportsLiveActivities: true
         StyrmanAppBundleID: $(STYRMAN_BUNDLE_ID)
         StyrmanKeychainGroup: $(AppIdentifierPrefix)$(STYRMAN_BUNDLE_ID)
+        StyrmanGoogleClientID: $(STYRMAN_GOOGLE_CLIENT_ID)
+        StyrmanMicrosoftClientID: $(STYRMAN_MICROSOFT_CLIENT_ID)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
@@ -91,6 +97,10 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: $(STYRMAN_BUNDLE_ID).pair
             CFBundleURLSchemes: [styrman]
+          - CFBundleURLName: $(STYRMAN_BUNDLE_ID).google
+            CFBundleURLSchemes: [$(STYRMAN_GOOGLE_REVERSED_CLIENT_ID)]
+          - CFBundleURLName: $(STYRMAN_BUNDLE_ID).microsoft
+            CFBundleURLSchemes: [msauth.$(STYRMAN_BUNDLE_ID)]
   # Adds the actual command and Allow/Deny to approval notifications, fetched from
   # the Mac over the tailnet (the push itself carries no command).
   StyrmanNotify:
@@ -117,6 +127,8 @@ targets:
         StyrmanAppGroup: group.$(STYRMAN_BUNDLE_ID)
         StyrmanAppBundleID: $(STYRMAN_BUNDLE_ID)
         StyrmanKeychainGroup: $(AppIdentifierPrefix)$(STYRMAN_BUNDLE_ID)
+        StyrmanGoogleClientID: $(STYRMAN_GOOGLE_CLIENT_ID)
+        StyrmanMicrosoftClientID: $(STYRMAN_MICROSOFT_CLIENT_ID)
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSExceptionDomains:

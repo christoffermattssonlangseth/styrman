@@ -151,17 +151,36 @@ struct ChangesSheet: View {
     /// "Ask Codex to review these changes": a message to this session's agent, which
     /// asks the other one and tells you what it said.
     @ViewBuilder private var askToReview: some View {
-        let others = connection.session(sessionId).map(AskAnother.agents(for:)) ?? []
+        let current = connection.session(sessionId)
+        let others = current.map(AskAnother.agents(for:)) ?? []
+        let peerSessions = current.map { AskAnother.others(for: $0, in: connection.sessions) } ?? []
         let send = { (a: AgentKind) in
             if connection.sendPrompt(session: sessionId, text: AskAnother.review(a)) { dismiss() }
         }
-        if !others.isEmpty {
+        let sendPeer = { (peer: SessionSummary) in
+            if connection.sendPrompt(session: sessionId, text: AskAnother.review(with: peer)) { dismiss() }
+        }
+        if !others.isEmpty || !peerSessions.isEmpty {
             Group {
-                if others.count == 1, let a = others.first {
+                if others.count == 1, peerSessions.isEmpty, let a = others.first {
                     Button("Ask \(a.displayName) to review these changes") { send(a) }
                 } else {
                     Menu("Ask another agent to review these") {
                         ForEach(others, id: \.self) { a in Button(a.displayName) { send(a) } }
+                        if !peerSessions.isEmpty {
+                            Section("In other repos") {
+                                ForEach(peerSessions) { peer in
+                                    Button {
+                                        sendPeer(peer)
+                                    } label: {
+                                        Text("\(AskAnother.repo(of: peer)) · \(peer.agent.displayName)")
+                                        if let subtitle = AskAnother.subtitle(of: peer) {
+                                            Text(subtitle)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -690,11 +690,35 @@ struct SessionLineTests {
 }
 
 struct FixesTests {
-    /// The working star never turns into an emoji (a blinking green square).
-    @Test func theSpinnerHasNoEmoji() {
-        for f in WorkingDots.frames {
-            #expect(!f.unicodeScalars.contains { $0.properties.isEmoji }, "\(f)")
+    /// The wheel is steered: it stays within a helmsman's reach and turns both ways,
+    /// in swings of uneven length.
+    @Test func theHelmIsSteeredBackAndForth() {
+        let samples = stride(from: 0.0, to: 60, by: 0.05).map(WorkingHelm.angle(at:))
+        #expect(samples.allSatisfy { abs($0) <= 75 })
+        #expect(samples.max()! > 40 && samples.min()! < -40, "swings both ways")
+        // Where it turns around: several, and not evenly spaced.
+        var turns: [Int] = []
+        for i in 1..<(samples.count - 1)
+        where (samples[i] - samples[i - 1]) * (samples[i + 1] - samples[i]) < 0 {
+            turns.append(i)
         }
+        let gaps = zip(turns.dropFirst(), turns).map { $0 - $1 }
+        #expect(turns.count > 20)
+        #expect(Set(gaps).count > 3, "uneven swings")
+    }
+
+    /// An agent's playful spinner verb becomes a sailing word, the same one each
+    /// time; a real label stays; nothing gives "Under way…".
+    @Test func spinnerWordsBecomeSailingWords() {
+        let a = Seaway.label("Clauding…")
+        #expect(Seaway.words.map { $0 + "…" }.contains(a))
+        #expect(Seaway.label("Clauding…") == a, "stable")
+        #expect(Seaway.words.map { $0 + "…" }.contains(Seaway.label("Sock-hopping…")))
+        #expect(Seaway.label("Running the tests…") == "Running the tests…")
+        #expect(Seaway.label(nil) == "Under way…")
+        #expect(Seaway.label("  ") == "Under way…")
+        let picks = Set(["Crunching…", "Forming…", "Clauding…", "Pondering…", "Brewing…", "Noodling…"].map(Seaway.label))
+        #expect(picks.count > 2, "different verbs, different words")
     }
 
     /// An option kind from a newer Mac doesn't hide the whole approval.

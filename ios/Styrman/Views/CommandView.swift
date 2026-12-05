@@ -326,7 +326,7 @@ private struct AgentTile: View {
 
     private func line(_ s: SessionSummary) -> String {
         switch s.status {
-        case .working: s.activity ?? "Working…"
+        case .working: s.activity ?? Seaway.label(nil)
         case .needsApproval: "Needs your approval"
         case .waiting: s.helperOf != nil ? "Done, waiting" : "Waiting for you"
         default: s.activity ?? "Idle"
@@ -347,7 +347,7 @@ private struct StatusDot: View {
     let session: SessionSummary
     var body: some View {
         if session.status == .working {
-            WorkingDots(color: Theme.color(for: session.agent)).frame(width: 16)
+            WorkingHelm(color: Theme.color(for: session.agent)).frame(width: 16)
         } else {
             Circle().fill(color).frame(width: 7, height: 7).frame(width: 16)
         }

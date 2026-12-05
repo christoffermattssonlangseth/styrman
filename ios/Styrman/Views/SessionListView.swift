@@ -287,6 +287,13 @@ struct SessionListView: View {
             Button { showAbout = true } label: { WheelMark(size: 26) }
                 .accessibilityLabel("About Styrman")
         }
+        // On the left, on its own: on an iPhone the right side is full, and a sixth
+        // button there drops into an overflow menu where nobody finds it.
+        ToolbarItem(placement: .topBarLeading) {
+            Button { showNewSession = true } label: { Image(systemName: "plus") }
+                .accessibilityLabel("New session")
+                .disabled(!machines.all.contains { $0.state == .connected })
+        }
         ToolbarItem(placement: .topBarTrailing) {
             Button { showInbox = true } label: { inboxIcon }
                 .accessibilityLabel(inboxCount == 0 ? "Inbox" : "Inbox, \(inboxCount) waiting")
@@ -306,11 +313,6 @@ struct SessionListView: View {
         ToolbarItem(placement: .topBarTrailing) {
             Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 .accessibilityLabel("Settings")
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            Button { showNewSession = true } label: { Image(systemName: "plus") }
-                .accessibilityLabel("New session")
-                .disabled(!machines.all.contains { $0.state == .connected })
         }
     }
 

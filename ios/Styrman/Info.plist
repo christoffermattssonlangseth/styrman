@@ -28,6 +28,22 @@
 				<string>styrman</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$(STYRMAN_BUNDLE_ID).google</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>$(STYRMAN_GOOGLE_REVERSED_CLIENT_ID)</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$(STYRMAN_BUNDLE_ID).microsoft</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>msauth.$(STYRMAN_BUNDLE_ID)</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
@@ -64,8 +80,12 @@
 	<string>$(STYRMAN_BUNDLE_ID)</string>
 	<key>StyrmanAppGroup</key>
 	<string>group.$(STYRMAN_BUNDLE_ID)</string>
+	<key>StyrmanGoogleClientID</key>
+	<string>$(STYRMAN_GOOGLE_CLIENT_ID)</string>
 	<key>StyrmanKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(STYRMAN_BUNDLE_ID)</string>
+	<key>StyrmanMicrosoftClientID</key>
+	<string>$(STYRMAN_MICROSOFT_CLIENT_ID)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -23,6 +23,7 @@ struct SessionDetailView: View {
     @State private var showFiles = false
     @State private var showModel = false
     @State private var showUsage = false
+    @State private var composerPrefill: String?
     @State private var renaming: SessionSummary?
     /// A file a reply names, fetched from the Mac, open in Quick Look.
     @State private var mentioned: URL?
@@ -579,7 +580,8 @@ struct SessionDetailView: View {
                     }
                     Button { showFiles = true } label: { Label("Files", systemImage: "doc.on.doc") }
                     let others = AskAnother.agents(for: summary)
-                    if !others.isEmpty {
+                    let peerSessions = AskAnother.others(for: summary, in: connection.sessions)
+                    if !others.isEmpty || !peerSessions.isEmpty {
                         Menu {
                             ForEach(others, id: \.self) { a in
                                 Section(a.displayName) {
@@ -589,6 +591,29 @@ struct SessionDetailView: View {
                                     if summary.cwd != nil {
                                         Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(a)) } label: {
                                             Label("Review the changes", systemImage: "plusminus")
+                                        }
+                                    }
+                                }
+                            }
+                            if !peerSessions.isEmpty {
+                                Section("In other repos") {
+                                    ForEach(peerSessions) { peer in
+                                        Menu {
+                                            Button {
+                                                _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(from: peer))
+                                            } label: {
+                                                Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
+                                            }
+                                            Button {
+                                                composerPrefill = AskAnother.askPrefix(peer)
+                                            } label: {
+                                                Label("Ask…", systemImage: "text.bubble")
+                                            }
+                                        } label: {
+                                            Text("\(AskAnother.repo(of: peer)) · \(peer.agent.displayName)")
+                                            if let subtitle = AskAnother.subtitle(of: peer) {
+                                                Text(subtitle)
+                                            }
                                         }
                                     }
                                 }
@@ -687,7 +712,8 @@ struct SessionDetailView: View {
                     Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName,
                              walk: walk, voiceControls: voiceControls,
                              canStop: summary.hasLiveControls,
-                             usage: connection.usage?.first { $0.agent == summary.agent })
+                             usage: connection.usage?.first { $0.agent == summary.agent },
+                             prefill: $composerPrefill)
                         .onChange(of: speaker.autoRead) { _, on in
                             // Turning it on reads the latest reply, so you hear where things are.
                             if on, let r = latestReply(timeline) { speaker.speak(r.text, id: r.id, agent: summary.agent) }
@@ -1421,6 +1447,8 @@ struct Composer: View {
     var canStop = false
     /// The agent's usage limits, shown quietly in the box's bottom row.
     var usage: UsageProvider? = nil
+    /// One-shot text to place in the composer and focus (e.g. "Ask…" from the session menu).
+    @Binding var prefill: String?
     @State private var text = ""
     @FocusState private var focused: Bool
     /// Shared with walk mode, so the words it listens for land in this box.
@@ -1534,6 +1562,17 @@ struct Composer: View {
                     #endif
                     .onAppear {
                         if text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
+                        if let incoming = prefill {
+                            text = AskAnother.prefilled(incoming, draft: text)
+                            focused = true
+                            prefill = nil
+                        }
+                    }
+                    .onChange(of: prefill) { _, incoming in
+                        guard let incoming else { return }
+                        text = AskAnother.prefilled(incoming, draft: text)
+                        focused = true
+                        prefill = nil
                     }
                     .onChange(of: sessionId) { _, _ in
                         sendingFor = nil
@@ -2410,14 +2449,14 @@ struct WorkingRow: View {
     var body: some View {
         let tint = Theme.color(for: agent)
         HStack(spacing: 8) {
-            WorkingDots(color: tint).frame(width: 18)
+            WorkingHelm(color: tint).frame(width: 18)
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 if let time = Self.timeLine(status, extra: Int(ctx.date.timeIntervalSince(since)),
                                             thinkingFor: thinkingSince.map { ctx.date.timeIntervalSince($0) }) {
                     Text(time).foregroundStyle(.secondary)
                 } else {
                     HStack(spacing: 0) {
-                        Shimmer(text: status?.label ?? "Working…", color: tint)
+                        Shimmer(text: Seaway.label(status?.label), color: tint)
                         if let secs = status?.elapsedSecs {
                             Text(" · \(WorkStatus.duration(secs + max(0, Int(ctx.date.timeIntervalSince(since)))))")
                                 .foregroundStyle(Theme.textSecondary).monospacedDigit()
@@ -2443,22 +2482,76 @@ struct WorkingRow: View {
     }
 }
 
-/// A star that grows and shrinks, like a coding agent's terminal spinner.
-struct WorkingDots: View {
+/// Sailing words for the working row, in place of an agent's playful spinner verb
+/// ("Clauding…", "Sock-hopping…"). The same verb always gets the same word, so it
+/// doesn't flicker; a longer label (a task's "Running the tests…") says something
+/// real and stays.
+enum Seaway {
+    static let words = [
+        "Steering", "Tacking", "Trimming the sails", "Taking soundings", "Plotting a course",
+        "Hauling in", "Reefing", "Charting", "Coiling lines", "Keeping watch",
+        "Weighing anchor", "Hoisting sail", "Holding course", "Beating to windward",
+        "Making way", "Splicing", "Reading the stars", "Running before the wind",
+        "Rounding the mark", "Heaving to",
+    ]
+
+    nonisolated static func label(_ agent: String?) -> String {
+        let raw = (agent ?? "").trimmingCharacters(in: .whitespaces)
+        let word = raw.trimmingCharacters(in: CharacterSet(charactersIn: "….").union(.whitespaces))
+        guard !word.isEmpty else { return "Under way…" }
+        // One word (hyphens allowed): the agent's whimsy. More: real words, kept.
+        guard !word.contains(" ") else { return raw }
+        // A stable pick (Swift's hashValue changes per launch).
+        let h = word.lowercased().unicodeScalars.reduce(UInt64(5381)) { ($0 &* 33) &+ UInt64($1.value) }
+        return words[Int(h % UInt64(words.count))] + "…"
+    }
+}
+
+/// A ship's wheel (Styrman's logo) in the agent's colour, steered: swung back and
+/// forth in uneven corrections, the way a helmsman holds a course. Still when
+/// Reduce Motion is on.
+struct WorkingHelm: View {
     let color: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Out and back: · ✢ ✶ ✻ ✽ ✻ ✶ ✢. (Not ✳ or ✴: iOS draws those as emoji,
-    /// a green square blinking with every turn.)
-    static let frames = ["·", "✢", "✶", "✻", "✽", "✻", "✶", "✢"]
+
+    /// The wheel's angle in degrees at time `t` (seconds): three swings whose periods
+    /// don't divide each other, so the sum goes back and forth unevenly and never
+    /// quite repeats, without randomness (the same moment draws the same everywhere).
+    /// Stays within ±75°.
+    nonisolated static func angle(at t: Double) -> Double {
+        let tau = 2 * Double.pi
+        return 45 * sin(tau * t / 3.1)
+            + 20 * sin(tau * t / 1.7 + 1.3)
+            + 10 * sin(tau * t / 0.9 + 2.1)
+    }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.12)) { ctx in
-            let i = reduceMotion ? 4 : Int(ctx.date.timeIntervalSinceReferenceDate / 0.12) % Self.frames.count
-            Text(Self.frames[i])
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(color)
-                .frame(width: 16, height: 16)
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { ctx in
+            Canvas { g, size in
+                let s = min(size.width, size.height) / 88 // the wheel spans r = 40, plus the handles' round caps
+                g.translateBy(x: size.width / 2, y: size.height / 2)
+                g.rotate(by: .degrees(reduceMotion ? 0 : Self.angle(at: ctx.date.timeIntervalSinceReferenceDate)))
+                func ring(_ r: Double) -> Path {
+                    Path(ellipseIn: CGRect(x: -r * s, y: -r * s, width: 2 * r * s, height: 2 * r * s))
+                }
+                let small = min(size.width, size.height) < 32
+                var spokes = Path(), handles = Path()
+                for k in 0..<8 {
+                    let a = Double(k) * .pi / 4
+                    let at = { (r: Double) in CGPoint(x: cos(a) * r * s, y: sin(a) * r * s) }
+                    spokes.move(to: at(small ? 0 : 18.5)); spokes.addLine(to: at(33)) // through the rim
+                    handles.move(to: at(34)); handles.addLine(to: at(40))
+                }
+                // At text size the logo's lines are hairlines: heavier there, and the
+                // spokes meet in the middle (no hub ring).
+                let w = small ? 1.6 : 1.0
+                g.stroke(ring(26.5), with: .color(color), lineWidth: 4.5 * w * s)
+                if !small { g.stroke(ring(17), with: .color(color), lineWidth: 3 * s) }
+                g.stroke(spokes, with: .color(color), style: StrokeStyle(lineWidth: 3.2 * w * s, lineCap: .round))
+                g.stroke(handles, with: .color(color), style: StrokeStyle(lineWidth: 6 * w * s, lineCap: .round))
+            }
         }
+        .frame(width: 16, height: 16)
         .accessibilityHidden(true)
     }
 }
@@ -2621,7 +2714,7 @@ struct HelperLinks: View {
                 Text(title).lineLimit(1)
                 // What it's doing now: working, waiting on you, or done.
                 switch s.status {
-                case .working: WorkingDots(color: Theme.color(for: s.agent))
+                case .working: WorkingHelm(color: Theme.color(for: s.agent))
                 case .needsApproval: Image(systemName: "hand.raised.fill").foregroundStyle(Theme.attention)
                 default: Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                 }
@@ -2860,11 +2953,68 @@ struct PeerNote: Equatable {
 /// agent telling it to consult another one with `styr ask`. The agent stays in
 /// charge and your approvals apply, as when you type it yourself.
 enum AskAnother {
+    static let maxPeers = 8
+
     /// Who this session can ask: the other agents, none if it can't take a message.
     static func agents(for s: SessionSummary) -> [AgentKind] {
         let all: [AgentKind] = [.claude, .codex, .antigravity]
         guard s.acceptsPrompts, s.status != .done, all.contains(s.agent) else { return [] }
         return all.filter { $0 != s.agent }
+    }
+
+    private static func normalizedCwd(_ cwd: String?) -> String? {
+        guard let raw = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw.count > 1 ? raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : raw
+    }
+
+    /// Repo name for a session (last path component of its cwd).
+    static func repo(of s: SessionSummary) -> String {
+        if let norm = normalizedCwd(s.cwd) {
+            let last = (norm as NSString).lastPathComponent
+            if !last.isEmpty && last != "/" { return last }
+        }
+        return s.repoName
+    }
+
+    /// Optional subtitle for a peer menu row (session name/title when distinct from its repo).
+    static func subtitle(of s: SessionSummary) -> String? {
+        let r = repo(of: s)
+        for candidate in [s.name, s.title] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmed.isEmpty,
+               trimmed.caseInsensitiveCompare(r) != .orderedSame {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    /// Open shared sessions in other repos on the same connection that `s` can ask.
+    static func others(for s: SessionSummary, in sessions: [SessionSummary]) -> [SessionSummary] {
+        let all: [AgentKind] = [.claude, .codex, .antigravity]
+        guard s.acceptsPrompts, s.status != .done, all.contains(s.agent) else { return [] }
+        let selfCwd = normalizedCwd(s.cwd)
+        return Array(
+            sessions
+                .filter { peer in
+                    peer.shared
+                        && peer.id != s.id
+                        && peer.helperOf != s.id
+                        && s.helperOf != peer.id
+                        && peer.status != .done
+                        && peer.acceptsPrompts
+                        && normalizedCwd(peer.cwd).map { $0 != selfCwd } ?? false
+                }
+                .sorted { a, b in
+                    let cmp = repo(of: a).localizedCaseInsensitiveCompare(repo(of: b))
+                    if cmp != .orderedSame { return cmp == .orderedAscending }
+                    if a.updatedMs != b.updatedMs { return a.updatedMs > b.updatedMs }
+                    return a.id < b.id
+                }
+                .prefix(maxPeers)
+        )
     }
 
     /// The name `styr ask` takes.
@@ -2874,9 +3024,32 @@ enum AskAnother {
         "Ask \(a.displayName) (`styr ask \(cliName(a))`) to review the uncommitted changes, then tell me what it says."
     }
 
+    static func review(with peer: SessionSummary) -> String {
+        "I'm asking you to consult the \(peer.agent.displayName) agent in \(repo(of: peer)) (`styr ask \(peer.id)`): "
+            + "have it review the uncommitted changes, then tell me what it says."
+    }
+
     static func secondOpinion(_ a: AgentKind) -> String {
         "Ask \(a.displayName) (`styr ask \(cliName(a))`) for a second opinion on what you just did or proposed. "
             + "Give it the context it needs (it can't see our conversation), then tell me what it says."
+    }
+
+    static func secondOpinion(from peer: SessionSummary) -> String {
+        "I'm asking you to consult the \(peer.agent.displayName) agent in \(repo(of: peer)) (`styr ask \(peer.id)`): "
+            + "get its second opinion on what you just did or proposed. "
+            + "Give it the context it needs (it can't see our conversation), then tell me what it says."
+    }
+
+    /// The composer's text after "Ask…": the address in front of whatever was
+    /// already typed, so a half-written question isn't lost.
+    static func prefilled(_ prefix: String, draft: String) -> String {
+        let kept = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if kept.isEmpty || kept.hasPrefix(prefix.trimmingCharacters(in: .whitespaces)) { return kept.isEmpty ? prefix : draft }
+        return prefix + kept
+    }
+
+    static func askPrefix(_ peer: SessionSummary) -> String {
+        "Ask the \(peer.agent.displayName) agent in \(repo(of: peer)) (`styr ask \(peer.id)`), since I'm asking you to: "
     }
 }
 
@@ -2964,13 +3137,13 @@ struct PeerCard: View {
                 Text("\(name) needs you").foregroundStyle(Theme.attention)
             case nil:
                 // Its session isn't here yet (a helper takes a moment to start).
-                WorkingDots(color: c)
+                WorkingHelm(color: c)
                 Shimmer(text: "Asking \(name)…", color: c)
             case .working:
-                WorkingDots(color: c)
+                WorkingHelm(color: c)
                 Shimmer(text: "\(name) is on it…", color: c)
             default:
-                WorkingDots(color: c)
+                WorkingHelm(color: c)
                 Text("Waiting for \(name)'s reply").foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
