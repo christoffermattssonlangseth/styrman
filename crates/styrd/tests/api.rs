@@ -954,3 +954,166 @@ async fn team_denials(d: &Daemon) -> Vec<styr_core::audit::AuditEntry> {
         .filter(|e| e.kind == styr_core::audit::AuditKind::Denied)
         .collect()
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workspace_scopes_phone_permission_answers() {
+    let d = Daemon::start().await;
+    add_team_person(&d, "Ana", "owner").await;
+    let member = add_team_person(&d, "Min", "member").await;
+    let approver = add_team_person(&d, "Vic", "approver").await;
+    let cwd = d.paths.data_dir.join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    assert_eq!(
+        d.call(Request::AddWorkspace {
+            path: cwd.clone(),
+            name: Some("Project".into())
+        })
+        .await,
+        Response::Ok
+    );
+    for (person, approver) in [(&member, false), (&approver, true)] {
+        assert_eq!(
+            d.call(Request::SetWorkspacePerson {
+                workspace: "Project".into(),
+                person: person.id.clone(),
+                approver,
+                remove: false,
+            })
+            .await,
+            Response::Ok
+        );
+    }
+    assert_eq!(
+        d.call(Request::SetWorkspaceAllow {
+            workspace: "Project".into(),
+            prefix: "git   status".into(),
+            remove: false,
+        })
+        .await,
+        Response::Ok
+    );
+    let native = NativeSessionRef::new(AgentKind::Claude, "workspace-session");
+    let mut update = styr_core::ipc::SessionUpdate::for_native(native.clone());
+    update.cwd = Some(cwd.clone());
+    let Response::Ingested { session, .. } = d
+        .call(Request::Ingest {
+            session: update,
+            source: EventSource::Hook,
+            events: vec![user("work")],
+        })
+        .await
+    else {
+        panic!("no session")
+    };
+    assert_eq!(
+        d.call(Request::SetSharing {
+            native,
+            shared: true
+        })
+        .await,
+        Response::Ok
+    );
+    assert!(
+        styrd::store::Store::open(&d.paths.db)
+            .unwrap()
+            .set_session_started_by(&session, Some(&member.id))
+            .unwrap()
+    );
+    enable_team_mode(&d).await;
+
+    let (url, member_phone) = pair_for_person(&d, &member.id).await;
+    let (_, approver_phone) = pair_for_person(&d, &approver.id).await;
+    let mut member_ws = open_team_socket(&url, &member_phone.token).await;
+    send(
+        &mut member_ws,
+        json!({"type": "subscribe", "session": session, "since_seq": 0}),
+    )
+    .await;
+    while !matches!(recv(&mut member_ws).await, ServerMsg::Subscribed { .. }) {}
+    let http = reqwest::Client::new();
+    let base = http_base(&url);
+    let answer = |request: &str, token: &str| {
+        http.post(format!("{base}/v1/permission/{session}/{request}"))
+            .bearer_auth(token)
+            .json(&json!({"option": "allow"}))
+            .send()
+    };
+    assert_eq!(
+        answer("unknown-request", &approver_phone.token)
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    for (command, allowed) in [("git   status --short", true), ("git diff", false)] {
+        let socket = d.paths.socket.clone();
+        let hook = styr_core::adapter::RawHook {
+            agent: AgentKind::Claude,
+            event: "PermissionRequest".into(),
+            payload: json!({
+                "session_id": "workspace-session", "cwd": cwd,
+                "tool_name": "Bash", "tool_input": {"command": command}
+            }),
+            launched_by_styr: false,
+            agent_pid: None,
+            launch_id: None,
+            agent_version: None,
+            hook_timeout_secs: Some(20),
+        };
+        let pending = tokio::task::spawn_blocking(move || {
+            let client = styr_core::ipc::Client::new(socket).with_timeout(None);
+            styr_core::ipc::forward_hook(&client, hook)
+                .unwrap()
+                .stdout
+                .unwrap()
+        });
+        let request = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let ServerMsg::Event { event } = recv(&mut member_ws).await
+                    && let EventKind::PermissionRequested { request, .. } = event.kind
+                {
+                    break request;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if allowed {
+            assert_eq!(
+                answer(request.as_str(), &member_phone.token)
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        } else {
+            send(&mut member_ws, json!({
+                "type": "command", "session": session,
+                "command": {"type": "resolve_permission", "request": request, "option": "allow"},
+            })).await;
+            loop {
+                if let ServerMsg::Error { message, .. } = recv(&mut member_ws).await {
+                    assert!(message.starts_with("Not allowed:"), "{message}");
+                    break;
+                }
+            }
+            assert_eq!(
+                answer(request.as_str(), &approver_phone.token)
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        }
+        let output = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            output["hookSpecificOutput"]["decision"]["behavior"],
+            "allow"
+        );
+    }
+    d.stop().await;
+}

@@ -288,6 +288,25 @@ pub enum Request {
     SetTeamMode {
         mode: String,
     },
+    ListWorkspaces,
+    AddWorkspace {
+        path: std::path::PathBuf,
+        name: Option<String>,
+    },
+    RemoveWorkspace {
+        workspace: String,
+    },
+    SetWorkspacePerson {
+        workspace: String,
+        person: String,
+        approver: bool,
+        remove: bool,
+    },
+    SetWorkspaceAllow {
+        workspace: String,
+        prefix: String,
+        remove: bool,
+    },
 }
 
 fn default_limit() -> u32 {
@@ -450,6 +469,27 @@ pub enum Response {
     TeamMode {
         mode: String,
     },
+    Workspaces {
+        workspaces: Vec<WorkspaceInfo>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub id: String,
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub created_ms: i64,
+    pub people: Vec<WorkspacePersonInfo>,
+    pub allow: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePersonInfo {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub approver: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

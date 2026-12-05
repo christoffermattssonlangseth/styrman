@@ -1,0 +1,939 @@
+//! Per-turn working-tree checkpoints stored as shadow git refs under
+//! `refs/styrman/checkpoints/<session>/<seq>`.
+//!
+//! Snapshots include tracked files and untracked-but-not-ignored files, built
+//! with a temporary `GIT_INDEX_FILE` so the user's index, `HEAD`, branches, and
+//! stash are never touched.
+
+use crate::daemon::Daemon;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use styr_core::SessionStatus;
+use styr_core::event::{TimestampMs, now_ms};
+use styr_core::ids::SessionId;
+use styr_core::phone::{CheckpointInfo, RevertPreview};
+
+const REF_PREFIX: &str = "refs/styrman/checkpoints/";
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MAX_CHECKPOINTS_PER_SESSION: usize = 50;
+const MAX_DIFF_BYTES: usize = 400 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_file_bytes: u64,
+    pub max_files: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 50 * 1024 * 1024,
+            max_files: 20_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created { seq: u64 },
+    TooBig { seq: u64, reason: String },
+    Unchanged,
+    NotAGitRepo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevertResult {
+    pub reverted_to_seq: u64,
+    pub undo_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckpointKind {
+    Turn,
+    BeforeRevert,
+    TooBig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CheckpointMeta {
+    session: String,
+    seq: u64,
+    at_ms: TimestampMs,
+    label: String,
+    kind: CheckpointKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    too_big: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredCheckpoint {
+    ref_name: String,
+    commit: String,
+    tree: String,
+    meta: CheckpointMeta,
+}
+
+struct TempIndex {
+    path: PathBuf,
+}
+
+impl TempIndex {
+    fn new() -> Self {
+        let mut bytes = [0u8; 8];
+        rand::fill(&mut bytes);
+        let name = format!(
+            "styrman-idx-{}-{}.idx",
+            std::process::id(),
+            hex::encode(bytes)
+        );
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        Self { path }
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn git_cmd(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "core.quotepath=off", "--no-pager"])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(idx) = index {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().context("couldn't run git")?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if started.elapsed() > GIT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("git timed out");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if !status.success() {
+        bail!("{}", String::from_utf8_lossy(&stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+fn git_root(dir: &Path) -> Option<PathBuf> {
+    git_cmd(dir, &["rev-parse", "--show-toplevel"], None, &[])
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn sanitize_ref_segment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn session_ref_prefix(session: &str) -> String {
+    format!("{REF_PREFIX}{}/", sanitize_ref_segment(session))
+}
+
+fn checkpoint_ref(session: &str, seq: u64) -> String {
+    format!("{}{seq}", session_ref_prefix(session))
+}
+
+/// Check file count and per-file size cap across tracked + untracked-not-ignored files.
+fn check_limits(root: &Path, limits: Limits) -> Result<Option<String>> {
+    let raw = git_cmd(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        None,
+        &[],
+    )?;
+    let mut seen = HashSet::new();
+    for path in raw.split('\0').filter(|p| !p.is_empty()) {
+        if !seen.insert(path) {
+            continue;
+        }
+        if seen.len() > limits.max_files {
+            return Ok(Some(format!(
+                "too many files (more than {} files)",
+                limits.max_files
+            )));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(path))
+            && meta.is_file()
+            && meta.len() > limits.max_file_bytes
+        {
+            let mb = limits.max_file_bytes / (1024 * 1024);
+            let limit_label = if mb > 0 {
+                format!("{mb} MB")
+            } else {
+                format!("{} B", limits.max_file_bytes)
+            };
+            return Ok(Some(format!("file exceeds {limit_label} limit ({path})")));
+        }
+    }
+    Ok(None)
+}
+
+/// Build a git tree representing the current work tree (tracked + untracked-not-ignored)
+/// using a temporary index so `.git/index`, `HEAD`, branches, and stash are untouched.
+fn snapshot_tree(root: &Path) -> Result<String> {
+    let tmp = TempIndex::new();
+    if git_cmd(root, &["rev-parse", "--verify", "-q", "HEAD"], None, &[]).is_ok() {
+        git_cmd(root, &["read-tree", "HEAD"], Some(&tmp.path), &[])?;
+    }
+    git_cmd(root, &["add", "-A"], Some(&tmp.path), &[])?;
+    let tree = git_cmd(root, &["write-tree"], Some(&tmp.path), &[])?;
+    Ok(tree.trim().to_owned())
+}
+
+fn load_checkpoints_under(root: &Path, prefix: &str) -> Result<Vec<StoredCheckpoint>> {
+    // `git for-each-ref` expects a ref prefix without a trailing slash.
+    let prefix = prefix.trim_end_matches('/');
+    // Use ASCII record/unit separators so multi-line commit bodies parse cleanly.
+    let fmt = "%(refname)%1f%(objectname)%1f%(tree)%1f%(contents)%1e";
+    let out = git_cmd(
+        root,
+        &["for-each-ref", &format!("--format={fmt}"), prefix],
+        None,
+        &[],
+    )?;
+    let mut list = Vec::new();
+    for rec in out.split('\x1e') {
+        let rec = rec.trim_start_matches('\n');
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.splitn(4, '\x1f');
+        let (Some(ref_name), Some(commit), Some(tree), Some(body)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let Ok(meta) = serde_json::from_str::<CheckpointMeta>(body.trim()) {
+            list.push(StoredCheckpoint {
+                ref_name: ref_name.to_owned(),
+                commit: commit.to_owned(),
+                tree: tree.to_owned(),
+                meta,
+            });
+        }
+    }
+    list.sort_by_key(|c| c.meta.seq);
+    Ok(list)
+}
+
+fn commit_and_store(
+    root: &Path,
+    tree: &str,
+    parent: Option<&str>,
+    meta: &CheckpointMeta,
+) -> Result<()> {
+    let msg = serde_json::to_string(meta)?;
+    let mut args = vec!["commit-tree", tree];
+    if let Some(p) = parent {
+        args.push("-p");
+        args.push(p);
+    }
+    args.push("-m");
+    args.push(&msg);
+    let env = [
+        ("GIT_AUTHOR_NAME", "Styrman"),
+        ("GIT_AUTHOR_EMAIL", "styrman@local"),
+        ("GIT_COMMITTER_NAME", "Styrman"),
+        ("GIT_COMMITTER_EMAIL", "styrman@local"),
+    ];
+    let commit = git_cmd(root, &args, None, &env)?.trim().to_owned();
+    let r = checkpoint_ref(&meta.session, meta.seq);
+    git_cmd(root, &["update-ref", &r, &commit], None, &[])?;
+    Ok(())
+}
+
+fn prune_session(root: &Path, session: &str) -> Result<()> {
+    let mut existing = load_checkpoints_under(root, &session_ref_prefix(session))?;
+    if existing.len() <= MAX_CHECKPOINTS_PER_SESSION {
+        return Ok(());
+    }
+    let drop_count = existing.len() - MAX_CHECKPOINTS_PER_SESSION;
+    for old in existing.drain(..drop_count) {
+        let _ = git_cmd(root, &["update-ref", "-d", &old.ref_name], None, &[]);
+    }
+    Ok(())
+}
+
+/// Record a checkpoint of `dir` before turn `seq` starts.
+pub fn create(
+    dir: &Path,
+    session: &SessionId,
+    seq: u64,
+    at_ms: TimestampMs,
+    label: &str,
+) -> Result<CreateOutcome> {
+    create_with_limits(
+        dir,
+        session,
+        seq,
+        at_ms,
+        label,
+        CheckpointKind::Turn,
+        false,
+        Limits::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_with_limits(
+    dir: &Path,
+    session: &SessionId,
+    seq: u64,
+    at_ms: TimestampMs,
+    label: &str,
+    kind: CheckpointKind,
+    force_even_if_unchanged: bool,
+    limits: Limits,
+) -> Result<CreateOutcome> {
+    let Some(root) = git_root(dir) else {
+        return Ok(CreateOutcome::NotAGitRepo);
+    };
+    let existing = load_checkpoints_under(&root, &session_ref_prefix(session.as_str()))?;
+    let prev = existing
+        .iter()
+        .rev()
+        .find(|c| c.meta.kind != CheckpointKind::TooBig);
+
+    if let Some(reason) = check_limits(&root, limits)? {
+        let meta = CheckpointMeta {
+            session: session.as_str().to_owned(),
+            seq,
+            at_ms,
+            label: label.to_owned(),
+            kind: CheckpointKind::TooBig,
+            too_big: Some(reason.clone()),
+        };
+        commit_and_store(&root, EMPTY_TREE, prev.map(|p| p.commit.as_str()), &meta)?;
+        prune_session(&root, session.as_str())?;
+        return Ok(CreateOutcome::TooBig { seq, reason });
+    }
+
+    let tree = snapshot_tree(&root)?;
+    if !force_even_if_unchanged && prev.is_some_and(|p| p.tree == tree) {
+        return Ok(CreateOutcome::Unchanged);
+    }
+
+    let meta = CheckpointMeta {
+        session: session.as_str().to_owned(),
+        seq,
+        at_ms,
+        label: label.to_owned(),
+        kind,
+        too_big: None,
+    };
+    commit_and_store(&root, &tree, prev.map(|p| p.commit.as_str()), &meta)?;
+    prune_session(&root, session.as_str())?;
+    Ok(CreateOutcome::Created { seq })
+}
+
+fn diff_name_only(root: &Path, a_tree: &str, b_tree: &str) -> Vec<String> {
+    if a_tree == b_tree {
+        return Vec::new();
+    }
+    git_cmd(
+        root,
+        &["diff-tree", "-r", "--name-only", "-z", a_tree, b_tree],
+        None,
+        &[],
+    )
+    .ok()
+    .map(|s| {
+        s.split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// List checkpoints for `session`, newest first, with files changed during each turn.
+pub fn list(dir: &Path, session: &SessionId) -> Result<Vec<CheckpointInfo>> {
+    let Some(root) = git_root(dir) else {
+        return Ok(Vec::new());
+    };
+    let stored = load_checkpoints_under(&root, &session_ref_prefix(session.as_str()))?;
+    if stored.is_empty() {
+        return Ok(Vec::new());
+    }
+    let current_tree = check_limits(&root, Limits::default())
+        .ok()
+        .flatten()
+        .is_none()
+        .then(|| snapshot_tree(&root).ok())
+        .flatten();
+
+    let mut out = Vec::with_capacity(stored.len());
+    for (i, cp) in stored.iter().enumerate() {
+        let files = if cp.meta.kind == CheckpointKind::TooBig {
+            Vec::new()
+        } else {
+            let next_tree = stored[i + 1..]
+                .iter()
+                .find(|c| c.meta.kind != CheckpointKind::TooBig)
+                .map(|c| c.tree.as_str())
+                .or(current_tree.as_deref());
+            match next_tree {
+                Some(nt) => diff_name_only(&root, &cp.tree, nt),
+                None => Vec::new(),
+            }
+        };
+        out.push(CheckpointInfo {
+            seq: cp.meta.seq,
+            at_ms: cp.meta.at_ms,
+            label: cp.meta.label.clone(),
+            before_revert: cp.meta.kind == CheckpointKind::BeforeRevert,
+            files,
+            too_big: cp.meta.too_big.clone(),
+        });
+    }
+    out.reverse();
+    Ok(out)
+}
+
+/// Preview reverting `dir` to `session`'s checkpoint `seq`: unified diff from
+/// current working state -> checkpoint tree, plus later turns and other sessions
+/// in the same repo that recorded checkpoints since.
+pub fn preview_revert(dir: &Path, session: &SessionId, seq: u64) -> Result<RevertPreview> {
+    let root = git_root(dir).context("This folder isn't a git repository.")?;
+    let all = load_checkpoints_under(&root, REF_PREFIX)?;
+    let target = all
+        .iter()
+        .find(|c| c.meta.session == session.as_str() && c.meta.seq == seq)
+        .context("checkpoint not found")?;
+    if let Some(reason) = &target.meta.too_big {
+        bail!("no checkpoint for this turn: {reason}");
+    }
+
+    if let Some(reason) = check_limits(&root, Limits::default())? {
+        bail!("cannot preview revert: {reason}");
+    }
+    let current_tree = snapshot_tree(&root)?;
+    let mut diff = git_cmd(
+        &root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "-U3",
+            &current_tree,
+            &target.tree,
+        ],
+        None,
+        &[],
+    )?;
+    let truncated = diff.len() > MAX_DIFF_BYTES;
+    if truncated {
+        let mut cut = MAX_DIFF_BYTES;
+        while !diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        diff.truncate(cut);
+    }
+
+    let later_turns: Vec<String> = all
+        .iter()
+        .filter(|c| {
+            c.meta.session == session.as_str()
+                && c.meta.seq > target.meta.seq
+                && c.meta.kind == CheckpointKind::Turn
+        })
+        .map(|c| {
+            if c.meta.label.is_empty() {
+                format!("turn #{}", c.meta.seq)
+            } else {
+                c.meta.label.clone()
+            }
+        })
+        .collect();
+
+    let mut seen_other = HashSet::new();
+    let mut other_sessions = Vec::new();
+    for c in &all {
+        if c.meta.session != session.as_str()
+            && c.meta.at_ms >= target.meta.at_ms
+            && seen_other.insert(c.meta.session.clone())
+        {
+            other_sessions.push(c.meta.session.clone());
+        }
+    }
+
+    Ok(RevertPreview {
+        session: session.clone(),
+        seq: target.meta.seq,
+        label: target.meta.label.clone(),
+        at_ms: target.meta.at_ms,
+        diff,
+        truncated,
+        later_turns,
+        other_sessions,
+    })
+}
+
+fn is_safe_rel_path(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    if matches!(first, Component::Normal(s) if s == ".git") {
+        return false;
+    }
+    std::iter::once(first)
+        .chain(comps)
+        .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Restore `dir` to `session`'s checkpoint `seq`.
+///
+/// Takes a "before revert" checkpoint first so the revert can itself be undone.
+/// Never touches ignored files, `.git`, the user's index, `HEAD`, or stash.
+pub fn revert(
+    dir: &Path,
+    session: &SessionId,
+    seq: u64,
+    now_ms: TimestampMs,
+) -> Result<RevertResult> {
+    let root = git_root(dir).context("This folder isn't a git repository.")?;
+    let session_cps = load_checkpoints_under(&root, &session_ref_prefix(session.as_str()))?;
+    let target = session_cps
+        .iter()
+        .find(|c| c.meta.seq == seq)
+        .cloned()
+        .context("checkpoint not found")?;
+    if let Some(reason) = &target.meta.too_big {
+        bail!("no checkpoint for this turn: {reason}");
+    }
+
+    // Save current state as a "before revert" checkpoint so this revert can be undone.
+    let next_seq = session_cps
+        .iter()
+        .map(|c| c.meta.seq)
+        .max()
+        .unwrap_or(seq)
+        .saturating_add(1);
+    let undo_seq = match create_with_limits(
+        &root,
+        session,
+        next_seq,
+        now_ms,
+        "Before revert",
+        CheckpointKind::BeforeRevert,
+        true,
+        Limits::default(),
+    )? {
+        CreateOutcome::Created { seq } => Some(seq),
+        CreateOutcome::TooBig { reason, .. } => {
+            bail!("cannot snapshot current state before revert: {reason}")
+        }
+        CreateOutcome::Unchanged | CreateOutcome::NotAGitRepo => None,
+    };
+
+    // Files currently present in the work tree (tracked + untracked-not-ignored).
+    // Ignored files are excluded by `--exclude-standard` and are never touched.
+    let current_raw = git_cmd(
+        &root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        None,
+        &[],
+    )?;
+    let target_raw = git_cmd(
+        &root,
+        &["ls-tree", "-r", "-z", "--name-only", &target.tree],
+        None,
+        &[],
+    )?;
+    let target_files: HashSet<&str> = target_raw.split('\0').filter(|p| !p.is_empty()).collect();
+
+    // Remove files that exist now (tracked or untracked-not-ignored) but not in the checkpoint.
+    for rel_str in current_raw.split('\0').filter(|p| !p.is_empty()) {
+        if target_files.contains(rel_str) {
+            continue;
+        }
+        let rel = Path::new(rel_str);
+        if !is_safe_rel_path(rel) {
+            continue;
+        }
+        let full = root.join(rel);
+        if full.exists() || full.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&full);
+            // Prune empty parent directories inside root.
+            let mut cur = full.parent();
+            while let Some(p) = cur {
+                if p == root {
+                    break;
+                }
+                if std::fs::remove_dir(p).is_err() {
+                    break;
+                }
+                cur = p.parent();
+            }
+        }
+    }
+
+    // Checkout all files from the checkpoint tree using a temporary index.
+    let tmp = TempIndex::new();
+    git_cmd(&root, &["read-tree", &target.tree], Some(&tmp.path), &[])?;
+    git_cmd(&root, &["checkout-index", "-a", "-f"], Some(&tmp.path), &[])?;
+
+    Ok(RevertResult {
+        reverted_to_seq: seq,
+        undo_seq,
+    })
+}
+
+impl Daemon {
+    pub fn checkpoints(&self, session: &SessionId) -> Result<Vec<CheckpointInfo>> {
+        let cwd = self
+            .summary(session)?
+            .filter(|s| s.shared)
+            .and_then(|s| s.cwd);
+        let Some(cwd) = cwd else {
+            return Ok(Vec::new());
+        };
+        list(&cwd, session)
+    }
+
+    pub fn preview_revert(&self, session: &SessionId, seq: u64) -> Result<RevertPreview> {
+        let cwd = self
+            .summary(session)?
+            .filter(|s| s.shared)
+            .and_then(|s| s.cwd)
+            .context("This session has no folder to look at.")?;
+        let mut preview = preview_revert(&cwd, session, seq)?;
+        if !preview.other_sessions.is_empty()
+            && let Ok(summaries) = self.summaries(true)
+        {
+            preview.other_sessions = preview
+                .other_sessions
+                .into_iter()
+                .map(|id| {
+                    if let Some(s) = summaries.iter().find(|s| s.id.as_str() == id) {
+                        let label = s
+                            .name
+                            .as_deref()
+                            .or(s.title.as_deref())
+                            .filter(|t| !t.trim().is_empty());
+                        match label {
+                            Some(t) => format!("{} ({t})", s.agent),
+                            None => format!("{} ({})", s.agent, &id[..id.len().min(8)]),
+                        }
+                    } else {
+                        id
+                    }
+                })
+                .collect();
+        }
+        Ok(preview)
+    }
+
+    /// Ensure neither `session` nor any other session in the same git work tree
+    /// is currently working, then revert `session`'s folder to before turn `seq`.
+    pub fn revert_turn(&self, session: &SessionId, seq: u64) -> Result<RevertResult> {
+        let summary = self
+            .summary(session)?
+            .filter(|s| s.shared)
+            .context("unknown shared session")?;
+        if summary.status == SessionStatus::Working {
+            bail!("Wait for this session to finish working before reverting.");
+        }
+        let cwd = summary
+            .cwd
+            .context("This session has no folder to look at.")?;
+        let target_root = git_root(&cwd).context("This folder isn't a git repository.")?;
+
+        for other in self.summaries(true)? {
+            if other.status != SessionStatus::Working {
+                continue;
+            }
+            let Some(other_cwd) = other.cwd.as_deref() else {
+                continue;
+            };
+            if other_cwd == cwd || git_root(other_cwd).as_deref() == Some(target_root.as_path()) {
+                let name = other
+                    .name
+                    .as_deref()
+                    .or(other.title.as_deref())
+                    .unwrap_or("another session");
+                bail!(
+                    "Wait for {} ({name}) in this folder to finish working before reverting.",
+                    other.agent
+                );
+            }
+        }
+
+        revert(&cwd, session, seq, now_ms())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let env = [
+            ("GIT_AUTHOR_NAME", "Test"),
+            ("GIT_AUTHOR_EMAIL", "test@local"),
+            ("GIT_COMMITTER_NAME", "Test"),
+            ("GIT_COMMITTER_EMAIL", "test@local"),
+        ];
+        git_cmd(p, &["init"], None, &env).unwrap();
+        std::fs::write(p.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(p.join("a.txt"), "v1\n").unwrap();
+        git_cmd(p, &["add", ".gitignore", "a.txt"], None, &env).unwrap();
+        git_cmd(p, &["commit", "-m", "initial"], None, &env).unwrap();
+        dir
+    }
+
+    #[test]
+    fn checkpoint_captures_tracked_and_untracked_without_touching_git_state() {
+        let dir = init_repo();
+        let p = dir.path();
+        std::fs::write(p.join("a.txt"), "v2-dirty\n").unwrap();
+        std::fs::write(p.join("untracked.txt"), "hello\n").unwrap();
+        std::fs::write(p.join("ignored.log"), "secret-ignored\n").unwrap();
+
+        let head_before = git_cmd(p, &["rev-parse", "HEAD"], None, &[]).unwrap();
+        let status_before = git_cmd(p, &["status", "--porcelain"], None, &[]).unwrap();
+        let stash_before = git_cmd(p, &["stash", "list"], None, &[]).unwrap();
+
+        let s = SessionId::from("sess-1");
+        assert_eq!(
+            create(p, &s, 10, 1_000, "first turn").unwrap(),
+            CreateOutcome::Created { seq: 10 }
+        );
+        // Duplicate tree is skipped.
+        assert_eq!(
+            create(p, &s, 11, 2_000, "second turn").unwrap(),
+            CreateOutcome::Unchanged
+        );
+
+        assert_eq!(
+            git_cmd(p, &["rev-parse", "HEAD"], None, &[]).unwrap(),
+            head_before
+        );
+        assert_eq!(
+            git_cmd(p, &["status", "--porcelain"], None, &[]).unwrap(),
+            status_before
+        );
+        assert_eq!(
+            git_cmd(p, &["stash", "list"], None, &[]).unwrap(),
+            stash_before
+        );
+
+        // Now modify files, create a new file, and modify ignored.log.
+        std::fs::write(p.join("a.txt"), "v3-agent\n").unwrap();
+        std::fs::write(p.join("created_by_agent.txt"), "new\n").unwrap();
+        std::fs::write(p.join("ignored.log"), "still-ignored\n").unwrap();
+
+        let list = list(p, &s).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].seq, 10);
+        assert!(list[0].files.contains(&"a.txt".to_owned()));
+        assert!(list[0].files.contains(&"created_by_agent.txt".to_owned()));
+        assert!(!list[0].files.contains(&"ignored.log".to_owned()));
+
+        // Revert restores content, removes created_by_agent.txt, keeps ignored.log untouched.
+        let res = revert(p, &s, 10, 3_000).unwrap();
+        assert_eq!(res.reverted_to_seq, 10);
+        let undo_seq = res.undo_seq.expect("before-revert checkpoint");
+        assert_eq!(
+            std::fs::read_to_string(p.join("a.txt")).unwrap(),
+            "v2-dirty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("untracked.txt")).unwrap(),
+            "hello\n"
+        );
+        assert!(!p.join("created_by_agent.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(p.join("ignored.log")).unwrap(),
+            "still-ignored\n",
+            "ignored files must never be touched"
+        );
+
+        // Undo the revert using the before-revert checkpoint!
+        revert(p, &s, undo_seq, 4_000).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(p.join("a.txt")).unwrap(),
+            "v3-agent\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("created_by_agent.txt")).unwrap(),
+            "new\n"
+        );
+    }
+
+    #[test]
+    fn preview_lists_later_turns_and_other_sessions() {
+        let dir = init_repo();
+        let p = dir.path();
+        let s1 = SessionId::from("sess-1");
+        let s2 = SessionId::from("sess-2");
+
+        create(p, &s1, 10, 1_000, "turn one").unwrap();
+        std::fs::write(p.join("a.txt"), "after turn one\n").unwrap();
+        create(p, &s1, 20, 2_000, "turn two").unwrap();
+        std::fs::write(p.join("b.txt"), "from other session\n").unwrap();
+        create(p, &s2, 5, 2_500, "other agent").unwrap();
+        std::fs::write(p.join("a.txt"), "after turn two\n").unwrap();
+
+        let prev = preview_revert(p, &s1, 10).unwrap();
+        assert_eq!(prev.seq, 10);
+        assert_eq!(prev.later_turns, vec!["turn two".to_owned()]);
+        assert_eq!(prev.other_sessions, vec!["sess-2".to_owned()]);
+        assert!(prev.diff.contains("-after turn two"));
+        assert!(prev.diff.contains("+v1"));
+    }
+
+    #[test]
+    fn size_and_file_count_caps_record_too_big_marker() {
+        let dir = init_repo();
+        let p = dir.path();
+        std::fs::write(p.join("big.bin"), vec![0u8; 256]).unwrap();
+        let s = SessionId::from("sess-big");
+
+        let outcome = create_with_limits(
+            p,
+            &s,
+            1,
+            1_000,
+            "big turn",
+            CheckpointKind::Turn,
+            false,
+            Limits {
+                max_file_bytes: 100,
+                max_files: 100,
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, CreateOutcome::TooBig { seq: 1, .. }));
+
+        let cps = list(p, &s).unwrap();
+        assert_eq!(cps.len(), 1);
+        assert!(
+            cps[0]
+                .too_big
+                .as_deref()
+                .is_some_and(|r| r.contains("big.bin"))
+        );
+        assert!(preview_revert(p, &s, 1).is_err());
+    }
+
+    #[test]
+    fn revert_turn_refuses_while_session_or_peer_in_same_folder_is_working() {
+        let dir = init_repo();
+        let p = dir.path();
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+
+        let make_session = |native: &str, working: bool| {
+            let mut u = styr_core::ipc::SessionUpdate::for_native(
+                styr_core::ids::NativeSessionRef::new(styr_core::ids::AgentKind::Claude, native),
+            );
+            u.cwd = Some(p.to_path_buf());
+            let mut events = vec![styr_core::event::EventKind::SharingChanged { shared: true }];
+            if working {
+                events.push(styr_core::event::EventKind::UserMessage {
+                    text: "working".into(),
+                    origin: styr_core::event::Origin::Terminal,
+                    prompt_id: None,
+                });
+            }
+            d.ingest(&u, styr_core::event::EventSource::Hook, events)
+                .unwrap()
+                .0
+        };
+
+        let s1 = make_session("s1", false);
+        create(p, &s1, 10, 1_000, "first").unwrap();
+        std::fs::write(p.join("a.txt"), "edited\n").unwrap();
+
+        // Another session working in the same folder blocks revert.
+        let _s2_working = make_session("s2", true);
+        let err = d.revert_turn(&s1, 10).unwrap_err();
+        assert!(
+            err.to_string().contains("finish working"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("a.txt")).unwrap(),
+            "edited\n"
+        );
+    }
+}

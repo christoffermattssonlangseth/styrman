@@ -178,6 +178,125 @@ pub fn authorize(mode: Mode, person: Option<&Person>, action: &Action<'_>) -> Re
     }
 }
 
+/// Workspace facts resolved from the target folder and the authenticated person.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WorkspaceAccess {
+    pub exists: bool,
+    pub member: bool,
+    pub approver: bool,
+}
+
+impl WorkspaceAccess {
+    pub(crate) fn for_person(
+        workspace: Option<&styr_core::ipc::WorkspaceInfo>,
+        person: &Person,
+    ) -> Self {
+        let membership = workspace.and_then(|w| w.people.iter().find(|p| p.id == person.id));
+        Self {
+            exists: workspace.is_some(),
+            member: membership.is_some(),
+            approver: membership.is_some_and(|p| p.approver) && person.role != Role::Viewer,
+        }
+    }
+}
+
+pub(crate) enum WorkspaceAction {
+    Start,
+    Steer,
+    Permission { allow_listed: bool },
+    Commit,
+}
+
+pub(crate) fn authorize_workspace(
+    person: &Person,
+    action: WorkspaceAction,
+    workspace: WorkspaceAccess,
+    own_session: bool,
+) -> Result<(), Denied> {
+    if person.role == Role::Owner {
+        return Ok(());
+    }
+    if person.role == Role::Viewer {
+        return Err(Denied::new("viewers have read-only access"));
+    }
+    match action {
+        WorkspaceAction::Start if workspace.member => Ok(()),
+        WorkspaceAction::Start => Err(Denied::new("starting work requires workspace membership")),
+        WorkspaceAction::Steer
+            if own_session
+                || (person.role == Role::Approver && (workspace.approver || !workspace.exists)) =>
+        {
+            Ok(())
+        }
+        WorkspaceAction::Steer => Err(Denied::new(
+            "steering requires owning the session or being its approver",
+        )),
+        WorkspaceAction::Permission { allow_listed }
+            if workspace.approver || (own_session && allow_listed) =>
+        {
+            Ok(())
+        }
+        WorkspaceAction::Commit if workspace.approver => Ok(()),
+        WorkspaceAction::Permission { .. } | WorkspaceAction::Commit => Err(Denied::new(
+            "this action requires a workspace approver or owner",
+        )),
+    }
+}
+
+/// Normalize argument separators while preserving whitespace inside quotes.
+pub(crate) fn normalize_prefix(prefix: &str) -> Option<String> {
+    let mut normalized = String::new();
+    let mut quote = None;
+    let mut space = false;
+    for ch in prefix.chars() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, ' ' | '\t') {
+            space = !normalized.is_empty();
+            continue;
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        }
+        if space {
+            normalized.push(' ');
+            space = false;
+        }
+        normalized.push(ch);
+    }
+    (quote.is_none() && !normalized.is_empty()).then_some(normalized)
+}
+
+/// A shell prefix covers a single command and ends at an argument boundary.
+/// Compound shell syntax requires a workspace approver.
+pub(crate) fn permission_allowed(prefixes: &[String], tool: &styr_core::event::ToolInfo) -> bool {
+    use styr_core::event::ToolKind;
+    if tool.kind != ToolKind::Execute {
+        return prefixes.iter().any(|prefix| prefix == &tool.name);
+    }
+    let Some(command) = ["command", "CommandLine", "Command"]
+        .into_iter()
+        .find_map(|key| tool.input.get(key).and_then(|value| value.as_str()))
+    else {
+        return false;
+    };
+    if command.contains([';', '|', '&', '<', '>', '$', '`', '\\', '(', ')', '#'])
+        || command.chars().any(|ch| ch.is_control() && ch != '\t')
+    {
+        return false;
+    }
+    let Some(command) = normalize_prefix(command) else {
+        return false;
+    };
+    prefixes.iter().any(|prefix| {
+        !prefix.is_empty()
+            && command
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +307,132 @@ mod tests {
             name: id.into(),
             role,
         }
+    }
+
+    #[test]
+    fn workspace_policy_scopes_start_steering_approval_and_commit() {
+        let member = person("member", Role::Member);
+        let approver = person("approver", Role::Approver);
+        let owner = person("owner", Role::Owner);
+        let viewer = person("viewer", Role::Viewer);
+        let no_workspace = WorkspaceAccess::default();
+        let nearby = WorkspaceAccess {
+            exists: true,
+            member: true,
+            approver: false,
+        };
+        let assigned = WorkspaceAccess {
+            approver: true,
+            ..nearby
+        };
+        let other = WorkspaceAccess {
+            exists: true,
+            ..no_workspace
+        };
+        let can = |person, action, workspace, own_session| {
+            authorize_workspace(person, action, workspace, own_session).is_ok()
+        };
+
+        assert!(can(&owner, WorkspaceAction::Start, no_workspace, false));
+        assert!(can(&member, WorkspaceAction::Start, nearby, false));
+        assert!(!can(&member, WorkspaceAction::Start, no_workspace, false));
+        assert!(!can(&approver, WorkspaceAction::Start, other, false));
+        assert!(!can(&viewer, WorkspaceAction::Start, assigned, false));
+        assert!(can(&member, WorkspaceAction::Steer, nearby, true));
+        assert!(!can(&member, WorkspaceAction::Steer, nearby, false));
+        assert!(!can(&approver, WorkspaceAction::Steer, other, false));
+        assert!(can(&approver, WorkspaceAction::Steer, assigned, false));
+        assert!(can(&approver, WorkspaceAction::Steer, no_workspace, false));
+
+        assert!(can(
+            &member,
+            WorkspaceAction::Permission { allow_listed: true },
+            nearby,
+            true
+        ));
+        assert!(!can(
+            &member,
+            WorkspaceAction::Permission { allow_listed: true },
+            nearby,
+            false
+        ));
+        assert!(!can(
+            &member,
+            WorkspaceAction::Permission {
+                allow_listed: false
+            },
+            nearby,
+            true
+        ));
+        assert!(!can(
+            &approver,
+            WorkspaceAction::Permission {
+                allow_listed: false
+            },
+            other,
+            false
+        ));
+        assert!(can(
+            &approver,
+            WorkspaceAction::Permission {
+                allow_listed: false
+            },
+            assigned,
+            false
+        ));
+        assert!(!can(
+            &approver,
+            WorkspaceAction::Permission {
+                allow_listed: false
+            },
+            no_workspace,
+            false
+        ));
+        assert!(can(
+            &owner,
+            WorkspaceAction::Permission {
+                allow_listed: false
+            },
+            no_workspace,
+            false
+        ));
+
+        assert!(can(&approver, WorkspaceAction::Commit, assigned, false));
+        assert!(!can(&approver, WorkspaceAction::Commit, other, true));
+        assert!(!can(&member, WorkspaceAction::Commit, nearby, true));
+        assert!(!can(&approver, WorkspaceAction::Commit, no_workspace, true));
+        assert!(can(&owner, WorkspaceAction::Commit, no_workspace, false));
+    }
+
+    #[test]
+    fn allow_list_matches_normalized_shell_prefixes_and_tool_names() {
+        use styr_core::event::{ToolInfo, ToolKind};
+        let prefixes = [normalize_prefix("  git   status  ").unwrap(), "Read".into()];
+        let mut tool = ToolInfo {
+            name: "Bash".into(),
+            kind: ToolKind::Execute,
+            title: "Run".into(),
+            input: serde_json::Value::Null,
+            locations: vec![],
+        };
+        for (command, allowed) in [
+            ("  git   status --short  ", true),
+            ("git status", true),
+            ("git status -- \"a b\"", true),
+            ("git status -- \"a b", false),
+            ("git status-extra", false),
+            ("git diff", false),
+            ("git status && git diff", false),
+            ("git status\ngit diff", false),
+        ] {
+            tool.input = serde_json::json!({"command": command});
+            assert_eq!(permission_allowed(&prefixes, &tool), allowed, "{command}");
+        }
+        tool.kind = ToolKind::Read;
+        tool.name = "Read".into();
+        assert!(permission_allowed(&prefixes, &tool));
+        tool.name = "ReadOther".into();
+        assert!(!permission_allowed(&prefixes, &tool));
     }
 
     #[test]

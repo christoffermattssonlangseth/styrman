@@ -605,7 +605,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 fn authed(
     st: &AppState,
     headers: &HeaderMap,
-    need: Need,
+    need: Need<'_>,
     session: Option<&SessionId>,
 ) -> Result<(String, Option<Person>), Response> {
     if st.daemon.auth_throttle.blocked() {
@@ -890,7 +890,7 @@ async fn permission_answer(
 ) -> Response {
     let session = SessionId::from(session.as_str());
     let request = RequestId::from(request.as_str());
-    let (device, person) = match authed(&st, &headers, Need::Approve, Some(&session)) {
+    let (device, person) = match authed(&st, &headers, Need::Permission(&request), Some(&session)) {
         Ok(auth) => auth,
         Err(r) => return r,
     };
@@ -1685,6 +1685,65 @@ impl Connection {
                 });
                 Ok(())
             }
+            ClientMsg::GetCheckpoints { session } => {
+                let daemon = self.daemon.clone();
+                self.spawn_job(move || {
+                    vec![match daemon.checkpoints(&session) {
+                        Ok(checkpoints) => ServerMsg::Checkpoints {
+                            session,
+                            checkpoints,
+                        },
+                        Err(e) => ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    }]
+                });
+                Ok(())
+            }
+            ClientMsg::PreviewRevert { session, seq } => {
+                let daemon = self.daemon.clone();
+                self.spawn_job(move || {
+                    vec![match daemon.preview_revert(&session, seq) {
+                        Ok(preview) => ServerMsg::RevertPreview(preview),
+                        Err(e) => ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    }]
+                });
+                Ok(())
+            }
+            ClientMsg::RevertTurn { session, seq } => {
+                let daemon = self.daemon.clone();
+                self.spawn_job(move || match daemon.revert_turn(&session, seq) {
+                    Ok(res) => {
+                        let mut msgs = vec![ServerMsg::Reverted {
+                            session: session.clone(),
+                            seq: res.reverted_to_seq,
+                            undo_seq: res.undo_seq,
+                        }];
+                        if let Ok(checkpoints) = daemon.checkpoints(&session) {
+                            msgs.push(ServerMsg::Checkpoints {
+                                session: session.clone(),
+                                checkpoints,
+                            });
+                        }
+                        if let Ok(Some(cwd)) =
+                            daemon.summary(&session).map(|s| s.and_then(|s| s.cwd))
+                            && let Ok(c) = crate::changes::read(&cwd)
+                        {
+                            msgs.push(changes_msg(session, c));
+                        }
+                        msgs
+                    }
+                    Err(e) => vec![ServerMsg::Error {
+                        message: format!("{e:#}"),
+                        id: None,
+                    }],
+                });
+                Ok(())
+            }
             ClientMsg::GetModels { session } => {
                 let Some(agent) = self
                     .daemon
@@ -1861,18 +1920,20 @@ fn changes_msg(session: SessionId, c: crate::changes::Changes) -> ServerMsg {
 /// What a phone message asks of the policy: read, start work, steer a session
 /// (message it), answer its question, or approve on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Need {
+pub(crate) enum Need<'a> {
     Read,
     Start,
+    TaskEdit,
     Prompt,
     Answer,
     Approve,
+    Permission(&'a RequestId),
     Commit,
 }
 
 /// The policy need of a message, the session whose owner it concerns, and the
 /// folder work would start in.
-fn need(msg: &ClientMsg) -> (Need, Option<&SessionId>, &str) {
+fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
     use styr_core::Command as C;
     match msg {
         ClientMsg::ListSessions
@@ -1889,6 +1950,8 @@ fn need(msg: &ClientMsg) -> (Need, Option<&SessionId>, &str) {
         ClientMsg::Subscribe { session, .. }
         | ClientMsg::Unsubscribe { session }
         | ClientMsg::GetChanges { session }
+        | ClientMsg::GetCheckpoints { session }
+        | ClientMsg::PreviewRevert { session, .. }
         | ClientMsg::GetModels { session }
         | ClientMsg::WatchScreen { session } => (Need::Read, Some(session), ""),
         ClientMsg::StartSession { cwd, .. } => (Need::Start, None, cwd),
@@ -1896,7 +1959,7 @@ fn need(msg: &ClientMsg) -> (Need, Option<&SessionId>, &str) {
         ClientMsg::AddTask { folder, .. } => (Need::Start, None, folder),
         ClientMsg::UpdateTask { .. }
         | ClientMsg::CancelTask { .. }
-        | ClientMsg::RequeueTask { .. } => (Need::Start, None, ""),
+        | ClientMsg::RequeueTask { .. } => (Need::TaskEdit, None, ""),
         // Rules and ideas reach every agent in a folder, and the pause stops everyone's pipeline.
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }
@@ -1907,9 +1970,11 @@ fn need(msg: &ClientMsg) -> (Need, Option<&SessionId>, &str) {
         | ClientMsg::ReopenSession { session }
         | ClientMsg::TerminalInput { session, .. }
         | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
-        ClientMsg::Commit { session, .. } => (Need::Commit, Some(session), ""),
+        ClientMsg::Commit { session, .. } | ClientMsg::RevertTurn { session, .. } => {
+            (Need::Commit, Some(session), "")
+        }
         ClientMsg::Command { session, command } => match command {
-            C::ResolvePermission { .. } => (Need::Approve, Some(session), ""),
+            C::ResolvePermission { request, .. } => (Need::Permission(request), Some(session), ""),
             C::PressKeys { .. } => (Need::Answer, Some(session), ""),
             _ => (Need::Prompt, Some(session), ""),
         },
@@ -1926,12 +1991,15 @@ fn denial_message(denied: &Denied) -> ServerMsg {
 fn audit_denial(
     daemon: &Daemon,
     device: &str,
-    need: Need,
+    need: Need<'_>,
     session: Option<&SessionId>,
     denied: &Denied,
 ) {
-    let mut entry =
-        AuditEntry::new(AuditKind::Denied, format!("{need:?}: {denied}")).device(device);
+    let detail = match need {
+        Need::Permission(_) => format!("Approve: {denied}"),
+        _ => format!("{need:?}: {denied}"),
+    };
+    let mut entry = AuditEntry::new(AuditKind::Denied, detail).device(device);
     if let Some(person) = &denied.person_id {
         entry = entry.person(person.as_str());
     }
@@ -2017,6 +2085,11 @@ fn audit_entry(daemon: &Daemon, msg: &ClientMsg) -> Option<AuditEntry> {
             };
             (AuditKind::Commit, d, Some(session))
         }
+        ClientMsg::RevertTurn { session, seq } => (
+            AuditKind::Commit,
+            format!("revert to before turn {seq}"),
+            Some(session),
+        ),
         ClientMsg::Command { session, command } => match command {
             C::SendPrompt { text, .. } => (AuditKind::Prompt, text.clone(), Some(session)),
             C::ResolvePermission { request, option } => {

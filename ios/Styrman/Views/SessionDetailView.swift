@@ -417,6 +417,7 @@ struct SessionDetailView: View {
                         case .work(let id, let items):
                             WorkLine(items: items, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
                                      duration: TextRow.turnDuration(for: id, in: textRows),
+                                     turnSeq: TextRow.turnSeq(for: id, in: textRows),
                                      running: summary?.status == .working && id == lastWork).id(id)
                         }
                     }

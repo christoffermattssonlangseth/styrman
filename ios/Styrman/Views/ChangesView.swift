@@ -55,48 +55,104 @@ struct ChangesSheet: View {
     let cwd: String?
     @State private var comments: [ReviewComment] = []
     @State private var showCommit = false
+    @State private var revertTarget: CheckpointInfo?
+
+    private var checkpoints: [CheckpointInfo] {
+        guard connection.checkpointsSupported else { return [] }
+        return connection.checkpoints[sessionId] ?? []
+    }
 
     var body: some View {
         NavigationStack {
             Group {
                 if let c = connection.changes[sessionId] {
-                    if c.files.isEmpty {
+                    if c.files.isEmpty && checkpoints.isEmpty && connection.lastRevertUndo[sessionId]?.undoSeq == nil {
                         ContentUnavailableView("No changes", systemImage: "checkmark.circle",
                                                description: Text(connection.commitResult[sessionId] ?? "Nothing uncommitted in this folder."))
                     } else {
                         List {
-                            Section {
-                                ForEach(c.files, id: \.path) { f in
-                                    NavigationLink {
-                                        FileReviewView(file: f, comments: $comments)
-                                    } label: {
-                                        HStack {
-                                            Image(systemName: f.isNew ? "doc.badge.plus" : f.isDeleted ? "trash" : "doc.text")
-                                                .foregroundStyle(.secondary)
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text((f.path as NSString).lastPathComponent).font(.body.weight(.medium))
-                                                let dir = (f.path as NSString).deletingLastPathComponent
-                                                if !dir.isEmpty { Text(dir).font(.caption).foregroundStyle(.secondary) }
+                            if let undoSeq = connection.lastRevertUndo[sessionId]?.undoSeq, connection.checkpointsSupported {
+                                Section {
+                                    HStack {
+                                        Label("Folder reverted", systemImage: "arrow.uturn.backward.circle")
+                                            .font(.subheadline)
+                                        Spacer()
+                                        Button("Undo revert") {
+                                            connection.revertTurn(sessionId, seq: undoSeq)
+                                        }
+                                        .font(.subheadline.weight(.semibold))
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+                            }
+                            if !c.files.isEmpty {
+                                Section {
+                                    ForEach(c.files, id: \.path) { f in
+                                        NavigationLink {
+                                            FileReviewView(file: f, comments: $comments)
+                                        } label: {
+                                            HStack {
+                                                Image(systemName: f.isNew ? "doc.badge.plus" : f.isDeleted ? "trash" : "doc.text")
+                                                    .foregroundStyle(.secondary)
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text((f.path as NSString).lastPathComponent).font(.body.weight(.medium))
+                                                    let dir = (f.path as NSString).deletingLastPathComponent
+                                                    if !dir.isEmpty { Text(dir).font(.caption).foregroundStyle(.secondary) }
+                                                }
+                                                Spacer()
+                                                let n = comments.filter { $0.path == f.path }.count
+                                                if n > 0 {
+                                                    Label("\(n)", systemImage: "text.bubble").font(.caption).foregroundStyle(Theme.color(for: agent))
+                                                }
+                                                DiffCounts(diffs: [f])
                                             }
-                                            Spacer()
-                                            let n = comments.filter { $0.path == f.path }.count
-                                            if n > 0 {
-                                                Label("\(n)", systemImage: "text.bubble").font(.caption).foregroundStyle(Theme.color(for: agent))
+                                        }
+                                    }
+                                } header: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        if let done = connection.commitResult[sessionId] {
+                                            Label(done, systemImage: "checkmark.circle").textCase(nil)
+                                        }
+                                        Text("\(c.files.count) changed file\(c.files.count == 1 ? "" : "s")" + (c.branch.map { " on \($0)" } ?? ""))
+                                    }
+                                } footer: {
+                                    if c.truncated { Text("Long diff: only the first part is shown.") }
+                                    else { Text("Tap a line in a file to comment on it. Comments go to the agent together.") }
+                                }
+                            }
+                            if !checkpoints.isEmpty {
+                                Section("Recent turns") {
+                                    ForEach(checkpoints.prefix(12)) { cp in
+                                        HStack(spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(cp.label.isEmpty ? "Turn #\(cp.seq)" : cp.label)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .lineLimit(1)
+                                                if let reason = cp.tooBig {
+                                                    Text("No undo: \(reason)")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                } else {
+                                                    let count = cp.files.count
+                                                    Text("\(count) \(count == 1 ? "file" : "files") changed · \(Date(timeIntervalSince1970: Double(cp.atMs) / 1000), format: .relative(presentation: .named))")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
                                             }
-                                            DiffCounts(diffs: [f])
+                                            Spacer(minLength: 8)
+                                            if cp.tooBig == nil {
+                                                Button("Revert") {
+                                                    revertTarget = cp
+                                                }
+                                                .font(.caption.weight(.semibold))
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                            }
                                         }
                                     }
                                 }
-                            } header: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    if let done = connection.commitResult[sessionId] {
-                                        Label(done, systemImage: "checkmark.circle").textCase(nil)
-                                    }
-                                    Text("\(c.files.count) changed file\(c.files.count == 1 ? "" : "s")" + (c.branch.map { " on \($0)" } ?? ""))
-                                }
-                            } footer: {
-                                if c.truncated { Text("Long diff: only the first part is shown.") }
-                                else { Text("Tap a line in a file to comment on it. Comments go to the agent together.") }
                             }
                         }
                     }
@@ -109,7 +165,10 @@ struct ChangesSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
-                    Button { connection.getChanges(sessionId) } label: { Image(systemName: "arrow.clockwise") }
+                    Button {
+                        connection.getChanges(sessionId)
+                        connection.getCheckpoints(sessionId)
+                    } label: { Image(systemName: "arrow.clockwise") }
                         .accessibilityLabel("Refresh")
                 }
             }
@@ -120,9 +179,15 @@ struct ChangesSheet: View {
                 }
                 .presentationDetents([.medium])
             }
+            .sheet(item: $revertTarget) { cp in
+                RevertPreviewSheet(sessionId: sessionId, agent: agent, seq: cp.seq, title: cp.label)
+            }
         }
         .tint(Theme.color(for: agent))
-        .onAppear { connection.getChanges(sessionId) }
+        .onAppear {
+            connection.getChanges(sessionId)
+            connection.getCheckpoints(sessionId)
+        }
     }
 
     /// Send the comments if there are any; otherwise commit (or push what's committed).

@@ -139,6 +139,23 @@ styr net [restart]            # how the phone reaches this Mac; restart Tailscal
 
 Sessions that are never shared stay invisible: only their start and end are recorded (for `styr status --all`). If an agent's process dies without saying goodbye (closed window, crash), its session is marked done within 30 s.
 
+## Team mode
+
+Personal mode, the default, is one person and their phones. Team mode is for a Mac or server that colleagues share: every phone action is checked against the person the phone belongs to.
+
+```sh
+styr people add "Ada" --role owner          # roles: owner, approver, member, viewer
+styr pair --person Ada                      # pair a phone and link it to Ada
+styr people link <device> Ada               # or link a phone paired earlier (see styr devices)
+styr team on                                # needs at least one owner
+```
+
+- **Roles.** Viewers read. Members start agents and talk to their own sessions. Approvers also answer other people's approvals and commit. Owners do everything, including admin.
+- **Workspaces.** A workspace is a folder with its own members and approvers (`styr workspace add ~/lab/pictor --name pictor`, `styr workspace person pictor Ada --approver`). Members can start agents only in workspaces they belong to; commits need a workspace approver.
+- **Allowed commands.** `styr workspace allow pictor "pytest"` lets the person who started a session approve that command (and tools by exact name) themselves. Everything else, including chained commands like `a && b`, goes to the workspace's approvers, or to owners when it has none.
+- **Audit log.** Prompts, answers, approvals, commits, reverts, session starts and refusals, by person and session, kept 180 days: `styr audit`.
+- Phones are disconnected and checked again whenever people, roles, workspaces or the mode change. A phone not linked to anyone is refused.
+
 ## Usage monitoring
 
 Open **Usage** from the mobile session list to see the available quota windows, reset times, and activity estimates. Run a KarvMac build with local quota export on the same Mac as `styrd`, then sync Karv once. Styrman reads the export and sends the quota figures over its paired connection. Provider credentials stay with Karv.

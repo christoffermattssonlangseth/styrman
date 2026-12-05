@@ -132,6 +132,16 @@ enum TextRow: Identifiable {
         return turnDuration(at: index, in: rows)
     }
 
+    static func turnSeq(for workId: String, in rows: [TextRow]) -> UInt64? {
+        guard let index = rows.firstIndex(where: {
+            if case .work(let id, _) = $0 { return id == workId }
+            return false
+        }), index > 0 else { return nil }
+        guard case .item(.user(let uid, _, _, _)) = rows[index - 1] else { return nil }
+        let digits = uid.hasPrefix("e") ? String(uid.dropFirst()) : uid
+        return UInt64(digits)
+    }
+
     static func timestamp(of item: TimelineItem) -> Date? {
         switch item {
         case .assistant(_, _, let at), .user(_, _, _, let at), .divider(_, _, let at),
@@ -151,6 +161,7 @@ struct WorkLine: View {
     var sessionId: String? = nil
     var agent: AgentKind? = nil
     var duration: TimeInterval? = nil
+    var turnSeq: UInt64? = nil
     var running = false
     @State private var open = false
 
@@ -209,7 +220,8 @@ struct WorkLine: View {
                     cwd: cwd,
                     sessionId: sessionId,
                     agent: agent,
-                    duration: duration
+                    duration: duration,
+                    turnSeq: turnSeq
                 )
             }
         }
@@ -303,16 +315,24 @@ struct WorkLine: View {
 /// The folded work of one turn: in-between remarks as calm secondary text and tool
 /// calls as expandable step entries, in the exact order they happened.
 private struct WorkSheet: View {
+    @Environment(DaemonConnection.self) private var connection
     let items: [TimelineItem]
     let cwd: String?
     let sessionId: String?
     let agent: AgentKind?
     let duration: TimeInterval?
+    let turnSeq: UInt64?
     @Environment(\.dismiss) private var dismiss
     @State private var showChanges = false
+    @State private var revertTarget: CheckpointInfo?
 
     private var canReviewChanges: Bool {
         sessionId != nil && agent != nil && WorkLine.hasFileEdits(items)
+    }
+
+    private var turnCheckpoint: CheckpointInfo? {
+        guard connection.checkpointsSupported, let sessionId, let turnSeq else { return nil }
+        return connection.checkpoints[sessionId]?.first { $0.seq == turnSeq }
     }
 
     var body: some View {
@@ -320,31 +340,58 @@ private struct WorkSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if canReviewChanges, let agent {
-                        Button {
-                            showChanges = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "doc.text.magnifyingglass")
-                                    .foregroundStyle(Theme.color(for: agent))
-                                Text("Review changes")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Theme.textPrimary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                        HStack(spacing: 10) {
+                            Button {
+                                showChanges = true
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                        .foregroundStyle(Theme.color(for: agent))
+                                    Text("Review changes")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(Theme.hairline, lineWidth: 1)
+                                )
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(Theme.hairline, lineWidth: 1)
-                            )
+                            .buttonStyle(.plain)
+
+                            if let cp = turnCheckpoint, cp.tooBig == nil {
+                                Button {
+                                    revertTarget = cp
+                                } label: {
+                                    Label("Revert this turn", systemImage: "arrow.uturn.backward")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 12)
+                                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(Theme.hairline, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, 16)
+                        .padding(.bottom, turnCheckpoint?.tooBig == nil ? 16 : 6)
+
+                        if let reason = turnCheckpoint?.tooBig {
+                            Text("Undo unavailable for this turn: \(reason)")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.bottom, 14)
+                        }
                     }
 
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
@@ -373,6 +420,16 @@ private struct WorkSheet: View {
             .sheet(isPresented: $showChanges) {
                 if let sessionId, let agent {
                     ChangesSheet(sessionId: sessionId, agent: agent, cwd: cwd)
+                }
+            }
+            .sheet(item: $revertTarget) { cp in
+                if let sessionId, let agent {
+                    RevertPreviewSheet(sessionId: sessionId, agent: agent, seq: cp.seq, title: cp.label)
+                }
+            }
+            .onAppear {
+                if let sessionId, connection.checkpointsSupported {
+                    connection.getCheckpoints(sessionId)
                 }
             }
         }

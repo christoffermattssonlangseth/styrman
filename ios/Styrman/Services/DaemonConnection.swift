@@ -67,6 +67,15 @@ final class DaemonConnection {
     /// "While you were away" digest from this Mac.
     private(set) var digest: Digest?
     private(set) var digestSupported = true
+    /// Per-turn git checkpoints per session (newest first).
+    private(set) var checkpoints: [String: [CheckpointInfo]] = [:]
+    private(set) var checkpointsSupported = true
+    /// Latest revert preview per session.
+    private(set) var revertPreview: [String: RevertPreviewInfo] = [:]
+    /// Sessions currently reverting.
+    private(set) var reverting: Set<String> = []
+    /// Last revert per session (so the UI can offer "Undo revert").
+    var lastRevertUndo: [String: (revertedTo: UInt64, undoSeq: UInt64?)] = [:]
     /// Digest requested before the connection finished reconnecting (sent on `.hello`).
     @ObservationIgnored private var pendingDigestSinceMs: Int64?
     private(set) var usage: [UsageProvider]?
@@ -427,6 +436,7 @@ final class DaemonConnection {
             briefsSupported = true
             send(.getBriefs)
             digestSupported = true
+            checkpointsSupported = true
             if let sinceMs = pendingDigestSinceMs {
                 pendingDigestSinceMs = nil
                 send(.getDigest(sinceMs: sinceMs))
@@ -548,6 +558,14 @@ final class DaemonConnection {
             tasks = list
             pipelinePaused = paused
             tasksLoaded = true
+        case .checkpoints(let sid, let list):
+            checkpoints[sid] = list
+        case .revertPreview(let preview):
+            revertPreview[preview.session] = preview
+        case .reverted(let sid, let seq, let undoSeq):
+            reverting.remove(sid)
+            lastRevertUndo[sid] = (seq, undoSeq)
+            revertPreview[sid] = nil
         case .screen(let sid, let text, let cols):
             screens[sid] = (text, cols)
         case .terminalFrame(let sid, let data, let full, _, _):
@@ -575,11 +593,21 @@ final class DaemonConnection {
                 digestSupported = false
                 break
             }
+            if message.contains("unknown variant `get_checkpoints`")
+                || message.contains("unknown variant `preview_revert`")
+                || message.contains("unknown variant `revert_turn`") {
+                checkpointsSupported = false
+                reverting.removeAll()
+                break
+            }
             // A refused message says so on its own bubble, with Retry.
             if let id, timelines.values.contains(where: { $0.markFailed(id: id, message) }) { break }
             lastError = message
             // Only a commit's own failure stops its spinner.
-            if !message.hasPrefix("unknown session") { committing.removeAll() }
+            if !message.hasPrefix("unknown session") {
+                committing.removeAll()
+                reverting.removeAll()
+            }
         case .unknown:
             break
         }
@@ -887,6 +915,26 @@ final class DaemonConnection {
         guard state == .connected else { return }
         changes[session] = nil
         send(.getChanges(session: session))
+    }
+
+    func getCheckpoints(_ session: String) {
+        guard state == .connected, checkpointsSupported else { return }
+        send(.getCheckpoints(session: session))
+    }
+
+    func previewRevert(_ session: String, seq: UInt64) {
+        guard state == .connected, checkpointsSupported else { return }
+        revertPreview[session] = nil
+        send(.previewRevert(session: session, seq: seq))
+    }
+
+    func revertTurn(_ session: String, seq: UInt64) {
+        guard state == .connected, checkpointsSupported else {
+            lastError = "Not connected to your Mac."
+            return
+        }
+        reverting.insert(session)
+        send(.revertTurn(session: session, seq: seq))
     }
 
     /// Commit everything in the session's folder (skipped if `message` is empty), then

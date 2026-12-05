@@ -553,7 +553,12 @@ impl Daemon {
             if !include_connected && self.is_device_live(&d.id) {
                 continue;
             }
-            if !wants(&d, n.category) || self.check(&d.id, crate::api::Need::Read, None).is_err() {
+            if !wants(&d, n.category)
+                || !self.can_receive_notification(&d.id, n.session.as_ref(), n.request.as_deref()).unwrap_or_else(|error| {
+                    tracing::warn!(%error, device = %d.id, "could not resolve notification recipients");
+                    false
+                })
+            {
                 continue;
             }
             let env = d.push_env.clone().unwrap_or_else(|| "sandbox".into());

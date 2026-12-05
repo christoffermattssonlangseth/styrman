@@ -122,21 +122,7 @@ impl Daemon {
         let Some(s) = self.summary(session)?.filter(|s| s.shared) else {
             return Ok(None);
         };
-        let from = s.last_seq.saturating_sub(400);
-        let found = self
-            .events(session, from, 1000)?
-            .into_iter()
-            .rev()
-            .find_map(|e| match e.kind {
-                EventKind::PermissionRequested {
-                    request: r,
-                    tool,
-                    options,
-                    ..
-                } if &r == request => Some((tool, options)),
-                _ => None,
-            });
-        let Some((tool, options)) = found else {
+        let Some((tool, options)) = self.permission_record(session, request)? else {
             return Ok(None);
         };
         let text = match (

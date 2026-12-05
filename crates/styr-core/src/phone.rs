@@ -248,6 +248,20 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         goal: bool,
     },
+    /// List per-turn git checkpoints recorded for `session`.
+    GetCheckpoints {
+        session: SessionId,
+    },
+    /// Preview the diff and side effects of reverting `session`'s folder to before turn `seq`.
+    PreviewRevert {
+        session: SessionId,
+        seq: u64,
+    },
+    /// Restore `session`'s folder to the checkpoint taken before turn `seq`.
+    RevertTurn {
+        session: SessionId,
+        seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +494,52 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<WorkStatus>,
     },
+    /// Per-turn git checkpoints for `session`, newest first.
+    Checkpoints {
+        session: SessionId,
+        checkpoints: Vec<CheckpointInfo>,
+    },
+    /// Diff and honesty warnings for reverting to `seq`.
+    RevertPreview(RevertPreview),
+    /// Confirmed revert to `seq`, plus `undo_seq` (the "before revert" checkpoint) to undo it.
+    Reverted {
+        session: SessionId,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo_seq: Option<u64>,
+    },
+}
+
+/// One per-turn working-tree checkpoint stored under `refs/styrman/checkpoints/<session>/<seq>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointInfo {
+    pub seq: u64,
+    pub at_ms: crate::event::TimestampMs,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_revert: bool,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub too_big: Option<String>,
+}
+
+/// Preview of reverting a folder to a turn checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertPreview {
+    pub session: SessionId,
+    pub seq: u64,
+    pub label: String,
+    pub at_ms: crate::event::TimestampMs,
+    pub diff: String,
+    #[serde(default)]
+    pub truncated: bool,
+    /// Later turns of this session that will also be undone.
+    #[serde(default)]
+    pub later_turns: Vec<String>,
+    /// Other sessions in the same repo that recorded checkpoints since this turn.
+    #[serde(default)]
+    pub other_sessions: Vec<String>,
 }
 
 /// What an agent's status line says while it works, as its terminal shows it:

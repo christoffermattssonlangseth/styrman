@@ -235,6 +235,11 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<PeopleCmd>,
     },
+    /// List or manage team workspaces.
+    Workspace {
+        #[command(subcommand)]
+        action: Option<WorkspaceCmd>,
+    },
     /// Show or switch team mode (`styr team`, `styr team on`, `styr team off`).
     Team {
         #[command(subcommand)]
@@ -380,6 +385,94 @@ enum PeopleCmd {
     Remove { person: String },
     /// Link a paired device (id prefix/suffix from `styr devices`) to a person.
     Link { device: String, person: String },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCmd {
+    /// Add a workspace folder.
+    Add {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a workspace.
+    Remove { workspace: String },
+    /// Add, change, or remove a workspace member.
+    Person {
+        workspace: String,
+        person: String,
+        #[arg(long, conflicts_with = "remove")]
+        approver: bool,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Add a command prefix or tool name.
+    Allow { workspace: String, prefix: String },
+    /// Remove a command prefix or tool name.
+    Disallow { workspace: String, prefix: String },
+}
+
+fn workspace(action: Option<WorkspaceCmd>) -> Result<()> {
+    let request = match action {
+        None => {
+            let Response::Workspaces { workspaces } = call(Request::ListWorkspaces)? else {
+                bail!("unexpected response");
+            };
+            if workspaces.is_empty() {
+                println!("no workspaces yet");
+            }
+            for workspace in workspaces {
+                println!(
+                    "{}  {}  ({})",
+                    workspace.name,
+                    workspace.path.display(),
+                    workspace.id
+                );
+                for person in workspace.people {
+                    let membership = if person.approver {
+                        "workspace approver"
+                    } else {
+                        "workspace member"
+                    };
+                    println!("  {} ({}, {membership})", person.name, person.role);
+                }
+                for prefix in workspace.allow {
+                    println!("  allow {prefix}");
+                }
+            }
+            return Ok(());
+        }
+        Some(WorkspaceCmd::Add { path, name }) => Request::AddWorkspace {
+            path: std::path::absolute(path)?,
+            name,
+        },
+        Some(WorkspaceCmd::Remove { workspace }) => Request::RemoveWorkspace { workspace },
+        Some(WorkspaceCmd::Person {
+            workspace,
+            person,
+            approver,
+            remove,
+        }) => Request::SetWorkspacePerson {
+            workspace,
+            person,
+            approver,
+            remove,
+        },
+        Some(WorkspaceCmd::Allow { workspace, prefix }) => Request::SetWorkspaceAllow {
+            workspace,
+            prefix,
+            remove: false,
+        },
+        Some(WorkspaceCmd::Disallow { workspace, prefix }) => Request::SetWorkspaceAllow {
+            workspace,
+            prefix,
+            remove: true,
+        },
+    };
+    if call(request)? != Response::Ok {
+        bail!("unexpected response");
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -920,6 +1013,7 @@ fn main() -> Result<()> {
             call(Request::RevokeDevice { id: d.id.clone() })?;
             println!("revoked {} ({})", d.name, d.id);
         }
+        Cmd::Workspace { action } => workspace(action)?,
         Cmd::People { action: None } => {
             let Response::People { people } = call(Request::ListPeople)? else {
                 bail!("unexpected response");

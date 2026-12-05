@@ -14,7 +14,7 @@ use std::time::Duration;
 use styr_core::StatusTracker;
 use styr_core::adapter::{AgentAdapter, HookDecision, RawHook, SessionView, WaitFor};
 use styr_core::event::{Event, EventKind, EventSource, PermissionOutcome, Resolver, now_ms};
-use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
+use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{Request, Response, SessionSummary, SessionUpdate};
 use tokio::sync::broadcast;
 
@@ -702,6 +702,7 @@ impl Daemon {
         let old_status = tracker.status();
         let mut shared = rec.shared;
         let mut title: Option<String> = None;
+        let mut checkpoint_turn: Option<(u64, String)> = None;
         let mut discarded = Vec::new();
         let reopening = inner.reopening.contains(&rec.id);
         for kind in events {
@@ -740,8 +741,15 @@ impl Daemon {
                 shared = s;
             }
             if shared || always_persisted(&kind) {
+                let user_label = match &kind {
+                    EventKind::UserMessage { text, .. } => Some(first_line_title(text)),
+                    _ => None,
+                };
                 let ev = inner.store.append(&rec.id, source, kind, now)?;
                 seqs.push(ev.seq);
+                if shared && let Some(label) = user_label {
+                    checkpoint_turn = Some((ev.seq, label));
+                }
                 if let Some(prompt) =
                     pipeline::on_event(&mut inner.store, &rec.id, Some(ev.seq), &ev.kind)?
                 {
@@ -756,7 +764,23 @@ impl Daemon {
             inner.store.set_title_if_empty(&rec.id, &t)?;
         }
         let wake_pipeline = rec.worker && (old_status != tracker.status() || shared != rec.shared);
+        let checkpoint_job = checkpoint_turn.and_then(|(seq, label)| {
+            rec.cwd
+                .clone()
+                .map(|cwd| (rec.id.clone(), cwd, seq, now, label))
+        });
         drop(g);
+        if let Some((session_id, cwd, seq, at_ms, label)) = checkpoint_job
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn_blocking(move || {
+                if let Err(error) =
+                    crate::checkpoints::create(&cwd, &session_id, seq, at_ms, &label)
+                {
+                    tracing::warn!(%error, %session_id, seq, "could not create turn checkpoint");
+                }
+            });
+        }
         if wake_pipeline {
             self.wake_pipeline();
         }
@@ -2015,7 +2039,7 @@ impl Daemon {
     pub(crate) fn check(
         &self,
         device: &str,
-        need: crate::api::Need,
+        need: crate::api::Need<'_>,
         session: Option<&SessionId>,
     ) -> Result<Option<policy::Person>, policy::Denied> {
         self.check_phone_targets(device, [(need, session)], "")
@@ -2025,12 +2049,12 @@ impl Daemon {
     pub(crate) fn check_phone_targets<'a>(
         &self,
         device: &str,
-        checks: impl IntoIterator<Item = (crate::api::Need, Option<&'a SessionId>)>,
+        checks: impl IntoIterator<Item = (crate::api::Need<'a>, Option<&'a SessionId>)>,
         cwd: &str,
-    ) -> Result<Option<policy::Person>, (crate::api::Need, Option<&'a SessionId>, policy::Denied)>
+    ) -> Result<Option<policy::Person>, (crate::api::Need<'a>, Option<&'a SessionId>, policy::Denied)>
     {
         use crate::api::Need;
-        use policy::{Action, Denied};
+        use policy::{Action, Denied, WorkspaceAccess, WorkspaceAction};
 
         let g = self.lock();
         let mut checks = checks.into_iter().peekable();
@@ -2065,32 +2089,233 @@ impl Daemon {
                 reason.person_id = person.as_ref().map(|p| p.id.clone());
                 (need, session, reason)
             };
-            let owner = match (need, session) {
-                (Need::Prompt | Need::Answer | Need::Approve, Some(session)) => g
-                    .store
-                    .session_started_by(session)
-                    .map_err(|_| denied(Denied::new("couldn't look up the session owner")))?,
-                _ => None,
+            let Some(actor) = person.as_ref() else {
+                return Err(denied(Denied::new("this device isn't linked to a person")));
             };
-            let session_owner = owner.as_deref();
-            let action = match need {
-                Need::Read => Action::Read,
-                Need::Start => Action::StartSession { cwd },
-                Need::Prompt => Action::SendPrompt { session_owner },
-                Need::Answer => Action::Answer { session_owner },
-                Need::Approve => Action::Approve { session_owner },
-                Need::Commit => Action::Approve {
-                    session_owner: None,
-                },
+            let scoped = match need {
+                Need::Read | Need::TaskEdit | Need::Approve => {
+                    let action = match need {
+                        Need::Read => Action::Read,
+                        Need::TaskEdit => Action::StartSession { cwd },
+                        _ => Action::Approve {
+                            session_owner: None,
+                        },
+                    };
+                    policy::authorize(mode, Some(actor), &action).map_err(denied)?;
+                    continue;
+                }
+                Need::Start if actor.role == policy::Role::Owner => continue,
+                Need::Start => {
+                    let path = std::path::Path::new(cwd);
+                    let workspace = if path.is_absolute() {
+                        Self::resolve_workspace(&g.store, path).map_err(|_| {
+                            denied(Denied::new("couldn't resolve the workspace folder"))
+                        })?
+                    } else {
+                        None
+                    };
+                    (WorkspaceAction::Start, workspace, false)
+                }
+                Need::Prompt | Need::Answer | Need::Permission(_) | Need::Commit => {
+                    let session = session.ok_or_else(|| denied(Denied::new("missing session")))?;
+                    let action = match need {
+                        Need::Permission(request) => {
+                            let (tool, _) = Self::pending_permission(&g, session, request)
+                                .map_err(|_| {
+                                    denied(Denied::new("couldn't look up the permission request"))
+                                })?
+                                .ok_or_else(|| {
+                                    denied(Denied::new(
+                                        "no pending permission request for this session",
+                                    ))
+                                })?;
+                            Some(tool)
+                        }
+                        _ => None,
+                    };
+                    if actor.role == policy::Role::Owner {
+                        continue;
+                    }
+                    let (workspace, owner) =
+                        Self::session_workspace(&g.store, session).map_err(|_| {
+                            denied(Denied::new("couldn't look up the session workspace"))
+                        })?;
+                    let action = match action {
+                        Some(tool) => WorkspaceAction::Permission {
+                            allow_listed: workspace
+                                .as_ref()
+                                .is_some_and(|w| policy::permission_allowed(&w.allow, &tool)),
+                        },
+                        None if need == Need::Commit => WorkspaceAction::Commit,
+                        None => WorkspaceAction::Steer,
+                    };
+                    (
+                        action,
+                        workspace,
+                        owner.as_deref() == Some(actor.id.as_str()),
+                    )
+                }
             };
-            policy::authorize(mode, person.as_ref(), &action).map_err(denied)?;
+            let (action, workspace, own_session) = scoped;
+            policy::authorize_workspace(
+                actor,
+                action,
+                WorkspaceAccess::for_person(workspace.as_ref(), actor),
+                own_session,
+            )
+            .map_err(denied)?;
         }
         Ok(person)
+    }
+
+    fn resolve_workspace(
+        store: &Store,
+        path: &std::path::Path,
+    ) -> Result<Option<styr_core::ipc::WorkspaceInfo>> {
+        match path.canonicalize() {
+            Ok(path) if path.is_dir() => store.workspace_for_path(&path),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn session_workspace(
+        store: &Store,
+        session: &SessionId,
+    ) -> Result<(Option<styr_core::ipc::WorkspaceInfo>, Option<String>)> {
+        let session = store.session(session)?.context("unknown session")?;
+        let workspace = match session.cwd {
+            Some(path) if path.is_absolute() => match path.canonicalize() {
+                Ok(path) => store.workspace_for_path(&path)?,
+                // Keep a historical session scoped to its folder after the folder is removed.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    store.workspace_for_path(&pipeline::folder(&path)?)?
+                }
+                Err(error) => return Err(error.into()),
+            },
+            _ => None,
+        };
+        Ok((workspace, store.session_started_by(&session.id)?))
+    }
+
+    fn pending_permission(
+        g: &Inner,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Result<
+        Option<(
+            styr_core::event::ToolInfo,
+            Vec<styr_core::event::PermissionOption>,
+        )>,
+    > {
+        if !g
+            .trackers
+            .get(session)
+            .is_some_and(|t| t.open_requests().any(|r| r == request))
+            || !g.store.session(session)?.is_some_and(|s| s.shared)
+        {
+            return Ok(None);
+        }
+        g.store.permission_request(session, request)
+    }
+
+    pub(crate) fn permission_record(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Result<
+        Option<(
+            styr_core::event::ToolInfo,
+            Vec<styr_core::event::PermissionOption>,
+        )>,
+    > {
+        self.lock().store.permission_request(session, request)
+    }
+
+    pub(crate) fn can_receive_notification(
+        &self,
+        device: &str,
+        session: Option<&SessionId>,
+        request: Option<&str>,
+    ) -> Result<bool> {
+        let g = self.lock();
+        let mode = g.store.team_mode()?;
+        let Some(person) = g.store.active_phone_person(device)? else {
+            return Ok(false);
+        };
+        if mode == policy::Mode::Personal {
+            return Ok(true);
+        }
+        let Some(person) = person else {
+            return Ok(false);
+        };
+        let Some(session) = session else {
+            return Ok(true);
+        };
+        let (workspace, owner) = Self::session_workspace(&g.store, session)?;
+        let own_session = owner.as_deref() == Some(person.id.as_str());
+        let access = policy::WorkspaceAccess::for_person(workspace.as_ref(), &person);
+        let Some(request) = request else {
+            return Ok(own_session || access.approver);
+        };
+        let Some((tool, _)) = Self::pending_permission(&g, session, &RequestId::from(request))?
+        else {
+            return Ok(false);
+        };
+        if let Some(workspace) = &workspace
+            && policy::permission_allowed(&workspace.allow, &tool)
+            && let Some(owner) = owner.as_deref()
+            && g.store
+                .person(owner)?
+                .is_some_and(|p| p.role != policy::Role::Viewer)
+        {
+            return Ok(own_session);
+        }
+        let has_approvers = workspace.as_ref().is_some_and(|w| {
+            w.people
+                .iter()
+                .any(|p| p.approver && p.role != policy::Role::Viewer.as_str())
+        });
+        Ok(access.approver || (!has_approvers && person.role == policy::Role::Owner))
     }
 
     fn disconnect_all_phones(&self) {
         let _ = self.phone_disconnect.send(PhoneDisconnect::All);
         let _ = self.bus.send(BusMsg::LiveTokens);
+    }
+
+    fn resolve_workspace_id(store: &Store, query: &str) -> Result<String> {
+        let workspaces = store.workspaces()?;
+        let query = query.trim();
+        anyhow::ensure!(!query.is_empty(), "workspace name or id is required");
+        let path = std::path::Path::new(query);
+        let canonical = path
+            .is_absolute()
+            .then(|| path.canonicalize().ok())
+            .flatten();
+        if let Some(workspace) = workspaces
+            .iter()
+            .find(|w| w.id == query || w.path == path || canonical.as_ref() == Some(&w.path))
+        {
+            return Ok(workspace.id.clone());
+        }
+        let mut matches = workspaces
+            .iter()
+            .filter(|w| w.name == query || w.id.starts_with(query));
+        let workspace = matches
+            .next()
+            .with_context(|| format!("unknown workspace '{query}'"))?;
+        anyhow::ensure!(matches.next().is_none(), "ambiguous workspace '{query}'");
+        Ok(workspace.id.clone())
+    }
+
+    fn workspace_changed(&self, detail: String) {
+        self.disconnect_all_phones();
+        self.audit(audit::AuditEntry::new(
+            audit::AuditKind::PeopleChange,
+            detail,
+        ));
     }
 
     fn resolve_person_id(store: &Store, query: &str) -> Result<policy::Person> {
@@ -2377,6 +2602,92 @@ impl Daemon {
                 Ok(Response::TeamMode {
                     mode: mode.as_str().to_owned(),
                 })
+            })(),
+            Request::ListWorkspaces => self
+                .lock()
+                .store
+                .workspaces()
+                .map(|workspaces| Response::Workspaces { workspaces }),
+            Request::AddWorkspace { path, name } => (|| -> Result<Response> {
+                anyhow::ensure!(path.is_absolute(), "workspace path must be absolute");
+                let path = path
+                    .canonicalize()
+                    .with_context(|| format!("resolving workspace folder {}", path.display()))?;
+                anyhow::ensure!(path.is_dir(), "workspace path must be a folder");
+                let name = name.as_deref().map(str::trim).unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|part| part.to_str())
+                        .unwrap_or("/")
+                });
+                anyhow::ensure!(!name.is_empty(), "workspace name cannot be empty");
+                let id = SessionId::generate().0;
+                self.lock()
+                    .store
+                    .add_workspace(&id, name, &path, now_ms())?;
+                self.workspace_changed(format!(
+                    "workspace {id} added ({name}: {})",
+                    path.display()
+                ));
+                Ok(Response::Ok)
+            })(),
+            Request::RemoveWorkspace { workspace } => (|| -> Result<Response> {
+                let g = self.lock();
+                let id = Self::resolve_workspace_id(&g.store, &workspace)?;
+                anyhow::ensure!(g.store.remove_workspace(&id)?, "workspace no longer exists");
+                drop(g);
+                self.workspace_changed(format!("workspace {id} removed"));
+                Ok(Response::Ok)
+            })(),
+            Request::SetWorkspacePerson {
+                workspace,
+                person,
+                approver,
+                remove,
+            } => (|| -> Result<Response> {
+                let g = self.lock();
+                let id = Self::resolve_workspace_id(&g.store, &workspace)?;
+                let person = Self::resolve_person_id(&g.store, &person)?;
+                let changed = g
+                    .store
+                    .set_workspace_person(&id, &person.id, approver, remove)?;
+                drop(g);
+                if changed {
+                    let change = if remove {
+                        "removed"
+                    } else if approver {
+                        "set as approver"
+                    } else {
+                        "set as member"
+                    };
+                    self.workspace_changed(format!(
+                        "workspace {id}: person {} {change}",
+                        person.id
+                    ));
+                }
+                Ok(Response::Ok)
+            })(),
+            Request::SetWorkspaceAllow {
+                workspace,
+                prefix,
+                remove,
+            } => (|| -> Result<Response> {
+                anyhow::ensure!(
+                    !prefix.chars().any(|ch| ch.is_control() && ch != '\t'),
+                    "allow-list prefix must be one line"
+                );
+                let prefix = policy::normalize_prefix(&prefix)
+                    .context("allow-list prefix must be nonempty with balanced quotes")?;
+                let g = self.lock();
+                let id = Self::resolve_workspace_id(&g.store, &workspace)?;
+                let changed = g.store.set_workspace_allow(&id, &prefix, remove)?;
+                drop(g);
+                if changed {
+                    let action = if remove { "removed" } else { "added" };
+                    self.workspace_changed(format!(
+                        "workspace {id}: allow-list prefix {action}: {prefix}"
+                    ));
+                }
+                Ok(Response::Ok)
             })(),
             Request::StartSession {
                 agent,
@@ -2677,6 +2988,107 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_workspace_routes_notifications_and_rejects_unknown_permission() {
+        use policy::{Mode, Role};
+        use styr_core::event::{ToolInfo, ToolKind};
+
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.set_team_mode(Mode::Team).unwrap();
+        for (person, role) in [
+            ("owner", Role::Owner),
+            ("member", Role::Member),
+            ("approver", Role::Approver),
+            ("other", Role::Approver),
+        ] {
+            store.add_person(person, person, role, 0).unwrap();
+            store.insert_device(person, person, b"hash", 0).unwrap();
+            store.link_device_to_person(person, Some(person)).unwrap();
+        }
+        store
+            .add_workspace("workspace", "Project", &cwd, 0)
+            .unwrap();
+        store
+            .set_workspace_person("workspace", "member", false, false)
+            .unwrap();
+        store
+            .set_workspace_person("workspace", "approver", true, false)
+            .unwrap();
+        store
+            .set_workspace_allow("workspace", "git status", false)
+            .unwrap();
+        let mut update = SessionUpdate::for_native(NativeSessionRef::new(AgentKind::Claude, "one"));
+        update.cwd = Some(cwd);
+        let session = store.upsert_session(&update, 0).unwrap().0.id;
+        store.set_shared(&session, true, 0).unwrap();
+        store
+            .set_session_started_by(&session, Some("member"))
+            .unwrap();
+        let daemon = Daemon::open(store, vec![]).unwrap();
+
+        for (request, command) in [("listed", "git status"), ("unlisted", "git diff")] {
+            daemon
+                .ingest(
+                    &update,
+                    EventSource::Hook,
+                    vec![EventKind::PermissionRequested {
+                        request: RequestId::from(request),
+                        call: None,
+                        reason: None,
+                        options: vec![],
+                        expires_at_ms: None,
+                        tool: ToolInfo {
+                            name: "Bash".into(),
+                            kind: ToolKind::Execute,
+                            title: command.into(),
+                            input: serde_json::json!({"command": command}),
+                            locations: vec![],
+                        },
+                    }],
+                )
+                .unwrap();
+        }
+        let receives = |device, request| {
+            daemon
+                .can_receive_notification(device, Some(&session), request)
+                .unwrap()
+        };
+        assert!(receives("member", Some("listed")));
+        assert!(!receives("approver", Some("listed")));
+        assert!(!receives("member", Some("unlisted")));
+        assert!(receives("approver", Some("unlisted")));
+        assert!(!receives("other", Some("unlisted")));
+        assert!(!receives("owner", Some("unlisted")));
+        assert!(receives("member", None));
+        assert!(receives("approver", None));
+        assert!(!receives("other", None));
+        assert!(!receives("owner", None));
+        assert!(!receives("owner", Some("unknown")));
+        let unknown = RequestId::from("unknown");
+        assert!(
+            daemon
+                .check(
+                    "owner",
+                    crate::api::Need::Permission(&unknown),
+                    Some(&session)
+                )
+                .unwrap_err()
+                .reason
+                .contains("no pending permission request")
+        );
+
+        daemon
+            .lock()
+            .store
+            .set_workspace_person("workspace", "approver", false, true)
+            .unwrap();
+        assert!(receives("owner", Some("unlisted")));
+        daemon.lock().store.set_team_mode(Mode::Personal).unwrap();
+        assert!(receives("other", Some("unlisted")));
+    }
 
     fn daemon() -> Arc<Daemon> {
         Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap()

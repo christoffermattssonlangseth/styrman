@@ -1,0 +1,272 @@
+use super::*;
+use styr_core::event::{PermissionOption, ToolInfo};
+use styr_core::ids::RequestId;
+use styr_core::ipc::{WorkspaceInfo, WorkspacePersonInfo};
+
+impl Store {
+    pub(crate) fn add_workspace(&self, id: &str, name: &str, path: &Path, now: i64) -> Result<()> {
+        let path = path
+            .to_str()
+            .context("workspace path must be valid UTF-8")?;
+        self.conn.execute(
+            "INSERT INTO workspaces (id, name, path, created_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, path, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_workspace(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM workspaces WHERE id = ?1", [id])?
+            != 0)
+    }
+
+    pub(crate) fn set_workspace_person(
+        &self,
+        workspace: &str,
+        person: &str,
+        approver: bool,
+        remove: bool,
+    ) -> Result<bool> {
+        let changed = if remove {
+            self.conn.execute(
+                "DELETE FROM workspace_people WHERE workspace_id = ?1 AND person_id = ?2",
+                params![workspace, person],
+            )?
+        } else {
+            self.conn.execute(
+                "INSERT INTO workspace_people (workspace_id, person_id, approver) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(workspace_id, person_id) DO UPDATE SET approver = excluded.approver
+                 WHERE approver != excluded.approver",
+                params![workspace, person, approver],
+            )?
+        };
+        Ok(changed != 0)
+    }
+
+    pub(crate) fn set_workspace_allow(
+        &self,
+        workspace: &str,
+        prefix: &str,
+        remove: bool,
+    ) -> Result<bool> {
+        let changed = if remove {
+            self.conn.execute(
+                "DELETE FROM workspace_allow WHERE workspace_id = ?1 AND prefix = ?2",
+                params![workspace, prefix],
+            )?
+        } else {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO workspace_allow (workspace_id, prefix) VALUES (?1, ?2)",
+                params![workspace, prefix],
+            )?
+        };
+        Ok(changed != 0)
+    }
+
+    pub(crate) fn workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, path, created_ms FROM workspaces ORDER BY name, path")?;
+        let mut workspaces = stmt
+            .query_map([], |r| {
+                Ok(WorkspaceInfo {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: PathBuf::from(r.get::<_, String>(2)?),
+                    created_ms: r.get(3)?,
+                    people: vec![],
+                    allow: vec![],
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut people = self.conn.prepare(
+            "SELECT p.id, p.name, p.role, wp.approver FROM workspace_people wp
+             JOIN people p ON p.id = wp.person_id WHERE wp.workspace_id = ?1 AND p.removed = 0
+             ORDER BY p.name, p.id",
+        )?;
+        let mut allow = self.conn.prepare(
+            "SELECT prefix FROM workspace_allow WHERE workspace_id = ?1 ORDER BY prefix",
+        )?;
+        for workspace in &mut workspaces {
+            workspace.people = people
+                .query_map([&workspace.id], |r| {
+                    Ok(WorkspacePersonInfo {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        role: r.get(2)?,
+                        approver: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            workspace.allow = allow
+                .query_map([&workspace.id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(workspaces)
+    }
+
+    /// The caller resolves the folder before matching. Path components prevent sibling-prefix matches.
+    pub(crate) fn workspace_for_path(&self, path: &Path) -> Result<Option<WorkspaceInfo>> {
+        Ok(self
+            .workspaces()?
+            .into_iter()
+            .filter(|workspace| path.starts_with(&workspace.path))
+            .max_by_key(|workspace| workspace.path.components().count()))
+    }
+
+    pub(crate) fn permission_request(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Result<Option<(ToolInfo, Vec<PermissionOption>)>> {
+        let body: Option<String> = self.conn.query_row(
+            "SELECT body FROM events WHERE session_id = ?1 AND kind = 'permission_requested'
+             AND json_valid(body) AND json_extract(body, '$.request') = ?2 ORDER BY seq DESC LIMIT 1",
+            params![session.as_str(), request.as_str()],
+            |row| row.get(0),
+        ).optional()?;
+        let Some(body) = body else { return Ok(None) };
+        let EventKind::PermissionRequested { tool, options, .. } = serde_json::from_str(&body)?
+        else {
+            bail!("invalid permission request event");
+        };
+        Ok(Some((tool, options)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use styr_core::event::{ToolInfo, ToolKind};
+
+    #[test]
+    fn workspace_longest_component_prefix_and_membership_lifecycle() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.add_person("p", "Pat", Role::Approver, 1).unwrap();
+        store
+            .add_workspace("parent", "Parent", Path::new("/work"), 1)
+            .unwrap();
+        store
+            .add_workspace("child", "Child", Path::new("/work/nested"), 2)
+            .unwrap();
+        assert!(
+            store
+                .add_workspace("duplicate", "Duplicate", Path::new("/work"), 3)
+                .is_err()
+        );
+        assert!(
+            store
+                .set_workspace_person("child", "p", true, false)
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_workspace_allow("child", "git status", false)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_workspace_allow("child", "git status", false)
+                .unwrap()
+        );
+        let child = store
+            .workspace_for_path(Path::new("/work/nested/repo"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.id, "child");
+        assert!(child.people[0].approver);
+        assert_eq!(child.allow, ["git status"]);
+        assert_eq!(
+            store
+                .workspace_for_path(Path::new("/work/nested-other"))
+                .unwrap()
+                .unwrap()
+                .id,
+            "parent"
+        );
+        assert!(
+            store
+                .workspace_for_path(Path::new("/workspace"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .set_workspace_allow("child", "git status", true)
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_workspace_person("child", "p", false, true)
+                .unwrap()
+        );
+        assert!(store.remove_workspace("child").unwrap());
+        assert_eq!(
+            store
+                .workspace_for_path(Path::new("/work/nested"))
+                .unwrap()
+                .unwrap()
+                .id,
+            "parent"
+        );
+        assert_eq!(
+            store
+                .conn
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            9
+        );
+    }
+
+    #[test]
+    fn permission_request_is_specific_to_session_and_id() {
+        let mut store = Store::open_in_memory().unwrap();
+        let create = |store: &mut Store, id| {
+            let update = SessionUpdate::for_native(NativeSessionRef::new(AgentKind::Claude, id));
+            store.upsert_session(&update, 1).unwrap().0.id
+        };
+        let session = create(&mut store, "one");
+        let other = create(&mut store, "two");
+        let request = RequestId::from("approval");
+        let tool = ToolInfo {
+            name: "Bash".into(),
+            kind: ToolKind::Execute,
+            title: "Run".into(),
+            input: serde_json::json!({"command": "git status"}),
+            locations: vec![],
+        };
+        store
+            .append(
+                &session,
+                EventSource::Hook,
+                EventKind::PermissionRequested {
+                    request: request.clone(),
+                    call: None,
+                    tool: tool.clone(),
+                    reason: None,
+                    options: vec![],
+                    expires_at_ms: None,
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(
+            store.permission_request(&session, &request).unwrap(),
+            Some((tool, vec![]))
+        );
+        assert!(
+            store
+                .permission_request(&other, &request)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .permission_request(&session, &RequestId::from("missing"))
+                .unwrap()
+                .is_none()
+        );
+    }
+}

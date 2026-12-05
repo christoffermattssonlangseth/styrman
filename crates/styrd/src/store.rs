@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -273,6 +273,28 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch("ALTER TABLE tasks ADD COLUMN submitted_by TEXT;")?;
             tx.pragma_update(None, "user_version", 8)?;
+            tx.commit()?;
+        }
+
+        if version < 9 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE workspaces (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, created_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE workspace_people (
+                     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                     person_id TEXT NOT NULL REFERENCES people(id),
+                     approver INTEGER NOT NULL CHECK (approver IN (0, 1)),
+                     PRIMARY KEY (workspace_id, person_id)
+                 );
+                 CREATE TABLE workspace_allow (
+                     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                     prefix TEXT NOT NULL, PRIMARY KEY (workspace_id, prefix)
+                 );",
+            )?;
+            tx.pragma_update(None, "user_version", 9)?;
             tx.commit()?;
         }
 
@@ -1436,6 +1458,9 @@ impl Store {
         Ok(row.flatten())
     }
 }
+
+#[path = "workspace_store.rs"]
+mod workspace_store;
 
 #[cfg(test)]
 mod tests {

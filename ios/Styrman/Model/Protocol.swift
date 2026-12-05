@@ -472,6 +472,12 @@ enum ServerMsg: Decodable, Sendable {
     case briefs([Brief])
     /// "While you were away" digest since `sinceMs`.
     case digest(sinceMs: Int64, items: [DigestItem])
+    /// Per-turn git checkpoints for `session`, newest first.
+    case checkpoints(session: String, checkpoints: [CheckpointInfo])
+    /// Preview diff and warnings for reverting a turn.
+    case revertPreview(RevertPreviewInfo)
+    /// Confirmed revert to `seq`, with optional `undoSeq` ("before revert" checkpoint).
+    case reverted(session: String, seq: UInt64, undoSeq: UInt64?)
     case unknown(type: String)
 
     private enum K: String, CodingKey {
@@ -481,6 +487,7 @@ enum ServerMsg: Decodable, Sendable {
         case rules, tasks, paused, ideas, briefs
         case sinceMs = "since_ms", items
         case data, full, rows
+        case checkpoints, seq, undoSeq = "undo_seq"
     }
 
     init(from decoder: Decoder) throws {
@@ -545,6 +552,19 @@ enum ServerMsg: Decodable, Sendable {
                                       items: try c.decode(Lossy<DigestItem>.self, forKey: .items).values)
         case "tasks": self = .tasks(try c.decode(Lossy<PipelineTask>.self, forKey: .tasks).values,
                                     paused: (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? true)
+        case "checkpoints":
+            self = .checkpoints(
+                session: try c.decode(String.self, forKey: .session),
+                checkpoints: try c.decode(Lossy<CheckpointInfo>.self, forKey: .checkpoints).values
+            )
+        case "revert_preview":
+            self = .revertPreview(try RevertPreviewInfo(from: decoder))
+        case "reverted":
+            self = .reverted(
+                session: try c.decode(String.self, forKey: .session),
+                seq: try c.decode(UInt64.self, forKey: .seq),
+                undoSeq: try c.decodeIfPresent(UInt64.self, forKey: .undoSeq)
+            )
         default: self = .unknown(type: type)
         }
     }
@@ -602,11 +622,14 @@ enum ClientMsg: Encodable, Sendable {
     case terminalInput(session: String, data: String)
     /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
     case terminalResize(session: String, cols: Int, rows: Int)
+    case getCheckpoints(session: String)
+    case previewRevert(session: String, seq: UInt64)
+    case revertTurn(session: String, seq: UInt64)
 
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
-        case data, cols, rows, compare, goal
+        case data, cols, rows, compare, goal, seq
     }
 
     func encode(to encoder: Encoder) throws {
@@ -632,6 +655,12 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encode(option, forKey: .option)
         case .getChanges(let s):
             try c.encode("get_changes", forKey: .type); try c.encode(s, forKey: .session)
+        case .getCheckpoints(let s):
+            try c.encode("get_checkpoints", forKey: .type); try c.encode(s, forKey: .session)
+        case .previewRevert(let s, let seq):
+            try c.encode("preview_revert", forKey: .type); try c.encode(s, forKey: .session); try c.encode(seq, forKey: .seq)
+        case .revertTurn(let s, let seq):
+            try c.encode("revert_turn", forKey: .type); try c.encode(s, forKey: .session); try c.encode(seq, forKey: .seq)
         case .commit(let s, let message, let push):
             try c.encode("commit", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(message, forKey: .message); try c.encode(push, forKey: .push)
