@@ -271,4 +271,11 @@ final class TextFirstTests: XCTestCase {
         ))
         XCTAssertTrue(WorkLine.hasFileEdits([patchTool]))
     }
+
+    func testLastRemarkIsTheLatestOfThisTurnOnly() {
+        XCTAssertEqual(TextRow.lastRemark([user("u1"), assistant("a1", "First"), tool("t1"),
+                                          assistant("a2", "Now running tests"), tool("t2")]),
+                       "Now running tests")
+        XCTAssertNil(TextRow.lastRemark([user("u1"), assistant("a1", "Old answer"), user("u2"), tool("t1")]))
+    }
 }

@@ -91,6 +91,20 @@ enum TextRow: Identifiable {
         }
         return out
     }
+    /// The agent's latest remark in the last turn (after your last message), if any.
+    static func lastRemark(_ items: [TimelineItem]) -> String? {
+        for item in items.reversed() {
+            switch item {
+            case .user: return nil
+            case .assistant(_, let text, _):
+                let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { return t }
+            default: continue
+            }
+        }
+        return nil
+    }
+
     /// Elapsed time of the turn containing the `.work` row at `index`:
     /// from the preceding `.user` message of that turn (or the first timestamped
     /// item in the work group) to the `.assistant` answer that follows before the

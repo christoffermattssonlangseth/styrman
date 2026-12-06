@@ -450,7 +450,8 @@ struct SessionDetailView: View {
                     }
                 }
                 if summary?.status == .working {
-                    LiveConversationTail(timeline: timeline, agent: agent)
+                    LiveConversationTail(timeline: timeline, agent: agent,
+                                         lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
                 }
                 if !timeline.runningTasks.isEmpty {
                     RunningTasksLink(timeline: timeline, cwd: summary?.cwd).id("tasks")
@@ -2422,12 +2423,16 @@ struct ScrollSpot: Equatable {
 private struct LiveConversationTail: View {
     let timeline: SessionTimeline
     let agent: AgentKind
+    /// Text first: the agent's latest remark of this turn, folded into the work
+    /// line once written. It stays here until the next one streams in, instead
+    /// of vanishing and popping back with each remark.
+    var lastRemark: String?
 
     var body: some View {
         let preview = timeline.preview
         if timeline.pending.isEmpty || preview != nil {
-            if let preview {
-                LivePreviewRow(text: preview, agent: agent, sessionId: timeline.sessionId).id("preview")
+            if let text = preview ?? lastRemark {
+                LivePreviewRow(text: text, agent: agent, sessionId: timeline.sessionId).id("preview")
             }
             if timeline.status != nil || preview == nil {
                 WorkingRow(status: timeline.status, since: timeline.statusAt,
