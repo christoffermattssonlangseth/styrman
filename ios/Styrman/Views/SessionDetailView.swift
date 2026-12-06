@@ -1587,6 +1587,93 @@ struct Composer: View {
         }
     }
 
+    /// Something typed (or attached): the text gets the composer's full width.
+    private var stackedComposer: Bool { !text.isEmpty || !attachments.isEmpty }
+
+    @ViewBuilder private var composerLeading: some View {
+            Menu {
+                // A PhotosPicker inside a Menu often never opens (the menu closes
+                // first): open it from outside instead.
+                Button { pickingPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
+                Button { pickingFiles = true } label: { Label("Files", systemImage: "folder") }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.body.weight(.medium))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            // No button bezel (the Mac draws one around a menu by default).
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .foregroundStyle(Theme.textSecondary)
+            .disabled(status == .done || sending)
+            .accessibilityLabel("Attach images or files")
+
+            // Ideas kept for later: one goes into this box.
+            IdeasButton(folder: connection.sessions.first { $0.id == sessionId }?.cwd,
+                        machine: connection.credentials?.deviceId) { idea in
+                text = text.isEmpty ? idea : text + "\n" + idea
+                focused = true
+            }
+    }
+
+    @ViewBuilder private var composerTrailing: some View {
+            Button {
+                // Walk mode listening: stop it here and finish the message by hand.
+                let walk = voiceControls()
+                let dictation = walk.dictation
+                if walk.phase == .listening { return walk.takeOver() }
+                walk.takeOver()
+                if !dictation.isListening {
+                    beforeDictation = text.isEmpty || text.hasSuffix(" ") ? text : text + " "
+                    takesTranscript = true
+                    focused = false
+                }
+                Task { await dictation.toggle() }
+            } label: {
+                Image(systemName: isDictating ? "stop.circle.fill" : "mic")
+                    .font(.body.weight(.medium))
+                    .symbolEffect(.pulse, isActive: isDictating)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(isDictating ? Theme.error : Theme.textSecondary)
+            .disabled(status == .done)
+            .accessibilityLabel(isDictating ? "Stop dictation" : "Dictate")
+
+            if showsStop {
+                // Nothing typed while it works: stop its turn instead (Esc on the Mac).
+                Button { connection.interrupt(sessionId) } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.onSolid)
+                        .frame(width: 32, height: 32)
+                        .background(Theme.solid, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Stop \(agent)")
+                .sensoryFeedback(.impact(weight: .medium), trigger: status)
+            } else {
+                Button(action: send) {
+                    Group {
+                        if sending {
+                            ProgressView().tint(Theme.onSolid)
+                        } else {
+                            Image(systemName: "arrow.up").font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    .foregroundStyle(canSend || sending ? Theme.onSolid : Theme.textSecondary)
+                    .frame(width: 32, height: 32)
+                    .background(canSend || sending ? Theme.solid : Theme.bubble, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel("Send")
+            }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if status == .done {
@@ -1608,33 +1695,11 @@ struct Composer: View {
                     UsageLine(provider: usage)
                         .padding(.horizontal, 12).padding(.top, 6)
                 }
+                // Empty: one line, the buttons either side. Typing: the text takes the
+                // whole width and the buttons move to a row under it (side by side they
+                // squeezed it into a narrow column).
                 HStack(alignment: .bottom, spacing: 4) {
-                    Menu {
-                        // A PhotosPicker inside a Menu often never opens (the menu closes
-                        // first): open it from outside instead.
-                        Button { pickingPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
-                        Button { pickingFiles = true } label: { Label("Files", systemImage: "folder") }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.body.weight(.medium))
-                            .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
-                    }
-                    // No button bezel (the Mac draws one around a menu by default).
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .menuIndicator(.hidden)
-                    .foregroundStyle(Theme.textSecondary)
-                    .disabled(status == .done || sending)
-                    .accessibilityLabel("Attach images or files")
-
-                    // Ideas kept for later: one goes into this box.
-                    IdeasButton(folder: connection.sessions.first { $0.id == sessionId }?.cwd,
-                                machine: connection.credentials?.deviceId) { idea in
-                        text = text.isEmpty ? idea : text + "\n" + idea
-                        focused = true
-                    }
-
+                    if !stackedComposer { composerLeading }
                     TextField("Reply to \(agent)…", text: $text, axis: .vertical)
                         .lineLimit(1...8)
                         .focused($focused)
@@ -1703,61 +1768,17 @@ struct Composer: View {
                             }
                         }
 
-                    Button {
-                        // Walk mode listening: stop it here and finish the message by hand.
-                        let walk = voiceControls()
-                        let dictation = walk.dictation
-                        if walk.phase == .listening { return walk.takeOver() }
-                        walk.takeOver()
-                        if !dictation.isListening {
-                            beforeDictation = text.isEmpty || text.hasSuffix(" ") ? text : text + " "
-                            takesTranscript = true
-                            focused = false
-                        }
-                        Task { await dictation.toggle() }
-                    } label: {
-                        Image(systemName: isDictating ? "stop.circle.fill" : "mic")
-                            .font(.body.weight(.medium))
-                            .symbolEffect(.pulse, isActive: isDictating)
-                            .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(isDictating ? Theme.error : Theme.textSecondary)
-                    .disabled(status == .done)
-                    .accessibilityLabel(isDictating ? "Stop dictation" : "Dictate")
-
-                    if showsStop {
-                        // Nothing typed while it works: stop its turn instead (Esc on the Mac).
-                        Button { connection.interrupt(sessionId) } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(Theme.onSolid)
-                                .frame(width: 32, height: 32)
-                                .background(Theme.solid, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Stop \(agent)")
-                        .sensoryFeedback(.impact(weight: .medium), trigger: status)
-                    } else {
-                        Button(action: send) {
-                            Group {
-                                if sending {
-                                    ProgressView().tint(Theme.onSolid)
-                                } else {
-                                    Image(systemName: "arrow.up").font(.subheadline.weight(.semibold))
-                                }
-                            }
-                            .foregroundStyle(canSend || sending ? Theme.onSolid : Theme.textSecondary)
-                            .frame(width: 32, height: 32)
-                            .background(canSend || sending ? Theme.solid : Theme.bubble, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canSend)
-                        .accessibilityLabel("Send")
-                    }
+                    if !stackedComposer { composerTrailing }
                 }
-                .padding(.horizontal, 6).padding(.vertical, 4)
+                .padding(.horizontal, stackedComposer ? 12 : 6).padding(.vertical, 4)
+                if stackedComposer {
+                    HStack(alignment: .center, spacing: 4) {
+                        composerLeading
+                        Spacer(minLength: 0)
+                        composerTrailing
+                    }
+                    .padding(.horizontal, 6).padding(.bottom, 4)
+                }
             }
             // A tap anywhere in the box that isn't a control goes to the text field.
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
