@@ -288,9 +288,11 @@ struct SessionDetailView: View {
                     .frame(maxWidth: .infinity).padding(.top, 160)
                 } else {
                     messages(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .transition(.opacity)
+                        .padding(.horizontal, Theme.Spacing.lg)
+                        .padding(.vertical, Theme.Spacing.md)
+                        .frame(maxWidth: 720, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .transition(.opacity)
                 }
             }
             // Open at the end. As content grows: at the end, stay at the end (smoothly,
@@ -496,32 +498,37 @@ struct SessionDetailView: View {
             // crashes laying it out): there the window's title and subtitle say it.
             #if !targetEnvironment(macCatalyst)
             ToolbarItem(placement: .principal) {
-                HStack(spacing: 8) {
-                    VStack(alignment: .center, spacing: 0) {
-                        Text(summary.name ?? summary.repoName).font(.headline).lineLimit(1)
+                HStack(spacing: Theme.Spacing.sm) {
+                    AgentSquareAvatar(agent: summary.agent, size: 28, radius: 8)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(summary.name ?? summary.repoName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
                         HStack(spacing: 4) {
-                            Circle()
-                                .fill(Theme.color(for: summary.agent))
-                                .frame(width: 7, height: 7)
                             if summary.name != nil {
-                                Text(summary.repoName).foregroundStyle(.secondary).lineLimit(1)
+                                Text(summary.repoName).foregroundStyle(Theme.textSecondary).lineLimit(1)
                                 Text("·").foregroundStyle(.tertiary)
                             }
-                            Text(summary.agent.displayName).foregroundStyle(Theme.textSecondary)
-                            Text("·").foregroundStyle(.tertiary)
+                            if machines.several && !connection.host.isEmpty {
+                                Text(connection.host).foregroundStyle(Theme.textSecondary).lineLimit(1)
+                                Text("·").foregroundStyle(.tertiary)
+                            }
                             Text(Theme.label(for: summary.status))
-                                .foregroundStyle(summary.status.needsUser ? AnyShapeStyle(Theme.attention) : AnyShapeStyle(.secondary))
+                                .foregroundStyle(summary.status == .needsApproval ? AnyShapeStyle(Theme.attention)
+                                                 : summary.status == .error ? AnyShapeStyle(Theme.error)
+                                                 : AnyShapeStyle(Theme.textSecondary))
                                 .contentTransition(.opacity)
                             if let mode = summary.mode.flatMap(PermissionMode.init), mode != .manual {
                                 Text("·").foregroundStyle(.tertiary)
                                 Text(mode.short)
                                     .fixedSize()
-                                    .foregroundStyle(mode == .bypassPermissions ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                                    .foregroundStyle(mode == .bypassPermissions ? AnyShapeStyle(Theme.error) : AnyShapeStyle(Theme.textSecondary))
                                     .accessibilityLabel("\(mode.label) mode")
                             }
                         }
                         .font(.caption2.weight(.medium))
-                        .animation(.easeOut(duration: 0.2), value: summary.status)
+                        .animation(Theme.Motion.snappy, value: summary.status)
                     }
                 }
                 .accessibilityElement(children: .combine)
@@ -687,7 +694,8 @@ struct SessionDetailView: View {
                     }
                         // A new request is a new card: "sending" mustn't carry over.
                         .id(p.request)
-                        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
+                        .frame(maxWidth: 560)
+                        .padding(.horizontal, Theme.Spacing.md).padding(.top, Theme.Spacing.sm).padding(.bottom, Theme.Spacing.xs)
                         .frame(maxWidth: .infinity)
                         .background(Theme.canvas)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -791,14 +799,14 @@ struct TimelineRow: View {
             let parts = AttachedFiles.split(raw)
             let text = parts?.text ?? raw
             HStack {
-                Spacer(minLength: 56)
+                Spacer(minLength: 48)
                 VStack(alignment: .trailing, spacing: 4) {
                     if let files = parts?.files, !files.isEmpty { AttachedFilesRow(files: files) }
                     if !text.isEmpty {
                     Text(text).textSelection(.enabled)
                         .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 16).padding(.vertical, 11)
-                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     }
                     if fromPhone {
                         Image(systemName: "iphone").font(.caption2).foregroundStyle(.tertiary)
@@ -824,10 +832,10 @@ struct TimelineRow: View {
         case .permission(_, let p) where p.isOpen:
             // The card itself is pinned above the message box.
             Label("Waiting for your answer below", systemImage: "hand.raised.fill")
-                .font(.footnote.weight(.medium)).foregroundStyle(Theme.attention)
+                .font(.caption.weight(.medium)).foregroundStyle(Theme.attention)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(Theme.attention.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Theme.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         case .permission(_, let p):
             PermissionCard(item: p, title: displayTitle(p.tool, cwd: cwd), sessionId: sessionId, cwd: cwd)
         case .plan(_, let entries):
@@ -987,11 +995,11 @@ struct ActionIcon: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.callout.weight(.medium))
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(tint)
                 .symbolEffect(.variableColor.iterative, isActive: animating)
                 .contentTransition(.symbolEffect(.replace))
-                .frame(width: 36, height: 30)
+                .frame(width: 32, height: 28)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1594,77 +1602,13 @@ struct Composer: View {
                     .padding(.vertical, 2)
                 }
             }
-            // One rounded card, like Claude Code's prompt box: the text on top, the
-            // controls in a row beneath it.
+            // Single rounded pill: one line when empty, growing upward as you type.
             VStack(alignment: .leading, spacing: 4) {
-                TextField("Reply to \(agent)…", text: $text, axis: .vertical)
-                    .lineLimit(1...8)
-                    .focused($focused)
-                    .foregroundStyle(Theme.textPrimary)
-                    .padding(.horizontal, 14).padding(.top, 12)
-                    .disabled(status == .done)
-                    #if targetEnvironment(macCatalyst)
-                    // The Mac: Return sends; Shift-Return (or Option-Return) starts a new
-                    // line. The text view takes the key itself, so it's caught here as
-                    // the one line break it typed.
-                    .onChange(of: text) { old, new in
-                        guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
-                        text = old
-                        if canSend { send() }
-                    }
-                    #endif
-                    .onAppear {
-                        if text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
-                        if let incoming = prefill {
-                            text = AskAnother.prefilled(incoming, draft: text)
-                            focused = true
-                            prefill = nil
-                        }
-                        if (status == .working || status == .needsApproval) && isEmpty {
-                            stopArmedAt = .distantPast
-                            stopReady = true
-                        }
-                    }
-                    .onChange(of: status) { old, new in
-                        let wasActive = old == .working || old == .needsApproval
-                        let isActive = new == .working || new == .needsApproval
-                        if isActive && !wasActive && isEmpty {
-                            armStopDelay()
-                        } else if !isActive {
-                            disarmStop()
-                        }
-                    }
-                    .onChange(of: isEmpty) { _, empty in
-                        if !empty {
-                            disarmStop()
-                        } else if status == .working || status == .needsApproval {
-                            armStopDelay()
-                        }
-                    }
-                    .onDisappear { disarmStop() }
-                    .onChange(of: prefill) { _, incoming in
-                        guard let incoming else { return }
-                        text = AskAnother.prefilled(incoming, draft: text)
-                        focused = true
-                        prefill = nil
-                    }
-                    .onChange(of: sessionId) { _, _ in
-                        sendingFor = nil
-                        takesTranscript = false
-                        dictation?.stop()
-                        beforeDictation = ""
-                        attachments = []
-                        text = UserDefaults.standard.string(forKey: draftKey) ?? ""
-                    }
-                    .onChange(of: text) { _, t in
-                        let d = UserDefaults.standard
-                        if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            d.removeObject(forKey: draftKey)
-                        } else {
-                            d.set(t, forKey: draftKey)
-                        }
-                    }
-                HStack(spacing: 6) {
+                if let usage, !usage.windows.isEmpty {
+                    UsageLine(provider: usage)
+                        .padding(.horizontal, 12).padding(.top, 6)
+                }
+                HStack(alignment: .bottom, spacing: 4) {
                     Menu {
                         // A PhotosPicker inside a Menu often never opens (the menu closes
                         // first): open it from outside instead.
@@ -1676,21 +1620,89 @@ struct Composer: View {
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
-                    .tint(Theme.textSecondary)
+                    // No button bezel (the Mac draws one around a menu by default).
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .foregroundStyle(Theme.textSecondary)
                     .disabled(status == .done || sending)
                     .accessibilityLabel("Attach images or files")
+
                     // Ideas kept for later: one goes into this box.
                     IdeasButton(folder: connection.sessions.first { $0.id == sessionId }?.cwd,
                                 machine: connection.credentials?.deviceId) { idea in
                         text = text.isEmpty ? idea : text + "\n" + idea
                         focused = true
                     }
-                    if let usage, !usage.windows.isEmpty {
-                        // Only to read: right under the text field, a button here took
-                        // taps meant for the field. The full view is in the ••• menu.
-                        UsageLine(provider: usage)
-                    }
-                    Spacer(minLength: 4)
+
+                    TextField("Reply to \(agent)…", text: $text, axis: .vertical)
+                        .lineLimit(1...8)
+                        .focused($focused)
+                        .foregroundStyle(Theme.textPrimary)
+                        .padding(.vertical, 7)
+                        .disabled(status == .done)
+                        #if targetEnvironment(macCatalyst)
+                        // The Mac: Return sends; Shift-Return (or Option-Return) starts a new
+                        // line. The text view takes the key itself, so it's caught here as
+                        // the one line break it typed.
+                        .onChange(of: text) { old, new in
+                            guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
+                            text = old
+                            if canSend { send() }
+                        }
+                        #endif
+                        .onAppear {
+                            if text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
+                            if let incoming = prefill {
+                                text = AskAnother.prefilled(incoming, draft: text)
+                                focused = true
+                                prefill = nil
+                            }
+                            if (status == .working || status == .needsApproval) && isEmpty {
+                                stopArmedAt = .distantPast
+                                stopReady = true
+                            }
+                        }
+                        .onChange(of: status) { old, new in
+                            let wasActive = old == .working || old == .needsApproval
+                            let isActive = new == .working || new == .needsApproval
+                            if isActive && !wasActive && isEmpty {
+                                armStopDelay()
+                            } else if !isActive {
+                                disarmStop()
+                            }
+                        }
+                        .onChange(of: isEmpty) { _, empty in
+                            if !empty {
+                                disarmStop()
+                            } else if status == .working || status == .needsApproval {
+                                armStopDelay()
+                            }
+                        }
+                        .onDisappear { disarmStop() }
+                        .onChange(of: prefill) { _, incoming in
+                            guard let incoming else { return }
+                            text = AskAnother.prefilled(incoming, draft: text)
+                            focused = true
+                            prefill = nil
+                        }
+                        .onChange(of: sessionId) { _, _ in
+                            sendingFor = nil
+                            takesTranscript = false
+                            dictation?.stop()
+                            beforeDictation = ""
+                            attachments = []
+                            text = UserDefaults.standard.string(forKey: draftKey) ?? ""
+                        }
+                        .onChange(of: text) { _, t in
+                            let d = UserDefaults.standard
+                            if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                d.removeObject(forKey: draftKey)
+                            } else {
+                                d.set(t, forKey: draftKey)
+                            }
+                        }
+
                     Button {
                         // Walk mode listening: stop it here and finish the message by hand.
                         let walk = voiceControls()
@@ -1710,9 +1722,11 @@ struct Composer: View {
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
-                    .tint(isDictating ? Theme.error : Theme.textSecondary)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(isDictating ? Theme.error : Theme.textSecondary)
                     .disabled(status == .done)
                     .accessibilityLabel(isDictating ? "Stop dictation" : "Dictate")
+
                     if showsStop {
                         // Nothing typed while it works: stop its turn instead (Esc on the Mac).
                         Button { connection.interrupt(sessionId) } label: {
@@ -1743,16 +1757,17 @@ struct Composer: View {
                         .accessibilityLabel("Send")
                     }
                 }
-                .padding(.horizontal, 6).padding(.bottom, 6)
+                .padding(.horizontal, 6).padding(.vertical, 4)
             }
             // A tap anywhere in the box that isn't a control goes to the text field.
-            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
             .onTapGesture { if status != .done { focused = true } }
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Theme.hairline))
-            .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 1))
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 6)
+        .padding(.horizontal, Theme.Spacing.md).padding(.top, 4).padding(.bottom, 8)
         .background(Theme.canvas)
         .onChange(of: dictation?.transcript) { _, transcript in
             if takesTranscript, let transcript, isDictating || !transcript.isEmpty {
@@ -2807,18 +2822,21 @@ struct HelperLinks: View {
     private func chip(_ s: SessionSummary, _ title: String, _ symbol: String) -> some View {
         NavigationLink(value: s.id) {
             HStack(spacing: 6) {
-                AgentAvatar(agent: s.agent, size: 20)
-                Text(title).lineLimit(1)
-                // What it's doing now: working, waiting on you, or done.
+                AgentSquareAvatar(agent: s.agent, size: 20, radius: 6)
+                Text(title)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
                 switch s.status {
-                case .working: WorkingHelm(color: Theme.color(for: s.agent))
-                case .needsApproval: Image(systemName: "hand.raised.fill").foregroundStyle(Theme.attention)
-                default: Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                case .working: WorkingHelm(color: Theme.color(for: s.agent)).frame(width: 14, height: 14)
+                case .needsApproval: Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(Theme.attention)
+                case .error: Image(systemName: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(Theme.error)
+                default: Image(systemName: "checkmark").font(.caption2.weight(.semibold)).foregroundStyle(Theme.textSecondary)
                 }
             }
-            .font(.footnote.weight(.medium))
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Theme.color(for: s.agent).opacity(0.12), in: Capsule())
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(Theme.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -3637,18 +3655,22 @@ struct GoalStrip: View {
 
     var body: some View {
         Button(action: open) {
-            HStack(spacing: 8) {
-                Image(systemName: "scope").font(.footnote).foregroundStyle(Theme.textSecondary)
-                Text(brief.text.split(separator: "\n").first.map(String.init) ?? brief.text)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1).truncationMode(.tail)
-                Spacer(minLength: 4)
-                Text("rev \(brief.rev)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
-                Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
+            VStack(spacing: 0) {
+                Divider().overlay(Theme.hairline)
+                HStack(spacing: 6) {
+                    Image(systemName: "scope").font(.caption.weight(.medium)).foregroundStyle(Theme.textSecondary)
+                    Text(brief.text.split(separator: "\n").first.map(String.init) ?? brief.text)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text("rev \(brief.rev)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                    Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 6)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .frame(maxWidth: .infinity)
             .background(Theme.canvas)
             .contentShape(Rectangle())
         }

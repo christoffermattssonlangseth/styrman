@@ -70,7 +70,7 @@ struct CommandView: View {
         VStack(spacing: 0) {
             header
             ScrollView {
-                VStack(spacing: 22) {
+                VStack(spacing: Theme.Spacing.lg) {
                     if !connected {
                         Label("Not connected to your Mac. What you write is saved as an idea, ready for when you're back.",
                               systemImage: "lightbulb.max")
@@ -81,12 +81,12 @@ struct CommandView: View {
                     if let s = pickedSession { LatestReply(session: s) { open(s.id) } }
                     tiles
                 }
-                .padding(.horizontal, 24).padding(.top, 28).padding(.bottom, 24)
-                .frame(maxWidth: 980)
+                .padding(.horizontal, Theme.Spacing.lg).padding(.top, Theme.Spacing.md).padding(.bottom, Theme.Spacing.lg)
+                .frame(maxWidth: 960)
                 .frame(maxWidth: .infinity)
             }
         }
-        .background(CommandBackground())
+        .background(Theme.canvas.ignoresSafeArea())
         .onAppear {
             if pickedSession == nil { picked = order.first?.id }
             focused = true
@@ -123,12 +123,20 @@ struct CommandView: View {
 
     private var header: some View {
         HStack {
-            Label("Command", systemImage: "sparkles").font(.headline)
+            Label("Command", systemImage: "sparkles")
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
             Spacer()
-            Button(action: close) { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
-                .buttonStyle(.bordered)
+            Button(action: close) {
+                Label("Chats", systemImage: "bubble.left.and.bubble.right")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 20).padding(.vertical, 12)
+        .padding(.horizontal, Theme.Spacing.lg).padding(.vertical, 10)
     }
 
     // MARK: The message box
@@ -140,12 +148,12 @@ struct CommandView: View {
 
     private var composer: some View {
         let tints = targets.map { Theme.color(for: $0.agent) }
-        let stroke = tints.isEmpty ? [Color.primary.opacity(0.15), Color.primary.opacity(0.15)]
-            : tints.count == 1 ? [tints[0], tints[0]] : tints
-        return VStack(alignment: .leading, spacing: 8) {
+        let border = tints.count == 1 ? tints[0].opacity(0.65) : Theme.hairline
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             TextField(placeholder, text: $text, axis: .vertical)
                 .textFieldStyle(.plain)
-                .font(.title3)
+                .font(.body)
+                .foregroundStyle(Theme.textPrimary)
                 .lineLimit(2...10)
                 .focused($focused)
                 #if targetEnvironment(macCatalyst)
@@ -156,19 +164,20 @@ struct CommandView: View {
                     send()
                 }
                 #endif
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.sm) {
                 IdeasButton(folder: pickedSession?.cwd,
                             machine: pickedSession.flatMap { machines.connection(for: $0.id).credentials?.deviceId }) { idea in
                     text = text.isEmpty ? idea : text + "\n" + idea
                     focused = true
                 }
-                Text(toLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(toLine).font(.caption).foregroundStyle(Theme.textSecondary).lineLimit(1)
                 Spacer()
                 Button(action: send) {
-                    Image(systemName: connected ? "arrow.up" : "lightbulb.max.fill").font(.body.weight(.bold))
-                        .frame(width: 38, height: 38)
-                        .background(canSend ? AnyShapeStyle(Theme.solid) : AnyShapeStyle(Color.primary.opacity(0.12)), in: Circle())
-                        .foregroundStyle(canSend ? Theme.onSolid : .secondary)
+                    Image(systemName: connected ? "arrow.up" : "lightbulb.max.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 34, height: 34)
+                        .background(canSend ? Theme.solid : Theme.bubble, in: Circle())
+                        .foregroundStyle(canSend ? Theme.onSolid : Theme.textSecondary)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -176,13 +185,11 @@ struct CommandView: View {
                 .accessibilityLabel(!connected ? "Save as idea" : targets.count > 1 ? "Send to \(targets.count) agents" : "Send")
             }
         }
-        .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 10)
-        .background(Theme.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous)
-            .strokeBorder(LinearGradient(colors: stroke, startPoint: .leading, endPoint: .trailing).opacity(0.8),
-                          lineWidth: 1.5))
-        .shadow(color: (tints.first ?? .clear).opacity(0.18), radius: 24, y: 8)
-        .frame(maxWidth: 760)
+        .padding(.horizontal, Theme.Spacing.lg).padding(.top, 14).padding(.bottom, 10)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous)
+            .strokeBorder(border, lineWidth: tints.count == 1 ? 1.5 : 1))
+        .frame(maxWidth: 720)
     }
 
     private var placeholder: String {
@@ -269,26 +276,27 @@ private struct AgentTile: View {
         let tint = Theme.color(for: s.agent)
         let on = picked == s.id || also.contains(s.id)
         let inTile = picked.map { p in p == s.id || tile.helpers.contains { $0.id == p } } ?? false
-        VStack(alignment: .leading, spacing: 8) {
+        let accentBar: Color? = s.status == .needsApproval ? Theme.attention : (s.status == .error ? Theme.error : nil)
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
             row(s, main: true)
             if !tile.helpers.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(tile.helpers) { h in row(h, main: false) }
-                }
-                .padding(.leading, 10)
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(Color.primary.opacity(0.12)).frame(width: 1)
+                ForEach(tile.helpers) { h in
+                    Divider().overlay(Theme.hairline).padding(.leading, 24)
+                    row(h, main: false)
                 }
             }
         }
-        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface.opacity(inTile ? 1 : 0.6), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(on ? tint : inTile ? tint.opacity(0.5) : Color.primary.opacity(0.08), lineWidth: on ? 2 : 1))
-        .shadow(color: on ? tint.opacity(0.3) : .clear, radius: 14)
-        .scaleEffect(inTile ? 1.0 : 0.98)
-        .animation(.snappy(duration: 0.18), value: inTile)
+        .background(Theme.surface, in: shape)
+        .overlay(shape.strokeBorder(on ? tint : inTile ? tint.opacity(0.55) : Theme.hairline, lineWidth: on ? 1.5 : 1))
+        .overlay(alignment: .leading) {
+            if let accentBar {
+                Rectangle().fill(accentBar).frame(width: 3)
+            }
+        }
+        .clipShape(shape)
+        .animation(Theme.Motion.snappy, value: inTile)
     }
 
     private func row(_ s: SessionSummary, main: Bool) -> some View {
@@ -297,24 +305,59 @@ private struct AgentTile: View {
         return Button {
             pick(s.id, Self.adding)
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    StatusDot(session: s)
-                    Text(main ? CommandView.label(s) : "\(s.agent.displayName)\(s.name.map { " · \($0)" } ?? "")")
-                        .font(main ? .subheadline.weight(.semibold) : .footnote.weight(on ? .semibold : .regular))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let n = numbers[s.id], n <= 9 {
-                        Text("⌘\(n)").font(.caption2.monospaced()).foregroundStyle(.tertiary)
+            if main {
+                HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                    AgentSquareAvatar(agent: s.agent, size: 36, radius: 10)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(s.name ?? s.repoName)
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if let n = numbers[s.id], n <= 9 {
+                                Text("⌘\(n)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        SessionStatusPill(
+                            status: s.status,
+                            agent: s.agent,
+                            activity: s.activity,
+                            resting: s.isResting
+                        )
                     }
                 }
-                if main || on {
-                    Text(line(s)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                .padding(Theme.Spacing.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            } else {
+                HStack(spacing: Theme.Spacing.sm) {
+                    AgentSquareAvatar(agent: s.agent, size: 24, radius: 7)
+                    Text("\(s.agent.displayName)\(s.name.map { " · \($0)" } ?? "")")
+                        .font(.subheadline.weight(on ? .semibold : .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if s.status == .working {
+                        WorkingHelm(color: tint).frame(width: 14, height: 14)
+                    } else if s.status == .needsApproval {
+                        Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(Theme.attention)
+                    } else if s.status == .error {
+                        Image(systemName: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(Theme.error)
+                    }
+                    if let n = numbers[s.id], n <= 9 {
+                        Text("⌘\(n)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                    }
                 }
+                .padding(.leading, 24).padding(.trailing, Theme.Spacing.md).padding(.vertical, 8)
+                .background(on ? tint.opacity(0.14) : .clear)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, main ? 0 : 3).padding(.horizontal, main ? 0 : 6)
-            .background(!main && on ? tint.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -378,22 +421,30 @@ private struct LatestReply: View {
     var body: some View {
         if let reply {
             Button(action: open) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Circle().fill(Theme.color(for: session.agent)).frame(width: 7, height: 7)
-                        Text(CommandView.label(session))
-                        Text(reply.at, format: .relative(presentation: .named)).foregroundStyle(.tertiary)
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        AgentSquareAvatar(agent: session.agent, size: 24, radius: 7)
+                        Text(session.name ?? session.repoName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Text("·").foregroundStyle(.tertiary)
+                        Text(reply.at, format: .relative(presentation: .named))
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
                         Spacer()
-                        Text("Open chat").foregroundStyle(.tertiary)
+                        Text("Open chat")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.textSecondary)
                     }
-                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     ReplyText(raw: reply.text)
-                        .frame(maxHeight: 220, alignment: .top)
+                        .frame(maxHeight: 200, alignment: .top)
                         .clipped()
                         .multilineTextAlignment(.leading)
                 }
-                .padding(16)
-                .frame(maxWidth: 760, alignment: .leading)
+                .padding(Theme.Spacing.lg)
+                .frame(maxWidth: 720, alignment: .leading)
+                .styrmanCard()
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

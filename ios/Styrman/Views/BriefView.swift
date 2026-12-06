@@ -220,11 +220,10 @@ struct BriefView: View {
     }
 
     private var decisionsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Needs you")
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text("Needs approval")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.attention)
-                .textCase(.uppercase)
                 .padding(.horizontal, 4)
 
             ForEach(openDecisions, id: \.permission.request) { entry in
@@ -244,7 +243,6 @@ struct BriefView: View {
             Text("Agents")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.textSecondary)
-                .textCase(.uppercase)
             Spacer()
             if let brief, !candidates.isEmpty {
                 // Joining = being sent the goal: the brief remembers who has it.
@@ -298,25 +296,28 @@ private struct BriefDecisionCard: View {
     let open: () -> Void
 
     var body: some View {
-        let tint = Theme.color(for: member.agent)
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(tint)
-                    .frame(width: 8, height: 8)
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            HStack(spacing: Theme.Spacing.sm) {
+                AgentSquareAvatar(agent: member.agent, size: 32, radius: 9)
                 Text(memberLabel(member))
-                    .font(.subheadline.weight(.semibold))
+                    .font(.headline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                 if isHelper {
                     HelperTag()
                 }
-                Spacer(minLength: 8)
-                Button("Open chat", action: open)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Spacer(minLength: Theme.Spacing.sm)
+                Button(action: open) {
+                    Text("Open chat")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
+
+            Divider().overlay(Theme.hairline)
 
             Group {
                 if permission.isQuestion {
@@ -329,19 +330,16 @@ private struct BriefDecisionCard: View {
                         title: displayTitle(permission.tool, cwd: member.cwd),
                         sessionId: member.id,
                         cwd: member.cwd,
-                        pinned: true
+                        pinned: true,
+                        embedded: true
                     )
                 }
             }
             .id(permission.request)
         }
-        .padding(16)
+        .padding(Theme.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Theme.attention.opacity(0.45), lineWidth: 1)
-        )
+        .styrmanCard(accentBar: Theme.attention)
     }
 }
 
@@ -416,37 +414,36 @@ private struct BriefGoalCard: View {
                 editorBody
             }
         }
-        .padding(18)
+        .padding(Theme.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 1)
-        )
+        .styrmanCard()
     }
 
     private func displayBody(_ brief: Brief) -> some View {
         let updatedDate = Date(timeIntervalSince1970: Double(brief.updatedMs) / 1000)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            HStack(spacing: Theme.Spacing.sm) {
                 Text("Goal")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
-                    .textCase(.uppercase)
                 Text("rev \(brief.rev) · edited \(updatedDate, format: .relative(presentation: .named))")
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
-                Spacer(minLength: 8)
-                Button("Edit", action: beginEdit)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(connection.state != .connected || !connection.briefsSupported)
+                Spacer(minLength: Theme.Spacing.sm)
+                Button(action: beginEdit) {
+                    Text("Edit")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(connection.state != .connected || !connection.briefsSupported)
             }
 
             Text(brief.text)
-                .font(.title3)
+                .font(.body.weight(.medium))
                 .foregroundStyle(Theme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
@@ -553,15 +550,11 @@ private struct BriefMemberRow: View {
         let tint = Theme.color(for: member.agent)
         let state = revState
 
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             header(tint: tint, state: state)
 
             if let note = state.note {
                 staleBanner(note: note, isStale: state.isStale)
-            }
-
-            if member.status == .working {
-                workingLine(tint: tint)
             }
 
             answerBody
@@ -570,54 +563,59 @@ private struct BriefMemberRow: View {
                 replyBar
             }
         }
-        .padding(16)
+        .padding(Theme.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(state.isStale ? Theme.attention.opacity(0.35) : Theme.hairline, lineWidth: 1)
-        )
+        .styrmanCard(accentBar: state.isStale ? Theme.attention : (member.status == .error ? Theme.error : nil))
         .onChange(of: member.updatedMs) { _, _ in
             if sent { sent = false }
         }
     }
 
     private func header(tint: Color, state: BriefRevState) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(tint)
-                .frame(width: 9, height: 9)
+        HStack(alignment: .top, spacing: Theme.Spacing.md) {
+            AgentSquareAvatar(agent: member.agent, size: 36, radius: 10)
 
-            Text(memberLabel(member))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(memberLabel(member))
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    if isHelper {
+                        HelperTag()
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: open) {
+                        Text("Open")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
 
-            if isHelper {
-                HelperTag()
-            }
-
-            statusView(tint: tint)
-
-            Spacer(minLength: 6)
-
-            if let badge = state.badgeText {
-                Text(badge)
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(state.isStale ? Theme.attention : Theme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        state.isStale ? Theme.attention.opacity(0.14) : Theme.bubble,
-                        in: Capsule()
+                HStack(spacing: 6) {
+                    SessionStatusPill(
+                        status: member.status,
+                        agent: member.agent,
+                        activity: member.activity,
+                        resting: member.isResting
                     )
-                    .lineLimit(1)
+                    if let badge = state.badgeText {
+                        Text(badge)
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(state.isStale ? Theme.attention : Theme.textSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                state.isStale ? Theme.attention.opacity(0.14) : Theme.bubble,
+                                in: Capsule()
+                            )
+                            .lineLimit(1)
+                    }
+                }
             }
-
-            Button("Open chat", action: open)
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
         }
     }
 
@@ -723,9 +721,9 @@ private struct BriefMemberRow: View {
                     .font(.callout)
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1...5)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.vertical, 9)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
                     .onChange(of: reply) { _, new in
                         if !new.isEmpty, sent { sent = false }
                     }

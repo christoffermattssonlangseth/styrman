@@ -51,6 +51,22 @@ struct ReplyText: View {
                     Text(text).font(replyFont.font).lineSpacing(3)
                         .foregroundStyle(Theme.textPrimary)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                case .code(let code) where terminal:
+                    Text(code).font(terminalFont).lineSpacing(2)
+                        .foregroundStyle(Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .code(let code):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(code)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(Theme.textPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 case .table(let header, let rows, let widths):
                     TableBlock(header: header, rows: rows, widths: widths)
                 }
@@ -60,6 +76,7 @@ struct ReplyText: View {
 
     fileprivate enum Block {
         case text(AttributedString)
+        case code(String)
         case table(header: [AttributedString], rows: [[AttributedString]], widths: [Int])
     }
 
@@ -91,6 +108,8 @@ struct ReplyText: View {
                     case .text(let text):
                         let end = text.characters.index(text.startIndex, offsetBy: min(remaining, text.characters.count))
                         visible.append(.text(AttributedString(text[..<end])))
+                    case .code(let code):
+                        visible.append(.code(String(code.prefix(remaining))))
                     case .table(let header, let rows, let widths):
                         let rowsShown = rows.count * remaining / length
                         visible.append(.table(header: header, rows: Array(rows.prefix(rowsShown)), widths: widths))
@@ -115,12 +134,29 @@ struct ReplyText: View {
         if let cached = cache.object(forKey: key) { return cached }
         let parsed = ReplyMarkdown.blocks(raw)
         var lengths: [Int] = []
-        let blocks: [Block] = parsed.map { block in
+        var blocks: [Block] = []
+        for block in parsed {
             switch block {
             case .text(let text):
-                let formatted = inline(text)
-                lengths.append(formatted.characters.count)
-                return .text(formatted)
+                if text.contains("```") {
+                    for part in fenceParts(text) {
+                        switch part {
+                        case .prose(let p):
+                            let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { continue }
+                            let formatted = inlineProse(trimmed)
+                            lengths.append(formatted.characters.count)
+                            blocks.append(.text(formatted))
+                        case .code(let c):
+                            lengths.append(c.count)
+                            blocks.append(.code(c))
+                        }
+                    }
+                } else {
+                    let formatted = inlineProse(text)
+                    lengths.append(formatted.characters.count)
+                    blocks.append(.text(formatted))
+                }
             case .table(let header, let rows):
                 var length = header.reduce(1) { $0 + $1.count + 3 }
                 var widths = header.map(\.count)
@@ -133,7 +169,7 @@ struct ReplyText: View {
                     length += 1
                 }
                 lengths.append(length)
-                return .table(header: header.map(inline), rows: rows.map { $0.map(inline) }, widths: widths)
+                blocks.append(.table(header: header.map(inline), rows: rows.map { $0.map(inline) }, widths: widths))
             }
         }
         let result = Prepared(blocks, lengths: lengths)

@@ -179,33 +179,40 @@ struct WorkLine: View {
         let failed = tools.contains { $0.status == .failed }
 
         Button { open = true } label: {
-            HStack(spacing: 8) {
-                icon(tools: tools, running: isRunning)
-                    .frame(width: 18)
-                if isRunning {
-                    Shimmer(text: activeTool.map { StepsRow.doing($0.tool.kind) } ?? "Working", color: .secondary)
-                } else {
-                    Text(Self.label(items, cwd: cwd, duration: duration))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if items.count == 1, let only = tools.first,
-                       only.tool.kind == .edit, let diffs = FileDiff.from(only.tool) {
-                        DiffCounts(diffs: diffs)
+            VStack(spacing: 0) {
+                Divider().overlay(Theme.hairline)
+                HStack(spacing: 6) {
+                    icon(tools: tools, running: isRunning)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 16)
+                    if isRunning {
+                        Shimmer(text: activeTool.map { StepsRow.doing($0.tool.kind) } ?? "Working", color: .secondary)
+                    } else {
+                        Text(Self.label(items, cwd: cwd, duration: duration))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if items.count == 1, let only = tools.first,
+                           only.tool.kind == .edit, let diffs = FileDiff.from(only.tool) {
+                            DiffCounts(diffs: diffs)
+                        }
+                        if failed {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Theme.error)
+                        }
                     }
-                    if failed {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.tertiary)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.tertiary)
-                Spacer(minLength: 0)
+                .font(.footnote)
+                .foregroundStyle(Theme.textSecondary)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Divider().overlay(Theme.hairline)
             }
-            .font(.footnote)
-            .foregroundStyle(Theme.textSecondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
