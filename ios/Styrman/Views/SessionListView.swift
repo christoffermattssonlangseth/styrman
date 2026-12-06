@@ -1325,14 +1325,17 @@ struct SessionCard: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityValue(Theme.label(for: session.status))
 
-                ViewThatFits(in: .horizontal) {
-                    metaRow(stacked: false)
-                    metaRow(stacked: true)
-                }
+                metaRow
+            }
+            // Helpers at the card's edge, so the card stays two lines however long
+            // the status is.
+            if !helpers.isEmpty, let onToggleHelpers {
+                HelperAvatarToggle(agents: helpers, shut: helpersShut, showOverflow: true, action: onToggleHelpers)
+                    .fixedSize()
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, Theme.Spacing.md)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         // Anywhere else on the card opens it too (the helpers' avatars toggle them).
         .contentShape(Rectangle())
@@ -1340,8 +1343,8 @@ struct SessionCard: View {
     }
 
     @ViewBuilder
-    private func metaRow(stacked: Bool) -> some View {
-        let statusAndTime = Button { onOpen?() } label: {
+    private var metaRow: some View {
+        Button { onOpen?() } label: {
             HStack(spacing: 6) {
                 SessionStatusPill(
                     status: session.status,
@@ -1349,33 +1352,17 @@ struct SessionCard: View {
                     activity: session.activity,
                     resting: session.isResting
                 )
-                .fixedSize(horizontal: !stacked, vertical: false)
+                .layoutPriority(-1)
                 Text("·")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
-                time
-                Spacer(minLength: 4)
+                time.fixedSize()
+                Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-
-        if stacked {
-            VStack(alignment: .leading, spacing: 6) {
-                statusAndTime
-                if !helpers.isEmpty, let onToggleHelpers {
-                    HelperAvatarToggle(agents: helpers, shut: helpersShut, showOverflow: true, action: onToggleHelpers)
-                }
-            }
-        } else {
-            HStack(spacing: 6) {
-                statusAndTime
-                if !helpers.isEmpty, let onToggleHelpers {
-                    HelperAvatarToggle(agents: helpers, shut: helpersShut, showOverflow: true, action: onToggleHelpers)
-                }
-            }
-        }
     }
 
     private var helperBody: some View {
