@@ -260,10 +260,7 @@ struct SessionListView: View {
                 let topIds = Set(tops.map(\.id))
                 cards(tops + all.filter { !topIds.contains($0.id) }, arranging: true)
             } else {
-                if !active.isEmpty {
-                    Color.clear.frame(height: 6).plainRow()
-                    cards(active)
-                }
+                cards(active)
                 group(SessionSection.done.title, done)
             }
         }
@@ -308,9 +305,9 @@ struct SessionListView: View {
             .overlay(alignment: .topTrailing) {
                 if inboxCount > 0 {
                     Text("\(inboxCount)")
-                        .font(.system(size: 9, weight: .bold)).monospacedDigit()
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .font(.caption2.weight(.bold)).monospacedDigit()
+                        .foregroundStyle(Theme.onSolid)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Theme.attention, in: Capsule())
                         .offset(x: 8, y: -6)
                 }
@@ -585,14 +582,24 @@ struct SessionListView: View {
             }
             if s.status == .needsApproval, timeline.isLive,
                let permission = timeline.openPermissions.last {
+                Divider()
+                    .overlay(Theme.hairline)
+                    .padding(.horizontal, Theme.Spacing.md)
                 SessionQuickApproval(session: s.id, cwd: s.cwd, permission: permission)
                     .environment(connection)
                     .id(permission.request)
-                    .padding(.horizontal, 12).padding(.bottom, 10)
+                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.top, Theme.Spacing.sm)
+                    .padding(.bottom, Theme.Spacing.md)
             }
         }
         .padding(.top, gap)
-        .rowBlock(first: first, last: last, gap: gap)
+        .rowBlock(
+            first: first,
+            last: last,
+            gap: gap,
+            accentBar: s.status == .needsApproval ? Theme.attention : (s.status == .error ? Theme.error : nil)
+        )
         .swipeActions(edge: .trailing) {
             Button(s.status == .done ? "Remove" : "Stop sharing", role: .destructive) {
                 connection.stopSharing(s.id)
@@ -686,62 +693,60 @@ private struct SessionQuickApproval: View {
 
     var body: some View {
         if let allow = permission.options.first(where: { $0.kind == .allowOnce }) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                 if let diffs = connection.timeline(for: session).diffs(for: permission) {
                     DiffPreview(diffs: diffs, cwd: cwd, maxLines: 6)
+                } else if permission.tool.kind == .execute {
+                    Text(displayTitle(permission.tool, cwd: cwd))
+                        .font(.system(.footnote, design: .monospaced))
+                        .foregroundStyle(Theme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 } else {
                     Text(displayTitle(permission.tool, cwd: cwd))
-                        .font(permission.tool.kind == .execute ? Theme.mono : .callout)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
                 if let reason = permission.reason, !reason.isEmpty {
-                    Text(reason).font(.footnote).foregroundStyle(.secondary)
+                    Text(reason).font(.footnote).foregroundStyle(Theme.textSecondary)
                 }
                 let deny = permission.options.first(where: { $0.kind == .rejectOnce })
                 let rest = permission.options.filter { $0.id != allow.id && $0.id != deny?.id }
-                // In a narrow column (the Mac's sidebar) the words don't fit and the
-                // buttons were squeezed into tall slivers: fall back to icons.
+                // In a narrow column (the Mac's sidebar) or large Dynamic Type, fall back to
+                // icon-only buttons so labels never squeeze into vertical slivers.
                 ViewThatFits(in: .horizontal) {
                     approvalButtons(allow: allow, deny: deny, rest: rest, compact: false)
                     approvalButtons(allow: allow, deny: deny, rest: rest, compact: true)
                 }
                 .disabled(answering || connection.state != .connected)
             }
-            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
         }
     }
 
     private func approvalButtons(allow: PermissionOption, deny: PermissionOption?, rest: [PermissionOption],
                                  compact: Bool) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.sm) {
             Button { answer(allow) } label: {
                 Label("Allow once", systemImage: "checkmark")
                     .labelStyle(compact ? AnyLabelStyle.iconOnly : .titleAndIcon)
                     .fixedSize()
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.onSolid)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Theme.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StyrmanPrimaryButtonStyle())
+            .accessibilityLabel("Allow once")
             if let deny {
                 Button(role: .destructive) { answer(deny) } label: {
                     Label("Deny", systemImage: "xmark")
                         .labelStyle(compact ? AnyLabelStyle.iconOnly : .titleAndIcon)
                         .fixedSize()
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.color(for: .error))
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Theme.color(for: .error).opacity(0.6))
-                        )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StyrmanDestructiveButtonStyle())
+                .accessibilityLabel("Deny")
             }
             if !rest.isEmpty {
                 Menu {
@@ -751,9 +756,13 @@ private struct SessionQuickApproval: View {
                         }
                     }
                 } label: {
-                    Label("More approval options", systemImage: "ellipsis.circle")
-                        .labelStyle(.iconOnly)
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
+                .accessibilityLabel("More approval options")
             }
             if answering { ProgressView().controlSize(.small) }
         }
@@ -858,15 +867,27 @@ private struct SectionTitle: View {
 extension View {
     /// A row of a section's shared rounded block.
     /// `gap`: clear space above the block, between one card and the next.
-    func rowBlock(first: Bool, last: Bool, gap: CGFloat = 0) -> some View {
-        listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+    func rowBlock(first: Bool, last: Bool, gap: CGFloat = 0, accentBar: Color? = nil) -> some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: first ? Theme.Radius.card : 0,
+            bottomLeadingRadius: last ? Theme.Radius.card : 0,
+            bottomTrailingRadius: last ? Theme.Radius.card : 0,
+            topTrailingRadius: first ? Theme.Radius.card : 0,
+            style: .continuous
+        )
+        return listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 0, leading: Theme.Spacing.lg, bottom: 0, trailing: Theme.Spacing.lg))
             .listRowBackground(
-                UnevenRoundedRectangle(topLeadingRadius: first ? 14 : 0, bottomLeadingRadius: last ? 14 : 0,
-                                       bottomTrailingRadius: last ? 14 : 0, topTrailingRadius: first ? 14 : 0,
-                                       style: .continuous)
+                shape
                     .fill(Theme.surface)
-                    .padding(.horizontal, 16)
+                    .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 1))
+                    .overlay(alignment: .leading) {
+                        if let accentBar {
+                            Rectangle().fill(accentBar).frame(width: 3)
+                        }
+                    }
+                    .clipShape(shape)
+                    .padding(.horizontal, Theme.Spacing.lg)
                     .padding(.top, gap)
             )
     }
@@ -1076,6 +1097,7 @@ struct SessionCard: View {
     /// The machine it's on, when there's more than one.
     var machine: String? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var tint: Color { Theme.color(for: session.agent) }
 
     var body: some View {
@@ -1083,10 +1105,10 @@ struct SessionCard: View {
         HStack(spacing: 10) {
             if helping {
                 Image(systemName: "arrow.turn.down.right")
-                    .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                    .font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
             }
             Image(systemName: Theme.symbol(for: session.agent))
-                .font(.system(size: 13, weight: .bold))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(tint)
                 .frame(width: 22)
                 .accessibilityLabel(session.agent.displayName)
@@ -1130,10 +1152,10 @@ struct SessionCard: View {
             Spacer(minLength: 6)
             trailing
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .frame(minHeight: 50)
+        .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 6)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
-        .animation(.easeOut(duration: 0.25), value: session.status)
+        .animation(reduceMotion ? nil : Theme.Motion.snappy, value: session.status)
         .accessibilityElement(children: .combine)
         .accessibilityValue(Theme.label(for: session.status))
         .accessibilityAddTraits(.isButton)
@@ -1164,14 +1186,14 @@ struct SessionCard: View {
             WorkingHelm(color: tint).frame(width: 30)
         case .needsApproval:
             HStack(spacing: 4) {
-                Image(systemName: "hand.raised.fill").font(.system(size: 10)).foregroundStyle(Theme.attention)
+                Image(systemName: "hand.raised.fill").font(.caption2.weight(.medium)).foregroundStyle(Theme.attention)
                 time
             }
         case .error:
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.color(for: .error))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.error)
                 time
             }
         case .done, .unknown:
@@ -1274,8 +1296,8 @@ struct ConnectionPill: View {
         }
         .font(.footnote.weight(.medium))
         .padding(.horizontal, 14).padding(.vertical, 9)
-        .background(.regularMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+        .background(Theme.surface, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
     }
 
     private var text: String {
@@ -1294,9 +1316,9 @@ private struct UnpairedCard: View {
                 .font(.subheadline.weight(.medium))
             Button("Pair again") { connection.forget() }.buttonStyle(.borderedProminent)
         }
-        .padding(14)
+        .padding(Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .styrmanCard(accentBar: Theme.error)
     }
 }
 

@@ -500,11 +500,9 @@ struct SessionDetailView: View {
                     VStack(alignment: .center, spacing: 0) {
                         Text(summary.name ?? summary.repoName).font(.headline).lineLimit(1)
                         HStack(spacing: 4) {
-                            Image(systemName: "circle.fill").font(.system(size: 6))
-                                .foregroundStyle(summary.status == .working ? Theme.accent
-                                      : summary.status.needsUser ? Theme.attention
-                                      : summary.status == .done ? Color.secondary : Theme.live)
-                                .symbolEffect(.pulse, options: .repeating, isActive: summary.status == .working)
+                            Circle()
+                                .fill(Theme.color(for: summary.agent))
+                                .frame(width: 7, height: 7)
                             if summary.name != nil {
                                 Text(summary.repoName).foregroundStyle(.secondary).lineLimit(1)
                                 Text("·").foregroundStyle(.tertiary)
@@ -945,10 +943,8 @@ struct SelectableText: UIViewRepresentable {
     func updateUIView(_ v: UITextView, context: Context) {}
 
     /// Markdown's inline styles (bold, italic, code, links) as UIKit attributes.
-    static func render(_ text: AttributedString) -> NSAttributedString {
-        let sans = UIFont.preferredFont(forTextStyle: .body)
-        // Replies read as prose: a serif at the body size (it scales with Dynamic Type).
-        let body = sans.fontDescriptor.withDesign(.serif).map { UIFont(descriptor: $0, size: 0) } ?? sans
+    static func render(_ text: AttributedString, replyFont: ReplyFont = .defaultValue) -> NSAttributedString {
+        let body = replyFont.uiFont
         let para = NSMutableParagraphStyle()
         para.lineSpacing = 3
         let out = NSMutableAttributedString()
@@ -991,7 +987,7 @@ struct ActionIcon: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
+                .font(.callout.weight(.medium))
                 .foregroundStyle(tint)
                 .symbolEffect(.variableColor.iterative, isActive: animating)
                 .contentTransition(.symbolEffect(.replace))
@@ -1062,6 +1058,8 @@ struct PermissionCard: View {
     var cwd: String? = nil
     /// Pinned above the message box: tighter, so the conversation stays visible.
     var pinned = false
+    /// Inside another card (e.g. InboxCard): omit the outer card chrome to avoid double-framing.
+    var embedded = false
     @State private var sent: String?
     @State private var showAll = false
     @State private var fullHeight: CGFloat = 0
@@ -1084,10 +1082,10 @@ struct PermissionCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: pinned ? 10 : 12) {
+        VStack(alignment: .leading, spacing: pinned ? Theme.Spacing.sm : Theme.Spacing.md) {
             HStack {
                 HStack(spacing: 6) {
-                    Image(systemName: "hand.raised.fill").font(.caption).foregroundStyle(Theme.attention)
+                    Image(systemName: "hand.raised.fill").font(.caption.weight(.medium)).foregroundStyle(Theme.attention)
                     Text(item.isOpen ? "Allow this?" : "Permission")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
@@ -1098,7 +1096,7 @@ struct PermissionCard: View {
                 }
             }
 
-            // What it's about, compact: commands in a small monospaced box, edits as a diff.
+            // What it's about, compact: commands in a small monospaced well, edits as a diff.
             if let diffs = connection.timeline(for: sessionId).diffs(for: item) {
                 DiffPreview(diffs: diffs, cwd: cwd, maxLines: pinned ? 8 : 24)
             } else {
@@ -1108,7 +1106,7 @@ struct PermissionCard: View {
                     titleText(limit: showAll ? nil : limit)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10))
+                        .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 } else {
                     titleText(limit: showAll ? nil : limit)
                 }
@@ -1135,7 +1133,7 @@ struct PermissionCard: View {
                     Text(connection.state == .connected ? "Checking whether this request is still open…" : "Reconnect to answer from this phone.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                VStack(spacing: 8) {
+                VStack(spacing: Theme.Spacing.sm) {
                     ForEach(item.options) { opt in option(opt) }
                 }
                 if !pinned { countdown }
@@ -1143,20 +1141,25 @@ struct PermissionCard: View {
                 Text(text).font(.footnote).foregroundStyle(.secondary)
             }
         }
-        .padding(14)
+        .padding(embedded ? 0 : Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(item.isOpen ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline))
-        // An amber edge while it waits for you.
-        .overlay(alignment: .leading) {
-            if item.isOpen {
-                UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, style: .continuous)
-                    .fill(Theme.attention).frame(width: 3)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .modifier(OptionalCardChrome(enabled: !embedded, accentBar: item.isOpen ? Theme.attention : nil, filled: item.isOpen))
         .sensoryFeedback(.success, trigger: item.isOpen) { wasOpen, isOpen in wasOpen && !isOpen && sent != nil }
         .sensoryFeedback(.impact(weight: .medium), trigger: sent) { _, new in new != nil }
+    }
+
+    private struct OptionalCardChrome: ViewModifier {
+        let enabled: Bool
+        let accentBar: Color?
+        let filled: Bool
+
+        @ViewBuilder func body(content: Content) -> some View {
+            if enabled {
+                content.styrmanCard(accentBar: accentBar, filled: filled)
+            } else {
+                content
+            }
+        }
     }
 
     /// One option as a full-width row of the same shape as the others.
@@ -1186,12 +1189,12 @@ struct PermissionCard: View {
                         ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: deny ? "xmark" : opt.kind == .allowAlways ? "checkmark.seal" : opt.kind == .other ? "circle" : "checkmark")
-                            .font(.callout.weight(.semibold))
+                            .font(.callout.weight(.medium))
                     }
                 }
                 .frame(width: 20)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(head).font(.callout.weight(.semibold)).lineLimit(2)
+                    Text(head).font(.subheadline.weight(.semibold)).lineLimit(2)
                     if let code {
                         Text(code)
                             .font(.system(.caption, design: .monospaced))
@@ -1203,13 +1206,14 @@ struct PermissionCard: View {
                 Spacer(minLength: 0)
             }
             .multilineTextAlignment(.leading)
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .foregroundStyle(primary ? Theme.onSolid : deny ? Theme.color(for: .error) : Theme.textPrimary)
+            .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .foregroundStyle(primary ? Theme.onSolid : deny ? Theme.error : Theme.textPrimary)
             .background(primary ? AnyShapeStyle(Theme.solid) : AnyShapeStyle(deny ? Color.clear : Theme.bubble),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(deny ? Theme.color(for: .error).opacity(0.6) : .clear))
-            .contentShape(RoundedRectangle(cornerRadius: 12))
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                .strokeBorder(deny ? Theme.error.opacity(0.65) : .clear, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(sent != nil || !canAnswer)
@@ -1668,7 +1672,7 @@ struct Composer: View {
                         Button { pickingFiles = true } label: { Label("Files", systemImage: "folder") }
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 17, weight: .medium))
+                            .font(.body.weight(.medium))
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
@@ -1701,19 +1705,19 @@ struct Composer: View {
                         Task { await dictation.toggle() }
                     } label: {
                         Image(systemName: isDictating ? "stop.circle.fill" : "mic")
-                            .font(.system(size: 17, weight: .medium))
+                            .font(.body.weight(.medium))
                             .symbolEffect(.pulse, isActive: isDictating)
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
-                    .tint(isDictating ? Theme.accent : Theme.textSecondary)
+                    .tint(isDictating ? Theme.error : Theme.textSecondary)
                     .disabled(status == .done)
                     .accessibilityLabel(isDictating ? "Stop dictation" : "Dictate")
                     if showsStop {
                         // Nothing typed while it works: stop its turn instead (Esc on the Mac).
                         Button { connection.interrupt(sessionId) } label: {
                             Image(systemName: "stop.fill")
-                                .font(.system(size: 12, weight: .bold))
+                                .font(.caption.weight(.bold))
                                 .foregroundStyle(Theme.onSolid)
                                 .frame(width: 32, height: 32)
                                 .background(Theme.solid, in: Circle())
@@ -1725,14 +1729,14 @@ struct Composer: View {
                         Button(action: send) {
                             Group {
                                 if sending {
-                                    ProgressView().tint(.white)
+                                    ProgressView().tint(Theme.onSolid)
                                 } else {
-                                    Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
+                                    Image(systemName: "arrow.up").font(.subheadline.weight(.semibold))
                                 }
                             }
-                            .foregroundStyle(.white)
+                            .foregroundStyle(canSend || sending ? Theme.onSolid : Theme.textSecondary)
                             .frame(width: 32, height: 32)
-                            .background(canSend || sending ? Theme.accent : Theme.accent.opacity(0.35), in: Circle())
+                            .background(canSend || sending ? Theme.solid : Theme.bubble, in: Circle())
                         }
                         .buttonStyle(.plain)
                         .disabled(!canSend)
@@ -2139,7 +2143,7 @@ struct StepsRow: View {
                         Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                     }
                 }
-                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
                 Spacer(minLength: 0)
             }
             .font(.footnote)
@@ -3641,7 +3645,7 @@ struct GoalStrip: View {
                     .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
                 Text("rev \(brief.rev)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
-                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .frame(maxWidth: .infinity)

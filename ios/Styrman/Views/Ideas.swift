@@ -148,7 +148,7 @@ struct IdeasButton: View {
                     Text("\(count)").font(.caption.weight(.semibold)).monospacedDigit()
                 }
             }
-            .font(.system(size: 15, weight: .medium))
+            .font(.callout.weight(.medium))
             .foregroundStyle(count == 0 ? Theme.textSecondary : Theme.attention)
             .padding(.horizontal, 8)
             .frame(minWidth: 34, minHeight: 34)

@@ -157,7 +157,7 @@ struct InboxView: View {
                 emptyState
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 16) {
+                    LazyVStack(spacing: Theme.Spacing.md) {
                         if !digestEntries.isEmpty {
                             digestSection
                         }
@@ -169,7 +169,7 @@ struct InboxView: View {
                                 machine: machineName,
                                 open: { open(session.id) },
                                 markDone: {
-                                    withAnimation(.snappy(duration: 0.22)) {
+                                    withAnimation(Theme.Motion.snappy) {
                                         cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs)
                                     }
                                 }
@@ -177,8 +177,8 @@ struct InboxView: View {
                             .environment(connection)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 18)
+                    .padding(.horizontal, Theme.Spacing.lg)
+                    .padding(.vertical, Theme.Spacing.md)
                     .frame(maxWidth: 720)
                     .frame(maxWidth: .infinity)
                 }
@@ -210,7 +210,7 @@ struct InboxView: View {
             VStack(spacing: 0) {
                 ForEach(Array(digestEntries.enumerated()), id: \.element.item.id) { idx, entry in
                     if idx > 0 {
-                        Divider().padding(.leading, 16)
+                        Divider().padding(.leading, Theme.Spacing.lg)
                     }
                     let conn = machines.connection(for: entry.item.session)
                     let machineName = machines.several && !conn.host.isEmpty ? conn.host : nil
@@ -219,30 +219,16 @@ struct InboxView: View {
                     }
                 }
             }
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Theme.hairline, lineWidth: 1)
-            )
+            .styrmanCard()
         }
     }
 
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "checkmark.circle")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(Theme.textSecondary.opacity(0.7))
-            Text("Nothing needs you")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
-            Text("Open approvals, questions, and answers waiting for a reply appear here.")
-                .font(.subheadline)
-                .foregroundStyle(Theme.textSecondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 300)
-        }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ContentUnavailableView(
+            "Nothing needs you",
+            systemImage: "checkmark.circle",
+            description: Text("Open approvals, questions, and answers waiting for a reply appear here.")
+        )
     }
 }
 
@@ -297,10 +283,11 @@ private struct InboxCard: View {
         let permission = openPermission
         let tint = Theme.color(for: session.agent)
 
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             header(tint: tint)
 
             if let p = permission {
+                Divider().overlay(Theme.hairline)
                 Group {
                     if p.isQuestion {
                         QuestionCard(item: p, sessionId: session.id, pinned: true)
@@ -312,7 +299,8 @@ private struct InboxCard: View {
                             title: displayTitle(p.tool, cwd: session.cwd),
                             sessionId: session.id,
                             cwd: session.cwd,
-                            pinned: true
+                            pinned: true,
+                            embedded: true
                         )
                     }
                 }
@@ -325,21 +313,17 @@ private struct InboxCard: View {
                 replyBar
             }
         }
-        .padding(16)
+        .padding(Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(permission != nil ? Theme.attention.opacity(0.45) : Theme.hairline, lineWidth: 1)
-        )
+        .styrmanCard(accentBar: permission != nil ? Theme.attention : (session.status == .error ? Theme.error : nil))
         .onChange(of: session.updatedMs) { _, _ in
             if sent { sent = false }
         }
     }
 
     private func header(tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: Theme.Spacing.sm) {
                 Circle()
                     .fill(tint)
                     .frame(width: 8, height: 8)
@@ -347,22 +331,31 @@ private struct InboxCard: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.sm)
                 Button(action: markDone) {
                     Image(systemName: "checkmark")
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 30, height: 30)
                         .background(Theme.bubble, in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Done")
                 .help("Hide until this session updates")
 
-                Button("Open", action: open)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Button(action: open) {
+                    Text("Open")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
 
             HStack(spacing: 4) {
@@ -438,9 +431,10 @@ private struct InboxCard: View {
                     .font(.callout)
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1...5)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
                     .onChange(of: reply) { _, new in
                         if !new.isEmpty, sent { sent = false }
                     }
@@ -453,10 +447,12 @@ private struct InboxCard: View {
                     #endif
                 Button(action: send) {
                     Image(systemName: "arrow.up")
-                        .font(.footnote.weight(.bold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(canSend ? Theme.onSolid : Theme.textSecondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 34, height: 34)
                         .background(canSend ? Theme.solid : Theme.bubble, in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)

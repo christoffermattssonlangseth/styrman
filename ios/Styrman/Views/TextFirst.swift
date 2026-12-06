@@ -199,7 +199,7 @@ struct WorkLine: View {
                     }
                 }
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(.tertiary)
                 Spacer(minLength: 0)
             }

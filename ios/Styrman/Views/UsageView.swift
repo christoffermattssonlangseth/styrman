@@ -80,7 +80,7 @@ struct HeadroomCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("OVERALL HEADROOM").font(.caption.weight(.semibold)).tracking(1.2).foregroundStyle(.secondary)
                     Text(UsageText.percent(overall))
-                        .font(.system(size: 40, weight: .bold, design: .rounded)).monospacedDigit()
+                        .font(.largeTitle.weight(.bold)).monospacedDigit()
                 }
                 Spacer()
                 if let (p, at) = next {

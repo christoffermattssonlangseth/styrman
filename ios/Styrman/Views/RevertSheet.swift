@@ -111,7 +111,7 @@ struct RevertPreviewSheet: View {
                 if let undoSeq = completedUndoSeq {
                     VStack(spacing: 16) {
                         Image(systemName: "arrow.uturn.backward.circle.fill")
-                            .font(.system(size: 40))
+                            .font(.largeTitle)
                             .foregroundStyle(Theme.color(for: agent))
                         Text("Folder reverted")
                             .font(.headline)

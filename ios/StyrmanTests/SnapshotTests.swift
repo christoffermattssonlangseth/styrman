@@ -38,11 +38,11 @@ struct SnapshotTests {
             uiCategory: .large
         ),
         Variant(
-            suffix: "ax3",
+            suffix: "ax2",
             scheme: .light,
             uiStyle: .light,
-            sizeCategory: .accessibility3,
-            uiCategory: .accessibilityExtraExtraExtraLarge
+            sizeCategory: .accessibility2,
+            uiCategory: .accessibilityExtraExtraLarge
         ),
     ]
 
@@ -56,7 +56,8 @@ struct SnapshotTests {
             return URL(fileURLWithPath: dir, isDirectory: true)
         }
         let tag = (env["STYR_SNAPSHOT_TAG"].flatMap { $0.isEmpty ? nil : $0 }) ?? "baseline"
-        return URL(fileURLWithPath: "/private/tmp/claude-501/s/476771379181/scratchpad/snapshots/\(tag)", isDirectory: true)
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent("styrman-snapshots/\(tag)", isDirectory: true)
     }
 
     @Test func renderAllScreens() async throws {

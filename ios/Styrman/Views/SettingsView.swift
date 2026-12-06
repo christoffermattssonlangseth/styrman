@@ -7,6 +7,7 @@ struct SettingsView: View {
     @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
+    @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
     #if !targetEnvironment(macCatalyst)
     @State private var liveActivity = LiveActivities.shared.enabled
     #endif
@@ -84,6 +85,9 @@ struct SettingsView: View {
             }
             Section {
                 Toggle("Text first", isOn: $textFirst)
+                Picker("Reply font", selection: $replyFont) {
+                    ForEach(ReplyFont.allCases) { Text($0.label).tag($0) }
+                }
             } footer: {
                 Text("Your messages and the agents' answers, large. What an agent did in between (files read, edits, commands, its notes along the way) folds into one line under your message: tap it for every step.")
             }

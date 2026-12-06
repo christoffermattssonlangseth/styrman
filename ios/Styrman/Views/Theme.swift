@@ -1,17 +1,37 @@
 import SwiftUI
 
-/// Helm theme: ink wheel, one signal-red accent, quiet greys.
+/// Modern bridge logbook theme: warm paper neutrals, ink interactive chrome,
+/// amber for attention, red for errors/destructive, green for live.
 enum Theme {
-    static let accent = Color("AccentColor")
+    /// Interactive chrome colour: ink (no competing hue on toolbars or controls).
+    static let accent = textPrimary
     static let attention = Color(UIColor {
         // Light: a clear amber that still reads as text (4.6:1 on white).
         UIColor(hex: $0.userInterfaceStyle == .dark ? 0xFFCF83 : 0xA86400)
     })
+    static let error = dyn(0xC93B3B, 0xF06A6A)
     static let ink = Color(red: 0.067, green: 0.071, blue: 0.078)
     /// A solid main button: near-black in light mode, near-white in dark.
     static let solid = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0xF2F2F4) : UIColor(hex: 0x15181C) })
     static let onSolid = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x15181C) : .white })
     static let mono = Font.system(.callout, design: .monospaced)
+
+    enum Radius {
+        static let control: CGFloat = 10
+        static let card: CGFloat = 14
+        static let composer: CGFloat = 20
+    }
+
+    enum Spacing {
+        static let xs: CGFloat = 4
+        static let sm: CGFloat = 8
+        static let md: CGFloat = 12
+        static let lg: CGFloat = 16
+    }
+
+    enum Motion {
+        static let snappy = Animation.snappy(duration: 0.2)
+    }
 
     // Warm neutrals, like a terminal on paper.
     private static func dyn(_ light: UInt32, _ dark: UInt32) -> Color {
@@ -35,7 +55,7 @@ enum Theme {
     static func color(for status: SessionStatus) -> Color {
         switch status {
         case .needsApproval, .waiting: attention
-        case .error: .red
+        case .error: error
         case .working, .done, .unknown: .secondary
         }
     }
@@ -67,6 +87,128 @@ enum Theme {
     }
 }
 
+/// User-selectable prose font for assistant replies (UI stays SF Pro, code stays SF Mono).
+enum ReplyFont: String, CaseIterable, Identifiable {
+    case serif
+    case sans
+
+    static let key = "replyFont"
+    static let defaultValue: ReplyFont = .serif
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .serif: "Serif"
+        case .sans: "Sans"
+        }
+    }
+
+    var font: Font {
+        switch self {
+        case .serif: .system(.body, design: .serif)
+        case .sans: .body
+        }
+    }
+
+    var uiFont: UIFont {
+        let sans = UIFont.preferredFont(forTextStyle: .body)
+        switch self {
+        case .serif:
+            return sans.fontDescriptor.withDesign(.serif).map { UIFont(descriptor: $0, size: 0) } ?? sans
+        case .sans:
+            return sans
+        }
+    }
+}
+
+// MARK: - Shared Card & Button Primitives
+
+/// One card style across the app: surface fill, 1pt hairline border, no drop shadow,
+/// and an optional 3pt leading bar (amber or red) when action is required.
+struct StyrmanCardModifier: ViewModifier {
+    var accentBar: Color? = nil
+    var radius: CGFloat = Theme.Radius.card
+    var filled: Bool = true
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background(filled ? Theme.surface : Color.clear, in: shape)
+            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 1))
+            .overlay(alignment: .leading) {
+                if let accentBar {
+                    Rectangle().fill(accentBar).frame(width: 3)
+                }
+            }
+            .clipShape(shape)
+    }
+}
+
+extension View {
+    func styrmanCard(
+        accentBar: Color? = nil,
+        radius: CGFloat = Theme.Radius.card,
+        filled: Bool = true
+    ) -> some View {
+        modifier(StyrmanCardModifier(accentBar: accentBar, radius: radius, filled: filled))
+    }
+}
+
+/// Primary action button: solid ink fill, contrasting text, 10pt radius, >= 44pt tap target.
+struct StyrmanPrimaryButtonStyle: ButtonStyle {
+    var fullWidth: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(Theme.onSolid)
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, 10)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .background(Theme.solid, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+    }
+}
+
+/// Secondary action button: bubble fill, ink text, 10pt radius, >= 44pt tap target.
+struct StyrmanSecondaryButtonStyle: ButtonStyle {
+    var fullWidth: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, 10)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+    }
+}
+
+/// Destructive action button: outlined red by default; filled red only for final irreversible confirms.
+struct StyrmanDestructiveButtonStyle: ButtonStyle {
+    var fullWidth: Bool = false
+    var filled: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+        configuration.label
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(filled ? Color.white : Theme.error)
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, 10)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .background(filled ? Theme.error : Color.clear, in: shape)
+            .overlay(shape.strokeBorder(filled ? Color.clear : Theme.error.opacity(0.65), lineWidth: 1))
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .contentShape(shape)
+    }
+}
+
 struct WheelMark: View {
     var size: CGFloat = 28
     var body: some View {
@@ -76,22 +218,24 @@ struct WheelMark: View {
 
 struct StatusChip: View {
     let status: SessionStatus
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .caption2) private var dotSize: CGFloat = 7
+
     var body: some View {
         let tint = Theme.color(for: status)
         let highlighted = status == .needsApproval || status == .waiting || status == .error
         HStack(spacing: 5) {
-            Image(systemName: "circle.fill")
-                .font(.system(size: 7))
-                .foregroundStyle(status == .working ? Theme.accent : tint)
-                // A working agent's dot breathes.
-                .symbolEffect(.pulse, options: .repeating, isActive: status == .working)
+            Circle()
+                .fill(status == .working ? Theme.textPrimary : tint)
+                .frame(width: dotSize, height: dotSize)
+                .opacity(status == .working && !reduceMotion ? 0.85 : 1)
             Text(Theme.label(for: status)).font(.caption.weight(.medium))
         }
-        .padding(.horizontal, 8).padding(.vertical, 4)
+        .padding(.horizontal, Theme.Spacing.sm).padding(.vertical, Theme.Spacing.xs)
         .background(highlighted ? tint.opacity(0.12) : Color.clear, in: Capsule())
         .foregroundStyle(highlighted ? .primary : .secondary)
         .contentTransition(.opacity)
-        .animation(.easeOut(duration: 0.2), value: status)
+        .animation(reduceMotion ? nil : Theme.Motion.snappy, value: status)
         .accessibilityElement(children: .combine)
     }
 }
@@ -135,12 +279,15 @@ extension Theme {
 struct AgentAvatar: View {
     let agent: AgentKind
     var size: CGFloat = 34
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+
     var body: some View {
         let c = Theme.color(for: agent)
+        let box = size * min(scale, 1.35)
         Image(systemName: Theme.symbol(for: agent))
-            .font(.system(size: size * 0.42, weight: .bold))
+            .font(size <= 24 ? .caption.weight(.medium) : .subheadline.weight(.medium))
             .foregroundStyle(c)
-            .frame(width: size, height: size)
+            .frame(width: box, height: box)
             .background(c.opacity(0.12), in: Circle())
             .accessibilityLabel(agent.displayName)
     }
@@ -151,10 +298,10 @@ struct AgentBadge: View {
     var body: some View {
         let c = Theme.color(for: agent)
         Text(agent.displayName)
-            .font(.caption2.weight(.bold))
+            .font(.caption2.weight(.semibold))
             .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(c.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
-            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(c.opacity(0.35)))
+            .background(c.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(c.opacity(0.32)))
             .foregroundStyle(c)
             .accessibilityLabel("Agent: \(agent.displayName)")
     }

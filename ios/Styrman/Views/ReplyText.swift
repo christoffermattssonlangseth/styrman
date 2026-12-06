@@ -9,6 +9,7 @@ struct ReplyText: View {
     private let revealed: Int?
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
+    @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
 
     init(raw: String, selectable: Bool = false) {
         self.raw = raw
@@ -39,15 +40,15 @@ struct ReplyText: View {
                     #if targetEnvironment(macCatalyst)
                     // The Mac: SwiftUI's text selects ranges there, and a UIKit text
                     // view per reply made opening a session stall (~0.3 s for 30).
-                    Text(text).font(Self.prose).lineSpacing(3)
+                    Text(text).font(replyFont.font).lineSpacing(3)
                         .foregroundStyle(Theme.textPrimary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #else
-                    InlineSelectableText(text: text)
+                    InlineSelectableText(text: text, replyFont: replyFont)
                     #endif
                 case .text(let text):
-                    Text(text).font(Self.prose).lineSpacing(3)
+                    Text(text).font(replyFont.font).lineSpacing(3)
                         .foregroundStyle(Theme.textPrimary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case .table(let header, let rows, let widths):
@@ -295,6 +296,7 @@ struct TableBlock: View {
 /// text (SwiftUI's Text only copies all of it).
 struct InlineSelectableText: UIViewRepresentable {
     let text: AttributedString
+    var replyFont: ReplyFont = .defaultValue
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -322,11 +324,14 @@ struct InlineSelectableText: UIViewRepresentable {
     }
 
     private func updateText(_ view: UITextView, coordinator: LinkTaps) {
-        guard coordinator.text != text || coordinator.dynamicTypeSize != dynamicTypeSize else { return }
+        guard coordinator.text != text
+                || coordinator.dynamicTypeSize != dynamicTypeSize
+                || coordinator.replyFont != replyFont else { return }
         coordinator.text = text
         coordinator.dynamicTypeSize = dynamicTypeSize
+        coordinator.replyFont = replyFont
         coordinator.measuredSize = nil
-        view.attributedText = SelectableText.render(text)
+        view.attributedText = SelectableText.render(text, replyFont: replyFont)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView v: UITextView, context: Context) -> CGSize? {
@@ -345,6 +350,7 @@ final class LinkTaps: NSObject, UITextViewDelegate {
     var open: OpenURLAction?
     var text: AttributedString?
     var dynamicTypeSize: DynamicTypeSize?
+    var replyFont: ReplyFont?
     var measuredSize: CGSize?
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,
