@@ -468,7 +468,7 @@ struct SessionListView: View {
         let lines = SessionLine.lines(items, open: openHelpers, shut: shutHelpers)
         ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
             let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
-            let gap: CGFloat = first && i > 0 ? 12 : 0
+            let gap: CGFloat = first && i > 0 ? 10 : 0
             Group {
                 switch line {
                 case .session(let s, let parent):
@@ -1281,13 +1281,17 @@ struct SessionCard: View {
     }
 
     private var leadBody: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        // Avatar, then the name with the status line under it: two compact lines.
+        HStack(alignment: .center, spacing: Theme.Spacing.md) {
             Button { onOpen?() } label: {
-                HStack(alignment: .top, spacing: Theme.Spacing.md) {
-                    AgentSquareAvatar(agent: session.agent, size: 40, radius: 11)
-                        .opacity(isDone ? 0.72 : 1)
+                AgentSquareAvatar(agent: session.agent, size: 36, radius: 10)
+                    .opacity(isDone ? 0.72 : 1)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 4) {
+                Button { onOpen?() } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(heading)
                                 .font(.headline.weight(.semibold))
@@ -1314,29 +1318,25 @@ struct SessionCard: View {
                             }
                             Spacer(minLength: 0)
                         }
-                        if let about, !about.isEmpty {
-                            Text(about)
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.textSecondary)
-                                .lineLimit(isDone ? 1 : 2)
-                                .multilineTextAlignment(.leading)
-                        }
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityValue(Theme.label(for: session.status))
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityValue(Theme.label(for: session.status))
 
-            ViewThatFits(in: .horizontal) {
-                metaRow(stacked: false)
-                metaRow(stacked: true)
+                ViewThatFits(in: .horizontal) {
+                    metaRow(stacked: false)
+                    metaRow(stacked: true)
+                }
             }
         }
-        .padding(Theme.Spacing.lg)
+        .padding(.horizontal, 14)
+        .padding(.vertical, Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // Anywhere else on the card opens it too (the helpers' avatars toggle them).
+        .contentShape(Rectangle())
+        .onTapGesture { onOpen?() }
     }
 
     @ViewBuilder
