@@ -230,10 +230,13 @@ struct SessionListView: View {
                 let topIds = Set(tops.map(\.id))
                 cards(tops + all.filter { !topIds.contains($0.id) }, arranging: true)
             } else {
-                group("Working", working)
-                group("Needs attention", needsYou)
-                group("Done", done)
+                group(SessionSection.needsYou.title, needsYou)
+                group(SessionSection.working.title, working)
+                group(SessionSection.done.title, done)
             }
+        }
+        .onAppear {
+            folded = SessionSection.migrateFolded(folded)
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -325,7 +328,11 @@ struct SessionListView: View {
             return SessionLine.lines(tops + all.filter { !topIds.contains($0.id) }, open: openHelpers, shut: shutHelpers)
                 .compactMap { if case .session(let s, _) = $0 { s.id } else { nil } }
         }
-        return [("Working", working), ("Needs attention", needsYou), ("Done", done)]
+        return [
+            (SessionSection.needsYou.title, needsYou),
+            (SessionSection.working.title, working),
+            (SessionSection.done.title, done),
+        ]
             .filter { !folded.contains($0.0) }
             .flatMap { title, items in
                 SessionLine.lines(items, open: openHelpers, shut: shutHelpers).compactMap { line in
@@ -660,13 +667,38 @@ private struct SessionQuickApproval: View {
                 if let reason = permission.reason, !reason.isEmpty {
                     Text(reason).font(.footnote).foregroundStyle(.secondary)
                 }
-                HStack {
-                    Button("Allow once") { answer(allow) }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.attention)
-                    if let deny = permission.options.first(where: { $0.kind == .rejectOnce }) {
+                let deny = permission.options.first(where: { $0.kind == .rejectOnce })
+                let rest = permission.options.filter { $0.id != allow.id && $0.id != deny?.id }
+                HStack(spacing: 8) {
+                    Button { answer(allow) } label: {
+                        Label("Allow once", systemImage: "checkmark")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.onSolid)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(Theme.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    if let deny {
+                        Button(role: .destructive) { answer(deny) } label: {
+                            Label("Deny", systemImage: "xmark")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.color(for: .error))
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .background(Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Theme.color(for: .error).opacity(0.6))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if !rest.isEmpty {
                         Menu {
-                            Button("Deny", role: .destructive) { answer(deny) }
+                            ForEach(rest) { opt in
+                                Button(opt.label, role: (opt.kind == .rejectOnce || opt.kind == .rejectAlways) ? .destructive : nil) {
+                                    answer(opt)
+                                }
+                            }
                         } label: {
                             Label("More approval options", systemImage: "ellipsis.circle")
                                 .labelStyle(.iconOnly)
@@ -870,12 +902,37 @@ enum SessionLine: Identifiable, Equatable {
 /// for the agent that asked it, not for you. A helper whose agent is gone stands
 /// on its own.
 enum SessionSection: Comparable {
+    /// Family precedence: a waiting lead with a working helper stays in `.working`
+    /// (except `.needsApproval`/`.error`, which always lift the family to `.needsYou`).
     case working, needsYou, done
+
+    /// Display order in the session list: what needs you rises to the top.
+    static let displayOrder: [SessionSection] = [.needsYou, .working, .done]
+
+    var title: String {
+        switch self {
+        case .needsYou: "Needs you"
+        case .working: "Working"
+        case .done: "Done"
+        }
+    }
+
+    static let legacyNeedsTitle = "Needs attention"
+
+    /// Migrate persisted/in-memory folded section titles from the old "Needs attention"
+    /// label to "Needs you" so a folded section stays folded.
+    static func migrateFolded(_ keys: Set<String>) -> Set<String> {
+        guard keys.contains(legacyNeedsTitle) else { return keys }
+        var out = keys
+        out.remove(legacyNeedsTitle)
+        out.insert(SessionSection.needsYou.title)
+        return out
+    }
 
     static func of(_ s: SessionSummary, in all: [SessionSummary]) -> SessionSection {
         let top = root(of: s, in: all)
         let family = all.filter { $0.id == top.id || root(of: $0, in: all).id == top.id } + [s]
-        if family.contains(where: { $0.status == .needsApproval }) { return .needsYou }
+        if family.contains(where: { $0.status == .needsApproval || $0.status == .error }) { return .needsYou }
         return family.map(own).min() ?? own(s)
     }
 
@@ -883,8 +940,8 @@ enum SessionSection: Comparable {
     static func own(_ s: SessionSummary) -> SessionSection {
         if s.isResting { return .done }
         switch s.status {
-        case .needsApproval, .waiting: return .needsYou
-        case .working, .error: return .working
+        case .needsApproval, .waiting, .error: return .needsYou
+        case .working: return .working
         case .done, .unknown: return .done
         }
     }
@@ -907,7 +964,7 @@ enum SessionSection: Comparable {
                 continue
             }
             let family = families[r] ?? [s]
-            let section = family.contains { $0.status == .needsApproval } ? .needsYou : family.map(own).min() ?? own(s)
+            let section = family.contains { $0.status == .needsApproval || $0.status == .error } ? .needsYou : family.map(own).min() ?? own(s)
             byRoot[r] = section
             out[s.id] = section
         }
@@ -994,7 +1051,12 @@ struct SessionCard: View {
                             .accessibilityLabel("Pipeline worker")
                     }
                 }
-                if let about {
+                if session.status == .error {
+                    Text("Stopped with an error")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.color(for: .error))
+                        .lineLimit(1)
+                } else if let about {
                     Text(about)
                         .font(.caption).foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
@@ -1034,10 +1096,17 @@ struct SessionCard: View {
     @ViewBuilder private var trailing: some View {
         switch session.status {
         case .working:
-            ProgressView().controlSize(.mini).frame(width: 30)
+            WorkingHelm(color: tint).frame(width: 30)
         case .needsApproval:
             HStack(spacing: 4) {
                 Image(systemName: "hand.raised.fill").font(.system(size: 10)).foregroundStyle(Theme.attention)
+                time
+            }
+        case .error:
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.color(for: .error))
                 time
             }
         case .done, .unknown:

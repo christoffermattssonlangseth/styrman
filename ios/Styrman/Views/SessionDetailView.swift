@@ -1205,10 +1205,10 @@ struct PermissionCard: View {
             .multilineTextAlignment(.leading)
             .padding(.horizontal, 12).padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .foregroundStyle(primary ? Theme.onSolid : deny ? Theme.textSecondary : Theme.textPrimary)
+            .foregroundStyle(primary ? Theme.onSolid : deny ? Theme.color(for: .error) : Theme.textPrimary)
             .background(primary ? AnyShapeStyle(Theme.solid) : AnyShapeStyle(deny ? Color.clear : Theme.bubble),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(deny ? Theme.hairline : .clear))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(deny ? Theme.color(for: .error).opacity(0.6) : .clear))
             .contentShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
@@ -1423,6 +1423,29 @@ enum ShellHighlight {
 }
 
 
+/// Pure timing rule for switching the empty Composer's disabled Send button into Stop.
+enum ComposerStop {
+    static let delay: TimeInterval = 1.5
+
+    static func shouldShow(
+        canStop: Bool,
+        status: SessionStatus,
+        sending: Bool,
+        isEmpty: Bool,
+        armedAt: Date?,
+        now: Date
+    ) -> Bool {
+        guard canStop,
+              status == .working || status == .needsApproval,
+              !sending,
+              isEmpty,
+              let armedAt else {
+            return false
+        }
+        return now.timeIntervalSince(armedAt) >= delay
+    }
+}
+
 /// Message box at the bottom of a session.
 struct Composer: View {
     @Environment(DaemonConnection.self) private var connection
@@ -1456,6 +1479,11 @@ struct Composer: View {
     @State private var sending = false
     /// The session an attachment send is for (nil once you switch away).
     @State private var sendingFor: String?
+    /// When the composer became eligible to flip from Send to Stop (delayed by 1.5 s
+    /// after sending or after the agent starts working so a quick double-tap can't stop it).
+    @State private var stopArmedAt: Date?
+    @State private var stopReady = false
+    @State private var stopTimer: Task<Void, Never>?
     #if targetEnvironment(macCatalyst)
     /// Registration token for ⌘V image paste while this box is active.
     @State private var pasteToken = UUID()
@@ -1472,9 +1500,37 @@ struct Composer: View {
     /// What you were writing, kept per session until it's sent.
     private var draftKey: String { "draft.\(sessionId)" }
 
+    private var isEmpty: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
+    }
+
     private var showsStop: Bool {
-        canStop && (status == .working || status == .needsApproval) && !sending
-            && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
+        stopReady && ComposerStop.shouldShow(
+            canStop: canStop,
+            status: status,
+            sending: sending,
+            isEmpty: isEmpty,
+            armedAt: stopArmedAt,
+            now: Date()
+        )
+    }
+
+    private func armStopDelay(from date: Date = Date()) {
+        stopTimer?.cancel()
+        stopArmedAt = date
+        stopReady = false
+        stopTimer = Task {
+            try? await Task.sleep(for: .seconds(ComposerStop.delay))
+            guard !Task.isCancelled else { return }
+            stopReady = true
+        }
+    }
+
+    private func disarmStop() {
+        stopTimer?.cancel()
+        stopTimer = nil
+        stopArmedAt = nil
+        stopReady = false
     }
 
     /// Upload the attachments to the Mac, then send the message with their paths.
@@ -1483,7 +1539,10 @@ struct Composer: View {
         dictation?.stop()
         walk?.boxSent()
         guard !attachments.isEmpty else {
-            if connection.sendPrompt(session: sessionId, text: text) { text = "" }
+            if connection.sendPrompt(session: sessionId, text: text) {
+                text = ""
+                armStopDelay()
+            }
             return
         }
         sending = true
@@ -1508,6 +1567,7 @@ struct Composer: View {
                 if sendingFor == target {
                     text = ""
                     attachments = []
+                    armStopDelay()
                 } else {
                     UserDefaults.standard.removeObject(forKey: "draft.\(target)")
                 }
@@ -1556,7 +1616,28 @@ struct Composer: View {
                             focused = true
                             prefill = nil
                         }
+                        if (status == .working || status == .needsApproval) && isEmpty {
+                            stopArmedAt = .distantPast
+                            stopReady = true
+                        }
                     }
+                    .onChange(of: status) { old, new in
+                        let wasActive = old == .working || old == .needsApproval
+                        let isActive = new == .working || new == .needsApproval
+                        if isActive && !wasActive && isEmpty {
+                            armStopDelay()
+                        } else if !isActive {
+                            disarmStop()
+                        }
+                    }
+                    .onChange(of: isEmpty) { _, empty in
+                        if !empty {
+                            disarmStop()
+                        } else if status == .working || status == .needsApproval {
+                            armStopDelay()
+                        }
+                    }
+                    .onDisappear { disarmStop() }
                     .onChange(of: prefill) { _, incoming in
                         guard let incoming else { return }
                         text = AskAnother.prefilled(incoming, draft: text)
@@ -2526,6 +2607,7 @@ enum Seaway {
 struct WorkingHelm: View {
     let color: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 16
 
     /// The wheel's angle in degrees at time `t` (seconds): three swings whose periods
     /// don't divide each other, so the sum goes back and forth unevenly and never
@@ -2564,7 +2646,7 @@ struct WorkingHelm: View {
                 g.stroke(handles, with: .color(color), style: StrokeStyle(lineWidth: 6 * w * s, lineCap: .round))
             }
         }
-        .frame(width: 16, height: 16)
+        .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 }

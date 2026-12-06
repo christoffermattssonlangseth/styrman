@@ -63,7 +63,7 @@ struct SettingsView: View {
                 Text("Session list")
             } footer: {
                 Text(SessionOrder.shared.mode == .byStatus
-                     ? "Sessions sort into Working, Needs attention and Done as they change."
+                     ? "Sessions sort into Needs you, Working and Done as they change."
                      : "One list in the order you choose: drag to rearrange (Arrange), or Move to top / bottom from a session's menu. New sessions start at the top.")
             }
             Section {

@@ -106,4 +106,77 @@ import Testing
         #expect(reloaded.mode == .fixed)
         #expect(reloaded.ids == ["a", "c", "b"])
     }
+
+    @Test func sectionOrderPutsNeedsYouFirstAndMapsErrorToNeedsYou() {
+        #expect(SessionSection.displayOrder == [.needsYou, .working, .done])
+        #expect(SessionSection.needsYou.title == "Needs you")
+        #expect(SessionSection.working.title == "Working")
+        #expect(SessionSection.done.title == "Done")
+
+        let errored = session("err", status: "error")
+        let working = session("wrk", status: "working")
+        let waiting = session("wait", status: "waiting")
+        let approval = session("apr", status: "needs_approval")
+        let done = session("dn", status: "done")
+
+        #expect(SessionSection.own(errored) == .needsYou)
+        #expect(SessionSection.own(approval) == .needsYou)
+        #expect(SessionSection.own(waiting) == .needsYou)
+        #expect(SessionSection.own(working) == .working)
+        #expect(SessionSection.own(done) == .done)
+    }
+
+    @Test func migrateFoldedRenamesLegacyNeedsAttentionKey() {
+        let migrated = SessionSection.migrateFolded(["Needs attention", "Done"])
+        #expect(migrated == ["Needs you", "Done"])
+
+        let unchanged = SessionSection.migrateFolded(["Done"])
+        #expect(unchanged == ["Done"])
+    }
+
+    @Test func composerStopRequiresDelayAndEmptyActiveState() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        // Before 1.5 s delay: stays false (disabled Send).
+        #expect(!ComposerStop.shouldShow(
+            canStop: true, status: .working, sending: false, isEmpty: true,
+            armedAt: t0, now: t0.addingTimeInterval(0.0)
+        ))
+        #expect(!ComposerStop.shouldShow(
+            canStop: true, status: .working, sending: false, isEmpty: true,
+            armedAt: t0, now: t0.addingTimeInterval(1.49)
+        ))
+
+        // At and after 1.5 s delay: flips to Stop.
+        #expect(ComposerStop.shouldShow(
+            canStop: true, status: .working, sending: false, isEmpty: true,
+            armedAt: t0, now: t0.addingTimeInterval(1.5)
+        ))
+        #expect(ComposerStop.shouldShow(
+            canStop: true, status: .needsApproval, sending: false, isEmpty: true,
+            armedAt: t0, now: t0.addingTimeInterval(2.0)
+        ))
+
+        // Disarmed / non-empty / sending / inactive / cannot stop: stays false.
+        #expect(!ComposerStop.shouldShow(
+            canStop: true, status: .working, sending: false, isEmpty: true,
+            armedAt: nil, now: t0.addingTimeInterval(10)
+        ))
+        #expect(!ComposerStop.shouldShow(
+            canStop: true, status: .working, sending: false, isEmpty: false,
+            armedAt: t0, now: t0.addingTimeInterval(10)
+        ))
+        #expect(!ComposerStop.shouldShow(
+            canStop: true, status: .working, sending: true, isEmpty: true,
+            armedAt: t0, now: t0.addingTimeInterval(10)
+        ))
+        #expect(!ComposerStop.shouldShow(
+            canStop: true, status: .waiting, sending: false, isEmpty: true,
+            armedAt: t0, now: t0.addingTimeInterval(10)
+        ))
+        #expect(!ComposerStop.shouldShow(
+            canStop: false, status: .working, sending: false, isEmpty: true,
+            armedAt: t0, now: t0.addingTimeInterval(10)
+        ))
+    }
 }
