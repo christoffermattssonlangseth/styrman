@@ -54,9 +54,11 @@ enum Theme {
 
     static func color(for status: SessionStatus) -> Color {
         switch status {
-        case .needsApproval, .waiting: attention
+        // Amber only when it's blocked on you (an approval or a question); a
+        // finished turn waiting for your next prompt is quiet.
+        case .needsApproval: attention
         case .error: error
-        case .working, .done, .unknown: .secondary
+        case .working, .waiting, .done, .unknown: .secondary
         }
     }
 
@@ -64,7 +66,7 @@ enum Theme {
         switch status {
         case .working: "Working"
         case .needsApproval: "Needs approval"
-        case .waiting: "Needs you"
+        case .waiting: "Answered"
         case .error: "Error"
         case .done: "Done"
         case .unknown: "—"

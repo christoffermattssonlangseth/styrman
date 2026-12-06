@@ -1170,13 +1170,11 @@ struct SessionStatusPill: View {
             .padding(.vertical, 4)
             .background(Theme.attention.opacity(scheme == .dark ? 0.20 : 0.14), in: Capsule())
         case .waiting where !resting:
-            Text("Needs you")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.attention)
+            // Answered, your turn: quiet, so amber stays for what's blocked on you.
+            Text("Answered")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.textSecondary)
                 .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Theme.attention.opacity(scheme == .dark ? 0.20 : 0.14), in: Capsule())
         case .error:
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.circle.fill")
