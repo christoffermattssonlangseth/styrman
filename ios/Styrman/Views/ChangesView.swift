@@ -143,23 +143,30 @@ struct ChangesSheet: View {
                                             }
                                             Spacer(minLength: 8)
                                             if cp.tooBig == nil {
-                                                Button("Revert") {
+                                                Button {
                                                     revertTarget = cp
+                                                } label: {
+                                                    Text("Revert")
+                                                        .font(.caption.weight(.semibold))
+                                                        .foregroundStyle(Theme.textPrimary)
+                                                        .padding(.horizontal, 10).padding(.vertical, 6)
+                                                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                                                 }
-                                                .font(.caption.weight(.semibold))
-                                                .buttonStyle(.bordered)
-                                                .controlSize(.small)
+                                                .buttonStyle(.plain)
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                        .scrollContentBackground(.hidden)
+                        .background(Theme.canvas)
                     }
                 } else {
                     ProgressView("Reading changes…")
                 }
             }
+            .background(Theme.canvas)
             .navigationTitle("Changes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -183,7 +190,6 @@ struct ChangesSheet: View {
                 RevertPreviewSheet(sessionId: sessionId, agent: agent, seq: cp.seq, title: cp.label)
             }
         }
-        .tint(Theme.color(for: agent))
         .onAppear {
             connection.getChanges(sessionId)
             connection.getCheckpoints(sessionId)
@@ -257,13 +263,15 @@ struct ChangesSheet: View {
     }
 
     private func barButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+        VStack(spacing: 0) {
+            Divider().overlay(Theme.hairline)
+            Button(title, action: action)
+                .buttonStyle(StyrmanPrimaryButtonStyle(fullWidth: true))
+                .frame(maxWidth: 560)
+                .padding(.horizontal, Theme.Spacing.lg).padding(.vertical, Theme.Spacing.sm)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(Theme.color(for: agent))
-        .padding(.horizontal, 16).padding(.vertical, 8)
-        .background(.bar)
+        .frame(maxWidth: .infinity)
+        .background(Theme.canvas)
     }
 }
 

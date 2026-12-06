@@ -1587,9 +1587,6 @@ struct Composer: View {
         }
     }
 
-    /// Something typed (or attached): the text gets the composer's full width.
-    private var stackedComposer: Bool { !text.isEmpty || !attachments.isEmpty }
-
     @ViewBuilder private var composerLeading: some View {
             Menu {
                 // A PhotosPicker inside a Menu often never opens (the menu closes
@@ -1695,11 +1692,10 @@ struct Composer: View {
                     UsageLine(provider: usage)
                         .padding(.horizontal, 12).padding(.top, 6)
                 }
-                // Empty: one line, the buttons either side. Typing: the text takes the
-                // whole width and the buttons move to a row under it (side by side they
-                // squeezed it into a narrow column).
+                // The text on top, full width, and the buttons in a row under it,
+                // always: switching layouts as you started typing made the box jump
+                // (and side by side the buttons squeezed the text into a column).
                 HStack(alignment: .bottom, spacing: 4) {
-                    if !stackedComposer { composerLeading }
                     TextField("Reply to \(agent)…", text: $text, axis: .vertical)
                         .lineLimit(1...8)
                         .focused($focused)
@@ -1768,17 +1764,14 @@ struct Composer: View {
                             }
                         }
 
-                    if !stackedComposer { composerTrailing }
                 }
-                .padding(.horizontal, stackedComposer ? 12 : 6).padding(.vertical, 4)
-                if stackedComposer {
-                    HStack(alignment: .center, spacing: 4) {
-                        composerLeading
-                        Spacer(minLength: 0)
-                        composerTrailing
-                    }
-                    .padding(.horizontal, 6).padding(.bottom, 4)
+                .padding(.horizontal, 12).padding(.top, 4)
+                HStack(alignment: .center, spacing: 4) {
+                    composerLeading
+                    Spacer(minLength: 0)
+                    composerTrailing
                 }
+                .padding(.horizontal, 6).padding(.bottom, 4)
             }
             // A tap anywhere in the box that isn't a control goes to the text field.
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
@@ -3710,6 +3703,7 @@ struct AskPeersSheet: View {
     let ask: (String) -> Void
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         NavigationStack {
@@ -3721,32 +3715,59 @@ struct AskPeersSheet: View {
                                                systemImage: "person.2.slash",
                                                description: Text("Share an agent in another repo and it shows up here."))
                     } else {
-                        List(peers) { peer in
-                            VStack(alignment: .leading, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(AskAnother.repo(of: peer)) · \(peer.agent.displayName)").font(.headline)
-                                    if let subtitle = AskAnother.subtitle(of: peer) {
-                                        Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                        ScrollView {
+                            LazyVStack(spacing: Theme.Spacing.md) {
+                                ForEach(peers) { peer in
+                                    VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                                        HStack(alignment: .top, spacing: Theme.Spacing.md) {
+                                            AgentSquareAvatar(agent: peer.agent, size: 36, radius: 10)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(AskAnother.repo(of: peer))
+                                                    .font(.headline.weight(.semibold))
+                                                    .foregroundStyle(Theme.textPrimary)
+                                                    .lineLimit(1)
+                                                Text(AskAnother.subtitle(of: peer).map { "\(peer.agent.displayName) · \($0)" } ?? peer.agent.displayName)
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(Theme.textSecondary)
+                                                    .lineLimit(2)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                        let stacked = dynamicTypeSize.isAccessibilitySize
+                                        let actionsLayout = stacked
+                                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.sm))
+                                            : AnyLayout(HStackLayout(spacing: Theme.Spacing.sm))
+                                        actionsLayout {
+                                            Button {
+                                                _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(from: peer))
+                                                dismiss()
+                                            } label: {
+                                                Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
+                                            }
+                                            .buttonStyle(StyrmanPrimaryButtonStyle(fullWidth: stacked))
+                                            Button {
+                                                ask(AskAnother.askPrefix(peer))
+                                                dismiss()
+                                            } label: {
+                                                Label("Ask…", systemImage: "text.bubble")
+                                            }
+                                            .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: stacked))
+                                        }
                                     }
+                                    .padding(Theme.Spacing.lg)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .styrmanCard()
                                 }
-                                HStack {
-                                    Button {
-                                        _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(from: peer))
-                                        dismiss()
-                                    } label: { Label("Second opinion", systemImage: "bubble.left.and.bubble.right") }
-                                    Button {
-                                        ask(AskAnother.askPrefix(peer))
-                                        dismiss()
-                                    } label: { Label("Ask…", systemImage: "text.bubble") }
-                                }
-                                .buttonStyle(.bordered)
-                                .font(.subheadline)
                             }
-                            .padding(.vertical, 4)
+                            .padding(Theme.Spacing.lg)
+                            .frame(maxWidth: 720)
+                            .frame(maxWidth: .infinity)
                         }
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.canvas)
             .navigationTitle("Ask an agent in another repo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }

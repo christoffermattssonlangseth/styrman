@@ -90,7 +90,7 @@ struct NewSessionView: View {
                 Section("Folder") {
                     if let folder, let listing {
                         Label(listing.display(folder), systemImage: "folder.fill")
-                            .foregroundStyle(agent.map { Theme.color(for: $0) } ?? .accentColor)
+                            .foregroundStyle(agent.map { Theme.color(for: $0) } ?? Theme.textPrimary)
                     } else {
                         Text("Choose a folder below").foregroundStyle(.secondary)
                     }
@@ -185,6 +185,8 @@ struct NewSessionView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.canvas)
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

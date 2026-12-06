@@ -278,8 +278,8 @@ struct DiffPreview: View {
                 }
             }
         }
-        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 8))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .textSelection(.enabled)
     }
 

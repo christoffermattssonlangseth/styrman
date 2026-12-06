@@ -179,6 +179,7 @@ struct IdeasList: View {
     var machine: String?
     var use: ((String) -> Void)?
     @Environment(Machines.self) private var machines
+    @Environment(\.dismiss) private var dismiss
     @State private var store = IdeasStore.shared
     @State private var draft = ""
     @State private var target: IdeaFolder?
@@ -238,8 +239,13 @@ struct IdeasList: View {
                         }
                         Spacer()
                         Button("Add", action: add)
-                            .buttonStyle(.borderedProminent)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.onSolid)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(Theme.solid, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                            .buttonStyle(.plain)
                             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .opacity(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
                     }
                 } footer: {
                     Text(footer)
@@ -250,9 +256,12 @@ struct IdeasList: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.canvas)
             .navigationTitle(folder.map { "Ideas · \(($0 as NSString).lastPathComponent)" } ?? "Ideas")
             #if !targetEnvironment(macCatalyst)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             #endif
             .overlay {
                 if groups.isEmpty && draft.isEmpty {

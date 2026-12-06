@@ -120,7 +120,7 @@ struct SessionListView: View {
         // opened on top of it (a helper's chat).
         NavigationSplitView {
             sessions
-                .navigationSplitViewColumnWidth(min: 260, ideal: SidebarWidth.saved, max: 720)
+                .navigationSplitViewColumnWidth(min: 260, ideal: SidebarWidth.saved, max: 480)
                 .background(SidebarWidth())
                 // The list's buttons in a bar of their own: in the Mac's toolbar
                 // they crash its layout once a session is open beside them.
@@ -371,23 +371,35 @@ struct SessionListView: View {
 
     /// The Mac's buttons under the list (with ⌘N and ⌘,).
     private var macBar: some View {
-        HStack(spacing: 4) {
-            Button { showNewSession = true } label: { Label("New session", systemImage: "plus") }
+        VStack(spacing: 0) {
+            Divider().overlay(Theme.hairline)
+            HStack(spacing: 10) {
+                Button { showNewSession = true } label: {
+                    Label("New session", systemImage: "plus")
+                        .font(.footnote.weight(.medium))
+                }
                 .disabled(!machines.all.contains { $0.state == .connected })
-            Spacer()
-            Button { showInbox = true } label: { inboxIcon }
-                .help("Inbox: everything waiting for you")
-            Button { commandMode = true } label: { Label("Command", systemImage: "sparkles") }
-                .labelStyle(.iconOnly)
-                .help("Command: all agents in one feed")
-            Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
-                .labelStyle(.iconOnly)
-            Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
-                .labelStyle(.iconOnly)
-            Button { openWindow(id: "settings") } label: { Label("Settings", systemImage: "gearshape") }
-                .labelStyle(.iconOnly)
-            Button { showAbout = true } label: { Label("About Styrman", systemImage: "info.circle") }
-                .labelStyle(.iconOnly)
+                Spacer(minLength: 4)
+                Button { showInbox = true } label: { inboxIcon }
+                    .help("Inbox: everything waiting for you")
+                Button { commandMode = true } label: { Label("Command", systemImage: "sparkles") }
+                    .labelStyle(.iconOnly)
+                    .help("Command: all agents in one feed")
+                Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
+                    .labelStyle(.iconOnly)
+                Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
+                    .labelStyle(.iconOnly)
+                Button { openWindow(id: "settings") } label: { Label("Settings", systemImage: "gearshape") }
+                    .labelStyle(.iconOnly)
+                Button { showAbout = true } label: { Label("About Styrman", systemImage: "info.circle") }
+                    .labelStyle(.iconOnly)
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(Theme.textPrimary)
+            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(Theme.canvas)
         }
         // The menu bar's New Session (⌘N), Session 1…9 (⌘1…⌘9, the sessions as the
         // list shows them, top to bottom) and Previous/Next Session (⌘↑/⌘↓).
@@ -406,9 +418,6 @@ struct SessionListView: View {
             default: break
             }
         }
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(.bar)
     }
     #endif
 
@@ -468,7 +477,11 @@ struct SessionListView: View {
         let lines = SessionLine.lines(items, open: openHelpers, shut: shutHelpers)
         ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
             let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
+            #if targetEnvironment(macCatalyst)
+            let gap: CGFloat = first && i > 0 ? 8 : 0
+            #else
             let gap: CGFloat = first && i > 0 ? 10 : 0
+            #endif
             Group {
                 switch line {
                 case .session(let s, let parent):
@@ -697,8 +710,12 @@ private struct SidebarSelectionHighlight: View {
 
     var body: some View {
         if navigation.selected == session {
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent.opacity(0.12))
-                .padding(.horizontal, 4)
+            let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+            shape.fill(Theme.bubble)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.textPrimary).frame(width: 2)
+                }
+                .clipShape(shape)
         }
     }
 }
@@ -1161,8 +1178,11 @@ struct SessionStatusPill: View {
             HStack(spacing: 4) {
                 Image(systemName: "hand.raised.fill")
                     .font(.caption2.weight(.medium))
-                Text("Needs approval")
-                    .lineLimit(1)
+                // Short where it's narrow (the Mac's sidebar), never cut to "…".
+                ViewThatFits(in: .horizontal) {
+                    Text("Needs approval").lineLimit(1).fixedSize()
+                    Text("Approve").lineLimit(1).fixedSize()
+                }
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(Theme.attention)
@@ -1179,8 +1199,10 @@ struct SessionStatusPill: View {
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(.caption2.weight(.medium))
-                Text("Stopped with an error")
-                    .lineLimit(1)
+                ViewThatFits(in: .horizontal) {
+                    Text("Stopped with an error").lineLimit(1).fixedSize()
+                    Text("Error").lineLimit(1).fixedSize()
+                }
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(Theme.error)
@@ -1281,10 +1303,21 @@ struct SessionCard: View {
     }
 
     private var leadBody: some View {
+        #if targetEnvironment(macCatalyst)
+        let avatarSize: CGFloat = 32
+        let avatarRadius: CGFloat = 9
+        let padH: CGFloat = 12
+        let padV: CGFloat = 8
+        #else
+        let avatarSize: CGFloat = 36
+        let avatarRadius: CGFloat = 10
+        let padH: CGFloat = 14
+        let padV: CGFloat = 10
+        #endif
         // Avatar, then the name with the status line under it: two compact lines.
-        HStack(alignment: .center, spacing: Theme.Spacing.md) {
+        return HStack(alignment: .center, spacing: Theme.Spacing.md) {
             Button { onOpen?() } label: {
-                AgentSquareAvatar(agent: session.agent, size: 36, radius: 10)
+                AgentSquareAvatar(agent: session.agent, size: avatarSize, radius: avatarRadius)
                     .opacity(isDone ? 0.72 : 1)
             }
             .buttonStyle(.plain)
@@ -1334,9 +1367,9 @@ struct SessionCard: View {
                     .fixedSize()
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, padH)
+        .padding(.vertical, padV)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         // Anywhere else on the card opens it too (the helpers' avatars toggle them).
         .contentShape(Rectangle())
         .onTapGesture { onOpen?() }
@@ -1345,24 +1378,32 @@ struct SessionCard: View {
     @ViewBuilder
     private var metaRow: some View {
         Button { onOpen?() } label: {
-            HStack(spacing: 6) {
-                SessionStatusPill(
-                    status: session.status,
-                    agent: session.agent,
-                    activity: session.activity,
-                    resting: session.isResting
-                )
-                .layoutPriority(-1)
-                Text("·")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                time.fixedSize()
-                Spacer(minLength: 0)
+            // Narrow (the Mac's sidebar): the time goes first; the status is cut
+            // short only when even it alone doesn't fit (a long working step).
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    pill.fixedSize()
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    time.fixedSize()
+                }
+                pill.fixedSize()
+                pill
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var pill: some View {
+        SessionStatusPill(
+            status: session.status,
+            agent: session.agent,
+            activity: session.activity,
+            resting: session.isResting
+        )
     }
 
     private var helperBody: some View {
@@ -1776,7 +1817,7 @@ struct SidebarWidth: UIViewControllerRepresentable {
     private static let key = "sidebarWidth"
     static var saved: CGFloat {
         let w = UserDefaults.standard.double(forKey: key)
-        return w >= 260 && w <= 720 ? w : 360
+        return w >= 260 && w <= 480 ? w : 300
     }
 
     func makeUIViewController(context: Context) -> Probe { Probe() }
@@ -1791,7 +1832,7 @@ struct SidebarWidth: UIViewControllerRepresentable {
             guard let split = splitViewController, !set else { return }
             set = true
             split.minimumPrimaryColumnWidth = 260
-            split.maximumPrimaryColumnWidth = 720
+            split.maximumPrimaryColumnWidth = 480
             split.preferredPrimaryColumnWidth = SidebarWidth.saved
         }
 
@@ -1799,7 +1840,7 @@ struct SidebarWidth: UIViewControllerRepresentable {
             super.viewDidLayoutSubviews()
             // Keep the width you drag to.
             let w = view.bounds.width
-            if set, w >= 260, w <= 720, abs(w - SidebarWidth.saved) >= 1 {
+            if set, w >= 260, w <= 480, abs(w - SidebarWidth.saved) >= 1 {
                 UserDefaults.standard.set(Double(w), forKey: SidebarWidth.key)
             }
         }

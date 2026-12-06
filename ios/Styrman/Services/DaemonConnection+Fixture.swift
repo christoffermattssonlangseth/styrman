@@ -324,6 +324,83 @@ extension DaemonConnection {
         let cpJSON = #"{"seq":1,"at_ms":\#(nowMs - 20 * minMs),"label":"Cap the upload retry queue with exponential backoff","before_revert":false,"files":["src/queue/retry.rs","tests/retry_bounds.rs"]}"#
         let checkpoints = [try! JSONDecoder().decode(CheckpointInfo.self, from: Data(cpJSON.utf8))]
 
+        let revertPreviewObj: [String: Any] = [
+            "session": harborLead.id,
+            "seq": 1,
+            "label": "Cap the upload retry queue with exponential backoff",
+            "at_ms": nowMs - 20 * minMs,
+            "diff": sampleDiff,
+            "truncated": false,
+            "later_turns": ["Run the workspace tests now."],
+            "other_sessions": ["Jitter tests (Codex)"]
+        ]
+        let revertPreview = try! JSONDecoder().decode(
+            RevertPreviewInfo.self,
+            from: try! JSONSerialization.data(withJSONObject: revertPreviewObj)
+        )
+
+        let usageProvidersObj: [[String: Any]] = [
+            [
+                "id": "claude",
+                "estimated": false,
+                "observed_at_ms": nowMs - 2 * minMs,
+                "plan_name": "Max 5x",
+                "source": "oauth",
+                "windows": [
+                    [
+                        "title": "5-hour",
+                        "used_fraction": 0.42,
+                        "resets_at_ms": nowMs + 165 * minMs,
+                        "rolling": true,
+                        "window_seconds": 18_000,
+                        "pace": ["state": "on_track", "reserve": 0.12, "reserve_seconds": 2_160]
+                    ],
+                    [
+                        "title": "Weekly",
+                        "used_fraction": 0.68,
+                        "resets_at_ms": nowMs + 2_880 * minMs,
+                        "rolling": false,
+                        "window_seconds": 604_800,
+                        "pace": ["state": "ahead", "reserve": -0.09, "reserve_seconds": -54_432]
+                    ]
+                ]
+            ],
+            [
+                "id": "codex",
+                "estimated": false,
+                "observed_at_ms": nowMs - 3 * minMs,
+                "plan_name": "Pro",
+                "source": "oauth",
+                "windows": [
+                    [
+                        "title": "5-hour",
+                        "used_fraction": 0.18,
+                        "resets_at_ms": nowMs + 210 * minMs,
+                        "rolling": true,
+                        "window_seconds": 18_000,
+                        "pace": ["state": "under", "reserve": 0.28, "reserve_seconds": 5_040]
+                    ]
+                ]
+            ]
+        ]
+        let usageProviders = try! JSONDecoder().decode(
+            [UsageProvider].self,
+            from: try! JSONSerialization.data(withJSONObject: usageProvidersObj)
+        )
+
+        let fixtureRules: [Rule] = [
+            Rule(
+                scope: "",
+                text: "Keep responses concise. Run the relevant unit tests before claiming a fix works.",
+                updatedMs: nowMs - 1_440 * minMs
+            ),
+            Rule(
+                scope: "/Users/me/work/harbor",
+                text: "Never commit directly to main. Use bounded queues and record Prometheus counters for drops.",
+                updatedMs: nowMs - 120 * minMs
+            )
+        ]
+
         conn.applyFixture(
             state: .connected,
             sessions: [
@@ -361,7 +438,12 @@ extension DaemonConnection {
             ],
             checkpoints: [
                 harborLead.id: checkpoints
-            ]
+            ],
+            revertPreview: [
+                harborLead.id: revertPreview
+            ],
+            usage: usageProviders,
+            rules: fixtureRules
         )
         return conn
     }

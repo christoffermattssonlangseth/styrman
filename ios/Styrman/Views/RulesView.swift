@@ -131,6 +131,8 @@ struct RulesView: View {
                     Text("Added after global rules when an agent starts in that folder or a subfolder.")
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.canvas)
             #if targetEnvironment(macCatalyst)
             .formStyle(.grouped)
             #endif
@@ -201,6 +203,8 @@ private struct RuleEditorSheet: View {
                     Text("Leave empty to delete. Rules apply from an agent's next start.")
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.canvas)
             #if targetEnvironment(macCatalyst)
             .formStyle(.grouped)
             #endif
@@ -240,6 +244,8 @@ private struct AddFolderRuleSheet: View {
                     Text("Rules apply from an agent's next start.")
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.canvas)
             #if targetEnvironment(macCatalyst)
             .formStyle(.grouped)
             #endif

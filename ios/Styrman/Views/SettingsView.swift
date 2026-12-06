@@ -121,6 +121,8 @@ struct SettingsView: View {
             }
             #endif
         }
+        .scrollContentBackground(.hidden)
+        .background(Theme.canvas)
     }
 }
 

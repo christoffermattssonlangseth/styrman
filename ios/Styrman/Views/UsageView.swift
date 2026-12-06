@@ -8,29 +8,42 @@ struct UsageView: View {
         NavigationStack {
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 ScrollView {
-                    VStack(spacing: 10) {
+                    VStack(spacing: Theme.Spacing.md) {
                         if connection.state != .connected {
-                            Text("Disconnected from Mac").foregroundStyle(.secondary)
-                        }
-                        if let providers = connection.usage, !providers.isEmpty {
+                            ContentUnavailableView(
+                                "Disconnected from Mac",
+                                systemImage: "wifi.slash",
+                                description: Text("Reconnect to view usage headroom.")
+                            )
+                            .padding(.top, 40)
+                        } else if let providers = connection.usage, !providers.isEmpty {
                             HeadroomCard(providers: providers, now: context.date)
                             ForEach(providers) { ProviderCard(provider: $0, now: context.date) }
                             Text("From Karv on your Mac.")
                                 .font(.caption).foregroundStyle(.tertiary)
-                        } else if connection.state == .connected {
-                            Group {
-                                if !connection.usageSupported {
-                                    Text("Update Styrman on your Mac to view usage.")
-                                } else if connection.usage == nil {
-                                    ProgressView("Loading usage…")
-                                } else {
-                                    Text("No usage available. Open Karv on your Mac and sync it.")
-                                }
-                            }
-                            .foregroundStyle(.secondary).padding(.top, 40)
+                        } else if !connection.usageSupported {
+                            ContentUnavailableView(
+                                "Usage unavailable",
+                                systemImage: "chart.bar",
+                                description: Text("Update Styrman on your Mac to view usage.")
+                            )
+                            .padding(.top, 40)
+                        } else if connection.usage == nil {
+                            ProgressView("Loading usage…")
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.top, 60)
+                        } else {
+                            ContentUnavailableView(
+                                "No usage available",
+                                systemImage: "chart.bar",
+                                description: Text("Open Karv on your Mac and sync it.")
+                            )
+                            .padding(.top, 40)
                         }
                     }
-                    .padding(16)
+                    .padding(Theme.Spacing.lg)
+                    .frame(maxWidth: 720)
+                    .frame(maxWidth: .infinity)
                 }
                 .background(Theme.canvas)
                 .refreshable { connection.refreshUsage() }
@@ -70,21 +83,26 @@ extension UsageProvider {
 struct HeadroomCard: View {
     let providers: [UsageProvider]
     let now: Date
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let overall = providers.map(\.headroom).reduce(0, +) / Double(max(providers.count, 1))
         let next = providers.compactMap { p in p.windows.first.map { (p, $0.resetsAt) } }
             .filter { $0.1 > now }.min { $0.1 < $1.1 }
+        let stacked = dynamicTypeSize.isAccessibilitySize
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
+            let headerLayout = stacked
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.sm))
+                : AnyLayout(HStackLayout(alignment: .top))
+            headerLayout {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("OVERALL HEADROOM").font(.caption.weight(.semibold)).tracking(1.2).foregroundStyle(.secondary)
                     Text(UsageText.percent(overall))
                         .font(.largeTitle.weight(.bold)).monospacedDigit()
                 }
-                Spacer()
+                if !stacked { Spacer() }
                 if let (p, at) = next {
-                    VStack(alignment: .trailing, spacing: 6) {
+                    VStack(alignment: stacked ? .leading : .trailing, spacing: 6) {
                         Text("NEXT RESET").font(.caption.weight(.semibold)).tracking(1.2).foregroundStyle(.secondary)
                         HStack(spacing: 6) {
                             Circle().fill(Theme.color(for: p.agent)).frame(width: 7, height: 7)
@@ -93,11 +111,14 @@ struct HeadroomCard: View {
                         }
                         .fixedSize()
                         .padding(.horizontal, 8).padding(.vertical, 4)
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)))
+                        .overlay(Capsule().strokeBorder(Theme.hairline))
                     }
                 }
             }
-            HStack(spacing: 14) {
+            let barsLayout = stacked
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.sm))
+                : AnyLayout(HStackLayout(spacing: 14))
+            barsLayout {
                 ForEach(providers) { p in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -111,8 +132,8 @@ struct HeadroomCard: View {
                 }
             }
         }
-        .padding(14)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(Theme.Spacing.lg)
+        .styrmanCard()
     }
 }
 
@@ -132,29 +153,30 @@ extension UsageProvider {
 struct ProviderCard: View {
     let provider: UsageProvider
     let now: Date
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let c = Theme.color(for: provider.agent)
         let observed = Date(timeIntervalSince1970: Double(provider.observedAtMs) / 1_000)
         let stale = now.timeIntervalSince(observed) > 180
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
-                AgentAvatar(agent: provider.agent, size: 30)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(provider.shortName).font(.headline).lineLimit(1)
+            HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                AgentSquareAvatar(agent: provider.agent, size: 34, radius: 10)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        Text(provider.shortName).font(.headline.weight(.semibold)).lineLimit(1)
                         if let plan = provider.planName, !plan.isEmpty {
                             Text(plan.uppercased())
-                                .font(.caption2.weight(.bold).monospaced()).foregroundStyle(c)
-                                .padding(.horizontal, 7).padding(.vertical, 3)
-                                .background(c.opacity(0.15), in: Capsule())
+                                .font(.caption2.weight(.semibold).monospaced()).foregroundStyle(Theme.textSecondary)
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(Theme.bubble, in: Capsule())
                                 .fixedSize()
                         }
                     }
                     Text([provider.statusNote ?? (provider.estimated ? "Estimated from activity" : nil),
                           (stale ? "stale · " : "") + "\(UsageText.compact(now.timeIntervalSince(observed))) ago"]
                             .compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(stale ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        .font(.caption).foregroundStyle(stale ? AnyShapeStyle(Theme.attention) : AnyShapeStyle(Theme.textSecondary))
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
@@ -164,23 +186,17 @@ struct ProviderCard: View {
                         .accessibilityHidden(true)
                 }
             }
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 8) {
+            let columns = dynamicTypeSize.isAccessibilitySize
+                ? [GridItem(.flexible())]
+                : [GridItem(.flexible(), spacing: Theme.Spacing.sm), GridItem(.flexible())]
+            LazyVGrid(columns: columns, spacing: Theme.Spacing.sm) {
                 ForEach(Array(provider.windows.enumerated()), id: \.offset) { _, w in
                     WindowTile(window: w, color: c, now: now)
                 }
             }
         }
-        .padding(12)
-        .background {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(alignment: .topLeading) {
-                    // The agent's colour, faintly, from the corner.
-                    RadialGradient(colors: [c.opacity(0.14), .clear], center: .topLeading, startRadius: 0, endRadius: 260)
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                }
-        }
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(c.opacity(0.18)))
+        .padding(Theme.Spacing.lg)
+        .styrmanCard()
     }
 }
 
@@ -228,7 +244,7 @@ struct WindowTile: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 }

@@ -109,7 +109,7 @@ struct RevertPreviewSheet: View {
         NavigationStack {
             Group {
                 if let undoSeq = completedUndoSeq {
-                    VStack(spacing: 16) {
+                    VStack(spacing: Theme.Spacing.md) {
                         Image(systemName: "arrow.uturn.backward.circle.fill")
                             .font(.largeTitle)
                             .foregroundStyle(Theme.color(for: agent))
@@ -117,19 +117,23 @@ struct RevertPreviewSheet: View {
                             .font(.headline)
                         Text("Restored to before “\(title.isEmpty ? "turn #\(seq)" : title)”.")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.textSecondary)
                             .multilineTextAlignment(.center)
                         Button("Undo revert") {
                             confirmed = false
                             connection.revertTurn(sessionId, seq: undoSeq)
                             dismiss()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.color(for: agent))
+                        .buttonStyle(StyrmanPrimaryButtonStyle(fullWidth: true))
                         Button("Done") { dismiss() }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: true))
                     }
-                    .padding(24)
+                    .padding(Theme.Spacing.lg)
+                    .styrmanCard()
+                    .padding(Theme.Spacing.lg)
+                    .frame(maxWidth: 460)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.canvas)
                 } else if let preview {
                     let files = GitChanges.files(preview.diff)
                     ScrollView {
@@ -154,11 +158,15 @@ struct RevertPreviewSheet: View {
                                 }
                             }
                         }
-                        .padding(16)
+                        .padding(Theme.Spacing.lg)
+                        .frame(maxWidth: 720)
+                        .frame(maxWidth: .infinity)
                     }
+                    .background(Theme.canvas)
                     .safeAreaInset(edge: .bottom) {
                         if !files.isEmpty {
                             VStack(spacing: 0) {
+                                Divider().overlay(Theme.hairline)
                                 if isReverting {
                                     ProgressView("Reverting…")
                                         .frame(maxWidth: .infinity)
@@ -169,17 +177,15 @@ struct RevertPreviewSheet: View {
                                         connection.revertTurn(sessionId, seq: seq)
                                     } label: {
                                         Text("Confirm revert")
-                                            .font(.headline)
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 6)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.red)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 10)
+                                    .buttonStyle(StyrmanDestructiveButtonStyle(fullWidth: true, filled: true))
+                                    .frame(maxWidth: 560)
+                                    .padding(.horizontal, Theme.Spacing.lg)
+                                    .padding(.vertical, Theme.Spacing.md)
                                 }
                             }
-                            .background(.bar)
+                            .frame(maxWidth: .infinity)
+                            .background(Theme.canvas)
                         }
                     }
                 } else {
@@ -203,18 +209,15 @@ struct RevertPreviewSheet: View {
         let hasExtra = !preview.laterTurns.isEmpty || !preview.otherSessions.isEmpty
         return HStack(alignment: .top, spacing: 10) {
             Image(systemName: hasExtra ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                .foregroundStyle(hasExtra ? .orange : .secondary)
+                .foregroundStyle(hasExtra ? Theme.attention : Theme.textSecondary)
                 .padding(.top, 2)
             Text(RevertWarning.message(laterTurns: preview.laterTurns, otherSessions: preview.otherSessions))
                 .font(.footnote)
                 .foregroundStyle(Theme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
+        .padding(Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            (hasExtra ? Color.orange.opacity(0.12) : Theme.bubble),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
+        .styrmanCard(accentBar: hasExtra ? Theme.attention : nil)
     }
 }

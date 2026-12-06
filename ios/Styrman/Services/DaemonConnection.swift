@@ -651,6 +651,9 @@ final class DaemonConnection {
     private static let ideaMessages = ["get_ideas", "save_idea", "delete_idea"]
 
     func getRules() {
+        #if DEBUG
+        if isFixture { return }
+        #endif
         guard state == .connected else { return }
         send(.getRules)
     }
@@ -929,6 +932,9 @@ final class DaemonConnection {
     }
 
     func previewRevert(_ session: String, seq: UInt64) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
         guard state == .connected, checkpointsSupported else { return }
         revertPreview[session] = nil
         send(.previewRevert(session: session, seq: seq))
@@ -1262,6 +1268,7 @@ final class DaemonConnection {
         digest: Digest? = nil,
         changes: [String: (branch: String?, files: [FileDiff], truncated: Bool, ahead: Int?)] = [:],
         checkpoints: [String: [CheckpointInfo]] = [:],
+        revertPreview: [String: RevertPreviewInfo] = [:],
         usage: [UsageProvider]? = nil,
         rules: [Rule] = [],
         tasks: [PipelineTask] = []
@@ -1273,6 +1280,7 @@ final class DaemonConnection {
         self.digest = digest
         self.changes = changes
         self.checkpoints = checkpoints
+        self.revertPreview = revertPreview
         self.usage = usage
         self.usageSupported = usage != nil
         self.rules = rules

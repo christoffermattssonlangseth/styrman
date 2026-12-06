@@ -122,7 +122,7 @@ struct SnapshotTests {
             }
         }
 
-        // 8. Empty states (list + inbox)
+        // 8. Empty states (list + inbox + usage)
         try await capture("empty-list", size: Self.phoneSize) {
             SessionListView(snapshotSingleColumn: true)
                 .environment(emptyMachines)
@@ -133,8 +133,40 @@ struct SnapshotTests {
                     .environment(emptyMachines)
             }
         }
+        try await capture("empty-usage", size: Self.phoneSize) {
+            UsageView()
+                .environment(emptyMachines)
+                .environment(emptyMachines.current)
+        }
 
-        // 9. Mac split (real NavigationSplitView at 1100x760 with lead session open)
+        // 9. Restyled sheets (Usage, Ask another agent, Revert, Rules)
+        try await capture("usage", size: Self.phoneSize) {
+            UsageView()
+                .environment(machines)
+                .environment(conn)
+        }
+        try await capture("ask-peers", size: Self.phoneSize) {
+            AskPeersSheet(sessionId: Self.leadSessionId, ask: { _ in })
+                .environment(machines)
+                .environment(conn)
+        }
+        try await capture("revert", size: Self.phoneSize) {
+            RevertPreviewSheet(
+                sessionId: Self.leadSessionId,
+                agent: .claude,
+                seq: 1,
+                title: "Cap the upload retry queue with exponential backoff"
+            )
+            .environment(machines)
+            .environment(conn)
+        }
+        try await capture("rules", size: Self.phoneSize) {
+            RulesView()
+                .environment(machines)
+                .environment(conn)
+        }
+
+        // 10. Mac split (real NavigationSplitView at 1100x760 with lead session open)
         try await capture("mac-split", size: Self.macSize) {
             let splitMachines = Machines.fixture()
             splitMachines.requestedSession = Self.leadSessionId
