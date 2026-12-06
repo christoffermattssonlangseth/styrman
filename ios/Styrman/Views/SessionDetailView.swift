@@ -2460,10 +2460,8 @@ struct LivePreviewRow: View {
 
     /// The preview's Markdown (bold, italic, code: what the Mac read off the
     /// terminal's formatting), or the text as it is.
-    static func formatted(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(text)
-    }
+    /// Drawn exactly as the finished reply will be (fenced code kept), so it doesn't change look.
+    static func formatted(_ text: String) -> AttributedString { ReplyText.inline(text) }
 
     static func plain(_ text: String) -> String { String(formatted(text).characters) }
 

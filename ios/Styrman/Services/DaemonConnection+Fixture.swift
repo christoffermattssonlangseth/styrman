@@ -1,0 +1,397 @@
+#if DEBUG
+import Foundation
+
+@MainActor
+extension DaemonConnection {
+    /// Offline connection populated with realistic fixture sessions, timelines, brief,
+    /// digest, uncommitted changes and checkpoints (no socket, Keychain, or network).
+    static func fixture(
+        host: String = "studio",
+        deviceId: String = "fixture-studio",
+        empty: Bool = false
+    ) -> DaemonConnection {
+        let creds = Credentials(
+            wsURL: URL(string: "ws://\(host).ts.net:4719/v1/ws")!,
+            token: "sd1.\(deviceId).fixture",
+            deviceId: deviceId,
+            host: host
+        )
+        let conn = DaemonConnection(fixtureCredentials: creds)
+        if empty {
+            conn.applyFixture(state: .connected, sessions: [], sessionsLoaded: true)
+            return conn
+        }
+
+        // Fixed anchor timestamp so relative times and ordering stay deterministic.
+        let nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        let minMs: Int64 = 60_000
+
+        let harborLead = decodeSession(
+            id: "sess-harbor-claude",
+            agent: "claude",
+            cwd: "/Users/me/work/harbor",
+            name: "Retry queue",
+            title: "Add bounded exponential backoff",
+            status: "needs_approval",
+            createdMs: nowMs - 45 * minMs,
+            updatedMs: nowMs - 2 * minMs,
+            lastSeq: 6,
+            preview: "Run `cargo test --workspace` to verify the retry cap.",
+            activity: "Waiting for approval"
+        )
+        let harborHelperCodex = decodeSession(
+            id: "sess-harbor-codex",
+            agent: "codex",
+            cwd: "/Users/me/work/harbor",
+            name: "Jitter tests",
+            title: "Verify backoff jitter bounds",
+            status: "working",
+            createdMs: nowMs - 30 * minMs,
+            updatedMs: nowMs - 1 * minMs,
+            lastSeq: 3,
+            helperOf: "sess-harbor-claude",
+            preview: "Running property tests on jitter distribution…",
+            activity: "Running cargo test"
+        )
+        let harborHelperAgy = decodeSession(
+            id: "sess-harbor-agy",
+            agent: "antigravity",
+            cwd: "/Users/me/work/harbor",
+            name: "Metrics review",
+            title: "Audit retry counters",
+            status: "waiting",
+            createdMs: nowMs - 25 * minMs,
+            updatedMs: nowMs - 5 * minMs,
+            lastSeq: 2,
+            helperOf: "sess-harbor-claude",
+            preview: "Added `retry_exhausted_total` to the Prometheus exporter."
+        )
+        let beaconCodex = decodeSession(
+            id: "sess-beacon-codex",
+            agent: "codex",
+            cwd: "/Users/me/work/beacon",
+            name: "TLS pin rotation",
+            title: "Rotate LAN certificate fingerprints",
+            status: "waiting",
+            createdMs: nowMs - 90 * minMs,
+            updatedMs: nowMs - 6 * minMs,
+            lastSeq: 3,
+            preview: "Dual-pinning is in place; ready to roll out to the relay."
+        )
+        let lighthouseAgy = decodeSession(
+            id: "sess-lighthouse-agy",
+            agent: "antigravity",
+            cwd: "/Users/me/work/lighthouse",
+            name: "Index migration",
+            title: "Rebuild FTS5 index",
+            status: "error",
+            createdMs: nowMs - 60 * minMs,
+            updatedMs: nowMs - 4 * minMs,
+            lastSeq: 2,
+            preview: "SQLite returned SQLITE_BUSY while rebuilding index."
+        )
+        let lighthouseDone = decodeSession(
+            id: "sess-lighthouse-claude",
+            agent: "claude",
+            cwd: "/Users/me/work/lighthouse",
+            name: "Release notes",
+            title: "Draft v0.4 changelog",
+            status: "done",
+            createdMs: nowMs - 180 * minMs,
+            updatedMs: nowMs - 50 * minMs,
+            lastSeq: 2,
+            preview: "Drafted the v0.4 changelog in `CHANGELOG.md`."
+        )
+
+        let longAnswer = """
+        I capped the retry queue at **5 attempts** with full-jitter exponential backoff (`200ms` base, `15s` ceiling) in `src/queue/retry.rs`.
+
+        Key changes:
+        - Replaced the unbounded `VecDeque` with a bounded ring buffer (`MAX_INFLIGHT = 256`).
+        - Switched `Client::upload` to call `self.retry(req)` so transient `503` responses back off cleanly.
+        - Recorded a `retry_exhausted_total` metric whenever an item is dropped.
+
+        ```rust
+        pub fn backoff_ms(attempt: u32) -> u64 {
+            let exp = 200u64.saturating_mul(1u64 << attempt.min(6));
+            exp.min(15_000)
+        }
+        ```
+
+        Ready to run the full workspace test suite before committing.
+        """
+
+        let harborEvents: [Event] = [
+            Event(
+                session: harborLead.id,
+                seq: 1,
+                atMs: nowMs - 20 * minMs,
+                source: "remote",
+                kind: .userMessage(
+                    text: "Cap the upload retry queue with exponential backoff and add tests.",
+                    fromPhone: true,
+                    promptId: "p-1"
+                )
+            ),
+            Event(
+                session: harborLead.id,
+                seq: 2,
+                atMs: nowMs - 18 * minMs,
+                source: "claude",
+                kind: .toolCall(
+                    call: "tc-1",
+                    tool: ToolInfo(
+                        name: "Read",
+                        kind: .read,
+                        title: "Read src/queue/retry.rs",
+                        input: .object(["file_path": .string("src/queue/retry.rs")]),
+                        locations: ["src/queue/retry.rs"]
+                    ),
+                    status: .completed,
+                    output: nil
+                )
+            ),
+            Event(
+                session: harborLead.id,
+                seq: 3,
+                atMs: nowMs - 14 * minMs,
+                source: "claude",
+                kind: .toolCall(
+                    call: "tc-2",
+                    tool: ToolInfo(
+                        name: "Edit",
+                        kind: .edit,
+                        title: "Edit src/queue/retry.rs",
+                        input: .object(["file_path": .string("src/queue/retry.rs")]),
+                        locations: ["src/queue/retry.rs"]
+                    ),
+                    status: .completed,
+                    output: nil
+                )
+            ),
+            Event(
+                session: harborLead.id,
+                seq: 4,
+                atMs: nowMs - 5 * minMs,
+                source: "claude",
+                kind: .assistantMessage(id: "msg-1", text: longAnswer, delta: false)
+            ),
+            Event(
+                session: harborLead.id,
+                seq: 5,
+                atMs: nowMs - 4 * minMs,
+                source: "claude",
+                kind: .turnEnded(reason: "end_turn", lastMessage: longAnswer)
+            ),
+            Event(
+                session: harborLead.id,
+                seq: 6,
+                atMs: nowMs - 3 * minMs,
+                source: "remote",
+                kind: .userMessage(text: "Run the workspace tests now.", fromPhone: true, promptId: "p-2")
+            ),
+            Event(
+                session: harborLead.id,
+                seq: 7,
+                atMs: nowMs - 2 * minMs,
+                source: "claude",
+                kind: .permissionRequested(
+                    request: "req-cargo-test",
+                    tool: ToolInfo(
+                        name: "Bash",
+                        kind: .execute,
+                        title: "Run cargo test --workspace",
+                        input: .object([
+                            "command": .string("cargo test --workspace -- --nocapture"),
+                            "description": .string("Run workspace tests for retry queue")
+                        ]),
+                        locations: []
+                    ),
+                    reason: "Run the test suite to verify the retry cap and jitter bounds.",
+                    options: [
+                        PermissionOption(id: "allow-once", kind: .allowOnce, label: "Allow once"),
+                        PermissionOption(id: "allow-always", kind: .allowAlways, label: "Allow in harbor"),
+                        PermissionOption(id: "deny", kind: .rejectOnce, label: "Deny")
+                    ],
+                    expiresAtMs: nil
+                )
+            )
+        ]
+
+        let beaconEvents: [Event] = [
+            Event(
+                session: beaconCodex.id,
+                seq: 1,
+                atMs: nowMs - 15 * minMs,
+                source: "remote",
+                kind: .userMessage(text: "Add dual-pinning so LAN cert rotation doesn't drop phones.", fromPhone: true)
+            ),
+            Event(
+                session: beaconCodex.id,
+                seq: 2,
+                atMs: nowMs - 6 * minMs,
+                source: "codex",
+                kind: .assistantMessage(
+                    id: "msg-b1",
+                    text: "Dual-pinning is wired in `LanPinner`: phones now accept both the active and next SHA-256 fingerprint for 24 hours. All 14 TLS tests pass.",
+                    delta: false
+                )
+            )
+        ]
+
+        let helperAgyEvents: [Event] = [
+            Event(
+                session: harborHelperAgy.id,
+                seq: 1,
+                atMs: nowMs - 12 * minMs,
+                source: "antigravity",
+                kind: .assistantMessage(
+                    id: "msg-ha1",
+                    text: "Audited the retry counters and exposed `retry_exhausted_total` and `retry_backoff_ms` histograms.",
+                    delta: false
+                )
+            )
+        ]
+
+        let helperCodexEvents: [Event] = [
+            Event(
+                session: harborHelperCodex.id,
+                seq: 1,
+                atMs: nowMs - 10 * minMs,
+                source: "codex",
+                kind: .assistantMessage(
+                    id: "msg-hc1",
+                    text: "Checking 10,000 jitter samples to confirm no attempt exceeds 15,000ms.",
+                    delta: false
+                )
+            )
+        ]
+
+        let brief = Brief(
+            session: harborLead.id,
+            text: "Ship bounded exponential backoff for Harbor uploads with full jitter, metrics, and property tests. Keep p99 retry latency under 15s and drop after 5 attempts.",
+            rev: 2,
+            updatedMs: nowMs - 8 * minMs,
+            sent: [
+                harborLead.id: 2,
+                harborHelperCodex.id: 2,
+                harborHelperAgy.id: 1
+            ]
+        )
+
+        let sampleDiff = """
+        diff --git a/src/queue/retry.rs b/src/queue/retry.rs
+        index 3b18e51..a9f4c2d 100644
+        --- a/src/queue/retry.rs
+        +++ b/src/queue/retry.rs
+        @@ -38,6 +38,10 @@ impl Client {
+             pub async fn upload(&self, req: Request) -> Result<Response> {
+        -        let res = self.send(req).await?;
+        +        let res = self.retry(req, 5).await?;
+        +        metrics::counter!("retry_sent_total").increment(1);
+                 res.error_for_status()
+             }
+        +    pub fn backoff_ms(attempt: u32) -> u64 {
+        +        200u64.saturating_mul(1u64 << attempt.min(6)).min(15_000)
+        +    }
+         }
+        diff --git a/tests/retry_bounds.rs b/tests/retry_bounds.rs
+        new file mode 100644
+        --- /dev/null
+        +++ b/tests/retry_bounds.rs
+        @@ -0,0 +1,6 @@
+        +#[test]
+        +fn backoff_caps_at_15s() {
+        +    assert_eq!(backoff_ms(0), 200);
+        +    assert_eq!(backoff_ms(10), 15_000);
+        +}
+        """
+
+        let files = GitChanges.files(sampleDiff)
+        let cpJSON = #"{"seq":1,"at_ms":\#(nowMs - 20 * minMs),"label":"Cap the upload retry queue with exponential backoff","before_revert":false,"files":["src/queue/retry.rs","tests/retry_bounds.rs"]}"#
+        let checkpoints = [try! JSONDecoder().decode(CheckpointInfo.self, from: Data(cpJSON.utf8))]
+
+        conn.applyFixture(
+            state: .connected,
+            sessions: [
+                harborLead,
+                harborHelperCodex,
+                harborHelperAgy,
+                beaconCodex,
+                lighthouseAgy,
+                lighthouseDone
+            ],
+            sessionsLoaded: true,
+            timelines: [
+                harborLead.id: harborEvents,
+                beaconCodex.id: beaconEvents,
+                harborHelperAgy.id: helperAgyEvents,
+                harborHelperCodex.id: helperCodexEvents
+            ],
+            briefs: [harborLead.id: brief],
+            digest: Digest(
+                sinceMs: nowMs - 60 * minMs,
+                items: [
+                    DigestItem(
+                        session: beaconCodex.id,
+                        turns: 3,
+                        edits: ["src/lan_pinner.rs", "tests/tls_rotation.rs"],
+                        commands: 6,
+                        lastAnswer: "Dual-pinning is wired in `LanPinner`; all 14 TLS tests pass.",
+                        lastMs: nowMs - 6 * minMs
+                    )
+                ]
+            ),
+            changes: [
+                harborLead.id: (branch: "feat/retry-backoff", files: files, truncated: false, ahead: 2)
+            ],
+            checkpoints: [
+                harborLead.id: checkpoints
+            ]
+        )
+        return conn
+    }
+
+    private static func decodeSession(
+        id: String,
+        agent: String,
+        cwd: String,
+        name: String? = nil,
+        title: String? = nil,
+        status: String,
+        createdMs: Int64,
+        updatedMs: Int64,
+        lastSeq: UInt64,
+        helperOf: String? = nil,
+        preview: String? = nil,
+        activity: String? = nil
+    ) -> SessionSummary {
+        var obj: [String: Any] = [
+            "id": id,
+            "agent": agent,
+            "native_id": "native-\(id)",
+            "cwd": cwd,
+            "shared": true,
+            "status": status,
+            "created_ms": createdMs,
+            "updated_ms": updatedMs,
+            "last_seq": lastSeq,
+            "accepts_prompts": status != "done"
+        ]
+        if let name { obj["name"] = name }
+        if let title { obj["title"] = title }
+        if let helperOf { obj["helper_of"] = helperOf }
+        if let preview { obj["preview"] = preview }
+        if let activity { obj["activity"] = activity }
+        let data = try! JSONSerialization.data(withJSONObject: obj)
+        return try! JSONDecoder().decode(SessionSummary.self, from: data)
+    }
+}
+
+@MainActor
+extension Machines {
+    static func fixture(empty: Bool = false) -> Machines {
+        Machines(fixture: [.fixture(empty: empty)])
+    }
+}
+#endif

@@ -25,7 +25,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         }
         // Only this extension touches these until it hands one back.
         let box = Box(service: self, content: mutable, unchanged: request.content)
-        let req = info["request"] as? String
+        let category = request.content.categoryIdentifier
+        let req = category == "PERMISSION" ? info["request"] as? String : nil
         Task.detached {
             // Paired with several machines: the one that has this session.
             guard let creds = await CredentialStore.machine(for: session) else {
@@ -107,7 +108,9 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                         // It ended with options: each a button (sent as your reply).
                         if let steps = b.nextSteps, !steps.isEmpty {
                             content.userInfo["steps"] = Array(steps.prefix(3))
+                            #if targetEnvironment(macCatalyst)
                             content.categoryIdentifier = NextStepCategories.add(Array(steps.prefix(3)))
+                            #endif
                         }
                         changed = true
                     }

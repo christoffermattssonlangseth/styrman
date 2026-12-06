@@ -19,6 +19,8 @@ pub struct PermissionDetails {
     /// One line for the notification: the command for shell tools, else the tool's title.
     pub text: String,
     pub options: Vec<PermissionOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<serde_json::Value>,
 }
 
 /// A session in a few words, for a notification the phone rewrites when it arrives
@@ -39,6 +41,10 @@ pub struct SessionBrief {
     /// notification.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next_steps: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub answer_truncated: bool,
 }
 
 /// The trailing `Next:` list of an answer: a `Next:` header (markdown heading or
@@ -125,13 +131,18 @@ impl Daemon {
         let Some((tool, options)) = self.permission_record(session, request)? else {
             return Ok(None);
         };
-        let text = match (
-            tool.kind,
-            tool.input.get("command").and_then(|c| c.as_str()),
-        ) {
-            (ToolKind::Execute, Some(cmd)) => cmd.to_owned(),
-            _ => tool.title.clone(),
+        let text = if tool.kind == ToolKind::Execute {
+            ["command", "CommandLine", "Command"]
+                .into_iter()
+                .find_map(|key| tool.input[key].as_str())
+                .unwrap_or(&tool.title)
+                .to_owned()
+        } else {
+            tool.title.clone()
         };
+        let questions = (tool.name == "AskUserQuestion")
+            .then(|| tool.input.get("questions").cloned())
+            .flatten();
         Ok(Some(PermissionDetails {
             open: self.is_open_request(session, request),
             agent: crate::peers::agent_label(s.agent).to_owned(),
@@ -143,16 +154,31 @@ impl Daemon {
                 .unwrap_or_else(|| "session".into()),
             text,
             options,
+            questions,
         }))
     }
 
     /// A shared session in a few words (see `SessionBrief`).
-    pub fn session_brief(&self, session: &SessionId) -> anyhow::Result<Option<SessionBrief>> {
+    pub fn session_brief(
+        &self,
+        session: &SessionId,
+        expanded: bool,
+        turn: Option<u64>,
+    ) -> anyhow::Result<Option<SessionBrief>> {
         let Some(s) = self.summary(session)?.filter(|s| s.shared) else {
             return Ok(None);
         };
-        let from = s.last_seq.saturating_sub(400);
-        let events = self.events(session, from, 1000)?;
+        let end = turn.filter(|_| expanded).unwrap_or(s.last_seq);
+        let mut events = self.events(session, end.saturating_sub(400), 400)?;
+        events.retain(|event| event.seq <= end);
+        if turn.is_some()
+            && expanded
+            && !events
+                .last()
+                .is_some_and(|e| e.seq == end && matches!(e.kind, EventKind::TurnEnded { .. }))
+        {
+            return Ok(None);
+        }
         let asked = events.iter().rev().find_map(|e| match &e.kind {
             EventKind::UserMessage { text, .. } if !text.trim_start().starts_with('/') => {
                 one_line(text, 80)
@@ -161,7 +187,7 @@ impl Daemon {
         });
         // Its latest answer, for the options it ends with: only once it's waiting.
         let mut answer: Option<String> = None;
-        if s.status == styr_core::SessionStatus::Waiting {
+        if expanded || s.status == styr_core::SessionStatus::Waiting {
             for e in &events {
                 match &e.kind {
                     EventKind::UserMessage { .. } => answer = None,
@@ -187,6 +213,15 @@ impl Daemon {
             };
             one_line(&a, 160)
         });
+        let next_steps = answer.as_deref().map(next_steps).unwrap_or_default();
+        let mut answer = answer.filter(|_| expanded);
+        let mut answer_truncated = false;
+        if let Some(text) = &mut answer
+            && let Some((at, _)) = text.char_indices().nth(64_000)
+        {
+            text.truncate(at);
+            answer_truncated = true;
+        }
         Ok(Some(SessionBrief {
             agent: crate::peers::agent_label(s.agent).to_owned(),
             repo: s
@@ -199,7 +234,9 @@ impl Daemon {
             line,
             status: s.status,
             accepts_prompts: s.accepts_prompts,
-            next_steps: answer.as_deref().map(next_steps).unwrap_or_default(),
+            next_steps,
+            answer,
+            answer_truncated,
         }))
     }
 

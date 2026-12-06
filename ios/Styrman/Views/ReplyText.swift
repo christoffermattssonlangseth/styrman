@@ -149,9 +149,51 @@ struct ReplyText: View {
     /// Replies read as prose, in a serif.
     static let prose = Font.system(.body, design: .serif)
 
+    /// Inline Markdown (with file links), fenced code blocks kept as they are: read
+    /// inline-only, a block became one squashed line with its language ("rust") in it.
     static func inline(_ s: String) -> AttributedString {
+        guard s.contains("```") else { return inlineProse(s) }
+        var out = AttributedString()
+        for (i, part) in fenceParts(s).enumerated() {
+            if i > 0 { out += AttributedString("\n") }
+            switch part {
+            case .prose(let p): out += inlineProse(p)
+            case .code(let c):
+                var code = AttributedString(c)
+                code.font = Theme.mono
+                out += code
+            }
+        }
+        return out
+    }
+
+    private static func inlineProse(_ s: String) -> AttributedString {
         FileMention.linked((try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(s))
+    }
+
+    enum FencePart: Equatable { case prose(String), code(String) }
+
+    /// `text` split at ``` fences; an unclosed fence (still being written) runs to the end.
+    static func fenceParts(_ text: String) -> [FencePart] {
+        var parts: [FencePart] = []
+        var buf: [Substring] = []
+        var inCode = false
+        func flush() {
+            let joined = buf.joined(separator: "\n")
+            if inCode { parts.append(.code(joined)) } else if !joined.isEmpty { parts.append(.prose(joined)) }
+            buf = []
+        }
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                flush()
+                inCode.toggle()
+            } else {
+                buf.append(line)
+            }
+        }
+        flush()
+        return parts
     }
 }
 

@@ -122,13 +122,13 @@ enum CredentialStore {
 
     /// Which machine a session is on: the one named (`deviceId`), the only one, or
     /// the one that knows it (asked all at once).
-    static func machine(for session: String, named: String? = nil) async -> Credentials? {
+    static func machine(for session: String, named: String? = nil, timeout: TimeInterval = 8) async -> Credentials? {
         let machines = loadAll().machines
         if let named, let c = machines.first(where: { $0.deviceId == named }) { return c }
         if machines.count <= 1 { return machines.first }
         return await withTaskGroup(of: Credentials?.self) { group in
             for c in machines {
-                group.addTask { (try? await QuickAnswer.brief(c, session: session)) != nil ? c : nil }
+                group.addTask { (try? await QuickAnswer.brief(c, session: session, timeout: timeout)) != nil ? c : nil }
             }
             for await found in group where found != nil {
                 group.cancelAll()
@@ -147,6 +147,14 @@ enum QuickAnswer {
         let label: String
     }
 
+    struct Question: Decodable, Equatable, Sendable {
+        struct Choice: Decodable, Equatable, Sendable { let label: String; let description: String? }
+        let question: String
+        let header: String?
+        let multiSelect: Bool?
+        let options: [Choice]
+    }
+
     struct Details: Decodable, Sendable {
         let open: Bool
         let agent: String
@@ -154,8 +162,10 @@ enum QuickAnswer {
         /// The command for shell tools, else the tool's one-line title.
         let text: String
         let options: [Option]
+        let questions: [Question]?
 
         var allowOnce: Option? { options.first { $0.kind == "allow_once" } }
+        var allowAlways: Option? { options.first { $0.kind == "allow_always" } }
         var deny: Option? { options.first { $0.kind == "reject_once" } ?? options.first { $0.kind == "reject_always" } }
     }
 
@@ -168,10 +178,10 @@ enum QuickAnswer {
         }
     }
 
-    private static func request(_ c: Credentials, session: String, request: String) -> URLRequest {
+    private static func request(_ c: Credentials, session: String, request: String, timeout: TimeInterval = 8) -> URLRequest {
         var r = URLRequest(url: c.httpBase.appending(path: "v1/permission").appending(path: session).appending(path: request))
         r.setValue("Bearer \(c.token)", forHTTPHeaderField: "Authorization")
-        r.timeoutInterval = 8
+        r.timeoutInterval = timeout
         return r
     }
 
@@ -198,11 +208,15 @@ enum QuickAnswer {
         let acceptsPrompts: Bool?
         /// The options its latest answer ends with (a `Next:` list); older Macs don't say.
         let nextSteps: [String]?
+        let answer: String?
+        let answerTruncated: Bool?
 
         enum CodingKeys: String, CodingKey {
             case agent, repo, asked, line, status
             case acceptsPrompts = "accepts_prompts"
             case nextSteps = "next_steps"
+            case answer
+            case answerTruncated = "answer_truncated"
         }
     }
 
@@ -218,17 +232,26 @@ enum QuickAnswer {
         try check(data, resp)
     }
 
-    static func brief(_ c: Credentials, session: String) async throws -> Brief {
-        var r = URLRequest(url: c.httpBase.appending(path: "v1/brief").appending(path: session))
+    static func brief(_ c: Credentials, session: String, expanded: Bool = false,
+                      turn: UInt64? = nil, timeout: TimeInterval = 8) async throws -> Brief {
+        let base = c.httpBase.appending(path: "v1/brief").appending(path: session)
+        var url = base
+        if expanded {
+            var query = [URLQueryItem(name: "expanded", value: "true")]
+            if let turn { query.append(.init(name: "turn", value: String(turn))) }
+            url = base.appending(queryItems: query)
+        }
+        var r = URLRequest(url: url)
         r.setValue("Bearer \(c.token)", forHTTPHeaderField: "Authorization")
-        r.timeoutInterval = 8
+        r.timeoutInterval = timeout
         let (data, resp) = try await URLSession.shared.data(for: r)
         try check(data, resp)
         return try JSONDecoder().decode(Brief.self, from: data)
     }
 
-    static func details(_ c: Credentials, session: String, request: String) async throws -> Details {
-        let (data, resp) = try await URLSession.shared.data(for: Self.request(c, session: session, request: request))
+    static func details(_ c: Credentials, session: String, request: String,
+                        timeout: TimeInterval = 8) async throws -> Details {
+        let (data, resp) = try await URLSession.shared.data(for: Self.request(c, session: session, request: request, timeout: timeout))
         try check(data, resp)
         return try JSONDecoder().decode(Details.self, from: data)
     }

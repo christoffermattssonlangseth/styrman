@@ -912,12 +912,18 @@ final class DaemonConnection {
 
     /// Ask for the session folder's uncommitted changes (they arrive in `changes`).
     func getChanges(_ session: String) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
         guard state == .connected else { return }
         changes[session] = nil
         send(.getChanges(session: session))
     }
 
     func getCheckpoints(_ session: String) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
         guard state == .connected, checkpointsSupported else { return }
         send(.getCheckpoints(session: session))
     }
@@ -1231,6 +1237,56 @@ final class DaemonConnection {
         }
         return true
     }
+
+    #if DEBUG
+    @ObservationIgnored private(set) var isFixture = false
+
+    /// Offline connection seeded with fixture data (no socket, no Keychain, no outbox I/O).
+    init(fixtureCredentials: Credentials) {
+        let cfg = URLSessionConfiguration.ephemeral
+        self.session = URLSession(configuration: cfg, delegate: pinner, delegateQueue: nil)
+        self.credentials = fixtureCredentials
+        self.host = fixtureCredentials.host
+        self.state = .connected
+        self.route = .tailscale
+        self.sessionsLoaded = true
+        self.isFixture = true
+    }
+
+    func applyFixture(
+        state: State = .connected,
+        sessions: [SessionSummary] = [],
+        sessionsLoaded: Bool = true,
+        timelines: [String: [Event]] = [:],
+        briefs: [String: Brief] = [:],
+        digest: Digest? = nil,
+        changes: [String: (branch: String?, files: [FileDiff], truncated: Bool, ahead: Int?)] = [:],
+        checkpoints: [String: [CheckpointInfo]] = [:],
+        usage: [UsageProvider]? = nil,
+        rules: [Rule] = [],
+        tasks: [PipelineTask] = []
+    ) {
+        self.state = state
+        self.sessionsLoaded = sessionsLoaded
+        self.sessions = sessions
+        self.briefs = briefs
+        self.digest = digest
+        self.changes = changes
+        self.checkpoints = checkpoints
+        self.usage = usage
+        self.usageSupported = usage != nil
+        self.rules = rules
+        self.rulesLoaded = true
+        self.tasks = tasks
+        self.tasksLoaded = true
+        for (id, events) in timelines {
+            let tl = SessionTimeline(sessionId: id)
+            tl.apply(events)
+            tl.isLive = true
+            self.timelines[id] = tl
+        }
+    }
+    #endif
 }
 
 /// Decodes WebSocket frames off the main actor, reusing one decoder in FIFO order.

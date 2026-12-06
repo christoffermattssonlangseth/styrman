@@ -62,8 +62,7 @@ pub struct Notification {
     pub session: Option<SessionId>,
     pub category: Option<&'static str>,
     pub collapse_id: Option<String>,
-    /// An approval's request id: the phone's notification extension looks it up on
-    /// this Mac (over the tailnet) to offer Allow/Deny with the actual command.
+    /// A permission/question request ID or a finished turn reference (turn-<sequence>).
     pub request: Option<String>,
 }
 
@@ -449,7 +448,7 @@ pub fn notification_for(
         }
         // Claude's multiple-choice question: no Allow / Deny on it; it opens the
         // session, where the question card is.
-        EventKind::PermissionRequested { tool, .. } if tool.name == "AskUserQuestion" => {
+        EventKind::PermissionRequested { tool, request, .. } if tool.name == "AskUserQuestion" => {
             let q = tool.input["questions"][0]["question"]
                 .as_str()
                 .map(|q| q.chars().take(160).collect::<String>());
@@ -462,7 +461,7 @@ pub fn notification_for(
                 session: Some(session.clone()),
                 category: Some("QUESTION"),
                 collapse_id: Some(format!("perm-{session}")),
-                request: None,
+                request: Some(request.to_string()),
             })
         }
         EventKind::PermissionRequested { tool, request, .. } => Some(Notification {
@@ -554,7 +553,7 @@ impl Daemon {
                 continue;
             }
             if !wants(&d, n.category)
-                || !self.can_receive_notification(&d.id, n.session.as_ref(), n.request.as_deref()).unwrap_or_else(|error| {
+                || !self.can_receive_notification(&d.id, n.session.as_ref(), n.request.as_deref().filter(|_| n.category == Some("PERMISSION"))).unwrap_or_else(|error| {
                     tracing::warn!(%error, device = %d.id, "could not resolve notification recipients");
                     false
                 })
@@ -650,7 +649,7 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
         } else {
             None
         };
-        let Some(n) = notification_for(
+        let Some(mut n) = notification_for(
             &ev.kind,
             &ev.session,
             agent,
@@ -660,6 +659,9 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
         ) else {
             continue;
         };
+        if matches!(ev.kind, EventKind::TurnEnded { .. }) {
+            n.request = Some(format!("turn-{}", ev.seq));
+        }
         let d = daemon.clone();
         if let EventKind::PermissionRequested { request, .. } = &ev.kind {
             let request = request.clone();
@@ -733,7 +735,11 @@ mod tests {
             (n.body.as_str(), n.category),
             ("Asks you: Which next?", Some("QUESTION"))
         );
-        assert!(n.request.is_none(), "nothing to Allow / Deny");
+        assert_eq!(n.request.as_deref(), Some("r"));
+        let payload = n.payload();
+        assert_eq!(payload["request"], "r");
+        assert_eq!(payload["aps"]["category"], "QUESTION");
+        assert_eq!(relay_request("token", "production", &n)["request"], "r");
         let quiet = notification_for(&ev, &s, "Claude", "reCORD", false, None).unwrap();
         assert_eq!(quiet.body, "Asks you a question");
     }

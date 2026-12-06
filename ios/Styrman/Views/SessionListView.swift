@@ -71,8 +71,31 @@ struct SessionListView: View {
 
     /// Command instead of the chats: every agent in one feed, one message box.
     @AppStorage("commandMode") private var commandMode = false
+    #if DEBUG
+    /// Phone-style single-column list for snapshot tests on Mac Catalyst (where `chats`
+    /// uses `NavigationSplitView` and collapses to the empty detail pane at phone width).
+    private var snapshotSingleColumn = false
+
+    init(snapshotSingleColumn: Bool = false) {
+        self.snapshotSingleColumn = snapshotSingleColumn
+    }
+    #endif
 
     var body: some View {
+        #if DEBUG
+        if snapshotSingleColumn {
+            NavigationStack {
+                sessions
+            }
+        } else if commandMode {
+            CommandView(open: { id in
+                commandMode = false
+                show(id)
+            }, close: { commandMode = false })
+        } else {
+            chats
+        }
+        #else
         if commandMode {
             CommandView(open: { id in
                 commandMode = false
@@ -81,6 +104,7 @@ struct SessionListView: View {
         } else {
             chats
         }
+        #endif
     }
 
     @ViewBuilder private var chats: some View {
@@ -669,48 +693,62 @@ private struct SessionQuickApproval: View {
                 }
                 let deny = permission.options.first(where: { $0.kind == .rejectOnce })
                 let rest = permission.options.filter { $0.id != allow.id && $0.id != deny?.id }
-                HStack(spacing: 8) {
-                    Button { answer(allow) } label: {
-                        Label("Allow once", systemImage: "checkmark")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.onSolid)
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(Theme.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    if let deny {
-                        Button(role: .destructive) { answer(deny) } label: {
-                            Label("Deny", systemImage: "xmark")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Theme.color(for: .error))
-                                .padding(.horizontal, 12).padding(.vertical, 8)
-                                .background(Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(Theme.color(for: .error).opacity(0.6))
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if !rest.isEmpty {
-                        Menu {
-                            ForEach(rest) { opt in
-                                Button(opt.label, role: (opt.kind == .rejectOnce || opt.kind == .rejectAlways) ? .destructive : nil) {
-                                    answer(opt)
-                                }
-                            }
-                        } label: {
-                            Label("More approval options", systemImage: "ellipsis.circle")
-                                .labelStyle(.iconOnly)
-                        }
-                    }
-                    if answering { ProgressView().controlSize(.small) }
+                // In a narrow column (the Mac's sidebar) the words don't fit and the
+                // buttons were squeezed into tall slivers: fall back to icons.
+                ViewThatFits(in: .horizontal) {
+                    approvalButtons(allow: allow, deny: deny, rest: rest, compact: false)
+                    approvalButtons(allow: allow, deny: deny, rest: rest, compact: true)
                 }
                 .disabled(answering || connection.state != .connected)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private func approvalButtons(allow: PermissionOption, deny: PermissionOption?, rest: [PermissionOption],
+                                 compact: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button { answer(allow) } label: {
+                Label("Allow once", systemImage: "checkmark")
+                    .labelStyle(compact ? AnyLabelStyle.iconOnly : .titleAndIcon)
+                    .fixedSize()
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.onSolid)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Theme.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            if let deny {
+                Button(role: .destructive) { answer(deny) } label: {
+                    Label("Deny", systemImage: "xmark")
+                        .labelStyle(compact ? AnyLabelStyle.iconOnly : .titleAndIcon)
+                        .fixedSize()
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.color(for: .error))
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Theme.color(for: .error).opacity(0.6))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            if !rest.isEmpty {
+                Menu {
+                    ForEach(rest) { opt in
+                        Button(opt.label, role: (opt.kind == .rejectOnce || opt.kind == .rejectAlways) ? .destructive : nil) {
+                            answer(opt)
+                        }
+                    }
+                } label: {
+                    Label("More approval options", systemImage: "ellipsis.circle")
+                        .labelStyle(.iconOnly)
+                }
+            }
+            if answering { ProgressView().controlSize(.small) }
         }
     }
 
@@ -1499,3 +1537,14 @@ struct SidebarWidth: UIViewControllerRepresentable {
     }
 }
 #endif
+
+
+/// `.iconOnly` or `.titleAndIcon`, picked at run time.
+struct AnyLabelStyle: LabelStyle {
+    static let iconOnly = AnyLabelStyle(icon: true)
+    static let titleAndIcon = AnyLabelStyle(icon: false)
+    let icon: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        if icon { Label(configuration).labelStyle(.iconOnly) } else { Label(configuration).labelStyle(.titleAndIcon) }
+    }
+}

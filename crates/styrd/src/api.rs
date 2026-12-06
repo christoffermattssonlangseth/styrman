@@ -652,17 +652,28 @@ async fn live_snapshot(State(st): State<AppState>, headers: HeaderMap) -> Respon
     }
 }
 
+#[derive(serde::Deserialize)]
+struct BriefQuery {
+    #[serde(default)]
+    expanded: bool,
+    turn: Option<u64>,
+}
+
 /// A session in a few words, for the phone's notification (see `quick::SessionBrief`).
 async fn session_brief(
     State(st): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(session): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<BriefQuery>,
 ) -> Response {
     let session = SessionId::from(session.as_str());
     if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
         return r;
     }
-    match st.daemon.session_brief(&session) {
+    match st
+        .daemon
+        .session_brief(&session, query.expanded, query.turn)
+    {
         Ok(Some(b)) => Json(b).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, "no such session"),
         Err(e) => {
@@ -2031,6 +2042,7 @@ fn permission_audit(
         .and_then(|details| details.options.into_iter().find(|o| o.id == option))
         .map(|option| option.kind);
     let kind = match kind {
+        _ if styr_core::event::answers_of(option).is_some() => AuditKind::Answer,
         Some(OptionKind::RejectOnce | OptionKind::RejectAlways) => AuditKind::Deny,
         Some(OptionKind::AllowOnce | OptionKind::AllowAlways) => AuditKind::Approve,
         Some(OptionKind::Other) => AuditKind::Answer,

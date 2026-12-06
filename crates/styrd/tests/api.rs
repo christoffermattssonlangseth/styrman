@@ -1117,3 +1117,68 @@ async fn workspace_scopes_phone_permission_answers() {
     }
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expanded_notification_fetches_the_exact_turn() {
+    let d = Daemon::start().await;
+    let (url, token) = paired_phone(&d).await;
+    let native = NativeSessionRef::new(AgentKind::Claude, "notification-turn");
+    assert_eq!(
+        d.call(Request::SetSharing {
+            native: native.clone(),
+            shared: true
+        })
+        .await,
+        Response::Ok
+    );
+    let response = d
+        .call(Request::Ingest {
+            session: styr_core::ipc::SessionUpdate::for_native(native),
+            source: EventSource::Hook,
+            events: [
+                "First answer\n\n```sh\ngit status\n```\n\nNext:\n- Show changes",
+                "A newer answer",
+            ]
+            .into_iter()
+            .map(|text| EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: Some(text.into()),
+            })
+            .collect(),
+        })
+        .await;
+    let Response::Ingested { session, seqs } = response else {
+        panic!("{response:?}")
+    };
+    let brief = format!("{}/v1/brief/{session}", http_base(&url));
+    let client = reqwest::Client::new();
+    let get = |url: String| client.get(url).bearer_auth(&token).send();
+    let preview: Value = get(brief.clone()).await.unwrap().json().await.unwrap();
+    assert!(preview.get("answer").is_none());
+    let expanded = format!("{brief}?expanded=true&turn={}", seqs[0]);
+    assert_eq!(client.get(&expanded).send().await.unwrap().status(), 401);
+    let card: Value = get(expanded)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        card["answer"]
+            .as_str()
+            .unwrap()
+            .contains("```sh\ngit status\n```")
+    );
+    assert_eq!(card["next_steps"], json!(["Show changes"]));
+    assert_eq!(
+        get(format!("{brief}?expanded=true&turn=9999"))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    d.stop().await;
+}

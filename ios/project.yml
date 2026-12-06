@@ -34,6 +34,8 @@ targets:
     dependencies:
       - package: SwiftTerm
       - target: StyrmanNotify
+      - target: StyrmanNotifyUI
+        destinationFilters: [iOS]
       - target: StyrmanWidgets
         # Lock Screen, Dynamic Island and Home Screen widgets are the phone's.
         destinationFilters: [iOS]
@@ -138,6 +140,49 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+  # Expanded notifications are interactive on iPhone.
+  StyrmanNotifyUI:
+    type: app-extension
+    platform: iOS
+    supportedDestinations: [iOS]
+    sources:
+      - path: StyrmanNotifyUI
+      - path: Shared/Credentials.swift
+      - path: Shared/NotificationCard.swift
+      - path: Styrman/Views/Theme.swift
+      - path: Shared/AgentTypes.swift
+      - path: Shared/NextStepParser.swift
+      - path: Styrman/Model/ReplyMarkdown.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).notifyui
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_ENTITLEMENTS: StyrmanNotifyUI/StyrmanNotifyUI.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: StyrmanNotifyUI/Info.plist
+      properties:
+        CFBundleDisplayName: Styrman
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSFaceIDUsageDescription: Authenticate to answer an agent from its notification.
+        StyrmanAppGroup: group.$(STYRMAN_BUNDLE_ID)
+        StyrmanAppBundleID: $(STYRMAN_BUNDLE_ID)
+        StyrmanKeychainGroup: $(AppIdentifierPrefix)$(STYRMAN_BUNDLE_ID)
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
+          NSExtensionMainStoryboard: MainInterface
+          NSExtensionAttributes:
+            UNNotificationExtensionCategory: [TURN, TURN_FAILED, TURN_REPLY, PERMISSION, PERMISSION_ACT, QUESTION, SHARED]
+            UNNotificationExtensionInitialContentSizeRatio: 0.9
+            UNNotificationExtensionDefaultContentHidden: true
+            UNNotificationExtensionUserInteractionEnabled: true
   # The Live Activity (Lock Screen + Dynamic Island) and the Agents widget.
   StyrmanWidgets:
     type: app-extension

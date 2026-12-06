@@ -71,6 +71,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             UNNotificationCategory(identifier: "PERMISSION_ACT", actions: [allow, deny], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Needs your approval", options: []),
             UNNotificationCategory(identifier: "PERMISSION", actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "TURN", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Finished", options: []),
+            UNNotificationCategory(identifier: "TURN_FAILED", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Stopped with an error", options: []),
+            UNNotificationCategory(identifier: "QUESTION", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Asks a question", options: []),
+            UNNotificationCategory(identifier: "SHARED", actions: [], intentIdentifiers: [], options: []),
         ])
         return true
     }

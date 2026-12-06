@@ -2141,6 +2141,7 @@ impl Daemon {
                             denied(Denied::new("couldn't look up the session workspace"))
                         })?;
                     let action = match action {
+                        Some(tool) if tool.name == "AskUserQuestion" => WorkspaceAction::Steer,
                         Some(tool) => WorkspaceAction::Permission {
                             allow_listed: workspace
                                 .as_ref()
