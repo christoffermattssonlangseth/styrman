@@ -236,6 +236,7 @@ struct InboxView: View {
 /// an inline reply box.
 private struct InboxCard: View {
     @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let session: SessionSummary
     let machine: String?
     let open: () -> Void
@@ -311,6 +312,11 @@ private struct InboxCard: View {
 
             if session.acceptsPrompts {
                 replyBar
+            } else if permission == nil {
+                Text("Can’t take a reply from the phone. Open the session to read more.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(Theme.Spacing.lg)
@@ -322,56 +328,51 @@ private struct InboxCard: View {
     }
 
     private func header(tint: Color) -> some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.md) {
-            AgentSquareAvatar(agent: session.agent, size: 40, radius: 11)
+        let stacked = dynamicTypeSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.sm))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: Theme.Spacing.md))
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(InboxLabel.primary(session))
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
+        return layout {
+            Button(action: open) {
+                HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                    AgentSquareAvatar(agent: session.agent, size: 40, radius: 11)
 
-                HStack(spacing: 4) {
-                    Text(InboxLabel.secondary(session, machine: machine))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text("·")
-                    Text(updatedDate, format: .relative(presentation: .named))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
-            }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text(InboxLabel.primary(session))
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.textSecondary.opacity(0.6))
+                        }
 
-            Spacer(minLength: 4)
-
-            HStack(spacing: 4) {
-                Button(action: markDone) {
-                    Image(systemName: "checkmark")
-                        .font(.caption.weight(.medium))
+                        HStack(spacing: 4) {
+                            Text(InboxLabel.secondary(session, machine: machine))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text("·")
+                            Text(updatedDate, format: .relative(presentation: .named))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 30, height: 30)
-                        .background(Theme.bubble, in: Circle())
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Done")
-                .help("Hide until this session updates")
+                    }
 
-                Button(action: open) {
-                    Text("Open")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens this session")
+
+            Button("Done", action: markDone)
+                .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: stacked))
+                .fixedSize(horizontal: !stacked, vertical: false)
+                .help("Hide until this session updates")
         }
     }
 

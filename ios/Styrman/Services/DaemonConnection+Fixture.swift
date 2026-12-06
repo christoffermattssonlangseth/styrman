@@ -226,7 +226,7 @@ extension DaemonConnection {
                         PermissionOption(id: "allow-always", kind: .allowAlways, label: "Allow in harbor"),
                         PermissionOption(id: "deny", kind: .rejectOnce, label: "Deny")
                     ],
-                    expiresAtMs: nil
+                    expiresAtMs: nowMs + 2 * minMs
                 )
             )
         ]
@@ -472,7 +472,7 @@ extension DaemonConnection {
             "created_ms": createdMs,
             "updated_ms": updatedMs,
             "last_seq": lastSeq,
-            "accepts_prompts": status != "done"
+            "accepts_prompts": status != "done" && status != "error"
         ]
         if let name { obj["name"] = name }
         if let title { obj["title"] = title }

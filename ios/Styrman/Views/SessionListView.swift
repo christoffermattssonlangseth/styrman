@@ -430,7 +430,12 @@ struct SessionListView: View {
                 set: { if !$0 { erring?.lastError = nil } })
     }
 
-    private var activeIds: [String] { (working + needsYou).prefix(8).map(\.id) }
+    /// Kept live in the background, approvals first so their cards can show them.
+    private var activeIds: [String] {
+        let all = working + needsYou
+        let asking = all.filter { $0.status == .needsApproval }
+        return (asking + all.filter { $0.status != .needsApproval }).prefix(8).map(\.id)
+    }
 
     /// From a notification, the Live Activity or the widget: on top of everything.
     private func open(_ id: String?) {
@@ -569,6 +574,22 @@ struct SessionListView: View {
         .rowBlock(first: false, last: last)
     }
 
+    /// A helper of `s` waiting for your approval.
+    private func helperAsking(_ s: SessionSummary, in connection: DaemonConnection) -> SessionSummary? {
+        connection.sessions
+            .filter { $0.helperOf == s.id && $0.status == .needsApproval }
+            .max { $0.updatedMs < $1.updatedMs }
+    }
+
+    /// The approval to show on `s`'s card: its own, else a helper's.
+    private func approval(for s: SessionSummary, in connection: DaemonConnection) -> (SessionSummary, PermissionItem)? {
+        for who in [s.status == .needsApproval ? s : nil, helperAsking(s, in: connection)].compactMap({ $0 }) {
+            let tl = connection.timeline(for: who.id)
+            if tl.isLive, let p = tl.openPermissions.last { return (who, p) }
+        }
+        return nil
+    }
+
     /// One line a session, the section's rows sharing one rounded block.
     private func row(_ s: SessionSummary, under parent: SessionSummary?, helpers: [AgentKind],
                      first: Bool, last: Bool, gap: CGFloat, familyUpdatedMs: Int64?) -> some View {
@@ -614,24 +635,29 @@ struct SessionListView: View {
                 SidebarSelectionHighlight(navigation: sidebarNavigation, session: s.id)
                 #endif
             }
-            if s.status == .needsApproval, timeline.isLive,
-               let permission = timeline.openPermissions.last {
+            // A helper's question goes on its lead's card, right in front of you
+            // (its own row, often folded away, only says Approve).
+            if parent == nil, let (who, permission) = approval(for: s, in: connection) {
                 Divider()
                     .overlay(Theme.hairline)
                     .padding(.horizontal, Theme.Spacing.lg)
-                SessionQuickApproval(session: s.id, cwd: s.cwd, permission: permission)
-                    .environment(connection)
-                    .id(permission.request)
-                    .padding(.horizontal, Theme.Spacing.lg)
-                    .padding(.top, Theme.Spacing.md)
-                    .padding(.bottom, Theme.Spacing.lg)
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    if who.id != s.id { HelperAsks(helper: who) }
+                    SessionQuickApproval(session: who.id, cwd: who.cwd, permission: permission)
+                        .environment(connection)
+                }
+                .id(permission.request)
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.top, Theme.Spacing.md)
+                .padding(.bottom, Theme.Spacing.lg)
             }
         }
         .rowBlock(
             first: first,
             last: last,
             gap: gap,
-            accentBar: s.status == .needsApproval ? Theme.attention : (s.status == .error ? Theme.error : nil)
+            accentBar: s.status == .needsApproval || (parent == nil && helperAsking(s, in: connection) != nil)
+                ? Theme.attention : (s.status == .error ? Theme.error : nil)
         )
         .swipeActions(edge: .trailing) {
             Button(s.status == .done ? "Remove" : "Stop sharing", role: .destructive) {
@@ -721,7 +747,25 @@ private struct SidebarSelectionHighlight: View {
 }
 #endif
 
-private struct SessionQuickApproval: View {
+/// "Codex asks", over a helper's approval shown on its lead's card.
+struct HelperAsks: View {
+    let helper: SessionSummary
+
+    var body: some View {
+        HStack(spacing: 6) {
+            AgentSquareAvatar(agent: helper.agent, size: 20, radius: 6)
+            Text("\(helper.agent.displayName) asks")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Theme.attention)
+            Image(systemName: "hand.raised.fill")
+                .font(.caption2)
+                .foregroundStyle(Theme.attention)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct SessionQuickApproval: View {
     @Environment(DaemonConnection.self) private var connection
     let session: String
     var cwd: String?

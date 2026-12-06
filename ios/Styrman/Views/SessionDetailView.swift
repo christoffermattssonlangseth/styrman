@@ -1099,7 +1099,17 @@ struct PermissionCard: View {
                         .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
                 }
                 Spacer()
-                if pinned {
+                if item.isOpen, let expires = item.expiresAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        if let text = ApprovalDeadline.remainingText(until: expires, now: ctx.date) {
+                            Text(text)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                        } else if pinned {
+                            Text("Answer in the terminal").font(.caption2).foregroundStyle(.tertiary)
+                        }
+                    }
+                } else if pinned {
                     Text("or answer in the terminal").font(.caption2).foregroundStyle(.tertiary)
                 }
             }
@@ -1238,6 +1248,20 @@ struct PermissionCard: View {
         } else {
             Text("Answer here or in the terminal").font(.caption).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Quiet countdown copy for an approval card with a daemon-supplied deadline.
+enum ApprovalDeadline {
+    /// Returns `"2 min left"` or `"45s left"` while time remains, or `nil` once expired.
+    static func remainingText(until expires: Date, now: Date) -> String? {
+        let left = Int(expires.timeIntervalSince(now).rounded(.up))
+        guard left > 0 else { return nil }
+        if left >= 60 {
+            let mins = (left + 59) / 60
+            return "\(mins) min left"
+        }
+        return "\(left)s left"
     }
 }
 
@@ -2817,6 +2841,24 @@ struct HelperLinks: View {
     var body: some View {
         let asker = summary.helperOf.flatMap { connection.session($0) }
         let helpers = connection.sessions.filter { $0.helperOf == summary.id }
+        let asking = helpers.filter { $0.status == .needsApproval }.max { $0.updatedMs < $1.updatedMs }
+        let permission = asking.flatMap { h -> PermissionItem? in
+            let tl = connection.timeline(for: h.id)
+            return tl.isLive ? tl.openPermissions.last : nil
+        }
+        // A helper waiting for you: its approval here, not just a hand on its chip.
+        if let asking, let permission {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                HelperAsks(helper: asking)
+                SessionQuickApproval(session: asking.id, cwd: asking.cwd, permission: permission)
+            }
+            .id(permission.request)
+            .padding(Theme.Spacing.lg)
+            .frame(maxWidth: 560, alignment: .leading)
+            .styrmanCard(accentBar: Theme.attention)
+            .padding(.horizontal, 12).padding(.top, 6)
+            .frame(maxWidth: .infinity)
+        }
         if asker != nil || !helpers.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {

@@ -125,3 +125,16 @@ import Testing
         #expect(InboxLabel.secondary(noCwd, machine: "studio") == "Claude · studio")
     }
 }
+
+@Suite struct ApprovalDeadlineTests {
+    @Test func remainingTextFormatsMinutesSecondsAndExpiry() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(ApprovalDeadline.remainingText(until: now.addingTimeInterval(120), now: now) == "2 min left")
+        #expect(ApprovalDeadline.remainingText(until: now.addingTimeInterval(61), now: now) == "2 min left")
+        #expect(ApprovalDeadline.remainingText(until: now.addingTimeInterval(60), now: now) == "1 min left")
+        #expect(ApprovalDeadline.remainingText(until: now.addingTimeInterval(45), now: now) == "45s left")
+        #expect(ApprovalDeadline.remainingText(until: now.addingTimeInterval(0.4), now: now) == "1s left")
+        #expect(ApprovalDeadline.remainingText(until: now, now: now) == nil)
+        #expect(ApprovalDeadline.remainingText(until: now.addingTimeInterval(-10), now: now) == nil)
+    }
+}
