@@ -464,15 +464,17 @@ struct SessionListView: View {
     /// up or down (its helpers go with it).
     @ViewBuilder
     private func cards(_ items: [SessionSummary], arranging: Bool = false) -> some View {
+        let activity = SessionSummary.familyActivity(items)
         let lines = SessionLine.lines(items, open: openHelpers, shut: shutHelpers)
         ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
             let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
-            let gap: CGFloat = first && i > 0 ? 8 : 0
+            let gap: CGFloat = first && i > 0 ? 12 : 0
             Group {
                 switch line {
                 case .session(let s, let parent):
-                    row(s, under: parent, helpers: SessionLine.helpers(of: s.id, in: items),
-                        first: first, last: last, gap: gap)
+                    row(s, under: parent, helpers: SessionLine.helperAgents(of: s.id, in: items),
+                        first: first, last: last, gap: gap,
+                        familyUpdatedMs: parent == nil ? activity.latest[activity.roots[s.id] ?? s.id] : nil)
                 case .more(let parent, let hidden): moreRow(parent, hidden, last: last)
                 case .less(let parent): lessRow(parent, last: last)
                 }
@@ -492,16 +494,17 @@ struct SessionListView: View {
     /// "6 more helpers": a session's older helpers, folded under its newest two.
     private func moreRow(_ parent: String, _ hidden: Int, last: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Divider().padding(.leading, 62)
+            Divider().overlay(Theme.hairline).padding(.leading, 28)
             Button {
-                withAnimation(.snappy) { _ = openHelpers.insert(parent) }
+                withAnimation(Theme.Motion.snappy) { _ = openHelpers.insert(parent) }
             } label: {
                 HStack(spacing: 6) {
                     Text("\(hidden) more \(hidden == 1 ? "helper" : "helpers")")
-                    Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                 }
-                .font(.footnote).foregroundStyle(.secondary)
-                .padding(.leading, 62).frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .font(.footnote).foregroundStyle(Theme.textSecondary)
+                .padding(.leading, 28).padding(.trailing, Theme.Spacing.lg)
+                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(RowPressStyle())
@@ -535,16 +538,17 @@ struct SessionListView: View {
     /// Folds a session's older helpers away again.
     private func lessRow(_ parent: String, last: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Divider().padding(.leading, 62)
+            Divider().overlay(Theme.hairline).padding(.leading, 28)
             Button {
-                withAnimation(.snappy) { _ = openHelpers.remove(parent) }
+                withAnimation(Theme.Motion.snappy) { _ = openHelpers.remove(parent) }
             } label: {
                 HStack(spacing: 6) {
                     Text("Show fewer")
-                    Image(systemName: "chevron.up").font(.caption2.weight(.bold))
+                    Image(systemName: "chevron.up").font(.caption2.weight(.semibold))
                 }
-                .font(.footnote).foregroundStyle(.secondary)
-                .padding(.leading, 62).frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .font(.footnote).foregroundStyle(Theme.textSecondary)
+                .padding(.leading, 28).padding(.trailing, Theme.Spacing.lg)
+                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(RowPressStyle())
@@ -553,26 +557,43 @@ struct SessionListView: View {
     }
 
     /// One line a session, the section's rows sharing one rounded block.
-    private func row(_ s: SessionSummary, under parent: SessionSummary?, helpers: Int,
-                     first: Bool, last: Bool, gap: CGFloat) -> some View {
-        card(s, under: parent, helpers: helpers, first: first, last: last, gap: gap)
+    private func row(_ s: SessionSummary, under parent: SessionSummary?, helpers: [AgentKind],
+                     first: Bool, last: Bool, gap: CGFloat, familyUpdatedMs: Int64?) -> some View {
+        card(s, under: parent, helpers: helpers, first: first, last: last, gap: gap,
+             familyUpdatedMs: familyUpdatedMs)
     }
 
-    private func card(_ s: SessionSummary, under parent: SessionSummary?, helpers: Int,
-                      first: Bool, last: Bool, gap: CGFloat) -> some View {
+    private func card(_ s: SessionSummary, under parent: SessionSummary?, helpers: [AgentKind],
+                      first: Bool, last: Bool, gap: CGFloat, familyUpdatedMs: Int64?) -> some View {
         let connection = owner(s.id)
         let timeline = connection.timeline(for: s.id)
         let asker = s.helperOf.flatMap { connection.session($0) }
+        let helpersShut = shutHelpers.contains(s.id)
         return VStack(alignment: .leading, spacing: 0) {
-            if !first { Divider().padding(.leading, 62) }
-            HStack(spacing: 0) {
-                Button { show(s.id) } label: {
-                    // The repo shows unless the parent right above already says it.
-                    SessionCard(session: s, helping: parent != nil, machine: machines.machineName(of: s.id))
+            if !first { Divider().overlay(Theme.hairline).padding(.leading, 28) }
+            Group {
+                if parent != nil {
+                    Button { show(s.id) } label: {
+                        SessionCard(session: s, helping: true, machine: machines.machineName(of: s.id))
+                    }
+                    .buttonStyle(RowPressStyle())
+                    .accessibilityHint(asker.map { "Helping \($0.agent.displayName) in \($0.repoName)" } ?? "")
+                } else {
+                    SessionCard(
+                        session: s,
+                        helping: false,
+                        machine: machines.machineName(of: s.id),
+                        helpers: helpers,
+                        familyUpdatedMs: familyUpdatedMs,
+                        helpersShut: helpersShut,
+                        onOpen: { show(s.id) },
+                        onToggleHelpers: {
+                            withAnimation(Theme.Motion.snappy) {
+                                if helpersShut { shownHelpers.insert(s.id) } else { shownHelpers.remove(s.id) }
+                            }
+                        }
+                    )
                 }
-                .buttonStyle(RowPressStyle())
-                .accessibilityHint(asker.map { "Helping \($0.agent.displayName) in \($0.repoName)" } ?? "")
-                if helpers > 0 { helperToggle(s.id, count: helpers) }
             }
             .background {
                 // The Mac's open session, marked in the list beside it.
@@ -584,16 +605,15 @@ struct SessionListView: View {
                let permission = timeline.openPermissions.last {
                 Divider()
                     .overlay(Theme.hairline)
-                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.horizontal, Theme.Spacing.lg)
                 SessionQuickApproval(session: s.id, cwd: s.cwd, permission: permission)
                     .environment(connection)
                     .id(permission.request)
-                    .padding(.horizontal, Theme.Spacing.md)
-                    .padding(.top, Theme.Spacing.sm)
-                    .padding(.bottom, Theme.Spacing.md)
+                    .padding(.horizontal, Theme.Spacing.lg)
+                    .padding(.top, Theme.Spacing.md)
+                    .padding(.bottom, Theme.Spacing.lg)
             }
         }
-        .padding(.top, gap)
         .rowBlock(
             first: first,
             last: last,
@@ -875,9 +895,8 @@ extension View {
             topTrailingRadius: first ? Theme.Radius.card : 0,
             style: .continuous
         )
-        return listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 0, leading: Theme.Spacing.lg, bottom: 0, trailing: Theme.Spacing.lg))
-            .listRowBackground(
+        return frame(maxWidth: .infinity, alignment: .leading)
+            .background(
                 shape
                     .fill(Theme.surface)
                     .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 1))
@@ -887,9 +906,11 @@ extension View {
                         }
                     }
                     .clipShape(shape)
-                    .padding(.horizontal, Theme.Spacing.lg)
-                    .padding(.top, gap)
             )
+            .padding(.top, gap)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 0, leading: Theme.Spacing.lg, bottom: 0, trailing: Theme.Spacing.lg))
+            .listRowBackground(Color.clear)
     }
 }
 
@@ -928,6 +949,14 @@ enum SessionLine: Identifiable, Equatable {
     /// The helpers listed with a session, for its hide/show toggle.
     static func helpers(of id: String, in items: [SessionSummary]) -> Int {
         items.filter { $0.helperOf == id && $0.id != id }.count
+    }
+
+    /// Agent kinds of a session's helpers, newest first, for the overlapping avatar toggle.
+    static func helperAgents(of id: String, in items: [SessionSummary]) -> [AgentKind] {
+        items
+            .filter { $0.helperOf == id && $0.id != id }
+            .sorted(by: SessionSummary.newerFirst)
+            .map(\.agent)
     }
 
     /// `open`: sessions whose older helpers are unfolded; `shut`: sessions whose
@@ -1058,19 +1087,33 @@ extension SessionSummary {
         a.createdMs != b.createdMs ? a.createdMs > b.createdMs : a.id > b.id
     }
 
-    /// Where something happened last comes first. A session and its helpers move
-    /// together, by the latest of them, so they stay one card.
-    static func byActivity(_ all: [SessionSummary]) -> [SessionSummary] {
+    /// When the agent last answered or asked something (an older Mac's daemon
+    /// doesn't say: its last activity).
+    var spokeOrUpdatedMs: Int64 { spokeMs ?? updatedMs }
+
+    /// The time shown on a lead card and used to order the family: when the lead
+    /// last answered or asked you something, or a helper asked you something (a
+    /// helper's answers go to the agent that asked it, not to you).
+    static func familyActivity(_ all: [SessionSummary]) -> (roots: [String: String], latest: [String: Int64]) {
         var rootOf: [String: String] = [:]
         var latest: [String: Int64] = [:]
         for s in all {
             let r = SessionSection.root(of: s, in: all).id
             rootOf[s.id] = r
-            latest[r] = max(latest[r] ?? .min, s.updatedMs)
+            guard s.id == r || s.status == .needsApproval || s.status == .error else { continue }
+            latest[r] = max(latest[r] ?? .min, s.spokeOrUpdatedMs)
         }
+        return (rootOf, latest)
+    }
+
+    /// Where the agent answered or asked something last comes first (not every
+    /// step while it works). A session and its helpers move together, so they
+    /// stay one card.
+    static func byActivity(_ all: [SessionSummary]) -> [SessionSummary] {
+        let (rootOf, latest) = familyActivity(all)
         return all.sorted { a, b in
             let ra = rootOf[a.id] ?? a.id, rb = rootOf[b.id] ?? b.id
-            let la = latest[ra] ?? a.updatedMs, lb = latest[rb] ?? b.updatedMs
+            let la = latest[ra] ?? a.spokeOrUpdatedMs, lb = latest[rb] ?? b.spokeOrUpdatedMs
             if la != lb { return la > lb }
             if ra != rb { return ra > rb }
             if (a.id == ra) != (b.id == rb) { return a.id == ra }
@@ -1090,75 +1133,299 @@ private struct RowPressStyle: ButtonStyle {
     }
 }
 
-/// A session as a card: who, where, what it's doing now, and whether it needs you.
+/// Compact status pill for bold session cards: Working (WorkingHelm + sailing word),
+/// Needs approval / Needs you (amber), Error (red), or Done (plain secondary text).
+struct SessionStatusPill: View {
+    let status: SessionStatus
+    let agent: AgentKind
+    var activity: String? = nil
+    var resting: Bool = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let tint = Theme.color(for: agent)
+        switch status {
+        case .working:
+            HStack(spacing: 5) {
+                WorkingHelm(color: tint)
+                    .frame(width: 15, height: 15)
+                Text(Seaway.label(activity))
+                    .lineLimit(1)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Theme.bubble, in: Capsule())
+        case .needsApproval:
+            HStack(spacing: 4) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.caption2.weight(.medium))
+                Text("Needs approval")
+                    .lineLimit(1)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Theme.attention)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Theme.attention.opacity(scheme == .dark ? 0.20 : 0.14), in: Capsule())
+        case .waiting where !resting:
+            Text("Needs you")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.attention)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Theme.attention.opacity(scheme == .dark ? 0.20 : 0.14), in: Capsule())
+        case .error:
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption2.weight(.medium))
+                Text("Stopped with an error")
+                    .lineLimit(1)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Theme.error)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Theme.error.opacity(scheme == .dark ? 0.22 : 0.14), in: Capsule())
+        case .done:
+            Text("Done")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+        default:
+            Text(resting ? "Waiting" : Theme.label(for: status))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// Overlapping circular helper avatars (max 3 + optional "+N") that toggle showing
+/// a lead session's helpers inside its card.
+private struct HelperAvatarToggle: View {
+    let agents: [AgentKind]
+    let shut: Bool
+    let showOverflow: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @ScaledMetric(relativeTo: .caption) private var circleSize: CGFloat = 22
+
+    var body: some View {
+        let shown = Array(agents.prefix(3))
+        let extra = agents.count - shown.count
+        let d = min(circleSize, 28)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                HStack(spacing: -6) {
+                    ForEach(Array(shown.enumerated()), id: \.offset) { idx, agent in
+                        let c = Theme.color(for: agent)
+                        Image(systemName: Theme.symbol(for: agent))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(c)
+                            .frame(width: d, height: d)
+                            .background(c.opacity(scheme == .dark ? 0.28 : 0.18), in: Circle())
+                            .background(Theme.surface, in: Circle())
+                            .overlay(Circle().strokeBorder(Theme.surface, lineWidth: 1.5))
+                            .zIndex(Double(shown.count - idx))
+                    }
+                }
+                if showOverflow, extra > 0 {
+                    Text("+\(extra)")
+                        .font(.caption2.weight(.semibold)).monospacedDigit()
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(shut ? -90 : 0))
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .frame(minHeight: 34)
+            .background(shut ? Color.clear : Theme.bubble, in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(shut ? "Show \(agents.count) \(agents.count == 1 ? "helper" : "helpers")"
+                                 : "Hide \(agents.count) \(agents.count == 1 ? "helper" : "helpers")")
+    }
+}
+
+/// A session as a bold card: rounded-square avatar, bold title, 2-line snippet,
+/// status pill + time meta row, and overlapping helper avatars on the right.
 struct SessionCard: View {
     let session: SessionSummary
     var helping = false
     /// The machine it's on, when there's more than one.
     var machine: String? = nil
+    var helpers: [AgentKind] = []
+    var familyUpdatedMs: Int64? = nil
+    var helpersShut: Bool = true
+    var onOpen: (() -> Void)? = nil
+    var onToggleHelpers: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var tint: Color { Theme.color(for: session.agent) }
+    private var isDone: Bool { session.status == .done }
 
     var body: some View {
-        // The agent's mark, the session, and on the right how it stands.
-        HStack(spacing: 10) {
+        Group {
             if helping {
-                Image(systemName: "arrow.turn.down.right")
-                    .font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
+                helperBody
+            } else {
+                leadBody
             }
-            Image(systemName: Theme.symbol(for: session.agent))
+        }
+        .animation(reduceMotion ? nil : Theme.Motion.snappy, value: session.status)
+    }
+
+    private var leadBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button { onOpen?() } label: {
+                HStack(alignment: .top, spacing: Theme.Spacing.md) {
+                    AgentSquareAvatar(agent: session.agent, size: 40, radius: 11)
+                        .opacity(isDone ? 0.72 : 1)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(heading)
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
+                                .lineLimit(1)
+                            if let machine {
+                                Text(machine)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Theme.bubble, in: Capsule())
+                                    .layoutPriority(-1)
+                                    .accessibilityLabel("on \(machine)")
+                            }
+                            if session.worker {
+                                Label("Worker", systemImage: "checklist")
+                                    .labelStyle(.iconOnly)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .padding(.horizontal, 5).padding(.vertical, 2)
+                                    .background(Theme.bubble, in: Capsule())
+                                    .accessibilityLabel("Pipeline worker")
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        if let about, !about.isEmpty {
+                            Text(about)
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(isDone ? 1 : 2)
+                                .multilineTextAlignment(.leading)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(Theme.label(for: session.status))
+
+            ViewThatFits(in: .horizontal) {
+                metaRow(stacked: false)
+                metaRow(stacked: true)
+            }
+        }
+        .padding(Theme.Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func metaRow(stacked: Bool) -> some View {
+        let statusAndTime = Button { onOpen?() } label: {
+            HStack(spacing: 6) {
+                SessionStatusPill(
+                    status: session.status,
+                    agent: session.agent,
+                    activity: session.activity,
+                    resting: session.isResting
+                )
+                .fixedSize(horizontal: !stacked, vertical: false)
+                Text("·")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                time
+                Spacer(minLength: 4)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        if stacked {
+            VStack(alignment: .leading, spacing: 6) {
+                statusAndTime
+                if !helpers.isEmpty, let onToggleHelpers {
+                    HelperAvatarToggle(agents: helpers, shut: helpersShut, showOverflow: true, action: onToggleHelpers)
+                }
+            }
+        } else {
+            HStack(spacing: 6) {
+                statusAndTime
+                if !helpers.isEmpty, let onToggleHelpers {
+                    HelperAvatarToggle(agents: helpers, shut: helpersShut, showOverflow: true, action: onToggleHelpers)
+                }
+            }
+        }
+    }
+
+    private var helperBody: some View {
+        HStack(spacing: 10) {
+            AgentSquareAvatar(agent: session.agent, size: 28, radius: 8)
+            Text(heading)
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(tint)
-                .frame(width: 22)
-                .accessibilityLabel(session.agent.displayName)
-            // The folder (or the name you gave it) on top; what it's about under it.
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(heading)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    if let machine {
-                        Text(machine)
-                            .font(.caption2.weight(.medium)).foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 6).padding(.vertical, 1)
-                            .background(Theme.textSecondary.opacity(0.12), in: Capsule())
-                            .layoutPriority(-1)
-                            .accessibilityLabel("on \(machine)")
-                    }
-                    if session.worker {
-                        Label("Worker", systemImage: "checklist")
-                            .labelStyle(.iconOnly)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.accent)
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(Theme.accent.opacity(0.14), in: Capsule())
-                            .accessibilityLabel("Pipeline worker")
-                    }
-                }
-                if session.status == .error {
-                    Text("Stopped with an error")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.color(for: .error))
-                        .lineLimit(1)
-                } else if let about {
-                    Text(about)
-                        .font(.caption).foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                }
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+            if let about, !about.isEmpty {
+                Text(about)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
             }
             Spacer(minLength: 6)
-            trailing
+            helperTrailing
         }
-        .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 6)
+        .padding(.leading, 28)
+        .padding(.trailing, Theme.Spacing.lg)
+        .padding(.vertical, 10)
         .frame(minHeight: 44)
         .contentShape(Rectangle())
-        .animation(reduceMotion ? nil : Theme.Motion.snappy, value: session.status)
         .accessibilityElement(children: .combine)
         .accessibilityValue(Theme.label(for: session.status))
         .accessibilityAddTraits(.isButton)
+    }
+
+    @ViewBuilder private var helperTrailing: some View {
+        switch session.status {
+        case .working:
+            HStack(spacing: 4) {
+                WorkingHelm(color: tint).frame(width: 15, height: 15)
+                time
+            }
+        case .needsApproval:
+            HStack(spacing: 4) {
+                Image(systemName: "hand.raised.fill").font(.caption2.weight(.medium)).foregroundStyle(Theme.attention)
+                time
+            }
+        case .error:
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.circle.fill").font(.caption2.weight(.medium)).foregroundStyle(Theme.error)
+                time
+            }
+        default:
+            time
+        }
     }
 
     /// The name you gave it, else its folder.
@@ -1180,45 +1447,13 @@ struct SessionCard: View {
         return String(a.characters)
     }
 
-    @ViewBuilder private var trailing: some View {
-        switch session.status {
-        case .working:
-            WorkingHelm(color: tint).frame(width: 30)
-        case .needsApproval:
-            HStack(spacing: 4) {
-                Image(systemName: "hand.raised.fill").font(.caption2.weight(.medium)).foregroundStyle(Theme.attention)
-                time
-            }
-        case .error:
-            HStack(spacing: 4) {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.error)
-                time
-            }
-        case .done, .unknown:
-            time
-        default:
-            if session.isResting {
-                time
-            } else {
-                HStack(spacing: 5) {
-                    Circle().fill(dot).frame(width: 6, height: 6)
-                    time
-                }
-            }
-        }
-    }
-
     private var time: some View {
-        Text(Self.ago(session.updated))
-            .font(.caption2).monospacedDigit().foregroundStyle(.tertiary)
-            .lineLimit(1).fixedSize()
-            .frame(minWidth: 24, alignment: .trailing)
-    }
-
-    private var dot: Color {
-        session.status == .working ? Theme.accent : Theme.color(for: session.status)
+        let updated = familyUpdatedMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? session.updated
+        return TimelineView(.periodic(from: updated, by: 60)) { context in
+            Text(Self.ago(updated, now: context.date))
+                .font(.caption).monospacedDigit().foregroundStyle(Theme.textSecondary)
+                .lineLimit(1).fixedSize()
+        }
     }
 
     /// A title fit for one line. A helper's first message is the ask, wrapped:

@@ -91,6 +91,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var name: String? = nil
     /// Marked to take queued tasks from the pipeline when free.
     var worker: Bool = false
+    /// When the agent last answered or asked something (newer daemons).
+    var spokeMs: Int64? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -99,6 +101,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case activity, mode, outdated, effort, behind
         case helperOf = "helper_of"
         case name, worker
+        case spokeMs = "spoke_ms"
     }
 
     init(from decoder: Decoder) throws {
@@ -125,6 +128,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         helperOf = (try? c.decodeIfPresent(String.self, forKey: .helperOf)) ?? nil
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         worker = (try? c.decodeIfPresent(Bool.self, forKey: .worker)) ?? false
+        spokeMs = (try? c.decodeIfPresent(Int64.self, forKey: .spokeMs)) ?? nil
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).

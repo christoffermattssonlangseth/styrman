@@ -540,6 +540,9 @@ pub struct SessionSummary {
     pub created_ms: TimestampMs,
     pub updated_ms: TimestampMs,
     pub last_seq: u64,
+    /// When the agent last answered or asked something; the phone lists by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoke_ms: Option<TimestampMs>,
     /// Runs inside `styr <agent>`'s terminal wrapper right now.
     #[serde(default)]
     pub in_terminal_wrapper: bool,

@@ -26,9 +26,23 @@ import Testing
         let old = session("old", createdMs: 100, updatedMs: 900)
         let new = session("new", createdMs: 500, updatedMs: 600)
         let lead = session("lead", createdMs: 50, updatedMs: 100)
-        let helper = session("helper", createdMs: 60, updatedMs: 1000, helperOf: "lead")
+        let helper = session("helper", status: "needs_approval", createdMs: 60, updatedMs: 1000, helperOf: "lead")
         let order = SessionSummary.byActivity([new, helper, old, lead]).map(\.id)
         #expect(order == ["lead", "helper", "old", "new"])
+        // A helper working (or answering its agent) doesn't lift its lead.
+        let busy = session("helper", createdMs: 60, updatedMs: 1000, helperOf: "lead")
+        #expect(SessionSummary.byActivity([new, busy, old, lead]).map(\.id) == ["old", "new", "lead", "helper"])
+    }
+
+    @Test func onlyAnAnswerOrQuestionMovesASession() {
+        func spoke(_ id: String, updated: Int64, spoke: Int64) -> SessionSummary {
+            let json = #"{"id":"\#(id)","agent":"claude","native_id":"n-\#(id)","shared":true,"status":"working","created_ms":1,"updated_ms":\#(updated),"last_seq":1,"spoke_ms":\#(spoke)}"#
+            return try! JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+        }
+        // "busy" has worked the most recently, but "answered" answered last.
+        let busy = spoke("busy", updated: 900, spoke: 100)
+        let answered = spoke("answered", updated: 500, spoke: 400)
+        #expect(SessionSummary.byActivity([busy, answered]).map(\.id) == ["answered", "busy"])
     }
 
     @Test func newSessionsGoFirstNewestByCreatedMs() {

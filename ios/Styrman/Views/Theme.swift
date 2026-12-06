@@ -18,7 +18,7 @@ enum Theme {
 
     enum Radius {
         static let control: CGFloat = 10
-        static let card: CGFloat = 14
+        static let card: CGFloat = 18
         static let composer: CGFloat = 20
     }
 
@@ -38,15 +38,15 @@ enum Theme {
         Color(UIColor { UIColor(hex: $0.userInterfaceStyle == .dark ? dark : light) })
     }
     /// The page everything sits on.
-    static let canvas = dyn(0xFAF9F5, 0x1C1C1B)
-    /// Cards, list blocks, the composer.
-    static let surface = dyn(0xFFFFFF, 0x262625)
+    static let canvas = dyn(0xFAF9F5, 0x141413)
+    /// Cards, list blocks, the composer (visibly lifted off canvas in dark mode).
+    static let surface = dyn(0xFFFFFF, 0x242423)
     /// The user's messages and quiet fills.
-    static let bubble = dyn(0xF0EEE6, 0x32312F)
-    static let hairline = dyn(0xE5E3DA, 0x363633)
+    static let bubble = dyn(0xF0EEE6, 0x31302E)
+    static let hairline = dyn(0xE5E3DA, 0x3C3B38)
     static let textPrimary = dyn(0x141413, 0xF5F4EE)
     static let textSecondary = dyn(0x73726C, 0xA3A19A)
-    static let codeFill = dyn(0xEDEBE3, 0x2E2E2B)
+    static let codeFill = dyn(0xEDEBE3, 0x2D2C2A)
     static let live = dyn(0x2EA043, 0x3FB950)
     /// Diff lines: green added, red removed, legible as text in both modes.
     static let diffAdded = Color(UIColor { UIColor(hex: $0.userInterfaceStyle == .dark ? 0x56D364 : 0x1A7F37) })
@@ -272,6 +272,31 @@ extension Theme {
         case .antigravity: "atom"
         case .pty, .unknown: "terminal"
         }
+    }
+}
+
+/// A rounded-square agent avatar for bold session and Inbox cards.
+struct AgentSquareAvatar: View {
+    let agent: AgentKind
+    var size: CGFloat = 40
+    var radius: CGFloat = 11
+    @Environment(\.colorScheme) private var scheme
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+
+    var body: some View {
+        let c = Theme.color(for: agent)
+        let factor = min(max(scale, 1), 1.3)
+        let box = size * factor
+        let r = radius * factor
+        Image(systemName: Theme.symbol(for: agent))
+            .font(size <= 30 ? .caption.weight(.semibold) : .body.weight(.semibold))
+            .foregroundStyle(c)
+            .frame(width: box, height: box)
+            .background(
+                c.opacity(scheme == .dark ? 0.22 : 0.15),
+                in: RoundedRectangle(cornerRadius: r, style: .continuous)
+            )
+            .accessibilityLabel(agent.displayName)
     }
 }
 

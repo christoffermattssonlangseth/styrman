@@ -66,6 +66,19 @@ extension DaemonConnection {
             helperOf: "sess-harbor-claude",
             preview: "Added `retry_exhausted_total` to the Prometheus exporter."
         )
+        let beaconWorking = decodeSession(
+            id: "sess-beacon-claude",
+            agent: "claude",
+            cwd: "/Users/me/work/beacon",
+            name: "Relay heartbeat",
+            title: "Keep WebSocket alive across Wi-Fi handoffs",
+            status: "working",
+            createdMs: nowMs - 40 * minMs,
+            updatedMs: nowMs - 1 * minMs,
+            lastSeq: 4,
+            preview: "Testing reconnect jitter after network switch…",
+            activity: "Tacking"
+        )
         let beaconCodex = decodeSession(
             id: "sess-beacon-codex",
             agent: "codex",
@@ -317,6 +330,7 @@ extension DaemonConnection {
                 harborLead,
                 harborHelperCodex,
                 harborHelperAgy,
+                beaconWorking,
                 beaconCodex,
                 lighthouseAgy,
                 lighthouseDone

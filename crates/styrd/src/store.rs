@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -104,6 +104,9 @@ pub struct SessionRecord {
     pub created_ms: TimestampMs,
     pub updated_ms: TimestampMs,
     pub last_seq: u64,
+    /// When the agent last answered or asked something (a turn ended, or a
+    /// permission or question came up).
+    pub spoke_ms: Option<TimestampMs>,
     pub agent_pid: Option<u32>,
     pub launch_id: Option<String>,
 }
@@ -295,6 +298,19 @@ impl Store {
                  );",
             )?;
             tx.pragma_update(None, "user_version", 9)?;
+            tx.commit()?;
+        }
+
+        if version < 10 {
+            // When the agent last answered or asked you something: the list's order.
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN spoke_ms INTEGER;
+                 UPDATE sessions SET spoke_ms = (
+                     SELECT MAX(at_ms) FROM events e WHERE e.session_id = sessions.id
+                       AND e.kind IN ('turn_ended', 'permission_requested'));",
+            )?;
+            tx.pragma_update(None, "user_version", 10)?;
             tx.commit()?;
         }
 
@@ -728,6 +744,7 @@ impl Store {
             created_ms: r.get("created_ms")?,
             updated_ms: r.get("updated_ms")?,
             last_seq: r.get::<_, i64>("last_seq")? as u64,
+            spoke_ms: r.get("spoke_ms")?,
             agent_pid: r.get::<_, Option<i64>>("agent_pid")?.map(|p| p as u32),
             launch_id: r.get("launch_id")?,
         })
@@ -924,8 +941,17 @@ impl Store {
         let tx = self.conn.transaction()?;
         let seq: i64 = tx
             .query_row(
-                "UPDATE sessions SET last_seq = last_seq + 1, updated_ms = ?2 WHERE id = ?1 RETURNING last_seq",
-                params![session.as_str(), at_ms],
+                "UPDATE sessions SET last_seq = last_seq + 1, updated_ms = ?2,
+                     spoke_ms = CASE WHEN ?3 THEN ?2 ELSE spoke_ms END
+                 WHERE id = ?1 RETURNING last_seq",
+                params![
+                    session.as_str(),
+                    at_ms,
+                    matches!(
+                        kind,
+                        EventKind::TurnEnded { .. } | EventKind::PermissionRequested { .. }
+                    )
+                ],
                 |r| r.get(0),
             )
             .optional()?
@@ -1650,6 +1676,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn spoke_ms_moves_only_when_the_agent_answers_or_asks() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (rec, _) = s.upsert_session(&upd("x"), 1).unwrap();
+        let spoke = |s: &Store| s.session(&rec.id).unwrap().unwrap().spoke_ms;
+        assert_eq!(spoke(&s), None);
+        s.append(&rec.id, EventSource::Hook, EventKind::TurnStarted { turn: None }, 5)
+            .unwrap();
+        assert_eq!(spoke(&s), None);
+        let ended = EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::EndTurn,
+            last_message: None,
+        };
+        s.append(&rec.id, EventSource::Hook, ended, 9).unwrap();
+        assert_eq!(spoke(&s), Some(9));
+        s.append(&rec.id, EventSource::Hook, EventKind::TurnStarted { turn: None }, 12)
+            .unwrap();
+        assert_eq!(spoke(&s), Some(9));
     }
 
     #[test]

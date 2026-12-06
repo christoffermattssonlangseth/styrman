@@ -14,9 +14,20 @@ final class LiveActivities {
     weak var connection: DaemonConnection?
     private var observing = Set<String>()
     private var lastWidget: LiveState?
+    /// While off: the Mac's tokens were taken back this launch.
+    private var withdrawn = false
 
     var enabled: Bool {
-        get { UserDefaults.standard.object(forKey: "liveActivity") as? Bool ?? true }
+        // Off unless you switch it on (Settings): it showed little you can't see in
+        // the app or a notification. Switched off once where it was on before.
+        get {
+            let d = UserDefaults.standard
+            if !d.bool(forKey: "liveActivityOffByDefault") {
+                d.set(true, forKey: "liveActivityOffByDefault")
+                d.set(false, forKey: "liveActivity")
+            }
+            return d.object(forKey: "liveActivity") as? Bool ?? false
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: "liveActivity")
             if newValue {
@@ -111,7 +122,20 @@ final class LiveActivities {
             WidgetCenter.shared.reloadAllTimelines()
         }
         #if !targetEnvironment(macCatalyst)
-        guard enabled, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard enabled else {
+            // Off: end any still showing, and take back the Mac's token to start
+            // one (once per launch, when the Mac is reachable).
+            if !Activity<StyrmanActivityAttributes>.activities.isEmpty {
+                Task { await Self.endEverything() }
+            }
+            if !withdrawn, connection != nil {
+                withdrawn = true
+                register(kind: "start", nil)
+                register(kind: "update", nil)
+            }
+            return
+        }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         #if DEBUG
         // Screenshots (simulator): starting one asks for notifications over the app.
         if ProcessInfo.processInfo.environment["STYR_NO_PUSH"] == "1" { return }

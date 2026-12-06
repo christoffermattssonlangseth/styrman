@@ -852,6 +852,8 @@ impl Daemon {
             created_ms: rec.created_ms,
             updated_ms: rec.updated_ms,
             last_seq: rec.last_seq,
+            // Never answered yet: listed from when it started.
+            spoke_ms: rec.spoke_ms.or(Some(rec.created_ms)),
             in_terminal_wrapper: false,
             accepts_prompts: false,
             activity,

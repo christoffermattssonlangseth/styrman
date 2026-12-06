@@ -313,7 +313,7 @@ private struct InboxCard: View {
                 replyBar
             }
         }
-        .padding(Theme.Spacing.md)
+        .padding(Theme.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
         .styrmanCard(accentBar: permission != nil ? Theme.attention : (session.status == .error ? Theme.error : nil))
         .onChange(of: session.updatedMs) { _, _ in
@@ -322,16 +322,31 @@ private struct InboxCard: View {
     }
 
     private func header(tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: Theme.Spacing.sm) {
-                Circle()
-                    .fill(tint)
-                    .frame(width: 8, height: 8)
+        HStack(alignment: .center, spacing: Theme.Spacing.md) {
+            AgentSquareAvatar(agent: session.agent, size: 40, radius: 11)
+
+            VStack(alignment: .leading, spacing: 2) {
                 Text(InboxLabel.primary(session))
-                    .font(.subheadline.weight(.semibold))
+                    .font(.headline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-                Spacer(minLength: Theme.Spacing.sm)
+
+                HStack(spacing: 4) {
+                    Text(InboxLabel.secondary(session, machine: machine))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("·")
+                    Text(updatedDate, format: .relative(presentation: .named))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
                 Button(action: markDone) {
                     Image(systemName: "checkmark")
                         .font(.caption.weight(.medium))
@@ -357,18 +372,6 @@ private struct InboxCard: View {
                 }
                 .buttonStyle(.plain)
             }
-
-            HStack(spacing: 4) {
-                Text(InboxLabel.secondary(session, machine: machine))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Text("·")
-                Text(updatedDate, format: .relative(presentation: .named))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .font(.caption)
-            .foregroundStyle(Theme.textSecondary)
         }
     }
 
@@ -497,19 +500,17 @@ private struct DigestRow: View {
 
     var body: some View {
         Button(action: open) {
-            VStack(alignment: .leading, spacing: 6) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        if let session {
-                            Circle()
-                                .fill(Theme.color(for: session.agent))
-                                .frame(width: 8, height: 8)
-                        }
+            HStack(alignment: .top, spacing: Theme.Spacing.md) {
+                if let session {
+                    AgentSquareAvatar(agent: session.agent, size: 32, radius: 9)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Text(primaryLabel)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.headline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
-                        Spacer(minLength: 8)
+                        Spacer(minLength: Theme.Spacing.sm)
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Theme.textSecondary.opacity(0.6))
@@ -529,23 +530,23 @@ private struct DigestRow: View {
                     }
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
-                }
-                if !summary.isEmpty {
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                }
-                if let answer = answerPreview, !answer.isEmpty {
-                    Text(LivePreviewRow.formatted(answer)) // `code` and **bold**, not raw marks
-                        .font(.callout)
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
+
+                    if !summary.isEmpty {
+                        Text(summary)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    if let answer = answerPreview, !answer.isEmpty {
+                        Text(LivePreviewRow.formatted(answer)) // `code` and **bold**, not raw marks
+                            .font(.callout)
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(Theme.Spacing.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
