@@ -56,14 +56,14 @@ struct SettingsView: View {
                     get: { SessionOrder.shared.mode },
                     set: { SessionOrder.shared.mode = $0 }
                 )) {
-                    Text("By status").tag(SessionOrder.Mode.byStatus)
+                    Text("By activity").tag(SessionOrder.Mode.byStatus)
                     Text("Fixed").tag(SessionOrder.Mode.fixed)
                 }
             } header: {
                 Text("Session list")
             } footer: {
                 Text(SessionOrder.shared.mode == .byStatus
-                     ? "Sessions sort into Needs you, Working and Done as they change."
+                     ? "Where something happened last goes on top; finished sessions move to Done."
                      : "One list in the order you choose: drag to rearrange (Arrange), or Move to top / bottom from a session's menu. New sessions start at the top.")
             }
             Section {

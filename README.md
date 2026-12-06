@@ -33,7 +33,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 
 ## What you get
 
-- **🧭 Every agent, one list.** Claude Code, Codex and Antigravity side by side, across all your repos — and across several machines if you pair more than one, each session tagged with its machine. Whatever needs you rises to the top.
+- **🧭 Every agent, one list.** Claude Code, Codex and Antigravity side by side, across all your repos — and across several machines if you pair more than one, each session tagged with its machine. Where something just happened goes on top, and each agent's helpers stay under it.
 - **✅ Approve the exact command.** The card shows what the agent will run, word for word. Allow once, always, or deny. The first answer wins, from the phone or the keyboard.
 - **💬 Keep it moving.** Read the live conversation and every tool call, and send the next prompt. It's typed into the real terminal session. Drafts and unsent messages survive reconnects, and prompts queued for an agent survive a daemon restart.
 - **🖼️ See what they made.** Agents can show you a plot, a screenshot or a PDF right in the conversation (`styr show`), and any PDF or image named in a reply opens on tap. Zoom, share or save.

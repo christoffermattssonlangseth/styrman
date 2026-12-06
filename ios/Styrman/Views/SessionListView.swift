@@ -63,6 +63,12 @@ struct SessionListView: View {
     private var all: [SessionSummary] { machines.sessions }
     private var needsYou: [SessionSummary] { machines.grouped.needsYou }
     private var working: [SessionSummary] { machines.grouped.working }
+    /// Everything not done, in one list: where something happened last on top
+    /// (each row shows whether it works or waits for you).
+    private var active: [SessionSummary] {
+        let ids = Set((needsYou + working).map(\.id))
+        return all.filter { ids.contains($0.id) }
+    }
     private var done: [SessionSummary] { machines.grouped.done }
     /// The machine a session is on.
     private func owner(_ id: String) -> DaemonConnection { machines.connection(for: id) }
@@ -254,8 +260,10 @@ struct SessionListView: View {
                 let topIds = Set(tops.map(\.id))
                 cards(tops + all.filter { !topIds.contains($0.id) }, arranging: true)
             } else {
-                group(SessionSection.needsYou.title, needsYou)
-                group(SessionSection.working.title, working)
+                if !active.isEmpty {
+                    Color.clear.frame(height: 6).plainRow()
+                    cards(active)
+                }
                 group(SessionSection.done.title, done)
             }
         }
@@ -353,8 +361,7 @@ struct SessionListView: View {
                 .compactMap { if case .session(let s, _) = $0 { s.id } else { nil } }
         }
         return [
-            (SessionSection.needsYou.title, needsYou),
-            (SessionSection.working.title, working),
+            ("", active),
             (SessionSection.done.title, done),
         ]
             .filter { !folded.contains($0.0) }

@@ -905,6 +905,19 @@ impl Daemon {
     }
 
     /// The agent session that sent `id`'s latest prompt, if an agent did.
+    /// The agent session that started `id` as its helper, if it's still known.
+    pub(crate) fn started_by_agent(&self, id: &SessionId) -> Option<SessionId> {
+        let g = self.lock();
+        let key = format!("{}{id}", crate::peers::HELPER_OF_KEY);
+        let asker = SessionId::from(g.store.meta(&key).ok().flatten()?.as_str());
+        (asker != *id && g.store.session(&asker).ok().flatten().is_some()).then_some(asker)
+    }
+
+    pub(crate) fn save_started_by_agent(&self, id: &SessionId, asker: &SessionId) -> Result<()> {
+        let key = format!("{}{id}", crate::peers::HELPER_OF_KEY);
+        self.lock().store.set_meta(&key, asker.as_str())
+    }
+
     pub(crate) fn prompted_by_agent(&self, id: &SessionId) -> Option<SessionId> {
         let g = self.lock();
         let device = g.store.last_prompt_device(id).ok().flatten()?;
@@ -944,6 +957,8 @@ impl Daemon {
             g.reopened_from.remove(id);
             g.said.remove(id);
             g.store.delete_meta(&format!("name.{id}"))?;
+            g.store
+                .delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))?;
             g.store.delete_session(id)?
         };
         self.prompts.clear(id);

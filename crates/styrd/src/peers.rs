@@ -31,6 +31,8 @@ const MAX_DEPTH: usize = 2;
 /// The device id of a message sent by an agent: `agent:<session>` (`agent:mac` when
 /// `styr ask` runs outside any agent).
 pub const AGENT_DEVICE_PREFIX: &str = "agent:";
+/// Meta key (plus the helper's id) for the session that started a helper.
+pub const HELPER_OF_KEY: &str = "helper_of.";
 
 #[derive(Default)]
 pub struct Peers {
@@ -184,13 +186,7 @@ impl Daemon {
                     workspace,
                 )?;
                 if let Some(f) = &from {
-                    self.peer_state
-                        .helpers
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert((f.id.clone(), agent), id.clone());
-                    // Phones show it under the session that asked.
-                    self.notify_session_changed(&id);
+                    self.remember_helper(&f.id, agent, &id);
                 }
                 let target = self.summary(&id)?.context("the new session vanished")?;
                 if let Some(f) = &from {
@@ -352,20 +348,30 @@ impl Daemon {
         };
         let id = self.start_session_in(agent, cwd, prompt, device, workspace)?;
         if let Some(f) = &from {
-            self.peer_state
-                .helpers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert((f.id.clone(), agent), id.clone());
-            self.notify_session_changed(&id);
+            self.remember_helper(&f.id, agent, &id);
         }
         Ok(id)
     }
 
+    /// `asker` started `helper` to ask it something: kept on disk, so the helper
+    /// stays under it after a restart, and after you talk to the helper yourself.
+    fn remember_helper(&self, asker: &SessionId, agent: AgentKind, helper: &SessionId) {
+        self.peer_state
+            .helpers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((asker.clone(), agent), helper.clone());
+        if let Err(error) = self.save_started_by_agent(helper, asker) {
+            tracing::warn!(%error, %helper, "couldn't save who started this helper");
+        }
+        // Phones show it under the session that asked.
+        self.notify_session_changed(helper);
+    }
+
     /// The session `helper` is working for: the one that started it to ask it
-    /// something, or else the agent that sent its latest prompt (a session you
-    /// started can become another agent's reviewer). From the history, so it
-    /// survives a restart; a prompt of your own ends it.
+    /// something (for good), or else the agent that sent its latest prompt (a
+    /// session you started can become another agent's reviewer; a prompt of your
+    /// own ends that).
     pub fn helper_of(&self, helper: &SessionId) -> Option<SessionId> {
         let started = self
             .peer_state
@@ -375,7 +381,9 @@ impl Daemon {
             .iter()
             .find(|(_, h)| *h == helper)
             .map(|((asker, _), _)| asker.clone());
-        started.or_else(|| self.prompted_by_agent(helper))
+        started
+            .or_else(|| self.started_by_agent(helper))
+            .or_else(|| self.prompted_by_agent(helper))
     }
 
     /// Who `to` means. An agent name, asked from a session in a folder, means a
@@ -585,6 +593,40 @@ mod tests {
         // Without a pickup limit (a running session may be busy): the usual limit.
         let out = wait_for_reply(&mut rx, &id, "hi", short, None).await;
         assert_eq!(out, AskOutcome::TimedOut);
+    }
+
+    #[test]
+    fn a_started_helper_stays_its_askers() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let mut ids = Vec::new();
+        for n in ["lead", "helper"] {
+            let native = styr_core::ids::NativeSessionRef::new(AgentKind::Codex, n);
+            d.ingest(
+                &SessionUpdate {
+                    cwd: Some("/r".into()),
+                    ..SessionUpdate::for_native(native.clone())
+                },
+                EventSource::Daemon,
+                vec![],
+            )
+            .unwrap();
+            ids.push(d.set_sharing(&native, true).unwrap());
+        }
+        d.remember_helper(&ids[0], AgentKind::Codex, &ids[1]);
+        // As after a restart, and a prompt of your own in the helper.
+        d.peer_state.helpers.lock().unwrap().clear();
+        d.ingest(
+            &SessionUpdate::for_native(styr_core::ids::NativeSessionRef::new(AgentKind::Codex, "helper")),
+            EventSource::Daemon,
+            vec![EventKind::UserMessage {
+                text: "mine".into(),
+                origin: styr_core::event::Origin::Terminal,
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(d.helper_of(&ids[1]), Some(ids[0].clone()));
+        assert_eq!(d.helper_of(&ids[0]), None);
     }
 
     #[tokio::test]

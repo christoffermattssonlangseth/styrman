@@ -105,7 +105,7 @@ In any Claude Code, agy or Codex session:
 
 On the phone:
 
-- **Sessions** are grouped into *Needs you*, *Working* and *Done*. Each row shows the repo and your first prompt. Swipe left to stop sharing a session or remove a finished one.
+- **Sessions** are listed with the latest activity on top (a session with its helpers, as one card), finished ones under *Done*. Each row shows the repo and your first prompt. Swipe left to stop sharing a session or remove a finished one.
 - **The timeline** shows your prompts, Claude's replies, the plan, and every tool call. Tap a tool call to see its full output.
 - **Permission cards** offer *Allow once*, *Always allow* (Claude's own "don't ask again" rule) and *Deny*. Claude shows its own prompt in the terminal at the same time, and the first answer wins. Nothing is ever approved automatically. The phone can answer for 9 minutes (`STYR_PERMISSION_TIMEOUT` on `styrd`).
 - **The message box:** with the alias, your message is typed into the terminal and shows there as a normal prompt; Claude queues it if it's busy.
