@@ -22,6 +22,15 @@ import Testing
         return d
     }
 
+    @Test func latestActivityFirstAndHelpersMoveWithTheirLead() {
+        let old = session("old", createdMs: 100, updatedMs: 900)
+        let new = session("new", createdMs: 500, updatedMs: 600)
+        let lead = session("lead", createdMs: 50, updatedMs: 100)
+        let helper = session("helper", createdMs: 60, updatedMs: 1000, helperOf: "lead")
+        let order = SessionSummary.byActivity([new, helper, old, lead]).map(\.id)
+        #expect(order == ["lead", "helper", "old", "new"])
+    }
+
     @Test func newSessionsGoFirstNewestByCreatedMs() {
         let a = session("a", createdMs: 100)
         let b = session("b", createdMs: 200)

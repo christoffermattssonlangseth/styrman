@@ -1030,6 +1030,26 @@ extension SessionSummary {
         a.createdMs != b.createdMs ? a.createdMs > b.createdMs : a.id > b.id
     }
 
+    /// Where something happened last comes first. A session and its helpers move
+    /// together, by the latest of them, so they stay one card.
+    static func byActivity(_ all: [SessionSummary]) -> [SessionSummary] {
+        var rootOf: [String: String] = [:]
+        var latest: [String: Int64] = [:]
+        for s in all {
+            let r = SessionSection.root(of: s, in: all).id
+            rootOf[s.id] = r
+            latest[r] = max(latest[r] ?? .min, s.updatedMs)
+        }
+        return all.sorted { a, b in
+            let ra = rootOf[a.id] ?? a.id, rb = rootOf[b.id] ?? b.id
+            let la = latest[ra] ?? a.updatedMs, lb = latest[rb] ?? b.updatedMs
+            if la != lb { return la > lb }
+            if ra != rb { return ra > rb }
+            if (a.id == ra) != (b.id == rb) { return a.id == ra }
+            return newerFirst(a, b)
+        }
+    }
+
     /// A helper that answered and waits for its agent, not for you.
     var isResting: Bool { helperOf != nil && status == .waiting }
 }

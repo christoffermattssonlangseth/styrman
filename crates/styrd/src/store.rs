@@ -1009,8 +1009,18 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT json_extract(body, '$.origin.device') FROM events
-                 WHERE session_id = ?1 AND kind = 'user_message' ORDER BY seq DESC LIMIT 1",
+                // Skips an agent's terminal copy of a message a device or agent sent it
+                // (agy records the prompt Styrman typed a second time, as typed in its
+                // terminal): that's not a prompt of the user's own, so a helper stays
+                // its asker's.
+                "SELECT json_extract(e.body, '$.origin.device') FROM events e
+                 WHERE e.session_id = ?1 AND e.kind = 'user_message'
+                   AND NOT (json_extract(e.body, '$.origin.from') = 'terminal' AND EXISTS (
+                       SELECT 1 FROM events r
+                       WHERE r.session_id = e.session_id AND r.kind = 'user_message'
+                         AND r.seq < e.seq AND json_extract(r.body, '$.origin.from') = 'remote'
+                         AND json_extract(r.body, '$.text') = json_extract(e.body, '$.text')))
+                 ORDER BY e.seq DESC LIMIT 1",
                 [session.as_str()],
                 |r| r.get::<_, Option<String>>(0),
             )
@@ -1640,6 +1650,28 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_terminal_copy_of_a_sent_prompt_keeps_its_sender() {
+        use styr_core::event::Origin;
+        let mut s = Store::open_in_memory().unwrap();
+        let (rec, _) = s.upsert_session(&upd("helper"), 1).unwrap();
+        let say = |s: &mut Store, text: &str, origin: Origin, at| {
+            s.append(
+                &rec.id,
+                EventSource::Hook,
+                EventKind::UserMessage { text: text.into(), origin, prompt_id: None },
+                at,
+            )
+            .unwrap();
+        };
+        let asked = "Message from Claude, sent through Styrman:\n\nreview this";
+        say(&mut s, asked, Origin::Remote("agent:lead".into()), 2);
+        say(&mut s, asked, Origin::Terminal, 3);
+        assert_eq!(s.last_prompt_device(&rec.id).unwrap().as_deref(), Some("agent:lead"));
+        say(&mut s, "my own", Origin::Terminal, 4);
+        assert_eq!(s.last_prompt_device(&rec.id).unwrap(), None);
     }
 
     #[test]

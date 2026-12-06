@@ -71,7 +71,7 @@ final class Machines {
     /// More than one machine: sessions say which they're on.
     var several: Bool { all.count > 1 }
 
-    /// Every machine's sessions, newest first.
+    /// Every machine's sessions, where something happened last first.
     private(set) var sessions: [SessionSummary] = []
     /// The same, by section.
     private(set) var grouped = Grouped()
@@ -108,7 +108,7 @@ final class Machines {
         var owners: [String: DaemonConnection] = [:]
         for c in all { for s in c.sessions where owners[s.id] == nil { owners[s.id] = c } }
         ownerOf = owners
-        let merged = all.flatMap(\.sessions).sorted(by: SessionSummary.newerFirst)
+        let merged = SessionSummary.byActivity(all.flatMap(\.sessions))
         let sections = SessionSection.sections(merged)
         var g = Grouped()
         for s in merged {
