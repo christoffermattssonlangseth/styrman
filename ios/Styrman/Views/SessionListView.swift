@@ -305,17 +305,17 @@ struct SessionListView: View {
             Button { commandMode = true } label: { Image(systemName: "sparkles") }
                 .accessibilityLabel("Command")
         }
+        // Few enough buttons that iOS never folds them into its own overflow ⋯, which
+        // is rebuilt whenever any agent updates and then doesn't open. This menu's
+        // content never changes, so it stays put while you tap.
         ToolbarItem(placement: .topBarTrailing) {
-            Button { showPipeline = true } label: { Image(systemName: "checklist") }
-                .accessibilityLabel("Pipeline")
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            Button { showUsage = true } label: { Image(systemName: "chart.bar") }
-                .accessibilityLabel("Usage")
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            Button { showSettings = true } label: { Image(systemName: "gearshape") }
-                .accessibilityLabel("Settings")
+            Menu {
+                Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
+                Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
+                Divider()
+                Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+            } label: { Image(systemName: "ellipsis.circle") }
+                .accessibilityLabel("More")
         }
     }
 
