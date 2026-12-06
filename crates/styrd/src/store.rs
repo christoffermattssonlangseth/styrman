@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -311,6 +311,38 @@ impl Store {
                        AND e.kind IN ('turn_ended', 'permission_requested'));",
             )?;
             tx.pragma_update(None, "user_version", 10)?;
+            tx.commit()?;
+        }
+
+        if version < 11 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE people ADD COLUMN email TEXT COLLATE NOCASE;
+                 ALTER TABLE people ADD COLUMN idp_provider TEXT;
+                 ALTER TABLE people ADD COLUMN idp_subject TEXT;
+                 CREATE UNIQUE INDEX people_email ON people(email) WHERE removed = 0 AND email IS NOT NULL;
+                 CREATE UNIQUE INDEX people_identity ON people(idp_provider, idp_subject) WHERE removed = 0 AND idp_subject IS NOT NULL;
+                 ALTER TABLE devices ADD COLUMN signin_enrolled INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE devices ADD COLUMN reauth_required INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE devices ADD COLUMN reauth_generation INTEGER NOT NULL DEFAULT 0;
+                 CREATE TRIGGER team_role_changed AFTER UPDATE OF role ON people
+                 WHEN OLD.role != NEW.role BEGIN
+                   UPDATE devices SET reauth_required = 1, reauth_generation = reauth_generation + 1
+                   WHERE person_id = NEW.id AND signin_enrolled = 1;
+                 END;
+                 CREATE TRIGGER team_device_relinked AFTER UPDATE OF person_id ON devices
+                 WHEN OLD.person_id IS NOT NEW.person_id BEGIN
+                   UPDATE devices SET reauth_required = signin_enrolled, reauth_generation = reauth_generation + 1
+                   WHERE id = NEW.id;
+                 END;
+                 CREATE TABLE admin_requests (
+                    id TEXT PRIMARY KEY NOT NULL, change_json TEXT NOT NULL,
+                    status TEXT NOT NULL, requested_by TEXT NOT NULL, requested_device TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL, decided_by TEXT, decided_ms INTEGER
+                 );
+                 CREATE INDEX admin_requests_status ON admin_requests(status, created_ms);",
+            )?;
+            tx.pragma_update(None, "user_version", 11)?;
             tx.commit()?;
         }
 
@@ -1380,7 +1412,7 @@ impl Store {
     }
 
     pub fn remove_person(&mut self, id: &str) -> Result<bool> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let changed = tx.execute(
             "UPDATE people SET removed = 1 WHERE id = ?1 AND removed = 0",
             [id],
@@ -1494,6 +1526,9 @@ impl Store {
         Ok(row.flatten())
     }
 }
+
+#[path = "team_store.rs"]
+mod team_store;
 
 #[path = "workspace_store.rs"]
 mod workspace_store;
@@ -1684,8 +1719,13 @@ mod tests {
         let (rec, _) = s.upsert_session(&upd("x"), 1).unwrap();
         let spoke = |s: &Store| s.session(&rec.id).unwrap().unwrap().spoke_ms;
         assert_eq!(spoke(&s), None);
-        s.append(&rec.id, EventSource::Hook, EventKind::TurnStarted { turn: None }, 5)
-            .unwrap();
+        s.append(
+            &rec.id,
+            EventSource::Hook,
+            EventKind::TurnStarted { turn: None },
+            5,
+        )
+        .unwrap();
         assert_eq!(spoke(&s), None);
         let ended = EventKind::TurnEnded {
             turn: None,
@@ -1694,8 +1734,13 @@ mod tests {
         };
         s.append(&rec.id, EventSource::Hook, ended, 9).unwrap();
         assert_eq!(spoke(&s), Some(9));
-        s.append(&rec.id, EventSource::Hook, EventKind::TurnStarted { turn: None }, 12)
-            .unwrap();
+        s.append(
+            &rec.id,
+            EventSource::Hook,
+            EventKind::TurnStarted { turn: None },
+            12,
+        )
+        .unwrap();
         assert_eq!(spoke(&s), Some(9));
     }
 
@@ -1708,7 +1753,11 @@ mod tests {
             s.append(
                 &rec.id,
                 EventSource::Hook,
-                EventKind::UserMessage { text: text.into(), origin, prompt_id: None },
+                EventKind::UserMessage {
+                    text: text.into(),
+                    origin,
+                    prompt_id: None,
+                },
                 at,
             )
             .unwrap();
@@ -1716,7 +1765,10 @@ mod tests {
         let asked = "Message from Claude, sent through Styrman:\n\nreview this";
         say(&mut s, asked, Origin::Remote("agent:lead".into()), 2);
         say(&mut s, asked, Origin::Terminal, 3);
-        assert_eq!(s.last_prompt_device(&rec.id).unwrap().as_deref(), Some("agent:lead"));
+        assert_eq!(
+            s.last_prompt_device(&rec.id).unwrap().as_deref(),
+            Some("agent:lead")
+        );
         say(&mut s, "my own", Origin::Terminal, 4);
         assert_eq!(s.last_prompt_device(&rec.id).unwrap(), None);
     }

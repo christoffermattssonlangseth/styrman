@@ -328,12 +328,34 @@ pub fn router(daemon: Arc<Daemon>, stop: watch::Receiver<bool>) -> Router {
 pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bool) -> Router {
     let mut r = Router::new().route("/v1/health", get(health));
     if pairing {
-        r = r.route(
-            "/v1/pair",
-            post(pair).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
-        );
+        r = r
+            .route(
+                "/v1/pair",
+                post(pair).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+            )
+            .route(
+                "/v1/pair/challenge",
+                post(pair_challenge).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            );
     }
     r.route("/v1/ws", get(ws))
+        .route("/v1/reauth/challenge", post(reauth_challenge))
+        .route(
+            "/v1/reauth",
+            post(reauth).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/v1/people", get(team_people))
+        .route("/v1/workspaces", get(team_workspaces))
+        .route(
+            "/v1/admin/requests",
+            get(admin_pending)
+                .post(admin_submit)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/v1/admin/requests/{id}/decision",
+            post(admin_decide).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/v1/live", get(live_snapshot))
         .route("/v1/brief/{session}", get(session_brief))
         .route(
@@ -580,15 +602,110 @@ fn error(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({"error": msg}))).into_response()
 }
 
-async fn pair(State(st): State<AppState>, Json(req): Json<PairRequest>) -> Response {
-    match st.daemon.pair(&req.code, &req.device_name) {
-        Ok(Some(resp)) => Json(resp).into_response(),
-        Ok(None) => error(StatusCode::UNAUTHORIZED, "invalid or expired pairing code"),
-        Err(e) => {
-            tracing::error!("pairing failed: {e:#}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "pairing failed")
-        }
+fn team_reply<T: serde::Serialize>(result: Result<T, crate::daemon::team::TeamError>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(crate::daemon::team::TeamError(status, message)) => error(status, &message),
     }
+}
+
+async fn pair(State(st): State<AppState>, Json(req): Json<PairRequest>) -> Response {
+    team_reply(st.daemon.pair_phone(req).await)
+}
+
+async fn pair_challenge(
+    State(st): State<AppState>,
+    Json(req): Json<styr_core::team::PairingChallengeRequest>,
+) -> Response {
+    team_reply(st.daemon.pairing_challenge(&req.code))
+}
+
+async fn reauth_challenge(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(st.daemon.reauth_challenge(&device))
+}
+
+async fn reauth(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(proof): Json<styr_core::team::SignInProof>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(st.daemon.reauth_phone(&device, proof).await)
+}
+
+async fn team_people(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(st.daemon.list_team_people(&device))
+}
+
+async fn team_workspaces(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(
+        st.daemon
+            .list_team_workspaces(&device)
+            .map(|workspaces| serde_json::json!({ "workspaces": workspaces })),
+    )
+}
+
+async fn admin_pending(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(st.daemon.list_admin(&device))
+}
+
+async fn admin_submit(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(change): Json<styr_core::team::AdminChange>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let request = match st.daemon.submit_admin(&device, change) {
+        Ok(request) => request,
+        Err(crate::daemon::team::TeamError(status, message)) => return error(status, &message),
+    };
+    let n = crate::push::Notification {
+        title: "Styrman · Team administration".into(),
+        body: "An admin change is waiting for approval.".into(),
+        session: None,
+        category: Some("ADMIN"),
+        collapse_id: None,
+        request: Some(request.id.clone()),
+    };
+    tokio::spawn(async move {
+        st.daemon.push_to_devices(&n, true).await;
+    });
+    (StatusCode::ACCEPTED, Json(request)).into_response()
+}
+
+async fn admin_decide(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<styr_core::team::DecideAdminRequest>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(st.daemon.resolve_admin(&device, &id, body.decision))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -608,6 +725,21 @@ fn authed(
     need: Need<'_>,
     session: Option<&SessionId>,
 ) -> Result<(String, Option<Person>), Response> {
+    let device = authenticated_device(st, headers)?;
+    match st.daemon.check(&device, need, session) {
+        Ok(person) => Ok((device, person)),
+        Err(denied) => {
+            audit_denial(&st.daemon, &device, need, session, &denied);
+            Err(error(
+                StatusCode::FORBIDDEN,
+                &format!("Not allowed: {denied}."),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn authenticated_device(st: &AppState, headers: &HeaderMap) -> Result<String, Response> {
     if st.daemon.auth_throttle.blocked() {
         return Err(error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -615,16 +747,7 @@ fn authed(
         ));
     }
     match bearer(headers).and_then(|t| st.daemon.authenticate(t)) {
-        Some(device) => match st.daemon.check(&device, need, session) {
-            Ok(person) => Ok((device, person)),
-            Err(denied) => {
-                audit_denial(&st.daemon, &device, need, session, &denied);
-                Err(error(
-                    StatusCode::FORBIDDEN,
-                    &format!("Not allowed: {denied}."),
-                ))
-            }
-        },
+        Some(device) => Ok(device),
         None => {
             st.daemon.auth_throttle.failed();
             Err(error(

@@ -1182,3 +1182,120 @@ async fn expanded_notification_fetches_the_exact_turn() {
     );
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_team_admin_changes_need_an_owner_decision() {
+    use styr_core::team::{AdminRequest, AdminStatus, PendingAdminRequests, TeamPeople};
+    let d = Daemon::start().await;
+    let owner = add_team_person(&d, "Owner", "owner").await;
+    let member = add_team_person(&d, "Member", "member").await;
+    enable_team_mode(&d).await;
+    let (url, owner_phone) = pair_for_person(&d, &owner.id).await;
+    let (_, member_phone) = pair_for_person(&d, &member.id).await;
+    let base = http_base(&url);
+    let path = format!("{base}/v1/admin/requests");
+    let http = reqwest::Client::new();
+    let proposal =
+        json!({"type":"add_person", "name":"New", "role":"member", "email":"new@example.org"});
+    let create = |token: &str| http.post(&path).bearer_auth(token).json(&proposal).send();
+    let decide = |id: &str, token: &str, decision: &str| {
+        http.post(format!("{path}/{id}/decision"))
+            .bearer_auth(token)
+            .json(&json!({"decision":decision}))
+            .send()
+    };
+    assert_eq!(create(&member_phone.token).await.unwrap().status(), 403);
+    let response = create(&owner_phone.token).await.unwrap();
+    assert_eq!(response.status(), 202);
+    let first: AdminRequest = response.json().await.unwrap();
+    assert_eq!(first.status, AdminStatus::Pending);
+    let list: PendingAdminRequests = http
+        .get(&path)
+        .bearer_auth(&owner_phone.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.requests, [first.clone()]);
+    assert_eq!(
+        decide(&first.id, &member_phone.token, "approve")
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let denied: AdminRequest = decide(&first.id, &owner_phone.token, "deny")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(denied.status, AdminStatus::Denied);
+
+    let second: AdminRequest = create(&owner_phone.token)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let people = || {
+        http.get(format!("{base}/v1/people"))
+            .bearer_auth(&member_phone.token)
+            .send()
+    };
+    let before: TeamPeople = people().await.unwrap().json().await.unwrap();
+    assert!(!before.people.iter().any(|p| p.name == "New"));
+    let approved: AdminRequest = decide(&second.id, &owner_phone.token, "approve")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approved.status, AdminStatus::Approved);
+    let after: TeamPeople = people().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        after
+            .people
+            .iter()
+            .filter(|p| p.email.as_deref() == Some("new@example.org"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        decide(&second.id, &owner_phone.token, "approve")
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let Response::Audit { entries } = d
+        .call(Request::Audit {
+            since_ms: 0,
+            limit: 50,
+            person: None,
+        })
+        .await
+    else {
+        panic!("missing audit")
+    };
+    for (id, verdict) in [(&first.id, "denied"), (&second.id, "approved")] {
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.detail.contains(id) && e.detail.contains("submitted"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.detail.contains(id) && e.detail.contains(verdict))
+        );
+    }
+    d.stop().await;
+}

@@ -1,0 +1,1034 @@
+use super::*;
+use crate::auth::{hash_secret, make_token, new_secret};
+use crate::idp::{Expect, Identity, Provider};
+use crate::policy::{Mode, Person, Role};
+use axum::http::StatusCode;
+use styr_core::audit::{AuditEntry, AuditKind};
+use styr_core::ipc::PersonInfo;
+use styr_core::phone::{PairRequest, PairResponse};
+use styr_core::team::*;
+
+#[derive(Debug)]
+pub(crate) struct TeamError(pub StatusCode, pub String);
+
+impl From<anyhow::Error> for TeamError {
+    fn from(error: anyhow::Error) -> Self {
+        tracing::warn!(%error, "team operation failed");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "team operation failed".into(),
+        )
+    }
+}
+
+fn denied(message: &str) -> TeamError {
+    TeamError(StatusCode::FORBIDDEN, message.into())
+}
+
+fn invalid(message: impl Into<String>) -> TeamError {
+    TeamError(StatusCode::BAD_REQUEST, message.into())
+}
+
+fn bad_code() -> TeamError {
+    TeamError(
+        StatusCode::UNAUTHORIZED,
+        "invalid or expired pairing code".into(),
+    )
+}
+
+fn providers(config: &SignInConfig) -> Vec<SignInProvider> {
+    [
+        ("google", &config.google_client_id, None),
+        (
+            "microsoft",
+            &config.microsoft_client_id,
+            Some(if config.microsoft_allow_personal {
+                "common"
+            } else {
+                "organizations"
+            }),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(provider, id, authority)| {
+        Some(SignInProvider {
+            provider: provider.into(),
+            client_id: id.clone()?,
+            authority: authority.map(str::to_owned),
+        })
+    })
+    .collect()
+}
+
+fn signin_enabled(mode: Mode, config: &SignInConfig) -> bool {
+    mode == Mode::Team
+        && (config.google_client_id.is_some() || config.microsoft_client_id.is_some())
+}
+
+fn email_addr(value: &str) -> Result<String> {
+    let value = value.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        value.len() <= 254
+            && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+            && value
+                .split_once('@')
+                .is_some_and(|(local, domain)| !local.is_empty()
+                    && !domain.is_empty()
+                    && !domain.contains('@')),
+        "invalid email address"
+    );
+    Ok(value)
+}
+
+fn mint_device(
+    store: &Store,
+    name: &str,
+    person: Option<&str>,
+    verified: bool,
+) -> Result<PairResponse> {
+    let id = SessionId::generate().0;
+    let secret = new_secret();
+    let name: String = name.trim().chars().take(64).collect();
+    let name = if name.is_empty() { "iPhone" } else { &name };
+    store.insert_paired_device(&id, name, &hash_secret(&secret), now_ms(), person)?;
+    if verified {
+        store.mark_device_verified(&id)?;
+    }
+    Ok(PairResponse {
+        device_id: id.clone(),
+        token: make_token(&id, &secret),
+        host: Daemon::host_name(),
+    })
+}
+
+impl Daemon {
+    pub(super) fn configure_signin(
+        &self,
+        provider: &str,
+        client_id: Option<String>,
+        allow_personal: Option<bool>,
+        tenants: Vec<String>,
+    ) -> Result<Response> {
+        let provider: Provider = provider.parse().map_err(anyhow::Error::msg)?;
+        let client_id = client_id.map(|id| id.trim().to_owned());
+        anyhow::ensure!(
+            client_id.as_ref().is_none_or(|id| !id.is_empty()
+                && id.len() <= 512
+                && !id.chars().any(|c| c.is_whitespace() || c.is_control())),
+            "invalid client id"
+        );
+        let mut g = self.lock();
+        let mut config = g.store.signin_config()?;
+        match provider {
+            Provider::Google => {
+                anyhow::ensure!(
+                    allow_personal.is_none() && tenants.is_empty(),
+                    "tenant/account settings apply to Microsoft only"
+                );
+                config.google_client_id = client_id;
+            }
+            Provider::Microsoft => {
+                config.microsoft_client_id = client_id;
+                if let Some(allow) = allow_personal {
+                    config.microsoft_allow_personal = allow;
+                }
+                let mut normalized = Vec::new();
+                for tenant in tenants {
+                    let tenant = tenant.trim().to_ascii_lowercase();
+                    anyhow::ensure!(
+                        tenant.len() == 36
+                            && tenant.bytes().enumerate().all(|(i, b)| {
+                                if [8, 13, 18, 23].contains(&i) {
+                                    b == b'-'
+                                } else {
+                                    b.is_ascii_hexdigit()
+                                }
+                            })
+                            && tenant != crate::idp::MICROSOFT_PERSONAL_TENANT,
+                        "invalid or personal Microsoft tenant id"
+                    );
+                    normalized.push(tenant);
+                }
+                normalized.sort();
+                normalized.dedup();
+                config.microsoft_trusted_tenants = normalized;
+            }
+        }
+        g.store.set_signin_config(&config)?;
+        drop(g);
+        self.audit(AuditEntry::new(
+            AuditKind::PeopleChange,
+            format!("{provider} sign-in configuration changed"),
+        ));
+        Ok(Response::SignInConfig { config })
+    }
+
+    pub(super) fn set_person_identity(
+        &self,
+        query: &str,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Response> {
+        let provider: Provider = provider.parse().map_err(anyhow::Error::msg)?;
+        let subject = subject.trim();
+        anyhow::ensure!(
+            !subject.is_empty() && subject.len() <= 512 && !subject.chars().any(char::is_control),
+            "invalid identity subject"
+        );
+        let g = self.lock();
+        let person = Self::resolve_person_id(&g.store, query)?;
+        g.store
+            .prebind_person(&person.id, provider.as_str(), subject)?;
+        drop(g);
+        self.audit(
+            AuditEntry::new(
+                AuditKind::PeopleChange,
+                "sign-in identity prebound from the Mac",
+            )
+            .person(person.id),
+        );
+        Ok(Response::Ok)
+    }
+
+    pub(super) fn create_pairing(&self, person: Option<&str>) -> Result<Response> {
+        let g = self.lock();
+        let signin = signin_enabled(g.store.team_mode()?, &g.store.signin_config()?);
+        anyhow::ensure!(
+            !signin || person.is_none(),
+            "sign-in is configured; run styr pair without --person"
+        );
+        let person = person
+            .map(|name| Self::resolve_person_id(&g.store, name).map(|p| p.id))
+            .transpose()?;
+        let (code, expires_ms) = self.auth.issue_pairing(person, signin);
+        let urls = self.api_urls();
+        let host = Self::host_name();
+        Ok(if signin {
+            Response::PairingSignIn {
+                code,
+                expires_ms,
+                urls,
+                host,
+            }
+        } else {
+            Response::Pairing {
+                code,
+                expires_ms,
+                urls,
+                host,
+            }
+        })
+    }
+
+    /// The legacy pairing entry point, also used by existing in-process callers.
+    pub fn pair(&self, code: &str, name: &str) -> Result<Option<PairResponse>> {
+        let g = self.lock();
+        if signin_enabled(g.store.team_mode()?, &g.store.signin_config()?) {
+            return Ok(None);
+        }
+        let Some(person) = self.auth.redeem_with_person(code) else {
+            return Ok(None);
+        };
+        mint_device(&g.store, name, person.as_deref(), false).map(Some)
+    }
+
+    pub(crate) fn pairing_challenge(&self, code: &str) -> Result<SignInChallenge, TeamError> {
+        let g = self.lock();
+        let config = g.store.signin_config()?;
+        if !signin_enabled(g.store.team_mode()?, &config) {
+            return Err(TeamError(
+                StatusCode::NOT_FOUND,
+                "sign-in pairing is not enabled".into(),
+            ));
+        }
+        let entry = self.auth.pairing(code, false).ok_or_else(bad_code)?;
+        let nonce = entry.nonce.ok_or_else(bad_code)?;
+        Ok(SignInChallenge {
+            nonce,
+            expires_ms: entry.expires_ms,
+            providers: providers(&config),
+        })
+    }
+
+    pub(crate) async fn pair_phone(&self, req: PairRequest) -> Result<PairResponse, TeamError> {
+        let has_proof = req.provider.is_some() && req.id_token.is_some();
+        let result = self.pair_phone_inner(req).await;
+        if let Err(TeamError(StatusCode::FORBIDDEN, reason)) = &result
+            && has_proof
+        {
+            self.audit(AuditEntry::new(
+                AuditKind::Denied,
+                format!("pairing refused: {reason}"),
+            ));
+        }
+        result
+    }
+
+    async fn pair_phone_inner(&self, req: PairRequest) -> Result<PairResponse, TeamError> {
+        let (config, nonce, proof) = {
+            let g = self.lock();
+            let config = g.store.signin_config()?;
+            if !signin_enabled(g.store.team_mode()?, &config) {
+                let person = self
+                    .auth
+                    .redeem_with_person(&req.code)
+                    .ok_or_else(bad_code)?;
+                return Ok(mint_device(
+                    &g.store,
+                    &req.device_name,
+                    person.as_deref(),
+                    false,
+                )?);
+            }
+            let (Some(provider), Some(id_token)) = (req.provider, req.id_token) else {
+                return Err(denied(
+                    "sign-in required for this pairing; request the pairing challenge",
+                ));
+            };
+            let entry = self.auth.pairing(&req.code, true).ok_or_else(bad_code)?;
+            let nonce = entry.nonce.ok_or_else(bad_code)?;
+            (config, nonce, SignInProof { provider, id_token })
+        };
+        let identity = self.verify_signin(&config, nonce, proof).await?;
+        let mut g = self.lock();
+        ensure_current_signin(&g.store, &config)?;
+        let paired = g.store.atomic_team(|store| {
+            let mut person = store.identity_person(&identity)?;
+            if person.is_none()
+                && email_can_bind(&identity, &config)
+                && let Some(email) = identity.email.as_deref()
+            {
+                person = store.bind_identity(email, &identity)?;
+            }
+            let Some(person) = person else {
+                return Ok(None);
+            };
+            let device = mint_device(store, &req.device_name, Some(&person), true)?;
+            store.insert_audit(
+                &AuditEntry::new(AuditKind::PeopleChange, "paired with sign-in")
+                    .device(&device.device_id)
+                    .person(person),
+            )?;
+            Ok(Some(device))
+        })?;
+        paired.ok_or_else(|| denied("no approved person matches this sign-in; ask a Styrman owner to add your email or identity"))
+    }
+
+    pub(crate) fn reauth_challenge(&self, device: &str) -> Result<SignInChallenge, TeamError> {
+        let g = self.lock();
+        let config = g.store.signin_config()?;
+        if !signin_enabled(g.store.team_mode()?, &config) {
+            return Err(TeamError(
+                StatusCode::NOT_FOUND,
+                "team sign-in is not enabled".into(),
+            ));
+        }
+        let identity = g
+            .store
+            .device_identity(device)?
+            .ok_or_else(|| denied("device has no linked sign-in identity"))?;
+        let providers: Vec<_> = providers(&config)
+            .into_iter()
+            .filter(|p| p.provider == identity.provider)
+            .collect();
+        if providers.is_empty() {
+            return Err(denied("the linked identity provider is disabled"));
+        }
+        let (nonce, expires_ms) = self.auth.issue_reauth(device, identity.generation);
+        Ok(SignInChallenge {
+            nonce,
+            expires_ms,
+            providers,
+        })
+    }
+
+    pub(crate) async fn reauth_phone(
+        &self,
+        device: &str,
+        proof: SignInProof,
+    ) -> Result<PairResponse, TeamError> {
+        let result = self.reauth_phone_inner(device, proof).await;
+        if let Err(TeamError(status, reason)) = &result
+            && matches!(*status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED)
+        {
+            self.audit(
+                AuditEntry::new(AuditKind::Denied, format!("reauth refused: {reason}"))
+                    .device(device),
+            );
+        }
+        result
+    }
+
+    async fn reauth_phone_inner(
+        &self,
+        device: &str,
+        proof: SignInProof,
+    ) -> Result<PairResponse, TeamError> {
+        let challenge = self.auth.redeem_reauth(device).ok_or_else(|| {
+            TeamError(
+                StatusCode::UNAUTHORIZED,
+                "invalid, expired, or used reauth challenge".into(),
+            )
+        })?;
+        let config = self.lock().store.signin_config()?;
+        let identity = self.verify_signin(&config, challenge.nonce, proof).await?;
+        let mut g = self.lock();
+        ensure_current_signin(&g.store, &config)?;
+        let linked = g
+            .store
+            .device_identity(device)?
+            .ok_or_else(|| denied("device has no linked sign-in identity"))?;
+        if linked.generation != challenge.generation
+            || linked.provider != identity.provider.as_str()
+            || linked.subject != identity.subject
+        {
+            return Err(denied(
+                "sign-in does not match the device's linked person or its current authorization",
+            ));
+        }
+        let secret = new_secret();
+        g.store.atomic_team(|store| {
+            store.rotate_team_token(device, &hash_secret(&secret))?;
+            store.insert_audit(
+                &AuditEntry::new(AuditKind::PeopleChange, "device reauthenticated")
+                    .device(device)
+                    .person(linked.person),
+            )
+        })?;
+        let _ = self
+            .phone_disconnect
+            .send(PhoneDisconnect::Device(device.into()));
+        Ok(PairResponse {
+            device_id: device.into(),
+            token: make_token(device, &secret),
+            host: Self::host_name(),
+        })
+    }
+
+    async fn verify_signin(
+        &self,
+        config: &SignInConfig,
+        nonce: String,
+        proof: SignInProof,
+    ) -> Result<Identity, TeamError> {
+        let provider = proof.provider.parse::<Provider>().map_err(invalid)?;
+        let ids = match provider {
+            Provider::Google => &config.google_client_id,
+            Provider::Microsoft => &config.microsoft_client_id,
+        };
+        let client_id = ids
+            .clone()
+            .ok_or_else(|| denied("this identity provider is not configured"))?;
+        let expect = Expect {
+            client_ids: vec![client_id],
+            nonce,
+            now: now_ms() / 1000,
+            allow_microsoft_personal: config.microsoft_allow_personal,
+        };
+        self.jwks
+            .verify_with(provider, &proof.id_token, &expect)
+            .await
+            .map_err(|error| {
+                tracing::debug!(provider = %provider, "ID-token verification failed");
+                match error {
+                    crate::idp::IdpError::InvalidAudience => {
+                        denied("sign-in token was issued for a different client")
+                    }
+                    crate::idp::IdpError::InvalidNonce => {
+                        denied("sign-in token does not match this challenge")
+                    }
+                    _ => denied("could not verify the sign-in token"),
+                }
+            })
+    }
+}
+
+fn ensure_current_signin(store: &Store, config: &SignInConfig) -> Result<(), TeamError> {
+    if store.team_mode()? != Mode::Team || store.signin_config()? != *config {
+        return Err(denied("sign-in settings changed; start again"));
+    }
+    Ok(())
+}
+
+fn email_can_bind(identity: &Identity, config: &SignInConfig) -> bool {
+    match identity.provider {
+        Provider::Google => identity.email_verified,
+        Provider::Microsoft => identity
+            .org
+            .as_ref()
+            .is_some_and(|org| config.microsoft_trusted_tenants.contains(org)),
+    }
+}
+
+impl Daemon {
+    pub(super) fn list_ipc_people(&self) -> Result<Response> {
+        let g = self.lock();
+        let people = g
+            .store
+            .people()?
+            .into_iter()
+            .map(|p| {
+                let devices = g
+                    .store
+                    .devices_for_person(&p.id)?
+                    .into_iter()
+                    .map(|(id, name)| {
+                        let short: String = id.chars().take(8).collect();
+                        format!("{short} ({name})")
+                    })
+                    .collect();
+                Ok(PersonInfo {
+                    email: g.store.person_email(&p.id)?,
+                    id: p.id,
+                    name: p.name,
+                    role: p.role.as_str().into(),
+                    devices,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Response::People { people })
+    }
+
+    pub(crate) fn list_team_workspaces(
+        &self,
+        device: &str,
+    ) -> Result<Vec<styr_core::ipc::WorkspaceInfo>, TeamError> {
+        let g = self.lock();
+        team_actor(&g.store, device, false)?;
+        Ok(g.store.workspaces()?)
+    }
+
+    pub(crate) fn list_team_people(&self, device: &str) -> Result<TeamPeople, TeamError> {
+        let g = self.lock();
+        team_actor(&g.store, device, false)?;
+        let workspaces = g.store.workspaces()?;
+        let people = g
+            .store
+            .people()?
+            .into_iter()
+            .map(|person| {
+                let devices = g
+                    .store
+                    .devices_for_person(&person.id)?
+                    .into_iter()
+                    .map(|(id, name)| TeamDevice { id, name })
+                    .collect();
+                let memberships = workspaces
+                    .iter()
+                    .filter_map(|workspace| {
+                        let member = workspace.people.iter().find(|p| p.id == person.id)?;
+                        Some(TeamMembership {
+                            id: workspace.id.clone(),
+                            name: workspace.name.clone(),
+                            approver: member.approver,
+                        })
+                    })
+                    .collect();
+                Ok(TeamPerson {
+                    email: g.store.person_email(&person.id)?,
+                    id: person.id,
+                    name: person.name,
+                    role: person.role.as_str().into(),
+                    devices,
+                    workspaces: memberships,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(TeamPeople { people })
+    }
+
+    pub(super) fn apply_admin_direct(&self, mut change: AdminChange) -> Result<Response> {
+        let mut g = self.lock();
+        Self::prepare_admin(&g.store, &mut change)?;
+        let response = g.store.atomic_team(|store| {
+            let response = apply_admin(store, &change)?;
+            store.insert_audit(&admin_audit(&change, "applied from the Mac"))?;
+            Ok(response)
+        })?;
+        drop(g);
+        self.disconnect_all_phones();
+        Ok(response)
+    }
+
+    pub(crate) fn submit_admin(
+        &self,
+        device: &str,
+        mut change: AdminChange,
+    ) -> Result<AdminRequest, TeamError> {
+        let mut g = self.lock();
+        let actor = team_actor(&g.store, device, true)?;
+        Self::prepare_admin(&g.store, &mut change).map_err(|error| invalid(error.to_string()))?;
+        if g.store.pending_admin(None)?.len() >= 100 {
+            return Err(TeamError(
+                StatusCode::CONFLICT,
+                "too many pending admin requests".into(),
+            ));
+        }
+        let request = AdminRequest {
+            id: SessionId::generate().0,
+            change,
+            status: AdminStatus::Pending,
+            requested_by: actor.id,
+            requested_device: device.into(),
+            created_ms: now_ms(),
+            decided_by: None,
+            decided_ms: None,
+        };
+        g.store.atomic_team(|store| {
+            store.insert_admin(&request)?;
+            store.insert_audit(
+                &admin_audit(
+                    &request.change,
+                    &format!("request {} submitted", request.id),
+                )
+                .person(&request.requested_by)
+                .device(device),
+            )
+        })?;
+        Ok(request)
+    }
+
+    pub(crate) fn list_admin(&self, device: &str) -> Result<PendingAdminRequests, TeamError> {
+        let g = self.lock();
+        team_actor(&g.store, device, true)?;
+        Ok(PendingAdminRequests {
+            requests: g.store.pending_admin(None)?,
+        })
+    }
+
+    pub(crate) fn resolve_admin(
+        &self,
+        device: &str,
+        id: &str,
+        decision: AdminDecision,
+    ) -> Result<AdminRequest, TeamError> {
+        let mut g = self.lock();
+        let actor = team_actor(&g.store, device, true)?;
+        let mut request = g.store.pending_admin(Some(id))?.pop().ok_or_else(|| {
+            TeamError(
+                StatusCode::NOT_FOUND,
+                "admin request is no longer pending".into(),
+            )
+        })?;
+        let approved = decision == AdminDecision::Approve;
+        let now = now_ms();
+        let status = if approved { "approved" } else { "denied" };
+        g.store
+            .atomic_team(|store| {
+                if approved {
+                    apply_admin(store, &request.change)?;
+                    anyhow::ensure!(
+                        store.team_mode()? != Mode::Team || store.has_owner()?,
+                        "team mode requires at least one owner"
+                    );
+                }
+                store.decide_admin(id, approved, &actor.id, now)?;
+                store.insert_audit(
+                    &admin_audit(&request.change, &format!("request {id} {status}"))
+                        .person(&actor.id)
+                        .device(device),
+                )
+            })
+            .map_err(|error| TeamError(StatusCode::CONFLICT, error.to_string()))?;
+        request.status = if approved {
+            AdminStatus::Approved
+        } else {
+            AdminStatus::Denied
+        };
+        request.decided_by = Some(actor.id);
+        request.decided_ms = Some(now);
+        drop(g);
+        if approved {
+            self.disconnect_all_phones();
+        }
+        Ok(request)
+    }
+
+    pub(crate) fn can_receive_admin(&self, device: &str) -> bool {
+        team_actor(&self.lock().store, device, true).is_ok()
+    }
+
+    fn prepare_admin(store: &Store, change: &mut AdminChange) -> Result<()> {
+        use AdminChange::*;
+        match change {
+            AddPerson { name, role, email } => {
+                *name = name.trim().to_owned();
+                anyhow::ensure!(!name.is_empty(), "person name cannot be empty");
+                *role = normalize_role(role)?;
+                if let Some(email) = email {
+                    *email = email_addr(email)?;
+                }
+            }
+            SetPersonRole { person, role } => {
+                *person = Self::resolve_person_id(store, person)?.id;
+                *role = normalize_role(role)?;
+            }
+            RemovePerson { person } => *person = Self::resolve_person_id(store, person)?.id,
+            LinkDevice { device, person } => {
+                *person = Self::resolve_person_id(store, person)?.id;
+                *device = Self::resolve_device_id(store, device)?;
+            }
+            AddWorkspace { path, name } => {
+                anyhow::ensure!(path.is_absolute(), "workspace path must be absolute");
+                *path = path
+                    .canonicalize()
+                    .with_context(|| format!("resolving workspace folder {}", path.display()))?;
+                anyhow::ensure!(path.is_dir(), "workspace path must be a folder");
+                let label = name.as_deref().map(str::trim).unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|part| part.to_str())
+                        .unwrap_or("/")
+                });
+                anyhow::ensure!(!label.is_empty(), "workspace name cannot be empty");
+                *name = Some(label.into());
+            }
+            RemoveWorkspace { workspace } => {
+                *workspace = Self::resolve_workspace_id(store, workspace)?
+            }
+            SetWorkspacePerson {
+                workspace, person, ..
+            } => {
+                *workspace = Self::resolve_workspace_id(store, workspace)?;
+                *person = Self::resolve_person_id(store, person)?.id;
+            }
+            SetWorkspaceAllow {
+                workspace, prefix, ..
+            } => {
+                anyhow::ensure!(
+                    !prefix.chars().any(|ch| ch.is_control() && ch != '\t'),
+                    "allow-list prefix must be one line"
+                );
+                *prefix = policy::normalize_prefix(prefix)
+                    .context("allow-list prefix must be nonempty with balanced quotes")?;
+                *workspace = Self::resolve_workspace_id(store, workspace)?;
+            }
+            SetTeamMode { mode } => {
+                *mode = mode
+                    .parse::<Mode>()
+                    .map_err(anyhow::Error::msg)?
+                    .as_str()
+                    .into()
+            }
+        }
+        Ok(())
+    }
+}
+
+fn team_actor(store: &Store, device: &str, owner: bool) -> Result<Person, TeamError> {
+    if store.team_mode()? != Mode::Team {
+        return Err(TeamError(
+            StatusCode::NOT_FOUND,
+            "team mode is not enabled".into(),
+        ));
+    }
+    let person = store
+        .person_for_device(device)?
+        .ok_or_else(|| denied("this device isn't linked to a person"))?;
+    if store.reauth_required(device)? {
+        return Err(denied("sign-in required; reauthenticate this device"));
+    }
+    if owner && person.role != Role::Owner {
+        return Err(denied("only an owner may manage team settings"));
+    }
+    Ok(person)
+}
+
+fn normalize_role(role: &str) -> Result<String> {
+    Ok(role
+        .parse::<Role>()
+        .map_err(anyhow::Error::msg)?
+        .as_str()
+        .into())
+}
+
+fn admin_audit(change: &AdminChange, description: &str) -> AuditEntry {
+    let kind = if matches!(change, AdminChange::SetTeamMode { .. }) {
+        AuditKind::ModeChange
+    } else {
+        AuditKind::PeopleChange
+    };
+    AuditEntry::new(kind, format!("{}: {description}", change.operation()))
+}
+
+fn apply_admin(store: &mut Store, change: &AdminChange) -> Result<Response> {
+    use AdminChange::*;
+    match change {
+        AddPerson { name, role, email } => {
+            let p = store.add_person(
+                SessionId::generate().as_str(),
+                name,
+                role.parse().map_err(anyhow::Error::msg)?,
+                now_ms(),
+            )?;
+            if let Some(email) = email {
+                store.set_person_email(&p.id, email)?;
+            }
+            return Ok(Response::PersonAdded {
+                person: PersonInfo {
+                    id: p.id,
+                    name: p.name,
+                    role: p.role.as_str().into(),
+                    email: email.clone(),
+                    devices: vec![],
+                },
+            });
+        }
+        SetPersonRole { person, role } => anyhow::ensure!(
+            store.set_person_role(person, role.parse().map_err(anyhow::Error::msg)?)?,
+            "person no longer exists"
+        ),
+        RemovePerson { person } => {
+            anyhow::ensure!(store.remove_person(person)?, "person no longer exists")
+        }
+        LinkDevice { device, person } => {
+            anyhow::ensure!(
+                store.device(device)?.is_some_and(|d| !d.revoked),
+                "device is no longer active"
+            );
+            anyhow::ensure!(
+                store.link_device_to_person(device, Some(person))?,
+                "device no longer exists"
+            );
+        }
+        AddWorkspace { path, name } => {
+            anyhow::ensure!(
+                path.canonicalize()? == *path && path.is_dir(),
+                "workspace folder changed; request it again"
+            );
+            store.add_workspace(
+                SessionId::generate().as_str(),
+                name.as_deref().context("missing workspace name")?,
+                path,
+                now_ms(),
+            )?;
+        }
+        RemoveWorkspace { workspace } => anyhow::ensure!(
+            store.remove_workspace(workspace)?,
+            "workspace no longer exists"
+        ),
+        SetWorkspacePerson {
+            workspace,
+            person,
+            approver,
+            remove,
+        } => {
+            anyhow::ensure!(store.person(person)?.is_some(), "person no longer exists");
+            store.set_workspace_person(workspace, person, *approver, *remove)?;
+        }
+        SetWorkspaceAllow {
+            workspace,
+            prefix,
+            remove,
+        } => {
+            store.set_workspace_allow(workspace, prefix, *remove)?;
+        }
+        SetTeamMode { mode } => {
+            let mode = mode.parse::<Mode>().map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                mode != Mode::Team || store.has_owner()?,
+                "cannot turn team mode on without at least one owner"
+            );
+            store.set_team_mode(mode)?;
+            return Ok(Response::TeamMode {
+                mode: mode.as_str().into(),
+            });
+        }
+    }
+    Ok(Response::Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Need;
+    use crate::idp::tests::{google_token, seed_google};
+
+    fn request(code: &str, token: Option<String>) -> PairRequest {
+        PairRequest {
+            code: code.into(),
+            device_name: "Test phone".into(),
+            provider: token.as_ref().map(|_| "google".into()),
+            id_token: token,
+        }
+    }
+
+    async fn team() -> Arc<Daemon> {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.apply_admin_direct(AdminChange::AddPerson {
+            name: "Ada".into(),
+            role: "owner".into(),
+            email: Some("Ada@Example.org".into()),
+        })
+        .unwrap();
+        d.apply_admin_direct(AdminChange::SetTeamMode {
+            mode: "team".into(),
+        })
+        .unwrap();
+        d.configure_signin("google", Some("ios-client".into()), None, vec![])
+            .unwrap();
+        seed_google(&d.jwks).await;
+        d
+    }
+
+    fn signed_invite(d: &Daemon) -> (String, SignInChallenge) {
+        let Response::PairingSignIn { code, .. } = d.create_pairing(None).unwrap() else {
+            panic!("no invitation")
+        };
+        let challenge = d
+            .pairing_challenge(&code)
+            .unwrap_or_else(|_| panic!("missing challenge"));
+        (code, challenge)
+    }
+
+    #[tokio::test]
+    async fn pairing_checks_audience_nonce_email_and_stable_subject() {
+        let d = team().await;
+        let (code, challenge) = signed_invite(&d);
+        let token = google_token("wrong", &challenge.nonce, "sub-1", "ada@example.org");
+        let err = d.pair_phone(request(&code, Some(token))).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert!(err.1.contains("different client"));
+        assert_eq!(
+            d.pairing_challenge(&code).unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let (code, challenge) = signed_invite(&d);
+        let (other, _) = signed_invite(&d);
+        let token = google_token("ios-client", &challenge.nonce, "sub-1", "ADA@example.org");
+        assert!(
+            d.pair_phone(request(&other, Some(token.clone())))
+                .await
+                .unwrap_err()
+                .1
+                .contains("challenge")
+        );
+        let paired = d
+            .pair_phone(request(&code, Some(token.clone())))
+            .await
+            .unwrap();
+        assert_eq!(d.person_for_device(&paired.device_id).unwrap().name, "Ada");
+        assert_eq!(
+            d.pair_phone(request(&code, Some(token)))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (code, challenge) = signed_invite(&d);
+        let token = google_token("ios-client", &challenge.nonce, "sub-2", "ada@example.org");
+        assert!(
+            d.pair_phone(request(&code, Some(token)))
+                .await
+                .unwrap_err()
+                .1
+                .contains("no approved person")
+        );
+        let (code, challenge) = signed_invite(&d);
+        let token = google_token(
+            "ios-client",
+            &challenge.nonce,
+            "sub-1",
+            "renamed@example.org",
+        );
+        assert!(d.pair_phone(request(&code, Some(token))).await.is_ok());
+        let denied = d.lock().store.audit_entries(0, 20, None).unwrap();
+        assert!(
+            denied.iter().any(|entry| entry.kind == AuditKind::Denied
+                && entry.detail.contains("no approved person"))
+        );
+    }
+
+    #[tokio::test]
+    async fn reauth_requires_the_linked_subject_and_a_fresh_nonce() {
+        let d = team().await;
+        let (code, challenge) = signed_invite(&d);
+        let token = google_token("ios-client", &challenge.nonce, "sub-1", "ada@example.org");
+        let paired = d.pair_phone(request(&code, Some(token))).await.unwrap();
+
+        let stale = d.reauth_challenge(&paired.device_id).unwrap();
+        d.apply_admin_direct(AdminChange::SetPersonRole {
+            person: "Ada".into(),
+            role: "member".into(),
+        })
+        .unwrap();
+        assert!(d.check(&paired.device_id, Need::Read, None).is_err());
+        let proof = |challenge: &SignInChallenge, sub| SignInProof {
+            provider: "google".into(),
+            id_token: google_token("ios-client", &challenge.nonce, sub, "ada@example.org"),
+        };
+        assert_eq!(
+            d.reauth_phone(&paired.device_id, proof(&stale, "sub-1"))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let fresh = d.reauth_challenge(&paired.device_id).unwrap();
+        assert!(
+            d.reauth_phone(&paired.device_id, proof(&fresh, "sub-2"))
+                .await
+                .unwrap_err()
+                .1
+                .contains("does not match")
+        );
+        assert_eq!(
+            d.reauth_phone(&paired.device_id, proof(&fresh, "sub-1"))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let fresh = d.reauth_challenge(&paired.device_id).unwrap();
+        let verified = d
+            .reauth_phone(&paired.device_id, proof(&fresh, "sub-1"))
+            .await
+            .unwrap();
+        assert_eq!(verified.device_id, paired.device_id);
+        assert!(d.authenticate(&paired.token).is_none());
+        assert_eq!(
+            d.authenticate(&verified.token),
+            Some(verified.device_id.clone())
+        );
+        assert!(d.check(&verified.device_id, Need::Read, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn personal_pairing_ignores_config_and_preserves_legacy_wire() {
+        let d = team().await;
+        d.apply_admin_direct(AdminChange::SetTeamMode {
+            mode: "personal".into(),
+        })
+        .unwrap();
+        let Response::Pairing { code, .. } = d.create_pairing(None).unwrap() else {
+            panic!("legacy code expected")
+        };
+        assert_eq!(
+            d.pairing_challenge(&code).unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+        let paired = d.pair_phone(request(&code, None)).await.unwrap();
+        assert!(d.check(&paired.device_id, Need::Read, None).is_ok());
+        assert!(d.person_for_device(&paired.device_id).is_none());
+        assert_eq!(
+            d.list_admin(&paired.device_id).unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn microsoft_initial_email_binding_requires_an_explicit_trusted_tenant() {
+        let mut config = SignInConfig::default();
+        let identity = Identity {
+            provider: Provider::Microsoft,
+            subject: "tenant:subject".into(),
+            email: Some("ada@example.org".into()),
+            email_verified: false,
+            org: Some("tenant".into()),
+            name: None,
+        };
+        assert!(!email_can_bind(&identity, &config));
+        config.microsoft_trusted_tenants.push("tenant".into());
+        assert!(email_can_bind(&identity, &config));
+    }
+}

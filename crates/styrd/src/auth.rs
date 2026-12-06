@@ -27,8 +27,22 @@ pub struct Auth {
 
 #[derive(Default)]
 struct PairState {
-    codes: HashMap<String, (TimestampMs, Option<String>)>,
+    codes: HashMap<String, PairCode>,
+    reauth: HashMap<String, ReauthCode>,
     failures: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct PairCode {
+    pub expires_ms: i64,
+    pub person: Option<String>,
+    pub nonce: Option<String>,
+}
+
+pub(crate) struct ReauthCode {
+    pub nonce: String,
+    pub expires_ms: i64,
+    pub generation: i64,
 }
 
 /// Uppercase, drop spaces and dashes (people retype codes).
@@ -45,6 +59,10 @@ impl Auth {
     }
 
     pub fn new_code_for_person(&self, person_id: Option<String>) -> (String, TimestampMs) {
+        self.issue_pairing(person_id, false)
+    }
+
+    pub(crate) fn issue_pairing(&self, person: Option<String>, sign_in: bool) -> (String, i64) {
         let bytes: [u8; CODE_LEN] = rand::random();
         let code: String = bytes
             .iter()
@@ -52,8 +70,15 @@ impl Auth {
             .collect();
         let expires = now_ms() + CODE_TTL_MS;
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.codes.retain(|_, (exp, _)| *exp > now_ms());
-        st.codes.insert(code.clone(), (expires, person_id));
+        st.codes.retain(|_, entry| entry.expires_ms > now_ms());
+        st.codes.insert(
+            code.clone(),
+            PairCode {
+                expires_ms: expires,
+                person,
+                nonce: sign_in.then(new_secret),
+            },
+        );
         (code, expires)
     }
 
@@ -64,10 +89,15 @@ impl Auth {
 
     /// Consume a code, returning `Some(person_id)` on success or `None` if invalid/expired.
     pub fn redeem_with_person(&self, code: &str) -> Option<Option<String>> {
+        let entry = self.pairing(code, true)?;
+        entry.nonce.is_none().then_some(entry.person)
+    }
+
+    pub(crate) fn pairing(&self, code: &str, consume: bool) -> Option<PairCode> {
         let code = normalize_code(code);
         let now = now_ms();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.codes.retain(|_, (exp, _)| *exp > now);
+        st.codes.retain(|_, entry| entry.expires_ms > now);
         // Compare against every live code in constant time per comparison.
         let hit = st
             .codes
@@ -76,9 +106,12 @@ impl Auth {
             .cloned();
         match hit {
             Some(k) => {
-                let (_, person_id) = st.codes.remove(&k)?;
-                st.failures = 0;
-                Some(person_id)
+                if consume {
+                    st.failures = 0;
+                    st.codes.remove(&k)
+                } else {
+                    st.codes.get(&k).cloned()
+                }
             }
             None => {
                 st.failures += 1;
@@ -90,6 +123,32 @@ impl Auth {
                 None
             }
         }
+    }
+
+    pub(crate) fn issue_reauth(&self, device: &str, generation: i64) -> (String, i64) {
+        let nonce = new_secret();
+        let now = now_ms();
+        let expires_ms = now + CODE_TTL_MS;
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.reauth.retain(|_, entry| entry.expires_ms > now);
+        st.reauth.insert(
+            device.to_owned(),
+            ReauthCode {
+                nonce: nonce.clone(),
+                expires_ms,
+                generation,
+            },
+        );
+        (nonce, expires_ms)
+    }
+
+    pub(crate) fn redeem_reauth(&self, device: &str) -> Option<ReauthCode> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reauth
+            .remove(device)
+            .filter(|entry| entry.expires_ms > now_ms())
     }
 }
 

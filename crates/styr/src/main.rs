@@ -378,11 +378,19 @@ enum PeopleCmd {
         name: String,
         #[arg(long, default_value = "member")]
         role: String,
+        #[arg(long)]
+        email: Option<String>,
     },
     /// Change a person's role (`viewer`, `member`, `approver`, `owner`).
     Role { person: String, role: String },
     /// Remove a person and unlink their devices.
     Remove { person: String },
+    /// Prebind an identity whose verified subject is already known.
+    Identity {
+        person: String,
+        provider: String,
+        subject: String,
+    },
     /// Link a paired device (id prefix/suffix from `styr devices`) to a person.
     Link { device: String, person: String },
 }
@@ -481,6 +489,21 @@ enum TeamCmd {
     On,
     /// Turn team mode off (personal mode).
     Off,
+    /// Show the daemon's identity provider configuration.
+    Config,
+    /// Configure an identity provider for team pairing.
+    Signin {
+        #[arg(value_parser = ["google", "microsoft"])]
+        provider: String,
+        #[arg(long, required_unless_present = "disable", conflicts_with = "disable")]
+        client_id: Option<String>,
+        #[arg(long)]
+        disable: bool,
+        #[arg(long, value_name = "BOOL")]
+        allow_personal: Option<bool>,
+        #[arg(long = "trusted-tenant")]
+        trusted_tenants: Vec<String>,
+    },
 }
 
 fn client() -> Client {
@@ -1028,13 +1051,22 @@ fn main() -> Result<()> {
                 } else {
                     p.devices.join(", ")
                 };
-                println!("{short:<10} {:<20} {:<10} {devs}", p.name, p.role);
+                let email = p
+                    .email
+                    .as_deref()
+                    .map(|email| format!("  {email}"))
+                    .unwrap_or_default();
+                println!("{short:<10} {:<20} {:<10} {devs}{email}", p.name, p.role);
             }
         }
         Cmd::People {
-            action: Some(PeopleCmd::Add { name, role }),
+            action: Some(PeopleCmd::Add { name, role, email }),
         } => {
-            let Response::PersonAdded { person } = call(Request::AddPerson { name, role })? else {
+            let request = match email {
+                Some(email) => Request::AddPersonWithEmail { name, role, email },
+                None => Request::AddPerson { name, role },
+            };
+            let Response::PersonAdded { person } = call(request)? else {
                 bail!("unexpected response");
             };
             println!("added {} ({}) as {}", person.name, person.id, person.role);
@@ -1057,6 +1089,21 @@ fn main() -> Result<()> {
             println!("removed {person}");
         }
         Cmd::People {
+            action:
+                Some(PeopleCmd::Identity {
+                    person,
+                    provider,
+                    subject,
+                }),
+        } => {
+            call(Request::SetPersonIdentity {
+                person,
+                provider,
+                subject,
+            })?;
+            println!("identity linked");
+        }
+        Cmd::People {
             action: Some(PeopleCmd::Link { device, person }),
         } => {
             call(Request::LinkDevice {
@@ -1064,6 +1111,35 @@ fn main() -> Result<()> {
                 person: person.clone(),
             })?;
             println!("linked device {device} to {person}");
+        }
+        Cmd::Team {
+            action: Some(TeamCmd::Config),
+        } => {
+            let Response::SignInConfig { config } = call(Request::GetSignInConfig)? else {
+                bail!("unexpected response");
+            };
+            println!("{}", serde_json::to_string_pretty(&config)?);
+        }
+        Cmd::Team {
+            action:
+                Some(TeamCmd::Signin {
+                    provider,
+                    client_id,
+                    disable: _,
+                    allow_personal,
+                    trusted_tenants,
+                }),
+        } => {
+            let Response::SignInConfig { config } = call(Request::SetSignInProvider {
+                provider,
+                client_id,
+                allow_personal,
+                trusted_tenants,
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            println!("{}", serde_json::to_string_pretty(&config)?);
         }
         Cmd::Team { action: None } => {
             let Response::TeamMode { mode } = call(Request::GetTeamMode)? else {
@@ -1203,25 +1279,35 @@ fn pair_for(url_override: Option<String>, json: bool, person: Option<String>) ->
         Some(person) => Request::CreatePairingFor { person },
         None => Request::CreatePairing,
     };
-    let Response::Pairing {
-        code,
-        expires_ms,
-        urls,
-        host,
-    } = call(req)?
-    else {
-        bail!("unexpected response");
+    let (code, expires_ms, urls, host, signin) = match call(req)? {
+        Response::Pairing {
+            code,
+            expires_ms,
+            urls,
+            host,
+        } => (code, expires_ms, urls, host, false),
+        Response::PairingSignIn {
+            code,
+            expires_ms,
+            urls,
+            host,
+        } => (code, expires_ms, urls, host, true),
+        _ => bail!("unexpected response"),
     };
     let url = match url_override.or_else(|| urls.first().cloned()) {
         Some(u) => u,
         None => bail!("styrd has no phone API listener (is the port in use? see the daemon log)"),
     };
-    let link = styr_core::phone::pair_link(&url, &code, &host);
+    let mut link = styr_core::phone::pair_link(&url, &code, &host);
+    if signin {
+        link.push_str("&signin=1");
+    }
     if json {
-        println!(
-            "{}",
-            serde_json::json!({"link": link, "url": url, "code": code, "host": host, "expires_ms": expires_ms})
-        );
+        let mut output = serde_json::json!({"link": link, "url": url, "code": code, "host": host, "expires_ms": expires_ms});
+        if signin {
+            output["signin"] = true.into();
+        }
+        println!("{output}");
         return Ok(());
     }
     let qr = qrcode::QrCode::new(link.as_bytes())
@@ -1233,6 +1319,9 @@ fn pair_for(url_override: Option<String>, json: bool, person: Option<String>) ->
         .quiet_zone(true)
         .build();
     print!("{}", format_pair_output(&host, &url, &code, &link, &art));
+    if signin {
+        println!("Sign in on the phone with an approved team identity.");
+    }
     Ok(())
 }
 

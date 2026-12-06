@@ -12,6 +12,7 @@ pub mod paths;
 pub mod phone;
 pub mod status;
 pub mod tailscale;
+pub mod team;
 pub mod voice;
 
 pub use command::Command;

@@ -61,10 +61,14 @@ pub(crate) enum PhoneDisconnect {
     All,
 }
 
+#[path = "team.rs"]
+pub(crate) mod team;
+
 pub struct Daemon {
     inner: Mutex<Inner>,
     bus: broadcast::Sender<BusMsg>,
     pub auth: crate::auth::Auth,
+    pub(crate) jwks: std::sync::LazyLock<crate::idp::JwksCache>,
     pub auth_throttle: crate::api::AuthThrottle,
     api_urls: Mutex<Vec<String>>,
     /// Local-network fallback: `wss://` URLs and the certificate's SHA-256.
@@ -217,6 +221,7 @@ impl Daemon {
             inner: Mutex::new(inner),
             bus,
             auth: crate::auth::Auth::default(),
+            jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
             auth_throttle: Default::default(),
             phone_disconnect: broadcast::channel(16).0,
             api_urls: Mutex::new(Vec::new()),
@@ -1919,38 +1924,6 @@ impl Daemon {
         h.strip_suffix(".local").unwrap_or(&h).to_owned()
     }
 
-    /// Redeem a pairing code for a new device token. `Ok(None)`: bad or used code.
-    pub fn pair(
-        &self,
-        code: &str,
-        device_name: &str,
-    ) -> Result<Option<styr_core::phone::PairResponse>> {
-        let Some(person_id) = self.auth.redeem_with_person(code) else {
-            return Ok(None);
-        };
-        let id = SessionId::generate().0; // a ULID
-        let secret = crate::auth::new_secret();
-        let name: String = device_name.trim().chars().take(64).collect();
-        let name = if name.is_empty() {
-            "iPhone".to_owned()
-        } else {
-            name
-        };
-        self.lock().store.insert_paired_device(
-            &id,
-            &name,
-            &crate::auth::hash_secret(&secret),
-            now_ms(),
-            person_id.as_deref(),
-        )?;
-        tracing::info!(device = %id, %name, person = ?person_id, "paired a new device");
-        Ok(Some(styr_core::phone::PairResponse {
-            token: crate::auth::make_token(&id, &secret),
-            device_id: id,
-            host: Self::host_name(),
-        }))
-    }
-
     /// The device id for a valid, unrevoked bearer token.
     pub fn authenticate(&self, token: &str) -> Option<String> {
         let (id, secret) = crate::auth::parse_token(token)?;
@@ -2099,6 +2072,20 @@ impl Daemon {
             })?;
         if mode == policy::Mode::Personal {
             return Ok(person);
+        }
+
+        if g.store.reauth_required(device).map_err(|_| {
+            (
+                first.0,
+                first.1,
+                Denied::new("couldn't check device sign-in"),
+            )
+        })? {
+            return Err((
+                first.0,
+                first.1,
+                Denied::new("sign-in required; reauthenticate this device"),
+            ));
         }
 
         for (need, session) in checks {
@@ -2265,6 +2252,9 @@ impl Daemon {
         if mode == policy::Mode::Personal {
             return Ok(true);
         }
+        if g.store.reauth_required(device)? {
+            return Ok(false);
+        }
         let Some(person) = person else {
             return Ok(false);
         };
@@ -2326,14 +2316,6 @@ impl Daemon {
             .with_context(|| format!("unknown workspace '{query}'"))?;
         anyhow::ensure!(matches.next().is_none(), "ambiguous workspace '{query}'");
         Ok(workspace.id.clone())
-    }
-
-    fn workspace_changed(&self, detail: String) {
-        self.disconnect_all_phones();
-        self.audit(audit::AuditEntry::new(
-            audit::AuditKind::PeopleChange,
-            detail,
-        ));
     }
 
     fn resolve_person_id(store: &Store, query: &str) -> Result<policy::Person> {
@@ -2515,198 +2497,84 @@ impl Daemon {
                     exit: out.exit,
                 })
             }
-            Request::CreatePairing => {
-                let (code, expires_ms) = self.auth.new_code();
-                Ok(Response::Pairing {
-                    code,
-                    expires_ms,
-                    urls: self.api_urls(),
-                    host: Self::host_name(),
+            Request::CreatePairing => self.create_pairing(None),
+            Request::CreatePairingFor { person } => self.create_pairing(Some(&person)),
+            Request::ListPeople => self.list_ipc_people(),
+            Request::AddPerson { name, role } => {
+                self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
+                    name,
+                    role,
+                    email: None,
                 })
             }
-            Request::CreatePairingFor { person } => (|| -> Result<Response> {
-                let p = {
-                    let g = self.lock();
-                    Self::resolve_person_id(&g.store, &person)?
-                };
-                let (code, expires_ms) = self.auth.new_code_for_person(Some(p.id));
-                Ok(Response::Pairing {
-                    code,
-                    expires_ms,
-                    urls: self.api_urls(),
-                    host: Self::host_name(),
+            Request::AddPersonWithEmail { name, role, email } => {
+                self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
+                    name,
+                    role,
+                    email: Some(email),
                 })
-            })(),
-            Request::ListPeople => (|| -> Result<Response> {
-                let g = self.lock();
-                let people = g
-                    .store
-                    .people()?
-                    .into_iter()
-                    .map(|p| {
-                        let devices = g
-                            .store
-                            .devices_for_person(&p.id)?
-                            .into_iter()
-                            .map(|(id, name)| {
-                                let short: String = id.chars().take(8).collect();
-                                format!("{short} ({name})")
-                            })
-                            .collect();
-                        Ok(styr_core::ipc::PersonInfo {
-                            id: p.id,
-                            name: p.name,
-                            role: p.role.as_str().to_owned(),
-                            devices,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Response::People { people })
-            })(),
-            Request::AddPerson { name, role } => (|| -> Result<Response> {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    anyhow::bail!("person name cannot be empty");
-                }
-                let role: policy::Role = role.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-                let id = SessionId::generate().0;
-                let p = self.lock().store.add_person(&id, trimmed, role, now_ms())?;
-                self.disconnect_all_phones();
-                Ok(Response::PersonAdded {
-                    person: styr_core::ipc::PersonInfo {
-                        id: p.id,
-                        name: p.name,
-                        role: p.role.as_str().to_owned(),
-                        devices: Vec::new(),
-                    },
-                })
-            })(),
-            Request::SetPersonRole { person, role } => (|| -> Result<Response> {
-                let role: policy::Role = role.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-                let mut g = self.lock();
-                let p = Self::resolve_person_id(&g.store, &person)?;
-                g.store.set_person_role(&p.id, role)?;
-                self.disconnect_all_phones();
-                Ok(Response::Ok)
-            })(),
-            Request::RemovePerson { person } => (|| -> Result<Response> {
-                let mut g = self.lock();
-                let p = Self::resolve_person_id(&g.store, &person)?;
-                g.store.remove_person(&p.id)?;
-                self.disconnect_all_phones();
-                Ok(Response::Ok)
-            })(),
-            Request::LinkDevice { device, person } => (|| -> Result<Response> {
-                let mut g = self.lock();
-                let device_id = Self::resolve_device_id(&g.store, &device)?;
-                let p = Self::resolve_person_id(&g.store, &person)?;
-                g.store.link_device_to_person(&device_id, Some(&p.id))?;
-                self.disconnect_all_phones();
-                Ok(Response::Ok)
-            })(),
+            }
+            Request::SetPersonRole { person, role } => self
+                .apply_admin_direct(styr_core::team::AdminChange::SetPersonRole { person, role }),
+            Request::RemovePerson { person } => {
+                self.apply_admin_direct(styr_core::team::AdminChange::RemovePerson { person })
+            }
+            Request::LinkDevice { device, person } => {
+                self.apply_admin_direct(styr_core::team::AdminChange::LinkDevice { device, person })
+            }
             Request::GetTeamMode => Ok(Response::TeamMode {
                 mode: self.mode().as_str().to_owned(),
             }),
-            Request::SetTeamMode { mode } => (|| -> Result<Response> {
-                let mode: policy::Mode = mode.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-                let mut g = self.lock();
-                if mode == policy::Mode::Team && !g.store.has_owner()? {
-                    anyhow::bail!(
-                        "cannot turn team mode on without at least one owner (run `styr people add <name> --role owner` first)"
-                    );
-                }
-                g.store.set_team_mode(mode)?;
-                self.disconnect_all_phones();
-                Ok(Response::TeamMode {
-                    mode: mode.as_str().to_owned(),
-                })
-            })(),
+            Request::SetTeamMode { mode } => {
+                self.apply_admin_direct(styr_core::team::AdminChange::SetTeamMode { mode })
+            }
             Request::ListWorkspaces => self
                 .lock()
                 .store
                 .workspaces()
                 .map(|workspaces| Response::Workspaces { workspaces }),
-            Request::AddWorkspace { path, name } => (|| -> Result<Response> {
-                anyhow::ensure!(path.is_absolute(), "workspace path must be absolute");
-                let path = path
-                    .canonicalize()
-                    .with_context(|| format!("resolving workspace folder {}", path.display()))?;
-                anyhow::ensure!(path.is_dir(), "workspace path must be a folder");
-                let name = name.as_deref().map(str::trim).unwrap_or_else(|| {
-                    path.file_name()
-                        .and_then(|part| part.to_str())
-                        .unwrap_or("/")
-                });
-                anyhow::ensure!(!name.is_empty(), "workspace name cannot be empty");
-                let id = SessionId::generate().0;
-                self.lock()
-                    .store
-                    .add_workspace(&id, name, &path, now_ms())?;
-                self.workspace_changed(format!(
-                    "workspace {id} added ({name}: {})",
-                    path.display()
-                ));
-                Ok(Response::Ok)
-            })(),
-            Request::RemoveWorkspace { workspace } => (|| -> Result<Response> {
-                let g = self.lock();
-                let id = Self::resolve_workspace_id(&g.store, &workspace)?;
-                anyhow::ensure!(g.store.remove_workspace(&id)?, "workspace no longer exists");
-                drop(g);
-                self.workspace_changed(format!("workspace {id} removed"));
-                Ok(Response::Ok)
-            })(),
+            Request::AddWorkspace { path, name } => {
+                self.apply_admin_direct(styr_core::team::AdminChange::AddWorkspace { path, name })
+            }
+            Request::RemoveWorkspace { workspace } => {
+                self.apply_admin_direct(styr_core::team::AdminChange::RemoveWorkspace { workspace })
+            }
             Request::SetWorkspacePerson {
                 workspace,
                 person,
                 approver,
                 remove,
-            } => (|| -> Result<Response> {
-                let g = self.lock();
-                let id = Self::resolve_workspace_id(&g.store, &workspace)?;
-                let person = Self::resolve_person_id(&g.store, &person)?;
-                let changed = g
-                    .store
-                    .set_workspace_person(&id, &person.id, approver, remove)?;
-                drop(g);
-                if changed {
-                    let change = if remove {
-                        "removed"
-                    } else if approver {
-                        "set as approver"
-                    } else {
-                        "set as member"
-                    };
-                    self.workspace_changed(format!(
-                        "workspace {id}: person {} {change}",
-                        person.id
-                    ));
-                }
-                Ok(Response::Ok)
-            })(),
+            } => self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspacePerson {
+                workspace,
+                person,
+                approver,
+                remove,
+            }),
             Request::SetWorkspaceAllow {
                 workspace,
                 prefix,
                 remove,
-            } => (|| -> Result<Response> {
-                anyhow::ensure!(
-                    !prefix.chars().any(|ch| ch.is_control() && ch != '\t'),
-                    "allow-list prefix must be one line"
-                );
-                let prefix = policy::normalize_prefix(&prefix)
-                    .context("allow-list prefix must be nonempty with balanced quotes")?;
-                let g = self.lock();
-                let id = Self::resolve_workspace_id(&g.store, &workspace)?;
-                let changed = g.store.set_workspace_allow(&id, &prefix, remove)?;
-                drop(g);
-                if changed {
-                    let action = if remove { "removed" } else { "added" };
-                    self.workspace_changed(format!(
-                        "workspace {id}: allow-list prefix {action}: {prefix}"
-                    ));
-                }
-                Ok(Response::Ok)
-            })(),
+            } => self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspaceAllow {
+                workspace,
+                prefix,
+                remove,
+            }),
+            Request::GetSignInConfig => self
+                .lock()
+                .store
+                .signin_config()
+                .map(|config| Response::SignInConfig { config }),
+            Request::SetSignInProvider {
+                provider,
+                client_id,
+                allow_personal,
+                trusted_tenants,
+            } => self.configure_signin(&provider, client_id, allow_personal, trusted_tenants),
+            Request::SetPersonIdentity {
+                person,
+                provider,
+                subject,
+            } => self.set_person_identity(&person, &provider, &subject),
             Request::StartSession {
                 agent,
                 cwd,

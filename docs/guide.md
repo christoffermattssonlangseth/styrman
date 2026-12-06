@@ -156,6 +156,56 @@ styr team on                                # needs at least one owner
 - **Audit log.** Prompts, answers, approvals, commits, reverts, session starts and refusals, by person and session, kept 180 days: `styr audit`.
 - Phones are disconnected and checked again whenever people, roles, workspaces or the mode change. A phone not linked to anyone is refused.
 
+### Pairing with Google or Microsoft
+
+Pre-approve each person's email on the Mac. Use the same OAuth client ID that the phone uses for its ID token.
+
+```sh
+styr people add "Sam" --role member --email sam@example.org
+styr team signin google --client-id <google-client-id>
+styr team signin microsoft --client-id <microsoft-client-id> --trusted-tenant <entra-tenant-uuid>
+styr team config
+styr pair
+```
+
+With a provider configured in team mode, `styr pair` issues a sign-in QR link with `signin=1`. Its code is usable once, within five minutes. The first successful match binds the approved person to the provider and stable subject. Later sign-ins use that subject, including after an email rename. Google email enrollment requires a verified email. Microsoft initial email enrollment trusts only explicitly configured Entra tenants. Each Microsoft configuration command replaces that tenant list. Microsoft personal accounts are disabled by default. To enable them, configure Microsoft with `--allow-personal true` and prebind each identity on the Mac using `styr people identity <person> microsoft <tenant-id>:<object-id>` (the verifier uses the token subject if a personal token has no object ID). Use `--disable` to remove a provider's client ID. With neither client ID configured, team enrollment uses `styr pair --person <person>`. Personal-mode pairing keeps the original QR and request format.
+
+#### Phone sign-in API
+
+All requests and responses are JSON. The existing `POST /v1/pair` and its challenge are available on the same enrollment listener. The other routes take the paired device's `Authorization: Bearer <token>`.
+
+| Route | Request | Success |
+| --- | --- | --- |
+| `POST /v1/pair/challenge` | `{"code":"…"}` | `{"nonce":"…","expires_ms":123,"providers":[{"provider":"google","client_id":"…"},{"provider":"microsoft","client_id":"…","authority":"organizations"}]}` |
+| `POST /v1/pair` | `{"code":"…","device_name":"iPhone","provider":"google","id_token":"…"}` | `{"device_id":"…","token":"…","host":"…"}` |
+| `POST /v1/reauth/challenge` | Empty body | The same challenge shape, with the device's linked provider |
+| `POST /v1/reauth` | `{"provider":"google","id_token":"…"}` | The same device response with a **new token**. Replace the old bearer token and reconnect. |
+
+Use the returned nonce when starting the provider sign-in. Microsoft uses the listed `organizations` or `common` authority. Fetching the pairing challenge leaves the code available for its proof. A submitted proof consumes the code or reauthentication challenge, even when verification fails. Start with a new challenge after a failed proof. Codes or challenges that are expired, used, or invalid return `401`; missing or unacceptable sign-in, unknown people, and subject mismatches return `403` with `{"error":"…"}`. An identity-enrolled phone whose role changes or whose device is relinked must reauthenticate before ordinary team API access. A legacy manually linked phone can use reauthentication after its linked person has a bound identity.
+
+#### Phone people and administration API
+
+Team-mode routes require a linked, authorized bearer token. The Mac CLI continues to apply changes directly.
+
+- `GET /v1/people` returns `{"people":[{"id":"…","name":"Sam","role":"member","email":"sam@example.org","devices":[{"id":"…","name":"iPhone"}],"workspaces":[{"id":"…","name":"pictor","approver":false}]}]}`. Email is nullable.
+- `GET /v1/workspaces` returns `{"workspaces":[{"id":"…","name":"pictor","path":"/…","created_ms":123,"people":[{"id":"…","name":"Sam","role":"member","approver":false}],"allow":["pytest"]}]}`.
+- `POST /v1/admin/requests` accepts a change below and returns `202` with an admin request. `GET /v1/admin/requests` returns `{"requests":[…]}` for pending requests. Only owners can submit, list, and decide. An owner may explicitly approve their own request.
+- `POST /v1/admin/requests/{id}/decision` accepts `{"decision":"approve"}` or `{"decision":"deny"}` and returns the resolved admin request. Approval applies the stored change atomically. A conflict returns `409` and leaves it pending. An already decided or unknown ID returns `404`. Outside team mode, these routes return `404`.
+
+An admin request contains `id`, `change`, `status` (`pending`, `approved`, or `denied`), `requested_by`, `requested_device`, `created_ms`, and nullable `decided_by` and `decided_ms`. Owners receive a generic `ADMIN` push with the request ID in `request`. Fetch the request list to review the change. Submission and decision are audited.
+
+| Change `type` | Other fields |
+| --- | --- |
+| `add_person` | `name`, `role`, optional `email` |
+| `set_person_role` | `person`, `role` |
+| `remove_person` | `person` |
+| `link_device` | `device`, `person` |
+| `add_workspace` | absolute `path`, optional `name` |
+| `remove_workspace` | `workspace` |
+| `set_workspace_person` | `workspace`, `person`, boolean `approver`, boolean `remove` |
+| `set_workspace_allow` | `workspace`, `prefix`, boolean `remove` |
+| `set_team_mode` | `mode` (`team` or `personal`) |
+
 ## Usage monitoring
 
 Open **Usage** from the mobile session list to see the available quota windows, reset times, and activity estimates. Run a KarvMac build with local quota export on the same Mac as `styrd`, then sync Karv once. Styrman reads the export and sends the quota figures over its paired connection. Provider credentials stay with Karv.

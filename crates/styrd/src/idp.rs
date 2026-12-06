@@ -22,7 +22,7 @@ pub const MICROSOFT_JWKS_URL: &str = "https://login.microsoftonline.com/common/d
 /// Personal Microsoft account tenant ("consumers"). Rejected unless explicitly
 /// allowed in a future release.
 // TODO: allow personal Microsoft accounts when explicitly configured.
-const MICROSOFT_PERSONAL_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+pub(crate) const MICROSOFT_PERSONAL_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
 
 const LEEWAY_SECS: i64 = 120;
 const DEFAULT_JWKS_TTL: Duration = Duration::from_secs(3600);
@@ -89,6 +89,7 @@ pub struct Identity {
 pub struct Expect {
     pub client_ids: Vec<String>,
     pub nonce: String,
+    pub allow_microsoft_personal: bool,
     /// Current Unix timestamp in seconds.
     pub now: i64,
 }
@@ -279,14 +280,19 @@ pub fn verify(
         }
         Provider::Microsoft => {
             let tid = clean_lower(claims.tid).ok_or(IdpError::MissingClaim("tid"))?;
-            if tid == MICROSOFT_PERSONAL_TENANT {
+            if tid == MICROSOFT_PERSONAL_TENANT && !expect.allow_microsoft_personal {
                 return Err(IdpError::PersonalAccountNotAllowed);
             }
             let expected_iss = format!("https://login.microsoftonline.com/{tid}/v2.0");
             if iss != expected_iss {
                 return Err(IdpError::InvalidIssuer(iss.to_owned()));
             }
-            let oid = clean_opt(claims.oid).ok_or(IdpError::MissingClaim("oid"))?;
+            let oid = if tid == MICROSOFT_PERSONAL_TENANT {
+                clean_opt(claims.oid).or_else(|| clean_opt(claims.sub))
+            } else {
+                clean_opt(claims.oid)
+            }
+            .ok_or(IdpError::MissingClaim("oid"))?;
             let email =
                 clean_lower(claims.email).or_else(|| clean_lower(claims.preferred_username));
             Ok(Identity {
@@ -439,7 +445,7 @@ impl JwksCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::json;
@@ -532,10 +538,33 @@ gt9yXQKvNebq5bXux8U+g+42dQw78qlVSYmT03tnyD7h9a2fT4OkPrY8T4jFtmyH\n\
         encode(&h, claims, &key).unwrap()
     }
 
+    pub(crate) async fn seed_google(cache: &JwksCache) {
+        cache.entries.lock().await.insert(
+            Provider::Google,
+            CachedJwks {
+                jwks: jwks(&[("k1", KEY1_N)]),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+    }
+
+    pub(crate) fn google_token(audience: &str, nonce: &str, subject: &str, email: &str) -> String {
+        sign_rs256(
+            Some("k1"),
+            KEY1_PEM,
+            &json!({
+                "iss": "https://accounts.google.com", "aud": audience, "nonce": nonce,
+                "exp": styr_core::event::now_ms() / 1000 + 300, "sub": subject,
+                "email": email, "email_verified": true
+            }),
+        )
+    }
+
     fn expect() -> Expect {
         Expect {
             client_ids: vec!["client-ios-1".into()],
             nonce: "nonce-xyz".into(),
+            allow_microsoft_personal: false,
             now: NOW,
         }
     }

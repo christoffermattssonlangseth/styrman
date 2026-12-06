@@ -307,6 +307,23 @@ pub enum Request {
         prefix: String,
         remove: bool,
     },
+    AddPersonWithEmail {
+        name: String,
+        role: String,
+        email: String,
+    },
+    GetSignInConfig,
+    SetSignInProvider {
+        provider: String,
+        client_id: Option<String>,
+        allow_personal: Option<bool>,
+        trusted_tenants: Vec<String>,
+    },
+    SetPersonIdentity {
+        person: String,
+        provider: String,
+        subject: String,
+    },
 }
 
 fn default_limit() -> u32 {
@@ -472,6 +489,15 @@ pub enum Response {
     Workspaces {
         workspaces: Vec<WorkspaceInfo>,
     },
+    PairingSignIn {
+        code: String,
+        expires_ms: i64,
+        urls: Vec<String>,
+        host: String,
+    },
+    SignInConfig {
+        config: crate::team::SignInConfig,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,6 +523,8 @@ pub struct PersonInfo {
     pub id: String,
     pub name: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     #[serde(default)]
     pub devices: Vec<String>,
 }

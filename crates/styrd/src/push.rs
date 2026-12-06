@@ -521,7 +521,7 @@ pub fn notification_for(
 pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
     match category {
         None => true,
-        Some("PERMISSION" | "QUESTION" | "TURN_FAILED") => d.notify,
+        Some("PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN") => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
 }
@@ -552,12 +552,17 @@ impl Daemon {
             if !include_connected && self.is_device_live(&d.id) {
                 continue;
             }
-            if !wants(&d, n.category)
-                || !self.can_receive_notification(&d.id, n.session.as_ref(), n.request.as_deref().filter(|_| n.category == Some("PERMISSION"))).unwrap_or_else(|error| {
+            let can_receive = if n.category == Some("ADMIN") {
+                self.can_receive_admin(&d.id)
+            } else {
+                self.can_receive_notification(
+                    &d.id, n.session.as_ref(), n.request.as_deref().filter(|_| n.category == Some("PERMISSION")),
+                ).unwrap_or_else(|error| {
                     tracing::warn!(%error, device = %d.id, "could not resolve notification recipients");
                     false
                 })
-            {
+            };
+            if !wants(&d, n.category) || !can_receive {
                 continue;
             }
             let env = d.push_env.clone().unwrap_or_else(|| "sandbox".into());
