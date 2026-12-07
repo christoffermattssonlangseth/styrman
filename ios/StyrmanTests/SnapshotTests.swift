@@ -298,6 +298,67 @@ struct SnapshotTests {
         }
     }
 
+    @Test func renderNightRuns() async throws {
+        guard enabled else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        let machines = Machines.fixture()
+        let conn = machines.current
+        let nights = DaemonConnection.fixtureNights
+        let tonight = nights[0]
+        let verdict = nights[1]
+        let explore = nights[2]
+        // Fixed midpoint of tonight's 18:00..07:30 window (~01:15) for deterministic "Now" marker.
+        let fixedNow = Date(timeIntervalSince1970: TimeInterval((tonight.startAtMs ?? 0) + 27_000_000) / 1000)
+
+        try await capture("nights-list", size: Self.phoneSize) {
+            NightsView(fixture: nights)
+                .environment(machines)
+        }
+
+        try await capture("nights-tonight", size: Self.phoneSize) {
+            NavigationStack {
+                NightDetailView(
+                    id: tonight.id,
+                    title: tonight.title,
+                    fixture: tonight,
+                    fixtureNow: fixedNow,
+                    initialTab: .tonight
+                )
+                .environment(machines)
+                .environment(conn)
+            }
+        }
+
+        try await capture("nights-verdict", size: Self.phoneSize) {
+            NavigationStack {
+                NightDetailView(
+                    id: verdict.id,
+                    title: verdict.title,
+                    fixture: verdict,
+                    fixtureNow: fixedNow,
+                    initialTab: .verdict
+                )
+                .environment(machines)
+                .environment(conn)
+            }
+        }
+
+        try await capture("nights-notebook", size: Self.phoneSize) {
+            NavigationStack {
+                NightDetailView(
+                    id: explore.id,
+                    title: explore.title,
+                    fixture: explore,
+                    fixtureNow: fixedNow,
+                    initialTab: .notebook
+                )
+                .environment(machines)
+                .environment(conn)
+            }
+        }
+    }
+
     private struct SnapshotContainer<Content: View>: View {
         let size: CGSize
         let scheme: ColorScheme
