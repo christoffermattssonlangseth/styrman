@@ -230,6 +230,40 @@ pub enum ClientMsg {
         cols: u16,
         rows: u16,
     },
+    /// Your own terminal: open a login shell on this machine (not an agent session;
+    /// never shared, never in the session list). In `session`'s folder, else in
+    /// `cwd`, else in the home folder. Answered with `ShellOpened`, then `ShellFrame`s.
+    /// Owner only (team mode: approvers too when the owner allows it).
+    OpenShell {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default)]
+        cols: u16,
+        #[serde(default)]
+        rows: u16,
+    },
+    /// Your open terminals on this machine (`Shells`).
+    ListShells,
+    /// Show this terminal again (after a reconnect): a whole `ShellFrame` follows.
+    AttachShell {
+        shell: String,
+    },
+    /// Base64-encoded keystrokes for a terminal. Never logged.
+    ShellInput {
+        shell: String,
+        data: String,
+    },
+    ShellResize {
+        shell: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Close the terminal (hangs up its shell and what runs in it).
+    CloseShell {
+        shell: String,
+    },
     /// Reopen the same conversation in a fresh terminal wrapper.
     ReopenSession {
         session: SessionId,
@@ -390,6 +424,9 @@ pub enum ServerMsg {
         lan_cert: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resume_supported: bool,
+        /// This device may open its own terminal here (`OpenShell`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shell_supported: bool,
     },
     Sessions {
         sessions: Vec<SessionSummary>,
@@ -485,6 +522,27 @@ pub enum ServerMsg {
         full: bool,
         cols: u16,
         rows: u16,
+    },
+    /// A terminal opened with `OpenShell`.
+    ShellOpened {
+        shell: ShellInfo,
+    },
+    Shells {
+        shells: Vec<ShellInfo>,
+    },
+    /// Base64-encoded ANSI: the whole screen (`full`) or what changed. Never stored.
+    ShellFrame {
+        shell: String,
+        data: String,
+        full: bool,
+        cols: u16,
+        rows: u16,
+    },
+    /// The shell exited, or was closed (`code`: its exit status, if it had one).
+    ShellClosed {
+        shell: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
     },
     /// The reply the agent is writing right now, as its terminal shows it (only to
     /// phones viewing the session; never stored). `None`: no reply in progress.
@@ -603,6 +661,17 @@ fn pct(s: &str) -> String {
         }
     }
     out
+}
+
+/// A terminal of your own on this machine (`ClientMsg::OpenShell`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellInfo {
+    pub id: String,
+    /// The folder it started in.
+    pub cwd: String,
+    /// The shell's name (`zsh`, `bash`).
+    pub name: String,
+    pub opened_ms: i64,
 }
 
 #[cfg(test)]

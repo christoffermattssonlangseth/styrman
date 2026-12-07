@@ -1155,6 +1155,8 @@ struct Connection {
     subs: HashMap<SessionId, u64>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashSet<SessionId>,
+    /// Terminals of your own shown on this connection (their frames come here).
+    shells: HashSet<String>,
     /// Slow jobs (git, usage, models) run off the loop and send their replies here,
     /// so events and heartbeats keep flowing meanwhile.
     jobs: mpsc::UnboundedSender<Vec<ServerMsg>>,
@@ -1186,6 +1188,16 @@ async fn send(tx: &mut Tx, msg: &ServerMsg) -> anyhow::Result<()> {
 }
 
 impl Connection {
+    /// Whose terminals this phone sees: its person's in team mode, else yours ("",
+    /// the same on all your devices).
+    fn shell_owner(&self, actor: Option<&Person>) -> String {
+        if self.daemon.team_mode_on() {
+            actor.map_or_else(String::new, |p| p.id.clone())
+        } else {
+            String::new()
+        }
+    }
+
     fn new(st: AppState, device: String) -> Self {
         let (jobs, done) = mpsc::unbounded_channel();
         Self {
@@ -1194,6 +1206,7 @@ impl Connection {
             device,
             subs: HashMap::new(),
             known: HashSet::new(),
+            shells: HashSet::new(),
             jobs,
             done: Some(done),
         }
@@ -1281,6 +1294,7 @@ impl Connection {
                 lan_urls,
                 lan_cert,
                 resume_supported: true,
+                shell_supported: self.daemon.check(&self.device, Need::Shell, None).is_ok(),
             },
         )
         .await?;
@@ -1328,6 +1342,16 @@ impl Connection {
                             send(tx, &ServerMsg::TerminalFrame { session, data, full, cols, rows }).await?;
                         }
                     }
+                    Ok(BusMsg::ShellFrame(shell, data, full, cols, rows)) => {
+                        if self.shells.contains(&shell) {
+                            send(tx, &ServerMsg::ShellFrame { shell, data, full, cols, rows }).await?;
+                        }
+                    }
+                    Ok(BusMsg::ShellClosed(shell, code)) => {
+                        if self.shells.remove(&shell) {
+                            send(tx, &ServerMsg::ShellClosed { shell, code }).await?;
+                        }
+                    }
                     Ok(BusMsg::Preview(session, text, status)) => {
                         if self.subs.contains_key(&session) {
                             send(tx, &ServerMsg::Preview { session, text, status }).await?;
@@ -1338,6 +1362,10 @@ impl Connection {
                         self.send_sessions(tx).await?;
                         send(tx, &self.daemon.tasks_message()?).await?;
                         send(tx, &self.daemon.ideas_message()?).await?;
+                        for shell in &self.shells {
+                            // Lost frames: start again from a whole screen.
+                            let _ = self.daemon.shells.reattach(shell);
+                        }
                         let subs: Vec<_> = self.subs.keys().cloned().collect();
                         for s in subs {
                             self.backfill(tx, &s).await?;
@@ -1978,6 +2006,84 @@ impl Connection {
             ClientMsg::TerminalInput { session, data } => {
                 action_reply(tx, self.daemon.terminal_input(&session, data)).await
             }
+            ClientMsg::OpenShell {
+                session,
+                cwd,
+                cols,
+                rows,
+            } => {
+                let owner = &self.shell_owner(actor);
+                match self
+                    .daemon
+                    .open_shell(owner, session.as_ref(), cwd.as_deref(), cols, rows)
+                {
+                    Ok(shell) => {
+                        audit_as(
+                            &self.daemon,
+                            &self.device,
+                            actor,
+                            AuditEntry::new(
+                                AuditKind::Terminal,
+                                format!("opened a terminal ({}) in {}", shell.name, shell.cwd),
+                            ),
+                        );
+                        tracing::info!(device = %self.device, shell = %shell.id, cwd = %shell.cwd, "terminal opened");
+                        self.shells.insert(shell.id.clone());
+                        send(tx, &ServerMsg::ShellOpened { shell }).await
+                    }
+                    Err(e) => action_reply(tx, Err(e)).await,
+                }
+            }
+            ClientMsg::ListShells => {
+                let shells = self.daemon.shells.list(&self.shell_owner(actor));
+                send(tx, &ServerMsg::Shells { shells }).await
+            }
+            ClientMsg::AttachShell { shell } => {
+                match self.daemon.shells.attach(&shell, &self.shell_owner(actor)) {
+                    Ok(_) => {
+                        self.shells.insert(shell);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        // Gone meanwhile (exited, or styrd restarted): say so.
+                        send(tx, &ServerMsg::ShellClosed { shell, code: None }).await?;
+                        action_reply(tx, Err(e)).await
+                    }
+                }
+            }
+            ClientMsg::ShellInput { shell, data } => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let owner = self.shell_owner(actor);
+                let result = STANDARD
+                    .decode(&data)
+                    .map_err(|_| anyhow::anyhow!("invalid base64 terminal input"))
+                    .and_then(|bytes| self.daemon.shells.input(&shell, &owner, &bytes));
+                action_reply(tx, result).await
+            }
+            ClientMsg::ShellResize { shell, cols, rows } => {
+                let result =
+                    self.daemon
+                        .shells
+                        .resize(&shell, &self.shell_owner(actor), cols, rows);
+                action_reply(tx, result).await
+            }
+            ClientMsg::CloseShell { shell } => {
+                match self.daemon.shells.close(&shell, &self.shell_owner(actor)) {
+                    Ok(info) => {
+                        audit_as(
+                            &self.daemon,
+                            &self.device,
+                            actor,
+                            AuditEntry::new(
+                                AuditKind::Terminal,
+                                format!("closed the terminal in {}", info.cwd),
+                            ),
+                        );
+                        Ok(())
+                    }
+                    Err(e) => action_reply(tx, Err(e)).await,
+                }
+            }
             ClientMsg::TerminalResize {
                 session,
                 cols,
@@ -2099,6 +2205,8 @@ fn changes_msg(session: SessionId, c: crate::changes::Changes) -> ServerMsg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Need<'a> {
     Read,
+    /// A terminal of your own: the strongest permission (see `Daemon::check_phone_targets`).
+    Shell,
     Start,
     TaskEdit,
     Prompt,
@@ -2132,6 +2240,12 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::GetModels { session }
         | ClientMsg::WatchScreen { session } => (Need::Read, Some(session), ""),
         ClientMsg::StartSession { cwd, .. } => (Need::Start, None, cwd),
+        ClientMsg::OpenShell { .. }
+        | ClientMsg::ListShells
+        | ClientMsg::AttachShell { .. }
+        | ClientMsg::ShellInput { .. }
+        | ClientMsg::ShellResize { .. }
+        | ClientMsg::CloseShell { .. } => (Need::Shell, None, ""),
         ClientMsg::CreateFolder { parent, .. } => (Need::Start, None, parent),
         ClientMsg::AddTask { folder, .. } => (Need::Start, None, folder),
         ClientMsg::UpdateTask { .. }

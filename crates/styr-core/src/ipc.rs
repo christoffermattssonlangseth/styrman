@@ -317,6 +317,11 @@ pub enum Request {
     SetTeamMode {
         mode: String,
     },
+    /// May team approvers open terminals of their own? `None` only asks.
+    /// Answered with `TeamShell`. (Owners always may; others never.)
+    TeamShell {
+        allow: Option<bool>,
+    },
     ListWorkspaces,
     AddWorkspace {
         path: std::path::PathBuf,
@@ -545,6 +550,9 @@ pub enum Response {
     },
     TeamMode {
         mode: String,
+    },
+    TeamShell {
+        allow: bool,
     },
     Workspaces {
         workspaces: Vec<WorkspaceInfo>,

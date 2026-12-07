@@ -16,6 +16,8 @@ pub enum AuditKind {
     PeopleChange,
     ModeChange,
     Denied,
+    /// A terminal of your own was opened or closed (never what was typed in it).
+    Terminal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
