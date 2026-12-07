@@ -156,6 +156,21 @@ styr resume checkpoint.json --path /path/to/repo --agent codex
 
 Omit `--out` to write `checkpoint-<id>.json` in the current directory. Omit `--agent` to use the source's agent.
 
+## Your own terminal
+
+Sometimes you need a shell, not an agent: to look at a log, restart a dev server, or run `git pull`. Open one from the app:
+
+- **In a session's folder:** the session's ⋯ menu › **Open terminal here**.
+- **On a machine:** **Terminal** in the iPhone's ⋯ menu, or in the Mac app's sidebar. It lists your machines, a **New terminal** (in your home folder) on each, and the terminals still open there.
+
+It's a login shell (your `$SHELL`, with your profile) in a full terminal that follows the app's light or dark look. Under it is a row of keys the phone's keyboard lacks: esc, tab, ctrl (held for the next key), the arrows, `|`, `~` and `/`, and paste. **Copy** in the toolbar copies the selection, or the whole screen when nothing is selected. On the Mac the keyboard works as in any terminal.
+
+**Done** leaves the shell running. Open it again from **Terminal** later, on this device or another of yours. **Close terminal** hangs up the shell and everything running in it. A terminal also closes when its shell exits, when styrd restarts, or after 12 hours with nobody typing in it or looking at it. Up to 8 can be open on a machine at once.
+
+It isn't an agent session. It isn't shared with peers or other people, and it doesn't appear in the session list. It keeps no history. Because a shell can do anything you can, only the machine's owner may open one. In team mode, approvers may too once the owner allows it (`styr team terminals allow`; `deny` takes it back). Members and viewers never may, and nobody sees anyone else's terminals. The audit log (`styr audit`) records that a terminal was opened (where) and closed, never what was typed in it.
+
+It works the same on a Linux server ([Server mode](#server-mode-linux)), where it's the quickest way to get a shell on the server from your phone.
+
 ## Server mode (Linux)
 
 Run `styrd` on a Linux server or VPS and your agents keep working when the laptop is closed. The app treats the server as one more machine: pair it like a second Mac, and its sessions show up in the list with the server's machine tag.
@@ -193,7 +208,7 @@ Where things are on Linux:
 
 Working on the server: ssh in, start the agent inside tmux so it survives the ssh connection (`tmux new -s work`, then `claude` and `/styr`), and detach. Sessions started from the phone open in their own tmux session (`tmux ls`, `tmux attach -t styr-…`).
 
-What works the same as on a Mac: sessions, messages, approvals and questions, peers (`styr ask`), the pipeline, results, night runs, checkpoints, team mode, and push notifications (styrd sends them through your APNs key or the relay, as on a Mac).
+What works the same as on a Mac: sessions, messages, approvals and questions, your own terminal, peers (`styr ask`), the pipeline, results, night runs, checkpoints, team mode, and push notifications (styrd sends them through your APNs key or the relay, as on a Mac).
 
 Not on Linux yet:
 
