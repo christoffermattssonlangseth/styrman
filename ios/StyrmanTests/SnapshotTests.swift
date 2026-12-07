@@ -192,6 +192,160 @@ struct SnapshotTests {
         }
     }
 
+    @Test func renderCrewAndFleet() async throws {
+        guard enabled else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        func makeSession(
+            id: String,
+            agent: String,
+            cwd: String,
+            name: String,
+            status: String,
+            helperOf: String? = nil,
+            askedBy: String? = nil,
+            activity: String? = nil,
+            createdMs: Int64,
+            updatedMs: Int64
+        ) -> SessionSummary {
+            var obj: [String: Any] = [
+                "id": id,
+                "agent": agent,
+                "native_id": "native-\(id)",
+                "cwd": cwd,
+                "shared": true,
+                "status": status,
+                "name": name,
+                "created_ms": createdMs,
+                "updated_ms": updatedMs,
+                "last_seq": 4,
+                "accepts_prompts": status != "done",
+            ]
+            if let helperOf { obj["helper_of"] = helperOf }
+            if let askedBy { obj["asked_by"] = askedBy }
+            if let activity { obj["activity"] = activity }
+            let data = try! JSONSerialization.data(withJSONObject: obj)
+            return try! JSONDecoder().decode(SessionSummary.self, from: data)
+        }
+
+        let nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        let lead = makeSession(
+            id: "crew-lead",
+            agent: "claude",
+            cwd: "/Users/me/work/harbor",
+            name: "Retry queue",
+            status: "working",
+            askedBy: "crew-asker",
+            activity: "Integrating helper patches",
+            createdMs: nowMs - 1_800_000,
+            updatedMs: nowMs - 20_000
+        )
+        let helperWorking = makeSession(
+            id: "crew-h1",
+            agent: "codex",
+            cwd: "/Users/me/work/harbor",
+            name: "Jitter tests",
+            status: "working",
+            helperOf: "crew-lead",
+            activity: "Running cargo test",
+            createdMs: nowMs - 1_200_000,
+            updatedMs: nowMs - 5_000
+        )
+        let helperWaiting = makeSession(
+            id: "crew-h2",
+            agent: "antigravity",
+            cwd: "/Users/me/work/harbor",
+            name: "Metrics",
+            status: "needs_approval",
+            helperOf: "crew-lead",
+            activity: "Waiting for approval",
+            createdMs: nowMs - 1_100_000,
+            updatedMs: nowMs - 10_000
+        )
+        let asker = makeSession(
+            id: "crew-asker",
+            agent: "claude",
+            cwd: "/Users/me/work/beacon",
+            name: "Relay",
+            status: "waiting",
+            activity: "Waiting on harbor",
+            createdMs: nowMs - 2_400_000,
+            updatedMs: nowMs - 60_000
+        )
+
+        let crewGraph = CrewGraph(
+            lead: CrewMember(session: lead, role: .lead, isCurrent: true, traffic: .none),
+            helpers: [
+                CrewMember(session: helperWorking, role: .helper, isCurrent: false, traffic: .outbound),
+                CrewMember(session: helperWaiting, role: .helper, isCurrent: false, traffic: .inbound),
+            ],
+            askedBy: CrewMember(session: asker, role: .askedBy, isCurrent: false, traffic: .none)
+        )
+
+        // 1. Crew strip at top of a session (2 helpers: one working, one waiting + askedBy dashed line)
+        let machines = Machines.fixture()
+        let conn = machines.current
+        try await capture("crew-strip", size: Self.phoneSize) {
+            NavigationStack {
+                VStack(spacing: 0) {
+                    CrewStripView(graph: crewGraph, fixturePhase: 0.42)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                            Text("I asked Codex to verify the backoff jitter bounds and agy to audit the Prometheus metrics exporter.")
+                                .font(.body)
+                                .foregroundStyle(Theme.textPrimary)
+                                .padding(Theme.Spacing.md)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .styrmanCard()
+                        }
+                        .padding(Theme.Spacing.lg)
+                    }
+                    .background(Theme.canvas)
+                }
+                .navigationTitle("Retry queue")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .environment(machines)
+            .environment(conn)
+        }
+
+        // 2. Fleet view across two Macs (waiting-for-you first, working, finished settled & faded)
+        let studioFleet = FleetModel.build(connections: [conn])
+        let laptopConn = DaemonConnection.fixture(host: "macbook", deviceId: "fixture-macbook", empty: true)
+        let laptopLead = makeSession(
+            id: "laptop-lead",
+            agent: "codex",
+            cwd: "/Users/me/work/pictor",
+            name: "Spot deck",
+            status: "working",
+            activity: "Exporting 40 crops",
+            createdMs: nowMs - 600_000,
+            updatedMs: nowMs - 15_000
+        )
+        let laptopHelper = makeSession(
+            id: "laptop-h1",
+            agent: "antigravity",
+            cwd: "/Users/me/work/pictor",
+            name: "QC check",
+            status: "working",
+            helperOf: "laptop-lead",
+            activity: "Checking contrast",
+            createdMs: nowMs - 500_000,
+            updatedMs: nowMs - 8_000
+        )
+        laptopConn.applyFixture(state: .connected, sessions: [laptopLead, laptopHelper], sessionsLoaded: true)
+        let combinedFleet = studioFleet + FleetModel.build(connections: [laptopConn])
+
+        try await capture("fleet", size: Self.macSize) {
+            FleetView(
+                onOpenSession: { _ in },
+                fixtureMachines: combinedFleet,
+                fixturePhase: 0.38
+            )
+            .environment(machines)
+        }
+    }
+
     @Test func renderAllScreens() async throws {
         guard enabled else { return }
 
