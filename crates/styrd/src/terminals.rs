@@ -909,6 +909,15 @@ impl Daemon {
         launch: &str,
         prompt: Option<TerminalPrompt>,
     ) -> anyhow::Result<bool> {
+        // A Codex dialog the wrapper couldn't read (an older `styr` misses the options
+        // when the list scrolls): read the screen it sent once more here, so the phone
+        // gets Allow and Deny rather than "open the terminal".
+        let prompt = prompt.map(|p| {
+            if !p.options.is_empty() || !self.runs_codex(launch) {
+                return p;
+            }
+            styr_core::codex_menu::detect_codex_prompt(&p.detail).unwrap_or(p)
+        });
         let previous = self.terminals.lock().on_screen.get(launch).cloned();
         if prompt.is_some()
             && let Some(e) = self.terminals.lock().on_screen.get_mut(launch)
@@ -1052,6 +1061,15 @@ impl Daemon {
             (None, None) => {}
         }
         Ok(false)
+    }
+
+    fn runs_codex(&self, launch: &str) -> bool {
+        self.terminals.sessions_of(launch).iter().any(|s| {
+            self.summary(s)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.agent == styr_core::ids::AgentKind::Codex)
+        })
     }
 
     /// A readable menu reported gone `MENU_GONE_AFTER` ago: close its card if it
