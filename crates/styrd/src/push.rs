@@ -521,7 +521,7 @@ pub fn notification_for(
 pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
     match category {
         None => true,
-        Some("PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN") => d.notify,
+        Some("PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN" | "DECK") => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
 }

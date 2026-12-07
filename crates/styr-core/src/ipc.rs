@@ -255,6 +255,18 @@ pub enum Request {
     Night {
         night: crate::night::NightRequest,
     },
+    /// Open a card deck from a folder with `items.json` (`styr deck`).
+    DeckCreate {
+        folder: std::path::PathBuf,
+        labels: crate::deck::DeckLabels,
+    },
+    DeckStatus {
+        id: String,
+    },
+    DeckList,
+    DeckCancel {
+        id: String,
+    },
     /// Register with a push relay (`styr push relay <url>`).
     PushRelay {
         url: String,
@@ -384,6 +396,12 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
+    Deck {
+        deck: crate::deck::DeckSummary,
+    },
+    Decks {
+        decks: Vec<crate::deck::DeckSummary>,
+    },
     Rules {
         text: Option<String>,
     },

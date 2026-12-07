@@ -4,6 +4,7 @@
 mod audit;
 mod cmux_access;
 mod codex_hooks;
+mod deck;
 pub(crate) mod hook;
 pub(crate) mod launch;
 mod net;
@@ -95,6 +96,20 @@ enum Cmd {
         /// Only results from this session.
         #[arg(long)]
         session: Option<String>,
+    /// Label images on the phone: open a card deck from a folder with items.json
+    /// (answers go to answers.jsonl there), or follow one.
+    #[command(args_conflicts_with_subcommands = true)]
+    Deck {
+        #[command(subcommand)]
+        action: Option<deck::DeckCmd>,
+        /// The folder with items.json (and optionally deck.json).
+        folder: Option<std::path::PathBuf>,
+        /// What each swipe means, e.g. right=real,left=false,up=skip.
+        #[arg(long)]
+        labels: Option<String>,
+        /// Print {"id": …} instead of the bare id.
+        #[arg(long)]
+        json: bool,
     },
     /// Add, inspect, or finish a pipeline task.
     Task {
@@ -799,6 +814,12 @@ fn main() -> Result<()> {
                 .transpose()?;
             results::run(action, all, session)?
         }
+        Cmd::Deck {
+            action,
+            folder,
+            labels,
+            json,
+        } => deck::run(action, folder, labels, json)?,
         Cmd::Task { action } => match action {
             TaskCmd::Add { folder, text } => {
                 let folder = absolute_folder(folder)?.to_string_lossy().into_owned();
