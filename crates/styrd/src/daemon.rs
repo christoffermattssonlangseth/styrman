@@ -1225,10 +1225,19 @@ impl Daemon {
     ) -> Result<crate::prompts::Delivery> {
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "empty prompt");
-        anyhow::ensure!(
-            text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS,
-            "prompt too long"
-        );
+        // Too long to type into a terminal: it goes as a file the agent reads, and
+        // a short message pointing at it (a long paste never fails to send).
+        let pointer;
+        let text = if text.chars().count() > crate::prompts::MAX_PROMPT_CHARS {
+            let path = self.save_upload(session, "message.md", text.as_bytes())?;
+            pointer = format!(
+                "My message was too long to type here, so it's saved in a file. Read all of it and treat it as my message: {}",
+                path.display()
+            );
+            pointer.as_str()
+        } else {
+            text
+        };
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
         // Sent again after a lost connection: it already went (once is enough).
         let Some(key) = id.clone() else {
