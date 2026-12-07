@@ -346,6 +346,17 @@ struct SessionDetailView: View {
             }
             .animation(.easeOut(duration: 0.2), value: atBottom)
             .animation(.easeOut(duration: 0.2), value: timeline.loaded)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let summary,
+                   let crew = CrewGraph.build(
+                    for: summary.id,
+                    in: connection.sessions,
+                    timelineFor: { connection.timeline(for: $0) }
+                   ),
+                   crew.shouldShowStrip {
+                    CrewStripView(graph: crew)
+                }
+            }
             .background(SessionBackground(agent: agent))
             #if !targetEnvironment(macCatalyst)
             // Like the Claude app: drag the conversation down to pull the keyboard away,
@@ -3236,7 +3247,12 @@ struct HelperLinks: View {
             .padding(.horizontal, 12).padding(.top, 6)
             .frame(maxWidth: .infinity)
         }
-        if asker != nil || askedBy != nil || !helpers.isEmpty {
+        let crewStripShown = CrewGraph.build(
+            for: summary.id,
+            in: connection.sessions,
+            timelineFor: { connection.timeline(for: $0) }
+        )?.shouldShowStrip == true
+        if !crewStripShown && (asker != nil || askedBy != nil || !helpers.isEmpty) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     if let asker {
