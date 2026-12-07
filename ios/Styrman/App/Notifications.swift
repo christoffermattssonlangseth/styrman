@@ -221,8 +221,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             }
             return
         }
+        // The daemon sends the deck's id as `request` (the push carries no other field).
         if content.categoryIdentifier == "DECK" || info["deck"] is String,
-           let deckId = info["deck"] as? String, !deckId.isEmpty {
+           let deckId = (info["deck"] as? String) ?? (info["request"] as? String), !deckId.isEmpty {
             await MainActor.run {
                 self.pendingDeck = (deckId, machine?.isEmpty == false ? machine : nil)
                 self.openPendingDeck()
