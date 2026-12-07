@@ -388,6 +388,8 @@ pub enum ServerMsg {
         lan_urls: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lan_cert: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_supported: bool,
     },
     Sessions {
         sessions: Vec<SessionSummary>,

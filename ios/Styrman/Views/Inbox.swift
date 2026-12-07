@@ -151,13 +151,31 @@ struct InboxView: View {
         machines.digestItems
     }
 
+    private var pendingAdminEntries: [(request: AdminRequest, connection: DaemonConnection)] {
+        machines.all
+            .filter { $0.state == .connected && $0.isTeamOwner }
+            .flatMap { c in
+                c.adminRequests
+                    .filter { $0.status == .pending }
+                    .map { (request: $0, connection: c) }
+            }
+            .sorted { $0.request.createdMs > $1.request.createdMs }
+    }
+
     var body: some View {
         Group {
-            if items.isEmpty && digestEntries.isEmpty {
+            if items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVStack(spacing: Theme.Spacing.md) {
+                        ForEach(pendingAdminEntries, id: \.request.id) { entry in
+                            AdminApprovalCard(
+                                request: entry.request,
+                                machine: machines.several ? entry.connection.host : nil
+                            )
+                            .environment(entry.connection)
+                        }
                         if !digestEntries.isEmpty {
                             digestSection
                         }
@@ -187,6 +205,11 @@ struct InboxView: View {
         .background(Theme.canvas)
         .navigationTitle("Inbox")
         .onAppear { cleared = InboxCleared.load() }
+        .task {
+            for c in machines.all where c.state == .connected && c.teamModeSupported {
+                await c.refreshTeamState()
+            }
+        }
     }
 
     private var digestSection: some View {
@@ -462,6 +485,109 @@ private struct InboxCard: View {
                 .disabled(!canSend)
                 .accessibilityLabel("Send reply")
             }
+        }
+    }
+}
+
+/// Owner approval card for a pending Team administration request in the Inbox.
+private struct AdminApprovalCard: View {
+    @Environment(DaemonConnection.self) private var connection
+    let request: AdminRequest
+    let machine: String?
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                Image(systemName: "person.badge.shield.checkmark.fill")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(Theme.attention)
+                    .frame(width: 40, height: 40)
+                    .background(Theme.attention.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Team administration")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(subtitle)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text("·")
+                        Text(request.createdAt, format: .relative(presentation: .named))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Divider().overlay(Theme.hairline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(request.change.summary)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = request.change.detail {
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+
+            if let error {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: Theme.Spacing.sm) {
+                Button {
+                    Task { await decide(.approve) }
+                } label: {
+                    if busy {
+                        ProgressView().tint(Theme.onSolid)
+                    } else {
+                        Label("Approve", systemImage: "checkmark")
+                    }
+                }
+                .buttonStyle(StyrmanPrimaryButtonStyle(fullWidth: true))
+                .disabled(busy)
+
+                Button {
+                    Task { await decide(.deny) }
+                } label: {
+                    Label("Deny", systemImage: "xmark")
+                }
+                .buttonStyle(StyrmanDestructiveButtonStyle(fullWidth: true))
+                .disabled(busy)
+            }
+        }
+        .padding(Theme.Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .styrmanCard(accentBar: Theme.attention)
+    }
+
+    private var subtitle: String {
+        var parts = ["\(request.requestedBy) (\(request.requestedDevice))"]
+        if let machine, !machine.isEmpty { parts.append(machine) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func decide(_ decision: AdminDecision) async {
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            _ = try await connection.decideAdminRequest(request.id, decision: decision)
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 }

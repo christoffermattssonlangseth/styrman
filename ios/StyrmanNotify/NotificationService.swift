@@ -17,15 +17,30 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         deliver = contentHandler
         original = request.content
         let info = request.content.userInfo
-        guard let session = info["session"] as? String,
-              !CredentialStore.loadAll().machines.isEmpty,
+        let category = request.content.categoryIdentifier
+        guard !CredentialStore.loadAll().machines.isEmpty,
               let mutable = request.content.mutableCopy() as? UNMutableNotificationContent else {
+            contentHandler(request.content)
+            return
+        }
+        // Team administration pushes carry a request ID (no session): fetch the change
+        // from the Mac and attach Approve/Deny actions.
+        if category == "ADMIN", let reqId = info["request"] as? String {
+            let box = Box(service: self, content: mutable, unchanged: request.content)
+            Task.detached {
+                guard let (creds, adminReq) = await TeamAdminAPI.machine(forAdminRequest: reqId) else {
+                    return box.finishAdmin(nil, machine: nil)
+                }
+                box.finishAdmin(adminReq, machine: creds.deviceId)
+            }
+            return
+        }
+        guard let session = info["session"] as? String else {
             contentHandler(request.content)
             return
         }
         // Only this extension touches these until it hands one back.
         let box = Box(service: self, content: mutable, unchanged: request.content)
-        let category = request.content.categoryIdentifier
         let req = category == "PERMISSION" ? info["request"] as? String : nil
         Task.detached {
             // Paired with several machines: the one that has this session.
@@ -73,6 +88,21 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             self.service = service
             self.content = content
             self.unchanged = unchanged
+        }
+
+        func finishAdmin(_ req: AdminRequest?, machine: String?) {
+            var changed = false
+            if let machine, CredentialStore.loadAll().machines.count > 1 {
+                content.userInfo["machine"] = machine
+                changed = true
+            }
+            if let req, req.status == .pending {
+                content.subtitle = "Requested by \(req.requestedBy)"
+                content.body = req.change.summary
+                content.categoryIdentifier = "ADMIN_ACT"
+                changed = true
+            }
+            service.finish(changed ? content : unchanged)
         }
 
         func finish(with d: QuickAnswer.Details?, brief b: QuickAnswer.Brief?, machine: String?) {

@@ -401,6 +401,113 @@ extension DaemonConnection {
             )
         ]
 
+        let fixturePeople: [TeamPerson] = [
+            TeamPerson(
+                id: "person-alice",
+                name: "Alice Chen",
+                role: "owner",
+                email: "alice@acme.dev",
+                devices: [TeamDevice(id: "dev-1", name: "Alice’s iPhone")],
+                workspaces: [
+                    TeamMembership(id: "ws-harbor", name: "harbor", approver: true),
+                    TeamMembership(id: "ws-beacon", name: "beacon", approver: true)
+                ]
+            ),
+            TeamPerson(
+                id: "person-sam",
+                name: "Sam Patel",
+                role: "member",
+                email: "sam@acme.dev",
+                devices: [TeamDevice(id: "dev-2", name: "Sam’s iPhone")],
+                workspaces: [TeamMembership(id: "ws-harbor", name: "harbor", approver: false)]
+            ),
+            TeamPerson(
+                id: "person-priya",
+                name: "Priya Nair",
+                role: "viewer",
+                email: "priya@acme.dev",
+                devices: [],
+                workspaces: [TeamMembership(id: "ws-lighthouse", name: "lighthouse", approver: false)]
+            )
+        ]
+
+        let fixtureAdminRequests: [AdminRequest] = [
+            AdminRequest(
+                id: "req-admin-1",
+                change: .addPerson(name: "Jordan Lee", role: "member", email: "jordan@acme.dev"),
+                status: .pending,
+                requestedBy: "Alice Chen",
+                requestedDevice: "Alice’s iPhone",
+                createdMs: nowMs - 3 * minMs,
+                decidedBy: nil,
+                decidedMs: nil
+            )
+        ]
+
+        let fixtureWorkspaces: [TeamWorkspace] = [
+            TeamWorkspace(
+                id: "ws-harbor",
+                name: "harbor",
+                path: "/Users/me/work/harbor",
+                createdMs: nowMs - 86_400_000,
+                people: [
+                    TeamWorkspacePerson(id: "person-alice", name: "Alice Chen", role: "owner", approver: true),
+                    TeamWorkspacePerson(id: "person-sam", name: "Sam Patel", role: "member", approver: false)
+                ],
+                allow: ["git status"],
+                rules: [
+                    WorkspaceApprovalRule(
+                        id: "rule-1",
+                        toolKind: "execute",
+                        prefix: "cargo test",
+                        level: .autoAllow,
+                        allowShellChaining: false,
+                        addedBy: "Alice Chen",
+                        addedMs: nowMs - 7_200_000
+                    ),
+                    WorkspaceApprovalRule(
+                        id: "rule-2",
+                        toolKind: "execute",
+                        prefix: "git commit",
+                        level: .approver,
+                        allowShellChaining: false,
+                        addedBy: "Alice Chen",
+                        addedMs: nowMs - 3_600_000
+                    ),
+                    WorkspaceApprovalRule(
+                        id: "rule-3",
+                        toolKind: "execute",
+                        prefix: "rm -rf",
+                        level: .deny,
+                        allowShellChaining: false,
+                        addedBy: "CLI",
+                        addedMs: nowMs - 1_800_000
+                    )
+                ]
+            ),
+            TeamWorkspace(
+                id: "ws-beacon",
+                name: "beacon",
+                path: "/Users/me/work/beacon",
+                createdMs: nowMs - 86_400_000,
+                people: [
+                    TeamWorkspacePerson(id: "person-alice", name: "Alice Chen", role: "owner", approver: true)
+                ],
+                allow: [],
+                rules: [
+                    WorkspaceApprovalRule(
+                        id: "rule-4",
+                        toolKind: "edit",
+                        prefix: nil,
+                        level: .member,
+                        allowShellChaining: false,
+                        addedBy: "Alice Chen",
+                        addedMs: nowMs - 900_000
+                    )
+                ]
+            )
+        ]
+
         conn.applyFixture(
             state: .connected,
             sessions: [
@@ -443,7 +550,12 @@ extension DaemonConnection {
                 harborLead.id: revertPreview
             ],
             usage: usageProviders,
-            rules: fixtureRules
+            rules: fixtureRules,
+            teamModeSupported: true,
+            isTeamOwner: true,
+            teamPeople: fixturePeople,
+            teamWorkspaces: fixtureWorkspaces,
+            adminRequests: fixtureAdminRequests
         )
         return conn
     }

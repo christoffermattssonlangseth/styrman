@@ -8,6 +8,7 @@ struct StyrmanApp: App {
     @Environment(\.scenePhase) private var scenePhase
     #if targetEnvironment(macCatalyst)
     @Environment(\.openWindow) private var openWindow
+    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
     #endif
 
     private var connection: DaemonConnection { machines.current }
@@ -61,6 +62,27 @@ struct StyrmanApp: App {
         }
         #if targetEnvironment(macCatalyst)
         .commands {
+            let activeId = machines.activeSessionId
+            let activeConnection = activeId.map { machines.connection(for: $0) }
+            let activeSummary = activeId.flatMap { activeConnection?.session($0) }
+            let activeTimeline = activeId.flatMap { activeConnection?.timeline(for: $0) }
+            let hasOpenApproval: Bool = {
+                guard let activeSummary, let activeTimeline, let activeConnection else { return false }
+                guard let perm = activeTimeline.openPermissions.last,
+                      !perm.isQuestion, !perm.isTerminalWait,
+                      !activeConnection.isApproverOnlyForCurrentUser(tool: perm.tool, cwd: activeSummary.cwd) else {
+                    return false
+                }
+                return true
+            }()
+            let canStop = activeSummary.map {
+                ($0.status == .working || $0.status == .needsApproval) && $0.hasLiveControls
+            } ?? false
+            let familyIds: [String] = {
+                guard let activeId, let activeConnection else { return [] }
+                return SessionDetailView.family(of: activeId, in: activeConnection.sessions)
+            }()
+
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { openWindow(id: "settings") }
                     .keyboardShortcut(",")
@@ -70,18 +92,64 @@ struct StyrmanApp: App {
                     .keyboardShortcut("n")
                     .disabled(!machines.paired)
             }
-            CommandMenu("Sessions") {
+            CommandGroup(replacing: .sidebar) {
+                Button("Toggle Sidebar") { machines.perform(.toggleSidebar) }
+                    .keyboardShortcut("s", modifiers: [.control, .command])
+                    .disabled(!machines.paired)
+            }
+            CommandGroup(after: .sidebar) {
+                Button("Inbox") { machines.perform(.showInbox) }
+                    .keyboardShortcut("i", modifiers: .command)
+                    .disabled(!machines.paired)
+                Button("Usage") { machines.perform(.showUsage) }
+                    .disabled(!machines.paired)
+                Divider()
+                Toggle("Terminal Look", isOn: $terminalLook)
+            }
+            CommandMenu("Session") {
+                // ⌘↓/⌘↑ walk the list, as in Mail and Messages.
+                Button("Next Session") { machines.perform(.step(1)) }
+                    .keyboardShortcut(.downArrow, modifiers: .command)
+                    .disabled(!machines.paired)
+                Button("Previous Session") { machines.perform(.step(-1)) }
+                    .keyboardShortcut(.upArrow, modifiers: .command)
+                    .disabled(!machines.paired)
                 Button("Refresh") { machines.retryAll() }
                     .keyboardShortcut("r")
                     .disabled(!machines.paired)
                 Divider()
-                Button("Previous Session") { machines.perform(.step(-1)) }
-                    .keyboardShortcut(.upArrow)
-                    .disabled(!machines.paired)
-                Button("Next Session") { machines.perform(.step(1)) }
-                    .keyboardShortcut(.downArrow)
-                    .disabled(!machines.paired)
+                Button("Approve") { machines.perform(.approveOpen) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!hasOpenApproval)
+                Button("Deny") { machines.perform(.denyOpen) }
+                    .keyboardShortcut(.delete, modifiers: .command)
+                    .disabled(!hasOpenApproval)
+                Button("Stop") { machines.perform(.stopActive) }
+                    .keyboardShortcut(".", modifiers: .command)
+                    .disabled(!canStop)
                 Divider()
+                Button("Rename…") { machines.perform(.renameActive) }
+                    .disabled(activeSummary == nil)
+                Button(activeSummary?.status == .done ? "Remove" : "Stop Sharing") {
+                    machines.perform(.stopSharingActive)
+                }
+                .disabled(activeSummary == nil)
+            }
+            CommandMenu("Go") {
+                if familyIds.count > 1, let activeConnection {
+                    ForEach(Array(familyIds.prefix(9).enumerated()), id: \.element) { i, id in
+                        let label: String = {
+                            guard let s = activeConnection.session(id) else {
+                                return i == 0 ? "Lead" : "Helper \(i)"
+                            }
+                            let name = s.name ?? s.repoName
+                            return i == 0 ? "Lead: \(name)" : "\(s.agent.displayName): \(name)"
+                        }()
+                        Button(label) { machines.perform(.openFamily(i)) }
+                            .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: [.command, .option])
+                    }
+                    Divider()
+                }
                 ForEach(1...9, id: \.self) { n in
                     Button("Session \(n)") { machines.perform(.open(n)) }
                         .keyboardShortcut(KeyEquivalent(Character("\(n)")))

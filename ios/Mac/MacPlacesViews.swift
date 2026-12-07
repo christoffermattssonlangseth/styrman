@@ -1,0 +1,444 @@
+import SwiftUI
+
+/// Native macOS Inbox view (Places → Inbox).
+struct MacInboxView: View {
+    @Environment(Machines.self) private var machines
+    @Environment(MacAppState.self) private var appState
+
+    private var waiting: [(DaemonConnection, SessionSummary)] {
+        var rows: [(DaemonConnection, SessionSummary)] = []
+        for conn in machines.all where conn.state == .connected {
+            for s in conn.sessions where s.status == .needsApproval || s.status == .waiting || s.status == .error {
+                rows.append((conn, s))
+            }
+        }
+        return rows.sorted { a, b in
+            let pa = a.1.status == .needsApproval ? 0 : 1
+            let pb = b.1.status == .needsApproval ? 0 : 1
+            if pa != pb { return pa < pb }
+            return a.1.updatedMs > b.1.updatedMs
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if waiting.isEmpty {
+                    ContentUnavailableView(
+                        "All Caught Up",
+                        systemImage: "checkmark.circle",
+                        description: Text("Open approvals and agents waiting for your reply appear here.")
+                    )
+                    .padding(.top, 60)
+                } else {
+                    ForEach(waiting, id: \.1.id) { conn, session in
+                        let tl = conn.timeline(for: session.id)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                AgentSquareAvatar(agent: session.agent, size: 24, radius: 6)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(session.name ?? session.repoName)
+                                        .font(.headline)
+                                    Text("\(session.agent.displayName) · \(conn.host.isEmpty ? "Mac" : conn.host)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Open") {
+                                    appState.selection = .session(session.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            if let perm = tl.openPermissions.last {
+                                MacApprovalCard(item: perm, sessionId: session.id, cwd: session.cwd, helperBanner: nil)
+                                    .environment(conn)
+                            } else if let reply = latestReply(tl) {
+                                ReplyText(raw: reply, selectable: true)
+                                    .lineLimit(5)
+                            }
+                        }
+                        .padding(14)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                        )
+                    }
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 820, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func latestReply(_ tl: SessionTimeline) -> String? {
+        for item in tl.items.reversed() {
+            if case .assistant(_, let text, _) = item { return text }
+        }
+        return nil
+    }
+}
+
+/// Native macOS Command view (Places → Command): pick an active agent and send directly.
+struct MacCommandView: View {
+    @Environment(Machines.self) private var machines
+    @Environment(MacAppState.self) private var appState
+    @State private var selectedId: String?
+    @State private var prompt = ""
+
+    private var active: [SessionSummary] {
+        machines.sessions.filter { $0.status != .done && $0.acceptsPrompts }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if active.isEmpty {
+                ContentUnavailableView(
+                    "No Active Agents",
+                    systemImage: "sparkles",
+                    description: Text("Start a session with ⌘N or share one with /styr.")
+                )
+            } else {
+                Picker("Target Agent", selection: Binding(
+                    get: { selectedId ?? active.first?.id ?? "" },
+                    set: { selectedId = $0 }
+                )) {
+                    ForEach(active) { s in
+                        Text("\(s.name ?? s.repoName) (\(s.agent.displayName))").tag(s.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: 360)
+
+                HStack(spacing: 8) {
+                    TextField("Send a command to the selected agent…", text: $prompt)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { send() }
+                    Button("Send") { send() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                Divider()
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+                    ForEach(active) { s in
+                        let picked = (selectedId ?? active.first?.id) == s.id
+                        Button {
+                            selectedId = s.id
+                        } label: {
+                            HStack(spacing: 8) {
+                                AgentSquareAvatar(agent: s.agent, size: 26, radius: 6)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(s.name ?? s.repoName)
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(1)
+                                    HStack(spacing: 4) {
+                                        Circle().fill(MacHelpers.statusDotColor(s.status)).frame(width: 6, height: 6)
+                                        Text(MacHelpers.statusShortText(s))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background(picked ? Color.accentColor.opacity(0.14) : Theme.surface,
+                                        in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(picked ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .simultaneousGesture(TapGesture(count: 2).onEnded {
+                            appState.selection = .session(s.id)
+                        })
+                    }
+                }
+                Spacer()
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func send() {
+        let target = selectedId ?? active.first?.id
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let target, !trimmed.isEmpty else { return }
+        if machines.connection(for: target).sendPrompt(session: target, text: trimmed) {
+            prompt = ""
+        }
+    }
+}
+
+/// Native macOS Pipeline view (Places → Pipeline).
+struct MacPipelineView: View {
+    @Environment(Machines.self) private var machines
+
+    var body: some View {
+        let tasks = machines.current.tasks
+        List {
+            if tasks.isEmpty {
+                ContentUnavailableView(
+                    "Pipeline is Empty",
+                    systemImage: "checklist",
+                    description: Text("Queued tasks for worker agents appear here.")
+                )
+            } else {
+                ForEach(tasks) { t in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(t.text).font(.body)
+                        HStack(spacing: 8) {
+                            Text((t.folder as NSString).lastPathComponent)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(t.state.rawValue.capitalized)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .onAppear { machines.current.listTasks() }
+    }
+}
+
+/// Native macOS New Session sheet (⌘N).
+struct MacNewSessionSheet: View {
+    @Environment(Machines.self) private var machines
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedMachine: DaemonConnection?
+    @State private var agent: AgentKind?
+    @State private var folder: String?
+    @State private var prompt = ""
+
+    private var conn: DaemonConnection { selectedMachine ?? machines.current }
+
+    var body: some View {
+        let listing = conn.folders
+        VStack(alignment: .leading, spacing: 14) {
+            Text("New Session")
+                .font(.headline)
+
+            Form {
+                if let agents = listing?.agents, !agents.isEmpty {
+                    Picker("Agent", selection: $agent) {
+                        ForEach(agents, id: \.self) { a in
+                            Text(a.displayName).tag(Optional(a))
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                } else {
+                    ProgressView("Loading agents…")
+                        .controlSize(.small)
+                }
+
+                if let listing, !listing.recent.isEmpty {
+                    Picker("Folder", selection: $folder) {
+                        Text("Choose a folder…").tag(Optional<String>.none)
+                        ForEach(listing.recent, id: \.self) { path in
+                            Text(listing.display(path)).tag(Optional(path))
+                        }
+                    }
+                }
+
+                TextField("First message (optional)", text: $prompt, axis: .vertical)
+                    .lineLimit(2...4)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Start") {
+                    if let agent, let folder,
+                       conn.startSession(agent: agent, cwd: folder, prompt: prompt, compare: nil, goal: false) {
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(agent == nil || folder == nil || conn.state != .connected)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460, height: 320)
+        .onAppear {
+            conn.listFolders(nil)
+            if agent == nil { agent = conn.folders?.agents.first }
+            if folder == nil { folder = conn.folders?.recent.first }
+        }
+        .onChange(of: listing?.agents) { _, agents in
+            if agent == nil { agent = agents?.first }
+        }
+        .onChange(of: listing?.recent) { _, recent in
+            if folder == nil { folder = recent?.first }
+        }
+    }
+}
+
+/// Native macOS Usage sheet.
+struct MacUsageSheet: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Usage Limits").font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding()
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let providers = connection.usage, !providers.isEmpty {
+                        ForEach(providers) { p in
+                            GroupBox(p.name) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(p.windows, id: \.title) { w in
+                                        HStack {
+                                            Text(w.title).font(.callout)
+                                            Spacer()
+                                            Text("\(Int((w.usedFraction * 100).rounded()))% used")
+                                                .font(.caption)
+                                                .monospacedDigit()
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        ProgressView(value: min(max(w.usedFraction, 0), 1))
+                                    }
+                                }
+                                .padding(4)
+                            }
+                        }
+                    } else {
+                        ContentUnavailableView(
+                            "No Usage Data",
+                            systemImage: "chart.bar",
+                            description: Text("Usage headroom from Karv appears here when available.")
+                        )
+                        .padding(.top, 40)
+                    }
+                }
+                .padding()
+            }
+        }
+        .frame(width: 460, height: 420)
+        .onAppear { connection.refreshUsage() }
+    }
+}
+
+/// Native macOS Changes sheet reusing DiffView.
+struct MacChangesSheet: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+    let sessionId: String
+    let cwd: String?
+
+    var body: some View {
+        let change = connection.changes[sessionId]
+        VStack(spacing: 0) {
+            HStack {
+                Text("Uncommitted Changes").font(.headline)
+                Spacer()
+                Button {
+                    connection.getChanges(sessionId)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding()
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let files = change?.files, !files.isEmpty {
+                        ForEach(files, id: \.path) { file in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(file.path)
+                                        .font(.system(.callout, design: .monospaced).weight(.medium))
+                                    Spacer()
+                                    Text("+\(file.added) -\(file.removed)")
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                                DiffPreview(diffs: [file], cwd: cwd, maxLines: 40)
+                            }
+                            .padding(10)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    } else {
+                        ContentUnavailableView(
+                            "No Uncommitted Changes",
+                            systemImage: "checkmark.circle",
+                            description: Text("The working tree is clean.")
+                        )
+                        .padding(.top, 40)
+                    }
+                }
+                .padding()
+            }
+        }
+        .frame(minWidth: 580, idealWidth: 680, minHeight: 440, idealHeight: 540)
+        .onAppear { connection.getChanges(sessionId) }
+    }
+}
+
+/// Native macOS Goal Brief sheet.
+struct MacBriefSheet: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+    let sessionId: String
+
+    private var leadId: String {
+        connection.sessions.first { $0.id == sessionId }?.helperOf ?? sessionId
+    }
+
+    var body: some View {
+        let brief = connection.briefs[leadId]
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Goal Brief").font(.headline)
+                if let rev = brief?.rev {
+                    Text("rev \(rev)").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            Divider()
+            ScrollView {
+                if let text = brief?.text, !text.isEmpty {
+                    ReplyText(raw: text, selectable: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ContentUnavailableView(
+                        "No Goal Brief",
+                        systemImage: "scope",
+                        description: Text("This session doesn't have a shared goal brief yet.")
+                    )
+                    .padding(.top, 40)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 400)
+    }
+}

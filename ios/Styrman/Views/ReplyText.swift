@@ -37,7 +37,7 @@ struct ReplyText: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case .text(let text) where selectable:
-                    #if targetEnvironment(macCatalyst)
+                    #if targetEnvironment(macCatalyst) || os(macOS)
                     // The Mac: SwiftUI's text selects ranges there, and a UIKit text
                     // view per reply made opening a session stall (~0.3 s for 30).
                     Text(text).font(replyFont.font).lineSpacing(3)
@@ -48,9 +48,16 @@ struct ReplyText: View {
                     InlineSelectableText(text: text, replyFont: replyFont)
                     #endif
                 case .text(let text):
+                    #if targetEnvironment(macCatalyst) || os(macOS)
+                    Text(text).font(replyFont.font).lineSpacing(3)
+                        .foregroundStyle(Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    #else
                     Text(text).font(replyFont.font).lineSpacing(3)
                         .foregroundStyle(Theme.textPrimary)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    #endif
                 case .code(let code) where terminal:
                     Text(code).font(terminalFont).lineSpacing(2)
                         .foregroundStyle(Theme.textPrimary)
@@ -316,17 +323,23 @@ struct TableBlock: View {
 
     /// Short columns take their own width; long ones wrap at a readable width.
     @ViewBuilder private func cell(_ text: AttributedString, column: Int) -> some View {
-        if widths[column] <= 24 {
-            Text(text).fixedSize()
-        } else {
-            // A set width lets long cells wrap while keeping the table readable.
-            Text(text).fixedSize(horizontal: false, vertical: true)
-                .frame(width: header.count <= 2 ? 210 : 150, alignment: .leading)
+        Group {
+            if widths[column] <= 24 {
+                Text(text).fixedSize()
+            } else {
+                // A set width lets long cells wrap while keeping the table readable.
+                Text(text).fixedSize(horizontal: false, vertical: true)
+                    .frame(width: header.count <= 2 ? 210 : 150, alignment: .leading)
+            }
         }
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        .textSelection(.enabled)
+        #endif
     }
 
 }
 
+#if canImport(UIKit)
 /// Text in the conversation that selects like text anywhere on iOS: long-press a
 /// word, drag the handles, then Copy, Look Up or Share. A UITextView sized to its
 /// text (SwiftUI's Text only copies all of it).
@@ -395,3 +408,4 @@ final class LinkTaps: NSObject, UITextViewDelegate {
         return UIAction { _ in open(url) }
     }
 }
+#endif

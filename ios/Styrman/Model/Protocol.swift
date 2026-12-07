@@ -402,7 +402,7 @@ struct Lossy<T: Decodable>: Decodable {
 // MARK: - Server → phone
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false)
     case sessions([SessionSummary])
     case usage([UsageProvider])
     case sessionUpdated(SessionSummary)
@@ -449,6 +449,7 @@ enum ServerMsg: Decodable, Sendable {
 
     private enum K: String, CodingKey {
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
+        case resumeSupported = "resume_supported"
         case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs
@@ -470,7 +471,8 @@ enum ServerMsg: Decodable, Sendable {
                 warnings: (try? c.decodeIfPresent([String].self, forKey: .warnings)) ?? [],
                 usageSupported: try c.decodeIfPresent(Bool.self, forKey: .usageSupported) ?? false,
                 lan: LanRoute(urls: (try? c.decodeIfPresent([String].self, forKey: .lanURLs)) ?? [],
-                              cert: try? c.decodeIfPresent(String.self, forKey: .lanCert)))
+                              cert: try? c.decodeIfPresent(String.self, forKey: .lanCert)),
+                resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false)
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers))
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
         case "session_updated": self = .sessionUpdated(try c.decode(SessionSummary.self, forKey: .session))
@@ -965,8 +967,19 @@ struct FolderListing: Decodable, Sendable, Equatable {
 
 // MARK: - Pairing
 
-struct PairRequest: Encodable { let code: String; let deviceName: String
-    enum CodingKeys: String, CodingKey { case code, deviceName = "device_name" } }
+struct PairRequest: Encodable {
+    let code: String
+    let deviceName: String
+    var provider: String? = nil
+    var idToken: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case deviceName = "device_name"
+        case provider
+        case idToken = "id_token"
+    }
+}
 
 struct PairResponse: Decodable { let deviceId: String; let token: String; let host: String
     enum CodingKeys: String, CodingKey { case token, host, deviceId = "device_id" } }

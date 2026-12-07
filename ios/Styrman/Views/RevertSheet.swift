@@ -79,6 +79,7 @@ enum RevertWarning {
     }
 }
 
+#if !os(macOS)
 struct RevertPreviewSheet: View {
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.dismiss) private var dismiss
@@ -197,6 +198,7 @@ struct RevertPreviewSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
             }
         }
@@ -221,3 +223,4 @@ struct RevertPreviewSheet: View {
         .styrmanCard(accentBar: hasExtra ? Theme.attention : nil)
     }
 }
+#endif

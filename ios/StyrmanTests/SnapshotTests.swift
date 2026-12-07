@@ -60,6 +60,80 @@ struct SnapshotTests {
             .appendingPathComponent("styrman-snapshots/\(tag)", isDirectory: true)
     }
 
+    @Test func renderResumePreview() async throws {
+        guard enabled else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let notes = ResumeNotes(goal: "Make upload retry predictable",
+                                findings: "The queue now retains failed entries. The simulator still needs a retry test.",
+                                nextStep: "Add the retry regression test and run the suite.")
+        let manifest = ResumeManifest(
+            id: "01M92XVF1V2HFCH18R2VS0XKXP", session: Self.leadSessionId,
+            host: "Studio Mac", agent: .claude, repo: "Harbor", remotes: ["example.test/harbor"],
+            branch: "work/upload-retry", base: "43cc2a93554214cf9320cd37ece29c90e78c3216", notes: notes,
+            files: [.init(path: "src/upload.rs", added: 31, removed: 8),
+                    .init(path: "tests/retry.rs", added: 24, removed: 0)],
+            unpushed: ["43cc2a9 Track the retry state"], bytes: 42_750
+        )
+        let source = ResumeSourcePreview(manifest: manifest, overLimit: false, warnings: [])
+        let target = ResumeTargetPreview(path: "/Users/ana/work/harbor",
+                                         branch: "styrman/resume-01M92XVF1V2HFCH18R2VS0XKXP",
+                                         dirty: true, baseMissing: false,
+                                         warnings: ["The target checkout has local changes. They stay in that checkout."])
+        try await capture("resume-preview", size: Self.phoneSize) {
+            NavigationStack {
+                ScrollView {
+                    ResumePreviewContent(source: source, target: target, notes: .constant(notes))
+                        .padding(Theme.Spacing.lg)
+                }
+                .background(Theme.canvas)
+                .navigationTitle("Continue on another Mac")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+    }
+
+    @Test func renderResults() async throws {
+        guard enabled else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let machines = Machines.fixture()
+        let conn = machines.current
+        func version(_ n: Int, _ at: Int64, mime: String = "image/png", dirty: Bool = false) -> ResultVersion {
+            ResultVersion(version: n, sha256: String(repeating: "\(n)a", count: 32), bytes: 182_000 + Int64(n) * 1000,
+                          mime: mime, session: Self.leadSessionId, agent: n == 3 ? "codex" : "claude",
+                          sessionTitle: "UMAP of the March batch", machine: "Studio Mac",
+                          createdMs: 1_765_000_000_000 + at, caption: n == 3 ? "UMAP, batch effect removed" : nil,
+                          command: "python scripts/umap.py data/counts.csv --out out/umap.png", guessed: n != 3,
+                          inputs: [ResultInput(path: "scripts/umap.py", sha256: "9f2c41d07be3", bytes: 4_210),
+                                   ResultInput(path: "data/counts.csv", sha256: "51aa0c9e7d12", bytes: 88_120_400)],
+                          code: ResultCodeVersion(commit: "43cc2a93554214cf", branch: "main", dirty: dirty,
+                                                  diffSha256: dirty ? "d00df00d" : nil))
+        }
+        let detail = ResultDetail(id: "r1", folder: "/Users/ana/work/harbor", path: "out/umap.png", name: "umap.png",
+                                  versions: [version(3, 7_200_000, dirty: true), version(2, 3_600_000), version(1, 0)],
+                                  approvals: [ResultApproval(version: 2, by: "Ada Lindqvist", personId: "p1",
+                                                             atMs: 1_765_000_000_000 + 5_000_000)])
+        let summaries = [
+            ResultSummary(id: "r1", folder: detail.folder, path: detail.path, name: detail.name, versions: 3,
+                          latest: detail.versions[0], approved: detail.approvals.first, updatedMs: 1_765_007_200_000),
+            ResultSummary(id: "r2", folder: detail.folder, path: "reports/qc.pdf", name: "qc.pdf", versions: 1,
+                          latest: version(1, 100, mime: "application/pdf"), approved: nil, updatedMs: 1_765_000_000_100),
+            ResultSummary(id: "r3", folder: "/Users/ana/work/microscopy", path: "figures/segmentation.png",
+                          name: "segmentation.png", versions: 2, latest: version(2, 50), approved: nil,
+                          updatedMs: 1_765_000_000_050),
+        ]
+        try await capture("results", size: Self.phoneSize) {
+            ResultsView(fixture: summaries).environment(machines)
+        }
+        try await capture("result-detail", size: Self.phoneSize) {
+            NavigationStack {
+                ResultDetailView(id: "r1", title: "umap.png", fixture: detail).environment(conn)
+            }
+        }
+        try await capture("result-provenance", size: Self.phoneSize) {
+            ProvenanceSheet(detail: detail, version: detail.versions[0])
+        }
+    }
+
     @Test func renderAllScreens() async throws {
         guard enabled else { return }
 
@@ -166,7 +240,56 @@ struct SnapshotTests {
                 .environment(conn)
         }
 
-        // 10. Mac split (real NavigationSplitView at 1100x760 with lead session open)
+        // 10. Team mode (People screen + Sign-in pairing step; Inbox already shows the admin approval card)
+        try await capture("people", size: Self.phoneSize) {
+            PeopleView(connection: conn)
+                .environment(machines)
+        }
+        try await capture("signin-pairing", size: Self.phoneSize) {
+            let link = PairingLink(
+                wsURL: URL(string: "ws://studio.ts.net:4719/v1/ws")!,
+                code: "ABCD-1234",
+                host: "studio",
+                requiresSignIn: true
+            )
+            let challenge = SignInChallenge(
+                nonce: "fixture-nonce-1",
+                expiresMs: Int64(Date().timeIntervalSince1970 * 1000) + 300_000,
+                providers: [
+                    SignInProvider(provider: "google", clientId: "12345-fixture.apps.googleusercontent.com"),
+                    SignInProvider(provider: "microsoft", clientId: "ms-fixture-client-id", authority: "organizations")
+                ]
+            )
+            return ConfirmPairingView(link: link, fixtureChallenge: challenge)
+                .environment(machines)
+        }
+
+        // 11. Workspace approval levels (prefix editor + workspace rules list; conversation/inbox show "Always allow in harbor…")
+        if let harborWs = conn.teamWorkspaces.first {
+            try await capture("levels-prefix-editor", size: Self.phoneSize) {
+                let tool = ToolInfo(
+                    name: "Bash",
+                    kind: .execute,
+                    title: "Run cargo test --workspace -- --nocapture",
+                    input: .object(["command": .string("cargo test --workspace -- --nocapture")]),
+                    locations: []
+                )
+                return AlwaysAllowWorkspaceSheet(
+                    workspace: harborWs,
+                    tool: tool,
+                    command: "cargo test --workspace -- --nocapture",
+                    onAllowAndSave: { _, _ in }
+                )
+            }
+        }
+        try await capture("levels-rules", size: Self.phoneSize) {
+            NavigationStack {
+                WorkspaceRulesView(connection: conn)
+                    .environment(machines)
+            }
+        }
+
+        // 12. Mac split (real NavigationSplitView at 1100x760 with lead session open)
         try await capture("mac-split", size: Self.macSize) {
             let splitMachines = Machines.fixture()
             splitMachines.requestedSession = Self.leadSessionId

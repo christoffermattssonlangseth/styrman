@@ -203,3 +203,28 @@ import Testing
         ))
     }
 }
+
+@Suite struct FamilyShortcutTests {
+    private func s(_ id: String, helperOf: String? = nil, created: Int64) throws -> SessionSummary {
+        var obj: [String: Any] = ["id": id, "agent": "claude", "native_id": "n-\(id)", "status": "working",
+                                  "shared": true, "created_ms": created, "updated_ms": created, "last_seq": 0]
+        if let helperOf { obj["helper_of"] = helperOf }
+        return try JSONDecoder().decode(SessionSummary.self, from: JSONSerialization.data(withJSONObject: obj))
+    }
+
+    @Test func leadFirstThenHelpersByAge() throws {
+        let all = [try s("L", created: 1), try s("H2", helperOf: "L", created: 3),
+                   try s("H1", helperOf: "L", created: 2), try s("X", created: 0)]
+        #expect(SessionDetailView.family(of: "H2", in: all) == ["L", "H1", "H2"])
+        #expect(SessionDetailView.family(of: "L", in: all) == ["L", "H1", "H2"])
+        #expect(SessionDetailView.family(of: "X", in: all) == ["X"])
+    }
+}
+
+struct HelperNavigationTests {
+    @Test func goingBackToTheLeadPopsInsteadOfPushing() {
+        #expect(HelperNavigation.go(to: "claude", in: ["claude", "agy"]) == ["claude"])
+        #expect(HelperNavigation.go(to: "agy", in: ["claude"]) == ["claude", "agy"])
+        #expect(HelperNavigation.go(to: "codex", in: ["claude", "agy"]) == ["claude", "agy", "codex"])
+    }
+}

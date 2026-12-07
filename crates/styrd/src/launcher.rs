@@ -248,7 +248,7 @@ impl Daemon {
         self.start_session_with(agent, cwd, prompt, device, workspace, None, open_terminal)
     }
 
-    fn start_session_with<F>(
+    pub(crate) fn start_session_with<F>(
         self: &Arc<Self>,
         agent: AgentKind,
         cwd: &str,
@@ -261,8 +261,24 @@ impl Daemon {
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
-        let name = command_name(agent).context("that agent can't be started from the phone")?;
         let cwd = inside_home(Path::new(cwd))?;
+        self.launch_at(agent, cwd, prompt, device, workspace, started_by, open)
+    }
+
+    pub(crate) fn launch_at<F>(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: PathBuf,
+        prompt: Option<String>,
+        device: DeviceId,
+        workspace: Option<&str>,
+        started_by: Option<&str>,
+        open: F,
+    ) -> Result<SessionId>
+    where
+        F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
+    {
+        let name = command_name(agent).context("that agent can't be started from the phone")?;
         let launch = random_hex();
         let native = crate::daemon::placeholder_native(agent, &launch);
         let update = styr_core::ipc::SessionUpdate {

@@ -225,6 +225,31 @@ pub enum Request {
         path: std::path::PathBuf,
         #[serde(default)]
         caption: Option<String>,
+        /// The command that made the file (`styr show --command`), kept with the result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        /// The files it was made from (`styr show --input`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inputs: Vec<std::path::PathBuf>,
+    },
+    /// Results (files agents showed, with what made them), newest first, in a
+    /// folder (or below it) and/or from a session (`styr results`).
+    ListResults {
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        session: Option<String>,
+    },
+    /// One result with all its versions (`styr results show`).
+    GetResult {
+        id: String,
+    },
+    /// Approve a version of a result (the latest if none) as `by` (`styr results approve`).
+    ApproveResult {
+        id: String,
+        #[serde(default)]
+        version: Option<u32>,
+        by: String,
     },
     /// Register with a push relay (`styr push relay <url>`).
     PushRelay {
@@ -307,6 +332,22 @@ pub enum Request {
         prefix: String,
         remove: bool,
     },
+    ListWorkspaceRules {
+        workspace: String,
+    },
+    AddWorkspaceRule {
+        workspace: String,
+        tool_kind: String,
+        #[serde(default)]
+        prefix: Option<String>,
+        level: crate::team::ApprovalLevel,
+        #[serde(default)]
+        allow_shell_chaining: bool,
+    },
+    RemoveWorkspaceRule {
+        workspace: String,
+        rule_id: String,
+    },
     AddPersonWithEmail {
         name: String,
         role: String,
@@ -324,6 +365,12 @@ pub enum Request {
         provider: String,
         subject: String,
     },
+    ExportCheckpoint {
+        session: SessionId,
+    },
+    ImportCheckpoint {
+        request: crate::resume::ImportResume,
+    },
 }
 
 fn default_limit() -> u32 {
@@ -335,6 +382,12 @@ fn default_limit() -> u32 {
 pub enum Response {
     Rules {
         text: Option<String>,
+    },
+    ResultList {
+        results: Vec<crate::results::ResultSummary>,
+    },
+    ResultDetail {
+        detail: crate::results::ResultDetail,
     },
     Ideas {
         ideas: Vec<crate::phone::Idea>,
@@ -489,6 +542,9 @@ pub enum Response {
     Workspaces {
         workspaces: Vec<WorkspaceInfo>,
     },
+    WorkspaceRules {
+        rules: Vec<crate::team::WorkspaceApprovalRule>,
+    },
     PairingSignIn {
         code: String,
         expires_ms: i64,
@@ -497,6 +553,12 @@ pub enum Response {
     },
     SignInConfig {
         config: crate::team::SignInConfig,
+    },
+    Checkpoint {
+        checkpoint: crate::resume::Checkpoint,
+    },
+    Resumed {
+        resumed: crate::resume::Resumed,
     },
 }
 
@@ -508,6 +570,8 @@ pub struct WorkspaceInfo {
     pub created_ms: i64,
     pub people: Vec<WorkspacePersonInfo>,
     pub allow: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<crate::team::WorkspaceApprovalRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

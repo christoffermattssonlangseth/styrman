@@ -1,0 +1,998 @@
+import AppKit
+import SwiftUI
+
+/// Native macOS conversation view: readable replies (respecting ReplyFont),
+/// folded tool steps (TextRow), approval cards with Allow ⌘⏎ / Deny ⌘⌫ / More,
+/// helper approvals on the lead, latest in-between remark, and native AppKit composer.
+struct MacConversationView: View {
+    @Environment(Machines.self) private var machines
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(MacAppState.self) private var appState
+    @Environment(\.openInFamily) private var openInFamily
+    let sessionId: String
+
+    @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
+    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @State private var shown = 40
+    @State private var atBottom = true
+    @State private var watchedTarget: (id: String, connection: DaemonConnection)?
+    @State private var selectedWorkItems: MacWorkPopoverPayload?
+
+    private var timeline: SessionTimeline { connection.timeline(for: sessionId) }
+    private var summary: SessionSummary? { connection.session(sessionId) }
+    private var agent: AgentKind { summary?.agent ?? .unknown }
+
+    private var helperAsking: (SessionSummary, PermissionItem)? {
+        guard summary?.helperOf == nil else { return nil }
+        let helpers = connection.sessions.filter { $0.helperOf == sessionId && $0.status == .needsApproval }
+        guard let h = helpers.max(by: { $0.updatedMs < $1.updatedMs }) else { return nil }
+        let tl = connection.timeline(for: h.id)
+        guard tl.isLive, let perm = tl.openPermissions.last else { return nil }
+        return (h, perm)
+    }
+
+    var body: some View {
+        let tl = timeline
+        let sum = summary
+        let busy = sum?.status == .working || sum?.status == .needsApproval
+        let history = tl.conversationHistory
+        let textRows = textFirst ? TextRow.rows(history.items, working: busy) : nil
+        let displayRows: [DisplayRow] = textRows == nil ? history.rows : []
+        let totalCount = textRows?.count ?? displayRows.count
+
+        VStack(spacing: 0) {
+            // Goal brief strip if active
+            if let brief = connection.briefs[briefLead], !brief.text.isEmpty {
+                Button {
+                    appState.showBrief = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "scope")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(brief.text.split(separator: "\n").first.map(String.init) ?? brief.text)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer()
+                        Text("rev \(brief.rev)")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .background(.bar)
+                }
+                .buttonStyle(.plain)
+                Divider()
+            }
+
+            // Conversation scroll area
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if totalCount > shown {
+                            HStack {
+                                Spacer()
+                                Button("Show earlier messages") { shown += 25 }
+                                    .buttonStyle(.borderless)
+                                    .controlSize(.small)
+                                Spacer()
+                            }
+                            .padding(.top, 4)
+                        }
+
+                        if let textRows {
+                            let lastWork = textRows.last { if case .work = $0 { true } else { false } }?.id
+                            ForEach(textRows.suffix(shown)) { row in
+                                switch row {
+                                case .item(let item):
+                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent)
+                                        .id(item.id)
+                                case .work(let id, let items):
+                                    MacWorkFoldRow(
+                                        items: items,
+                                        cwd: sum?.cwd,
+                                        duration: TextRow.turnDuration(for: id, in: textRows),
+                                        running: sum?.status == .working && id == lastWork
+                                    ) {
+                                        selectedWorkItems = MacWorkPopoverPayload(
+                                            title: MacWorkFoldRow.summaryLabel(items, cwd: sum?.cwd, duration: TextRow.turnDuration(for: id, in: textRows)),
+                                            items: items,
+                                            cwd: sum?.cwd
+                                        )
+                                    }
+                                    .id(id)
+                                }
+                            }
+                        } else {
+                            ForEach(displayRows.suffix(shown)) { row in
+                                switch row {
+                                case .item(let item):
+                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent)
+                                        .id(item.id)
+                                case .tools(let id, let tools):
+                                    MacWorkFoldRow(
+                                        items: tools.map { .tool(id: $0.call, $0) },
+                                        cwd: sum?.cwd,
+                                        duration: nil,
+                                        running: false
+                                    ) {
+                                        selectedWorkItems = MacWorkPopoverPayload(
+                                            title: "\(tools.count) \(tools.count == 1 ? "step" : "steps")",
+                                            items: tools.map { .tool(id: $0.call, $0) },
+                                            cwd: sum?.cwd
+                                        )
+                                    }
+                                    .id(id)
+                                }
+                            }
+                        }
+
+                        ForEach(tl.pending) { p in
+                            HStack {
+                                Spacer(minLength: 60)
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Text(p.text)
+                                        .font(.body)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Text("Sending…")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        // Working indicator + latest in-between remark
+                        if sum?.status == .working {
+                            HStack(alignment: .top, spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(sum?.activity?.isEmpty == false ? sum!.activity! : "Working…")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                    if textFirst, let remark = TextRow.lastRemark(history.items), !remark.isEmpty {
+                                        Text(remark)
+                                            .font(.callout)
+                                            .foregroundStyle(.secondary.opacity(0.85))
+                                            .lineLimit(3)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+
+                        if tl.isLive && !tl.hasContent && tl.pending.isEmpty {
+                            ContentUnavailableView(
+                                "Nothing yet",
+                                systemImage: "ellipsis.bubble",
+                                description: Text("Prompts, tool calls, and replies appear here as they happen.")
+                            )
+                            .padding(.top, 40)
+                        }
+
+                        Color.clear.frame(height: 1).id("bottom")
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: 820, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+                .onChange(of: sessionId) { _, _ in
+                    shown = 40
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+                .onChange(of: tl.pending.count) { old, new in
+                    if new > old {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            // Helper / lead chips bar (using openInFamily / HelperNavigation.go)
+            if let sum {
+                let asker = sum.helperOf.flatMap { connection.session($0) }
+                let helpers = connection.sessions
+                    .filter { $0.helperOf == sessionId }
+                    .sorted { $0.createdMs < $1.createdMs }
+                if asker != nil || !helpers.isEmpty {
+                    Divider()
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if let asker {
+                                macFamilyChip(
+                                    session: asker,
+                                    title: "Back to \(asker.name ?? asker.repoName)"
+                                )
+                            }
+                            ForEach(helpers) { helper in
+                                macFamilyChip(
+                                    session: helper,
+                                    title: "\(helper.agent.displayName): \(helper.name ?? helper.repoName)"
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                    }
+                    .background(.bar)
+                }
+            }
+
+            // Open approval(s) pinned above composer (session's own, or a helper's on the lead)
+            if let perm = tl.openPermissions.last {
+                Divider()
+                MacApprovalCard(
+                    item: perm,
+                    sessionId: sessionId,
+                    cwd: sum?.cwd,
+                    helperBanner: nil
+                )
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
+                .background(.background)
+            } else if let (helper, perm) = helperAsking {
+                Divider()
+                MacApprovalCard(
+                    item: perm,
+                    sessionId: helper.id,
+                    cwd: helper.cwd,
+                    helperBanner: helper
+                )
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
+                .background(.background)
+            }
+
+            Divider()
+
+            // Native Mac composer
+            if sum?.acceptsPrompts != false {
+                MacComposerView(
+                    sessionId: sessionId,
+                    agent: agent,
+                    status: sum?.status ?? .unknown,
+                    canStop: (sum?.status == .working || sum?.status == .needsApproval) && sum?.hasLiveControls == true
+                )
+            } else {
+                HStack {
+                    Image(systemName: "eye")
+                        .foregroundStyle(.secondary)
+                    Text("Read-only session — prompts can only be sent from its terminal.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .onAppear { syncWatch() }
+        .onChange(of: sessionId) { _, _ in syncWatch() }
+        .onDisappear {
+            if let prev = watchedTarget {
+                prev.connection.unwatch(prev.id)
+                watchedTarget = nil
+            }
+        }
+        .sheet(item: $selectedWorkItems) { payload in
+            MacWorkDetailSheet(payload: payload)
+        }
+    }
+
+    private var briefLead: String {
+        connection.sessions.first { $0.id == sessionId }?.helperOf ?? sessionId
+    }
+
+    private func macFamilyChip(session: SessionSummary, title: String) -> some View {
+        Button {
+            if let openInFamily {
+                openInFamily(session.id)
+            } else {
+                appState.openInFamily(session.id)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                AgentSquareAvatar(agent: session.agent, size: 16, radius: 4)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Circle()
+                    .fill(MacHelpers.statusDotColor(session.status))
+                    .frame(width: 6, height: 6)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Theme.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func syncWatch() {
+        if let prev = watchedTarget, prev.id != sessionId || prev.connection !== connection {
+            prev.connection.unwatch(prev.id)
+            watchedTarget = nil
+        }
+        if watchedTarget == nil {
+            connection.watch(sessionId)
+            watchedTarget = (sessionId, connection)
+        }
+    }
+}
+
+/// One timeline item rendered with native macOS typography and selection.
+private struct MacTimelineRow: View {
+    let item: TimelineItem
+    let cwd: String?
+    let sessionId: String
+    let agent: AgentKind
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        switch item {
+        case .user(_, let text, _, _):
+            HStack {
+                Spacer(minLength: 60)
+                Text(text)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+        case .assistant(_, let text, _):
+            VStack(alignment: .leading, spacing: 6) {
+                ReplyText(raw: text, selectable: true)
+                HStack(spacing: 8) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                            .labelStyle(.iconOnly)
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Copy reply")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .notice(_, let text, let warning, _):
+            HStack(spacing: 6) {
+                Image(systemName: warning ? "exclamationmark.triangle" : "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(warning ? Theme.attention : .secondary)
+                Text(text)
+                    .font(.callout)
+                    .foregroundStyle(warning ? Theme.attention : .secondary)
+                    .textSelection(.enabled)
+            }
+            .padding(.vertical, 2)
+
+        case .permission(_, let p):
+            if !p.isOpen, let text = p.resolutionText {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("\(MacHelpers.displayTitle(p.tool, cwd: cwd)) — \(text)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+        case .tool(_, let t):
+            HStack(spacing: 6) {
+                Image(systemName: Theme.symbol(for: t.tool.kind))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(MacHelpers.displayTitle(t.tool, cwd: cwd))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+        default:
+            EmptyView()
+        }
+    }
+}
+
+/// Compact folded tool-steps bar reusing TextRow's grouping.
+private struct MacWorkFoldRow: View {
+    let items: [TimelineItem]
+    let cwd: String?
+    let duration: TimeInterval?
+    let running: Bool
+    let action: () -> Void
+
+    static func summaryLabel(_ items: [TimelineItem], cwd: String?, duration: TimeInterval?) -> String {
+        let tools = items.compactMap { if case .tool(_, let t) = $0 { t } else { nil } }
+        var parts: [String] = []
+        if !tools.isEmpty {
+            parts.append("\(tools.count) \(tools.count == 1 ? "step" : "steps")")
+        }
+        let edits = tools.filter { $0.tool.kind == .edit }.count
+        if edits > 0 {
+            parts.append("\(edits) \(edits == 1 ? "edit" : "edits")")
+        }
+        if let duration, duration >= 1 {
+            parts.append("\(Int(duration.rounded()))s")
+        }
+        return parts.isEmpty ? "Activity" : parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if running {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "wrench.and.screwdriver")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Text(Self.summaryLabel(items, cwd: cwd, duration: duration))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct MacWorkPopoverPayload: Identifiable {
+    let id = UUID()
+    let title: String
+    let items: [TimelineItem]
+    let cwd: String?
+}
+
+private struct MacWorkDetailSheet: View {
+    let payload: MacWorkPopoverPayload
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(payload.title)
+                    .font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding()
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(payload.items) { item in
+                        switch item {
+                        case .tool(_, let t):
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: Theme.symbol(for: t.tool.kind))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(MacHelpers.displayTitle(t.tool, cwd: payload.cwd))
+                                        .font(.system(.callout, design: .monospaced))
+                                        .textSelection(.enabled)
+                                    Spacer()
+                                }
+                                if t.tool.kind == .edit, let diffs = FileDiff.from(t.tool) {
+                                    DiffPreview(diffs: diffs, cwd: payload.cwd, maxLines: 24)
+                                }
+                            }
+                            .padding(8)
+                            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                        case .assistant(_, let text, _):
+                            ReplyText(raw: text, selectable: true)
+                                .padding(.vertical, 2)
+                        default:
+                            EmptyView()
+                        }
+                    }
+                }
+                .padding()
+            }
+        }
+        .frame(minWidth: 520, idealWidth: 600, minHeight: 380, idealHeight: 480)
+    }
+}
+
+/// Native macOS approval card with Allow ⌘⏎, Deny ⌘⌫, More menu, and optional workspace rule sheet.
+struct MacApprovalCard: View {
+    @Environment(DaemonConnection.self) private var connection
+    let item: PermissionItem
+    let sessionId: String
+    let cwd: String?
+    let helperBanner: SessionSummary?
+
+    @State private var sent: String?
+    @State private var showWorkspaceRule = false
+    @State private var ruleSaved = false
+
+    private var canAnswer: Bool {
+        connection.state == .connected && connection.timeline(for: sessionId).isLive
+    }
+
+    var body: some View {
+        let title = MacHelpers.displayTitle(item.tool, cwd: cwd)
+        let reason = item.tool.kind == .execute ? item.tool.input["description"]?.string : nil
+        let approverOnly = connection.isApproverOnlyForCurrentUser(tool: item.tool, cwd: cwd)
+        let ws = connection.workspace(for: cwd)
+        let canSaveRule = ws != nil && connection.canManageWorkspaceRules(for: cwd)
+            && item.options.contains(where: { $0.kind.isAllow })
+        let primaryOpt = item.options.first(where: { $0.kind == .allowOnce }) ?? item.options.first(where: { $0.kind.isAllow })
+        let denyOpt = item.options.first(where: { $0.kind == .rejectOnce || $0.kind == .rejectAlways })
+        let otherOpts = item.options.filter { $0.id != primaryOpt?.id && $0.id != denyOpt?.id }
+
+        VStack(alignment: .leading, spacing: 10) {
+            if let helper = helperBanner {
+                HStack(spacing: 6) {
+                    AgentSquareAvatar(agent: helper.agent, size: 18, radius: 4)
+                    Text("\(helper.agent.displayName) helper asks")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.attention)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "hand.raised.fill")
+                    .foregroundStyle(Theme.attention)
+                Text("Allow this?")
+                    .font(.headline)
+                Spacer()
+                if let deadline = item.expiresAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let rem = Int(deadline.timeIntervalSince(ctx.date))
+                        if rem > 0 {
+                            Text(rem >= 60 ? "\(rem / 60)m left" : "\(rem)s left")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Text(title)
+                .font(item.tool.kind == .execute ? .system(.callout, design: .monospaced) : .callout)
+                .textSelection(.enabled)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            if let reason, !reason.isEmpty {
+                Text(reason)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            if approverOnly {
+                Label("Waiting for an approver", systemImage: "lock.shield")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    if let denyOpt {
+                        Button(role: .destructive) {
+                            send(denyOpt)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(MacHelpers.splitOptionLabel(denyOpt.label).head)
+                                Text("⌘⌫").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(sent != nil || !canAnswer)
+                    }
+
+                    if !otherOpts.isEmpty || canSaveRule {
+                        Menu("More") {
+                            ForEach(otherOpts) { opt in
+                                Button(opt.label) { send(opt) }
+                                    .disabled(sent != nil || !canAnswer)
+                            }
+                            if let ws, canSaveRule {
+                                if !otherOpts.isEmpty { Divider() }
+                                Button("Always allow in \(ws.name)…") {
+                                    showWorkspaceRule = true
+                                }
+                                .disabled(sent != nil || !canAnswer)
+                            }
+                        }
+                        .menuStyle(.borderedButton)
+                        .fixedSize()
+                    }
+
+                    Spacer()
+
+                    if let primaryOpt {
+                        Button {
+                            send(primaryOpt)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(MacHelpers.splitOptionLabel(primaryOpt.label).head)
+                                Text("⌘⏎").font(.caption2).opacity(0.75)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(sent != nil || !canAnswer)
+                    }
+                }
+            }
+
+            if ruleSaved {
+                Text("Workspace rule requested · Waiting for an owner to approve")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Theme.attention.opacity(0.45), lineWidth: 1)
+        )
+        .sheet(isPresented: $showWorkspaceRule) {
+            if let ws {
+                MacAlwaysAllowRuleSheet(
+                    workspace: ws,
+                    tool: item.tool,
+                    command: ["command", "CommandLine", "Command"].compactMap { item.tool.input[$0]?.string }.first
+                ) { toolKind, prefix in
+                    if let allow = primaryOpt { send(allow) }
+                    _ = try await connection.submitAdminRequest(.addWorkspaceRule(
+                        workspace: ws.id,
+                        toolKind: toolKind,
+                        prefix: prefix,
+                        level: .autoAllow,
+                        allowShellChaining: false
+                    ))
+                    ruleSaved = true
+                }
+            }
+        }
+    }
+
+    private func send(_ opt: PermissionOption) {
+        if connection.resolvePermission(session: sessionId, request: item.request, option: opt.id, failed: { sent = nil }) {
+            sent = opt.id
+        }
+    }
+}
+
+/// Mac-native sheet to edit command prefix before saving an auto-allow workspace rule.
+struct MacAlwaysAllowRuleSheet: View {
+    let workspace: TeamWorkspace
+    let tool: ToolInfo
+    let command: String?
+    let onSave: (String, String?) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var prefix: String
+    @State private var saving = false
+    @State private var error: String?
+
+    init(workspace: TeamWorkspace, tool: ToolInfo, command: String?, onSave: @escaping (String, String?) async throws -> Void) {
+        self.workspace = workspace
+        self.tool = tool
+        self.command = command
+        self.onSave = onSave
+        let initial = tool.kind == .execute ? WorkspaceRuleHelper.suggestedPrefix(for: command ?? tool.title) : ""
+        _prefix = State(initialValue: initial)
+    }
+
+    private var trimmed: String { prefix.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasChaining: Bool { tool.kind == .execute && WorkspaceRuleHelper.hasShellChaining(trimmed) }
+    private var canSave: Bool { !saving && !hasChaining && (tool.kind != .execute || !trimmed.isEmpty) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Always allow in \(workspace.name)")
+                .font(.headline)
+            Text(tool.kind == .execute ? "Command prefix to auto-allow:" : "Tool kind: \(tool.kind.rawValue)")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            if tool.kind == .execute {
+                TextField("e.g. cargo test", text: $prefix)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+            }
+            if hasChaining {
+                Label("Remove shell chaining operators (;, &&, ||, |, `, $() from the prefix.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Theme.error)
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(Theme.error)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Allow & Save Rule") {
+                    saving = true
+                    error = nil
+                    Task {
+                        defer { saving = false }
+                        do {
+                            try await onSave(tool.kind.rawValue, trimmed.isEmpty ? nil : trimmed)
+                            dismiss()
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSave)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+}
+
+/// Native macOS composer: Return sends, Shift+Return inserts newline, ⌘V pastes images.
+struct MacComposerView: View {
+    @Environment(DaemonConnection.self) private var connection
+    let sessionId: String
+    let agent: AgentKind
+    let status: SessionStatus
+    let canStop: Bool
+
+    @State private var text = ""
+    @State private var attachments: [MacPastedImage] = []
+    @State private var sending = false
+
+    private var canSend: Bool {
+        status != .done && !sending
+            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(attachments) { item in
+                            ZStack(alignment: .topTrailing) {
+                                Image(nsImage: item.image)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 52, height: 52)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                Button {
+                                    attachments.removeAll { $0.id == item.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.white, .black.opacity(0.7))
+                                }
+                                .buttonStyle(.plain)
+                                .offset(x: 4, y: -4)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                }
+            }
+
+            let lineCount = max(1, text.components(separatedBy: "\n").count)
+            let composerHeight = min(max(36, CGFloat(lineCount) * 18 + 18), 110)
+            HStack(alignment: .bottom, spacing: 10) {
+                MacComposerTextView(
+                    text: $text,
+                    placeholder: "Reply to \(agent.displayName)… (⏎ to send, ⇧⏎ for new line)",
+                    onSend: { send() },
+                    onPasteImages: { imgs in
+                        for img in imgs {
+                            attachments.append(MacPastedImage(image: img))
+                        }
+                    }
+                )
+                .frame(height: composerHeight)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
+
+                if canStop && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty {
+                    Button {
+                        connection.interrupt(sessionId)
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.error)
+                    .help("Stop agent (⌘.)")
+                } else {
+                    Button {
+                        send()
+                    } label: {
+                        Label("Send", systemImage: "arrow.up")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSend)
+                    .help("Send message (⏎)")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .background(.bar)
+    }
+
+    private func send() {
+        guard canSend else { return }
+        let draft = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingImages = attachments
+        text = ""
+        attachments = []
+
+        if pendingImages.isEmpty {
+            _ = connection.sendPrompt(session: sessionId, text: draft)
+            return
+        }
+
+        sending = true
+        Task {
+            defer { sending = false }
+            var paths: [String] = []
+            for (i, item) in pendingImages.enumerated() {
+                if let tiff = item.image.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    if let path = try? await connection.upload(session: sessionId, name: "pasted-\(i + 1).png", data: png) {
+                        paths.append(path)
+                    }
+                }
+            }
+            let combined = (paths + (draft.isEmpty ? [] : [draft])).joined(separator: "\n")
+            if !combined.isEmpty {
+                _ = connection.sendPrompt(session: sessionId, text: combined)
+            }
+        }
+    }
+}
+
+private struct MacPastedImage: Identifiable {
+    let id = UUID()
+    let image: NSImage
+}
+
+/// Native AppKit NSTextView for the composer: Return sends, Shift+Return inserts newline, ⌘V pastes images.
+private struct MacComposerTextView: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let onSend: () -> Void
+    let onPasteImages: ([NSImage]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+
+        let tv = ComposerNSTextView()
+        tv.delegate = context.coordinator
+        tv.onSend = onSend
+        tv.onPasteImages = onPasteImages
+        tv.placeholderText = placeholder
+        tv.isRichText = false
+        tv.allowsUndo = true
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        tv.textColor = .labelColor
+        tv.drawsBackground = false
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.textContainerInset = NSSize(width: 2, height: 4)
+        tv.string = text
+
+        scroll.documentView = tv
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = scroll.documentView as? ComposerNSTextView else { return }
+        tv.onSend = onSend
+        tv.onPasteImages = onPasteImages
+        tv.placeholderText = placeholder
+        if tv.string != text {
+            tv.string = text
+            tv.needsDisplay = true
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: MacComposerTextView
+        init(_ parent: MacComposerTextView) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = notification.object as? NSTextView else { return }
+            parent.text = tv.string
+            tv.needsDisplay = true
+        }
+    }
+
+    final class ComposerNSTextView: NSTextView {
+        var onSend: (() -> Void)?
+        var onPasteImages: (([NSImage]) -> Void)?
+        var placeholderText: String = ""
+
+        override func keyDown(with event: NSEvent) {
+            // Return / Enter without Shift or Option sends.
+            if (event.keyCode == 36 || event.keyCode == 76) {
+                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if !flags.contains(.shift) && !flags.contains(.option) {
+                    onSend?()
+                    return
+                }
+            }
+            super.keyDown(with: event)
+        }
+
+        override func paste(_ sender: Any?) {
+            let pb = NSPasteboard.general
+            if let objs = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+               !objs.isEmpty,
+               pb.string(forType: .string) == nil {
+                onPasteImages?(objs)
+                return
+            }
+            super.paste(sender)
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            if string.isEmpty, !placeholderText.isEmpty {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                    .foregroundColor: NSColor.placeholderTextColor
+                ]
+                placeholderText.draw(at: NSPoint(x: textContainerInset.width + 5, y: textContainerInset.height), withAttributes: attrs)
+            }
+        }
+    }
+}

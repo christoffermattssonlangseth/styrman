@@ -65,12 +65,20 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                                                   options: [.authenticationRequired],
                                                   icon: .init(systemImageName: "arrowshape.turn.up.left"),
                                                   textInputButtonTitle: "Send", textInputPlaceholder: "Message")
+        let adminApprove = UNNotificationAction(identifier: "ADMIN_APPROVE", title: "Approve",
+                                                options: [.authenticationRequired], icon: .init(systemImageName: "checkmark"))
+        let adminDeny = UNNotificationAction(identifier: "ADMIN_DENY", title: "Deny",
+                                             options: [.destructive], icon: .init(systemImageName: "xmark"))
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "TURN_REPLY", actions: [reply], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Finished", options: []),
             UNNotificationCategory(identifier: "PERMISSION_ACT", actions: [allow, deny], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Needs your approval", options: []),
             UNNotificationCategory(identifier: "PERMISSION", actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "ADMIN_ACT", actions: [adminApprove, adminDeny], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Team administration request", options: []),
+            UNNotificationCategory(identifier: "ADMIN", actions: [adminApprove, adminDeny], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Team administration request", options: []),
             UNNotificationCategory(identifier: "TURN", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Finished", options: []),
             UNNotificationCategory(identifier: "TURN_FAILED", actions: [], intentIdentifiers: [],
@@ -168,6 +176,36 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                 n.userInfo = ["session": session, "machine": machine ?? ""]
                 n.threadIdentifier = content.threadIdentifier
                 try? await center.add(UNNotificationRequest(identifier: "answer-failed-\(request)", content: n, trigger: nil))
+            }
+            return
+        }
+        if action == "ADMIN_APPROVE" || action == "ADMIN_DENY" {
+            guard let requestId = info["request"] as? String else { return }
+            let decision: AdminDecision = action == "ADMIN_APPROVE" ? .approve : .deny
+            do {
+                let creds: Credentials
+                if let machine, let c = CredentialStore.loadAll().machines.first(where: { $0.deviceId == machine }) {
+                    creds = c
+                } else if let found = await TeamAdminAPI.machine(forAdminRequest: requestId) {
+                    creds = found.0
+                } else {
+                    throw TeamAPIError(status: 404, serverMessage: "Could not find this pending admin request on any paired Mac.")
+                }
+                _ = try await TeamAdminAPI.decide(creds, id: requestId, decision: decision)
+            } catch {
+                let n = UNMutableNotificationContent()
+                n.title = content.title
+                n.body = "Couldn't complete admin decision: \(error.localizedDescription) Tap to open Inbox."
+                n.userInfo = ["request": requestId, "machine": machine ?? ""]
+                n.categoryIdentifier = "ADMIN"
+                try? await center.add(UNNotificationRequest(identifier: "admin-failed-\(requestId)", content: n, trigger: nil))
+            }
+            return
+        }
+        if (content.categoryIdentifier == "ADMIN" || content.categoryIdentifier == "ADMIN_ACT"),
+           info["request"] is String {
+            await MainActor.run {
+                self.machines?.requestedInbox = true
             }
             return
         }

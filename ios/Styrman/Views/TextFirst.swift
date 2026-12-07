@@ -167,6 +167,7 @@ enum TextRow: Identifiable {
     }
 }
 
+#if !os(macOS)
 /// One quiet line representing everything the agent did during a turn (tools and
 /// in-between remarks). Tap opens a sheet showing the folded items in order.
 struct WorkLine: View {
@@ -178,6 +179,10 @@ struct WorkLine: View {
     var turnSeq: UInt64? = nil
     var running = false
     @State private var open = false
+    // Handed on to the sheet explicitly: on the Mac a sheet from a row of the
+    // conversation could come up without them, and tapping "Running" crashed.
+    @Environment(DaemonConnection.self) private var connection: DaemonConnection?
+    @Environment(Machines.self) private var machines: Machines?
 
     private var tools: [ToolItem] {
         items.compactMap {
@@ -246,6 +251,8 @@ struct WorkLine: View {
                 )
             }
         }
+        .environment(connection)
+        .environment(machines)
     }
 
     @ViewBuilder
@@ -336,7 +343,7 @@ struct WorkLine: View {
 /// The folded work of one turn: in-between remarks as calm secondary text and tool
 /// calls as expandable step entries, in the exact order they happened.
 private struct WorkSheet: View {
-    @Environment(DaemonConnection.self) private var connection
+    @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     let items: [TimelineItem]
     let cwd: String?
     let sessionId: String?
@@ -352,7 +359,7 @@ private struct WorkSheet: View {
     }
 
     private var turnCheckpoint: CheckpointInfo? {
-        guard connection.checkpointsSupported, let sessionId, let turnSeq else { return nil }
+        guard let connection, connection.checkpointsSupported, let sessionId, let turnSeq else { return nil }
         return connection.checkpoints[sessionId]?.first { $0.seq == turnSeq }
     }
 
@@ -448,8 +455,9 @@ private struct WorkSheet: View {
                     RevertPreviewSheet(sessionId: sessionId, agent: agent, seq: cp.seq, title: cp.label)
                 }
             }
+            .environment(connection)
             .onAppear {
-                if let sessionId, connection.checkpointsSupported {
+                if let sessionId, let connection, connection.checkpointsSupported {
                     connection.getCheckpoints(sessionId)
                 }
             }
@@ -486,3 +494,4 @@ private struct WorkRemarkEntry: View {
         }
     }
 }
+#endif

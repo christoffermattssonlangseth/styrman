@@ -9,6 +9,7 @@ pub(crate) mod launch;
 mod net;
 mod pty;
 mod restart;
+mod results;
 mod service;
 mod setup;
 mod voice;
@@ -35,6 +36,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Export the work in a session as a portable checkpoint.
+    Checkpoint {
+        session: String,
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Continue a portable checkpoint in a fresh worktree on this Mac.
+    Resume {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
+        #[arg(long, value_parser = ["claude", "codex", "agy"])]
+        agent: Option<String>,
+    },
+
     /// Guided install: background service, Claude plugin, shell alias, pairing.
     Setup {
         /// Answer yes to every question.
@@ -62,6 +78,17 @@ enum Cmd {
     Ideas {
         #[command(subcommand)]
         action: Option<IdeasCmd>,
+    },
+    /// Files agents showed, kept with what made them: list this repo's, show one, approve a version.
+    Results {
+        #[command(subcommand)]
+        action: Option<results::ResultsCmd>,
+        /// Every folder's results, not only this repo's.
+        #[arg(long)]
+        all: bool,
+        /// Only results from this session.
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Add, inspect, or finish a pipeline task.
     Task {
@@ -187,6 +214,12 @@ enum Cmd {
         /// The session (an id from `styr status`), when not run inside one.
         #[arg(long)]
         session: Option<String>,
+        /// The command that made the file, kept with it in `styr results`.
+        #[arg(long)]
+        command: Option<String>,
+        /// A file it was made from (repeat for several), kept with its hash.
+        #[arg(long = "input", short = 'i')]
+        inputs: Vec<std::path::PathBuf>,
     },
     /// Crash, hang and memory reports the phone app sent (newest first).
     Diagnostics {
@@ -270,6 +303,34 @@ enum RulesCmd {
         folder: Option<std::path::PathBuf>,
         text: String,
     },
+    /// Manage per-workspace approval-level rules (auto-allow, member, approver, deny).
+    Workspace {
+        /// Workspace name, ID, or path.
+        workspace: String,
+        #[command(subcommand)]
+        action: WorkspaceRuleAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceRuleAction {
+    /// List approval rules for this workspace.
+    List,
+    /// Auto-allow a command prefix or tool kind (e.g. "cargo test" or "edit").
+    Allow {
+        target: String,
+        /// Permit auto-allow even when the command contains shell chaining operators.
+        #[arg(long)]
+        allow_chaining: bool,
+    },
+    /// Allow any workspace member to approve a command prefix or tool kind.
+    Member { target: String },
+    /// Require a workspace approver or owner for a command prefix or tool kind.
+    Approver { target: String },
+    /// Automatically deny a command prefix or tool kind.
+    Deny { target: String },
+    /// Remove a workspace approval rule by ID.
+    Remove { id: String },
 }
 
 #[derive(Subcommand)]
@@ -577,6 +638,114 @@ fn main() -> Result<()> {
                     .unwrap_or_default();
                 call(Request::SetRule { scope, text })?;
             }
+            Some(RulesCmd::Workspace { workspace, action }) => {
+                use styr_core::team::ApprovalLevel;
+                let parse_target = |raw: &str| -> Result<(String, Option<String>)> {
+                    let trimmed = raw.trim();
+                    anyhow::ensure!(!trimmed.is_empty(), "rule target cannot be empty");
+                    let lower = trimmed.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "read" | "edit" | "delete" | "execute" | "search" | "fetch" | "other" | "any"
+                    ) {
+                        return Ok((lower, None));
+                    }
+                    Ok(("execute".into(), Some(trimmed.to_owned())))
+                };
+                match action {
+                    WorkspaceRuleAction::List => {
+                        let Response::WorkspaceRules { rules } =
+                            call(Request::ListWorkspaceRules { workspace })?
+                        else {
+                            bail!("unexpected response");
+                        };
+                        if rules.is_empty() {
+                            println!("No workspace approval rules.");
+                        } else {
+                            for r in rules {
+                                let by = r.added_by.as_deref().unwrap_or("CLI");
+                                let chain = if r.allow_shell_chaining {
+                                    " [allow-chaining]"
+                                } else {
+                                    ""
+                                };
+                                println!(
+                                    "{}\t{}\t{}{}\t(by {})",
+                                    r.id,
+                                    r.level,
+                                    r.pattern_label(),
+                                    chain,
+                                    by
+                                );
+                            }
+                        }
+                    }
+                    WorkspaceRuleAction::Allow {
+                        target,
+                        allow_chaining,
+                    } => {
+                        let (tool_kind, prefix) = parse_target(&target)?;
+                        match call(Request::AddWorkspaceRule {
+                            workspace,
+                            tool_kind,
+                            prefix,
+                            level: ApprovalLevel::AutoAllow,
+                            allow_shell_chaining: allow_chaining,
+                        })? {
+                            Response::Ok => println!("Added auto_allow rule."),
+                            other => bail!("unexpected response: {other:?}"),
+                        }
+                    }
+                    WorkspaceRuleAction::Member { target } => {
+                        let (tool_kind, prefix) = parse_target(&target)?;
+                        match call(Request::AddWorkspaceRule {
+                            workspace,
+                            tool_kind,
+                            prefix,
+                            level: ApprovalLevel::Member,
+                            allow_shell_chaining: false,
+                        })? {
+                            Response::Ok => println!("Added member rule."),
+                            other => bail!("unexpected response: {other:?}"),
+                        }
+                    }
+                    WorkspaceRuleAction::Approver { target } => {
+                        let (tool_kind, prefix) = parse_target(&target)?;
+                        match call(Request::AddWorkspaceRule {
+                            workspace,
+                            tool_kind,
+                            prefix,
+                            level: ApprovalLevel::Approver,
+                            allow_shell_chaining: false,
+                        })? {
+                            Response::Ok => println!("Added approver rule."),
+                            other => bail!("unexpected response: {other:?}"),
+                        }
+                    }
+                    WorkspaceRuleAction::Deny { target } => {
+                        let (tool_kind, prefix) = parse_target(&target)?;
+                        match call(Request::AddWorkspaceRule {
+                            workspace,
+                            tool_kind,
+                            prefix,
+                            level: ApprovalLevel::Deny,
+                            allow_shell_chaining: false,
+                        })? {
+                            Response::Ok => println!("Added deny rule."),
+                            other => bail!("unexpected response: {other:?}"),
+                        }
+                    }
+                    WorkspaceRuleAction::Remove { id } => {
+                        match call(Request::RemoveWorkspaceRule {
+                            workspace,
+                            rule_id: id,
+                        })? {
+                            Response::Ok => println!("Removed rule."),
+                            other => bail!("unexpected response: {other:?}"),
+                        }
+                    }
+                }
+            }
         },
         Cmd::Ideas { action } => match action {
             None => {
@@ -610,6 +779,16 @@ fn main() -> Result<()> {
                 })?;
             }
         },
+        Cmd::Results {
+            action,
+            all,
+            session,
+        } => {
+            let session = session
+                .map(|s| resolve_session(&s).map(|id| id.to_string()))
+                .transpose()?;
+            results::run(action, all, session)?
+        }
         Cmd::Task { action } => match action {
             TaskCmd::Add { folder, text } => {
                 let folder = absolute_folder(folder)?.to_string_lossy().into_owned();
@@ -869,7 +1048,13 @@ fn main() -> Result<()> {
             files,
             caption,
             session,
+            command,
+            inputs,
         } => {
+            let inputs = inputs
+                .iter()
+                .map(|p| std::path::absolute(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display())))
+                .collect::<Result<Vec<_>>>()?;
             let launch_id = std::env::var("STYR_LAUNCH_ID")
                 .ok()
                 .filter(|s| !s.is_empty());
@@ -888,6 +1073,8 @@ fn main() -> Result<()> {
                     session: session.clone(),
                     path: path.clone(),
                     caption,
+                    command: command.clone(),
+                    inputs: inputs.clone(),
                 })? {
                     Response::Ok => println!("shown on the phone: {}", path.display()),
                     other => bail!("unexpected response: {other:?}"),
@@ -985,6 +1172,8 @@ fn main() -> Result<()> {
                 other => bail!("unexpected response: {other:?}"),
             }
         }
+        Cmd::Checkpoint { session, out } => export_work(&session, out)?,
+        Cmd::Resume { file, path, agent } => resume_work(file, path, agent.as_deref())?,
         Cmd::Send { session, text } => {
             let id = resolve_session(&session)?;
             let text = text.join(" ");
@@ -1188,6 +1377,69 @@ fn main() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn export_work(session: &str, out: Option<std::path::PathBuf>) -> Result<()> {
+    use std::io::Write;
+    let Response::Checkpoint { checkpoint } = call(Request::ExportCheckpoint {
+        session: resolve_session(session)?,
+    })?
+    else {
+        bail!("unexpected checkpoint response")
+    };
+    let path =
+        out.unwrap_or_else(|| format!("checkpoint-{}.json", checkpoint.payload.manifest.id).into());
+    let json = serde_json::to_vec(&checkpoint)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(&json)?;
+    f.write_all(b"\n")?;
+    println!("{}", path.display());
+    Ok(())
+}
+
+fn resume_work(
+    file: std::path::PathBuf,
+    path: Option<std::path::PathBuf>,
+    agent: Option<&str>,
+) -> Result<()> {
+    use std::io::Read;
+    use styr_core::resume::{Checkpoint, ImportResume, MAX_RESUME_JSON};
+    let mut bytes = vec![];
+    std::fs::File::open(&file)
+        .with_context(|| format!("opening {}", file.display()))?
+        .take((MAX_RESUME_JSON + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RESUME_JSON {
+        bail!("checkpoint file is too large");
+    }
+    let checkpoint: Checkpoint =
+        serde_json::from_slice(&bytes).context("invalid checkpoint JSON")?;
+    let request = ImportResume {
+        checkpoint,
+        path: path.map(std::path::absolute).transpose()?,
+        agent: agent.map(|agent| match agent {
+            "claude" => AgentKind::Claude,
+            "codex" => AgentKind::Codex,
+            _ => AgentKind::Antigravity,
+        }),
+        notes: None,
+    };
+    let Response::Resumed { resumed } = call(Request::ImportCheckpoint { request })? else {
+        bail!("unexpected resume response")
+    };
+    println!("Continued as {} on {}", resumed.session, resumed.branch);
+    println!("{}", resumed.path.display());
     Ok(())
 }
 

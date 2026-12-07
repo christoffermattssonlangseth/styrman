@@ -130,6 +130,30 @@ struct RulesView: View {
                 } footer: {
                     Text("Added after global rules when an agent starts in that folder or a subfolder.")
                 }
+
+                if connection.teamModeSupported {
+                    Section {
+                        NavigationLink {
+                            WorkspaceRulesView(connection: connection)
+                        } label: {
+                            HStack {
+                                Label("Approval rules", systemImage: "checkmark.shield")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                let total = connection.teamWorkspaces.reduce(0) { $0 + $1.rules.count }
+                                if total > 0 {
+                                    Text("\(total)")
+                                        .font(.caption.weight(.semibold)).monospacedDigit()
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("Workspace approvals")
+                    } footer: {
+                        Text("Per-workspace auto-allow, member, approver-only, and deny rules for agent permission requests.")
+                    }
+                }
             }
             .scrollContentBackground(.hidden)
             .background(Theme.canvas)
@@ -141,6 +165,7 @@ struct RulesView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
             }
             .onAppear { connection.getRules() }
@@ -211,7 +236,10 @@ private struct RuleEditorSheet: View {
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         connection.setRule(scope: scope, text: text.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -252,7 +280,10 @@ private struct AddFolderRuleSheet: View {
             .navigationTitle("Add folder rule")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         guard let folder else { return }

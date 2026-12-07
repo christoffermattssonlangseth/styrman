@@ -3,6 +3,7 @@ name: Styrman
 options:
   deploymentTarget:
     iOS: "26.0"
+    macOS: "15.0"
   createIntermediateGroups: true
 configFiles:
   Debug: Signing.xcconfig
@@ -216,6 +217,85 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).tests
+  # Native macOS SwiftUI app sharing Model, Services and Shared with iOS.
+  StyrmanMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Mac
+      - path: Shared
+        excludes:
+          - LiveActivity.swift
+      - path: Styrman/Model
+      - path: Styrman/Services
+        excludes:
+          - LiveActivities.swift
+          - WalkMode.swift
+          - Voice.swift
+      - path: Styrman/Resources/Assets.xcassets
+      - path: Styrman/Views/Theme.swift
+      - path: Styrman/Views/ReplyText.swift
+      - path: Styrman/Views/TextFirst.swift
+      - path: Styrman/Views/DiffView.swift
+      - path: Styrman/Views/NextSteps.swift
+      - path: Styrman/Views/TerminalLook.swift
+      - path: Styrman/Views/Ideas.swift
+      - path: Styrman/Views/RevertSheet.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).mac
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # The system accent (System Settings → Appearance), as Mac apps have it:
+        # sidebar selection in it with white text. Styrman's near-black accent made
+        # the selected row black on black.
+        CODE_SIGN_ENTITLEMENTS: Mac/StyrmanMac.entitlements
+        STYRMAN_GOOGLE_CLIENT_ID: ""
+        STYRMAN_GOOGLE_REVERSED_CLIENT_ID: ""
+        STYRMAN_MICROSOFT_CLIENT_ID: ""
+      configs:
+        Debug:
+          STYRMAN_APNS_ENV: sandbox
+          STYRMAN_APS_ENVIRONMENT: development
+        Release:
+          STYRMAN_APNS_ENV: production
+          STYRMAN_APS_ENVIRONMENT: production
+    info:
+      path: Mac/Info.plist
+      properties:
+        CFBundleDisplayName: Styrman
+        StyrmanAPNsEnvironment: $(STYRMAN_APNS_ENV)
+        StyrmanAppGroup: group.$(STYRMAN_BUNDLE_ID)
+        StyrmanAppBundleID: $(STYRMAN_BUNDLE_ID)
+        StyrmanKeychainGroup: $(AppIdentifierPrefix)$(STYRMAN_BUNDLE_ID)
+        StyrmanGoogleClientID: $(STYRMAN_GOOGLE_CLIENT_ID)
+        StyrmanMicrosoftClientID: $(STYRMAN_MICROSOFT_CLIENT_ID)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSLocalNetworkUsageDescription: Styrman connects to the styrd daemon on your Mac.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
+        CFBundleURLTypes:
+          - CFBundleURLName: $(STYRMAN_BUNDLE_ID).mac.pair
+            CFBundleURLSchemes: [styrman]
+          - CFBundleURLName: $(STYRMAN_BUNDLE_ID).mac.google
+            CFBundleURLSchemes: [$(STYRMAN_GOOGLE_REVERSED_CLIENT_ID)]
+          - CFBundleURLName: $(STYRMAN_BUNDLE_ID).mac.microsoft
+            CFBundleURLSchemes: [msauth.$(STYRMAN_BUNDLE_ID)]
+  StyrmanMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: StyrmanMacTests
+    dependencies:
+      - target: StyrmanMac
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).mactests
 schemes:
   Styrman:
     build:
@@ -224,3 +304,10 @@ schemes:
         StyrmanTests: [test]
     test:
       targets: [StyrmanTests]
+  StyrmanMac:
+    build:
+      targets:
+        StyrmanMac: all
+        StyrmanMacTests: [test]
+    test:
+      targets: [StyrmanMacTests]

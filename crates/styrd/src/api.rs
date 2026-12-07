@@ -313,6 +313,9 @@ fn ws_url(addr: SocketAddr) -> String {
     }
 }
 
+#[path = "results_api.rs"]
+mod results_api;
+
 #[derive(Clone)]
 struct AppState {
     daemon: Arc<Daemon>,
@@ -356,6 +359,24 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             "/v1/admin/requests/{id}/decision",
             post(admin_decide).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
+        .route("/v1/resume/source/{session}", post(resume_source))
+        .route("/v1/resume/checkpoint/{id}", get(resume_checkpoint))
+        .route(
+            "/v1/resume/preview",
+            post(resume_preview).layer(axum::extract::DefaultBodyLimit::max(
+                styr_core::resume::MAX_RESUME_JSON,
+            )),
+        )
+        .route(
+            "/v1/resume/import",
+            post(resume_import).layer(axum::extract::DefaultBodyLimit::max(
+                styr_core::resume::MAX_RESUME_JSON,
+            )),
+        )
+        .route(
+            "/v1/resume/continued",
+            post(resume_record).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/v1/live", get(live_snapshot))
         .route("/v1/brief/{session}", get(session_brief))
         .route(
@@ -366,6 +387,13 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
         )
         .route("/v1/file/{session}/{file}", get(shown_file))
         .route("/v1/mentioned/{session}", get(mentioned_file))
+        .route("/v1/results", get(results_api::list))
+        .route("/v1/results/{id}", get(results_api::detail))
+        .route(
+            "/v1/results/{id}/approve",
+            post(results_api::approve).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route("/v1/results/{id}/file", get(results_api::file))
         .route(
             "/v1/speech",
             get(speech_status)
@@ -1238,6 +1266,7 @@ impl Connection {
                 usage_supported: true,
                 lan_urls,
                 lan_cert,
+                resume_supported: true,
             },
         )
         .await?;
@@ -2314,4 +2343,93 @@ mod name_tests {
             "no addresses to check against: take its word"
         );
     }
+}
+
+async fn resume_job<T: serde::Serialize + Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(err)) if err.downcast_ref::<Denied>().is_some() => {
+            error(StatusCode::FORBIDDEN, &format!("Not allowed: {err}"))
+        }
+        Ok(Err(err)) => error(StatusCode::CONFLICT, &format!("{err:#}")),
+        Err(err) => {
+            tracing::warn!(%err, "resume job failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "resume job failed")
+        }
+    }
+}
+
+async fn resume_source(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(session): axum::extract::Path<String>,
+) -> Response {
+    let session = SessionId::from(session.as_str());
+    let (device, _) = match authed(&st, &headers, Need::Prompt, Some(&session)) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    resume_job(move || st.daemon.stage_checkpoint(&session, &device)).await
+}
+
+async fn resume_checkpoint(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let (device, _) = match authed(&st, &headers, Need::Read, None) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match st.daemon.fetch_checkpoint(&id, &device) {
+        Ok(Some(file)) => Json(file).into_response(),
+        Ok(None) => error(
+            StatusCode::NOT_FOUND,
+            "checkpoint preview expired; open a new preview",
+        ),
+        Err(err) => error(StatusCode::FORBIDDEN, &format!("{err:#}")),
+    }
+}
+
+async fn resume_preview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<styr_core::resume::PreviewResume>,
+) -> Response {
+    let (device, _) = match authed(&st, &headers, Need::Read, None) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    resume_job(move || st.daemon.preview_resume(request, &device)).await
+}
+
+async fn resume_import(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<styr_core::resume::ImportResume>,
+) -> Response {
+    let (device, _) = match authed(&st, &headers, Need::Read, None) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    resume_job(move || st.daemon.import_checkpoint(request, Some(&device))).await
+}
+
+async fn resume_record(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<styr_core::resume::RecordContinuation>,
+) -> Response {
+    let (device, _) = match authed(&st, &headers, Need::Prompt, Some(&request.session)) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    resume_job(move || {
+        st.daemon
+            .record_continuation(&request, &device)
+            .map(|_| serde_json::json!({"ok":true}))
+    })
+    .await
 }

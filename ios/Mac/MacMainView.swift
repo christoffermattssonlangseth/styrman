@@ -1,0 +1,456 @@
+import AppKit
+import SwiftUI
+
+/// Main window of the native macOS Styrman app.
+struct MacMainView: View {
+    @Environment(Machines.self) private var machines
+    @Environment(MacAppState.self) private var appState
+    @State private var expandedLeads: Set<String> = []
+    @State private var showDone = false
+    @State private var renameText = ""
+
+    private var activeSessionId: String? { appState.selection?.sessionId }
+    private var activeConnection: DaemonConnection? {
+        activeSessionId.map { machines.connection(for: $0) }
+    }
+    private var activeSummary: SessionSummary? {
+        activeSessionId.flatMap { activeConnection?.session($0) }
+    }
+
+    private var waitingCount: Int {
+        machines.sessions.filter { $0.status == .needsApproval || $0.status == .waiting }.count
+            + machines.digestItems.count
+    }
+
+    private var windowTitle: String {
+        switch appState.selection {
+        case .inbox: return "Inbox"
+        case .command: return "Command"
+        case .pipeline: return "Pipeline"
+        case .session: return activeSummary.map { $0.name ?? $0.repoName } ?? "Styrman"
+        case nil: return "Styrman"
+        }
+    }
+
+    private var windowSubtitle: String {
+        guard case .session = appState.selection, let s = activeSummary else { return "" }
+        var parts: [String] = []
+        if s.name != nil { parts.append(s.repoName) }
+        if let host = activeConnection?.host, !host.isEmpty { parts.append(host) }
+        parts.append(Theme.label(for: s.status))
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        @Bindable var state = appState
+        NavigationSplitView(columnVisibility: $state.columnVisibility) {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 380)
+        } detail: {
+            detail
+        }
+        .inspector(isPresented: $state.showInspector) {
+            if let id = activeSessionId, let conn = activeConnection {
+                MacInspectorView(sessionId: id)
+                    .environment(conn)
+                    .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
+            } else {
+                ContentUnavailableView(
+                    "No Session Selected",
+                    systemImage: "sidebar.trailing",
+                    description: Text("Select a session to inspect running tasks, helpers, and its goal brief.")
+                )
+            }
+        }
+        .navigationTitle(windowTitle)
+        .navigationSubtitle(windowSubtitle)
+        .toolbar { mainToolbar }
+        .onChange(of: appState.selection, initial: true) { _, sel in
+            machines.activeSessionId = sel?.sessionId
+            if let id = sel?.sessionId, appState.familyPath.last != id {
+                appState.familyPath = [id]
+            } else if sel?.sessionId == nil {
+                appState.familyPath = []
+            }
+        }
+        .onChange(of: machines.requestedSession, initial: true) { _, id in
+            guard let id else { return }
+            appState.selection = .session(id)
+            machines.requestedSession = nil
+        }
+        .onChange(of: machines.requestedInbox) { _, openInbox in
+            guard openInbox else { return }
+            appState.selection = .inbox
+            machines.requestedInbox = false
+        }
+        .onChange(of: machines.macCommand?.id) { _, _ in
+            guard let cmd = machines.macCommand?.command else { return }
+            handleCommand(cmd)
+        }
+        .sheet(isPresented: $state.showNewSession) {
+            MacNewSessionSheet()
+        }
+        .sheet(isPresented: $state.showUsage) {
+            MacUsageSheet()
+                .environment(activeConnection ?? machines.current)
+        }
+        .sheet(isPresented: $state.showChanges) {
+            if let id = activeSessionId, let conn = activeConnection {
+                MacChangesSheet(sessionId: id, cwd: activeSummary?.cwd)
+                    .environment(conn)
+            }
+        }
+        .sheet(isPresented: $state.showBrief) {
+            if let id = activeSessionId, let conn = activeConnection {
+                MacBriefSheet(sessionId: id)
+                    .environment(conn)
+            }
+        }
+        .alert("Rename Session", isPresented: Binding(
+            get: { appState.renaming != nil },
+            set: { if !$0 { appState.renaming = nil } }
+        ), presenting: appState.renaming) { s in
+            TextField("Name", text: $renameText)
+            Button("Rename") {
+                machines.connection(for: s.id).rename(s.id, to: renameText)
+                appState.renaming = nil
+            }
+            if s.name != nil {
+                Button("Clear Name", role: .destructive) {
+                    machines.connection(for: s.id).rename(s.id, to: "")
+                    appState.renaming = nil
+                }
+            }
+            Button("Cancel", role: .cancel) { appState.renaming = nil }
+        } message: { _ in
+            Text("Shown in Styrman and on its tab on the Mac.")
+        }
+        .confirmationDialog("End this session?", isPresented: Binding(
+            get: { appState.ending != nil },
+            set: { if !$0 { appState.ending = nil } }
+        ), titleVisibility: .visible, presenting: appState.ending) { s in
+            Button("End Session", role: .destructive) {
+                machines.connection(for: s.id).endSession(s.id)
+                if appState.selection == .session(s.id) { appState.selection = nil }
+                appState.ending = nil
+            }
+            Button("Cancel", role: .cancel) { appState.ending = nil }
+        } message: { s in
+            Text("Stops \(s.agent.displayName) in \(s.repoName).")
+        }
+    }
+
+    // MARK: - Sidebar
+
+    var sidebar: some View {
+        @Bindable var state = appState
+        return List(selection: $state.selection) {
+            Section("Places") {
+                Label("Inbox", systemImage: waitingCount > 0 ? "tray.full" : "tray")
+                    .tag(MacSelection.inbox)
+                    .badge(waitingCount)
+                Label("Command", systemImage: "sparkles")
+                    .tag(MacSelection.command)
+                Label("Pipeline", systemImage: "checklist")
+                    .tag(MacSelection.pipeline)
+            }
+
+            ForEach(machines.all, id: \.credentials?.deviceId) { conn in
+                let activeSessions = conn.sessions.filter { $0.status != .done }
+                let leads = activeSessions.filter { $0.helperOf == nil }
+                Section {
+                    ForEach(leads) { lead in
+                        let helpers = activeSessions
+                            .filter { $0.helperOf == lead.id }
+                            .sorted { $0.createdMs < $1.createdMs }
+                        let helperAsking = helpers.contains { $0.status == .needsApproval }
+                        if helpers.isEmpty {
+                            sidebarSessionRow(lead, in: conn, helperAsking: false)
+                                .tag(MacSelection.session(lead.id))
+                        } else {
+                            DisclosureGroup(
+                                isExpanded: Binding(
+                                    get: { expandedLeads.contains(lead.id) },
+                                    set: { open in
+                                        if open { expandedLeads.insert(lead.id) } else { expandedLeads.remove(lead.id) }
+                                    }
+                                )
+                            ) {
+                                ForEach(helpers) { helper in
+                                    sidebarSessionRow(helper, in: conn, helperAsking: false, isHelper: true)
+                                        .tag(MacSelection.session(helper.id))
+                                }
+                            } label: {
+                                sidebarSessionRow(lead, in: conn, helperAsking: helperAsking, helperCount: helpers.count)
+                            }
+                            .tag(MacSelection.session(lead.id))
+                        }
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(conn.state == .connected ? Theme.live : (conn.troubled ? Theme.error : .secondary))
+                            .frame(width: 7, height: 7)
+                        Text(conn.host.isEmpty ? "Sessions" : conn.host)
+                    }
+                }
+            }
+
+            let doneSessions = machines.sessions.filter { $0.status == .done && $0.helperOf == nil }
+            if !doneSessions.isEmpty {
+                Section(isExpanded: $showDone) {
+                    ForEach(doneSessions) { s in
+                        sidebarSessionRow(s, in: machines.connection(for: s.id), helperAsking: false)
+                            .tag(MacSelection.session(s.id))
+                    }
+                } header: {
+                    Text("Done (\(doneSessions.count))")
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func sidebarSessionRow(
+        _ s: SessionSummary,
+        in conn: DaemonConnection,
+        helperAsking: Bool,
+        isHelper: Bool = false,
+        helperCount: Int = 0
+    ) -> some View {
+        let needsApproval = s.status == .needsApproval || helperAsking
+        return HStack(spacing: 8) {
+            AgentSquareAvatar(agent: s.agent, size: isHelper ? 18 : 22, radius: isHelper ? 4 : 5)
+                .opacity(s.status == .done ? 0.65 : 1)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(s.name ?? s.repoName)
+                        .font(isHelper ? .callout : .body.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    TimelineView(.periodic(from: s.updated, by: 60)) { ctx in
+                        Text(MacHelpers.relativeAge(s.updated, now: ctx.date))
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(MacHelpers.statusDotColor(s.status, helperAsking: helperAsking))
+                        .frame(width: 6, height: 6)
+                    Text(MacHelpers.statusShortText(s, helperAsking: helperAsking))
+                        .font(.caption)
+                        .foregroundStyle(needsApproval ? Theme.attention : (s.status == .error ? Theme.error : .secondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if helperCount > 0 && !expandedLeads.contains(s.id) {
+                        Text("· \(helperCount)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .badge(needsApproval ? "!" : nil)
+        .contextMenu {
+            Button("Open") { appState.selection = .session(s.id) }
+            Button("Rename…") {
+                renameText = s.name ?? ""
+                appState.renaming = s
+            }
+            if let cwd = s.cwd, MacHelpers.localFolderExists(cwd) {
+                Divider()
+                Button("Open Folder in Finder") { MacHelpers.openInFinder(cwd) }
+                Button("Open Folder in Terminal") { MacHelpers.openInTerminal(cwd) }
+            }
+            Divider()
+            if s.canEnd {
+                Button("End Session", role: .destructive) { appState.ending = s }
+            }
+            Button(s.status == .done ? "Remove" : "Stop Sharing", role: .destructive) {
+                conn.stopSharing(s.id)
+                if appState.selection == .session(s.id) { appState.selection = nil }
+            }
+        }
+    }
+
+    // MARK: - Detail
+
+    @ViewBuilder
+    private var detail: some View {
+        switch appState.selection {
+        case .inbox:
+            MacInboxView()
+        case .command:
+            MacCommandView()
+        case .pipeline:
+            MacPipelineView()
+        case .session(let id):
+            MacConversationView(sessionId: id)
+                .environment(machines.connection(for: id))
+                .environment(\.openInFamily) { target in appState.openInFamily(target) }
+                .id(id)
+        case nil:
+            ContentUnavailableView {
+                Label { Text("No Session Open") } icon: { WheelMark(size: 48) }
+            } description: {
+                Text("Select a session from the sidebar, or press ⌘N to start a new one.")
+            }
+        }
+    }
+
+    // MARK: - Unified Toolbar
+
+    @ToolbarContentBuilder
+    private var mainToolbar: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                appState.showNewSession = true
+            } label: {
+                Label("New Session", systemImage: "plus")
+            }
+            .help("New Session (⌘N)")
+            .disabled(!machines.all.contains { $0.state == .connected })
+        }
+
+        if let summary = activeSummary, let conn = activeConnection, let id = activeSessionId {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if summary.cwd != nil {
+                    Button {
+                        appState.showChanges = true
+                    } label: {
+                        Label("Changes", systemImage: "plusminus")
+                    }
+                    .help("View Changes")
+                }
+
+                let others = MacHelpers.otherAgents(for: summary)
+                if !others.isEmpty {
+                    Menu {
+                        ForEach(others, id: \.self) { a in
+                            Section(a.displayName) {
+                                Button("Second Opinion") {
+                                    _ = conn.sendPrompt(session: id, text: MacHelpers.secondOpinionPrompt(a))
+                                }
+                                if summary.cwd != nil {
+                                    Button("Review Changes") {
+                                        _ = conn.sendPrompt(session: id, text: MacHelpers.reviewPrompt(a))
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Ask Another Agent", systemImage: "person.2")
+                    }
+                    .help("Ask another agent")
+                }
+
+                Button {
+                    appState.showUsage = true
+                } label: {
+                    Label("Usage", systemImage: "gauge.with.dots.needle.33percent")
+                }
+                .help("Usage Limits")
+
+                Button {
+                    appState.showBrief = true
+                } label: {
+                    Label("Goal", systemImage: "scope")
+                }
+                .help("Goal Brief")
+
+                Button {
+                    appState.showInspector.toggle()
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.trailing")
+                }
+                .help("Toggle Inspector")
+            }
+        }
+    }
+
+    // MARK: - Menu Bar Commands
+
+    private var visibleSessionIds: [String] {
+        var ids: [String] = []
+        for conn in machines.all {
+            let active = conn.sessions.filter { $0.status != .done }
+            for lead in active where lead.helperOf == nil {
+                ids.append(lead.id)
+                if expandedLeads.contains(lead.id) {
+                    let helpers = active.filter { $0.helperOf == lead.id }.sorted { $0.createdMs < $1.createdMs }
+                    ids.append(contentsOf: helpers.map(\.id))
+                }
+            }
+        }
+        if showDone {
+            ids.append(contentsOf: machines.sessions.filter { $0.status == .done && $0.helperOf == nil }.map(\.id))
+        }
+        return ids
+    }
+
+    private func handleCommand(_ cmd: Machines.MacCommand) {
+        switch cmd {
+        case .newSession:
+            appState.showNewSession = true
+        case .toggleSidebar:
+            withAnimation {
+                appState.columnVisibility = appState.columnVisibility == .detailOnly ? .all : .detailOnly
+            }
+        case .showInbox:
+            appState.selection = .inbox
+        case .showUsage:
+            appState.showUsage = true
+        case .open(let n):
+            let ids = visibleSessionIds
+            if ids.indices.contains(n - 1) {
+                appState.selection = .session(ids[n - 1])
+            }
+        case .step(let delta):
+            let ids = visibleSessionIds
+            guard !ids.isEmpty else { return }
+            let next = activeSessionId.flatMap { ids.firstIndex(of: $0) }
+                .map { min(max($0 + delta, 0), ids.count - 1) } ?? (delta > 0 ? 0 : ids.count - 1)
+            appState.selection = .session(ids[next])
+        case .approveOpen:
+            guard let id = activeSessionId, let conn = activeConnection else { return }
+            let tl = conn.timeline(for: id)
+            guard let perm = tl.openPermissions.last,
+                  !conn.isApproverOnlyForCurrentUser(tool: perm.tool, cwd: activeSummary?.cwd),
+                  let allow = perm.options.first(where: { $0.kind == .allowOnce }) ?? perm.options.first(where: { $0.kind.isAllow }) else { return }
+            _ = conn.resolvePermission(session: id, request: perm.request, option: allow.id)
+        case .denyOpen:
+            guard let id = activeSessionId, let conn = activeConnection else { return }
+            let tl = conn.timeline(for: id)
+            guard let perm = tl.openPermissions.last,
+                  !conn.isApproverOnlyForCurrentUser(tool: perm.tool, cwd: activeSummary?.cwd),
+                  let deny = perm.options.first(where: { $0.kind == .rejectOnce }) ?? perm.options.first(where: { $0.kind == .rejectAlways }) else { return }
+            _ = conn.resolvePermission(session: id, request: perm.request, option: deny.id)
+        case .stopActive:
+            if let id = activeSessionId, let conn = activeConnection, activeSummary?.hasLiveControls == true {
+                conn.interrupt(id)
+            }
+        case .renameActive:
+            if let s = activeSummary {
+                renameText = s.name ?? ""
+                appState.renaming = s
+            }
+        case .stopSharingActive:
+            if let id = activeSessionId, let conn = activeConnection {
+                conn.stopSharing(id)
+                appState.selection = nil
+            }
+        case .openFamily(let index):
+            guard let id = activeSessionId, let conn = activeConnection else { return }
+            let family = MacHelpers.family(of: id, in: conn.sessions)
+            if family.indices.contains(index) {
+                appState.selection = .session(family[index])
+            }
+        case .refresh:
+            machines.retryAll()
+        }
+    }
+}

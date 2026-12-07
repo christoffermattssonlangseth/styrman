@@ -520,6 +520,8 @@ async fn phone_sends_reports_and_fetches_shown_files() {
             session: Some(sid.to_string()),
             path: fig,
             caption: None,
+            command: None,
+            inputs: vec![],
         })
         .await;
     assert!(matches!(r, styr_core::ipc::Response::Ok), "{r:?}");

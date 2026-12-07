@@ -33,14 +33,24 @@ struct SessionListView: View {
     @State private var showUsage = false
     @State private var showInbox = false
     @State private var showPipeline = false
+    @State private var showResults = false
     #if targetEnvironment(macCatalyst)
     @State private var sidebarNavigation = SidebarNavigation()
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     private var path: [String] {
         get { sidebarNavigation.path }
         nonmutating set { sidebarNavigation.path = newValue }
     }
+    private var isMacSidebar: Bool {
+        #if DEBUG
+        !snapshotSingleColumn
+        #else
+        true
+        #endif
+    }
     #else
     @State private var path: [String] = []
+    private var isMacSidebar: Bool { false }
     #endif
     /// Sections folded shut (Done starts so).
     @State private var folded: Set<String> = ["Done"]
@@ -53,6 +63,7 @@ struct SessionListView: View {
     private var shutHelpers: Set<String> { Set(all.map(\.id)).subtracting(shownHelpers) }
     @State private var ending: SessionSummary?
     @State private var renaming: SessionSummary?
+    @State private var reauthMachine: DaemonConnection?
     @State private var order = SessionOrder.shared
     #if targetEnvironment(macCatalyst)
     @Environment(\.openWindow) private var openWindow
@@ -118,15 +129,18 @@ struct SessionListView: View {
         // The Mac: sessions on the left, the open one on the right. `path` is the
         // same as on the phone: its first id is the open session, the rest are
         // opened on top of it (a helper's chat).
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             sessions
-                .navigationSplitViewColumnWidth(min: 260, ideal: SidebarWidth.saved, max: 480)
+                .navigationSplitViewColumnWidth(min: 240, ideal: SidebarWidth.saved, max: 440)
                 .background(SidebarWidth())
                 // The list's buttons in a bar of their own: in the Mac's toolbar
                 // they crash its layout once a session is open beside them.
-                .safeAreaInset(edge: .bottom) { macBar }
+                .safeAreaInset(edge: .bottom, spacing: 0) { macBar }
         } detail: {
             CatalystSessionDetail(navigation: sidebarNavigation)
+        }
+        .onChange(of: sidebarNavigation.selected, initial: true) { _, selected in
+            machines.activeSessionId = selected
         }
         #else
         NavigationStack(path: $path) {
@@ -134,6 +148,7 @@ struct SessionListView: View {
                 // Each session talks to its own machine.
                 .navigationDestination(for: String.self) { id in
                     SessionDetailView(sessionId: id).environment(owner(id))
+                        .environment(\.openInFamily) { path = HelperNavigation.go(to: $0, in: path) }
                 }
         }
         #endif
@@ -169,21 +184,33 @@ struct SessionListView: View {
                 #if !targetEnvironment(macCatalyst)
                 .toolbar { toolbar }
                 #endif
-                .sheet(isPresented: $showUsage) { UsageView() }
+                .sheet(isPresented: $showUsage) { UsageView().macSheet(width: 520, height: 560) }
                 .sheet(isPresented: $showInbox) {
                     NavigationStack {
                         InboxView(open: { id in showInbox = false; show(id) })
                             .toolbar {
-                                ToolbarItem(placement: .cancellationAction) { Button("Close") { showInbox = false } }
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { showInbox = false }
+                                        .keyboardShortcut(.cancelAction)
+                                }
                             }
                     }
+                    .macSheet(width: 560, height: 580)
                 }
-                .sheet(isPresented: $showPipeline) { PipelineView() }
-                .sheet(isPresented: $showSettings) { SettingsView() }
-                .sheet(isPresented: $showAbout) { AboutView() }
-                .sheet(isPresented: $showNewSession) { NewSessionView() }
+                .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
+                .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
+                .sheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
+                .sheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
+                .sheet(isPresented: $showNewSession) { NewSessionView().macSheet(width: 520, height: 580) }
+                .sheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
                 .refreshable { machines.retryAll() }
                 .onChange(of: machines.requestedSession, initial: true) { _, id in open(id) }
+                .onChange(of: machines.requestedInbox) { _, openInbox in
+                    if openInbox {
+                        machines.requestedInbox = false
+                        showInbox = true
+                    }
+                }
                 .onChange(of: machines.pushedSession) { _, id in
                     guard let id else { return }
                     if path.last != id { path.append(id) }
@@ -240,11 +267,26 @@ struct SessionListView: View {
     // Kept apart from `body`: in one expression it's too much for the type checker.
     private var list: some View {
         List {
+            #if targetEnvironment(macCatalyst)
+            // Like Mail's mailboxes: the places that aren't a session, on top.
+            if isMacSidebar {
+                VStack(spacing: 0) {
+                    MacSidebarPlace(title: "Inbox", symbol: inboxCount == 0 ? "tray" : "tray.full",
+                                    badge: inboxCount) { showInbox = true }
+                    MacSidebarPlace(title: "Command", symbol: "sparkles") { commandMode = true }
+                    MacSidebarPlace(title: "Pipeline", symbol: "checklist") { showPipeline = true }
+                    MacSidebarPlace(title: "Results", symbol: "photo.on.rectangle.angled") { showResults = true }
+                }
+                .plainRow(top: 4, bottom: 6)
+            }
+            #endif
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
             ForEach(machines.all, id: \.credentials?.deviceId) { c in
                 if c.state == .unauthorized {
                     UnpairedCard().environment(c).plainRow()
+                } else if c.needsReauth {
+                    ReauthBanner(connection: c) { reauthMachine = c }.plainRow()
                 } else if machines.several, c.troubled {
                     // One machine down: say so here; the others carry on.
                     OfflineRow().environment(c).plainRow()
@@ -340,6 +382,7 @@ struct SessionListView: View {
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
+                Button { showResults = true } label: { Label("Results", systemImage: "photo.on.rectangle.angled") }
                 Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
                 Divider()
                 Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
@@ -369,43 +412,41 @@ struct SessionListView: View {
             }
     }
 
-    /// The Mac's buttons under the list (with ⌘N and ⌘,).
+    /// The Mac's compact sidebar footer bar (with ⌘N, ⌘I, ⌘, and hover feedback).
     private var macBar: some View {
         VStack(spacing: 0) {
             Divider().overlay(Theme.hairline)
-            HStack(spacing: 10) {
+            HStack(spacing: 4) {
                 Button { showNewSession = true } label: {
-                    Label("New session", systemImage: "plus")
+                    Label("New", systemImage: "plus")
                         .font(.footnote.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
                 }
+                .macHoverHighlight(cornerRadius: 6)
+                .help("New Session (⌘N)")
                 .disabled(!machines.all.contains { $0.state == .connected })
+                // Inbox, Command and Pipeline are the sidebar's first rows; Usage
+                // and Settings live in the menu bar (View, Styrman → Settings… ⌘,).
                 Spacer(minLength: 4)
-                Button { showInbox = true } label: { inboxIcon }
-                    .help("Inbox: everything waiting for you")
-                Button { commandMode = true } label: { Label("Command", systemImage: "sparkles") }
-                    .labelStyle(.iconOnly)
-                    .help("Command: all agents in one feed")
-                Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
-                    .labelStyle(.iconOnly)
-                Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
-                    .labelStyle(.iconOnly)
-                Button { openWindow(id: "settings") } label: { Label("Settings", systemImage: "gearshape") }
-                    .labelStyle(.iconOnly)
-                Button { showAbout = true } label: { Label("About Styrman", systemImage: "info.circle") }
-                    .labelStyle(.iconOnly)
             }
-            .font(.subheadline.weight(.medium))
+            .font(.subheadline)
             .foregroundStyle(Theme.textPrimary)
             .buttonStyle(.plain)
-            .padding(.horizontal, 12)
-            .frame(height: 38)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .background(Theme.canvas)
         }
-        // The menu bar's New Session (⌘N), Session 1…9 (⌘1…⌘9, the sessions as the
-        // list shows them, top to bottom) and Previous/Next Session (⌘↑/⌘↓).
+        // Menu-bar commands for the session list and window navigation.
         .onChange(of: machines.macCommand?.id) { _, _ in
             switch machines.macCommand?.command {
             case .newSession: showNewSession = true
+            case .toggleSidebar:
+                withAnimation(Theme.Motion.snappy) {
+                    columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+                }
+            case .showInbox: showInbox = true
+            case .showUsage: showUsage = true
             case .open(let n): if let id = shownOrder.dropFirst(n - 1).first { path = [id] }
             case .step(let by):
                 let ids = shownOrder
@@ -510,7 +551,34 @@ struct SessionListView: View {
     }
 
     /// "6 more helpers": a session's older helpers, folded under its newest two.
+    @ViewBuilder
     private func moreRow(_ parent: String, _ hidden: Int, last: Bool) -> some View {
+        #if targetEnvironment(macCatalyst)
+        if isMacSidebar {
+            Button {
+                withAnimation(Theme.Motion.snappy) { _ = openHelpers.insert(parent) }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                    Text("\(hidden) more \(hidden == 1 ? "helper" : "helpers")")
+                }
+                .font(.caption).foregroundStyle(Theme.textSecondary)
+                .padding(.leading, 36).padding(.trailing, 10).padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .macHoverHighlight(cornerRadius: 6)
+            .plainRow(top: 1, bottom: 1)
+        } else {
+            cardMoreRow(parent, hidden, last: last)
+        }
+        #else
+        cardMoreRow(parent, hidden, last: last)
+        #endif
+    }
+
+    private func cardMoreRow(_ parent: String, _ hidden: Int, last: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Divider().overlay(Theme.hairline).padding(.leading, 28)
             Button {
@@ -554,7 +622,34 @@ struct SessionListView: View {
     }
 
     /// Folds a session's older helpers away again.
+    @ViewBuilder
     private func lessRow(_ parent: String, last: Bool) -> some View {
+        #if targetEnvironment(macCatalyst)
+        if isMacSidebar {
+            Button {
+                withAnimation(Theme.Motion.snappy) { _ = openHelpers.remove(parent) }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.up").font(.caption2.weight(.semibold))
+                    Text("Show fewer")
+                }
+                .font(.caption).foregroundStyle(Theme.textSecondary)
+                .padding(.leading, 36).padding(.trailing, 10).padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .macHoverHighlight(cornerRadius: 6)
+            .plainRow(top: 1, bottom: 1)
+        } else {
+            cardLessRow(parent, last: last)
+        }
+        #else
+        cardLessRow(parent, last: last)
+        #endif
+    }
+
+    private func cardLessRow(_ parent: String, last: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Divider().overlay(Theme.hairline).padding(.leading, 28)
             Button {
@@ -590,12 +685,81 @@ struct SessionListView: View {
         return nil
     }
 
-    /// One line a session, the section's rows sharing one rounded block.
+    /// One line a session: native source-list row on the Mac, rounded card on iPhone/iPad.
+    @ViewBuilder
     private func row(_ s: SessionSummary, under parent: SessionSummary?, helpers: [AgentKind],
                      first: Bool, last: Bool, gap: CGFloat, familyUpdatedMs: Int64?) -> some View {
+        #if targetEnvironment(macCatalyst)
+        if isMacSidebar {
+            macSourceRow(s, under: parent, helpers: helpers, familyUpdatedMs: familyUpdatedMs)
+        } else {
+            card(s, under: parent, helpers: helpers, first: first, last: last, gap: gap,
+                 familyUpdatedMs: familyUpdatedMs)
+        }
+        #else
         card(s, under: parent, helpers: helpers, first: first, last: last, gap: gap,
              familyUpdatedMs: familyUpdatedMs)
+        #endif
     }
+
+    #if targetEnvironment(macCatalyst)
+    private func macSourceRow(_ s: SessionSummary, under parent: SessionSummary?, helpers: [AgentKind],
+                              familyUpdatedMs: Int64?) -> some View {
+        let connection = owner(s.id)
+        let helpersShut = shutHelpers.contains(s.id)
+        let helperNeedsApproval = parent == nil && helperAsking(s, in: connection) != nil
+        return MacSidebarSessionRow(
+            session: s,
+            helping: parent != nil,
+            machine: machines.machineName(of: s.id),
+            helperCount: helpers.count,
+            helpersShut: helpersShut,
+            helperNeedsApproval: helperNeedsApproval,
+            familyUpdatedMs: familyUpdatedMs,
+            navigation: sidebarNavigation,
+            onOpen: { show(s.id) },
+            onToggleHelpers: helpers.isEmpty ? nil : {
+                withAnimation(Theme.Motion.snappy) {
+                    if helpersShut { shownHelpers.insert(s.id) } else { shownHelpers.remove(s.id) }
+                }
+            }
+        )
+        .listRowInsets(EdgeInsets(top: 1.5, leading: 8, bottom: 1.5, trailing: 8))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .contextMenu {
+            Button { show(s.id) } label: { Label("Open", systemImage: "arrow.up.forward.app") }
+            Button { renaming = s } label: { Label("Rename…", systemImage: "pencil") }
+            if let cwd = s.cwd, MacDesktopActions.localFolderExists(cwd) {
+                Divider()
+                Button { MacDesktopActions.openInFinder(cwd) } label: {
+                    Label("Open Folder in Finder", systemImage: "folder")
+                }
+                Button { MacDesktopActions.openInTerminal(cwd) } label: {
+                    Label("Open Folder in Terminal", systemImage: "terminal")
+                }
+            }
+            if order.mode == .fixed, parent == nil {
+                Divider()
+                Button { withAnimation(.snappy) { order.moveToTop(s.id) } } label: {
+                    Label("Move to Top", systemImage: "arrow.up.to.line")
+                }
+                Button { withAnimation(.snappy) { order.moveToBottom(s.id) } } label: {
+                    Label("Move to Bottom", systemImage: "arrow.down.to.line")
+                }
+            }
+            Divider()
+            if s.canEnd {
+                Button(role: .destructive) { ending = s } label: {
+                    Label("End Session", systemImage: "stop.circle")
+                }
+            }
+            Button(role: .destructive) { connection.stopSharing(s.id) } label: {
+                Label(s.status == .done ? "Remove" : "Stop Sharing", systemImage: "eye.slash")
+            }
+        }
+    }
+    #endif
 
     private func card(_ s: SessionSummary, under parent: SessionSummary?, helpers: [AgentKind],
                       first: Bool, last: Bool, gap: CGFloat, familyUpdatedMs: Int64?) -> some View {
@@ -719,14 +883,191 @@ private struct CatalystSessionDetail: View {
                     .navigationDestination(for: String.self) { id in
                         SessionDetailView(sessionId: id).environment(machines.connection(for: id))
                     }
+                    .environment(\.openInFamily) { navigation.path = HelperNavigation.go(to: $0, in: navigation.path) }
             } else {
                 ContentUnavailableView {
                     Label { Text("No session open") } icon: { WheelMark(size: 48) }
                 } description: {
                     Text("Choose one on the left.")
                 }
+                .background { MacWindowConfigurator(title: "Styrman", subtitle: "") }
             }
         }
+    }
+}
+
+/// Native Mac source-list row: compact, rounded accent-tint selection highlight,
+/// hover highlight, coloured status dot + short label, and indented helpers with
+/// a leading disclosure triangle.
+#if targetEnvironment(macCatalyst)
+/// A sidebar row that isn't a session (Inbox, Command, Pipeline), as Mail lists
+/// its mailboxes: symbol, name, a count at the trailing edge.
+private struct MacSidebarPlace: View {
+    let title: String
+    let symbol: String
+    var badge = 0
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 24)
+                Text(title).foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 4)
+                if badge > 0 {
+                    Text("\(badge)")
+                        .font(.caption.weight(.semibold)).monospacedDigit()
+                        .foregroundStyle(Theme.onSolid)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Theme.attention, in: Capsule())
+                }
+            }
+            .font(.body)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .macHoverHighlight(cornerRadius: 6)
+    }
+}
+#endif
+
+private struct MacSidebarSessionRow: View {
+    let session: SessionSummary
+    let helping: Bool
+    let machine: String?
+    let helperCount: Int
+    let helpersShut: Bool
+    let helperNeedsApproval: Bool
+    let familyUpdatedMs: Int64?
+    let navigation: SidebarNavigation
+    let onOpen: () -> Void
+    let onToggleHelpers: (() -> Void)?
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    private var isSelected: Bool { navigation.selected == session.id }
+    private var isDone: Bool { session.status == .done }
+    private var needsApproval: Bool { session.status == .needsApproval || helperNeedsApproval }
+
+    private var dotColor: Color {
+        if needsApproval { return Theme.attention }
+        switch session.status {
+        case .error: return Theme.error
+        case .working: return Theme.live
+        case .needsApproval: return Theme.attention
+        case .waiting, .done, .unknown: return Theme.textSecondary.opacity(0.45)
+        }
+    }
+
+    private var statusText: String {
+        if needsApproval { return "Needs approval" }
+        switch session.status {
+        case .working: return session.activity?.isEmpty == false ? session.activity! : "Working"
+        case .error: return "Error"
+        case .waiting: return "Answered"
+        case .done: return "Done"
+        case .needsApproval: return "Needs approval"
+        case .unknown: return "—"
+        }
+    }
+
+    private var heading: String {
+        session.name ?? session.repoName
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        HStack(spacing: 6) {
+            if helping {
+                Spacer().frame(width: 24)
+            } else if helperCount > 0, let onToggleHelpers {
+                Button(action: onToggleHelpers) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .rotationEffect(.degrees(helpersShut ? 0 : 90))
+                        .frame(width: 14, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(helpersShut ? "Show \(helperCount) \(helperCount == 1 ? "helper" : "helpers")"
+                                  : "Hide \(helperCount) \(helperCount == 1 ? "helper" : "helpers")")
+            } else {
+                Spacer().frame(width: 14)
+            }
+
+            Button(action: onOpen) {
+                HStack(alignment: .center, spacing: 8) {
+                    AgentSquareAvatar(
+                        agent: session.agent,
+                        size: helping ? 20 : 24,
+                        radius: helping ? 5 : 6
+                    )
+                    .opacity(isDone ? 0.65 : 1)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text(heading)
+                                .font(helping ? .footnote.weight(.medium) : .callout.weight(.medium))
+                                .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if let machine {
+                                Text(machine)
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            let updated = familyUpdatedMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? session.updated
+                            TimelineView(.periodic(from: updated, by: 60)) { context in
+                                Text(SessionCard.ago(updated, now: context.date))
+                                    .font(.caption2)
+                                    .monospacedDigit()
+                                    .foregroundStyle(isSelected ? Theme.textPrimary.opacity(0.65) : Theme.textSecondary.opacity(0.75))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                        }
+
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 6, height: 6)
+                            Text(statusText)
+                                .font(.caption)
+                                .foregroundStyle(needsApproval ? Theme.attention : (session.status == .error ? Theme.error : Theme.textSecondary))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if !helping, helperCount > 0, helpersShut {
+                                Text("· \(helperCount) \(helperCount == 1 ? "helper" : "helpers")")
+                                    .font(.caption2)
+                                    .foregroundStyle(isSelected ? Theme.textPrimary.opacity(0.65) : Theme.textSecondary.opacity(0.8))
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, helping ? 5 : 6)
+        .background {
+            if isSelected {
+                shape.fill(Color.accentColor.opacity(scheme == .dark ? 0.24 : 0.16))
+            } else if hovering {
+                shape.fill(Theme.textPrimary.opacity(0.06))
+            }
+        }
+        .onHover { hovering = $0 }
+        .contentShape(shape)
     }
 }
 
@@ -771,6 +1112,7 @@ struct SessionQuickApproval: View {
     var cwd: String?
     let permission: PermissionItem
     @State private var answering = false
+    @State private var showWorkspaceRule = false
 
     var body: some View {
         if let allow = permission.options.first(where: { $0.kind == .allowOnce }) {
@@ -798,20 +1140,42 @@ struct SessionQuickApproval: View {
                 }
                 let deny = permission.options.first(where: { $0.kind == .rejectOnce })
                 let rest = permission.options.filter { $0.id != allow.id && $0.id != deny?.id }
-                // In a narrow column (the Mac's sidebar) or large Dynamic Type, fall back to
-                // icon-only buttons so labels never squeeze into vertical slivers.
-                ViewThatFits(in: .horizontal) {
-                    approvalButtons(allow: allow, deny: deny, rest: rest, compact: false)
-                    approvalButtons(allow: allow, deny: deny, rest: rest, compact: true)
+                let teamWorkspace = connection.canManageWorkspaceRules(for: cwd) ? connection.workspace(for: cwd) : nil
+                if connection.isApproverOnlyForCurrentUser(tool: permission.tool, cwd: cwd) {
+                    Label("Waiting for an approver", systemImage: "lock.shield")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                } else {
+                    // In a narrow column (the Mac's sidebar) or large Dynamic Type, fall back to
+                    // icon-only buttons so labels never squeeze into vertical slivers.
+                    ViewThatFits(in: .horizontal) {
+                        approvalButtons(allow: allow, deny: deny, rest: rest, teamWorkspace: teamWorkspace, compact: false)
+                        approvalButtons(allow: allow, deny: deny, rest: rest, teamWorkspace: teamWorkspace, compact: true)
+                    }
+                    .disabled(answering || connection.state != .connected)
                 }
-                .disabled(answering || connection.state != .connected)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .sheet(isPresented: $showWorkspaceRule) {
+                if let ws = connection.workspace(for: cwd) {
+                    let cmd = ["command", "CommandLine", "Command"].compactMap { permission.tool.input[$0]?.string }.first
+                    AlwaysAllowWorkspaceSheet(workspace: ws, tool: permission.tool, command: cmd) { toolKind, prefix in
+                        answer(allow)
+                        _ = try await connection.submitAdminRequest(.addWorkspaceRule(
+                            workspace: ws.id,
+                            toolKind: toolKind,
+                            prefix: prefix,
+                            level: .autoAllow,
+                            allowShellChaining: false
+                        ))
+                    }
+                }
+            }
         }
     }
 
     private func approvalButtons(allow: PermissionOption, deny: PermissionOption?, rest: [PermissionOption],
-                                 compact: Bool) -> some View {
+                                 teamWorkspace: TeamWorkspace?, compact: Bool) -> some View {
         HStack(spacing: Theme.Spacing.sm) {
             Button { answer(allow) } label: {
                 Label("Allow once", systemImage: "checkmark")
@@ -829,8 +1193,16 @@ struct SessionQuickApproval: View {
                 .buttonStyle(StyrmanDestructiveButtonStyle())
                 .accessibilityLabel("Deny")
             }
-            if !rest.isEmpty {
+            if !rest.isEmpty || teamWorkspace != nil {
                 Menu {
+                    if let ws = teamWorkspace {
+                        Button {
+                            showWorkspaceRule = true
+                        } label: {
+                            Label("Always allow in \(ws.name)…", systemImage: "checkmark.shield")
+                        }
+                        if !rest.isEmpty { Divider() }
+                    }
                     ForEach(rest) { opt in
                         Button(opt.label, role: (opt.kind == .rejectOnce || opt.kind == .rejectAlways) ? .destructive : nil) {
                             answer(opt)
@@ -1057,135 +1429,6 @@ enum SessionLine: Identifiable, Equatable {
 /// under Needs attention, so it's never buried. A helper that has answered waits
 /// for the agent that asked it, not for you. A helper whose agent is gone stands
 /// on its own.
-enum SessionSection: Comparable {
-    /// Family precedence: a waiting lead with a working helper stays in `.working`
-    /// (except `.needsApproval`/`.error`, which always lift the family to `.needsYou`).
-    case working, needsYou, done
-
-    /// Display order in the session list: what needs you rises to the top.
-    static let displayOrder: [SessionSection] = [.needsYou, .working, .done]
-
-    var title: String {
-        switch self {
-        case .needsYou: "Needs you"
-        case .working: "Working"
-        case .done: "Done"
-        }
-    }
-
-    static let legacyNeedsTitle = "Needs attention"
-
-    /// Migrate persisted/in-memory folded section titles from the old "Needs attention"
-    /// label to "Needs you" so a folded section stays folded.
-    static func migrateFolded(_ keys: Set<String>) -> Set<String> {
-        guard keys.contains(legacyNeedsTitle) else { return keys }
-        var out = keys
-        out.remove(legacyNeedsTitle)
-        out.insert(SessionSection.needsYou.title)
-        return out
-    }
-
-    static func of(_ s: SessionSummary, in all: [SessionSummary]) -> SessionSection {
-        let top = root(of: s, in: all)
-        let family = all.filter { $0.id == top.id || root(of: $0, in: all).id == top.id } + [s]
-        if family.contains(where: { $0.status == .needsApproval || $0.status == .error }) { return .needsYou }
-        return family.map(own).min() ?? own(s)
-    }
-
-    /// The session's own section, ignoring its family.
-    static func own(_ s: SessionSummary) -> SessionSection {
-        if s.isResting { return .done }
-        switch s.status {
-        case .needsApproval, .waiting, .error: return .needsYou
-        case .working: return .working
-        case .done, .unknown: return .done
-        }
-    }
-
-    /// Every session's section at once: each family's worked out once.
-    static func sections(_ all: [SessionSummary]) -> [String: SessionSection] {
-        var rootOf: [String: String] = [:]
-        var families: [String: [SessionSummary]] = [:]
-        for s in all {
-            let r = root(of: s, in: all).id
-            rootOf[s.id] = r
-            families[r, default: []].append(s)
-        }
-        var byRoot: [String: SessionSection] = [:]
-        var out: [String: SessionSection] = [:]
-        for s in all {
-            let r = rootOf[s.id] ?? s.id
-            if let known = byRoot[r] {
-                out[s.id] = known
-                continue
-            }
-            let family = families[r] ?? [s]
-            let section = family.contains { $0.status == .needsApproval || $0.status == .error } ? .needsYou : family.map(own).min() ?? own(s)
-            byRoot[r] = section
-            out[s.id] = section
-        }
-        return out
-    }
-
-    /// The session at the top of `s`'s helpers chain (that's in the list). Two that
-    /// asked each other have no top: each counts as its own.
-    static func root(of s: SessionSummary, in all: [SessionSummary]) -> SessionSummary {
-        var current = s
-        var seen: Set<String> = [s.id]
-        while let up = current.helperOf, let parent = all.first(where: { $0.id == up }) {
-            if seen.contains(parent.id) { return s }
-            seen.insert(parent.id)
-            current = parent
-        }
-        return current
-    }
-}
-
-extension SessionSummary {
-    /// The list's order: newest session first. Fixed, so a session doesn't jump
-    /// about each time it does something (only moving between sections).
-    static func newerFirst(_ a: SessionSummary, _ b: SessionSummary) -> Bool {
-        a.createdMs != b.createdMs ? a.createdMs > b.createdMs : a.id > b.id
-    }
-
-    /// When the agent last answered or asked something (an older Mac's daemon
-    /// doesn't say: its last activity).
-    var spokeOrUpdatedMs: Int64 { spokeMs ?? updatedMs }
-
-    /// The time shown on a lead card and used to order the family: when the lead
-    /// last answered or asked you something, or a helper asked you something (a
-    /// helper's answers go to the agent that asked it, not to you).
-    static func familyActivity(_ all: [SessionSummary]) -> (roots: [String: String], latest: [String: Int64]) {
-        var rootOf: [String: String] = [:]
-        var latest: [String: Int64] = [:]
-        for s in all {
-            let r = SessionSection.root(of: s, in: all).id
-            rootOf[s.id] = r
-            guard s.id == r || s.status == .needsApproval || s.status == .error else { continue }
-            latest[r] = max(latest[r] ?? .min, s.spokeOrUpdatedMs)
-        }
-        return (rootOf, latest)
-    }
-
-    /// Where the agent answered or asked something last comes first (not every
-    /// step while it works). A session and its helpers move together, so they
-    /// stay one card.
-    static func byActivity(_ all: [SessionSummary]) -> [SessionSummary] {
-        let (rootOf, latest) = familyActivity(all)
-        return all.sorted { a, b in
-            let ra = rootOf[a.id] ?? a.id, rb = rootOf[b.id] ?? b.id
-            let la = latest[ra] ?? a.spokeOrUpdatedMs, lb = latest[rb] ?? b.spokeOrUpdatedMs
-            if la != lb { return la > lb }
-            if ra != rb { return ra > rb }
-            if (a.id == ra) != (b.id == rb) { return a.id == ra }
-            return newerFirst(a, b)
-        }
-    }
-
-    /// A helper that answered and waits for its agent, not for you.
-    var isResting: Bool { helperOf != nil && status == .waiting }
-}
-
 /// A row greys a little under your finger.
 private struct RowPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -1278,7 +1521,12 @@ private struct HelperAvatarToggle: View {
     @ScaledMetric(relativeTo: .caption) private var circleSize: CGFloat = 22
 
     var body: some View {
+        #if targetEnvironment(macCatalyst)
+        // The Mac's sidebar is narrow: two faces and "+n", so the name keeps its room.
+        let shown = Array(agents.prefix(2))
+        #else
         let shown = Array(agents.prefix(3))
+        #endif
         let extra = agents.count - shown.count
         let d = min(circleSize, 28)
         Button(action: action) {
@@ -1346,6 +1594,23 @@ struct SessionCard: View {
         .animation(reduceMotion ? nil : Theme.Motion.snappy, value: session.status)
     }
 
+    private var title: some View {
+        Text(heading)
+            .font(.headline.weight(.semibold))
+            .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
+            .lineLimit(1)
+    }
+
+    private func machineTag(_ machine: String) -> some View {
+        Text(machine)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(Theme.textSecondary)
+            .lineLimit(1)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Theme.bubble, in: Capsule())
+            .accessibilityLabel("on \(machine)")
+    }
+
     private var leadBody: some View {
         #if targetEnvironment(macCatalyst)
         let avatarSize: CGFloat = 32
@@ -1370,19 +1635,16 @@ struct SessionCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 Button { onOpen?() } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(heading)
-                                .font(.headline.weight(.semibold))
-                                .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
-                                .lineLimit(1)
-                            if let machine {
-                                Text(machine)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Theme.bubble, in: Capsule())
-                                    .layoutPriority(-1)
-                                    .accessibilityLabel("on \(machine)")
+                            // The name first: the machine's tag shows only whole, when
+                            // there's room for it beside the whole name ("C…" said nothing
+                            // and cut the name to "st…").
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    title.fixedSize()
+                                    if let machine { machineTag(machine).fixedSize() }
+                                }
+                                title.fixedSize()
+                                title
                             }
                             if session.worker {
                                 Label("Worker", systemImage: "checklist")
@@ -1627,13 +1889,6 @@ private struct UnpairedCard: View {
     }
 }
 
-func shortPath(_ p: String) -> String {
-    if let r = p.range(of: #"^/Users/[^/]+"#, options: .regularExpression) {
-        return "~" + p[r.upperBound...]
-    }
-    return p
-}
-
 /// What the wheel in the corner opens: what this is, which version, where to read more.
 struct AboutView: View {
     @Environment(DaemonConnection.self) private var connection
@@ -1861,7 +2116,7 @@ struct SidebarWidth: UIViewControllerRepresentable {
     private static let key = "sidebarWidth"
     static var saved: CGFloat {
         let w = UserDefaults.standard.double(forKey: key)
-        return w >= 260 && w <= 480 ? w : 300
+        return w >= 240 && w <= 440 ? w : 280
     }
 
     func makeUIViewController(context: Context) -> Probe { Probe() }
@@ -1875,8 +2130,8 @@ struct SidebarWidth: UIViewControllerRepresentable {
             super.viewDidAppear(animated)
             guard let split = splitViewController, !set else { return }
             set = true
-            split.minimumPrimaryColumnWidth = 260
-            split.maximumPrimaryColumnWidth = 480
+            split.minimumPrimaryColumnWidth = 240
+            split.maximumPrimaryColumnWidth = 440
             split.preferredPrimaryColumnWidth = SidebarWidth.saved
         }
 
@@ -1884,7 +2139,7 @@ struct SidebarWidth: UIViewControllerRepresentable {
             super.viewDidLayoutSubviews()
             // Keep the width you drag to.
             let w = view.bounds.width
-            if set, w >= 260, w <= 480, abs(w - SidebarWidth.saved) >= 1 {
+            if set, w >= 240, w <= 440, abs(w - SidebarWidth.saved) >= 1 {
                 UserDefaults.standard.set(Double(w), forKey: SidebarWidth.key)
             }
         }

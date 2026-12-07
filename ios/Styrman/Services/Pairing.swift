@@ -3,12 +3,15 @@
 
 import Foundation
 import Security
+#if canImport(UIKit)
 import UIKit
+#endif
 
 struct PairingLink: Equatable, Sendable {
     let wsURL: URL
     let code: String
     let host: String
+    let requiresSignIn: Bool
 
     /// Parse a `styrman://pair` link (from the QR code or the camera app).
     init?(url: URL) {
@@ -17,13 +20,14 @@ struct PairingLink: Equatable, Sendable {
         func q(_ k: String) -> String? { items.first { $0.name == k }?.value }
         guard let u = q("url"), let ws = URL(string: u), ["ws", "wss"].contains(ws.scheme ?? ""),
               let code = q("code"), !code.isEmpty else { return nil }
-        self.init(wsURL: ws, code: code, host: q("name") ?? ws.host() ?? "Mac")
+        self.init(wsURL: ws, code: code, host: q("name") ?? ws.host() ?? "Mac", requiresSignIn: q("signin") == "1")
     }
 
-    init(wsURL: URL, code: String, host: String) {
+    init(wsURL: URL, code: String, host: String, requiresSignIn: Bool = false) {
         self.wsURL = wsURL
         self.code = code
         self.host = host
+        self.requiresSignIn = requiresSignIn
     }
 
     /// Manual entry: address like `100.1.2.3:4719`, `ws://…/v1/ws`, or a MagicDNS name.
@@ -62,7 +66,7 @@ enum PairingError: LocalizedError {
 enum Pairing {
     /// What the Mac lists this device as (`styr devices`).
     @MainActor static var deviceName: String {
-        #if targetEnvironment(macCatalyst)
+        #if targetEnvironment(macCatalyst) || os(macOS)
         // UIDevice names a Mac "iPad"; its own name says which Mac.
         let host = ProcessInfo.processInfo.hostName
         return host.components(separatedBy: ".").first.flatMap { $0.isEmpty ? nil : $0 } ?? "Mac"
@@ -71,12 +75,14 @@ enum Pairing {
         #endif
     }
 
-    static func pair(_ link: PairingLink, deviceName: String) async throws -> Credentials {
+    static func pair(_ link: PairingLink, deviceName: String, proof: SignInProof? = nil) async throws -> Credentials {
         var req = URLRequest(url: link.httpBase.appending(path: "v1/pair"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 15
-        req.httpBody = try JSONEncoder().encode(PairRequest(code: link.code, deviceName: deviceName))
+        req.httpBody = try JSONEncoder().encode(
+            PairRequest(code: link.code, deviceName: deviceName, provider: proof?.provider, idToken: proof?.idToken)
+        )
         let (data, resp): (Data, URLResponse)
         do {
             (data, resp) = try await URLSession.shared.data(for: req)
@@ -84,7 +90,13 @@ enum Pairing {
             throw PairingError.unreachable(error.localizedDescription)
         }
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 401 { throw PairingError.rejected }
+        if status == 401 || status == 403 {
+            let apiErr = TeamAPIError.parse(status: status, data: data)
+            if !apiErr.serverMessage.isEmpty || proof != nil {
+                throw apiErr
+            }
+            throw PairingError.rejected
+        }
         guard status == 200 else { throw PairingError.server(status) }
         let r = try JSONDecoder().decode(PairResponse.self, from: data)
         return Credentials(wsURL: link.wsURL, token: r.token, deviceId: r.deviceId, host: r.host)

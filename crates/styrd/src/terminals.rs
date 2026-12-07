@@ -1041,9 +1041,11 @@ impl Daemon {
             (None, Some(prev))
                 if !prev.answered
                     && !prev.prompt.options.is_empty()
-                    && self.summary(&prev.session).ok().flatten().is_some_and(|s| {
-                        s.agent == styr_core::ids::AgentKind::Codex
-                    }) =>
+                    && self
+                        .summary(&prev.session)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.agent == styr_core::ids::AgentKind::Codex) =>
             {
                 if let Some(e) = self.terminals.lock().on_screen.get_mut(launch) {
                     if e.gone_since.is_none() {
@@ -1183,8 +1185,14 @@ mod tests {
         assert!(super::same_dialog(menu, screen));
         // The command on one line in the menu, wrapped on the screen.
         let wrapped = "  $ git -c user.name=me -c\n  user.email=me@x.org commit\n  a.py b.py\n\u{203a} 1. Yes, proceed (y)";
-        assert!(super::same_dialog("$ git -c user.name=me -c user.email=me@x.org commit a.py b.py", wrapped));
-        assert!(!super::same_dialog(menu, "  Reason: Something else entirely here\n  Press enter"));
+        assert!(super::same_dialog(
+            "$ git -c user.name=me -c user.email=me@x.org commit a.py b.py",
+            wrapped
+        ));
+        assert!(!super::same_dialog(
+            menu,
+            "  Reason: Something else entirely here\n  Press enter"
+        ));
     }
 
     #[test]

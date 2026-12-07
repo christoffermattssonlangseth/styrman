@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -343,6 +343,33 @@ impl Store {
                  CREATE INDEX admin_requests_status ON admin_requests(status, created_ms);",
             )?;
             tx.pragma_update(None, "user_version", 11)?;
+            tx.commit()?;
+        }
+
+        if version < 12 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS workspace_rules (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                    tool_kind TEXT NOT NULL,
+                    prefix TEXT,
+                    level TEXT NOT NULL,
+                    allow_shell_chaining INTEGER NOT NULL DEFAULT 0,
+                    added_by TEXT,
+                    added_ms INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS workspace_rules_ws ON workspace_rules(workspace_id, added_ms);",
+            )?;
+            tx.pragma_update(None, "user_version", 12)?;
+            tx.commit()?;
+        }
+
+        // v13: result packages (lab notebook), see results_store.rs.
+        if version < 13 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(results_store::SCHEMA_V13)?;
+            tx.pragma_update(None, "user_version", 13)?;
             tx.commit()?;
         }
 
@@ -1010,6 +1037,19 @@ impl Store {
         Ok(event)
     }
 
+    pub(crate) fn first_user_prompt(&self, session: &SessionId) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json_extract(body, '$.text') FROM events
+             WHERE session_id = ?1 AND kind = 'user_message' ORDER BY seq LIMIT 1",
+                [session.as_str()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Up to `limit` events after `since_seq`. A row that no longer decodes (written
     /// by a newer or broken build) is skipped and logged, never an error: one bad
     /// row must not break every backfill.
@@ -1532,6 +1572,9 @@ mod team_store;
 
 #[path = "workspace_store.rs"]
 mod workspace_store;
+
+#[path = "results_store.rs"]
+pub(crate) mod results_store;
 
 #[cfg(test)]
 mod tests {

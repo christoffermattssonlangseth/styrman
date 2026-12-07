@@ -2,6 +2,7 @@ use super::*;
 use styr_core::event::{PermissionOption, ToolInfo};
 use styr_core::ids::RequestId;
 use styr_core::ipc::{WorkspaceInfo, WorkspacePersonInfo};
+use styr_core::team::{ApprovalLevel, WorkspaceApprovalRule};
 
 impl Store {
     pub(crate) fn add_workspace(&self, id: &str, name: &str, path: &Path, now: i64) -> Result<()> {
@@ -65,6 +66,74 @@ impl Store {
         Ok(changed != 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_workspace_rule(
+        &self,
+        id: &str,
+        workspace: &str,
+        tool_kind: &str,
+        prefix: Option<&str>,
+        level: ApprovalLevel,
+        allow_shell_chaining: bool,
+        added_by: Option<&str>,
+        now: i64,
+    ) -> Result<WorkspaceApprovalRule> {
+        self.conn.execute(
+            "INSERT INTO workspace_rules
+             (id, workspace_id, tool_kind, prefix, level, allow_shell_chaining, added_by, added_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                workspace,
+                tool_kind,
+                prefix,
+                level.as_str(),
+                allow_shell_chaining,
+                added_by,
+                now
+            ],
+        )?;
+        Ok(WorkspaceApprovalRule {
+            id: id.into(),
+            tool_kind: tool_kind.into(),
+            prefix: prefix.map(str::to_owned),
+            level,
+            allow_shell_chaining,
+            added_by: added_by.map(str::to_owned),
+            added_ms: now,
+        })
+    }
+
+    pub(crate) fn remove_workspace_rule(&self, workspace: &str, rule_id: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM workspace_rules WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace, rule_id],
+        )? != 0)
+    }
+
+    pub(crate) fn workspace_rules(&self, workspace: &str) -> Result<Vec<WorkspaceApprovalRule>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, tool_kind, prefix, level, allow_shell_chaining, added_by, added_ms
+             FROM workspace_rules WHERE workspace_id = ?1 ORDER BY added_ms, rowid",
+        )?;
+        let rows = stmt.query_map([workspace], |r| {
+            let level_str: String = r.get(3)?;
+            let level = level_str
+                .parse::<ApprovalLevel>()
+                .unwrap_or(ApprovalLevel::Approver);
+            Ok(WorkspaceApprovalRule {
+                id: r.get(0)?,
+                tool_kind: r.get(1)?,
+                prefix: r.get(2)?,
+                level,
+                allow_shell_chaining: r.get(4)?,
+                added_by: r.get(5)?,
+                added_ms: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub(crate) fn workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         let mut stmt = self
             .conn
@@ -78,6 +147,7 @@ impl Store {
                     created_ms: r.get(3)?,
                     people: vec![],
                     allow: vec![],
+                    rules: vec![],
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -103,6 +173,7 @@ impl Store {
             workspace.allow = allow
                 .query_map([&workspace.id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
+            workspace.rules = self.workspace_rules(&workspace.id)?;
         }
         Ok(workspaces)
     }
@@ -216,8 +287,58 @@ mod tests {
                 .conn
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            11
+            13
         );
+    }
+
+    #[test]
+    fn workspace_rules_crud_and_cascade_on_workspace_delete() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .add_workspace("ws1", "Harbor", Path::new("/work/harbor"), 1)
+            .unwrap();
+        let r1 = store
+            .add_workspace_rule(
+                "r1",
+                "ws1",
+                "execute",
+                Some("cargo test"),
+                ApprovalLevel::AutoAllow,
+                false,
+                Some("Alice"),
+                100,
+            )
+            .unwrap();
+        assert_eq!(r1.level, ApprovalLevel::AutoAllow);
+        let list = store.workspace_rules("ws1").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].prefix.as_deref(), Some("cargo test"));
+        assert_eq!(list[0].added_by.as_deref(), Some("Alice"));
+
+        let ws = store
+            .workspace_for_path(Path::new("/work/harbor/src"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ws.rules.len(), 1);
+
+        assert!(store.remove_workspace_rule("ws1", "r1").unwrap());
+        assert!(!store.remove_workspace_rule("ws1", "r1").unwrap());
+        assert!(store.workspace_rules("ws1").unwrap().is_empty());
+
+        store
+            .add_workspace_rule(
+                "r2",
+                "ws1",
+                "edit",
+                None,
+                ApprovalLevel::Approver,
+                false,
+                None,
+                200,
+            )
+            .unwrap();
+        assert!(store.remove_workspace("ws1").unwrap());
+        assert!(store.workspace_rules("ws1").unwrap().is_empty());
     }
 
     #[test]

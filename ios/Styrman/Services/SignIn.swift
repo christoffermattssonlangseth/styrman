@@ -5,7 +5,11 @@ import AuthenticationServices
 import CryptoKit
 import Foundation
 import Security
+#if os(macOS)
+import AppKit
+#elseif canImport(UIKit)
 import UIKit
+#endif
 
 enum IdentityProvider: String, CaseIterable, Sendable, Hashable {
     case google
@@ -100,10 +104,23 @@ enum SignIn {
         }
     }
 
-    static func tokenEndpoint(for provider: IdentityProvider) -> String {
+    static func tokenEndpoint(for provider: IdentityProvider, authority: String? = nil) -> String {
         switch provider {
-        case .google: googleTokenEndpoint
-        case .microsoft: microsoftTokenEndpoint
+        case .google:
+            return googleTokenEndpoint
+        case .microsoft:
+            let tenant = (authority?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "organizations"
+            return "https://login.microsoftonline.com/\(tenant)/oauth2/v2.0/token"
+        }
+    }
+
+    static func authEndpoint(for provider: IdentityProvider, authority: String? = nil) -> String {
+        switch provider {
+        case .google:
+            return googleAuthEndpoint
+        case .microsoft:
+            let tenant = (authority?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "organizations"
+            return "https://login.microsoftonline.com/\(tenant)/oauth2/v2.0/authorize"
         }
     }
 
@@ -133,12 +150,10 @@ enum SignIn {
         challenge: String,
         state: String,
         nonce: String,
-        loginHint: String? = nil
+        loginHint: String? = nil,
+        authority: String? = nil
     ) throws -> URL {
-        let endpoint = switch provider {
-        case .google: googleAuthEndpoint
-        case .microsoft: microsoftAuthEndpoint
-        }
+        let endpoint = authEndpoint(for: provider, authority: authority)
         guard var comps = URLComponents(string: endpoint) else {
             throw SignInError.invalidURL
         }
@@ -214,11 +229,14 @@ enum SignIn {
     static func idToken(
         provider: IdentityProvider,
         nonce: String,
+        clientID explicitClientID: String? = nil,
+        authority: String? = nil,
         loginHint: String? = nil,
         bundle: Bundle = .main,
         session urlSession: URLSession = .shared
     ) async throws -> String {
-        guard let clientID = clientID(for: provider, bundle: bundle) else {
+        let trimmedExplicit = explicitClientID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let clientID = (trimmedExplicit?.isEmpty == false ? trimmedExplicit : nil) ?? clientID(for: provider, bundle: bundle) else {
             throw SignInError.notConfigured(provider)
         }
         let bid = bundleID(bundle: bundle)
@@ -232,7 +250,8 @@ enum SignIn {
             challenge: challenge,
             state: state,
             nonce: nonce,
-            loginHint: loginHint
+            loginHint: loginHint,
+            authority: authority
         )
         let scheme = callbackScheme(provider: provider, clientID: clientID, bundleID: bid)
         let callbackURL = try await runWebAuth(url: authURL, callbackScheme: scheme)
@@ -241,6 +260,7 @@ enum SignIn {
             provider: provider,
             clientID: clientID,
             bundleID: bid,
+            authority: authority,
             code: code,
             verifier: verifier,
             session: urlSession
@@ -291,11 +311,12 @@ enum SignIn {
         provider: IdentityProvider,
         clientID: String,
         bundleID: String,
+        authority: String? = nil,
         code: String,
         verifier: String,
         session: URLSession
     ) async throws -> String {
-        guard let url = URL(string: tokenEndpoint(for: provider)) else {
+        guard let url = URL(string: tokenEndpoint(for: provider, authority: authority)) else {
             throw SignInError.invalidURL
         }
         var req = URLRequest(url: url)
@@ -328,9 +349,13 @@ enum SignIn {
 @MainActor
 private final class PresentationAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
     func resolveWindow() -> ASPresentationAnchor? {
+        #if os(macOS)
+        return NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first
+        #else
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let active = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
         return active?.windows.first(where: \.isKeyWindow) ?? active?.windows.first
+        #endif
     }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {

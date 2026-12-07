@@ -111,10 +111,26 @@ fn git_cmd(
     index: Option<&Path>,
     extra_env: &[(&str, &str)],
 ) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(dir, args, index, extra_env, usize::MAX)?).into_owned())
+}
+
+pub(crate) fn git_bytes(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    extra_env: &[(&str, &str)],
+    limit: usize,
+) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
-        .args(["-c", "core.quotepath=off", "--no-pager"])
+        .args([
+            "-c",
+            "core.quotepath=off",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--no-pager",
+        ])
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -128,13 +144,14 @@ fn git_cmd(
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().context("couldn't run git")?;
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+    let drain = |pipe: Option<Box<dyn Read + Send>>, limit: usize| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+            if let Some(p) = pipe {
+                p.take((limit as u64).saturating_add(1))
+                    .read_to_end(&mut buf)?;
             }
-            buf
+            Ok::<_, std::io::Error>(buf)
         })
     };
     let stdout = drain(
@@ -142,12 +159,14 @@ fn git_cmd(
             .stdout
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        limit,
     );
     let stderr = drain(
         child
             .stderr
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        64 * 1024,
     );
 
     let started = Instant::now();
@@ -162,15 +181,26 @@ fn git_cmd(
         }
         std::thread::sleep(Duration::from_millis(15));
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let stdout = stdout
+        .join()
+        .map_err(|_| anyhow::anyhow!("couldn't read Git output"))??;
+    let stderr = stderr
+        .join()
+        .map_err(|_| anyhow::anyhow!("couldn't read Git error"))??;
+    if stdout.len() > limit {
+        return Err(ResumeLimit.into());
+    }
     if !status.success() {
         bail!("{}", String::from_utf8_lossy(&stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok(stdout)
 }
 
-fn git_root(dir: &Path) -> Option<PathBuf> {
+#[derive(Debug, thiserror::Error)]
+#[error("checkpoint exceeds the transfer size limit")]
+pub(crate) struct ResumeLimit;
+
+pub(crate) fn git_root(dir: &Path) -> Option<PathBuf> {
     git_cmd(dir, &["rev-parse", "--show-toplevel"], None, &[])
         .ok()
         .map(|s| PathBuf::from(s.trim()))
@@ -198,7 +228,7 @@ fn checkpoint_ref(session: &str, seq: u64) -> String {
 }
 
 /// Check file count and per-file size cap across tracked + untracked-not-ignored files.
-fn check_limits(root: &Path, limits: Limits) -> Result<Option<String>> {
+pub(crate) fn check_limits(root: &Path, limits: Limits) -> Result<Option<String>> {
     let raw = git_cmd(
         root,
         &[
@@ -241,11 +271,17 @@ fn check_limits(root: &Path, limits: Limits) -> Result<Option<String>> {
 /// Build a git tree representing the current work tree (tracked + untracked-not-ignored)
 /// using a temporary index so `.git/index`, `HEAD`, branches, and stash are untouched.
 fn snapshot_tree(root: &Path) -> Result<String> {
+    snapshot_tree_excluding(root, &[])
+}
+
+pub(crate) fn snapshot_tree_excluding(root: &Path, exclusions: &[&str]) -> Result<String> {
     let tmp = TempIndex::new();
     if git_cmd(root, &["rev-parse", "--verify", "-q", "HEAD"], None, &[]).is_ok() {
         git_cmd(root, &["read-tree", "HEAD"], Some(&tmp.path), &[])?;
     }
-    git_cmd(root, &["add", "-A"], Some(&tmp.path), &[])?;
+    let mut args = vec!["add", "-A", "--", "."];
+    args.extend(exclusions);
+    git_cmd(root, &args, Some(&tmp.path), &[])?;
     let tree = git_cmd(root, &["write-tree"], Some(&tmp.path), &[])?;
     Ok(tree.trim().to_owned())
 }

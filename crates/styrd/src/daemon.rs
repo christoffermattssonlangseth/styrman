@@ -64,8 +64,15 @@ pub(crate) enum PhoneDisconnect {
 #[path = "team.rs"]
 pub(crate) mod team;
 
+#[path = "resume.rs"]
+pub(crate) mod resume;
+
+#[path = "results.rs"]
+pub(crate) mod results;
+
 pub struct Daemon {
     inner: Mutex<Inner>,
+    resume_drafts: Mutex<HashMap<String, resume::Draft>>,
     bus: broadcast::Sender<BusMsg>,
     pub auth: crate::auth::Auth,
     pub(crate) jwks: std::sync::LazyLock<crate::idp::JwksCache>,
@@ -219,6 +226,7 @@ impl Daemon {
         let (bus, _) = broadcast::channel(1024);
         let daemon = Arc::new(Self {
             inner: Mutex::new(inner),
+            resume_drafts: Mutex::new(HashMap::new()),
             bus,
             auth: crate::auth::Auth::default(),
             jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
@@ -537,6 +545,36 @@ impl Daemon {
             }
             _ => None,
         };
+        let auto_decision = if let Some((ref request, ref options, _)) = wait {
+            let tool = events.iter().find_map(|e| match e {
+                EventKind::PermissionRequested {
+                    request: r, tool, ..
+                } if r == request => Some(tool),
+                _ => None,
+            });
+            if let Some(tool) = tool {
+                self.auto_decide_permission(&view.id, update.cwd.as_deref(), tool, options)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let (Some((request, _, _)), Some((outcome, notice, warning))) = (&wait, &auto_decision) {
+            events.push(EventKind::PermissionResolved {
+                request: request.clone(),
+                outcome: outcome.clone(),
+                by: Resolver::Daemon,
+            });
+            events.push(EventKind::Notice {
+                level: if *warning {
+                    styr_core::event::Level::Warning
+                } else {
+                    styr_core::event::Level::Info
+                },
+                text: notice.clone(),
+            });
+        }
         // Text the agent wrote before this step goes first (from its transcript).
         if events.iter().any(|e| {
             matches!(
@@ -550,6 +588,9 @@ impl Daemon {
             self.follower.catch_up(self, &view.id);
         }
         self.ingest(&update, EventSource::Hook, events)?;
+        if let Some((outcome, _, _)) = auto_decision {
+            return Ok(HookDecision::Permission(outcome));
+        }
         if hook.event == "SessionStart" && hook.payload["source"].as_str() != Some("compact") {
             // Next steps as buttons on the phone: only for sessions it shows.
             let next = (plan.set_sharing.unwrap_or(view.shared)
@@ -2158,7 +2199,7 @@ impl Daemon {
                         Some(tool) => WorkspaceAction::Permission {
                             allow_listed: workspace
                                 .as_ref()
-                                .is_some_and(|w| policy::permission_allowed(&w.allow, &tool)),
+                                .is_some_and(|w| Self::member_may_approve(w, &tool)),
                         },
                         None if need == Need::Commit => WorkspaceAction::Commit,
                         None => WorkspaceAction::Steer,
@@ -2180,6 +2221,107 @@ impl Daemon {
             .map_err(denied)?;
         }
         Ok(person)
+    }
+
+    /// Whether a non-approver workspace member may approve `tool` on their own session.
+    /// Workspace approval-level rules take precedence over the legacy `workspace_allow` list.
+    fn member_may_approve(
+        workspace: &styr_core::ipc::WorkspaceInfo,
+        tool: &styr_core::event::ToolInfo,
+    ) -> bool {
+        if let Some(rule) = policy::evaluate_workspace_rules(&workspace.rules, tool) {
+            return matches!(
+                rule.level,
+                styr_core::team::ApprovalLevel::Member | styr_core::team::ApprovalLevel::AutoAllow
+            );
+        }
+        policy::permission_allowed(&workspace.allow, tool)
+    }
+
+    /// Evaluate workspace auto-allow / deny rules when a permission request arrives.
+    fn auto_decide_permission(
+        &self,
+        session: &SessionId,
+        cwd: Option<&std::path::Path>,
+        tool: &styr_core::event::ToolInfo,
+        options: &[styr_core::event::PermissionOption],
+    ) -> Result<Option<(PermissionOutcome, String, bool)>> {
+        use crate::daemon::audit::{AuditEntry, AuditKind};
+        use styr_core::event::OptionKind;
+        use styr_core::team::ApprovalLevel;
+
+        let g = self.lock();
+        if g.store.team_mode()? != policy::Mode::Team {
+            return Ok(None);
+        }
+        let stored_cwd = if cwd.is_none() {
+            g.store.session(session)?.and_then(|s| s.cwd)
+        } else {
+            None
+        };
+        let Some(cwd) = cwd.or(stored_cwd.as_deref()) else {
+            return Ok(None);
+        };
+        let Some(workspace) = Self::resolve_workspace(&g.store, cwd)? else {
+            return Ok(None);
+        };
+        let Some(rule) = policy::evaluate_workspace_rules(&workspace.rules, tool) else {
+            return Ok(None);
+        };
+        match rule.level {
+            ApprovalLevel::AutoAllow => {
+                let opt = options
+                    .iter()
+                    .find(|o| o.kind == OptionKind::AllowOnce)
+                    .or_else(|| options.iter().find(|o| o.kind.is_allow()));
+                let outcome = PermissionOutcome::Selected {
+                    option: opt
+                        .map(|o| o.id.clone())
+                        .unwrap_or_else(|| "allow_once".into()),
+                    kind: opt.map(|o| o.kind).unwrap_or(OptionKind::AllowOnce),
+                };
+                let label = rule.pattern_label();
+                let _ = g.store.insert_audit(
+                    &AuditEntry::new(
+                        AuditKind::Approve,
+                        format!(
+                            "auto-allowed by workspace rule `{label}` in {}",
+                            workspace.name
+                        ),
+                    )
+                    .session(session.as_str()),
+                );
+                Ok(Some((
+                    outcome,
+                    format!("Allowed by workspace rule `{label}`"),
+                    false,
+                )))
+            }
+            ApprovalLevel::Deny => {
+                let opt = options
+                    .iter()
+                    .find(|o| o.kind == OptionKind::RejectOnce)
+                    .or_else(|| options.iter().find(|o| o.kind == OptionKind::RejectAlways));
+                let outcome = PermissionOutcome::Selected {
+                    option: opt.map(|o| o.id.clone()).unwrap_or_else(|| "deny".into()),
+                    kind: opt.map(|o| o.kind).unwrap_or(OptionKind::RejectOnce),
+                };
+                let label = rule.pattern_label();
+                let _ = g.store.insert_audit(
+                    &AuditEntry::new(
+                        AuditKind::Denied,
+                        format!("denied by workspace rule `{label}` in {}", workspace.name),
+                    )
+                    .session(session.as_str()),
+                );
+                Ok(Some((
+                    outcome,
+                    format!("Denied by workspace rule `{label}`"),
+                    true,
+                )))
+            }
+            ApprovalLevel::Member | ApprovalLevel::Approver => Ok(None),
+        }
     }
 
     fn resolve_workspace(
@@ -2281,7 +2423,7 @@ impl Daemon {
             return Ok(false);
         };
         if let Some(workspace) = &workspace
-            && policy::permission_allowed(&workspace.allow, &tool)
+            && Self::member_may_approve(workspace, &tool)
             && let Some(owner) = owner.as_deref()
             && g.store
                 .person(owner)?
@@ -2506,6 +2648,31 @@ impl Daemon {
                     exit: out.exit,
                 })
             }
+            Request::ExportCheckpoint { session } => {
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || daemon.export_checkpoint(&session, None))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .and_then(|(preview, checkpoint)| {
+                        checkpoint.with_context(|| {
+                            preview
+                                .warnings
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "checkpoint exceeds the transfer limit".into())
+                        })
+                    })
+                    .map(|checkpoint| Response::Checkpoint { checkpoint })
+            }
+            Request::ImportCheckpoint { request } => {
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || daemon.import_checkpoint(request, None))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .map(|result| Response::Resumed { resumed: result })
+            }
             Request::CreatePairing => self.create_pairing(None),
             Request::CreatePairingFor { person } => self.create_pairing(Some(&person)),
             Request::ListPeople => self.list_ipc_people(),
@@ -2568,6 +2735,33 @@ impl Daemon {
                 prefix,
                 remove,
             }),
+            Request::ListWorkspaceRules { workspace } => {
+                let g = self.lock();
+                Self::resolve_workspace_id(&g.store, &workspace).and_then(|id| {
+                    Ok(Response::WorkspaceRules {
+                        rules: g.store.workspace_rules(&id)?,
+                    })
+                })
+            }
+            Request::AddWorkspaceRule {
+                workspace,
+                tool_kind,
+                prefix,
+                level,
+                allow_shell_chaining,
+            } => self.apply_admin_direct(styr_core::team::AdminChange::AddWorkspaceRule {
+                workspace,
+                tool_kind,
+                prefix,
+                level,
+                allow_shell_chaining,
+            }),
+            Request::RemoveWorkspaceRule { workspace, rule_id } => {
+                self.apply_admin_direct(styr_core::team::AdminChange::RemoveWorkspaceRule {
+                    workspace,
+                    rule_id,
+                })
+            }
             Request::GetSignInConfig => self
                 .lock()
                 .store
@@ -2677,6 +2871,8 @@ impl Daemon {
                 session,
                 path,
                 caption,
+                command,
+                inputs,
             } => {
                 let target = match (session, launch_id) {
                     (Some(id), _) => Ok(SessionId::from(id.as_str())),
@@ -2688,9 +2884,21 @@ impl Daemon {
                     )),
                 };
                 target
-                    .and_then(|id| self.show_file(&id, &path, caption))
+                    .and_then(|id| {
+                        let hints = results::Hints { command, inputs };
+                        self.show_file_with(&id, &path, caption, &hints)
+                    })
                     .map(|_| Response::Ok)
             }
+            Request::ListResults { folder, session } => self
+                .list_results(folder.as_deref(), session.map(SessionId::from).as_ref())
+                .map(|results| Response::ResultList { results }),
+            Request::GetResult { id } => self
+                .result_detail(&id)
+                .map(|detail| Response::ResultDetail { detail }),
+            Request::ApproveResult { id, version, by } => self
+                .approve_result(&id, version, &by, None)
+                .map(|detail| Response::ResultDetail { detail }),
             Request::PushRelay { url } => match self.data_dir() {
                 Some(dir) => match crate::push::register_relay(&dir, &url).await {
                     Ok(()) => self.reload_push(None).map(|_| self.push_status()),

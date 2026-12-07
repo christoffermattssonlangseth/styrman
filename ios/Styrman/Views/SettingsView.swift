@@ -4,6 +4,8 @@ struct SettingsView: View {
     @Environment(Machines.self) private var machines
     @Environment(\.dismiss) private var dismiss
     @State private var showRules = false
+    @State private var peopleMachine: DaemonConnection?
+    @State private var reauthMachine: DaemonConnection?
     @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
@@ -16,7 +18,9 @@ struct SettingsView: View {
         #if targetEnvironment(macCatalyst)
         form
             .formStyle(.grouped)
-            .sheet(isPresented: $showRules) { RulesView() }
+            .sheet(isPresented: $showRules) { RulesView().macSheet(width: 560, height: 560) }
+            .sheet(item: $peopleMachine) { PeopleView(connection: $0).macSheet(width: 560, height: 560) }
+            .sheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
         #else
         NavigationStack {
             form
@@ -24,6 +28,8 @@ struct SettingsView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
                 .sheet(isPresented: $showRules) { RulesView() }
+                .sheet(item: $peopleMachine) { PeopleView(connection: $0) }
+                .sheet(item: $reauthMachine) { ReauthSheet(connection: $0) }
         }
         #endif
     }
@@ -31,7 +37,12 @@ struct SettingsView: View {
     private var form: some View {
         Form {
             ForEach(machines.all, id: \.credentials?.deviceId) { connection in
-                MachineSettings(connection: connection, several: machines.several)
+                MachineSettings(
+                    connection: connection,
+                    several: machines.several,
+                    onOpenPeople: { peopleMachine = connection },
+                    onReauth: { reauthMachine = connection }
+                )
             }
             Section {
                 Button {
@@ -130,6 +141,8 @@ struct SettingsView: View {
 private struct MachineSettings: View {
     let connection: DaemonConnection
     let several: Bool
+    let onOpenPeople: () -> Void
+    let onReauth: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var confirmForget = false
     @State private var notify = true
@@ -143,6 +156,35 @@ private struct MachineSettings: View {
                 LabeledContent("Connected", value: "Over Wi-Fi (Tailscale unreachable)")
             }
             LabeledContent("Status", value: statusText)
+            if connection.needsReauth {
+                Button {
+                    onReauth()
+                } label: {
+                    Label("Sign in again to keep using \(connection.host)", systemImage: "person.badge.key.fill")
+                        .foregroundStyle(Theme.attention)
+                }
+            }
+            if connection.teamModeSupported {
+                Button {
+                    onOpenPeople()
+                } label: {
+                    HStack {
+                        Label("People", systemImage: "person.2")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if connection.isTeamOwner, !connection.adminRequests.isEmpty {
+                            Text("\(connection.adminRequests.count)")
+                                .font(.caption2.weight(.semibold)).monospacedDigit()
+                                .foregroundStyle(Theme.attention)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Theme.attention.opacity(0.16), in: Capsule())
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
             Toggle("Notifications", isOn: $notify)
                 .onChange(of: notify) { _, on in connection.notify = on }
             Toggle("When a turn finishes", isOn: $notifyFinished)

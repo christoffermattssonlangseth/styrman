@@ -77,42 +77,214 @@ struct ConfirmPairingView: View {
     let link: PairingLink
     @State private var working = false
     @State private var error: String?
+    @State private var challenge: SignInChallenge?
+    @State private var loadingChallenge = false
+    @State private var customClientIDs: [String: String] = [:]
+    #if DEBUG
+    private var isFixture = false
+
+    init(link: PairingLink) {
+        self.link = link
+    }
+
+    init(link: PairingLink, fixtureChallenge: SignInChallenge) {
+        self.link = link
+        self._challenge = State(initialValue: fixtureChallenge)
+        self.isFixture = true
+    }
+    #endif
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 20) {
-                WheelMark(size: 56)
-                Text("Pair with \(link.host)?").font(.title2.bold()).multilineTextAlignment(.center)
-                Text(link.wsURL.host() ?? "").font(Theme.mono).foregroundStyle(.secondary)
-                if let error {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red).font(.callout).multilineTextAlignment(.center)
+            ScrollView {
+                VStack(spacing: Theme.Spacing.lg) {
+                    VStack(spacing: Theme.Spacing.sm) {
+                        WheelMark(size: 56)
+                        Text("Pair with \(link.host)?")
+                            .font(.title2.bold())
+                            .foregroundStyle(Theme.textPrimary)
+                            .multilineTextAlignment(.center)
+                        Text(link.wsURL.host() ?? "")
+                            .font(Theme.mono)
+                            .foregroundStyle(Theme.textSecondary)
+                        if link.requiresSignIn {
+                            Text("This Mac uses Team mode. Sign in with your work account to finish pairing.")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.textSecondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.top, 2)
+                        }
+                    }
+
+                    if let error {
+                        HStack(alignment: .top, spacing: Theme.Spacing.sm) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(Theme.error)
+                            Text(error)
+                                .font(.callout)
+                                .foregroundStyle(Theme.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(Theme.Spacing.md)
+                        .styrmanCard(accentBar: Theme.error)
+                    }
+
+                    if link.requiresSignIn {
+                        signInSection
+                    } else {
+                        Button {
+                            Task { await pair(proof: nil) }
+                        } label: {
+                            if working {
+                                ProgressView().tint(Theme.onSolid)
+                            } else {
+                                Text("Pair")
+                            }
+                        }
+                        .buttonStyle(StyrmanPrimaryButtonStyle(fullWidth: true))
+                        .disabled(working)
+                    }
                 }
-                Button {
-                    Task { await pair() }
-                } label: {
-                    Group { if working { ProgressView() } else { Text("Pair") } }
-                        .frame(maxWidth: .infinity).frame(height: 30)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(working)
-                Spacer()
+                .padding(24)
+                .frame(maxWidth: 520)
+                .frame(maxWidth: .infinity)
             }
-            .padding(24)
+            .background(Theme.canvas)
+            .navigationTitle(link.requiresSignIn ? "Sign in to pair" : "Pair")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .task {
+                #if DEBUG
+                if isFixture { return }
+                #endif
+                if link.requiresSignIn, challenge == nil {
+                    await loadChallenge()
+                }
+            }
         }
-        .presentationDetents([.medium])
+        .presentationDetents(link.requiresSignIn ? [.medium, .large] : [.medium])
     }
 
-    private func pair() async {
+    @ViewBuilder
+    private var signInSection: some View {
+        if loadingChallenge {
+            ProgressView("Checking sign-in options…")
+                .padding(.vertical, Theme.Spacing.lg)
+        } else if let challenge {
+            if challenge.providers.isEmpty {
+                ContentUnavailableView(
+                    "No sign-in provider configured",
+                    systemImage: "person.crop.circle.badge.exclamationmark",
+                    description: Text("Ask a Styrman owner to configure Google or Microsoft sign-in on this Mac.")
+                )
+            } else {
+                VStack(spacing: Theme.Spacing.sm) {
+                    ForEach(Array(challenge.providers.enumerated()), id: \.element.id) { idx, offer in
+                        if let idp = offer.identityProvider {
+                            let resolved = resolvedClientID(for: offer, idp: idp)
+                            VStack(spacing: Theme.Spacing.xs) {
+                                if resolved == nil {
+                                    TextField("\(idp.displayName) OAuth Client ID", text: Binding(
+                                        get: { customClientIDs[offer.provider] ?? "" },
+                                        set: { customClientIDs[offer.provider] = $0 }
+                                    ))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(Theme.mono)
+                                    .padding(Theme.Spacing.sm)
+                                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                                }
+                                Button {
+                                    Task { await signInAndPair(offer: offer, idp: idp, nonce: challenge.nonce) }
+                                } label: {
+                                    if working {
+                                        ProgressView()
+                                    } else {
+                                        Label("Sign in with \(idp.displayName)", systemImage: idp == .google ? "g.circle.fill" : "building.2.fill")
+                                    }
+                                }
+                                .buttonStyle(idx == 0 ? AnyButtonStyle(StyrmanPrimaryButtonStyle(fullWidth: true))
+                                                      : AnyButtonStyle(StyrmanSecondaryButtonStyle(fullWidth: true)))
+                                .disabled(working || (resolvedClientID(for: offer, idp: idp) == nil))
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Button("Try again") {
+                Task { await loadChallenge() }
+            }
+            .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: true))
+            .disabled(loadingChallenge)
+        }
+    }
+
+    private func resolvedClientID(for offer: SignInProvider, idp: IdentityProvider) -> String? {
+        let fromServer = offer.clientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fromServer.isEmpty { return fromServer }
+        if let fromBundle = SignIn.clientID(for: idp) { return fromBundle }
+        let fromUser = (customClientIDs[offer.provider] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return fromUser.isEmpty ? nil : fromUser
+    }
+
+    private func loadChallenge() async {
+        loadingChallenge = true
+        error = nil
+        defer { loadingChallenge = false }
+        do {
+            challenge = try await TeamAPI.pairChallenge(httpBase: link.httpBase, code: link.code)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func signInAndPair(offer: SignInProvider, idp: IdentityProvider, nonce: String) async {
         working = true
+        error = nil
         defer { working = false }
         do {
-            try await machines.pair(with: link, deviceName: Pairing.deviceName)
+            let clientID = resolvedClientID(for: offer, idp: idp)
+            let token = try await SignIn.idToken(
+                provider: idp,
+                nonce: nonce,
+                clientID: clientID,
+                authority: offer.authority
+            )
+            try await machines.pair(
+                with: link,
+                deviceName: Pairing.deviceName,
+                proof: SignInProof(provider: offer.provider, idToken: token)
+            )
+            dismiss()
+        } catch SignInError.cancelled {
+            // User backed out of the browser sheet; keep the challenge intact.
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func pair(proof: SignInProof?) async {
+        working = true
+        error = nil
+        defer { working = false }
+        do {
+            try await machines.pair(with: link, deviceName: Pairing.deviceName, proof: proof)
             dismiss()
         } catch {
             self.error = error.localizedDescription
         }
+    }
+}
+
+private struct AnyButtonStyle: ButtonStyle {
+    private let _makeBody: (Configuration) -> AnyView
+    init<S: ButtonStyle>(_ style: S) {
+        _makeBody = { AnyView(style.makeBody(configuration: $0)) }
+    }
+    func makeBody(configuration: Configuration) -> some View {
+        _makeBody(configuration)
     }
 }
 

@@ -70,6 +70,7 @@ final class DaemonConnection {
     /// Per-turn git checkpoints per session (newest first).
     private(set) var checkpoints: [String: [CheckpointInfo]] = [:]
     private(set) var checkpointsSupported = true
+    private(set) var resumeSupported = false
     /// Latest revert preview per session.
     private(set) var revertPreview: [String: RevertPreviewInfo] = [:]
     /// Sessions currently reverting.
@@ -114,6 +115,13 @@ final class DaemonConnection {
     private(set) var tasks: [PipelineTask] = []
     private(set) var tasksLoaded = false
     private(set) var pipelinePaused = true
+    /// Team mode state for this machine (refreshed on connect).
+    var needsReauth = false
+    private(set) var teamModeSupported = false
+    private(set) var isTeamOwner = false
+    private(set) var teamPeople: [TeamPerson] = []
+    private(set) var teamWorkspaces: [TeamWorkspace] = []
+    private(set) var adminRequests: [AdminRequest] = []
     /// The first message of a session being started, shown as pending once it opens.
     @ObservationIgnored private var startPrompt: String?
     /// APNs device token (hex), sent to the daemon on every connection.
@@ -217,13 +225,19 @@ final class DaemonConnection {
 
     // MARK: Pairing
 
-    func pair(with link: PairingLink, deviceName: String) async throws {
-        let creds = try await Pairing.pair(link, deviceName: deviceName)
+    func pair(with link: PairingLink, deviceName: String, proof: SignInProof? = nil) async throws {
+        let creds = try await Pairing.pair(link, deviceName: deviceName, proof: proof)
         try CredentialStore.change { $0.add(creds) }
         disconnect()
         cancelCacheLoads()
         credentials = creds
         host = creds.host
+        needsReauth = false
+        teamModeSupported = false
+        isTeamOwner = false
+        teamPeople = []
+        teamWorkspaces = []
+        adminRequests = []
         sessions = []
         timelines = [:]
         watched = []
@@ -263,6 +277,12 @@ final class DaemonConnection {
         tasks = []
         tasksLoaded = false
         pipelinePaused = true
+        needsReauth = false
+        teamModeSupported = false
+        isTeamOwner = false
+        teamPeople = []
+        teamWorkspaces = []
+        adminRequests = []
         state = .unpaired
         machines?.drop(self)
     }
@@ -419,7 +439,8 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported):
+            self.resumeSupported = resumeSupported
             remember(lan)
             self.usageSupported = usageSupported
             self.host = host
@@ -441,6 +462,7 @@ final class DaemonConnection {
                 pendingDigestSinceMs = nil
                 send(.getDigest(sinceMs: sinceMs))
             }
+            Task { [weak self] in await self?.refreshTeamState() }
         case .sessions(let list):
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
             sessionsLoaded = true
@@ -598,6 +620,10 @@ final class DaemonConnection {
                 || message.contains("unknown variant `revert_turn`") {
                 checkpointsSupported = false
                 reverting.removeAll()
+                break
+            }
+            if TeamAPIError.isReauthMessage(message) {
+                needsReauth = true
                 break
             }
             // A refused message says so on its own bubble, with Retry.
@@ -1054,6 +1080,31 @@ final class DaemonConnection {
 
     /// Send a prompt; it shows as pending until the agent picks it up.
     @discardableResult
+    /// Transfer over the currently connected route, including the pinned LAN fallback.
+    func resumeHTTP(_ components: [String], method: String = "GET", body: Data? = nil) async throws -> Data {
+        guard state == .connected, resumeSupported, let creds = credentials else {
+            throw QuickAnswer.Failure.status(0, "This Mac is not available for continuation.")
+        }
+        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let url = components.reduce(base.appending(path: "v1/resume")) { $0.appending(component: $1) }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpBody = body
+        request.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        request.timeoutInterval = 110
+        let (response, metadata) = try await session.data(for: request)
+        let status = (metadata as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let error = try? JSONDecoder().decode([String: String].self, from: response)
+            throw QuickAnswer.Failure.status(status, error?["error"] ?? "The Mac could not complete the request (\(status)).")
+        }
+        guard response.count <= 7 * 1024 * 1024 else {
+            throw QuickAnswer.Failure.status(413, "The checkpoint exceeds the transfer limit.")
+        }
+        return response
+    }
+
     /// Save an image or file on the Mac for a message; returns its path there.
     func upload(session: String, name: String, data: Data) async throws -> String {
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
@@ -1075,6 +1126,26 @@ final class DaemonConnection {
             throw QuickAnswer.Failure.status(status, why)
         }
         return path
+    }
+
+    /// A call to the Mac's HTTP API with this phone's token (used by Results).
+    func httpCall(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
+                  body: Data? = nil, timeout: TimeInterval = 30) async throws -> (Data, Int) {
+        guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
+        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        var c = URLComponents(url: base.appending(path: path), resolvingAgainstBaseURL: false)
+        if !query.isEmpty { c?.queryItems = query }
+        guard let url = c?.url else { throw QuickAnswer.Failure.status(0, "Bad address") }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+        req.timeoutInterval = timeout
+        let (data, resp) = try await self.session.data(for: req)
+        return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
     /// A file an agent showed (`styr show`), from the cache or the Mac. Shown files
@@ -1244,6 +1315,177 @@ final class DaemonConnection {
         return true
     }
 
+    // MARK: Team mode
+
+    /// Replace this device's bearer token after reauthentication and reconnect.
+    func replaceCredentials(_ updated: Credentials) throws {
+        try CredentialStore.change { $0.update(updated) }
+        credentials = updated
+        host = updated.host
+        needsReauth = false
+        disconnect()
+        connect()
+    }
+
+    /// Probe team-mode endpoints (`GET /v1/people` and `GET /v1/admin/requests`).
+    /// Quietly marks `teamModeSupported = false` on 404 (personal mode) and sets
+    /// `needsReauth = true` when the daemon requires a fresh sign-in.
+    func refreshTeamState() async {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard let creds = credentials else { return }
+        do {
+            let people = try await TeamAPI.people(creds)
+            teamPeople = people
+            teamModeSupported = true
+            needsReauth = false
+        } catch let err as TeamAPIError {
+            if err.requiresReauth {
+                teamModeSupported = true
+                needsReauth = true
+                return
+            }
+            if err.status == 404 {
+                teamModeSupported = false
+                isTeamOwner = false
+                teamPeople = []
+                teamWorkspaces = []
+                adminRequests = []
+                return
+            }
+            if err.status == 403 {
+                teamModeSupported = true
+                teamPeople = []
+            }
+        } catch {
+            return
+        }
+
+        if let ws = try? await TeamAPI.workspaces(creds) {
+            teamWorkspaces = ws
+        }
+
+        do {
+            let pending = try await TeamAdminAPI.pendingRequests(creds)
+            adminRequests = pending
+            isTeamOwner = true
+            teamModeSupported = true
+        } catch let err as TeamAPIError {
+            if err.requiresReauth {
+                needsReauth = true
+            } else if err.status == 403 || err.status == 404 {
+                isTeamOwner = false
+                adminRequests = []
+            }
+        } catch {
+            // Transient network error: keep previous state.
+        }
+    }
+
+    /// Longest-path workspace matching `cwd`, when this Mac is in Team mode.
+    func workspace(for cwd: String?) -> TeamWorkspace? {
+        guard teamModeSupported, let cwd, !cwd.isEmpty else { return nil }
+        let norm = cwd.hasSuffix("/") && cwd.count > 1 ? String(cwd.dropLast()) : cwd
+        return teamWorkspaces
+            .filter { ws in
+                let p = ws.path.hasSuffix("/") && ws.path.count > 1 ? String(ws.path.dropLast()) : ws.path
+                return norm == p || norm.hasPrefix(p + "/")
+            }
+            .max(by: { $0.path.count < $1.path.count })
+    }
+
+    /// Whether this device's linked person is an owner or an approver of `cwd`'s workspace.
+    func canManageWorkspaceRules(for cwd: String?) -> Bool {
+        guard teamModeSupported, let ws = workspace(for: cwd) else { return false }
+        if isTeamOwner { return true }
+        guard let myDeviceId = credentials?.deviceId,
+              let me = teamPeople.first(where: { p in p.devices.contains { $0.id == myDeviceId } }) else {
+            return false
+        }
+        return ws.people.contains { $0.id == me.id && $0.approver }
+    }
+
+    /// True when a workspace rule requires an approver/owner and the current user isn't one.
+    func isApproverOnlyForCurrentUser(tool: ToolInfo, cwd: String?) -> Bool {
+        guard teamModeSupported, let ws = workspace(for: cwd) else { return false }
+        let cmd = ["command", "CommandLine", "Command"].compactMap { tool.input[$0]?.string }.first
+        guard let matched = WorkspaceRuleHelper.matchingRule(
+            in: ws.rules,
+            toolKind: tool.kind.rawValue,
+            toolName: tool.name,
+            command: cmd
+        ) else { return false }
+        return matched.level == .approver && !canManageWorkspaceRules(for: cwd)
+    }
+
+    func submitAdminRequest(_ change: AdminChange) async throws -> AdminRequest {
+        #if DEBUG
+        if isFixture {
+            let req = AdminRequest(
+                id: "req-fixture-\(UUID().uuidString.prefix(6))",
+                change: change,
+                status: .pending,
+                requestedBy: "You",
+                requestedDevice: credentials?.host ?? "iPhone",
+                createdMs: Int64(Date().timeIntervalSince1970 * 1000),
+                decidedBy: nil,
+                decidedMs: nil
+            )
+            adminRequests.insert(req, at: 0)
+            return req
+        }
+        #endif
+        guard let creds = credentials else { throw PairingError.unreachable("Not paired.") }
+        do {
+            let req = try await TeamAPI.submitAdmin(creds, change: change)
+            if req.status == .pending {
+                adminRequests.removeAll { $0.id == req.id }
+                adminRequests.insert(req, at: 0)
+            }
+            return req
+        } catch let err as TeamAPIError {
+            if err.requiresReauth { needsReauth = true }
+            throw err
+        }
+    }
+
+    func decideAdminRequest(_ id: String, decision: AdminDecision) async throws -> AdminRequest {
+        #if DEBUG
+        if isFixture {
+            if let i = adminRequests.firstIndex(where: { $0.id == id }) {
+                let old = adminRequests.remove(at: i)
+                return AdminRequest(
+                    id: old.id,
+                    change: old.change,
+                    status: decision == .approve ? .approved : .denied,
+                    requestedBy: old.requestedBy,
+                    requestedDevice: old.requestedDevice,
+                    createdMs: old.createdMs,
+                    decidedBy: "You",
+                    decidedMs: Int64(Date().timeIntervalSince1970 * 1000)
+                )
+            }
+            throw TeamAPIError(status: 404, serverMessage: "Request not found")
+        }
+        #endif
+        guard let creds = credentials else { throw PairingError.unreachable("Not paired.") }
+        do {
+            let resolved = try await TeamAdminAPI.decide(creds, id: id, decision: decision)
+            adminRequests.removeAll { $0.id == id }
+            if decision == .approve {
+                Task { [weak self] in await self?.refreshTeamState() }
+            }
+            return resolved
+        } catch let err as TeamAPIError {
+            if err.requiresReauth { needsReauth = true }
+            if err.status == 404 {
+                adminRequests.removeAll { $0.id == id }
+            }
+            throw err
+        }
+    }
+
     #if DEBUG
     @ObservationIgnored private(set) var isFixture = false
 
@@ -1271,7 +1513,13 @@ final class DaemonConnection {
         revertPreview: [String: RevertPreviewInfo] = [:],
         usage: [UsageProvider]? = nil,
         rules: [Rule] = [],
-        tasks: [PipelineTask] = []
+        tasks: [PipelineTask] = [],
+        teamModeSupported: Bool = false,
+        isTeamOwner: Bool = false,
+        needsReauth: Bool = false,
+        teamPeople: [TeamPerson] = [],
+        teamWorkspaces: [TeamWorkspace] = [],
+        adminRequests: [AdminRequest] = []
     ) {
         self.state = state
         self.sessionsLoaded = sessionsLoaded
@@ -1287,6 +1535,12 @@ final class DaemonConnection {
         self.rulesLoaded = true
         self.tasks = tasks
         self.tasksLoaded = true
+        self.teamModeSupported = teamModeSupported
+        self.isTeamOwner = isTeamOwner
+        self.needsReauth = needsReauth
+        self.teamPeople = teamPeople
+        self.teamWorkspaces = teamWorkspaces
+        self.adminRequests = adminRequests
         for (id, events) in timelines {
             let tl = SessionTimeline(sessionId: id)
             tl.apply(events)

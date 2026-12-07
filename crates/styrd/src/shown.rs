@@ -70,6 +70,17 @@ impl Daemon {
         path: &Path,
         caption: Option<String>,
     ) -> Result<String> {
+        self.show_file_with(session, path, caption, &Default::default())
+    }
+
+    /// `show_file`, with what the agent said made the file (kept with the result).
+    pub fn show_file_with(
+        &self,
+        session: &SessionId,
+        path: &Path,
+        caption: Option<String>,
+        hints: &crate::daemon::results::Hints,
+    ) -> Result<String> {
         let Some(s) = self.summary(session)?.filter(|s| s.shared) else {
             bail!("this session isn't shared with the phone; type /styr in it first");
         };
@@ -109,6 +120,10 @@ impl Daemon {
         let caption = caption
             .map(|c| c.trim().to_owned())
             .filter(|c| !c.is_empty());
+        // Kept as a result with its provenance (the lab notebook). Never stops the show.
+        if let Err(e) = self.record_result(&s, path, mime, caption.clone(), hints) {
+            tracing::warn!(path = %path.display(), "couldn't save the result: {e:#}");
+        }
         let native = styr_core::ids::NativeSessionRef::new(s.agent, s.native_id.clone());
         self.ingest(
             &SessionUpdate::for_native(native),

@@ -116,6 +116,7 @@ enum TerminalLook {
 }
 
 /// Your message, as the CLI echoes it: its prompt marker and the text, on a quiet band.
+#if !os(macOS)
 struct TerminalUserRow: View {
     @Environment(\.terminalFont) private var terminalFont
     let text: String
@@ -215,6 +216,8 @@ struct TerminalToolRow: View {
 
 /// The text-first conversation: your messages and the agents' answers large, the work
 /// between them folded into one line (see TextFirst.swift).
+#endif
+
 enum TextFirst {
     static let key = "textFirst"
     static let defaultOn = true

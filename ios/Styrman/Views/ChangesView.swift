@@ -32,21 +32,6 @@ enum ReviewMessage {
     }
 }
 
-enum CommitText {
-    /// "Committed abc1234 Fix the parser and pushed", "Pushed".
-    static func result(commit: String?, pushed: Bool) -> String {
-        switch (commit, pushed) {
-        case (let c?, true): return "Committed \(c) and pushed"
-        case (let c?, false): return "Committed \(c)"
-        default: return "Pushed"
-        }
-    }
-
-    static func push(_ ahead: Int) -> String {
-        "Push \(ahead) commit\(ahead == 1 ? "" : "s")"
-    }
-}
-
 struct ChangesSheet: View {
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.dismiss) private var dismiss
@@ -170,7 +155,10 @@ struct ChangesSheet: View {
             .navigationTitle("Changes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         connection.getChanges(sessionId)
@@ -300,13 +288,17 @@ private struct CommitSheet: View {
             .navigationTitle("Commit")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(push ? "Commit & Push" : "Commit") {
                         commit(message, push)
                         dismiss()
                     }
                     .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
             .onAppear { focused = true }

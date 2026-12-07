@@ -541,7 +541,7 @@ impl Daemon {
         let mut g = self.lock();
         Self::prepare_admin(&g.store, &mut change)?;
         let response = g.store.atomic_team(|store| {
-            let response = apply_admin(store, &change)?;
+            let response = apply_admin(store, &change, Some("CLI"))?;
             store.insert_audit(&admin_audit(&change, "applied from the Mac"))?;
             Ok(response)
         })?;
@@ -616,7 +616,11 @@ impl Daemon {
         g.store
             .atomic_team(|store| {
                 if approved {
-                    apply_admin(store, &request.change)?;
+                    let requester = store
+                        .person(&request.requested_by)?
+                        .map(|p| p.name)
+                        .unwrap_or_else(|| actor.name.clone());
+                    apply_admin(store, &request.change, Some(&requester))?;
                     anyhow::ensure!(
                         store.team_mode()? != Mode::Team || store.has_owner()?,
                         "team mode requires at least one owner"
@@ -702,6 +706,43 @@ impl Daemon {
                     .context("allow-list prefix must be nonempty with balanced quotes")?;
                 *workspace = Self::resolve_workspace_id(store, workspace)?;
             }
+            AddWorkspaceRule {
+                workspace,
+                tool_kind,
+                prefix,
+                ..
+            } => {
+                *workspace = Self::resolve_workspace_id(store, workspace)?;
+                let kind = tool_kind.trim().to_ascii_lowercase();
+                anyhow::ensure!(
+                    matches!(
+                        kind.as_str(),
+                        "read"
+                            | "edit"
+                            | "delete"
+                            | "execute"
+                            | "search"
+                            | "fetch"
+                            | "other"
+                            | "any"
+                    ),
+                    "unknown tool kind '{tool_kind}'"
+                );
+                *tool_kind = kind;
+                if let Some(raw) = prefix.as_mut() {
+                    anyhow::ensure!(
+                        !raw.chars().any(|ch| ch.is_control() && ch != '\t'),
+                        "rule prefix must be one line"
+                    );
+                    *raw = policy::normalize_prefix(raw)
+                        .context("rule prefix must be nonempty with balanced quotes")?;
+                }
+            }
+            RemoveWorkspaceRule { workspace, rule_id } => {
+                *workspace = Self::resolve_workspace_id(store, workspace)?;
+                *rule_id = rule_id.trim().to_owned();
+                anyhow::ensure!(!rule_id.is_empty(), "rule id cannot be empty");
+            }
             SetTeamMode { mode } => {
                 *mode = mode
                     .parse::<Mode>()
@@ -750,7 +791,11 @@ fn admin_audit(change: &AdminChange, description: &str) -> AuditEntry {
     AuditEntry::new(kind, format!("{}: {description}", change.operation()))
 }
 
-fn apply_admin(store: &mut Store, change: &AdminChange) -> Result<Response> {
+fn apply_admin(
+    store: &mut Store,
+    change: &AdminChange,
+    added_by: Option<&str>,
+) -> Result<Response> {
     use AdminChange::*;
     match change {
         AddPerson { name, role, email } => {
@@ -821,6 +866,30 @@ fn apply_admin(store: &mut Store, change: &AdminChange) -> Result<Response> {
             remove,
         } => {
             store.set_workspace_allow(workspace, prefix, *remove)?;
+        }
+        AddWorkspaceRule {
+            workspace,
+            tool_kind,
+            prefix,
+            level,
+            allow_shell_chaining,
+        } => {
+            store.add_workspace_rule(
+                SessionId::generate().as_str(),
+                workspace,
+                tool_kind,
+                prefix.as_deref(),
+                *level,
+                *allow_shell_chaining,
+                added_by,
+                now_ms(),
+            )?;
+        }
+        RemoveWorkspaceRule { workspace, rule_id } => {
+            anyhow::ensure!(
+                store.remove_workspace_rule(workspace, rule_id)?,
+                "workspace rule no longer exists"
+            );
         }
         SetTeamMode { mode } => {
             let mode = mode.parse::<Mode>().map_err(anyhow::Error::msg)?;
@@ -1030,5 +1099,227 @@ mod tests {
         assert!(!email_can_bind(&identity, &config));
         config.microsoft_trusted_tenants.push("tenant".into());
         assert!(email_can_bind(&identity, &config));
+    }
+
+    #[tokio::test]
+    async fn workspace_approval_levels_auto_allow_deny_and_approver_only() {
+        use styr_adapter_claude::ClaudeAdapter;
+        use styr_core::adapter::{HookDecision, RawHook};
+        use styr_core::event::{
+            EventKind, Level, OptionKind, PermissionOutcome, ToolInfo, ToolKind,
+        };
+        use styr_core::ids::{AgentKind, NativeSessionRef, RequestId};
+        use styr_core::team::ApprovalLevel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_path = dir.path().canonicalize().unwrap();
+        let d = team().await;
+        d.configure_signin("google", None, None, vec![]).unwrap();
+
+        // Add workspace, a member (Sam), and an approver (Pat).
+        d.apply_admin_direct(AdminChange::AddWorkspace {
+            path: ws_path.clone(),
+            name: Some("harbor".into()),
+        })
+        .unwrap();
+        let Response::PersonAdded { person: sam } = d
+            .apply_admin_direct(AdminChange::AddPerson {
+                name: "Sam".into(),
+                role: "member".into(),
+                email: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected Sam");
+        };
+        let Response::PersonAdded { person: pat } = d
+            .apply_admin_direct(AdminChange::AddPerson {
+                name: "Pat".into(),
+                role: "approver".into(),
+                email: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected Pat");
+        };
+        d.apply_admin_direct(AdminChange::SetWorkspacePerson {
+            workspace: "harbor".into(),
+            person: sam.id.clone(),
+            approver: false,
+            remove: false,
+        })
+        .unwrap();
+        d.apply_admin_direct(AdminChange::SetWorkspacePerson {
+            workspace: "harbor".into(),
+            person: pat.id.clone(),
+            approver: true,
+            remove: false,
+        })
+        .unwrap();
+
+        // Pair an owner device, a member device, and an approver device.
+        let owner_id = d.lock().store.people().unwrap()[0].id.clone();
+        let pair_for = |person_id: String| {
+            let d = d.clone();
+            async move {
+                let Response::Pairing { code, .. } =
+                    d.create_pairing(Some(person_id.as_str())).unwrap()
+                else {
+                    panic!("pairing code expected");
+                };
+                d.pair_phone(request(&code, None)).await.unwrap()
+            }
+        };
+        let owner_dev = pair_for(owner_id).await;
+        let sam_dev = pair_for(sam.id.clone()).await;
+        let pat_dev = pair_for(pat.id.clone()).await;
+
+        // Submit and approve an auto_allow rule via the owner admin request flow.
+        let submitted = d
+            .submit_admin(
+                &owner_dev.device_id,
+                AdminChange::AddWorkspaceRule {
+                    workspace: "harbor".into(),
+                    tool_kind: "execute".into(),
+                    prefix: Some("cargo test".into()),
+                    level: ApprovalLevel::AutoAllow,
+                    allow_shell_chaining: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(submitted.status, AdminStatus::Pending);
+        let approved = d
+            .resolve_admin(&owner_dev.device_id, &submitted.id, AdminDecision::Approve)
+            .unwrap();
+        assert_eq!(approved.status, AdminStatus::Approved);
+
+        // Add an approver-only rule for `git commit` and a deny rule for `rm -rf`.
+        d.apply_admin_direct(AdminChange::AddWorkspaceRule {
+            workspace: "harbor".into(),
+            tool_kind: "execute".into(),
+            prefix: Some("git commit".into()),
+            level: ApprovalLevel::Approver,
+            allow_shell_chaining: false,
+        })
+        .unwrap();
+        d.apply_admin_direct(AdminChange::AddWorkspaceRule {
+            workspace: "harbor".into(),
+            tool_kind: "execute".into(),
+            prefix: Some("rm -rf".into()),
+            level: ApprovalLevel::Deny,
+            allow_shell_chaining: false,
+        })
+        .unwrap();
+
+        // Verify workspace listing exposes the rules + added_by audit trail.
+        let listed = d.list_team_workspaces(&owner_dev.device_id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].rules.len(), 3);
+        assert_eq!(listed[0].rules[0].added_by.as_deref(), Some("Ada"));
+
+        // Create a shared session owned by Sam inside `harbor`.
+        let native = NativeSessionRef::new(AgentKind::Claude, "s-levels");
+        let mut update = SessionUpdate::for_native(native.clone());
+        update.cwd = Some(ws_path.clone());
+        let (sid, _) = d.ingest(&update, EventSource::Hook, vec![]).unwrap();
+        d.set_sharing(&native, true).unwrap();
+        d.lock()
+            .store
+            .set_session_started_by(&sid, Some(&sam.id))
+            .unwrap();
+
+        let make_hook = |cmd: &str| RawHook {
+            agent: AgentKind::Claude,
+            event: "PermissionRequest".into(),
+            payload: serde_json::json!({
+                "session_id": "s-levels",
+                "cwd": ws_path.to_string_lossy(),
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd}
+            }),
+            launched_by_styr: true,
+            agent_pid: None,
+            launch_id: None,
+            agent_version: None,
+            hook_timeout_secs: None,
+        };
+
+        // 1. Auto-allow: Claude PermissionRequest hook for `cargo test --workspace` is answered immediately.
+        let hook = make_hook("cargo test --workspace");
+        let decision = d
+            .process_hook(&ClaudeAdapter::default(), &hook)
+            .await
+            .unwrap();
+        match decision {
+            HookDecision::Permission(PermissionOutcome::Selected { kind, .. }) => {
+                assert_eq!(kind, OptionKind::AllowOnce);
+            }
+            other => panic!("expected auto-allow permission decision, got {other:?}"),
+        }
+        // Timeline recorded the notice and no permission was left open.
+        let evs = d.lock().store.events_since(&sid, 0, 50).unwrap();
+        assert!(evs.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Notice { text, level: Level::Info } if text.contains("Allowed by workspace rule `cargo test`")
+        )));
+        assert!(
+            d.lock()
+                .store
+                .audit_entries(0, 20, None)
+                .unwrap()
+                .iter()
+                .any(|a| {
+                    a.detail
+                        .contains("auto-allowed by workspace rule `cargo test`")
+                })
+        );
+
+        // 2. Deny: `rm -rf /tmp/foo` is automatically denied.
+        let deny_hook = make_hook("rm -rf /tmp/foo");
+        let deny_decision = d
+            .process_hook(&ClaudeAdapter::default(), &deny_hook)
+            .await
+            .unwrap();
+        match deny_decision {
+            HookDecision::Permission(PermissionOutcome::Selected { kind, .. }) => {
+                assert_eq!(kind, OptionKind::RejectOnce);
+            }
+            other => panic!("expected auto-deny permission decision, got {other:?}"),
+        }
+
+        // 3. Approver-only: ingest a pending `git commit` permission on Sam's session.
+        // Sam (member) must be denied; Pat (workspace approver) and Ada (owner) must be allowed.
+        let req_id = RequestId::from("req-git-commit");
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::PermissionRequested {
+                request: req_id.clone(),
+                call: None,
+                reason: None,
+                options: vec![],
+                expires_at_ms: None,
+                tool: ToolInfo {
+                    name: "Bash".into(),
+                    kind: ToolKind::Execute,
+                    title: "git commit -m wip".into(),
+                    input: serde_json::json!({"command": "git commit -m wip"}),
+                    locations: vec![],
+                },
+            }],
+        )
+        .unwrap();
+        assert!(
+            d.check(&sam_dev.device_id, Need::Permission(&req_id), Some(&sid),)
+                .is_err()
+        );
+        assert!(
+            d.check(&pat_dev.device_id, Need::Permission(&req_id), Some(&sid),)
+                .is_ok()
+        );
+        assert!(
+            d.check(&owner_dev.device_id, Need::Permission(&req_id), Some(&sid),)
+                .is_ok()
+        );
     }
 }

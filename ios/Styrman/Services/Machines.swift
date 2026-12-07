@@ -20,13 +20,26 @@ final class Machines {
     var requestedSession: String?
     /// A session to open on top of the one shown (a helper's chat).
     var pushedSession: String?
-    /// Menu-bar command for the session list on the Mac (bumping `id` so repeats fire).
+    /// Open the Inbox (e.g. from tapping an ADMIN push notification).
+    var requestedInbox = false
+    /// The session currently open in the Mac window's detail column (used by menu bar commands).
+    var activeSessionId: String?
+    /// Menu-bar command for the session list and detail pane on the Mac (bumping `id` so repeats fire).
     enum MacCommand: Equatable, Sendable {
         case newSession
         case open(Int)
         /// The session above (-1) or below (+1) the open one in the list.
         case step(Int)
         case refresh
+        case toggleSidebar
+        case showInbox
+        case showUsage
+        case approveOpen
+        case denyOpen
+        case stopActive
+        case renameActive
+        case stopSharingActive
+        case openFamily(Int)
     }
     var macCommand: (id: Int, command: MacCommand)?
     @ObservationIgnored private var macCommandSeq = 0
@@ -147,9 +160,9 @@ final class Machines {
 
     /// Pair with a machine: the first, or one more (a Mac already paired is paired
     /// again, in place of the old pairing).
-    func pair(with link: PairingLink, deviceName: String) async throws {
+    func pair(with link: PairingLink, deviceName: String, proof: SignInProof? = nil) async throws {
         let c = paired ? blank() : current
-        try await c.pair(with: link, deviceName: deviceName)
+        try await c.pair(with: link, deviceName: deviceName, proof: proof)
     }
 
     private func blank() -> DaemonConnection {

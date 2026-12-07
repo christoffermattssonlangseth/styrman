@@ -21,6 +21,7 @@ struct SessionDetailView: View {
     @State private var showBrief = false
     @State private var showAskPeers = false
     @State private var showChanges = false
+    @State private var showResume = false
     @State private var showFiles = false
     @State private var showModel = false
     @State private var showUsage = false
@@ -108,57 +109,37 @@ struct SessionDetailView: View {
         let agent = summary?.agent ?? .unknown
         let permission = timeline.openPermissions.last
         let latest = latestReply(timeline)
-        conversation(timeline, summary: summary, agent: agent, latestReplyId: latest?.id)
-        // A PDF or image a reply names: fetched from the Mac and opened full screen.
-        .environment(\.openURL, OpenURLAction { url in
-            guard let path = FileMention.path(of: url) else { return .systemAction }
-            openMentioned(path)
-            return .handled
-        })
-        .quickLookPreview($mentioned)
-        // Fetching it from the Mac takes a moment: say so.
-        .overlay(alignment: .top) {
-            if let opening {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Opening \(opening)…").font(.footnote.weight(.medium)).lineLimit(1)
-                }
-                .padding(.horizontal, 14).padding(.vertical, 9)
-                .background(.regularMaterial, in: Capsule())
-                .padding(.top, 8)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .accessibilityElement(children: .combine)
-            }
-        }
-        .navigationTitle(summary.map { $0.name ?? $0.repoName } ?? "Session")
-        .renameSession($renaming)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(Theme.canvas, for: .navigationBar)
-        .sheet(isPresented: $showTerminal) { TerminalSheet(sessionId: sessionId, agent: agent) }
-        .sheet(isPresented: $showModel) { ModelSheet(sessionId: sessionId, agent: agent) }
-        .sheet(isPresented: $showUsage) { UsageView() }
-        .sheet(isPresented: $showAskPeers) {
-            AskPeersSheet(sessionId: sessionId) { prefix in composerPrefill = prefix }
-        }
-        .sheet(isPresented: $showBrief) {
-            NavigationStack {
-                BriefView(session: briefLead, open: { id in
-                    showBrief = false
-                    if id != sessionId { machines.requestedSession = id }
+        let base = withSessionSheets(
+            conversation(timeline, summary: summary, agent: agent, latestReplyId: latest?.id)
+                // A PDF or image a reply names: fetched from the Mac and opened full screen.
+                .environment(\.openURL, OpenURLAction { url in
+                    guard let path = FileMention.path(of: url) else { return .systemAction }
+                    openMentioned(path)
+                    return .handled
                 })
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { showBrief = false } } }
-            }
-        }
-        // The usage rings in the toolbar stay current while you're here.
-        .task(id: connection.state) {
-            guard connection.state == .connected else { return }
-            while !Task.isCancelled {
-                connection.refreshUsage()
-                do { try await Task.sleep(for: .seconds(120)) } catch { return }
-            }
-        }
-        .sheet(isPresented: $showChanges) { ChangesSheet(sessionId: sessionId, agent: agent, cwd: summary?.cwd) }
-        .sheet(isPresented: $showFiles) { FilesSheet(sessionId: sessionId, cwd: summary?.cwd) }
+                .quickLookPreview($mentioned)
+                // Fetching it from the Mac takes a moment: say so.
+                .overlay(alignment: .top) {
+                    if let opening {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Opening \(opening)…").font(.footnote.weight(.medium)).lineLimit(1)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.top, 8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .navigationTitle(summary.map { $0.name ?? $0.repoName } ?? "Session")
+                .renameSession($renaming)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(Theme.canvas, for: .navigationBar),
+            agent: agent,
+            summary: summary
+        )
+        base
         #if DEBUG
         // Screenshots (simulator): STYR_SHOW=terminal opens the terminal of the opened session.
         .task {
@@ -182,6 +163,16 @@ struct SessionDetailView: View {
         #if targetEnvironment(macCatalyst)
         .navigationTitle(summary.map { $0.name ?? $0.repoName } ?? "")
         .navigationSubtitle(summary.map(macSubtitle) ?? "")
+        .background {
+            MacWindowConfigurator(
+                title: summary.map { $0.name ?? $0.repoName } ?? "Styrman",
+                subtitle: summary.map(macSubtitle) ?? ""
+            )
+        }
+        .onChange(of: machines.macCommand?.id) { _, _ in
+            guard machines.activeSessionId == sessionId, let cmd = machines.macCommand?.command else { return }
+            handleMacCommand(cmd, timeline: timeline, summary: summary)
+        }
         #endif
         .overlay(alignment: .top) {
             if let error = connection.lastError {
@@ -275,6 +266,19 @@ struct SessionDetailView: View {
             onWorking: { walk?.agentStarted() })
     }
 
+    /// To the newest message, again once the rows have been laid out: a single jump
+    /// on opening landed above the end while long replies and cards were still
+    /// being measured, and you had to scroll down yourself.
+    private func landAtEnd(_ proxy: ScrollViewProxy) {
+        Task { @MainActor in
+            for ms in [30, 150, 450] {
+                try? await Task.sleep(for: .milliseconds(ms))
+                guard atBottom else { return }
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        }
+    }
+
     private func conversation(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind, latestReplyId: String?) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -290,7 +294,7 @@ struct SessionDetailView: View {
                     messages(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId)
                         .padding(.horizontal, Theme.Spacing.lg)
                         .padding(.vertical, Theme.Spacing.md)
-                        .frame(maxWidth: 720, alignment: .leading)
+                        .frame(maxWidth: Theme.readingWidth, alignment: .leading)
                         .frame(maxWidth: .infinity)
                         .transition(.opacity)
                 }
@@ -373,7 +377,16 @@ struct SessionDetailView: View {
             .onChange(of: sessionId) { _, _ in
                 atBottom = true
                 proxy.scrollTo("bottom", anchor: .bottom)
+                landAtEnd(proxy)
             }
+            // Opened before its conversation arrived: the end once it's there (the
+            // initial anchor was spent on the "Loading…" placeholder).
+            .onChange(of: timeline.loaded) { _, loaded in
+                guard loaded else { return }
+                atBottom = true
+                landAtEnd(proxy)
+            }
+            .onAppear { if timeline.loaded { landAtEnd(proxy) } }
             // The scroll anchors place the first page. Fill in the older rows
             // after the switch, and cancel the fill if this session closes first.
             .task(id: timeline.loaded) {
@@ -476,10 +489,107 @@ struct SessionDetailView: View {
         connection.sessions.first { $0.id == sessionId }?.helperOf ?? sessionId
     }
 
-    /// The Mac window's subtitle: "Claude · Working", with the folder when it has a name.
+    @ViewBuilder
+    private func withSessionSheets<Content: View>(_ content: Content, agent: AgentKind, summary: SessionSummary?) -> some View {
+        content
+            .sheet(isPresented: $showTerminal) {
+                TerminalSheet(sessionId: sessionId, agent: agent)
+                    .macSheet(width: 760, height: 540)
+            }
+            .sheet(isPresented: $showModel) {
+                ModelSheet(sessionId: sessionId, agent: agent)
+                    .macSheet(width: 440, height: 380)
+            }
+            .sheet(isPresented: $showUsage) {
+                UsageView()
+                    .macSheet(width: 520, height: 560)
+            }
+            #if !targetEnvironment(macCatalyst)
+            .background { familyShortcuts }
+            #endif
+            .sheet(isPresented: $showAskPeers) {
+                AskPeersSheet(sessionId: sessionId) { prefix in composerPrefill = prefix }
+                    .macSheet(width: 480, height: 480)
+            }
+            .sheet(isPresented: $showBrief) {
+                NavigationStack {
+                    BriefView(session: briefLead, open: { id in
+                        showBrief = false
+                        if id != sessionId { machines.requestedSession = id }
+                    })
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { showBrief = false }
+                                .keyboardShortcut(.cancelAction)
+                        }
+                    }
+                }
+                .macSheet(width: 600, height: 580)
+            }
+            .task(id: connection.state) {
+                guard connection.state == .connected else { return }
+                while !Task.isCancelled {
+                    connection.refreshUsage()
+                    do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                }
+            }
+            .sheet(isPresented: $showResume) {
+                ResumeSheet(session: sessionId, agent: agent, canStop: summary?.canEnd == true)
+                    .macSheet(width: 560, height: 580)
+            }
+            .sheet(isPresented: $showChanges) {
+                ChangesSheet(sessionId: sessionId, agent: agent, cwd: summary?.cwd)
+                    .macSheet(width: 720, height: 600)
+            }
+            .sheet(isPresented: $showFiles) {
+                FilesSheet(sessionId: sessionId, cwd: summary?.cwd)
+                    .macSheet(width: 540, height: 520)
+            }
+    }
+
+    #if targetEnvironment(macCatalyst)
+    private func handleMacCommand(_ cmd: Machines.MacCommand, timeline: SessionTimeline, summary: SessionSummary?) {
+        switch cmd {
+        case .approveOpen:
+            guard let perm = timeline.openPermissions.last,
+                  !perm.isQuestion, !perm.isTerminalWait,
+                  !connection.isApproverOnlyForCurrentUser(tool: perm.tool, cwd: summary?.cwd),
+                  let allow = perm.options.first(where: { $0.kind == .allowOnce })
+                    ?? perm.options.first(where: { $0.kind.isAllow }) else { break }
+            _ = connection.resolvePermission(session: sessionId, request: perm.request, option: allow.id)
+        case .denyOpen:
+            guard let perm = timeline.openPermissions.last,
+                  !perm.isQuestion, !perm.isTerminalWait,
+                  !connection.isApproverOnlyForCurrentUser(tool: perm.tool, cwd: summary?.cwd),
+                  let deny = perm.options.first(where: { $0.kind == .rejectOnce })
+                    ?? perm.options.first(where: { $0.kind == .rejectAlways }) else { break }
+            _ = connection.resolvePermission(session: sessionId, request: perm.request, option: deny.id)
+        case .stopActive:
+            if let summary, (summary.status == .working || summary.status == .needsApproval), summary.hasLiveControls {
+                connection.interrupt(sessionId)
+            }
+        case .renameActive:
+            if let summary { renaming = summary }
+        case .stopSharingActive:
+            connection.stopSharing(sessionId)
+            dismiss()
+        case .openFamily(let index):
+            let family = Self.family(of: sessionId, in: connection.sessions)
+            if family.indices.contains(index), family[index] != sessionId {
+                machines.requestedSession = family[index]
+            }
+        default:
+            break
+        }
+    }
+    #endif
+
+    /// The Mac window's subtitle: "repo · machine · status" (omitting repo if it is already the title).
     private func macSubtitle(_ s: SessionSummary) -> String {
-        var parts = [s.agent.displayName, Theme.label(for: s.status)]
-        if s.name != nil { parts.insert(s.repoName, at: 0) }
+        var parts: [String] = []
+        if s.name != nil { parts.append(s.repoName) }
+        if !connection.host.isEmpty { parts.append(connection.host) }
+        parts.append(Theme.label(for: s.status))
         if let mode = s.mode.flatMap(PermissionMode.init), mode != .manual { parts.append(mode.short) }
         return parts.joined(separator: " · ")
     }
@@ -535,6 +645,57 @@ struct SessionDetailView: View {
                 .accessibilityElement(children: .combine)
             }
             #endif
+            #if targetEnvironment(macCatalyst)
+            ToolbarItemGroup(placement: .primaryAction) {
+                if summary.cwd != nil {
+                    Button { showChanges = true } label: {
+                        Label("Changes", systemImage: "plusminus")
+                    }
+                    .help("View changes")
+                }
+                let others = AskAnother.agents(for: summary)
+                if !others.isEmpty || connection.sessions.count > 1 {
+                    Menu {
+                        ForEach(others, id: \.self) { a in
+                            Section(a.displayName) {
+                                Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(a)) } label: {
+                                    Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
+                                }
+                                if summary.cwd != nil {
+                                    Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(a)) } label: {
+                                        Label("Review the changes", systemImage: "plusminus")
+                                    }
+                                }
+                            }
+                        }
+                        Section {
+                            Button { showAskPeers = true } label: {
+                                Label("In other repos…", systemImage: "folder.badge.person.crop")
+                            }
+                        }
+                    } label: {
+                        Label("Ask another agent", systemImage: "person.2")
+                    }
+                    .help("Ask another agent")
+                }
+                if connection.usage?.contains(where: { $0.agent == summary.agent }) == true {
+                    Button { showUsage = true } label: {
+                        Label("Usage", systemImage: "gauge.with.dots.needle.33percent")
+                    }
+                    .help("Usage limits")
+                }
+                Button { showBrief = true } label: {
+                    Label("Goal brief", systemImage: "scope")
+                }
+                .help("Goal brief")
+                if summary.hasLiveControls {
+                    Button { showTerminal = true } label: {
+                        Label("Terminal", systemImage: "terminal")
+                    }
+                    .help("Live terminal")
+                }
+            }
+            #endif
             ToolbarItem(placement: Self.menuPlacement) {
                 Menu {
                     if summary.status != .done, let mode = summary.mode.flatMap(PermissionMode.init) {
@@ -583,13 +744,16 @@ struct SessionDetailView: View {
                             }
                         }
                     }
+                    #if !targetEnvironment(macCatalyst)
                     if connection.usage?.contains(where: { $0.agent == summary.agent }) == true {
                         Button { showUsage = true } label: { Label("Usage limits", systemImage: "gauge.with.dots.needle.33percent") }
                     }
                     if summary.cwd != nil {
                         Button { showChanges = true } label: { Label("Changes", systemImage: "plusminus") }
                     }
+                    #endif
                     Button { showFiles = true } label: { Label("Files", systemImage: "doc.on.doc") }
+                    #if !targetEnvironment(macCatalyst)
                     let others = AskAnother.agents(for: summary)
                     // Agents in other repos are listed in a sheet, not here: reading every
                     // session in this menu redrew it whenever any agent's status changed,
@@ -617,10 +781,30 @@ struct SessionDetailView: View {
                             Label("Ask another agent", systemImage: "person.2")
                         }
                     }
+                    #endif
+                    if connection.resumeSupported, summary.cwd != nil,
+                       machines.all.contains(where: { $0 !== connection && $0.state == .connected && $0.resumeSupported }) {
+                        Button { showResume = true } label: {
+                            Label("Continue on another Mac…", systemImage: "arrow.right.arrow.left")
+                        }
+                    }
+                    #if !targetEnvironment(macCatalyst)
                     Button { showBrief = true } label: { Label("Goal brief", systemImage: "scope") }
                     if summary.hasLiveControls {
                         Button { showTerminal = true } label: { Label("Terminal", systemImage: "terminal") }
                     }
+                    #endif
+                    #if targetEnvironment(macCatalyst)
+                    if let cwd = summary.cwd, MacDesktopActions.localFolderExists(cwd) {
+                        Divider()
+                        Button { MacDesktopActions.openInFinder(cwd) } label: {
+                            Label("Open folder in Finder", systemImage: "folder")
+                        }
+                        Button { MacDesktopActions.openInTerminal(cwd) } label: {
+                            Label("Open folder in Terminal", systemImage: "terminal")
+                        }
+                    }
+                    #endif
                     if summary.behind && summary.inTerminalWrapper {
                         // A wrapper from before an update: the same conversation in a new one.
                         Button { connection.reopenSession(sessionId) } label: {
@@ -660,8 +844,13 @@ struct SessionDetailView: View {
                         Label(summary.status == .done ? "Remove" : "Stop sharing", systemImage: "eye.slash")
                     }
                 } label: {
+                    #if targetEnvironment(macCatalyst)
+                    Image(systemName: walk?.isOn == true ? "figure.walk" : speaker.autoRead ? "speaker.wave.2" : "ellipsis")
+                    #else
                     Image(systemName: walk?.isOn == true ? "figure.walk.circle" : speaker.autoRead ? "speaker.wave.2.circle" : "ellipsis.circle")
+                    #endif
                 }
+                .help("Session actions")
                 .accessibilityLabel("More")
             }
     }
@@ -709,6 +898,9 @@ struct SessionDetailView: View {
                              walk: walk, voiceControls: voiceControls,
                              canStop: summary.hasLiveControls,
                              usage: connection.usage?.first { $0.agent == summary.agent },
+                             model: summary.hasLiveControls && summary.status != .done
+                                 ? ModelText.current(summary, in: connection.models[sessionId] ?? []) : nil,
+                             chooseModel: { showModel = true },
                              prefill: $composerPrefill)
                         .onChange(of: speaker.autoRead) { _, on in
                             // Turning it on reads the latest reply, so you hear where things are.
@@ -780,6 +972,8 @@ struct TimelineRow: View {
     /// Asks and their replies, paired.
     var exchanges: [PeerExchange] = []
     @Environment(\.terminalLook) private var terminal
+    /// Optional: the steps sheet ("Running") draws these rows too, without it.
+    @Environment(Machines.self) private var machines: Machines?
 
     var body: some View {
         switch item {
@@ -848,6 +1042,16 @@ struct TimelineRow: View {
             PeerCard(note: PeerNote(text)!, asker: agent, sessionId: sessionId, waiting: openAsks.contains(id))
         case .file(_, let f):
             SharedFileRow(file: f, sessionId: sessionId)
+        case .notice(_, let text, _, _) where ContinuationLink(text) != nil:
+            if let link = ContinuationLink(text) {
+                Button { machines?.open(session: link.session) } label: {
+                    Label(link.label, systemImage: "arrow.right.arrow.left")
+                        .font(.footnote.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
+            }
         case .notice(_, let text, let warning, _):
             // Another agent's reply quoted here is Markdown: bold as bold, not `**`.
             Label { Text(ReplyText.inline(text)) } icon: { Image(systemName: warning ? "exclamationmark.triangle" : "bell") }
@@ -1004,6 +1208,7 @@ struct ActionIcon: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .macHoverHighlight(cornerRadius: 6)
         .accessibilityLabel(label)
     }
 }
@@ -1073,6 +1278,8 @@ struct PermissionCard: View {
     @State private var showAll = false
     @State private var fullHeight: CGFloat = 0
     @State private var shownHeight: CGFloat = 0
+    @State private var showWorkspaceRule = false
+    @State private var workspaceRuleSaved = false
 
     private func titleText(limit: Int?) -> some View {
         Text(title)
@@ -1148,14 +1355,86 @@ struct PermissionCard: View {
             if let reason { Text(reason).font(.footnote).foregroundStyle(.secondary) }
 
             if item.isOpen {
-                if !canAnswer {
-                    Text(connection.state == .connected ? "Checking whether this request is still open…" : "Reconnect to answer from this phone.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                if connection.isApproverOnlyForCurrentUser(tool: item.tool, cwd: cwd) {
+                    Label("Waiting for an approver", systemImage: "lock.shield")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, Theme.Spacing.md)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                } else {
+                    if !canAnswer {
+                        Text(connection.state == .connected ? "Checking whether this request is still open…" : "Reconnect to answer from this phone.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    #if targetEnvironment(macCatalyst)
+                    let ws = connection.workspace(for: cwd)
+                    let canSaveRule = ws != nil && connection.canManageWorkspaceRules(for: cwd)
+                        && item.options.contains(where: { $0.kind.isAllow })
+                    let primaryOpt = item.options.first(where: { $0.kind == .allowOnce }) ?? item.options.first(where: { $0.kind.isAllow })
+                    let denyOpt = item.options.first(where: { $0.kind == .rejectOnce || $0.kind == .rejectAlways })
+                    let otherOpts = item.options.filter { $0.id != primaryOpt?.id && $0.id != denyOpt?.id }
+                    HStack(spacing: Theme.Spacing.sm) {
+                        if let denyOpt {
+                            macOption(denyOpt, shortcutHint: "⌘⌫")
+                        }
+                        if !otherOpts.isEmpty || canSaveRule {
+                            Menu {
+                                ForEach(otherOpts) { opt in
+                                    Button {
+                                        sendOption(opt)
+                                    } label: {
+                                        Text(opt.label)
+                                    }
+                                    .disabled(sent != nil || !canAnswer)
+                                }
+                                if let ws, canSaveRule {
+                                    if !otherOpts.isEmpty { Divider() }
+                                    Button {
+                                        showWorkspaceRule = true
+                                    } label: {
+                                        Label("Always allow in \(ws.name)…", systemImage: "checkmark.shield")
+                                    }
+                                    .disabled(sent != nil || !canAnswer)
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("More")
+                                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                                }
+                            }
+                            .buttonStyle(StyrmanSecondaryButtonStyle())
+                            .disabled(sent != nil || !canAnswer)
+                        }
+                        Spacer(minLength: 8)
+                        if let primaryOpt {
+                            macOption(primaryOpt, shortcutHint: "⌘↩")
+                        }
+                    }
+                    #else
+                    VStack(spacing: Theme.Spacing.sm) {
+                        ForEach(item.options) { opt in option(opt) }
+                        if let ws = connection.workspace(for: cwd),
+                           connection.canManageWorkspaceRules(for: cwd),
+                           item.options.contains(where: { $0.kind.isAllow }) {
+                            Button {
+                                showWorkspaceRule = true
+                            } label: {
+                                Label("Always allow in \(ws.name)…", systemImage: "checkmark.shield")
+                            }
+                            .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: true))
+                            .disabled(sent != nil || !canAnswer)
+                        }
+                    }
+                    #endif
+                    if workspaceRuleSaved {
+                        Text("Workspace rule requested · Waiting for an owner to approve")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    if !pinned { countdown }
                 }
-                VStack(spacing: Theme.Spacing.sm) {
-                    ForEach(item.options) { opt in option(opt) }
-                }
-                if !pinned { countdown }
             } else if let text = item.resolutionText {
                 Text(text).font(.footnote).foregroundStyle(.secondary)
             }
@@ -1165,7 +1444,74 @@ struct PermissionCard: View {
         .modifier(OptionalCardChrome(enabled: !embedded, accentBar: item.isOpen ? Theme.attention : nil, filled: item.isOpen))
         .sensoryFeedback(.success, trigger: item.isOpen) { wasOpen, isOpen in wasOpen && !isOpen && sent != nil }
         .sensoryFeedback(.impact(weight: .medium), trigger: sent) { _, new in new != nil }
+        .sheet(isPresented: $showWorkspaceRule) {
+            if let ws = connection.workspace(for: cwd) {
+                let cmd = ["command", "CommandLine", "Command"].compactMap { item.tool.input[$0]?.string }.first
+                AlwaysAllowWorkspaceSheet(workspace: ws, tool: item.tool, command: cmd) { toolKind, prefix in
+                    if let allow = item.options.first(where: { $0.kind == .allowOnce }) ?? item.options.first(where: { $0.kind.isAllow }) {
+                        if connection.resolvePermission(session: sessionId, request: item.request, option: allow.id, failed: { sent = nil }) {
+                            sent = allow.id
+                        }
+                    }
+                    _ = try await connection.submitAdminRequest(.addWorkspaceRule(
+                        workspace: ws.id,
+                        toolKind: toolKind,
+                        prefix: prefix,
+                        level: .autoAllow,
+                        allowShellChaining: false
+                    ))
+                    workspaceRuleSaved = true
+                }
+                .macSheet(width: 440, height: 340)
+            }
+        }
     }
+
+    private func sendOption(_ opt: PermissionOption) {
+        if connection.resolvePermission(session: sessionId, request: item.request, option: opt.id,
+                                        failed: { sent = nil }) {
+            sent = opt.id
+            Task {
+                try? await Task.sleep(for: .seconds(10))
+                let open = connection.timeline(for: sessionId).openPermissions.contains { $0.request == item.request }
+                if open, sent == opt.id { sent = nil }
+            }
+        }
+    }
+
+    #if targetEnvironment(macCatalyst)
+    @ViewBuilder
+    private func macOption(_ opt: PermissionOption, shortcutHint: String) -> some View {
+        let (head, _) = OptionLabel.split(opt.label)
+        let deny = opt.kind == .rejectOnce || opt.kind == .rejectAlways
+        let primary = opt.kind == .allowOnce
+        let label = HStack(spacing: 6) {
+            if sent == opt.id {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: deny ? "xmark" : "checkmark")
+                    .font(.caption.weight(.semibold))
+            }
+            Text(head).lineLimit(1)
+            Text(shortcutHint)
+                .font(.caption2.weight(.medium))
+                .opacity(0.65)
+        }
+        if deny {
+            Button { sendOption(opt) } label: { label }
+                .buttonStyle(StyrmanDestructiveButtonStyle())
+                .disabled(sent != nil || !canAnswer)
+        } else if primary {
+            Button { sendOption(opt) } label: { label }
+                .buttonStyle(StyrmanPrimaryButtonStyle())
+                .disabled(sent != nil || !canAnswer)
+        } else {
+            Button { sendOption(opt) } label: { label }
+                .buttonStyle(StyrmanSecondaryButtonStyle())
+                .disabled(sent != nil || !canAnswer)
+        }
+    }
+    #endif
 
     private struct OptionalCardChrome: ViewModifier {
         let enabled: Bool
@@ -1496,6 +1842,10 @@ struct Composer: View {
     var canStop = false
     /// The agent's usage limits, shown quietly in the box's bottom row.
     var usage: UsageProvider? = nil
+    /// The session's model ("Opus 5.5 · high"), shown by the message box and tapped
+    /// to switch; nil when it can't be switched from here.
+    var model: String? = nil
+    var chooseModel: () -> Void = {}
     /// One-shot text to place in the composer and focus (e.g. "Ask…" from the session menu).
     @Binding var prefill: String?
     @State private var text = ""
@@ -1638,6 +1988,24 @@ struct Composer: View {
                 text = text.isEmpty ? idea : text + "\n" + idea
                 focused = true
             }
+
+            // The model, where you write (as the Claude app has it), not in the ⋯ menu.
+            if let model {
+                Button(action: chooseModel) {
+                    HStack(spacing: 3) {
+                        Text(model).lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                    }
+                    .font(.callout.weight(.medium))
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.textSecondary)
+                .help("Model")
+                .accessibilityLabel("Model: \(model)")
+            }
     }
 
     @ViewBuilder private var composerTrailing: some View {
@@ -1701,21 +2069,24 @@ struct Composer: View {
             if status == .done {
                 Text("This session has ended.").font(.caption).foregroundStyle(.secondary)
             }
-            if !attachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(attachments) { a in
-                            AttachmentChip(attachment: a) { attachments.removeAll { $0.id == a.id } }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
             // Single rounded pill: one line when empty, growing upward as you type.
             VStack(alignment: .leading, spacing: 4) {
                 if let usage, !usage.windows.isEmpty {
                     UsageLine(provider: usage)
                         .padding(.horizontal, 12).padding(.top, 6)
+                }
+                // Pasted and attached files inside the box, above your text (outside it
+                // they floated over the conversation, off to the left).
+                if !attachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(attachments) { a in
+                                AttachmentChip(attachment: a) { attachments.removeAll { $0.id == a.id } }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .padding(.horizontal, 10).padding(.top, 6)
                 }
                 // The text on top, full width, and the buttons in a row under it,
                 // always: switching layouts as you started typing made the box jump
@@ -1803,7 +2174,7 @@ struct Composer: View {
             .onTapGesture { if status != .done { focused = true } }
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 1))
-            .frame(maxWidth: 720)
+            .frame(maxWidth: Theme.readingWidth)
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, Theme.Spacing.md).padding(.top, 4).padding(.bottom, 8)
@@ -2131,39 +2502,6 @@ struct AgentMessageRow: View {
 
 
 /// What the conversation shows: timeline items, with runs of tool calls grouped.
-enum DisplayRow: Identifiable {
-    case item(TimelineItem)
-    case tools(id: String, [ToolItem])
-
-    var id: String {
-        switch self {
-        case .item(let i): i.id
-        case .tools(let id, _): id
-        }
-    }
-
-    static func rows(_ items: [TimelineItem]) -> [DisplayRow] {
-        var out: [DisplayRow] = []
-        var run: [(String, ToolItem)] = []
-        func flush() {
-            if let first = run.first {
-                out.append(.tools(id: first.0, run.map(\.1)))
-            }
-            run = []
-        }
-        for item in items {
-            if case .tool(let id, let t) = item {
-                run.append((id, t))
-            } else {
-                flush()
-                out.append(.item(item))
-            }
-        }
-        flush()
-        return out
-    }
-}
-
 /// A run of steps, as the Claude app shows it: one quiet line. "Ran 3 commands,
 /// read a file", a single step's description, or while one runs, "Running". Tap
 /// for the steps, their commands and output.
@@ -2837,6 +3175,37 @@ private struct PlainScreen: View {
     }
 }
 
+extension SessionDetailView {
+    /// ⌥⌘1 the lead, ⌥⌘2… its helpers (not ⌘⇧: macOS takes ⌘⇧3/4/5 for screenshots), oldest first: move around a piece of work
+    /// from the keyboard (the Mac, an iPad with a keyboard).
+    @ViewBuilder
+    var familyShortcuts: some View {
+        let family = Self.family(of: sessionId, in: connection.sessions)
+        if family.count > 1 {
+            ForEach(Array(family.prefix(9).enumerated()), id: \.element) { i, id in
+                Button("") { if id != sessionId { machines.requestedSession = id } }
+                    .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: [.command, .option])
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    /// The lead of `id`'s work, then its helpers by when they started.
+    nonisolated static func family(of id: String, in sessions: [SessionSummary]) -> [String] {
+        var lead = id
+        var seen: Set<String> = [id]
+        while true {
+            let current = lead
+            guard let up = sessions.first(where: { $0.id == current })?.helperOf,
+                  seen.insert(up).inserted else { break }
+            lead = up
+        }
+        let helpers = sessions.filter { $0.helperOf == lead }.sorted { $0.createdMs < $1.createdMs }
+        return [lead] + helpers.map(\.id)
+    }
+}
+
 /// Agents working together (`styr ask`): links from a session to the helpers it
 /// started, and from a helper back to the session it's helping.
 struct HelperLinks: View {
@@ -2876,12 +3245,26 @@ struct HelperLinks: View {
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6)
             }
+            // Lined up with the conversation and the message box (on the Mac's wide
+            // window they're centred; the chips were stuck to the left edge).
+            .frame(maxWidth: Theme.readingWidth + 2 * Theme.Spacing.md)
+            .frame(maxWidth: .infinity)
             .background(Theme.canvas)
         }
     }
 
-    private func chip(_ s: SessionSummary, _ title: String, _ symbol: String) -> some View {
-        NavigationLink(value: s.id) {
+    @Environment(\.openInFamily) private var openInFamily
+
+    @ViewBuilder private func chip(_ s: SessionSummary, _ title: String, _ symbol: String) -> some View {
+        if let openInFamily {
+            // Back to a chat already open under this one, not a new copy on top.
+            Button { openInFamily(s.id) } label: { chipLabel(s, title) }.buttonStyle(.plain)
+        } else {
+            NavigationLink(value: s.id) { chipLabel(s, title) }.buttonStyle(.plain)
+        }
+    }
+
+    private func chipLabel(_ s: SessionSummary, _ title: String) -> some View {
             HStack(spacing: 6) {
                 AgentSquareAvatar(agent: s.agent, size: 20, radius: 6)
                 Text(title)
@@ -2898,9 +3281,13 @@ struct HelperLinks: View {
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(Theme.surface, in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
     }
+}
+
+extension EnvironmentValues {
+    /// Opens a session of the open one's family (its lead or a helper) in the
+    /// navigation stack: back to it if it's already open below, else on top.
+    @Entry var openInFamily: ((String) -> Void)? = nil
 }
 
 
@@ -3042,89 +3429,6 @@ struct TaskCard: View {
 /// What the Mac notes in a session when its agent talks to another one:
 /// "Asked Codex (reCORD): …", "Started Codex (reCORD) for this and asked: …",
 /// "Codex (reCORD) replied: …", "No reply from Codex (reCORD) in time".
-struct PeerNote: Equatable {
-    enum Kind: Equatable { case asked(started: Bool), replied, noReply }
-    let kind: Kind
-    let agent: AgentKind
-    /// "reCORD": the other agent's folder.
-    let repo: String
-    let text: String
-
-    init(kind: Kind, agent: AgentKind, repo: String, text: String) {
-        (self.kind, self.agent, self.repo, self.text) = (kind, agent, repo, text)
-    }
-
-    /// "Codex (reCORD)".
-    var who: String { "\(agent.displayName) (\(repo))" }
-
-    init?(_ note: String) {
-        func split(_ s: Substring) -> (AgentKind, String)? {
-            guard let open = s.lastIndex(of: "("), s.hasSuffix(")") else { return nil }
-            let name = s[..<open].trimmingCharacters(in: .whitespaces).lowercased()
-            let agent: AgentKind = name.hasPrefix("claude") ? .claude : name.hasPrefix("codex") ? .codex
-                : name.hasPrefix("agy") || name.hasPrefix("antigravity") ? .antigravity : .unknown
-            guard agent != .unknown else { return nil }
-            return (agent, String(s[s.index(after: open)..<s.index(before: s.endIndex)]))
-        }
-        let n = note[...]
-        if let r = n.range(of: ") replied: "), let who = split(n[..<n.index(after: r.lowerBound)]) {
-            (kind, agent, repo, text) = (.replied, who.0, who.1, String(n[r.upperBound...]))
-        } else if n.hasPrefix("Asked "), let r = n.range(of: "): "),
-                  let who = split(n[n.index(n.startIndex, offsetBy: 6)..<n.index(after: r.lowerBound)]) {
-            (kind, agent, repo, text) = (.asked(started: false), who.0, who.1, String(n[r.upperBound...]))
-        } else if n.hasPrefix("Started "), let r = n.range(of: ") for this and asked: "),
-                  let who = split(n[n.index(n.startIndex, offsetBy: 8)..<n.index(after: r.lowerBound)]) {
-            (kind, agent, repo, text) = (.asked(started: true), who.0, who.1, String(n[r.upperBound...]))
-        } else if n.hasPrefix("No reply from "), n.hasSuffix(" in time"),
-                  let who = split(n.dropFirst(14).dropLast(8)) {
-            (kind, agent, repo, text) = (.noReply, who.0, who.1, "")
-        } else {
-            return nil
-        }
-    }
-
-    /// Each reply with the ask it answers (the latest ask to that agent before it).
-    static func exchanges(_ items: [TimelineItem]) -> [PeerExchange] {
-        var asks: [String: (id: String, text: String)] = [:]
-        var out: [PeerExchange] = []
-        for item in items {
-            guard case .notice(let id, let text, _, let at) = item, let note = PeerNote(text) else { continue }
-            switch note.kind {
-            case .asked: asks[note.who] = (id, note.text)
-            case .replied:
-                if let ask = asks.removeValue(forKey: note.who) {
-                    out.append(PeerExchange(id: id, askId: ask.id, agent: note.agent, repo: note.repo,
-                                            question: ask.text, answer: note.text, at: at))
-                }
-            case .noReply: asks[note.who] = nil
-            }
-        }
-        return out
-    }
-
-    /// The asks no reply (or "no reply in time") has come for yet, by notice id.
-    static func openAsks(_ items: [TimelineItem]) -> Set<String> {
-        var open: [String: String] = [:]   // who → notice id of the latest ask
-        for item in items {
-            guard case .notice(let id, let text, _, _) = item, let note = PeerNote(text) else { continue }
-            switch note.kind {
-            case .asked: open[note.who] = id
-            case .replied, .noReply: open[note.who] = nil
-            }
-        }
-        return Set(open.values)
-    }
-
-    /// The session of `agent` in `repo` answering `asker`: the newest helper it
-    /// started, else the newest one still going there (an ask by id reaches any
-    /// session), else the newest at all.
-    static func helper(_ agent: AgentKind, repo: String, asker: String, in sessions: [SessionSummary]) -> SessionSummary? {
-        let same = sessions.filter { $0.agent == agent && $0.repoName == repo && $0.id != asker }
-        func newest(_ xs: [SessionSummary]) -> SessionSummary? { xs.max { $0.updatedMs < $1.updatedMs } }
-        return newest(same.filter { $0.helperOf == asker }) ?? newest(same.filter { $0.status != .done }) ?? newest(same)
-    }
-}
-
 /// "Ask Codex to review the changes", from the phone: a message to this session's
 /// agent telling it to consult another one with `styr ask`. The agent stays in
 /// charge and your approvals apply, as when you type it yourself.
@@ -3340,63 +3644,6 @@ struct PeerCard: View {
     }
 }
 
-
-/// One question to another agent and its answer.
-struct PeerExchange: Identifiable, Equatable {
-    /// The reply's notice id.
-    let id: String
-    let askId: String
-    let agent: AgentKind
-    let repo: String
-    let question: String
-    let answer: String
-    /// When the reply came.
-    var at: Date = .distantPast
-
-    /// A pause this long between replies starts a new round.
-    static let roundGap: TimeInterval = 20 * 60
-
-    /// Exchanges in rounds: runs with no pause longer than `roundGap`.
-    static func rounds(_ xs: [PeerExchange]) -> [[PeerExchange]] {
-        var out: [[PeerExchange]] = []
-        for x in xs {
-            if let last = out.last?.last, x.at.timeIntervalSince(last.at) <= roundGap {
-                out[out.count - 1].append(x)
-            } else {
-                out.append([x])
-            }
-        }
-        return out
-    }
-
-    /// The gist of a round: the first line of its last reply.
-    static func gist(_ round: [PeerExchange]) -> String? {
-        guard let a = round.last?.answer else { return nil }
-        let line = a.split(whereSeparator: \.isNewline).first.map(String.init)?
-            .replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "#", with: "")
-            .trimmingCharacters(in: .whitespaces) ?? ""
-        return line.isEmpty ? nil : String(line.prefix(110))
-    }
-
-    /// Replies stored before they came whole were cut at 400 characters, ending
-    /// in "…". The helper's own conversation still has the reply in full.
-    var cutShort: Bool { answer.hasSuffix("…") }
-
-    /// Longer than the card's four lines: it folds, with "Show more".
-    var folds: Bool { answer.count > 180 || answer.split(whereSeparator: \.isNewline).count > 4 }
-
-    /// The whole reply, from the helper's conversation, for one that was cut short.
-    static func full(_ answer: String, in items: [TimelineItem]) -> String? {
-        guard answer.hasSuffix("…") else { return nil }
-        let head = String(answer.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard head.count >= 20 else { return nil }
-        for case let .assistant(_, text, _) in items.reversed() {
-            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.count > head.count, t.hasPrefix(head) { return t }
-        }
-        return nil
-    }
-}
 
 /// An ask and its reply as one card, where the reply came: the question in the
 /// asking agent's bubble, the answer in the helper's, folded to four lines. "Open"
@@ -3729,7 +3976,7 @@ struct GoalStrip: View {
                     Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 6)
-                .frame(maxWidth: 720)
+                .frame(maxWidth: Theme.readingWidth)
                 .frame(maxWidth: .infinity)
             }
             .background(Theme.canvas)
@@ -3807,7 +4054,7 @@ struct AskPeersSheet: View {
                                 }
                             }
                             .padding(Theme.Spacing.lg)
-                            .frame(maxWidth: 720)
+                            .frame(maxWidth: Theme.readingWidth)
                             .frame(maxWidth: .infinity)
                         }
                     }

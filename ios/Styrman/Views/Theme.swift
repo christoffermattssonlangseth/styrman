@@ -1,19 +1,29 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 /// Modern bridge logbook theme: warm paper neutrals, ink interactive chrome,
 /// amber for attention, red for errors/destructive, green for live.
 enum Theme {
+    /// The conversation's and the message box's width: a comfortable line on the
+    /// phone and iPad, wider in the Mac's window (720 left large margins there).
+    #if targetEnvironment(macCatalyst) || os(macOS)
+    static let readingWidth: CGFloat = 940
+    #else
+    static let readingWidth: CGFloat = 720
+    #endif
+
     /// Interactive chrome colour: ink (no competing hue on toolbars or controls).
     static let accent = textPrimary
-    static let attention = Color(UIColor {
-        // Light: a clear amber that still reads as text (4.6:1 on white).
-        UIColor(hex: $0.userInterfaceStyle == .dark ? 0xFFCF83 : 0xA86400)
-    })
+    static let attention = dyn(0xA86400, 0xFFCF83)
     static let error = dyn(0xC93B3B, 0xF06A6A)
     static let ink = Color(red: 0.067, green: 0.071, blue: 0.078)
     /// A solid main button: near-black in light mode, near-white in dark.
-    static let solid = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0xF2F2F4) : UIColor(hex: 0x15181C) })
-    static let onSolid = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x15181C) : .white })
+    static let solid = dyn(0x15181C, 0xF2F2F4)
+    static let onSolid = dyn(0xFFFFFF, 0x15181C)
     static let mono = Font.system(.callout, design: .monospaced)
 
     enum Radius {
@@ -35,7 +45,14 @@ enum Theme {
 
     // Warm neutrals, like a terminal on paper.
     private static func dyn(_ light: UInt32, _ dark: UInt32) -> Color {
+        #if os(macOS)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return NSColor(hex: isDark ? dark : light)
+        })
+        #else
         Color(UIColor { UIColor(hex: $0.userInterfaceStyle == .dark ? dark : light) })
+        #endif
     }
     /// The page everything sits on.
     static let canvas = dyn(0xFAF9F5, 0x141413)
@@ -49,8 +66,8 @@ enum Theme {
     static let codeFill = dyn(0xEDEBE3, 0x2D2C2A)
     static let live = dyn(0x2EA043, 0x3FB950)
     /// Diff lines: green added, red removed, legible as text in both modes.
-    static let diffAdded = Color(UIColor { UIColor(hex: $0.userInterfaceStyle == .dark ? 0x56D364 : 0x1A7F37) })
-    static let diffRemoved = Color(UIColor { UIColor(hex: $0.userInterfaceStyle == .dark ? 0xF47067 : 0xCF222E) })
+    static let diffAdded = dyn(0x1A7F37, 0x56D364)
+    static let diffRemoved = dyn(0xCF222E, 0xF47067)
 
     static func color(for status: SessionStatus) -> Color {
         switch status {
@@ -113,6 +130,7 @@ enum ReplyFont: String, CaseIterable, Identifiable {
         }
     }
 
+    #if canImport(UIKit)
     var uiFont: UIFont {
         let sans = UIFont.preferredFont(forTextStyle: .body)
         switch self {
@@ -122,6 +140,7 @@ enum ReplyFont: String, CaseIterable, Identifiable {
             return sans
         }
     }
+    #endif
 }
 
 // MARK: - Shared Card & Button Primitives
@@ -157,11 +176,25 @@ extension View {
     }
 }
 
-/// Primary action button: solid ink fill, contrasting text, 10pt radius, >= 44pt tap target.
+/// Primary action button: solid ink fill, contrasting text, 10pt radius, >= 44pt tap target on iOS;
+/// compact Mac-sized button on Mac Catalyst.
 struct StyrmanPrimaryButtonStyle: ButtonStyle {
     var fullWidth: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
+        #if targetEnvironment(macCatalyst)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        configuration.label
+            .font(.callout.weight(.medium))
+            .foregroundStyle(Theme.onSolid)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 30)
+            .background(Theme.solid, in: shape)
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .contentShape(shape)
+            .hoverEffect(.highlight)
+        #else
         configuration.label
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(Theme.onSolid)
@@ -171,14 +204,30 @@ struct StyrmanPrimaryButtonStyle: ButtonStyle {
             .background(Theme.solid, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .opacity(configuration.isPressed ? 0.82 : 1)
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        #endif
     }
 }
 
-/// Secondary action button: bubble fill, ink text, 10pt radius, >= 44pt tap target.
+/// Secondary action button: bubble fill, ink text, 10pt radius, >= 44pt tap target on iOS;
+/// compact Mac-sized button on Mac Catalyst.
 struct StyrmanSecondaryButtonStyle: ButtonStyle {
     var fullWidth: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
+        #if targetEnvironment(macCatalyst)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        configuration.label
+            .font(.callout.weight(.medium))
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 30)
+            .background(Theme.bubble, in: shape)
+            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .contentShape(shape)
+            .hoverEffect(.highlight)
+        #else
         configuration.label
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(Theme.textPrimary)
@@ -188,6 +237,7 @@ struct StyrmanSecondaryButtonStyle: ButtonStyle {
             .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .opacity(configuration.isPressed ? 0.78 : 1)
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        #endif
     }
 }
 
@@ -197,6 +247,20 @@ struct StyrmanDestructiveButtonStyle: ButtonStyle {
     var filled: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
+        #if targetEnvironment(macCatalyst)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        configuration.label
+            .font(.callout.weight(.medium))
+            .foregroundStyle(filled ? Color.white : Theme.error)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 30)
+            .background(filled ? Theme.error : Color.clear, in: shape)
+            .overlay(shape.strokeBorder(filled ? Color.clear : Theme.error.opacity(0.65), lineWidth: 1))
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .contentShape(shape)
+            .hoverEffect(.highlight)
+        #else
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         configuration.label
             .font(.subheadline.weight(.semibold))
@@ -208,6 +272,7 @@ struct StyrmanDestructiveButtonStyle: ButtonStyle {
             .overlay(shape.strokeBorder(filled ? Color.clear : Theme.error.opacity(0.65), lineWidth: 1))
             .opacity(configuration.isPressed ? 0.78 : 1)
             .contentShape(shape)
+        #endif
     }
 }
 
@@ -246,9 +311,6 @@ extension Theme {
     /// One color per agent, used for its badge and controls. Light/dark variants are
     /// tuned so the badge text stays readable (4.5:1) on its own tint.
     static func color(for agent: AgentKind) -> Color {
-        func dyn(_ light: UInt32, _ dark: UInt32) -> Color {
-            Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: dark) : UIColor(hex: light) })
-        }
         switch agent {
         case .claude: return dyn(0xB4532A, 0xF0936B)       // warm orange
         case .antigravity: return dyn(0x1F5FD1, 0x7AA7FF)  // blue
@@ -258,12 +320,21 @@ extension Theme {
     }
 }
 
+#if os(macOS)
+extension NSColor {
+    convenience init(hex: UInt32) {
+        self.init(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
+                  blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+}
+#elseif canImport(UIKit)
 extension UIColor {
     convenience init(hex: UInt32) {
         self.init(red: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
                   blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
     }
 }
+#endif
 
 extension Theme {
     /// A glyph per agent, for its avatar.

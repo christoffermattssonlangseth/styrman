@@ -190,7 +190,10 @@ struct NewSessionView: View {
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Start") {
                         if let agent, let folder,
@@ -205,6 +208,7 @@ struct NewSessionView: View {
                         }
                     }
                     .disabled(agent == nil || folder == nil || connection.state != .connected)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
             .onAppear { connection.listFolders(nil) }

@@ -48,13 +48,17 @@ struct ModelSheet: View {
             .navigationTitle("Model")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Switch") {
                         connection.setModel(sessionId, model: model, effort: effort)
                         dismiss()
                     }
                     .disabled(model == nil || busy || !changed)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
         }

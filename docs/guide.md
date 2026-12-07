@@ -139,6 +139,23 @@ styr net [restart]            # how the phone reaches this Mac; restart Tailscal
 
 Sessions that are never shared stay invisible: only their start and end are recorded (for `styr status --all`). If an agent's process dies without saying goodbye (closed window, crash), its session is marked done within 30 s.
 
+## Continue on another Mac
+
+Open a shared session's menu and choose **Continue on another Mac…**. Pick a connected Mac and an agent, then review the goal, findings, next step, changed files, and unpushed commits. You can edit the handoff notes before sending. The target checks known repository folders for a matching Git remote. Enter a repository path on the target Mac if it cannot find one automatically.
+
+The phone carries a checksummed checkpoint between the two Macs after you confirm. It holds the brief, handoff notes, tracked edits, untracked files that Git does not ignore, and commits absent from the source's local remote-tracking refs. The transfer is capped at 4 MiB of Git data. Ignored files, `.env` files, the rest of the conversation, running processes, approvals, and permission rules stay on the source. Checkpoints with unpushed commits that modify `.env` files are blocked.
+
+The target fetches missing Git history from its configured remotes when needed. It starts the new agent on a `styrman/resume-<id>` branch in a separate worktree. Local target edits stay in their original checkout. If the patch conflicts, Styrman removes the new worktree and branch. The phone links the two sessions and offers to stop the source session after the new one starts. In team mode, the phone needs permission to steer the source and to start work at the destination.
+
+For a file-based handoff, run the first command on the source and the second on the destination. You can AirDrop the JSON file. The destination records the source session in its timeline.
+
+```sh
+styr checkpoint <session> --out checkpoint.json
+styr resume checkpoint.json --path /path/to/repo --agent codex
+```
+
+Omit `--out` to write `checkpoint-<id>.json` in the current directory. Omit `--agent` to use the source's agent.
+
 ## Team mode
 
 Personal mode, the default, is one person and their phones. Team mode is for a Mac or server that colleagues share: every phone action is checked against the person the phone belongs to.
@@ -204,7 +221,20 @@ An admin request contains `id`, `change`, `status` (`pending`, `approved`, or `d
 | `remove_workspace` | `workspace` |
 | `set_workspace_person` | `workspace`, `person`, boolean `approver`, boolean `remove` |
 | `set_workspace_allow` | `workspace`, `prefix`, boolean `remove` |
+| `add_workspace_rule` | `workspace`, `tool_kind`, optional `prefix`, `level` (`auto_allow`, `member`, `approver`, `deny`), optional `allow_shell_chaining` |
+| `remove_workspace_rule` | `workspace`, `rule_id` |
 | `set_team_mode` | `mode` (`team` or `personal`) |
+
+#### Workspace approval levels
+
+In team mode, each workspace can define approval-level rules matched against an agent's permission request by tool kind (`execute`, `edit`, `read`, `delete`, `fetch`, `search`, `other`, `any`) and optional command prefix (e.g. `cargo test`, `git commit`):
+
+- **`auto_allow`**: the daemon answers the permission request itself (`allow_once`), records `"Allowed by workspace rule …"` in the timeline and audit log, and sends no push. For safety, `auto_allow` never applies when the command chains another command (`;`, `&&`, `||`, `|`, backticks, `$(`, or newlines) unless the rule explicitly enables `--allow-chaining`.
+- **`member`**: any workspace member may approve on their own session.
+- **`approver`**: only the workspace's approvers or owners may approve; members see the card read-only (`"Waiting for an approver"`).
+- **`deny`**: the daemon denies the request automatically and records it in the timeline and audit log.
+
+Most specific rule wins (longest command prefix; specific tool kind beats `any`); at equal specificity, `deny` beats `approver` beats `member` beats `auto_allow`. Manage rules from the Mac CLI with `styr rules workspace <ws> list|allow|member|approver|deny <prefix-or-kind>|remove <id>`, or from the app via **Settings → Rules → Approval rules** and **"Always allow in <workspace>…"** on approval cards (submitted as owner-approved admin requests).
 
 ## Usage monitoring
 

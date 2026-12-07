@@ -11,6 +11,8 @@ pub mod codex_menu;
 pub mod ipc;
 pub mod paths;
 pub mod phone;
+pub mod results;
+pub mod resume;
 pub mod status;
 pub mod tailscale;
 pub mod team;

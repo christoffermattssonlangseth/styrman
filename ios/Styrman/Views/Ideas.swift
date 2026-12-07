@@ -123,6 +123,7 @@ final class IdeasStore {
     }
 }
 
+#if !os(macOS)
 /// The lightbulb beside the message box: how many ideas wait, and the list behind it.
 struct IdeasButton: View {
     /// The folder new ideas are for (the open session's), if any.
@@ -404,3 +405,4 @@ private struct EditIdea: View {
         .onAppear { text = idea.text }
     }
 }
+#endif

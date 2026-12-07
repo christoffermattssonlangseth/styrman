@@ -1,0 +1,200 @@
+import AppKit
+import SwiftUI
+import Testing
+@testable import StyrmanMac
+
+@Suite(.serialized)
+@MainActor
+struct StyrmanMacTests {
+    @Test func macHelpersFamilyOrdersLeadThenHelpers() {
+        let machines = Machines.fixture()
+        let sessions = machines.current.sessions
+        let family = MacHelpers.family(of: "sess-harbor-claude", in: sessions)
+        #expect(family.first == "sess-harbor-claude")
+        #expect(family.count >= 2)
+    }
+
+    @Test func macHelpersSplitsOptionLabel() {
+        let split = MacHelpers.splitOptionLabel("Allow in harbor (cargo test)")
+        #expect(split.head == "Allow in harbor")
+        #expect(split.detail == "cargo test")
+        let plain = MacHelpers.splitOptionLabel("Allow once")
+        #expect(plain.head == "Allow once")
+        #expect(plain.detail == nil)
+    }
+
+    @Test func workspaceRuleHelperWorksOnMacOS() {
+        #expect(WorkspaceRuleHelper.suggestedPrefix(for: "cargo test --workspace") == "cargo test")
+        #expect(WorkspaceRuleHelper.hasShellChaining("cargo test && rm -rf /"))
+    }
+
+    @Test func openInFamilyNavigatesToHelperAndBackToLead() {
+        let state = MacAppState()
+        state.selection = .session("sess-harbor-claude")
+        state.familyPath = ["sess-harbor-claude"]
+
+        state.openInFamily("sess-harbor-codex")
+        #expect(state.selection == .session("sess-harbor-codex"))
+        #expect(state.familyPath == ["sess-harbor-claude", "sess-harbor-codex"])
+
+        // Clicking back to the already-open lead cuts the stack back instead of pushing a copy.
+        state.openInFamily("sess-harbor-claude")
+        #expect(state.selection == .session("sess-harbor-claude"))
+        #expect(state.familyPath == ["sess-harbor-claude"])
+    }
+
+    @Test func renderMacMainWindowSnapshots() async throws {
+        guard ProcessInfo.processInfo.environment["STYR_SNAPSHOTS"] == "1" else { return }
+
+        let dirPath = ProcessInfo.processInfo.environment["STYR_SNAPSHOT_DIR"]
+            ?? "/private/tmp/claude-501/s/476771379181/scratchpad/snapshots/native-mac"
+        let dir = URL(fileURLWithPath: dirPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let appearances: [(String, NSAppearance.Name, ColorScheme)] = [
+            ("light", .aqua, .light),
+            ("dark", .darkAqua, .dark),
+        ]
+
+        for (suffix, appearanceName, scheme) in appearances {
+            let machines = Machines.fixture()
+            let appState = MacAppState()
+            appState.selection = .session("sess-harbor-claude")
+
+            try await capture(
+                name: "mac-main-\(suffix)",
+                size: CGSize(width: 1120, height: 740),
+                appearanceName: appearanceName,
+                scheme: scheme,
+                dir: dir,
+                verifyWindow: { window in
+                    #expect(window.title == "Retry queue")
+                    #expect(window.subtitle.contains("harbor"))
+                    #expect((window.toolbar?.items.count ?? 0) > 0)
+                    let outline = Self.findOutlineView(in: window.contentView)
+                    let rows = outline?.numberOfRows ?? 0
+                    #expect(rows >= 6, "Expected sidebar outline to contain Places + fixture sessions, got \(rows)")
+                    if let outline {
+                        let b = outline.bounds
+                        if b.width > 0, b.height > 0,
+                           let rep = outline.bitmapImageRepForCachingDisplay(in: b) {
+                            outline.cacheDisplay(in: b, to: rep)
+                            if let data = rep.representation(using: .png, properties: [:]) {
+                                try? data.write(to: dir.appendingPathComponent("mac-sidebar-\(suffix).png"), options: .atomic)
+                            }
+                        }
+                    }
+                }
+            ) {
+                MacMainView()
+                    .environment(machines)
+                    .environment(machines.current)
+                    .environment(appState)
+            }
+
+            let inspectorState = MacAppState()
+            inspectorState.selection = .session("sess-harbor-claude")
+            inspectorState.showInspector = true
+            try await capture(
+                name: "mac-main-inspector-\(suffix)",
+                size: CGSize(width: 1240, height: 740),
+                appearanceName: appearanceName,
+                scheme: scheme,
+                dir: dir
+            ) {
+                MacMainView()
+                    .environment(machines)
+                    .environment(machines.current)
+                    .environment(inspectorState)
+            }
+
+            try await capture(
+                name: "mac-settings-\(suffix)",
+                size: CGSize(width: 520, height: 360),
+                appearanceName: appearanceName,
+                scheme: scheme,
+                dir: dir
+            ) {
+                MacSettingsView()
+                    .environment(machines)
+                    .environment(machines.current)
+            }
+        }
+    }
+
+    private func capture<V: View>(
+        name: String,
+        size: CGSize,
+        appearanceName: NSAppearance.Name,
+        scheme: ColorScheme,
+        dir: URL,
+        verifyWindow: ((NSWindow) -> Void)? = nil,
+        @ViewBuilder content: () -> V
+    ) async throws {
+        let appearance = NSAppearance(named: appearanceName)
+        let root = content()
+            .frame(width: size.width, height: size.height)
+            .environment(\.colorScheme, scheme)
+
+        let controller = NSHostingController(rootView: root)
+        controller.view.appearance = appearance
+
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = appearance
+        window.toolbarStyle = .unified
+        window.titleVisibility = .visible
+        window.contentViewController = controller
+        window.setContentSize(size)
+        window.makeKeyAndOrderFront(nil)
+        window.layoutIfNeeded()
+        controller.view.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+
+        // Allow SwiftUI NavigationSplitView, NSToolbar, and NSOutlineView to materialize.
+        try await Task.sleep(for: .milliseconds(450))
+        controller.view.layoutSubtreeIfNeeded()
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+
+        verifyWindow?(window)
+
+        // Capture the NSThemeFrame (titlebar + unified toolbar + sidebar + detail).
+        // Switch behindWindow NSVisualEffectViews to withinWindow for software cacheDisplay
+        // so the sidebar backdrop doesn't paint opaque white over the outline rows.
+        let targetView = window.contentView?.superview ?? controller.view
+        patchVisualEffectViews(in: targetView)
+        targetView.layoutSubtreeIfNeeded()
+        targetView.displayIfNeeded()
+
+        let bounds = targetView.bounds
+        let rep = try #require(targetView.bitmapImageRepForCachingDisplay(in: bounds))
+        targetView.cacheDisplay(in: bounds, to: rep)
+        let data = try #require(rep.representation(using: .png, properties: [:]))
+        try data.write(to: dir.appendingPathComponent("\(name).png"), options: .atomic)
+        window.orderOut(nil)
+    }
+
+    private static func findOutlineView(in view: NSView?) -> NSOutlineView? {
+        guard let view else { return nil }
+        if let o = view as? NSOutlineView, o.numberOfRows > 0 { return o }
+        for sub in view.subviews {
+            if let found = findOutlineView(in: sub) { return found }
+        }
+        return nil
+    }
+
+    private func patchVisualEffectViews(in view: NSView) {
+        if let vev = view as? NSVisualEffectView {
+            vev.blendingMode = .withinWindow
+            vev.state = .inactive
+        }
+        for sub in view.subviews {
+            patchVisualEffectViews(in: sub)
+        }
+    }
+}
