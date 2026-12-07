@@ -80,6 +80,9 @@ final class DaemonConnection {
     /// Digest requested before the connection finished reconnecting (sent on `.hello`).
     @ObservationIgnored private var pendingDigestSinceMs: Int64?
     private(set) var usage: [UsageProvider]?
+    /// Card decks on this Mac (open ones first).
+    var decks: [DeckSummary] = []
+    var openDecks: [DeckSummary] { decks.filter { $0.state == .open } }
     private(set) var warnings: [String] = []
     /// Last error the daemon reported for something this phone asked (shown briefly).
     var lastError: String?
@@ -147,6 +150,8 @@ final class DaemonConnection {
     @ObservationIgnored private var backoff: Duration = .seconds(1)
     @ObservationIgnored private let pinner = LanPinner()
     @ObservationIgnored private let session: URLSession
+    /// Ephemeral session with no URLCache or disk storage (used by card decks).
+    @ObservationIgnored private let ephemeralSession: URLSession
     @ObservationIgnored private let frameDecoder = FrameDecoder()
     @ObservationIgnored private let encoder = JSONEncoder()
     /// How the live connection reaches the Mac (nil while not connected).
@@ -168,6 +173,12 @@ final class DaemonConnection {
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 15
         self.session = URLSession(configuration: cfg, delegate: pinner, delegateQueue: nil)
+        let eph = URLSessionConfiguration.ephemeral
+        eph.waitsForConnectivity = false
+        eph.timeoutIntervalForRequest = 15
+        eph.urlCache = nil
+        eph.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.ephemeralSession = URLSession(configuration: eph, delegate: pinner, delegateQueue: nil)
         self.credentials = credentials
         self.host = credentials?.host ?? ""
         self.state = credentials == nil ? .unpaired : .offline("Not connected yet")
@@ -463,6 +474,7 @@ final class DaemonConnection {
                 send(.getDigest(sinceMs: sinceMs))
             }
             Task { [weak self] in await self?.refreshTeamState() }
+            Task { [weak self] in await self?.refreshDecks() }
         case .sessions(let list):
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
             sessionsLoaded = true
@@ -1128,9 +1140,9 @@ final class DaemonConnection {
         return path
     }
 
-    /// A call to the Mac's HTTP API with this phone's token (used by Results).
+    /// A call to the Mac's HTTP API with this phone's token (used by Results and Decks).
     func httpCall(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
-                  body: Data? = nil, timeout: TimeInterval = 30) async throws -> (Data, Int) {
+                  body: Data? = nil, timeout: TimeInterval = 30, ephemeral: Bool = false) async throws -> (Data, Int) {
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
         let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
         var c = URLComponents(url: base.appending(path: path), resolvingAgainstBaseURL: false)
@@ -1138,13 +1150,17 @@ final class DaemonConnection {
         guard let url = c?.url else { throw QuickAnswer.Failure.status(0, "Bad address") }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if ephemeral {
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = body
         }
         req.timeoutInterval = timeout
-        let (data, resp) = try await self.session.data(for: req)
+        let activeSession = ephemeral ? self.ephemeralSession : self.session
+        let (data, resp) = try await activeSession.data(for: req)
         return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
@@ -1475,6 +1491,7 @@ final class DaemonConnection {
             adminRequests.removeAll { $0.id == id }
             if decision == .approve {
                 Task { [weak self] in await self?.refreshTeamState() }
+            Task { [weak self] in await self?.refreshDecks() }
             }
             return resolved
         } catch let err as TeamAPIError {
@@ -1492,7 +1509,10 @@ final class DaemonConnection {
     /// Offline connection seeded with fixture data (no socket, no Keychain, no outbox I/O).
     init(fixtureCredentials: Credentials) {
         let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: cfg, delegate: pinner, delegateQueue: nil)
+        self.ephemeralSession = URLSession(configuration: cfg, delegate: pinner, delegateQueue: nil)
         self.credentials = fixtureCredentials
         self.host = fixtureCredentials.host
         self.state = .connected
@@ -1519,7 +1539,8 @@ final class DaemonConnection {
         needsReauth: Bool = false,
         teamPeople: [TeamPerson] = [],
         teamWorkspaces: [TeamWorkspace] = [],
-        adminRequests: [AdminRequest] = []
+        adminRequests: [AdminRequest] = [],
+        decks: [DeckSummary] = []
     ) {
         self.state = state
         self.sessionsLoaded = sessionsLoaded
@@ -1541,6 +1562,7 @@ final class DaemonConnection {
         self.teamPeople = teamPeople
         self.teamWorkspaces = teamWorkspaces
         self.adminRequests = adminRequests
+        self.decks = decks
         for (id, events) in timelines {
             let tl = SessionTimeline(sessionId: id)
             tl.apply(events)
