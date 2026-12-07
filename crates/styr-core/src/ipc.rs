@@ -251,6 +251,10 @@ pub enum Request {
         version: Option<u32>,
         by: String,
     },
+    /// Night runs (`styr night …`), see docs/night-runs.md.
+    Night {
+        night: crate::night::NightRequest,
+    },
     /// Register with a push relay (`styr push relay <url>`).
     PushRelay {
         url: String,
@@ -388,6 +392,9 @@ pub enum Response {
     },
     ResultDetail {
         detail: crate::results::ResultDetail,
+    },
+    Night {
+        night: crate::night::NightResponse,
     },
     Ideas {
         ideas: Vec<crate::phone::Idea>,

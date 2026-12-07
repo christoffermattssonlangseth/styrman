@@ -9,6 +9,7 @@ pub mod event;
 pub mod ids;
 pub mod codex_menu;
 pub mod ipc;
+pub mod night;
 pub mod paths;
 pub mod phone;
 pub mod results;

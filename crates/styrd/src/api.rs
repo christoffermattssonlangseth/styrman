@@ -313,6 +313,8 @@ fn ws_url(addr: SocketAddr) -> String {
     }
 }
 
+#[path = "night_api.rs"]
+mod night_api;
 #[path = "results_api.rs"]
 mod results_api;
 
@@ -394,6 +396,22 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             post(results_api::approve).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route("/v1/results/{id}/file", get(results_api::file))
+        .route("/v1/nights", get(night_api::list))
+        .route("/v1/nights/{id}", get(night_api::detail))
+        .route("/v1/nights/{id}/lock", post(night_api::lock))
+        .route(
+            "/v1/nights/{id}/start",
+            post(night_api::start).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route("/v1/nights/{id}/stop", post(night_api::stop))
+        .route(
+            "/v1/nights/{id}/apply",
+            post(night_api::apply).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/v1/nights/{id}/confirm",
+            post(night_api::confirm).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/v1/speech",
             get(speech_status)

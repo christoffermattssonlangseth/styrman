@@ -67,6 +67,8 @@ pub(crate) mod team;
 #[path = "resume.rs"]
 pub(crate) mod resume;
 
+#[path = "night.rs"]
+pub(crate) mod night;
 #[path = "results.rs"]
 pub(crate) mod results;
 
@@ -2899,6 +2901,10 @@ impl Daemon {
             Request::ApproveResult { id, version, by } => self
                 .approve_result(&id, version, &by, None)
                 .map(|detail| Response::ResultDetail { detail }),
+            Request::Night { night } => self
+                .night_ipc(night)
+                .await
+                .map(|night| Response::Night { night }),
             Request::PushRelay { url } => match self.data_dir() {
                 Some(dir) => match crate::push::register_relay(&dir, &url).await {
                     Ok(()) => self.reload_push(None).map(|_| self.push_status()),

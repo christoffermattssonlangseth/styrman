@@ -1,0 +1,461 @@
+//! Night runs (docs/night-runs.md): wire types shared by styrd, the CLI and the app.
+//!
+//! JSON is snake_case. Optional fields are sent as `null` (not left out), as in the
+//! design doc, so the app can rely on every key being there.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NightKind {
+    #[default]
+    Confirm,
+    Explore,
+}
+
+impl NightKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NightKind::Confirm => "confirm",
+            NightKind::Explore => "explore",
+        }
+    }
+}
+
+/// `planned → locked → building → frozen → evaluating → analysing → reported`,
+/// or `stopped` (at the budget, with a partial report) or `failed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NightState {
+    Planned,
+    Locked,
+    Building,
+    Frozen,
+    Evaluating,
+    Analysing,
+    Reported,
+    Stopped,
+    Failed,
+}
+
+impl NightState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NightState::Planned => "planned",
+            NightState::Locked => "locked",
+            NightState::Building => "building",
+            NightState::Frozen => "frozen",
+            NightState::Evaluating => "evaluating",
+            NightState::Analysing => "analysing",
+            NightState::Reported => "reported",
+            NightState::Stopped => "stopped",
+            NightState::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "planned" => NightState::Planned,
+            "locked" => NightState::Locked,
+            "building" => NightState::Building,
+            "frozen" => NightState::Frozen,
+            "evaluating" => NightState::Evaluating,
+            "analysing" => NightState::Analysing,
+            "reported" => NightState::Reported,
+            "stopped" => NightState::Stopped,
+            "failed" => NightState::Failed,
+            _ => return None,
+        })
+    }
+
+    /// Finished: nothing more will happen to it.
+    pub fn is_done(self) -> bool {
+        matches!(
+            self,
+            NightState::Reported | NightState::Stopped | NightState::Failed
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Better,
+    NotBetter,
+    Worse,
+    Disqualified,
+    Incomplete,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Better => "better",
+            Verdict::NotBetter => "not_better",
+            Verdict::Worse => "worse",
+            Verdict::Disqualified => "disqualified",
+            Verdict::Incomplete => "incomplete",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "better" => Verdict::Better,
+            "not_better" => Verdict::NotBetter,
+            "worse" => Verdict::Worse,
+            "disqualified" => Verdict::Disqualified,
+            "incomplete" => Verdict::Incomplete,
+            _ => return None,
+        })
+    }
+}
+
+/// The primary metric: variant minus baseline, paired by task, with a bootstrap CI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrimaryStat {
+    pub metric: String,
+    pub delta: f64,
+    pub ci_low: f64,
+    pub ci_high: f64,
+    /// `delta` over the baseline's mean (-0.23 = 23% lower).
+    pub relative: Option<f64>,
+}
+
+/// A guardrail: "not worse" when the CI's bad-side bound stays within the margin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuardrailStat {
+    pub metric: String,
+    pub delta: f64,
+    pub ci_low: f64,
+    pub ci_high: f64,
+    pub margin: f64,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NightVariant {
+    /// `baseline` for the baseline.
+    pub name: String,
+    pub commit: Option<String>,
+    /// `waiting`, `checking_out`, `frozen`, `evaluating`, `done`, `disqualified`, `stopped`.
+    pub state: String,
+    pub progress: f64,
+    pub tasks_done: u32,
+    pub tasks_total: u32,
+    pub verdict: Option<Verdict>,
+    #[serde(default)]
+    pub primary: Option<PrimaryStat>,
+    #[serde(default)]
+    pub guardrails: Vec<GuardrailStat>,
+    /// Why it was disqualified ("changed eval/score.py").
+    pub disqualified: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NightStage {
+    /// `build`, `evaluate`, `analyse`.
+    pub name: String,
+    pub started_ms: Option<i64>,
+    pub finished_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NightLead {
+    pub title: String,
+    pub evidence: String,
+    #[serde(default)]
+    pub result_ids: Vec<String>,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NightDeadEnd {
+    pub title: String,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NightNotebook {
+    #[serde(default)]
+    pub leads: Vec<NightLead>,
+    #[serde(default)]
+    pub dead_ends: Vec<NightDeadEnd>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NightSummary {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub kind: NightKind,
+    pub folder: String,
+    pub machine: String,
+    pub state: NightState,
+    pub plan_sha256: Option<String>,
+    pub locked_ms: Option<i64>,
+    pub start_at_ms: Option<i64>,
+    pub stop_at_ms: Option<i64>,
+    pub started_ms: Option<i64>,
+    pub finished_ms: Option<i64>,
+    pub variants: Vec<NightVariant>,
+    pub stages: Vec<NightStage>,
+    pub flaky_tasks: u32,
+    pub holdout_tasks: u32,
+    pub report_result_id: Option<String>,
+    pub notebook: Option<NightNotebook>,
+    /// Why the run failed (state `failed`), or a note on a stopped run.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `GET /v1/nights/{id}`: the summary plus the locked plan text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NightDetail {
+    #[serde(flatten)]
+    pub summary: NightSummary,
+    pub plan_yaml: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NightList {
+    pub nights: Vec<NightSummary>,
+}
+
+/// `POST /v1/nights/{id}/start` body (optional): when to start; now if left out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct StartNight {
+    #[serde(default)]
+    pub at_ms: Option<i64>,
+}
+
+/// `POST /v1/nights/{id}/apply`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyNight {
+    pub variant: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppliedNight {
+    pub branch: String,
+}
+
+/// `POST /v1/nights/{id}/confirm` (explore → draft confirm plan).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmLead {
+    pub lead: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmDraft {
+    pub name: String,
+    pub plan_yaml: String,
+}
+
+/// One task of `styr night check`'s dry run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DryRunTask {
+    pub task: String,
+    /// `ok`, `failed`, `crashed`, `timeout`, `missing`.
+    pub outcome: String,
+    #[serde(default)]
+    pub metrics: serde_json::Map<String, serde_json::Value>,
+    pub seconds: f64,
+    /// The last lines the command printed, when it failed.
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
+/// `styr night check`: what the plan says and how the dry run went.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NightCheck {
+    pub id: String,
+    pub name: String,
+    pub kind: NightKind,
+    pub plan_sha256: String,
+    pub baseline: String,
+    pub variants: Vec<String>,
+    pub tasks: u32,
+    pub holdout_tasks: u32,
+    /// Problems that make the plan unusable as it stands (empty = fine).
+    pub problems: Vec<String>,
+    /// Things worth knowing that don't stop it.
+    pub notes: Vec<String>,
+    pub dry_run: Vec<DryRunTask>,
+}
+
+/// Requests under `ipc::Request::Night`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "night_op", rename_all = "snake_case")]
+pub enum NightRequest {
+    /// Validate `<folder>/.styrman/nights/<name>.yaml` and dry-run it on 3 tasks.
+    Check {
+        folder: String,
+        name: String,
+    },
+    /// Lock the plan (by name in a folder, or a planned night by id).
+    Lock {
+        #[serde(default)]
+        folder: Option<String>,
+        name_or_id: String,
+    },
+    /// Lock (if needed) and start now or at `at_ms`.
+    Start {
+        #[serde(default)]
+        folder: Option<String>,
+        name_or_id: String,
+        #[serde(default)]
+        at_ms: Option<i64>,
+    },
+    List {
+        #[serde(default)]
+        folder: Option<String>,
+    },
+    Get {
+        id: String,
+    },
+    Stop {
+        id: String,
+    },
+    /// The report's Markdown.
+    Report {
+        id: String,
+    },
+    Apply {
+        id: String,
+        variant: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "night_result", rename_all = "snake_case")]
+pub enum NightResponse {
+    Check {
+        check: NightCheck,
+    },
+    Detail {
+        detail: Box<NightDetail>,
+    },
+    List {
+        nights: Vec<NightSummary>,
+    },
+    Report {
+        markdown: String,
+        result_id: Option<String>,
+    },
+    Applied {
+        branch: String,
+    },
+}
+
+/// A new plan to fill in (`styr night new`).
+pub fn plan_template(kind: NightKind, name: &str) -> String {
+    match kind {
+        NightKind::Confirm => format!(
+            r#"# Night run "{name}": a confirm night. Styrman runs the evaluation on the
+# baseline and each variant overnight and reports which variants are better.
+# Check it with `styr night check {name}`, start it with `styr night start {name}`.
+kind: confirm
+title: {name}
+goal: Say in one line what should get better.
+baseline: main                 # branch or commit
+variants:                      # branches or commits to compare with the baseline
+  - name: A
+    ref: my-branch
+evaluation:
+  # Run in each checkout. {{tasks}} is a JSON Lines file of tasks, {{out}} where to write
+  # one JSON line per task: {{"task": "t1", "metrics": {{"seconds": 4.2, "score": 1}}, "ok": true}}
+  # Also {{seed}}, {{repeat}} and {{task}}.
+  command: python eval/run.py --tasks {{tasks}} --out {{out}} --seed {{seed}}
+  tasks: eval/tasks.jsonl
+  holdout: {{ fraction: 0.3, seed: 7 }}   # judged only on these tasks
+  repeats: 3
+  seeds: [1, 2, 3]
+  protected: [eval/]           # a variant that changes these is disqualified
+  timeout_per_task: 300s
+metrics:
+  primary: {{ name: seconds, better: lower }}
+  guardrails:
+    - {{ name: score, better: higher, margin: 0.01 }}
+alpha: 0.05
+budget:
+  stop_at: "07:30"             # stop here with a partial report
+"#
+        ),
+        NightKind::Explore => format!(
+            r#"# Night run "{name}": an explore night. Not built yet: Styrman can check this
+# plan but won't run it. Explore results are leads, never wins.
+kind: explore
+title: {name}
+direction: Say what to try.
+agents: {{ claude: 1, codex: 1 }}
+budget:
+  stop_at: "07:30"
+  max_agent_usage: 60%
+"#
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_flattens_and_keeps_nulls() {
+        let d = NightDetail {
+            summary: NightSummary {
+                id: "01J".into(),
+                name: "faster".into(),
+                title: "Faster".into(),
+                kind: NightKind::Confirm,
+                folder: "/w".into(),
+                machine: "studio".into(),
+                state: NightState::Evaluating,
+                plan_sha256: Some("9f".into()),
+                locked_ms: Some(1),
+                start_at_ms: None,
+                stop_at_ms: None,
+                started_ms: None,
+                finished_ms: None,
+                variants: vec![NightVariant {
+                    name: "B".into(),
+                    commit: Some("e4f5".into()),
+                    state: "done".into(),
+                    progress: 1.0,
+                    tasks_done: 3,
+                    tasks_total: 3,
+                    verdict: Some(Verdict::NotBetter),
+                    primary: None,
+                    guardrails: vec![],
+                    disqualified: None,
+                }],
+                stages: vec![],
+                flaky_tasks: 0,
+                holdout_tasks: 1,
+                report_result_id: None,
+                notebook: None,
+                error: None,
+            },
+            plan_yaml: Some("kind: confirm".into()),
+        };
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["state"], "evaluating");
+        assert_eq!(v["plan_yaml"], "kind: confirm");
+        assert!(v["finished_ms"].is_null());
+        assert_eq!(v["variants"][0]["verdict"], "not_better");
+        let back: NightDetail = serde_json::from_value(v).unwrap();
+        assert_eq!(back, d);
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let r = NightRequest::Start {
+            folder: Some("/w".into()),
+            name_or_id: "faster".into(),
+            at_ms: None,
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(s.contains(r#""night_op":"start""#));
+        assert_eq!(serde_json::from_str::<NightRequest>(&s).unwrap(), r);
+    }
+}

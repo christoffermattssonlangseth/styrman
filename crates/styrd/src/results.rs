@@ -37,7 +37,7 @@ pub struct Hints {
     pub inputs: Vec<PathBuf>,
 }
 
-fn hash_file(path: &Path) -> Result<(String, u64)> {
+pub(crate) fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -311,6 +311,36 @@ impl Daemon {
         self.lock()
             .store
             .add_result_version(&folder.to_string_lossy(), &rel, &name, &version)
+    }
+
+    /// Save bytes styrd made itself (a night run's report) as a version of the
+    /// result at `rel` in `folder`. `v` carries the provenance; its sha256, size and
+    /// version are filled in here.
+    pub(crate) fn record_made_result(
+        &self,
+        folder: &Path,
+        rel: &str,
+        bytes: &[u8],
+        mut v: ResultVersion,
+    ) -> Result<Recorded> {
+        let sha256 = hex::encode(Sha256::digest(bytes));
+        let blob = self.blob_path(&sha256)?;
+        if !blob.exists() {
+            let dir = blob.parent().context("no folder")?;
+            std::fs::create_dir_all(dir)?;
+            let tmp = tempfile::NamedTempFile::new_in(dir)?;
+            std::fs::write(tmp.path(), bytes)?;
+            tmp.persist(&blob).map_err(|e| e.error)?;
+        }
+        v.sha256 = sha256;
+        v.bytes = bytes.len() as u64;
+        let name = Path::new(rel)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        self.lock()
+            .store
+            .add_result_version(&folder.to_string_lossy(), rel, &name, &v)
     }
 
     /// Results, newest first, in a folder (or below it) and/or from a session.

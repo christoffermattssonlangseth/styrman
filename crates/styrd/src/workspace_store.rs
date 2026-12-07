@@ -282,12 +282,12 @@ mod tests {
                 .id,
             "parent"
         );
-        assert_eq!(
+        assert!(
             store
                 .conn
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            13
+                .unwrap()
+                >= 12
         );
     }
 

@@ -129,6 +129,7 @@ pub async fn run_with(
         Ok(false) => tracing::info!("push notifications off (run `styr push setup`)"),
         Err(e) => tracing::warn!("push notifications off: {e:#}"),
     }
+    daemon.resume_nights();
     let dispatcher = tokio::spawn(daemon::pipeline::run(daemon.clone(), stop_rx.clone()));
     let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
     let live = tokio::spawn(live::run(daemon.clone(), stop_rx.clone()));

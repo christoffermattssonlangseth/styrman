@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -370,6 +370,14 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(results_store::SCHEMA_V13)?;
             tx.pragma_update(None, "user_version", 13)?;
+            tx.commit()?;
+        }
+
+        // v14: night runs, see night_store.rs.
+        if version < 14 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(night_store::SCHEMA_V14)?;
+            tx.pragma_update(None, "user_version", 14)?;
             tx.commit()?;
         }
 
@@ -1575,6 +1583,9 @@ mod workspace_store;
 
 #[path = "results_store.rs"]
 pub(crate) mod results_store;
+
+#[path = "night_store.rs"]
+pub(crate) mod night_store;
 
 #[cfg(test)]
 mod tests {

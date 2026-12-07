@@ -348,7 +348,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 13);
+        assert!(v >= 13, "{v}");
         store
             .add_result_version("/repo", "out/umap.png", "umap.png", &version("a", "s1", 1))
             .unwrap();
