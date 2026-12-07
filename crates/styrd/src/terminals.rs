@@ -148,6 +148,16 @@ fn canon(p: &std::path::Path) -> std::path::PathBuf {
 /// What a menu read off the screen is about, when the agent didn't announce the tool:
 /// the `$ command` line if there is one (Codex), else the first line that isn't
 /// "Environment: …" / "Reason: …".
+/// A screen showing the dialog a readable menu came from: a telling line of the
+/// menu's text (its reason, its command) is on it.
+fn same_dialog(menu_detail: &str, screen: &str) -> bool {
+    menu_detail
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.chars().count() >= 12)
+        .any(|l| screen.contains(l))
+}
+
 pub fn menu_tool(p: &styr_core::ipc::TerminalPrompt) -> ToolInfo {
     let lines: Vec<&str> = p
         .detail
@@ -904,6 +914,13 @@ impl Daemon {
                     e.prompt = p;
                 }
             }
+            // A glimpse of the same dialog it couldn't read (an older terminal reader
+            // misses the options when the list scrolls): the readable card stays, or
+            // the two would swap every few seconds under the user's finger.
+            (Some(p), Some(prev))
+                if p.options.is_empty()
+                    && !prev.prompt.options.is_empty()
+                    && same_dialog(&prev.prompt.detail, &p.detail) => {}
             // "Waiting in the terminal" while Claude's own question or approval is
             // also on the phone: that card covers it. Its next report (every 5 s)
             // shows it if that one goes unanswered.
@@ -1090,6 +1107,14 @@ mod tests {
 
     /// A linked terminal that went away for good counts as gone; an attached
     /// one, or a session without a terminal, doesn't.
+    #[test]
+    fn an_unreadable_glimpse_of_the_same_dialog_is_the_same_dialog() {
+        let menu = "Reason: Allow creating the requested local commit?\n$ git commit a.py -m 'x'";
+        let screen = "  Would you like to run the following command?\n\n  Reason: Allow creating the requested local commit?\n\n  $ git commit a.py -m 'x'\n\u{2193}\n  Press enter to confirm";
+        assert!(super::same_dialog(menu, screen));
+        assert!(!super::same_dialog(menu, "  Reason: Something else entirely here\n  Press enter"));
+    }
+
     #[test]
     fn a_terminal_that_went_away_is_gone() {
         let t = Terminals::default();
