@@ -1,0 +1,1278 @@
+// Night runs: overnight explore and confirm experiments.
+// List of runs, calm night-sky tonight timeline, locked plan, morning verdict with
+// likely-range interval bars and Apply, and explore lab notebook with Confirm tonight.
+
+import SwiftUI
+
+/// A night run paired with the Mac it lives on.
+private struct MachineNight: Identifiable, Hashable {
+    let night: NightSummary
+    let machine: String
+    var id: String { "\(machine)/\(night.id)" }
+}
+
+enum NightDetailTab: String, CaseIterable, Identifiable {
+    case tonight
+    case verdict
+    case notebook
+    case plan
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .tonight: "Tonight"
+        case .verdict: "Verdict"
+        case .notebook: "Notebook"
+        case .plan: "Plan"
+        }
+    }
+}
+
+struct NightsView: View {
+    @Environment(Machines.self) private var machines
+    @Environment(\.dismiss) private var dismiss
+    /// Fixture runs for snapshots (skips network).
+    var fixture: [NightDetail]? = nil
+
+    @State private var loaded: [String: [NightSummary]] = [:]
+    @State private var fixtureDetails: [String: NightDetail] = [:]
+    @State private var failures: [String: String] = [:]
+    @State private var loading = true
+
+    private var connected: [DaemonConnection] { machines.all.filter { $0.state == .connected } }
+
+    var body: some View {
+        NavigationStack {
+            content
+                .navigationTitle("Night runs")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") { dismiss() }
+                            .keyboardShortcut(.cancelAction)
+                    }
+                }
+                .navigationDestination(for: MachineNight.self) { item in
+                    if let c = connection(item.machine) {
+                        NightDetailView(
+                            id: item.night.id,
+                            title: item.night.title,
+                            fixture: fixtureDetails[item.night.id]
+                        )
+                        .environment(c)
+                    }
+                }
+                .task {
+                    if let fixture, let c = connected.first {
+                        let k = key(c)
+                        loaded[k] = fixture.map(\.summary)
+                        fixtureDetails = Dictionary(uniqueKeysWithValues: fixture.map { ($0.id, $0) })
+                        loading = false
+                    } else {
+                        await load()
+                    }
+                }
+                .refreshable { await load() }
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        let all = connected
+            .flatMap { c in (loaded[key(c)] ?? []).map { MachineNight(night: $0, machine: key(c)) } }
+            .sorted { $0.night.sortTimestampMs > $1.night.sortTimestampMs }
+
+        if loading && all.isEmpty {
+            ProgressView("Loading night runs…")
+                .foregroundStyle(Theme.textSecondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.canvas)
+        } else if all.isEmpty {
+            ContentUnavailableView {
+                Label("No night runs yet", systemImage: "moon.stars")
+            } description: {
+                Text(failures.values.first ?? "Start an overnight experiment with `styr night new` on your Mac. Explore wide one night, confirm a winner the next.")
+            }
+            .background(Theme.canvas)
+        } else {
+            ScrollView {
+                VStack(spacing: Theme.Spacing.md) {
+                    ForEach(all) { item in
+                        NavigationLink(value: item) {
+                            NightListCard(night: item.night, showMachine: connected.count > 1)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    ForEach(failures.sorted(by: { $0.key < $1.key }), id: \.key) { _, message in
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(Theme.Spacing.lg)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Theme.canvas)
+        }
+    }
+
+    private func key(_ c: DaemonConnection) -> String { c.credentials?.deviceId ?? c.host }
+    private func connection(_ k: String) -> DaemonConnection? { connected.first { key($0) == k } }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        for c in connected {
+            let k = key(c)
+            do {
+                loaded[k] = try await c.nights()
+                failures[k] = nil
+            } catch {
+                failures[k] = connected.count > 1 ? "\(c.host): \(error.localizedDescription)" : error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - List Card
+
+private struct NightListCard: View {
+    let night: NightSummary
+    let showMachine: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    private var accentBar: Color? {
+        if night.state == .failed { return Theme.error }
+        if !night.winningVariants.isEmpty { return Theme.live }
+        if night.state.isRunning { return Theme.attention }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            HStack(alignment: .top, spacing: Theme.Spacing.md) {
+                Image(systemName: night.kind == .confirm ? "moon.stars.fill" : "binoculars.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(night.kind == .confirm ? Theme.textPrimary : Theme.textSecondary)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(night.title)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        NightStatePill(state: night.state)
+                    }
+
+                    HStack(spacing: 5) {
+                        Text(night.kind.label)
+                        Text("·").foregroundStyle(.tertiary)
+                        Text(night.folderName)
+                        if showMachine, !night.machine.isEmpty {
+                            Text("·").foregroundStyle(.tertiary)
+                            Text(night.machine)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                }
+            }
+
+            if let verdict = night.headlineVerdict {
+                HStack(spacing: 6) {
+                    if !night.winningVariants.isEmpty {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.caption)
+                            .foregroundStyle(Theme.live)
+                    } else if night.kind == .explore {
+                        Image(systemName: "lightbulb.fill")
+                            .font(.caption)
+                            .foregroundStyle(Theme.attention)
+                    }
+                    Text(verdict)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(!night.winningVariants.isEmpty ? Theme.live : Theme.textPrimary)
+                    Spacer()
+                    if let done = progressSummary {
+                        Text(done)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .padding(.top, 2)
+            } else if let progress = progressSummary {
+                Text(progress)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .padding(Theme.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .styrmanCard(accentBar: accentBar)
+    }
+
+    private var progressSummary: String? {
+        let active = night.variants.filter { !$0.isDisqualified }
+        guard !active.isEmpty else { return nil }
+        let total = active.reduce(0) { $0 + $1.tasksTotal }
+        let done = active.reduce(0) { $0 + $1.tasksDone }
+        guard total > 0 else { return nil }
+        let pct = Int((Double(done) / Double(total) * 100).rounded())
+        return "\(pct)% · \(active.count) \(active.count == 1 ? "variant" : "variants")"
+    }
+}
+
+struct NightStatePill: View {
+    let state: NightState
+    @Environment(\.colorScheme) private var scheme
+
+    private var tint: Color {
+        switch state {
+        case .reported: Theme.live
+        case .failed: Theme.error
+        case .building, .frozen, .evaluating, .analysing: Theme.attention
+        case .planned, .locked, .stopped: Theme.textSecondary
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(tint)
+                .frame(width: 6, height: 6)
+            Text(state.label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(tint.opacity(scheme == .dark ? 0.2 : 0.12), in: Capsule())
+        .fixedSize()
+    }
+}
+
+// MARK: - Detail View
+
+struct NightDetailView: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let id: String
+    let title: String
+    var fixture: NightDetail? = nil
+    /// Fixed "now" timestamp for deterministic snapshot rendering.
+    var fixtureNow: Date? = nil
+    var initialTab: NightDetailTab? = nil
+
+    @State private var detail: NightDetail?
+    @State private var loading = true
+    @State private var error: String?
+    @State private var actionBusy = false
+    @State private var tab: NightDetailTab = .tonight
+
+    @State private var applyCandidate: NightVariant?
+    @State private var appliedBranch: String?
+    @State private var draftConfirm: NightConfirmResponse?
+    @State private var openResultId: String?
+
+    private var availableTabs: [NightDetailTab] {
+        guard let d = detail else { return [.tonight, .plan] }
+        if d.kind == .explore {
+            var out: [NightDetailTab] = []
+            if d.notebook != nil { out.append(.notebook) }
+            out.append(.tonight)
+            out.append(.plan)
+            return out
+        } else {
+            var out: [NightDetailTab] = [.tonight]
+            if d.variants.contains(where: { !$0.isBaseline && ($0.verdict != nil || $0.primary != nil) }) || d.reportResultId != nil {
+                out.append(.verdict)
+            }
+            out.append(.plan)
+            return out
+        }
+    }
+
+    var body: some View {
+        Group {
+            if loading && detail == nil {
+                ProgressView("Loading night run…")
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.canvas)
+            } else if let d = detail {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+                        headerSummary(d)
+
+                        if availableTabs.count > 1 {
+                            Picker("Section", selection: $tab) {
+                                ForEach(availableTabs) { t in
+                                    Text(t.label).tag(t)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+
+                        if let error {
+                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.error)
+                                .padding(Theme.Spacing.md)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .styrmanCard(accentBar: Theme.error)
+                        }
+
+                        if let appliedBranch {
+                            HStack(spacing: Theme.Spacing.sm) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Theme.live)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Review branch created")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Text(appliedBranch)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer()
+                            }
+                            .padding(Theme.Spacing.md)
+                            .styrmanCard(accentBar: Theme.live)
+                        }
+
+                        switch tab {
+                        case .tonight:
+                            NightSkyTimeline(detail: d, now: fixtureNow ?? .now)
+                        case .verdict:
+                            NightVerdictSection(
+                                detail: d,
+                                busy: actionBusy,
+                                onOpenReport: { rid in openResultId = rid },
+                                onApply: { v in applyCandidate = v }
+                            )
+                        case .notebook:
+                            if let nb = d.notebook {
+                                NightNotebookSection(
+                                    notebook: nb,
+                                    busy: actionBusy,
+                                    onOpenResult: { rid in openResultId = rid },
+                                    onConfirmLead: { idx in Task { await confirmLead(idx) } }
+                                )
+                            }
+                        case .plan:
+                            NightPlanSection(
+                                detail: d,
+                                busy: actionBusy,
+                                onLock: { Task { await runAction { try await connection.lockNight(id) } } },
+                                onStart: { Task { await runAction { try await connection.startNight(id) } } },
+                                onStop: { Task { await runAction { try await connection.stopNight(id) } } }
+                            )
+                        }
+                    }
+                    .padding(Theme.Spacing.lg)
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity)
+                }
+                .background(Theme.canvas)
+            } else {
+                ContentUnavailableView(
+                    "Couldn't load night run",
+                    systemImage: "moon.zzz",
+                    description: Text(error ?? "Try again in a moment.")
+                )
+                .background(Theme.canvas)
+            }
+        }
+        .navigationTitle(detail?.title ?? title)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $openResultId) { rid in
+            ResultDetailView(id: rid, title: "Report")
+                .environment(connection)
+        }
+        .confirmationDialog(
+            applyCandidate.map { "Apply \($0.name) to a new branch?" } ?? "Apply variant?",
+            isPresented: Binding(
+                get: { applyCandidate != nil },
+                set: { if !$0 { applyCandidate = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: applyCandidate
+        ) { variant in
+            Button("Create review branch for \(variant.name)") {
+                Task { await apply(variant) }
+            }
+            Button("Cancel", role: .cancel) { applyCandidate = nil }
+        } message: { variant in
+            Text("Creates a new branch with variant \(variant.name)'s changes for you to review. Nothing is merged on its own.")
+        }
+        .sheet(item: $draftConfirm) { draft in
+            NightDraftPlanSheet(draft: draft)
+                .macSheet(width: 560, height: 520)
+        }
+        .task {
+            if let fixture {
+                detail = fixture
+                loading = false
+                pickDefaultTab(for: fixture)
+            } else {
+                await reload()
+            }
+        }
+        .refreshable { await reload() }
+    }
+
+    @ViewBuilder
+    private func headerSummary(_ d: NightDetail) -> some View {
+        let meta = [d.kind.label, d.folderName, d.machine].filter { !$0.isEmpty }.joined(separator: " · ")
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 6) {
+                NightStatePill(state: d.state)
+                Text(meta)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(alignment: .center, spacing: Theme.Spacing.sm) {
+                NightStatePill(state: d.state)
+                Text(meta)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func pickDefaultTab(for d: NightDetail) {
+        if let initialTab, availableTabs.contains(initialTab) {
+            tab = initialTab
+            return
+        }
+        if d.kind == .explore, d.notebook != nil {
+            tab = .notebook
+        } else if d.state == .reported, availableTabs.contains(.verdict) {
+            tab = .verdict
+        } else if d.state == .planned || d.state == .locked {
+            tab = .plan
+        } else {
+            tab = .tonight
+        }
+    }
+
+    private func reload() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            let loaded = try await connection.night(id)
+            detail = loaded
+            pickDefaultTab(for: loaded)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func runAction(_ work: () async throws -> NightDetail) async {
+        actionBusy = true
+        error = nil
+        defer { actionBusy = false }
+        do {
+            detail = try await work()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func apply(_ variant: NightVariant) async {
+        actionBusy = true
+        error = nil
+        defer { actionBusy = false; applyCandidate = nil }
+        do {
+            let resp = try await connection.applyNight(id, variant: variant.name)
+            appliedBranch = resp.branch
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func confirmLead(_ index: Int) async {
+        actionBusy = true
+        error = nil
+        defer { actionBusy = false }
+        do {
+            draftConfirm = try await connection.confirmNightLead(id, lead: index)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+extension NightConfirmResponse: Identifiable {
+    var id: String { name }
+}
+
+// MARK: - Tonight View (Night Sky Timeline)
+
+struct NightSkyTimeline: View {
+    let detail: NightDetail
+    let now: Date
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private var startDate: Date? { detail.startAtMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } }
+    private var stopDate: Date? { detail.stopAtMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } }
+
+    /// Fraction of the night elapsed (0...1), or nil if no window is set.
+    private var nowFraction: Double? {
+        guard let start = detail.startAtMs, let stop = detail.stopAtMs, stop > start else { return nil }
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        return min(max(Double(nowMs - start) / Double(stop - start), 0), 1)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            skyBand
+
+            if !detail.variants.isEmpty {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                    Text("Variants")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+
+                    ForEach(detail.variants) { variant in
+                        variantProgressRow(variant)
+                    }
+                }
+                .padding(Theme.Spacing.md)
+                .styrmanCard()
+            }
+
+            if !detail.stages.isEmpty {
+                stagesCard
+            }
+        }
+    }
+
+    /// Calm dusk → midnight → dawn gradient band with moon, subtle stars, and "now" marker.
+    private var skyBand: some View {
+        VStack(spacing: 0) {
+            GeometryReader { geo in
+                let w = max(geo.size.width, 1)
+                let h = geo.size.height
+                ZStack(alignment: .topLeading) {
+                    // Dusk -> deep night -> dawn gradient
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color(red: 0.25, green: 0.24, blue: 0.42), location: 0.0),
+                            .init(color: Color(red: 0.11, green: 0.13, blue: 0.25), location: 0.28),
+                            .init(color: Color(red: 0.07, green: 0.09, blue: 0.18), location: 0.55),
+                            .init(color: Color(red: 0.16, green: 0.19, blue: 0.34), location: 0.80),
+                            .init(color: Color(red: 0.45, green: 0.34, blue: 0.36), location: 1.0),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+
+                    // Subtle deterministic starfield (completely static when Reduce Motion is on)
+                    Canvas { ctx, size in
+                        let stars: [(CGFloat, CGFloat, CGFloat, Double)] = [
+                            (0.18, 0.28, 1.5, 0.55), (0.27, 0.56, 1.2, 0.40),
+                            (0.35, 0.22, 1.8, 0.65), (0.44, 0.64, 1.3, 0.45),
+                            (0.58, 0.30, 1.6, 0.60), (0.66, 0.58, 1.2, 0.40),
+                            (0.74, 0.24, 1.5, 0.50), (0.82, 0.48, 1.1, 0.35),
+                        ]
+                        for (sx, sy, r, alpha) in stars {
+                            let pt = CGPoint(x: size.width * sx, y: size.height * sy)
+                            let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+                            ctx.fill(Path(ellipseIn: rect), with: .color(.white.opacity(alpha)))
+                        }
+                    }
+
+                    // Moon positioned gently in the middle-right sky
+                    Image(systemName: "moon.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(Color(red: 0.98, green: 0.93, blue: 0.76))
+                        .shadow(color: reduceMotion ? .clear : Color(red: 0.98, green: 0.93, blue: 0.76).opacity(0.35), radius: 6)
+                        .position(x: w * 0.52, y: h * 0.34)
+                        .accessibilityHidden(true)
+
+                    // "Now" marker
+                    if let frac = nowFraction {
+                        let x = max(16, min(w - 16, w * frac))
+                        Rectangle()
+                            .fill(Color(red: 1.0, green: 0.85, blue: 0.55).opacity(0.9))
+                            .frame(width: 2, height: h)
+                            .position(x: x, y: h / 2)
+
+                        Text("Now · \(Self.timeFormatter.string(from: now))")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Color(red: 0.11, green: 0.12, blue: 0.18))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color(red: 1.0, green: 0.88, blue: 0.62), in: Capsule())
+                            .position(x: max(48, min(w - 48, x)), y: h - 18)
+                    }
+                }
+            }
+            .frame(height: 108)
+
+            // Start / window / stop labels
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(detail.state.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        HStack {
+                            Label(startDate.map { Self.timeFormatter.string(from: $0) } ?? "Start", systemImage: "sunset")
+                            Spacer()
+                            Label(stopDate.map { Self.timeFormatter.string(from: $0) } ?? "Stop", systemImage: "sunrise")
+                        }
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                    }
+                } else {
+                    HStack {
+                        Label(startDate.map { Self.timeFormatter.string(from: $0) } ?? "Start", systemImage: "sunset")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Text(detail.state.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        Label(stopDate.map { Self.timeFormatter.string(from: $0) } ?? "Stop", systemImage: "sunrise")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, Theme.Spacing.sm)
+            .background(Theme.surface)
+        }
+        .styrmanCard()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Night timeline, \(detail.state.label)")
+    }
+
+    private func variantProgressRow(_ v: NightVariant) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(v.name)
+                    .font(.subheadline.weight(.semibold))
+                    .strikethrough(v.isDisqualified, color: Theme.error)
+                    .foregroundStyle(v.isDisqualified ? Theme.textSecondary : Theme.textPrimary)
+
+                if let commit = v.shortCommit {
+                    Text(commit)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                Spacer()
+
+                if v.isDisqualified {
+                    Text("Disqualified")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.error)
+                } else if v.tasksTotal > 0 {
+                    Text("\(v.tasksDone) / \(v.tasksTotal)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                } else {
+                    Text(v.state.capitalized)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+
+            if v.isDisqualified {
+                if let reason = v.disqualified, !reason.isEmpty {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(Theme.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                GeometryReader { geo in
+                    let fillColor: Color = v.verdict == .better ? Theme.live
+                        : v.verdict == .worse ? Theme.error
+                        : v.isBaseline ? Theme.textSecondary
+                        : Theme.attention
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Theme.bubble)
+                        Capsule()
+                            .fill(fillColor)
+                            .frame(width: max(v.clampedProgress > 0 ? 6 : 0, geo.size.width * v.clampedProgress))
+                    }
+                }
+                .frame(height: 8)
+                .animation(reduceMotion ? nil : Theme.Motion.snappy, value: v.progress)
+            }
+        }
+    }
+
+    private var stagesCard: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text("Stages")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.sm))
+                : AnyLayout(HStackLayout(spacing: Theme.Spacing.sm))
+
+            layout {
+                ForEach(detail.stages) { stage in
+                    HStack(spacing: 5) {
+                        if stage.isDone {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(Theme.live)
+                        } else if stage.isRunning {
+                            Circle()
+                                .fill(Theme.attention)
+                                .frame(width: 7, height: 7)
+                        } else {
+                            Circle()
+                                .strokeBorder(Theme.hairline, lineWidth: 1.5)
+                                .frame(width: 7, height: 7)
+                        }
+                        Text(stage.label)
+                            .font(.caption.weight(stage.isRunning ? .semibold : .medium))
+                            .foregroundStyle(stage.isDone || stage.isRunning ? Theme.textPrimary : Theme.textSecondary)
+                            .lineLimit(1)
+                        if dynamicTypeSize.isAccessibilitySize {
+                            Spacer()
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .center)
+                    .background(stage.isRunning ? Theme.bubble : Theme.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(stage.isRunning ? Theme.attention.opacity(0.6) : Theme.hairline, lineWidth: 1)
+                    )
+                }
+            }
+        }
+        .padding(Theme.Spacing.md)
+        .styrmanCard()
+    }
+}
+
+// MARK: - Plan Section
+
+struct NightPlanSection: View {
+    let detail: NightDetail
+    let busy: Bool
+    let onLock: () -> Void
+    let onStart: () -> Void
+    let onStop: () -> Void
+
+    private static let dateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .short
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            // Lock + fingerprint + schedule card
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Image(systemName: detail.planSha256 != nil ? "lock.fill" : "lock.open")
+                        .foregroundStyle(detail.planSha256 != nil ? Theme.live : Theme.textSecondary)
+                    Text(detail.planSha256 != nil ? "Locked plan" : "Draft plan")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    if let fp = detail.shortFingerprint {
+                        Text(fp)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(Theme.textSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .textSelection(.enabled)
+                    }
+                }
+
+                if detail.startAtMs != nil || detail.stopAtMs != nil {
+                    HStack(spacing: Theme.Spacing.lg) {
+                        if let ms = detail.startAtMs {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Starts").font(.caption2).foregroundStyle(Theme.textSecondary)
+                                Text(Self.dateTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ms) / 1000)))
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(Theme.textPrimary)
+                            }
+                        }
+                        if let ms = detail.stopAtMs {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Stops").font(.caption2).foregroundStyle(Theme.textSecondary)
+                                Text(Self.dateTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ms) / 1000)))
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(Theme.textPrimary)
+                            }
+                        }
+                    }
+                }
+
+                // State-driven controls
+                HStack(spacing: Theme.Spacing.sm) {
+                    if detail.state.canLock {
+                        Button("Lock plan", action: onLock)
+                            .buttonStyle(StyrmanPrimaryButtonStyle())
+                            .disabled(busy)
+                    }
+                    if detail.state.canStart {
+                        Button("Start run", action: onStart)
+                            .buttonStyle(StyrmanPrimaryButtonStyle())
+                            .disabled(busy)
+                    }
+                    if detail.state.canStop {
+                        Button("Stop run", action: onStop)
+                            .buttonStyle(StyrmanDestructiveButtonStyle())
+                            .disabled(busy)
+                    }
+                }
+            }
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .styrmanCard()
+
+            // Locked YAML (read-only)
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                Text("Plan file (.styrman/nights/\(detail.name).yaml)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+
+                if let yaml = detail.planYaml, !yaml.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(yaml)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(Theme.textPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(Theme.Spacing.md)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                } else {
+                    Text("Plan YAML wasn't included for this run.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .styrmanCard()
+        }
+    }
+}
+
+// MARK: - Morning Verdict Section
+
+struct NightVerdictSection: View {
+    let detail: NightDetail
+    let busy: Bool
+    let onOpenReport: (String) -> Void
+    let onApply: (NightVariant) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var candidateVariants: [NightVariant] {
+        detail.variants.filter { !$0.isBaseline }
+    }
+
+    /// Common symmetric scale around zero across all variants' primary intervals.
+    private var maxAbsBound: Double {
+        let bounds = candidateVariants.compactMap(\.primary).flatMap { [abs($0.ciLow), abs($0.ciHigh), abs($0.delta)] }
+        return max(bounds.max() ?? 1.0, 0.001)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            // Holdout & flaky summary + Open report
+            let summaryLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.sm))
+                : AnyLayout(HStackLayout(alignment: .center, spacing: Theme.Spacing.md))
+
+            summaryLayout {
+                VStack(alignment: .leading, spacing: 3) {
+                    if let holdout = detail.holdoutTasks {
+                        Text("Judged on \(holdout) holdout tasks")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                    }
+                    if let flaky = detail.flakyTasks, flaky > 0 {
+                        Text("\(flaky) flaky \(flaky == 1 ? "task" : "tasks") left out of the verdict")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer(minLength: 8)
+                }
+                if let reportId = detail.reportResultId {
+                    Button {
+                        onOpenReport(reportId)
+                    } label: {
+                        Label("Open report", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(StyrmanSecondaryButtonStyle())
+                }
+            }
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .styrmanCard()
+
+            ForEach(candidateVariants) { variant in
+                verdictCard(variant)
+            }
+        }
+    }
+
+    private func verdictCard(_ v: NightVariant) -> some View {
+        let verdictTint: Color = {
+            switch v.verdict {
+            case .better: Theme.live
+            case .worse, .disqualified: Theme.error
+            case .incomplete: Theme.attention
+            case .notBetter, nil: Theme.textSecondary
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.sm) {
+                Text(v.name)
+                    .font(.headline.weight(.semibold))
+                    .strikethrough(v.isDisqualified, color: Theme.error)
+                    .foregroundStyle(v.isDisqualified ? Theme.textSecondary : Theme.textPrimary)
+
+                if let commit = v.shortCommit {
+                    Text(commit)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                Spacer()
+
+                if let verdict = v.verdict {
+                    Text(verdict.label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(verdictTint)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(verdictTint.opacity(0.14), in: Capsule())
+                }
+            }
+
+            if v.isDisqualified, let reason = v.disqualified {
+                Text(reason)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.error)
+            }
+
+            if let primary = v.primary {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(primary.summaryText)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+
+                    NightIntervalBar(
+                        delta: primary.delta,
+                        low: primary.ciLow,
+                        high: primary.ciHigh,
+                        maxAbs: maxAbsBound,
+                        tint: verdictTint
+                    )
+
+                    Text("Likely range: \(primary.likelyRangeText) (vs baseline 0)")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+
+            if !v.guardrails.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Guardrails")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    ForEach(v.guardrails) { g in
+                        HStack(spacing: Theme.Spacing.sm) {
+                            Image(systemName: g.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(g.ok ? Theme.live : Theme.error)
+                            Text(g.metric)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(Theme.textPrimary)
+                            Text(g.changeText)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(Theme.textSecondary)
+                            Spacer()
+                            Text(g.ok ? "OK" : "Outside margin")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(g.ok ? Theme.live : Theme.error)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+
+            if !v.isDisqualified, v.verdict == .better || v.verdict == .notBetter {
+                HStack {
+                    if v.verdict == .better {
+                        Button {
+                            onApply(v)
+                        } label: {
+                            Label("Apply \(v.name)…", systemImage: "arrow.triangle.branch")
+                        }
+                        .buttonStyle(StyrmanPrimaryButtonStyle())
+                        .disabled(busy)
+                    } else {
+                        Button {
+                            onApply(v)
+                        } label: {
+                            Label("Apply \(v.name)…", systemImage: "arrow.triangle.branch")
+                        }
+                        .buttonStyle(StyrmanSecondaryButtonStyle())
+                        .disabled(busy)
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .padding(Theme.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .styrmanCard(accentBar: v.verdict == .better ? Theme.live : (v.isDisqualified || v.verdict == .worse ? Theme.error : nil))
+    }
+}
+
+/// Small horizontal likely-range bar drawn against a centre zero line.
+struct NightIntervalBar: View {
+    let delta: Double
+    let low: Double
+    let high: Double
+    let maxAbs: Double
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let mid = w / 2
+            let scale = (w / 2 - 8) / max(maxAbs, 0.001)
+            let xLow = mid + CGFloat(low) * scale
+            let xHigh = mid + CGFloat(high) * scale
+            let xDelta = mid + CGFloat(delta) * scale
+            let barLeft = min(xLow, xHigh)
+            let barWidth = max(4, abs(xHigh - xLow))
+
+            ZStack(alignment: .leading) {
+                // Track
+                Capsule()
+                    .fill(Theme.bubble)
+                    .frame(height: 6)
+
+                // Zero reference line
+                Rectangle()
+                    .fill(Theme.textSecondary.opacity(0.5))
+                    .frame(width: 1.5, height: 18)
+                    .position(x: mid, y: 10)
+
+                // Likely-range interval bar
+                Capsule()
+                    .fill(tint.opacity(0.45))
+                    .frame(width: barWidth, height: 8)
+                    .position(x: barLeft + barWidth / 2, y: 10)
+
+                // Mean change dot
+                Circle()
+                    .fill(tint)
+                    .frame(width: 10, height: 10)
+                    .position(x: xDelta, y: 10)
+            }
+        }
+        .frame(height: 20)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Change \(String(format: "%.2f", delta)), likely range \(String(format: "%.2f", low)) to \(String(format: "%.2f", high))")
+    }
+}
+
+// MARK: - Explore Notebook Section
+
+struct NightNotebookSection: View {
+    let notebook: NightNotebook
+    let busy: Bool
+    let onOpenResult: (String) -> Void
+    let onConfirmLead: (Int) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            HStack(spacing: Theme.Spacing.sm) {
+                Image(systemName: "binoculars.fill")
+                    .foregroundStyle(Theme.attention)
+                Text("Exploratory notes — confirm a lead in a locked run before calling it a win.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .styrmanCard(accentBar: Theme.attention)
+
+            if !notebook.leads.isEmpty {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                    Text("Leads")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+
+                    ForEach(Array(notebook.leads.enumerated()), id: \.element.id) { idx, lead in
+                        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                            Text(lead.title)
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+
+                            if !lead.evidence.isEmpty {
+                                Text(lead.evidence)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if let branch = lead.branch, !branch.isEmpty {
+                                Label(branch, systemImage: "arrow.triangle.branch")
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+
+                            if !lead.resultIds.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: Theme.Spacing.sm) {
+                                        ForEach(lead.resultIds, id: \.self) { rid in
+                                            Button {
+                                                onOpenResult(rid)
+                                            } label: {
+                                                let shortId = rid.count <= 16 ? rid : String(rid.prefix(12)) + "…"
+                                                Label(shortId, systemImage: "photo.on.rectangle.angled")
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(Theme.textPrimary)
+                                                    .padding(.horizontal, 9)
+                                                    .padding(.vertical, 5)
+                                                    .background(Theme.bubble, in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+
+                            HStack {
+                                Button {
+                                    onConfirmLead(idx)
+                                } label: {
+                                    Label("Confirm tonight", systemImage: "moon.stars")
+                                }
+                                .buttonStyle(StyrmanPrimaryButtonStyle())
+                                .disabled(busy)
+                                Spacer()
+                            }
+                            .padding(.top, 2)
+                        }
+                        .padding(Theme.Spacing.md)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .styrmanCard()
+                    }
+                }
+            }
+
+            if !notebook.deadEnds.isEmpty {
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    Text("Dead ends")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(notebook.deadEnds.enumerated()), id: \.element.id) { idx, dead in
+                            if idx > 0 { Divider().overlay(Theme.hairline) }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(dead.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Text(dead.why)
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(Theme.Spacing.md)
+                        }
+                    }
+                    .styrmanCard()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Draft Confirm Plan Sheet
+
+private struct NightDraftPlanSheet: View {
+    let draft: NightConfirmResponse
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                    Text("Saved draft confirm plan: .styrman/nights/\(draft.name).yaml")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.textSecondary)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(draft.planYaml)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(Theme.textPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(Theme.Spacing.md)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                .padding(Theme.Spacing.lg)
+            }
+            .background(Theme.canvas)
+            .navigationTitle("Confirm tonight")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+    }
+}

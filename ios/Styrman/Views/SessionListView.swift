@@ -40,6 +40,7 @@ struct SessionListView: View {
         let connection: DaemonConnection
     }
     @State private var activeDeck: ActiveDeck?
+    @State private var showNights = false
     #if targetEnvironment(macCatalyst)
     @State private var sidebarNavigation = SidebarNavigation()
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -216,6 +217,7 @@ struct SessionListView: View {
                 }
                 .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
                 .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
+                .sheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
                 .sheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
                 .sheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
                 .sheet(isPresented: $showNewSession) { NewSessionView().macSheet(width: 520, height: 580) }
@@ -304,6 +306,7 @@ struct SessionListView: View {
                     MacSidebarPlace(title: "Command", symbol: "sparkles") { commandMode = true }
                     MacSidebarPlace(title: "Pipeline", symbol: "checklist") { showPipeline = true }
                     MacSidebarPlace(title: "Results", symbol: "photo.on.rectangle.angled") { showResults = true }
+                    MacSidebarPlace(title: "Night runs", symbol: "moon.stars") { showNights = true }
                 }
                 .plainRow(top: 4, bottom: 6)
             }
@@ -421,6 +424,7 @@ struct SessionListView: View {
             Menu {
                 Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
                 Button { showResults = true } label: { Label("Results", systemImage: "photo.on.rectangle.angled") }
+                Button { showNights = true } label: { Label("Night runs", systemImage: "moon.stars") }
                 Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
                 Divider()
                 Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }

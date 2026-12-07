@@ -721,6 +721,121 @@ extension DaemonConnection {
         let data = try! JSONSerialization.data(withJSONObject: obj)
         return try! JSONDecoder().decode(SessionSummary.self, from: data)
     }
+
+    /// Deterministic Night runs fixture decoded from docs/night-runs.md JSON shapes:
+    /// 1) evaluating confirm run (tonight view), 2) reported confirm run (morning verdict),
+    /// 3) explore run with leads and dead ends (lab notebook).
+    static let fixtureNights: [NightDetail] = {
+        let evaluatingJSON = """
+        {
+          "id": "01JNIGHT001", "name": "faster-agent", "title": "Faster agent, not worse",
+          "kind": "confirm", "folder": "/Users/me/work/harbor", "machine": "studio",
+          "state": "evaluating",
+          "plan_sha256": "9f2c8b14e7d0a312c8e14a", "locked_ms": 1765123200000,
+          "start_at_ms": 1765126800000, "stop_at_ms": 1765175400000,
+          "started_ms": 1765126805000, "finished_ms": null,
+          "variants": [
+            {"name": "baseline", "commit": "a1b2c3d", "state": "evaluating", "progress": 0.62,
+             "tasks_done": 744, "tasks_total": 1200, "verdict": null, "disqualified": null},
+            {"name": "B", "commit": "e4f5a6b", "state": "done", "progress": 1.0,
+             "tasks_done": 1200, "tasks_total": 1200,
+             "verdict": "better",
+             "primary": {"metric": "seconds", "delta": -9.4, "ci_low": -11.0, "ci_high": -7.9, "relative": -0.23},
+             "guardrails": [{"metric": "score", "delta": -0.004, "ci_low": -0.008, "ci_high": 0.001,
+                             "margin": 0.01, "ok": true}],
+             "disqualified": null},
+            {"name": "C", "commit": "c7d8e9f", "state": "disqualified", "progress": 0.0,
+             "tasks_done": 0, "tasks_total": 1200, "verdict": "disqualified",
+             "disqualified": "changed eval/score.py"}
+          ],
+          "stages": [
+            {"name": "build", "started_ms": 1765126805000, "finished_ms": 1765130000000},
+            {"name": "evaluate", "started_ms": 1765130000000, "finished_ms": null},
+            {"name": "analyse", "started_ms": null, "finished_ms": null}
+          ],
+          "flaky_tasks": 12, "holdout_tasks": 360,
+          "report_result_id": null,
+          "notebook": null,
+          "plan_yaml": "kind: confirm\\ntitle: Faster agent, not worse\\nbaseline: main\\nvariants:\\n  - name: A\\n    ref: exp/cache-prompts\\n  - name: B\\n    ref: exp/smaller-model-for-tools\\n  - name: C\\n    brief: Batch the file reads.\\nevaluation:\\n  command: python eval/run.py --tasks {tasks} --out {out}\\n  tasks: eval/tasks.jsonl\\n  holdout: { fraction: 0.3, seed: 7 }\\n  repeats: 3\\nmetrics:\\n  primary: { name: seconds, better: lower }\\n  guardrails:\\n    - { name: score, better: higher, margin: 0.01 }\\nbudget:\\n  stop_at: \\"07:30\\"\\nstart_at: \\"18:00\\""
+        }
+        """
+
+        let reportedJSON = """
+        {
+          "id": "01JNIGHT002", "name": "cache-prompt-confirm", "title": "Prompt cache & tool batching",
+          "kind": "confirm", "folder": "/Users/me/work/harbor", "machine": "studio",
+          "state": "reported",
+          "plan_sha256": "4a91e02f1b7c88d0", "locked_ms": 1765036800000,
+          "start_at_ms": 1765040400000, "stop_at_ms": 1765089000000,
+          "started_ms": 1765040402000, "finished_ms": 1765081200000,
+          "variants": [
+            {"name": "baseline", "commit": "a1b2c3d", "state": "done", "progress": 1.0,
+             "tasks_done": 1200, "tasks_total": 1200, "verdict": null, "disqualified": null},
+            {"name": "B", "commit": "e4f5a6b", "state": "done", "progress": 1.0,
+             "tasks_done": 1200, "tasks_total": 1200,
+             "verdict": "better",
+             "primary": {"metric": "seconds", "delta": -9.4, "ci_low": -11.0, "ci_high": -7.9, "relative": -0.23},
+             "guardrails": [{"metric": "score", "delta": -0.004, "ci_low": -0.008, "ci_high": 0.001,
+                             "margin": 0.01, "ok": true}],
+             "disqualified": null},
+            {"name": "A", "commit": "f9a1b2c", "state": "done", "progress": 1.0,
+             "tasks_done": 1200, "tasks_total": 1200,
+             "verdict": "not_better",
+             "primary": {"metric": "seconds", "delta": -1.1, "ci_low": -2.8, "ci_high": 0.6, "relative": -0.03},
+             "guardrails": [{"metric": "score", "delta": 0.001, "ci_low": -0.004, "ci_high": 0.006,
+                             "margin": 0.01, "ok": true}],
+             "disqualified": null},
+            {"name": "C", "commit": "c7d8e9f", "state": "disqualified", "progress": 0.0,
+             "tasks_done": 0, "tasks_total": 1200, "verdict": "disqualified",
+             "disqualified": "changed eval/score.py"}
+          ],
+          "stages": [
+            {"name": "build", "started_ms": 1765040402000, "finished_ms": 1765043600000},
+            {"name": "evaluate", "started_ms": 1765043600000, "finished_ms": 1765079000000},
+            {"name": "analyse", "started_ms": 1765079000000, "finished_ms": 1765081200000}
+          ],
+          "flaky_tasks": 12, "holdout_tasks": 360,
+          "report_result_id": "res-night-report-002",
+          "notebook": null,
+          "plan_yaml": "kind: confirm\\ntitle: Prompt cache & tool batching\\nbaseline: main\\n"
+        }
+        """
+
+        let exploreJSON = """
+        {
+          "id": "01JNIGHT003", "name": "explore-tool-loops", "title": "Explore faster tool loops",
+          "kind": "explore", "folder": "/Users/me/work/beacon", "machine": "studio",
+          "state": "reported",
+          "plan_sha256": "7c04d9aa3312ef01", "locked_ms": 1764950400000,
+          "start_at_ms": 1764954000000, "stop_at_ms": 1765002600000,
+          "started_ms": 1764954010000, "finished_ms": 1764998000000,
+          "variants": [],
+          "stages": [
+            {"name": "build", "started_ms": 1764954010000, "finished_ms": 1764995000000},
+            {"name": "analyse", "started_ms": 1764995000000, "finished_ms": 1764998000000}
+          ],
+          "flaky_tasks": null, "holdout_tasks": null,
+          "report_result_id": null,
+          "notebook": {
+            "leads": [
+              {"title": "Cache tool schemas", "evidence": "Cut prompt tokens by 18% and trimmed median latency 4.2s across 24 sample tasks (exploratory).",
+               "result_ids": ["res-lead-01", "res-lead-02"], "branch": "night/explore-tool-loops/lead-1"},
+              {"title": "Batch consecutive file reads", "evidence": "Reduced round-trips from 6 to 2 on multi-file refactors (exploratory).",
+               "result_ids": ["res-lead-03"], "branch": "night/explore-tool-loops/lead-2"}
+            ],
+            "dead_ends": [
+              {"title": "Smaller model for edits", "why": "score dropped 6 points on multi-file diffs"},
+              {"title": "Disable streaming parser", "why": "time-to-first-token regressed by 1.8s"}
+            ]
+          },
+          "plan_yaml": "kind: explore\\ntitle: Explore faster tool loops\\ndirection: Find safe ways to cut tool-call latency without losing edit quality.\\nbudget:\\n  stop_at: \\"07:30\\"\\n  max_agent_usage: 60%"
+        }
+        """
+
+        return [evaluatingJSON, reportedJSON, exploreJSON].map {
+            try! NightsJSON.decoder.decode(NightDetail.self, from: Data($0.utf8))
+        }
+    }()
 }
 
 @MainActor
