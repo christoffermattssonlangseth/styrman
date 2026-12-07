@@ -357,6 +357,24 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             "/v1/admin/requests/{id}/decision",
             post(admin_decide).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
+        .route(
+            "/v1/claims",
+            get(claims_list)
+                .post(claims_claim)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/claims/unclaim",
+            post(claims_unclaim).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/claims/notes",
+            post(claims_add_note).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/v1/claims/handoff",
+            post(claims_handoff).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/v1/resume/source/{session}", post(resume_source))
         .route("/v1/resume/checkpoint/{id}", get(resume_checkpoint))
         .route(
@@ -748,6 +766,83 @@ async fn admin_decide(
         Err(r) => return r,
     };
     team_reply(st.daemon.resolve_admin(&device, &id, body.decision))
+}
+
+async fn claims_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(st.daemon.list_claims(&device))
+}
+
+async fn claims_claim(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<styr_core::team::ClaimItemRequest>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(st.daemon.claim_item(&device, req))
+}
+
+async fn claims_unclaim(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<styr_core::team::UnclaimItemRequest>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(
+        st.daemon
+            .unclaim_item(&device, req)
+            .map(|cleared| serde_json::json!({ "cleared": cleared })),
+    )
+}
+
+async fn claims_add_note(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<styr_core::team::AddClaimNoteRequest>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    team_reply(st.daemon.add_claim_note(&device, req))
+}
+
+async fn claims_handoff(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<styr_core::team::HandOffRequest>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let (claim, target_id, actor_id, actor_name) = match st.daemon.hand_off_item(&device, req) {
+        Ok(res) => res,
+        Err(crate::daemon::team::TeamError(status, message)) => return error(status, &message),
+    };
+    if target_id != actor_id {
+        let n = crate::push::Notification {
+            title: "Styrman".into(),
+            body: format!("{actor_name} handed you an item"),
+            session: None,
+            category: Some("HANDOFF"),
+            collapse_id: None,
+            request: None,
+        };
+        tokio::spawn(async move {
+            st.daemon.push_to_person(&target_id, &n).await;
+        });
+    }
+    Json(claim).into_response()
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

@@ -521,7 +521,7 @@ pub fn notification_for(
 pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
     match category {
         None => true,
-        Some("PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN") => d.notify,
+        Some("PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN" | "HANDOFF") => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
 }
@@ -574,6 +574,46 @@ impl Daemon {
                     let _ = self.set_push_token(&d.id, None, None);
                 }
                 SendResult::Failed(why) => tracing::warn!(device = %d.id, %why, "push failed"),
+            }
+            results.push((d.id, r));
+        }
+        results
+    }
+
+    /// Send a notification only to the non-revoked devices belonging to `person_id`.
+    /// Used for team hand-offs ("<name> handed you an item") with no item content.
+    pub async fn push_to_person(
+        self: &Arc<Self>,
+        person_id: &str,
+        n: &Notification,
+    ) -> Vec<(String, SendResult)> {
+        let Some(pusher) = self.pusher() else {
+            return vec![];
+        };
+        let devices = match self.lock_store_devices() {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("listing devices for hand-off push: {e:#}");
+                return vec![];
+            }
+        };
+        let mut results = vec![];
+        for d in devices {
+            let (Some(token), false) = (d.push_token.clone(), d.revoked) else {
+                continue;
+            };
+            if !wants(&d, n.category) || !self.device_belongs_to_person(&d.id, person_id) {
+                continue;
+            }
+            let env = d.push_env.clone().unwrap_or_else(|| "sandbox".into());
+            let r = pusher.send(&token, &env, n).await;
+            match &r {
+                SendResult::Sent => tracing::info!(device = %d.id, title = %n.title, "hand-off push sent"),
+                SendResult::BadToken(why) => {
+                    tracing::warn!(device = %d.id, %why, "APNs rejected the token; forgetting it");
+                    let _ = self.set_push_token(&d.id, None, None);
+                }
+                SendResult::Failed(why) => tracing::warn!(device = %d.id, %why, "hand-off push failed"),
             }
             results.push((d.id, r));
         }
