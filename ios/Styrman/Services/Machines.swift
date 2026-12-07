@@ -247,6 +247,15 @@ final class Machines {
             .sorted { $0.deck.createdMs > $1.deck.createdMs }
     }
 
+    /// Decks finished in the last three days, newest first: reopened from the Inbox
+    /// to change an answer.
+    var recentDoneDecks: [(deck: DeckSummary, connection: DaemonConnection)] {
+        let since = Int64(Date().timeIntervalSince1970 * 1000) - 3 * 24 * 3_600_000
+        return all.filter { $0.state == .connected }
+            .flatMap { c in c.decks.filter { $0.state == .done && Int64($0.createdMs) >= since }.map { (deck: $0, connection: c) } }
+            .sorted { $0.deck.createdMs > $1.deck.createdMs }
+    }
+
     func refreshDecks() async {
         for c in all where c.state == .connected {
             await c.refreshDecks()

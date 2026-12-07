@@ -168,9 +168,14 @@ struct InboxView: View {
         machines.openDecks
     }
 
+    private var doneDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
+        machines.recentDoneDecks
+    }
+
     var body: some View {
         Group {
-            if items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty {
+            if items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                && doneDeckEntries.isEmpty {
                 emptyState
             } else {
                 ScrollView {
@@ -186,6 +191,20 @@ struct InboxView: View {
                                     presentedDeck = entry
                                 }
                             }
+                        }
+                        // Finished decks stay reachable for a few days, to change an answer.
+                        ForEach(doneDeckEntries, id: \.deck.id) { entry in
+                            DeckSummaryRow(
+                                deck: entry.deck,
+                                machine: machines.several ? entry.connection.host : nil
+                            ) {
+                                if let openDeck {
+                                    openDeck(entry.deck, entry.connection)
+                                } else {
+                                    presentedDeck = entry
+                                }
+                            }
+                            .opacity(0.8)
                         }
                         ForEach(pendingAdminEntries, id: \.request.id) { entry in
                             AdminApprovalCard(

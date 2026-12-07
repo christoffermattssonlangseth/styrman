@@ -31,7 +31,7 @@ struct DeckSummary: Codable, Sendable, Identifiable, Equatable {
 
     /// Compact Inbox / session-list line: "Pictor · Batch 12 · 28 to go".
     var summaryLine: String {
-        let countText = remaining > 0 ? "\(remaining) to go" : "Done"
+        let countText = remaining > 0 ? "\(remaining) to go" : "Done · tap to change answers"
         return "\(source) · \(title) · \(countText)"
     }
 }

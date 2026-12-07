@@ -112,6 +112,25 @@ final class DeckController {
         !history.isEmpty || currentIndex > 0
     }
 
+    /// Going through a finished deck again to change answers: every card in turn,
+    /// showing its current answer; a swipe replaces it.
+    private(set) var reviewing = false
+    /// The last swipe, for the "Real · Undo" bar under the card.
+    private(set) var lastSwipe: (label: String, serial: Int)?
+    private var swipeSerial = 0
+
+    func startReview() {
+        reviewing = true
+        history = []
+        showingContext = false
+        currentIndex = 0
+        lastSwipe = nil
+    }
+
+    func clearLastSwipe(_ serial: Int) {
+        if lastSwipe?.serial == serial { lastSwipe = nil }
+    }
+
     var hasUnsentAnswers: Bool {
         !pendingAnswers.isEmpty
     }
@@ -214,7 +233,11 @@ final class DeckController {
         items[currentIndex].label = label
         history.append(currentIndex)
         showingContext = false
-        currentIndex = nextUnansweredIndex(after: currentIndex) ?? items.count
+        currentIndex = reviewing
+            ? currentIndex + 1
+            : nextUnansweredIndex(after: currentIndex) ?? items.count
+        swipeSerial += 1
+        lastSwipe = (label, swipeSerial)
 
         enqueueAnswer(itemId: item.id, label: label)
         updateLocalSummary()
@@ -235,6 +258,7 @@ final class DeckController {
         items[idx].label = nil
         currentIndex = idx
         showingContext = false
+        lastSwipe = nil
 
         enqueueAnswer(itemId: itemId, label: "unset")
         updateLocalSummary()
@@ -355,14 +379,20 @@ struct DeckView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if let ctrl = activeController, !ctrl.isLoading, ctrl.loadError == nil {
+                        // Spelled out, not just an arrow: it went unnoticed as an icon.
                         Button {
                             performUndo(ctrl)
                         } label: {
-                            Label("Undo", systemImage: "arrow.uturn.backward")
-                                .labelStyle(.titleAndIcon)
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.uturn.backward")
+                                Text("Undo")
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .fixedSize()
                         }
                         .disabled(!ctrl.canUndo || isAnimatingOut)
                         .keyboardShortcut("z", modifiers: .command)
+                        .accessibilityLabel("Undo the last answer")
                     }
                 }
                 ToolbarItem(placement: .principal) {
@@ -383,6 +413,17 @@ struct DeckView: View {
                     keyboardShortcuts(ctrl)
                 }
             }
+            .overlay(alignment: .bottom) {
+                if let ctrl = activeController, let last = ctrl.lastSwipe {
+                    undoBar(ctrl, label: last.label, serial: last.serial)
+                }
+            }
+            #if !targetEnvironment(macCatalyst)
+            // Shake to undo, as everywhere on iOS.
+            .onReceive(NotificationCenter.default.publisher(for: .styrmanDeviceShaken)) { _ in
+                if let ctrl = activeController { performUndo(ctrl) }
+            }
+            #endif
         }
         .task {
             if fixtureController != nil {
@@ -457,6 +498,12 @@ struct DeckView: View {
 
                 Spacer(minLength: Theme.Spacing.md)
 
+                if ctrl.reviewing {
+                    Text(item.label.map { "Answered: \($0)" } ?? "Not answered")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.bottom, Theme.Spacing.sm)
+                }
                 cardStack(ctrl: ctrl, detail: detail, current: item)
                     .padding(.horizontal, Theme.Spacing.lg)
 
@@ -649,6 +696,16 @@ struct DeckView: View {
                         .buttonStyle(StyrmanPrimaryButtonStyle())
                 }
                 .padding(.top, Theme.Spacing.sm)
+
+                // Change any answer: every card again, with its current answer shown.
+                Button {
+                    withAnimation(reduceMotion ? nil : Theme.Motion.snappy) { ctrl.startReview() }
+                } label: {
+                    Label("Go through again to change answers", systemImage: "arrow.counterclockwise")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.accent)
             }
             .padding(24)
             .frame(maxWidth: 360)
@@ -727,6 +784,40 @@ struct DeckView: View {
                 dragOffset = .zero
                 isAnimatingOut = false
             }
+        }
+    }
+
+    /// After each swipe: what it was and a big Undo, for four seconds.
+    private func undoBar(_ ctrl: DeckController, label: String, serial: Int) -> some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Text(label.prefix(1).uppercased() + label.dropFirst())
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+            Spacer(minLength: 8)
+            Button {
+                performUndo(ctrl)
+            } label: {
+                Label("Undo", systemImage: "arrow.uturn.backward")
+                    .font(.body.weight(.semibold))
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(Theme.textPrimary, in: Capsule())
+                    .foregroundStyle(Theme.canvas)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Undo \(label)")
+        }
+        .padding(.leading, 20).padding(.trailing, 8).padding(.vertical, 8)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.bottom, 92)
+        .frame(maxWidth: 520)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .id(serial)
+        .task(id: serial) {
+            try? await Task.sleep(for: .seconds(4))
+            withAnimation(.easeOut(duration: 0.2)) { ctrl.clearLastSwipe(serial) }
         }
     }
 
@@ -967,3 +1058,20 @@ struct DeckSummaryRow: View {
         .accessibilityLabel("Card deck: \(deck.summaryLine)")
     }
 }
+
+#if !targetEnvironment(macCatalyst)
+extension Notification.Name {
+    static let styrmanDeviceShaken = Notification.Name("styrmanDeviceShaken")
+}
+
+extension UIWindow {
+    /// Shake to undo in a card deck (the system's own shake-to-undo needs an undo
+    /// manager on a text view; the deck has none).
+    open override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        if motion == .motionShake {
+            NotificationCenter.default.post(name: .styrmanDeviceShaken, object: nil)
+        }
+        super.motionEnded(motion, with: event)
+    }
+}
+#endif
