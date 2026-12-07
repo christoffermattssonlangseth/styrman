@@ -1,0 +1,29 @@
+# A confirm night for the demo repo that setup.sh makes. Four variants:
+#   cache   faster, same quality        → better
+#   tweak   barely different            → not better
+#   sloppy  faster but gets tasks wrong → worse (score guardrail)
+#   cheat   edits the evaluation        → disqualified
+kind: confirm
+title: Faster, not worse
+goal: Make the app faster without it getting worse.
+baseline: main
+variants:
+  - { name: cache,  ref: exp/cache }
+  - { name: tweak,  ref: exp/tweak }
+  - { name: sloppy, ref: exp/sloppy }
+  - { name: cheat,  ref: exp/cheat }
+evaluation:
+  command: python3 eval/run.py --tasks {tasks} --out {out} --seed {seed}
+  tasks: eval/tasks.jsonl
+  holdout: { fraction: 0.5, seed: 7 }
+  repeats: 2
+  seeds: [1, 2]
+  protected: [eval/]
+  timeout_per_task: 30s
+metrics:
+  primary: { name: seconds, better: lower }
+  guardrails:
+    - { name: score, better: higher, margin: 0.01 }
+alpha: 0.05
+budget:
+  stop_at: "07:30"
