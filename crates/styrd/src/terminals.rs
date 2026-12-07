@@ -150,12 +150,16 @@ fn canon(p: &std::path::Path) -> std::path::PathBuf {
 /// "Environment: …" / "Reason: …".
 /// A screen showing the dialog a readable menu came from: a telling line of the
 /// menu's text (its reason, its command) is on it.
+/// Compared with runs of whitespace as one space: the terminal wraps a long
+/// command over several lines.
 fn same_dialog(menu_detail: &str, screen: &str) -> bool {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let screen = flat(screen);
     menu_detail
         .lines()
-        .map(str::trim)
+        .map(flat)
         .filter(|l| l.chars().count() >= 12)
-        .any(|l| screen.contains(l))
+        .any(|l| screen.contains(&l))
 }
 
 pub fn menu_tool(p: &styr_core::ipc::TerminalPrompt) -> ToolInfo {
@@ -1112,6 +1116,9 @@ mod tests {
         let menu = "Reason: Allow creating the requested local commit?\n$ git commit a.py -m 'x'";
         let screen = "  Would you like to run the following command?\n\n  Reason: Allow creating the requested local commit?\n\n  $ git commit a.py -m 'x'\n\u{2193}\n  Press enter to confirm";
         assert!(super::same_dialog(menu, screen));
+        // The command on one line in the menu, wrapped on the screen.
+        let wrapped = "  $ git -c user.name=me -c\n  user.email=me@x.org commit\n  a.py b.py\n\u{203a} 1. Yes, proceed (y)";
+        assert!(super::same_dialog("$ git -c user.name=me -c user.email=me@x.org commit a.py b.py", wrapped));
         assert!(!super::same_dialog(menu, "  Reason: Something else entirely here\n  Press enter"));
     }
 
