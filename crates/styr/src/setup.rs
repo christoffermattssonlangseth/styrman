@@ -399,19 +399,26 @@ pub fn setup(yes: bool) -> Result<()> {
     println!("Setting up Styrman. Safe to run again at any time.\n");
 
     // 1. Daemon as a background service.
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         if crate::service::is_loaded() && wait_for_daemon() {
             line(Mark::Ok, "background service", "styrd runs at login");
+        } else if let Err(e) = crate::service::install_quiet() {
+            // On a server without a user systemd session, say so and go on.
+            if !cfg!(target_os = "linux") {
+                return Err(e);
+            }
+            line(Mark::Fail, "background service", format!("{e:#}"));
         } else {
-            crate::service::install_quiet()?;
             let up = wait_for_daemon();
             line(
                 if up { Mark::Ok } else { Mark::Fail },
                 "background service",
                 if up {
                     "installed; styrd runs at login"
-                } else {
+                } else if cfg!(target_os = "macos") {
                     "installed, but styrd isn't answering (see ~/Library/Logs/styrd.log)"
+                } else {
+                    "installed, but styrd isn't answering (see `journalctl --user -u styrd`)"
                 },
             );
         }
@@ -751,7 +758,14 @@ pub fn doctor(live: bool) -> Result<bool> {
             );
         }
     }
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "linux") && crate::service::systemd::lingering() == Some(false) {
+        line(
+            Mark::Warn,
+            "keeps running",
+            crate::service::systemd::LINGER_HINT,
+        );
+    }
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         if crate::service::is_loaded() {
             line(Mark::Ok, "background service", "loaded");
         } else {

@@ -87,9 +87,11 @@ impl ApiConfig {
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(styr_core::phone::LAN_PORT),
+            // `tailscale down/up` needs root (or `--operator`) on Linux, so the
+            // self-heal is a macOS default; STYR_TAILSCALE_HEAL=1 turns it on.
             heal_tailscale: std::env::var("STYR_TAILSCALE_HEAL")
                 .map(|v| v != "0")
-                .unwrap_or(true),
+                .unwrap_or(cfg!(target_os = "macos")),
             rescan: Duration::from_secs(15),
         }
     }
@@ -183,13 +185,7 @@ fn reverse_dns(ip: Ipv4Addr) -> Option<String> {
 }
 
 fn tailscale_dns_name_from_cli() -> Option<String> {
-    let candidates = [
-        "tailscale",
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/usr/local/bin/tailscale",
-        "/opt/homebrew/bin/tailscale",
-    ];
-    for bin in candidates {
+    for bin in styr_core::tailscale::CANDIDATES {
         let Ok(out) = styr_core::tailscale::command(bin)
             .args(["status", "--json"])
             .stderr(std::process::Stdio::null())

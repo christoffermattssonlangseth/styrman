@@ -395,9 +395,12 @@ enum VoiceCmd {
 
 #[derive(Subcommand)]
 enum ServiceCmd {
+    /// Run styrd in the background: launchd on macOS, a systemd user unit on Linux.
     Install,
     Uninstall,
     Status,
+    Start,
+    Stop,
     Restart,
 }
 
@@ -977,6 +980,8 @@ fn main() -> Result<()> {
                     _ => println!("styrd:  not answering"),
                 }
             }
+            ServiceCmd::Start => service::start()?,
+            ServiceCmd::Stop => service::stop()?,
             ServiceCmd::Restart => service::restart()?,
         },
         Cmd::Peers { json } => {

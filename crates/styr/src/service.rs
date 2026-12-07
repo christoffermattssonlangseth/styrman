@@ -1,11 +1,20 @@
-//! `styr service install|uninstall|status|restart`: run styrd as a per-user
-//! launchd agent (starts at login, restarted if it exits). macOS only.
+//! `styr service install|uninstall|status|start|stop|restart`: run styrd as a
+//! per-user service, restarted if it exits: a launchd agent on macOS (starts at
+//! login), a systemd user unit on Linux (`service_systemd.rs`).
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const LABEL: &str = "com.styrman.styrd";
+
+#[path = "service_systemd.rs"]
+pub mod systemd;
+
+/// This platform has no service manager Styrman knows.
+fn unsupported() -> Result<()> {
+    bail!("no service manager here: run `styrd` yourself (launchd on macOS, systemd on Linux)")
+}
 
 fn plist_path() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
@@ -117,6 +126,9 @@ pub fn is_background_job() -> bool {
 }
 
 pub fn is_loaded() -> bool {
+    if cfg!(target_os = "linux") {
+        return systemd::is_enabled();
+    }
     loaded()
 }
 
@@ -130,8 +142,11 @@ pub fn install() -> Result<()> {
 }
 
 fn install_inner(verbose: bool) -> Result<()> {
+    if cfg!(target_os = "linux") {
+        return systemd::install(&find_styrd()?.canonicalize()?, verbose);
+    }
     if !cfg!(target_os = "macos") {
-        bail!("launchd is macOS only; on Linux run styrd from a systemd user unit");
+        return unsupported();
     }
     let styrd = stable_path(&find_styrd()?.canonicalize()?);
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
@@ -173,6 +188,12 @@ fn install_inner(verbose: bool) -> Result<()> {
 }
 
 pub fn uninstall() -> Result<()> {
+    if cfg!(target_os = "linux") {
+        return systemd::uninstall();
+    }
+    if !cfg!(target_os = "macos") {
+        return unsupported();
+    }
     let path = plist_path()?;
     if loaded() {
         let out = launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
@@ -190,7 +211,61 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
+/// Start the installed service now.
+pub fn start() -> Result<()> {
+    if cfg!(target_os = "linux") {
+        return systemd::start();
+    }
+    if !cfg!(target_os = "macos") {
+        return unsupported();
+    }
+    let path = plist_path()?;
+    if !path.exists() {
+        bail!("the launchd agent is not installed (styr service install)");
+    }
+    let out = if loaded() {
+        launchctl(&["kickstart", &format!("{}/{LABEL}", domain())])?
+    } else {
+        launchctl(&["bootstrap", &domain(), &path.display().to_string()])?
+    };
+    if !out.status.success() {
+        bail!(
+            "launchctl failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    println!("started {LABEL}");
+    Ok(())
+}
+
+/// Stop the service until the next login (macOS) or boot (Linux), or `styr service start`.
+pub fn stop() -> Result<()> {
+    if cfg!(target_os = "linux") {
+        return systemd::stop();
+    }
+    if !cfg!(target_os = "macos") {
+        return unsupported();
+    }
+    if loaded() {
+        let out = launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
+        if !out.status.success() {
+            bail!(
+                "launchctl bootout failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    println!("stopped {LABEL} (it starts again at login, or with `styr service start`)");
+    Ok(())
+}
+
 pub fn restart() -> Result<()> {
+    if cfg!(target_os = "linux") {
+        return systemd::restart();
+    }
+    if !cfg!(target_os = "macos") {
+        return unsupported();
+    }
     if !loaded() {
         bail!("the launchd agent is not installed (styr service install)");
     }
@@ -206,6 +281,9 @@ pub fn restart() -> Result<()> {
 }
 
 pub fn status() -> Result<()> {
+    if cfg!(target_os = "linux") {
+        return systemd::status();
+    }
     let path = plist_path()?;
     println!(
         "plist:  {}",

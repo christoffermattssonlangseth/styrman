@@ -38,12 +38,23 @@ impl Daemon {
             task: Some(task),
         };
         for _ in 0..300 {
-            if d.paths.socket.exists() && !d.pairing().await.2.is_empty() {
+            if d.paths.socket.exists() && d.ready().await {
                 return d;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("daemon/API did not start");
+    }
+
+    /// The daemon answers and its phone API is up. The socket file appears at
+    /// `bind()`, a moment before `listen()`; a connect in between is refused, so a
+    /// refusal here means "not yet" (seen on Linux under load), not a failure.
+    async fn ready(&self) -> bool {
+        let c = Client::new(&self.paths.socket);
+        let r = tokio::task::spawn_blocking(move || c.call(&Request::CreatePairing))
+            .await
+            .unwrap();
+        matches!(r, Ok(Response::Pairing { urls, .. }) if !urls.is_empty())
     }
 
     pub async fn call(&self, req: Request) -> Response {
