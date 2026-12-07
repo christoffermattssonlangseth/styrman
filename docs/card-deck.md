@@ -21,7 +21,7 @@ styr deck list [--json]
 styr deck cancel <id>
 ```
 
-`--labels` needs `right` and `left`; `up` is optional. A deck is `done` when every item has a
+`--labels` needs `right` and `left`; `up` is optional. Without `--labels`: `right=yes,left=no,up=skip`. A deck is `done` when every item has a
 label other than `unset` (skips count as answered).
 
 ## Answers
@@ -58,7 +58,7 @@ device's name. The file is the source of truth: the daemon recounts it.
 (`label` is the current answer, so a deck can be continued where it was left).
 
 A new deck sends a push with only `"<source> · <total> to review"`: no title, folder, names or
-images. Category `DECK`, with `deck` = its id in the payload; tapping opens the deck.
+images. Category `DECK`, with `request` = the deck id in the payload; tapping opens the deck.
 
 ## Privacy
 
@@ -66,3 +66,22 @@ Images go only from the Mac to the paired phone, over Tailscale or the local-net
 fallback. The phone keeps them in memory only (no disk cache, never the photo library) and drops
 them when the deck closes. Daemon logs name decks by id and counts only. Deck images are never
 result packages.
+
+## Where this goes: work for people
+
+The deck is the first of a small set of human-task shapes. The plan, once the deck has been used
+for real:
+
+1. **Task shapes, one contract.** `styr task` with a `type`: `swipe` (today's deck), `pick` (one or
+   several of N), `compare` (A/B or "same"), `markup` (tap/draw on the image), `form` (a few
+   fields), `approve` (sign off a result package). Tools write items plus a type; Styrman draws the
+   screen. `styr deck` stays as `type: swipe`.
+2. **Ways in.** CLI, a watched drop folder, HTTP, and an agent tool, so an agent can ask the human
+   mid-run ("label these 30 uncertain spots, then I'll retrain").
+3. **Routing.** To you, a person, or a workspace's annotators; claim and hand off (idea 4); due
+   times; the morning digest.
+4. **Quality.** Gold items with known answers mixed in, a share answered by two people
+   (agreement), random order and no model hints by default; every answer carries its deck and
+   version, for training-data provenance.
+5. **The loop with night runs.** The model flags uncertain items, a deck reaches the phone in the
+   morning, answers retrain overnight, and the next confirm run checks it got better.

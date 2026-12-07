@@ -64,6 +64,9 @@ pub(crate) enum PhoneDisconnect {
 #[path = "team.rs"]
 pub(crate) mod team;
 
+#[path = "deck.rs"]
+pub(crate) mod deck;
+
 pub struct Daemon {
     inner: Mutex<Inner>,
     bus: broadcast::Sender<BusMsg>,
@@ -2703,6 +2706,30 @@ impl Daemon {
                     .and_then(|id| self.show_file(&id, &path, caption))
                     .map(|_| Response::Ok)
             }
+            Request::DeckCreate { folder, labels } => {
+                self.create_deck(&folder, labels).map(|deck| {
+                    // Only "<source> · <n> to review": no title, folder or names leave the
+                    // Mac through Apple or the relay.
+                    let n = crate::push::Notification {
+                        title: deck.source.clone(),
+                        body: format!("{} to review", deck.total),
+                        session: None,
+                        category: Some("DECK"),
+                        collapse_id: Some(format!("deck-{}", deck.id)),
+                        request: Some(deck.id.clone()),
+                    };
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        me.push_to_devices(&n, true).await;
+                    });
+                    Response::Deck { deck }
+                })
+            }
+            Request::DeckStatus { id } => {
+                self.deck_summary(&id).map(|deck| Response::Deck { deck })
+            }
+            Request::DeckList => self.list_decks().map(|decks| Response::Decks { decks }),
+            Request::DeckCancel { id } => self.cancel_deck(&id).map(|deck| Response::Deck { deck }),
             Request::PushRelay { url } => match self.data_dir() {
                 Some(dir) => match crate::push::register_relay(&dir, &url).await {
                     Ok(()) => self.reload_push(None).map(|_| self.push_status()),

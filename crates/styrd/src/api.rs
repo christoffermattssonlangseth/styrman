@@ -366,6 +366,14 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
         )
         .route("/v1/file/{session}/{file}", get(shown_file))
         .route("/v1/mentioned/{session}", get(mentioned_file))
+        .route("/v1/decks", get(deck_api::list))
+        .route("/v1/decks/{id}", get(deck_api::detail))
+        .route("/v1/decks/{id}/items/{n}/image", get(deck_api::image))
+        .route(
+            "/v1/decks/{id}/answers",
+            post(deck_api::answer).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route("/v1/decks/{id}/cancel", post(deck_api::cancel))
         .route(
             "/v1/speech",
             get(speech_status)
@@ -2243,6 +2251,9 @@ fn audit_entry(daemon: &Daemon, msg: &ClientMsg) -> Option<AuditEntry> {
     }
     Some(entry)
 }
+
+#[path = "deck_api.rs"]
+mod deck_api;
 
 #[cfg(test)]
 mod page_tests {

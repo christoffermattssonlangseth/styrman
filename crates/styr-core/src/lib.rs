@@ -3,11 +3,12 @@
 
 pub mod adapter;
 pub mod audit;
+pub mod codex_menu;
 pub mod command;
+pub mod deck;
 pub mod diagnostics;
 pub mod event;
 pub mod ids;
-pub mod codex_menu;
 pub mod ipc;
 pub mod paths;
 pub mod phone;
