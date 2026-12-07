@@ -907,6 +907,7 @@ impl Daemon {
             activity,
             mode: None,
             helper_of: None,
+            asked_by: None,
             name: None,
             effort: None,
             outdated: false,
@@ -933,6 +934,7 @@ impl Daemon {
             s.behind = level < styr_core::ipc::WRAPPER_LEVEL;
         }
         s.helper_of = self.helper_of(&s.id);
+        s.asked_by = self.asked_from_elsewhere(&s.id);
         s.name = self.name_of(&s.id);
         // Claude can also take prompts through its background Stop hook.
         s.accepts_prompts = s.in_terminal_wrapper || s.agent == AgentKind::Claude;
@@ -966,6 +968,16 @@ impl Daemon {
     pub(crate) fn save_started_by_agent(&self, id: &SessionId, asker: &SessionId) -> Result<()> {
         let key = format!("{}{id}", crate::peers::HELPER_OF_KEY);
         self.lock().store.set_meta(&key, asker.as_str())
+    }
+
+    /// Whether two sessions work in the same folder (or one inside the other).
+    pub(crate) fn same_folder(&self, a: &SessionId, b: &SessionId) -> bool {
+        let g = self.lock();
+        let cwd = |id: &SessionId| g.store.session(id).ok().flatten().and_then(|s| s.cwd);
+        match (cwd(a), cwd(b)) {
+            (Some(x), Some(y)) => x.starts_with(&y) || y.starts_with(&x),
+            _ => true,
+        }
     }
 
     pub(crate) fn prompted_by_agent(&self, id: &SessionId) -> Option<SessionId> {
