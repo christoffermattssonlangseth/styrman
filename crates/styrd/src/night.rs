@@ -1281,6 +1281,8 @@ impl Daemon {
             &chart_rows(&n, &primary),
         )?;
         let (report_id, chart_id) = self.save_report(&n, &plan, &report, &chart_png, &headline)?;
+        // Checkouts go before the run says it's finished, so "reported" means tidied up.
+        let _ = self.cleanup_checkouts(id);
 
         let n = self.update_night(id, |n| {
             n.report_md = Some(report.clone());
@@ -1294,7 +1296,6 @@ impl Daemon {
             };
             n.finished_ms = Some(now_ms());
         })?;
-        let _ = self.cleanup_checkouts(id);
         tracing::info!(night = %id, "{headline}");
         self.notify_night(&n, headline);
         Ok(())
