@@ -145,13 +145,23 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NightRow> {
 }
 
 impl Store {
-    /// Insert or replace a night (the runner writes the whole row at each step).
+    /// Insert or update a night (the runner writes the whole row at each step). An
+    /// upsert, not `INSERT OR REPLACE`: replacing deletes the row first, and the
+    /// delete would cascade to its runs.
     pub(crate) fn save_night(&self, n: &NightRow) -> Result<()> {
+        let updates = COLS
+            .split(',')
+            .map(str::trim)
+            .filter(|c| *c != "id")
+            .map(|c| format!("{c} = excluded.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         self.conn.execute(
             &format!(
-                "INSERT OR REPLACE INTO nights ({COLS}) VALUES \
+                "INSERT INTO nights ({COLS}) VALUES \
                  (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                  ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+                  ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25) \
+                 ON CONFLICT(id) DO UPDATE SET {updates}"
             ),
             rusqlite::params![
                 n.id,
@@ -342,7 +352,10 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&db).unwrap();
+        // Saving the night again keeps its runs.
         let n = s.night("n1").unwrap().unwrap();
+        s.save_night(&n).unwrap();
+        assert_eq!(s.night_runs("n1").unwrap().len(), 1);
         assert_eq!(n, night("n1", "/w/lab", NightState::Evaluating, Some(5)));
         let lab: Vec<String> = s
             .nights(Some("/w/lab"))

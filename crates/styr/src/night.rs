@@ -1,0 +1,398 @@
+//! `styr night`: overnight experiments (docs/night-runs.md). Confirm nights with
+//! given variants for now: write a plan, check it, lock and start it, then read
+//! the morning's report and apply a variant as a branch.
+
+use super::{ago, client};
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use std::path::{Path, PathBuf};
+use styr_core::event::now_ms;
+use styr_core::ipc::{Request, Response};
+use styr_core::night::{
+    NightDetail, NightKind, NightRequest, NightResponse, NightSummary, plan_template,
+};
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub(crate) enum NightCmd {
+    /// Write a plan to fill in: .styrman/nights/<name>.yaml.
+    New {
+        name: String,
+        /// An explore plan (checked, not run yet).
+        #[arg(long, conflicts_with = "confirm")]
+        explore: bool,
+        /// A confirm plan (the default).
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Check a plan and try its evaluation on 3 tasks.
+    Check { name: String },
+    /// Lock a plan: its text, tasks and commits are fixed for the run.
+    Lock { name: String },
+    /// Lock (if needed) and start a night, now or at a time.
+    Start {
+        name: String,
+        /// Start at this time today (or tomorrow if it has passed), e.g. 18:00.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// This folder's nights, or one night in detail.
+    Status { id: Option<String> },
+    /// Stop a night; it ends with a partial report.
+    Stop { id: String },
+    /// Print a night's report (Markdown).
+    Report { id: String },
+    /// Make a branch with a variant's change (never merges).
+    Apply { id: String, variant: String },
+}
+
+fn call(req: NightRequest, wait: bool) -> Result<NightResponse> {
+    let c = if wait {
+        client().with_timeout(None)
+    } else {
+        client().with_timeout(Some(std::time::Duration::from_secs(30)))
+    };
+    match c.call(&Request::Night { night: req }) {
+        Ok(Response::Night { night }) => Ok(night),
+        Ok(Response::Error { message, .. }) => bail!("{message}"),
+        Ok(other) => bail!("unexpected response: {other:?}"),
+        Err(e) if e.is_not_running() => {
+            bail!("{e}\nstart it with `styrd` (or load the launchd agent, see README)")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The repo's top folder (plans live there), else the current folder.
+fn folder() -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let top = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    Ok(top.unwrap_or(cwd))
+}
+
+/// The first local `hh:mm` after now, in ms.
+fn next_local(at: &str) -> Result<i64> {
+    let (h, m) = at
+        .trim()
+        .split_once(':')
+        .with_context(|| format!("expected a time like 18:00, got {at:?}"))?;
+    let (h, m): (i32, i32) = (h.parse()?, m.parse()?);
+    if !(0..24).contains(&h) || !(0..60).contains(&m) {
+        bail!("no such time {at:?}");
+    }
+    let now = now_ms();
+    let secs = (now / 1000) as libc::time_t;
+    // SAFETY: localtime_r/mktime only touch the structs passed in.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        tm.tm_hour = h;
+        tm.tm_min = m;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        let mut t = libc::mktime(&mut tm) as i64 * 1000;
+        if t <= now {
+            tm.tm_mday += 1;
+            tm.tm_isdst = -1;
+            t = libc::mktime(&mut tm) as i64 * 1000;
+        }
+        Ok(t)
+    }
+}
+
+fn clock(ms: i64) -> String {
+    let secs = (ms / 1000) as libc::time_t;
+    // SAFETY: as above.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+fn line(s: &NightSummary) -> String {
+    let when = match (s.finished_ms, s.started_ms, s.start_at_ms) {
+        (Some(f), _, _) => format!("finished {} ago", ago(now_ms() - f)),
+        (None, Some(st), _) => format!("started {} ago", ago(now_ms() - st)),
+        (None, None, Some(at)) if at > now_ms() => format!("starts at {}", clock(at)),
+        _ => String::new(),
+    };
+    format!(
+        "{}  {}  {}  {}  {when}",
+        s.id,
+        s.name,
+        s.state.as_str(),
+        s.title
+    )
+}
+
+fn print_detail(d: &NightDetail) {
+    let s = &d.summary;
+    println!("{}  ({})", s.title, s.name);
+    println!("{}  {}  {}", s.id, s.state.as_str(), s.folder);
+    if let Some(sha) = &s.plan_sha256 {
+        println!("plan sha256 {}", &sha[..sha.len().min(16)]);
+    }
+    if let Some(at) = s.start_at_ms {
+        let stop = s
+            .stop_at_ms
+            .map(|t| format!(", stops at {}", clock(t)))
+            .unwrap_or_default();
+        println!("start {}{stop}", clock(at));
+    }
+    println!(
+        "{} task(s) judged, {} flaky",
+        s.holdout_tasks, s.flaky_tasks
+    );
+    for v in &s.variants {
+        let commit = v.commit.as_deref().map_or("", |c| &c[..c.len().min(8)]);
+        let verdict = v
+            .verdict
+            .map(|v| format!("  {}", v.as_str().replace('_', " ")))
+            .unwrap_or_default();
+        let primary = v
+            .primary
+            .as_ref()
+            .map(|p| {
+                let rel = p
+                    .relative
+                    .map(|r| format!(" ({:+.1}%)", r * 100.0))
+                    .unwrap_or_default();
+                format!(
+                    "  Δ{} {:+.4}{rel} [{:+.4}, {:+.4}]",
+                    p.metric, p.delta, p.ci_low, p.ci_high
+                )
+            })
+            .unwrap_or_default();
+        let why = v
+            .disqualified
+            .as_ref()
+            .map(|w| format!("  ({w})"))
+            .unwrap_or_default();
+        println!(
+            "  {:<12} {commit:<8} {:<13} {}/{}{verdict}{primary}{why}",
+            v.name, v.state, v.tasks_done, v.tasks_total
+        );
+        for g in &v.guardrails {
+            println!(
+                "  {:<12} guardrail {} {:+.4} [{:+.4}, {:+.4}] margin {}: {}",
+                "",
+                g.metric,
+                g.delta,
+                g.ci_low,
+                g.ci_high,
+                g.margin,
+                if g.ok { "not worse" } else { "NOT ok" }
+            );
+        }
+    }
+    if let Some(e) = &s.error {
+        println!("{e}");
+    }
+    if let Some(r) = &s.report_result_id {
+        println!("report: `styr night report {}` (result {r})", s.id);
+    }
+}
+
+fn detail_of(r: NightResponse) -> Result<NightDetail> {
+    match r {
+        NightResponse::Detail { detail } => Ok(*detail),
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+pub(crate) fn write_plan(folder: &Path, name: &str, kind: NightKind) -> Result<PathBuf> {
+    let dir = folder.join(".styrman").join("nights");
+    let path = dir.join(format!("{name}.yaml"));
+    if name.is_empty()
+        || name.starts_with('.')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("{name:?} isn't a plan name (letters, digits, - and _)");
+    }
+    if path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&path, plan_template(kind, name))?;
+    Ok(path)
+}
+
+pub(crate) fn run(cmd: NightCmd) -> Result<()> {
+    let here = || folder().map(|f| f.to_string_lossy().into_owned());
+    match cmd {
+        NightCmd::New { name, explore, .. } => {
+            let kind = if explore {
+                NightKind::Explore
+            } else {
+                NightKind::Confirm
+            };
+            let path = write_plan(&folder()?, &name, kind)?;
+            println!("Wrote {}", path.display());
+            println!("Fill it in, then `styr night check {name}`.");
+        }
+        NightCmd::Check { name } => {
+            println!("Checking {name} (the dry run tries the evaluation on 3 tasks)…");
+            let NightResponse::Check { check } = call(
+                NightRequest::Check {
+                    folder: here()?,
+                    name,
+                },
+                true,
+            )?
+            else {
+                bail!("unexpected response");
+            };
+            println!(
+                "{} night, baseline {}, variants {}",
+                check.kind.as_str(),
+                check.baseline,
+                check.variants.join(", ")
+            );
+            println!(
+                "{} task(s), {} judged; plan sha256 {}",
+                check.tasks,
+                check.holdout_tasks,
+                &check.plan_sha256[..16]
+            );
+            for t in &check.dry_run {
+                let m: Vec<String> = t.metrics.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                println!(
+                    "  dry run {}: {} in {:.1}s  {}",
+                    t.task,
+                    t.outcome,
+                    t.seconds,
+                    m.join(" ")
+                );
+                if let Some(o) = &t.output {
+                    for l in o
+                        .lines()
+                        .rev()
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                    {
+                        println!("    | {l}");
+                    }
+                }
+            }
+            for n in &check.notes {
+                println!("note: {n}");
+            }
+            if check.problems.is_empty() {
+                println!(
+                    "Looks good. Start it with `styr night start {}`.",
+                    check.name
+                );
+            } else {
+                for p in &check.problems {
+                    println!("problem: {p}");
+                }
+                bail!("{} problem(s) to fix first", check.problems.len());
+            }
+        }
+        NightCmd::Lock { name } => {
+            let d = detail_of(call(
+                NightRequest::Lock {
+                    folder: Some(here()?),
+                    name_or_id: name,
+                },
+                false,
+            )?)?;
+            println!("Locked.");
+            print_detail(&d);
+        }
+        NightCmd::Start { name, at } => {
+            let at_ms = at.as_deref().map(next_local).transpose()?;
+            let d = detail_of(call(
+                NightRequest::Start {
+                    folder: Some(here()?),
+                    name_or_id: name,
+                    at_ms,
+                },
+                false,
+            )?)?;
+            println!(
+                "Started. Follow it with `styr night status {}`.",
+                d.summary.id
+            );
+            print_detail(&d);
+        }
+        NightCmd::Status { id: None } => {
+            let NightResponse::List { nights } = call(
+                NightRequest::List {
+                    folder: Some(here()?),
+                },
+                false,
+            )?
+            else {
+                bail!("unexpected response");
+            };
+            if nights.is_empty() {
+                println!("No nights in this folder yet. Make a plan with `styr night new <name>`.");
+            }
+            for n in &nights {
+                println!("{}", line(n));
+            }
+        }
+        NightCmd::Status { id: Some(id) } => {
+            print_detail(&detail_of(call(NightRequest::Get { id }, false)?)?);
+        }
+        NightCmd::Stop { id } => {
+            let d = detail_of(call(NightRequest::Stop { id }, false)?)?;
+            print_detail(&d);
+        }
+        NightCmd::Report { id } => {
+            let NightResponse::Report { markdown, .. } = call(NightRequest::Report { id }, false)?
+            else {
+                bail!("unexpected response");
+            };
+            print!("{markdown}");
+        }
+        NightCmd::Apply { id, variant } => {
+            let NightResponse::Applied { branch } =
+                call(NightRequest::Apply { id, variant }, false)?
+            else {
+                bail!("unexpected response");
+            };
+            println!("Made branch {branch}. Review it and merge it yourself if you want it.");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_writes_a_plan_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = write_plan(tmp.path(), "faster", NightKind::Confirm).unwrap();
+        assert!(p.ends_with(".styrman/nights/faster.yaml"));
+        assert!(
+            std::fs::read_to_string(&p)
+                .unwrap()
+                .contains("kind: confirm")
+        );
+        assert!(write_plan(tmp.path(), "faster", NightKind::Confirm).is_err());
+        assert!(write_plan(tmp.path(), "../x", NightKind::Confirm).is_err());
+    }
+
+    #[test]
+    fn times() {
+        let t = next_local("07:30").unwrap();
+        assert!(t > now_ms() && t < now_ms() + 25 * 3600 * 1000);
+        assert_eq!(clock(t), "07:30");
+        assert!(next_local("24:00").is_err());
+    }
+}
