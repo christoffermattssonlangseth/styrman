@@ -79,7 +79,14 @@ struct ScreenPermission {
     options: Vec<PermissionOption>,
     /// The phone already answered it (one answer only, even if two arrive).
     answered: bool,
+    /// When the wrapper last said it left the screen. A readable menu is closed
+    /// only if it stays gone a few seconds: Codex redraws its box, and an older
+    /// wrapper reports "gone" (then an unreadable glimpse) while it does.
+    gone_since: Option<std::time::Instant>,
 }
+
+/// How long a readable menu must stay gone before its card closes.
+pub const MENU_GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
 
 #[derive(Default)]
 pub struct Terminals {
@@ -895,12 +902,19 @@ impl Daemon {
     }
 
     /// A wrapper saw the agent's permission menu appear (`Some`) or go away (`None`).
+    /// `Ok(true)`: a readable menu was reported gone; call `menu_still_gone`
+    /// after `MENU_GONE_AFTER` to close its card if it hasn't come back.
     pub fn terminal_prompt(
         &self,
         launch: &str,
         prompt: Option<TerminalPrompt>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let previous = self.terminals.lock().on_screen.get(launch).cloned();
+        if prompt.is_some()
+            && let Some(e) = self.terminals.lock().on_screen.get_mut(launch)
+        {
+            e.gone_since = None;
+        }
         match (prompt, previous) {
             // Same menu (maybe the highlight moved, or a long list scrolled so it
             // shows fewer or more of its options): nothing new. A new card each time
@@ -951,7 +965,7 @@ impl Daemon {
                     .filter(|s| s.shared)
                     .max_by_key(|s| s.updated_ms)
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 // What the menu itself says it's about ("$ command", "Destination:")
                 // wins: the last tool the agent announced can be an older one, and an
@@ -996,6 +1010,7 @@ impl Daemon {
                         prompt: p.clone(),
                         options: options.clone(),
                         answered: false,
+                        gone_since: None,
                     },
                 );
                 tracing::info!(session = %summary.id, title = %p.title, "permission menu on screen");
@@ -1012,6 +1027,14 @@ impl Daemon {
                     }],
                 )?;
             }
+            (None, Some(prev)) if !prev.answered && !prev.prompt.options.is_empty() => {
+                if let Some(e) = self.terminals.lock().on_screen.get_mut(launch) {
+                    if e.gone_since.is_none() {
+                        e.gone_since = Some(std::time::Instant::now());
+                        return Ok(true);
+                    }
+                }
+            }
             (None, Some(prev)) => {
                 self.terminals.menu_gone(launch, &prev.request);
                 self.close_screen_permission(&prev);
@@ -1020,7 +1043,23 @@ impl Daemon {
             }
             (None, None) => {}
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// A readable menu reported gone `MENU_GONE_AFTER` ago: close its card if it
+    /// didn't come back meanwhile.
+    pub fn menu_still_gone(&self, launch: &str) {
+        let prev = self.terminals.lock().on_screen.get(launch).cloned();
+        let Some(prev) = prev else { return };
+        if !prev
+            .gone_since
+            .is_some_and(|t| t.elapsed() >= MENU_GONE_AFTER - std::time::Duration::from_millis(200))
+        {
+            return;
+        }
+        self.terminals.menu_gone(launch, &prev.request);
+        self.close_screen_permission(&prev);
+        self.pump_terminal(&prev.session);
     }
 
     /// The menu left the screen: if nobody answered on the phone, the terminal did.
@@ -1257,6 +1296,7 @@ mod tests {
                 },
                 options: vec![],
                 answered: false,
+                gone_since: None,
             },
         );
     }

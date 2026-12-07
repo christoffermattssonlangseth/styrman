@@ -2748,9 +2748,18 @@ impl Daemon {
                     None => Err(anyhow::anyhow!("detached")),
                 }
             }
-            Request::TerminalPrompt { launch_id, prompt } => self
-                .terminal_prompt(&launch_id, prompt)
-                .map(|()| Response::Ok),
+            Request::TerminalPrompt { launch_id, prompt } => {
+                self.terminal_prompt(&launch_id, prompt).map(|later| {
+                    if later {
+                        let me = self.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(crate::terminals::MENU_GONE_AFTER).await;
+                            me.menu_still_gone(&launch_id);
+                        });
+                    }
+                    Response::Ok
+                })
+            }
             Request::TerminalScreen {
                 launch_id,
                 text,
