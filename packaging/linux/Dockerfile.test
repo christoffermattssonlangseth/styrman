@@ -22,9 +22,11 @@ RUN git config --global user.name "Styrman test" \
 WORKDIR /src
 COPY . .
 
-RUN cargo test -p styr-core -p styrd -p styr -- --skip background_stop_hook_exits_2
-RUN cargo test --workspace --exclude styr-core --exclude styrd --exclude styr
-RUN cargo build -p styrd -p styr \
- && install -m 0755 target/debug/styrd target/debug/styr /usr/local/bin/
+# One step, so the image keeps the two binaries and not the multi-GB target/.
+RUN cargo test -p styr-core -p styrd -p styr -- --skip background_stop_hook_exits_2 \
+ && cargo test --workspace --exclude styr-core --exclude styrd --exclude styr \
+ && cargo build -p styrd -p styr \
+ && install -m 0755 target/debug/styrd target/debug/styr /usr/local/bin/ \
+ && rm -rf target
 
 CMD ["sh", "/src/packaging/linux/smoke.sh"]
