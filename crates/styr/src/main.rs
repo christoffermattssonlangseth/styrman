@@ -96,6 +96,7 @@ enum Cmd {
         /// Only results from this session.
         #[arg(long)]
         session: Option<String>,
+    },
     /// Label images on the phone: open a card deck from a folder with items.json
     /// (answers go to answers.jsonl there), or follow one.
     #[command(args_conflicts_with_subcommands = true)]
