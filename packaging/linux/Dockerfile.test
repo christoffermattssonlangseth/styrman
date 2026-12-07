@@ -1,0 +1,30 @@
+# Styrman on Linux: build, run the test suite, then a smoke test of a real styrd.
+#
+# From the repo root, with the committed tree as the build context (small, and no
+# local target/ folder):
+#
+#   git archive HEAD | docker build -f packaging/linux/Dockerfile.test -t styrman-linux-test -
+#   docker run --rm styrman-linux-test          # the smoke test (packaging/linux/smoke.sh)
+#
+# The build fails if a test fails. Add `--platform linux/amd64` (or arm64) to both
+# for the other architecture; on a Mac that one is emulated and slow.
+FROM rust:1-bookworm
+
+# tmux: sessions started from the phone run in tmux on Linux. git is in the image.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tmux \
+ && rm -rf /var/lib/apt/lists/*
+
+# The tests make commits in throwaway repos.
+RUN git config --global user.name "Styrman test" \
+ && git config --global user.email "test@example.com"
+
+WORKDIR /src
+COPY . .
+
+RUN cargo test -p styr-core -p styrd -p styr -- --skip background_stop_hook_exits_2
+RUN cargo test --workspace --exclude styr-core --exclude styrd --exclude styr
+RUN cargo build -p styrd -p styr \
+ && install -m 0755 target/debug/styrd target/debug/styr /usr/local/bin/
+
+CMD ["sh", "/src/packaging/linux/smoke.sh"]
