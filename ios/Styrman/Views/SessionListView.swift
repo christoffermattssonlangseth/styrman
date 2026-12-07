@@ -34,6 +34,12 @@ struct SessionListView: View {
     @State private var showInbox = false
     @State private var showPipeline = false
     @State private var showResults = false
+    private struct ActiveDeck: Identifiable {
+        let id: String
+        let titleHint: String?
+        let connection: DaemonConnection
+    }
+    @State private var activeDeck: ActiveDeck?
     #if targetEnvironment(macCatalyst)
     @State private var sidebarNavigation = SidebarNavigation()
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -187,7 +193,13 @@ struct SessionListView: View {
                 .sheet(isPresented: $showUsage) { UsageView().macSheet(width: 520, height: 560) }
                 .sheet(isPresented: $showInbox) {
                     NavigationStack {
-                        InboxView(open: { id in showInbox = false; show(id) })
+                        InboxView(
+                            open: { id in showInbox = false; show(id) },
+                            openDeck: { deck, conn in
+                                showInbox = false
+                                activeDeck = ActiveDeck(id: deck.id, titleHint: deck.title, connection: conn)
+                            }
+                        )
                             .toolbar {
                                 ToolbarItem(placement: .cancellationAction) {
                                     Button("Close") { showInbox = false }
@@ -197,19 +209,35 @@ struct SessionListView: View {
                     }
                     .macSheet(width: 560, height: 580)
                 }
+                .sheet(item: $activeDeck) { active in
+                    DeckView(deckId: active.id, titleHint: active.titleHint)
+                        .environment(active.connection)
+                        .macSheet(width: 540, height: 700)
+                }
                 .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
                 .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
                 .sheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
                 .sheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
                 .sheet(isPresented: $showNewSession) { NewSessionView().macSheet(width: 520, height: 580) }
                 .sheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
-                .refreshable { machines.retryAll() }
+                .refreshable {
+                    machines.retryAll()
+                    await machines.refreshDecks()
+                }
                 .onChange(of: machines.requestedSession, initial: true) { _, id in open(id) }
                 .onChange(of: machines.requestedInbox) { _, openInbox in
                     if openInbox {
                         machines.requestedInbox = false
                         showInbox = true
                     }
+                }
+                .onChange(of: machines.requestedDeck, initial: true) { _, req in
+                    guard let req else { return }
+                    machines.requestedDeck = nil
+                    let conn = machines.connection(forDeck: req.id, machine: req.machine)
+                    let titleHint = conn.decks.first(where: { $0.id == req.id })?.title
+                    showInbox = false
+                    activeDeck = ActiveDeck(id: req.id, titleHint: titleHint, connection: conn)
                 }
                 .onChange(of: machines.pushedSession) { _, id in
                     guard let id else { return }
@@ -282,6 +310,15 @@ struct SessionListView: View {
             #endif
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
+            ForEach(machines.openDecks, id: \.deck.id) { entry in
+                DeckSummaryRow(
+                    deck: entry.deck,
+                    machine: machines.several ? entry.connection.host : nil
+                ) {
+                    activeDeck = ActiveDeck(id: entry.deck.id, titleHint: entry.deck.title, connection: entry.connection)
+                }
+                .plainRow(top: 4, bottom: 4)
+            }
             ForEach(machines.all, id: \.credentials?.deviceId) { c in
                 if c.state == .unauthorized {
                     UnpairedCard().environment(c).plainRow()
@@ -335,11 +372,12 @@ struct SessionListView: View {
         .animation(.snappy, value: machines.all.map(\.troubled))
     }
 
-    /// Agents waiting for you, as the Inbox lists them, plus any digest rows.
+    /// Agents waiting for you, as the Inbox lists them, plus any digest rows and open decks.
     private var inboxCount: Int {
         InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
                             cleared: InboxCleared.load()).count
             + machines.digestItems.count
+            + machines.openDecks.count
     }
 
     private var inboxIcon: some View {

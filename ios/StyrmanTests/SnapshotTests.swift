@@ -134,6 +134,64 @@ struct SnapshotTests {
         }
     }
 
+    @Test func renderCardDeck() async throws {
+        guard enabled else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let machines = Machines.fixture()
+        let conn = machines.current
+        let detail = DaemonConnection.fixtureDeck
+        let images = DaemonConnection.fixtureDeckImages(for: detail)
+
+        // 1. Deck mid-way (light, dark, ax2)
+        let midway = DeckController(
+            fixtureDetail: detail,
+            cropImages: images.crops,
+            contextImages: images.contexts,
+            startIndex: 12
+        )
+        try await capture("deck-midway", size: Self.phoneSize) {
+            DeckView(deckId: detail.id, titleHint: detail.title, fixtureController: midway)
+                .environment(conn)
+        }
+
+        // 2. Card being dragged right (tilted, green tint + REAL stamp + next card underneath)
+        let dragging = DeckController(
+            fixtureDetail: detail,
+            cropImages: images.crops,
+            contextImages: images.contexts,
+            startIndex: 12
+        )
+        try await capture("deck-drag-right", size: Self.phoneSize) {
+            DeckView(
+                deckId: detail.id,
+                titleHint: detail.title,
+                fixtureController: dragging,
+                previewDrag: CGSize(width: 115, height: -10)
+            )
+            .environment(conn)
+        }
+
+        // 3. Done state ("All 40 labelled", Undo still possible, Done)
+        let done = DeckController(
+            fixtureDetail: detail,
+            cropImages: images.crops,
+            contextImages: images.contexts,
+            startIndex: detail.items.count
+        )
+        try await capture("deck-done", size: Self.phoneSize) {
+            DeckView(deckId: detail.id, titleHint: detail.title, fixtureController: done)
+                .environment(conn)
+        }
+
+        // 4. Inbox row showing open deck ("Pictor · Batch 12 · 29 to go" / stack icon)
+        try await capture("deck-inbox", size: Self.phoneSize) {
+            NavigationStack {
+                InboxView(open: { _ in })
+                    .environment(machines)
+            }
+        }
+    }
+
     @Test func renderAllScreens() async throws {
         guard enabled else { return }
 

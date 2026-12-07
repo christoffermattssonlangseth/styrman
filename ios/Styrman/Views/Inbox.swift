@@ -119,8 +119,10 @@ enum InboxFilter {
 struct InboxView: View {
     @Environment(Machines.self) private var machines
     let open: (String) -> Void
+    var openDeck: ((DeckSummary, DaemonConnection) -> Void)? = nil
 
     @State private var cleared = InboxCleared.load()
+    @State private var presentedDeck: (deck: DeckSummary, connection: DaemonConnection)?
 
     private var connectedSessions: [SessionSummary] {
         machines.all
@@ -162,13 +164,29 @@ struct InboxView: View {
             .sorted { $0.request.createdMs > $1.request.createdMs }
     }
 
+    private var openDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
+        machines.openDecks
+    }
+
     var body: some View {
         Group {
-            if items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty {
+            if items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVStack(spacing: Theme.Spacing.md) {
+                        ForEach(openDeckEntries, id: \.deck.id) { entry in
+                            DeckSummaryRow(
+                                deck: entry.deck,
+                                machine: machines.several ? entry.connection.host : nil
+                            ) {
+                                if let openDeck {
+                                    openDeck(entry.deck, entry.connection)
+                                } else {
+                                    presentedDeck = entry
+                                }
+                            }
+                        }
                         ForEach(pendingAdminEntries, id: \.request.id) { entry in
                             AdminApprovalCard(
                                 request: entry.request,
@@ -208,6 +226,17 @@ struct InboxView: View {
         .task {
             for c in machines.all where c.state == .connected && c.teamModeSupported {
                 await c.refreshTeamState()
+            }
+            await machines.refreshDecks()
+        }
+        .sheet(isPresented: Binding(
+            get: { presentedDeck != nil },
+            set: { if !$0 { presentedDeck = nil } }
+        )) {
+            if let entry = presentedDeck {
+                DeckView(deckId: entry.deck.id, titleHint: entry.deck.title)
+                    .environment(entry.connection)
+                    .macSheet(width: 540, height: 700)
             }
         }
     }

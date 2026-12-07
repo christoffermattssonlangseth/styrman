@@ -22,6 +22,12 @@ final class Machines {
     var pushedSession: String?
     /// Open the Inbox (e.g. from tapping an ADMIN push notification).
     var requestedInbox = false
+    /// Open a card deck straight away (e.g. from tapping a DECK push notification).
+    struct RequestedDeck: Identifiable, Equatable, Sendable {
+        let id: String
+        let machine: String?
+    }
+    var requestedDeck: RequestedDeck?
     /// The session currently open in the Mac window's detail column (used by menu bar commands).
     var activeSessionId: String?
     /// Menu-bar command for the session list and detail pane on the Mac (bumping `id` so repeats fire).
@@ -215,6 +221,35 @@ final class Machines {
             let found = await CredentialStore.machine(for: session)
             if let c = all.first(where: { $0.credentials?.deviceId == found?.deviceId }) { owners[session] = c }
             requestedSession = session
+        }
+    }
+
+    /// Open a card deck (from a DECK notification or row tap).
+    func open(deck id: String, machine: String? = nil) {
+        requestedDeck = RequestedDeck(id: id, machine: machine)
+    }
+
+    /// Connection owning `deckId` (matching `machine` if given, else any machine that has it, else `current`).
+    func connection(forDeck deckId: String, machine: String? = nil) -> DaemonConnection {
+        if let machine, let c = all.first(where: { $0.credentials?.deviceId == machine }) {
+            return c
+        }
+        if let c = all.first(where: { $0.decks.contains(where: { $0.id == deckId }) }) {
+            return c
+        }
+        return current
+    }
+
+    /// All open card decks across connected machines, newest first.
+    var openDecks: [(deck: DeckSummary, connection: DaemonConnection)] {
+        all.filter { $0.state == .connected }
+            .flatMap { c in c.openDecks.map { (deck: $0, connection: c) } }
+            .sorted { $0.deck.createdMs > $1.deck.createdMs }
+    }
+
+    func refreshDecks() async {
+        for c in all where c.state == .connected {
+            await c.refreshDecks()
         }
     }
 

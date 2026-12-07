@@ -34,17 +34,27 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
     #endif
     /// Set by StyrmanApp so callbacks can reach the machines.
     var machines: Machines? {
-        didSet { openPendingSession() }
+        didSet {
+            openPendingSession()
+            openPendingDeck()
+        }
     }
     /// A tapped notification's session (and machine, when known), held until the
     /// machines exist: when a tap launches the app, iOS often delivers it before the
     /// scene is active.
     private var pendingSession: (id: String, machine: String?)?
+    private var pendingDeck: (id: String, machine: String?)?
 
     private func openPendingSession() {
         guard let machines, let p = pendingSession else { return }
         pendingSession = nil
         machines.open(session: p.id, machine: p.machine)
+    }
+
+    private func openPendingDeck() {
+        guard let machines, let d = pendingDeck else { return }
+        pendingDeck = nil
+        machines.open(deck: d.id, machine: d.machine)
     }
 
     func application(_ application: UIApplication,
@@ -86,6 +96,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             UNNotificationCategory(identifier: "QUESTION", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Asks a question", options: []),
             UNNotificationCategory(identifier: "SHARED", actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "DECK", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Cards to review", options: []),
         ])
         return true
     }
@@ -206,6 +218,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
            info["request"] is String {
             await MainActor.run {
                 self.machines?.requestedInbox = true
+            }
+            return
+        }
+        if content.categoryIdentifier == "DECK" || info["deck"] is String,
+           let deckId = info["deck"] as? String, !deckId.isEmpty {
+            await MainActor.run {
+                self.pendingDeck = (deckId, machine?.isEmpty == false ? machine : nil)
+                self.openPendingDeck()
             }
             return
         }
