@@ -1027,7 +1027,15 @@ impl Daemon {
                     }],
                 )?;
             }
-            (None, Some(prev)) if !prev.answered && !prev.prompt.options.is_empty() => {
+            // Only Codex redraws its box (and an older wrapper misreads it meanwhile);
+            // other agents' menus close as soon as they leave the screen.
+            (None, Some(prev))
+                if !prev.answered
+                    && !prev.prompt.options.is_empty()
+                    && self.summary(&prev.session).ok().flatten().is_some_and(|s| {
+                        s.agent == styr_core::ids::AgentKind::Codex
+                    }) =>
+            {
                 if let Some(e) = self.terminals.lock().on_screen.get_mut(launch) {
                     if e.gone_since.is_none() {
                         e.gone_since = Some(std::time::Instant::now());
