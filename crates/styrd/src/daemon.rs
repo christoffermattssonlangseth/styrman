@@ -2655,6 +2655,10 @@ impl Daemon {
                     crate::peers::AskOutcome::NotPickedUp => Err(anyhow::anyhow!(
                         "the agent started for this never took the message; it may be stuck starting up (see its terminal tab)"
                     )),
+                    crate::peers::AskOutcome::Failed(e) => Err(anyhow::anyhow!(
+                        "the other agent stopped with an error instead of answering{}",
+                        e.map(|e| format!(": {e}")).unwrap_or_default()
+                    )),
                 })
             }
             Request::PressKeys { session, keys } => {

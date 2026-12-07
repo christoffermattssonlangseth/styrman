@@ -54,6 +54,10 @@ pub enum AskOutcome {
     TimedOut,
     /// A helper started for the question never took it.
     NotPickedUp,
+    /// The other agent's turn failed (a usage limit, a crash): no reply. Its
+    /// error, if it gave one. Never its previous reply, which some agents repeat
+    /// as the failed turn's "last message".
+    Failed(Option<String>),
 }
 
 pub fn agent_label(agent: AgentKind) -> &'static str {
@@ -324,6 +328,15 @@ impl Daemon {
                     f,
                     format!("{} never got the message (see its terminal)", who(target)),
                 ),
+                AskOutcome::Failed(e) => self.note(
+                    f,
+                    match e {
+                        Some(e) => {
+                            format!("{} stopped with an error: {}", who(target), short(e, 600))
+                        }
+                        None => format!("{} stopped with an error", who(target)),
+                    },
+                ),
                 AskOutcome::Sent => {}
             }
         }
@@ -494,6 +507,7 @@ async fn wait_for_reply(
     let pickup_by = pickup.map(|p| start + p).filter(|t| *t < deadline);
     let mut picked_up = false;
     let mut last_reply: Option<String> = None;
+    let mut last_error: Option<String> = None;
     loop {
         let until = match pickup_by {
             Some(t) if !picked_up => t,
@@ -520,6 +534,11 @@ async fn wait_for_reply(
                     _ => text,
                 });
             }
+            EventKind::Error { message, .. } if picked_up => last_error = Some(message),
+            EventKind::TurnEnded {
+                reason: styr_core::event::TurnEndReason::Failed,
+                ..
+            } if picked_up => return AskOutcome::Failed(last_error),
             EventKind::TurnEnded { last_message, .. } if picked_up => {
                 return AskOutcome::Reply(
                     last_message
@@ -595,6 +614,40 @@ mod tests {
         assert_eq!(out, AskOutcome::TimedOut);
     }
 
+    /// A turn that fails (agy at its usage limit) is an error, not a reply: agy
+    /// repeats its previous answer as the failed turn's last message, which the
+    /// asker took for a new answer.
+    #[tokio::test]
+    async fn a_failed_turn_is_not_a_reply() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<BusMsg>(8);
+        let id = SessionId::from("01M8SPT76KKHPS6XJNJJTTG8SZ");
+        let ev = |seq: u64, kind: serde_json::Value| {
+            BusMsg::Event(
+                serde_json::from_value(serde_json::json!({
+                    "session": id, "seq": seq, "at_ms": 0, "source": "hook", "kind": kind,
+                }))
+                .unwrap(),
+            )
+        };
+        tx.send(ev(
+            1,
+            serde_json::json!({"type": "user_message", "text": "hi", "origin": {"from": "terminal"}}),
+        ))
+        .unwrap();
+        tx.send(ev(2, serde_json::json!({"type": "error", "message": "HTTP 429: quota reached", "fatal": false}))).unwrap();
+        tx.send(ev(
+            3,
+            serde_json::json!({"type": "turn_ended", "turn": null, "reason": "failed",
+            "last_message": "my previous review"}),
+        ))
+        .unwrap();
+        let out = wait_for_reply(&mut rx, &id, "hi", Duration::from_secs(5), None).await;
+        assert_eq!(
+            out,
+            AskOutcome::Failed(Some("HTTP 429: quota reached".into()))
+        );
+    }
+
     #[test]
     fn a_started_helper_stays_its_askers() {
         let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
@@ -616,7 +669,10 @@ mod tests {
         // As after a restart, and a prompt of your own in the helper.
         d.peer_state.helpers.lock().unwrap().clear();
         d.ingest(
-            &SessionUpdate::for_native(styr_core::ids::NativeSessionRef::new(AgentKind::Codex, "helper")),
+            &SessionUpdate::for_native(styr_core::ids::NativeSessionRef::new(
+                AgentKind::Codex,
+                "helper",
+            )),
             EventSource::Daemon,
             vec![EventKind::UserMessage {
                 text: "mine".into(),
