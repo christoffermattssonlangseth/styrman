@@ -1663,9 +1663,11 @@ pub fn detect_codex_prompt(screen: &str) -> Option<TerminalPrompt> {
         let l = l.trim_start();
         l.starts_with("Press enter to") || (l.starts_with("enter ") && l.contains(" · esc"))
     })?;
-    // The options sit directly above the footer (blank lines aside).
+    // The options sit directly above the footer (blank lines aside, and the "↓"/"↑"
+    // Codex draws there when the list scrolls: unskipped, it hid the options, and
+    // the card swapped back and forth with "Waiting for you in the terminal").
     let mut end = footer;
-    while end > 0 && lines[end - 1].trim().is_empty() {
+    while end > 0 && lines[end - 1].trim().chars().all(|c| c == '↓' || c == '↑') {
         end -= 1;
     }
     // Options may wrap onto indented continuation lines in a narrow terminal.
@@ -3638,6 +3640,16 @@ mod tests {
         assert_eq!(moved.selected, 1, "the › marker follows the arrow keys");
         // The user's own prompt line (also starting with ›) isn't an option or a title.
         assert!(!p.title.contains("Run the shell command"));
+    }
+
+    #[test]
+    fn codex_approval_with_a_scroll_arrow_is_still_read() {
+        // A long command: the list scrolls and Codex draws "↓" above the footer.
+        let s = "  Would you like to run the following command?\n\n  Reason: Allow the commit?\n\n  $ git commit a.py b.py -m 'build'\n\n\n\u{203a} 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `git\n     commit a.py b.py -m 'build'` (p)\n\u{2193}\n  Press enter to confirm or esc to cancel\n";
+        let p = detect_codex_prompt(s).expect("menu");
+        assert_eq!(p.options.len(), 2, "{:?}", p.options);
+        assert!(p.options[0].starts_with("Yes, proceed"));
+        assert!(p.detail.contains("$ git commit"), "{}", p.detail);
     }
 
     #[test]

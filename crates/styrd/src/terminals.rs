@@ -888,8 +888,16 @@ impl Daemon {
     ) -> anyhow::Result<()> {
         let previous = self.terminals.lock().on_screen.get(launch).cloned();
         match (prompt, previous) {
+            // Same menu (maybe the highlight moved, or a long list scrolled so it
+            // shows fewer or more of its options): nothing new. A new card each time
+            // would swap under the user's finger.
             (Some(p), Some(prev))
-                if prev.prompt.options == p.options && prev.prompt.detail == p.detail =>
+                if prev.prompt.detail == p.detail
+                    && (prev.prompt.options == p.options
+                        || !p.options.is_empty()
+                            && !prev.prompt.options.is_empty()
+                            && (prev.prompt.options.starts_with(&p.options)
+                                || p.options.starts_with(&prev.prompt.options))) =>
             {
                 // Same menu (maybe the highlight moved): nothing new.
                 if let Some(e) = self.terminals.lock().on_screen.get_mut(launch) {
