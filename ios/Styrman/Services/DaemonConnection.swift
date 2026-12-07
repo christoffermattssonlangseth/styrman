@@ -71,6 +71,21 @@ final class DaemonConnection {
     private(set) var checkpoints: [String: [CheckpointInfo]] = [:]
     private(set) var checkpointsSupported = true
     private(set) var resumeSupported = false
+    /// You may open a terminal of your own on this machine (the owner; in team mode,
+    /// approvers too when the owner allows it).
+    private(set) var shellSupported = false
+    /// Your open terminals on this machine (oldest first).
+    private(set) var shells: [ShellInfo] = []
+    /// Terminals that exited or were closed: id → exit status (nil: none).
+    private(set) var closedShells: [String: Int?] = [:]
+    /// An `openShell` is on its way; its answer (or error) ends it.
+    private(set) var openingShell = false
+    /// The terminal the last `openShell` opened (the view that asked shows it).
+    private(set) var openedShell: ShellInfo?
+    /// Why the last `openShell` failed.
+    private(set) var shellError: String?
+    /// Who draws each terminal of your own (its open view).
+    @ObservationIgnored private var shellSinks: [String: (_ data: Data, _ full: Bool) -> Void] = [:]
     /// Latest revert preview per session.
     private(set) var revertPreview: [String: RevertPreviewInfo] = [:]
     /// Sessions currently reverting.
@@ -450,7 +465,15 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported):
+            self.shellSupported = shellSupported
+            if shellSupported {
+                send(.listShells)
+                // Terminals on screen get a whole frame again after a reconnect.
+                for id in shellSinks.keys { send(.attachShell(shell: id)) }
+            } else {
+                shells = []
+            }
             self.resumeSupported = resumeSupported
             remember(lan)
             self.usageSupported = usageSupported
@@ -602,6 +625,23 @@ final class DaemonConnection {
             revertPreview[sid] = nil
         case .screen(let sid, let text, let cols):
             screens[sid] = (text, cols)
+        case .shellOpened(let info):
+            if !shells.contains(where: { $0.id == info.id }) { shells.append(info) }
+            if openingShell {
+                openingShell = false
+                openedShell = info
+            }
+        case .shells(let list):
+            shells = list
+            // One open here that's gone there (styrd restarted): it closed.
+            for id in shellSinks.keys where !list.contains(where: { $0.id == id }) && closedShells[id] == nil {
+                closedShells[id] = .some(nil)
+            }
+        case .shellFrame(let id, let data, let full, _, _):
+            if let bytes = Data(base64Encoded: data) { shellSinks[id]?(bytes, full) }
+        case .shellClosed(let id, let code):
+            shells.removeAll { $0.id == id }
+            closedShells[id] = .some(code)
         case .terminalFrame(let sid, let data, let full, _, _):
             if !liveTerminals.contains(sid) { liveTerminals.insert(sid) }
             if let bytes = Data(base64Encoded: data) { terminalSinks[sid]?(bytes, full) }
@@ -614,6 +654,12 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            if openingShell {
+                // The answer to `openShell` (refused, or the folder is gone).
+                openingShell = false
+                shellError = message
+                break
+            }
             // A Mac whose Styrman predates ideas: keep them on the phone, no alert.
             if Self.ideaMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
                 ideasSupported = false
@@ -1007,6 +1053,53 @@ final class DaemonConnection {
     func reopenSession(_ session: String) {
         guard state == .connected else { lastError = "Not connected to your Mac."; return }
         send(.reopenSession(session: session))
+    }
+
+    // MARK: Terminals of your own
+
+    /// Open a terminal of your own: in `session`'s folder, else `cwd`, else home.
+    /// `openedShell` (or `shellError`) answers.
+    func openShell(session: String? = nil, cwd: String? = nil, cols: Int = 0, rows: Int = 0) {
+        openedShell = nil
+        shellError = nil
+        guard state == .connected else { shellError = "Not connected to \(host)."; return }
+        guard shellSupported else {
+            shellError = "Only the owner can open a terminal on \(host)."
+            return
+        }
+        openingShell = true
+        send(.openShell(session: session, cwd: cwd, cols: cols, rows: rows), failed: { [weak self] in
+            self?.openingShell = false
+            self?.shellError = "Couldn't reach \(self?.host ?? "the machine")."
+        })
+    }
+
+    /// Draw a terminal's frames (nil: stop). Attaching asks for a whole screen.
+    func setShellSink(_ id: String, _ sink: ((_ data: Data, _ full: Bool) -> Void)?) {
+        shellSinks[id] = sink
+        if sink != nil, state == .connected { send(.attachShell(shell: id)) }
+    }
+
+    func shellInput(_ id: String, _ bytes: Data) {
+        guard state == .connected, !bytes.isEmpty else { return }
+        send(.shellInput(shell: id, data: bytes.base64EncodedString()))
+    }
+
+    func shellResize(_ id: String, cols: Int, rows: Int) {
+        guard state == .connected, cols > 0, rows > 0 else { return }
+        send(.shellResize(shell: id, cols: cols, rows: rows))
+    }
+
+    /// Hang up the terminal's shell and what runs in it.
+    func closeShell(_ id: String) {
+        guard state == .connected else { return }
+        send(.closeShell(shell: id))
+    }
+
+    /// Done with what `openShell` answered (the view showing it took it).
+    func takeOpenedShell() {
+        openedShell = nil
+        shellError = nil
     }
 
     /// Draw a session's live terminal frames (nil: stop).
@@ -1519,6 +1612,12 @@ final class DaemonConnection {
         self.route = .tailscale
         self.sessionsLoaded = true
         self.isFixture = true
+    }
+
+    /// Snapshots: terminals of your own open on this machine (nil: may not open one).
+    func applyShellFixture(_ shells: [ShellInfo]?) {
+        shellSupported = shells != nil
+        self.shells = shells ?? []
     }
 
     func applyFixture(

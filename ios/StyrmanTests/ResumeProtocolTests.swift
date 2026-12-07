@@ -8,7 +8,7 @@ import Testing
         for enabled in [false, true] {
             let suffix = enabled ? #","resume_supported":true"# : ""
             let data = Data(template.replacingOccurrences(of: "CAPABILITY", with: suffix).utf8)
-            guard case .hello(_, _, _, _, _, _, _, let supported) = try JSONDecoder().decode(ServerMsg.self, from: data)
+            guard case .hello(_, _, _, _, _, _, _, let supported, _) = try JSONDecoder().decode(ServerMsg.self, from: data)
             else { Issue.record("Expected hello"); return }
             #expect(supported == enabled)
         }

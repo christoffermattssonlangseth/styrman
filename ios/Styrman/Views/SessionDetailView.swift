@@ -22,6 +22,8 @@ struct SessionDetailView: View {
     @State private var showAskPeers = false
     @State private var showChanges = false
     @State private var showResume = false
+    /// A terminal of your own in this session's folder ("Open terminal here").
+    @State private var showOwnTerminal = false
     @State private var showFiles = false
     @State private var showModel = false
     @State private var showUsage = false
@@ -544,6 +546,13 @@ struct SessionDetailView: View {
                     do { try await Task.sleep(for: .seconds(120)) } catch { return }
                 }
             }
+            .sheet(isPresented: $showOwnTerminal) {
+                NavigationStack {
+                    TerminalScreen(place: .session(id: sessionId, folder: summary?.cwd))
+                }
+                .environment(connection)
+                .macSheet(width: 860, height: 600)
+            }
             .sheet(isPresented: $showResume) {
                 ResumeSheet(session: sessionId, agent: agent, canStop: summary?.canEnd == true)
                     .macSheet(width: 560, height: 580)
@@ -764,6 +773,11 @@ struct SessionDetailView: View {
                     }
                     #endif
                     Button { showFiles = true } label: { Label("Files", systemImage: "doc.on.doc") }
+                    if connection.shellSupported, summary.cwd != nil {
+                        Button { showOwnTerminal = true } label: {
+                            Label("Open terminal here", systemImage: "apple.terminal")
+                        }
+                    }
                     #if !targetEnvironment(macCatalyst)
                     let others = AskAnother.agents(for: summary)
                     // Agents in other repos are listed in a sheet, not here: reading every

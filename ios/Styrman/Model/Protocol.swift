@@ -406,7 +406,7 @@ struct Lossy<T: Decodable>: Decodable {
 // MARK: - Server → phone
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false)
     case sessions([SessionSummary])
     case usage([UsageProvider])
     case sessionUpdated(SessionSummary)
@@ -427,6 +427,14 @@ enum ServerMsg: Decodable, Sendable {
     /// The live terminal: ANSI bytes (base64) to feed a terminal emulator; `full`
     /// redraws the whole screen, else it changes the last one.
     case terminalFrame(session: String, data: String, full: Bool, cols: Int, rows: Int)
+    /// A terminal of your own opened (`ClientMsg.openShell`).
+    case shellOpened(ShellInfo)
+    /// Your open terminals on this machine.
+    case shells([ShellInfo])
+    /// Your terminal's screen: ANSI (base64), whole (`full`) or what changed.
+    case shellFrame(shell: String, data: String, full: Bool, cols: Int, rows: Int)
+    /// It exited or was closed (`code`: its exit status, if any).
+    case shellClosed(shell: String, code: Int?)
     /// The session folder's uncommitted changes (a unified diff).
     case changes(session: String, branch: String?, diff: String, truncated: Bool, ahead: Int?)
     /// What a session's agent can be switched to.
@@ -453,7 +461,8 @@ enum ServerMsg: Decodable, Sendable {
 
     private enum K: String, CodingKey {
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
-        case resumeSupported = "resume_supported"
+        case resumeSupported = "resume_supported", shellSupported = "shell_supported"
+        case shell, shells, code
         case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs
@@ -476,7 +485,8 @@ enum ServerMsg: Decodable, Sendable {
                 usageSupported: try c.decodeIfPresent(Bool.self, forKey: .usageSupported) ?? false,
                 lan: LanRoute(urls: (try? c.decodeIfPresent([String].self, forKey: .lanURLs)) ?? [],
                               cert: try? c.decodeIfPresent(String.self, forKey: .lanCert)),
-                resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false)
+                resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false,
+                shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false)
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers))
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
         case "session_updated": self = .sessionUpdated(try c.decode(SessionSummary.self, forKey: .session))
@@ -512,6 +522,15 @@ enum ServerMsg: Decodable, Sendable {
                                                       full: try c.decode(Bool.self, forKey: .full),
                                                       cols: try c.decode(Int.self, forKey: .cols),
                                                       rows: try c.decode(Int.self, forKey: .rows))
+        case "shell_opened": self = .shellOpened(try c.decode(ShellInfo.self, forKey: .shell))
+        case "shells": self = .shells(try c.decode([ShellInfo].self, forKey: .shells))
+        case "shell_frame": self = .shellFrame(shell: try c.decode(String.self, forKey: .shell),
+                                               data: try c.decode(String.self, forKey: .data),
+                                               full: try c.decode(Bool.self, forKey: .full),
+                                               cols: try c.decode(Int.self, forKey: .cols),
+                                               rows: try c.decode(Int.self, forKey: .rows))
+        case "shell_closed": self = .shellClosed(shell: try c.decode(String.self, forKey: .shell),
+                                                 code: try c.decodeIfPresent(Int.self, forKey: .code))
         case "screen": self = .screen(session: try c.decode(String.self, forKey: .session),
                                       text: try c.decode(String.self, forKey: .text),
                                       cols: try c.decode(Int.self, forKey: .cols))
@@ -595,6 +614,15 @@ enum ClientMsg: Encodable, Sendable {
     case terminalInput(session: String, data: String)
     /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
     case terminalResize(session: String, cols: Int, rows: Int)
+    /// Open a terminal of your own: in a session's folder, else `cwd` ("~" or nil: home).
+    case openShell(session: String?, cwd: String?, cols: Int, rows: Int)
+    case listShells
+    /// Show a terminal again (after a reconnect): a whole frame follows.
+    case attachShell(shell: String)
+    /// Typed in your terminal: raw bytes (base64).
+    case shellInput(shell: String, data: String)
+    case shellResize(shell: String, cols: Int, rows: Int)
+    case closeShell(shell: String)
     case getCheckpoints(session: String)
     case previewRevert(session: String, seq: UInt64)
     case revertTurn(session: String, seq: UInt64)
@@ -602,7 +630,7 @@ enum ClientMsg: Encodable, Sendable {
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
-        case data, cols, rows, compare, goal, seq
+        case data, cols, rows, compare, goal, seq, shell
     }
 
     func encode(to encoder: Encoder) throws {
@@ -647,6 +675,23 @@ enum ClientMsg: Encodable, Sendable {
         case .terminalResize(let s, let cols, let rows):
             try c.encode("terminal_resize", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(cols, forKey: .cols); try c.encode(rows, forKey: .rows)
+        case .openShell(let session, let cwd, let cols, let rows):
+            try c.encode("open_shell", forKey: .type)
+            try c.encodeIfPresent(session, forKey: .session)
+            try c.encodeIfPresent(cwd, forKey: .cwd)
+            try c.encode(cols, forKey: .cols); try c.encode(rows, forKey: .rows)
+        case .listShells:
+            try c.encode("list_shells", forKey: .type)
+        case .attachShell(let shell):
+            try c.encode("attach_shell", forKey: .type); try c.encode(shell, forKey: .shell)
+        case .shellInput(let shell, let data):
+            try c.encode("shell_input", forKey: .type); try c.encode(shell, forKey: .shell)
+            try c.encode(data, forKey: .data)
+        case .shellResize(let shell, let cols, let rows):
+            try c.encode("shell_resize", forKey: .type); try c.encode(shell, forKey: .shell)
+            try c.encode(cols, forKey: .cols); try c.encode(rows, forKey: .rows)
+        case .closeShell(let shell):
+            try c.encode("close_shell", forKey: .type); try c.encode(shell, forKey: .shell)
         case .interrupt(let s):
             try c.encode("command", forKey: .type); try c.encode(s, forKey: .session)
             var cmd = c.nestedContainer(keyedBy: K.self, forKey: .command)
@@ -1191,5 +1236,19 @@ struct WorkStatus: Decodable, Equatable, Sendable {
         if h > 0 { return "\(h)h \(m)m \(sec)s" }
         if m > 0 { return "\(m)m \(sec)s" }
         return "\(sec)s"
+    }
+}
+
+/// A terminal of your own on a machine (not an agent session; see `TerminalScreen`).
+struct ShellInfo: Decodable, Hashable, Identifiable, Sendable {
+    let id: String
+    /// The folder it started in.
+    let cwd: String
+    /// The shell (`zsh`, `bash`).
+    let name: String
+    let openedMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, cwd, name, openedMs = "opened_ms"
     }
 }

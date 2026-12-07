@@ -41,6 +41,7 @@ struct SessionListView: View {
     }
     @State private var activeDeck: ActiveDeck?
     @State private var showNights = false
+    @State private var showTerminals = false
     @State private var showFleet = false
     #if targetEnvironment(macCatalyst)
     @State private var sidebarNavigation = SidebarNavigation()
@@ -219,6 +220,9 @@ struct SessionListView: View {
                 .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
                 .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
                 .sheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
+                .sheet(isPresented: $showTerminals) {
+                    TerminalsSheet().environment(machines).macSheet(width: 860, height: 600)
+                }
                 .sheet(isPresented: $showFleet) {
                     FleetView(onOpenSession: { id in showFleet = false; show(id) })
                         .macSheet(width: 860, height: 660)
@@ -312,6 +316,7 @@ struct SessionListView: View {
                     MacSidebarPlace(title: "Pipeline", symbol: "checklist") { showPipeline = true }
                     MacSidebarPlace(title: "Results", symbol: "photo.on.rectangle.angled") { showResults = true }
                     MacSidebarPlace(title: "Night runs", symbol: "moon.stars") { showNights = true }
+                    MacSidebarPlace(title: "Terminal", symbol: "apple.terminal") { showTerminals = true }
                     MacSidebarPlace(title: "Fleet", symbol: "point.3.connected.trianglepath.dotted") { showFleet = true }
                 }
                 .plainRow(top: 4, bottom: 6)
@@ -431,6 +436,7 @@ struct SessionListView: View {
                 Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
                 Button { showResults = true } label: { Label("Results", systemImage: "photo.on.rectangle.angled") }
                 Button { showNights = true } label: { Label("Night runs", systemImage: "moon.stars") }
+                Button { showTerminals = true } label: { Label("Terminal", systemImage: "apple.terminal") }
                 if UIDevice.current.userInterfaceIdiom == .pad {
                     Button { showFleet = true } label: { Label("Fleet", systemImage: "point.3.connected.trianglepath.dotted") }
                 }
