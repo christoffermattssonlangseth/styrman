@@ -429,8 +429,8 @@ struct FleetView: View {
                     .styrmanCard()
             } else {
                 let columns = dynamicTypeSize.isAccessibilitySize
-                    ? [GridItem(.flexible())]
-                    : [GridItem(.adaptive(minimum: 320), spacing: Theme.Spacing.md)]
+                    ? [GridItem(.flexible(), alignment: .top)]
+                    : [GridItem(.adaptive(minimum: 320), spacing: Theme.Spacing.md, alignment: .top)]
 
                 LazyVGrid(columns: columns, alignment: .leading, spacing: Theme.Spacing.md) {
                     ForEach(machine.families) { family in
