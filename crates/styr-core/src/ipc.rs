@@ -588,6 +588,10 @@ pub struct SessionSummary {
     /// that session's helper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_of: Option<SessionId>,
+    /// An agent in another folder that sent this session its latest prompt (`styr
+    /// ask` by id): it answers that agent but stays where it is, not filed under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<SessionId>,
     /// The name the user gave it (`Command::Rename`), shown in place of its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
