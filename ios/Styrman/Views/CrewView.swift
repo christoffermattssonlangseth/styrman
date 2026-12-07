@@ -179,9 +179,10 @@ struct CrewStripView: View {
     }
 
     private func stripContent(phase: Double) -> some View {
-        let edgeWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 26 : 36
+        let edgeWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 18 : 22
 
-        return ScrollView(.horizontal, showsIndicators: false) {
+        // A fixed row (not a scroller), so long names shorten and every agent stays in view.
+        return Group {
             HStack(spacing: 0) {
                 // Cross-project "Asked by" peer hanging off a dashed line on the left.
                 if let askedBy = graph.askedBy {
@@ -195,7 +196,6 @@ struct CrewStripView: View {
                         reduceMotion: reduceMotion
                     )
                     .frame(width: edgeWidth)
-                    .offset(y: -8)
                 }
 
                 // Helpers on the left of the centred lead.
@@ -210,7 +210,6 @@ struct CrewStripView: View {
                         reduceMotion: reduceMotion
                     )
                     .frame(width: edgeWidth)
-                    .offset(y: -8)
                 }
 
                 // Lead avatar in the middle.
@@ -227,12 +226,11 @@ struct CrewStripView: View {
                         reduceMotion: reduceMotion
                     )
                     .frame(width: edgeWidth)
-                    .offset(y: -8)
                     nodeButton(helper, subtitle: helper.shortLabel, phase: phase)
                 }
             }
             .padding(.horizontal, Theme.Spacing.lg)
-            .frame(minWidth: 320, minHeight: dynamicTypeSize.isAccessibilitySize ? 74 : 64)
+            .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 44 : 34)
             .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: Theme.readingWidth + 2 * Theme.Spacing.md)
@@ -241,13 +239,17 @@ struct CrewStripView: View {
 
     @ViewBuilder
     private func nodeButton(_ member: CrewMember, subtitle: String, isLead: Bool = false, phase: Double) -> some View {
-        let content = VStack(spacing: 2) {
+        // One slim row: a small icon with its name beside it.
+        let content = HStack(spacing: 5) {
             CrewNodeAvatar(
                 member: member,
-                size: isLead ? 32 : 28,
+                size: isLead ? 20 : 18,
                 phase: phase,
                 reduceMotion: reduceMotion
             )
+            // At the largest text sizes only the lead keeps its name; the others are icons
+            // (their names are in the accessibility label).
+            if isLead || !dynamicTypeSize.isAccessibilitySize {
             Text(subtitle)
                 .font(.caption2.weight(member.isCurrent || isLead ? .semibold : .regular))
                 .foregroundStyle(
@@ -256,9 +258,12 @@ struct CrewStripView: View {
                     : member.isCurrent ? Theme.textPrimary : Theme.textSecondary
                 )
                 .lineLimit(1)
-                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? 110 : 76)
+                .truncationMode(.tail)
+                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? 110 : (isLead ? 84 : 62), alignment: .leading)
+            }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
+        .layoutPriority(isLead || member.isWaitingForUser ? 1 : 0)
         .contentShape(Rectangle())
 
         if member.isCurrent {
