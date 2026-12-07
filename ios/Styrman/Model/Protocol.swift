@@ -87,6 +87,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var effort: String? = nil
     /// The session that started this one to ask it something: this is its helper.
     var helperOf: String? = nil
+    /// An agent in another project that asked this session something: shown, not nested under.
+    var askedBy: String? = nil
     /// The name you gave it (Rename), shown in place of its title.
     var name: String? = nil
     /// Marked to take queued tasks from the pipeline when free.
@@ -100,6 +102,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
         case activity, mode, outdated, effort, behind
         case helperOf = "helper_of"
+        case askedBy = "asked_by"
         case name, worker
         case spokeMs = "spoke_ms"
     }
@@ -126,6 +129,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         behind = (try? c.decodeIfPresent(Bool.self, forKey: .behind)) ?? false
         effort = (try? c.decodeIfPresent(String.self, forKey: .effort)) ?? nil
         helperOf = (try? c.decodeIfPresent(String.self, forKey: .helperOf)) ?? nil
+        askedBy = (try? c.decodeIfPresent(String.self, forKey: .askedBy)) ?? nil
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         worker = (try? c.decodeIfPresent(Bool.self, forKey: .worker)) ?? false
         spokeMs = (try? c.decodeIfPresent(Int64.self, forKey: .spokeMs)) ?? nil

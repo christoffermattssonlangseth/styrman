@@ -3214,6 +3214,9 @@ struct HelperLinks: View {
 
     var body: some View {
         let asker = summary.helperOf.flatMap { connection.session($0) }
+        // An agent from another project that asked this one something: a link, but
+        // this session stays where it is in the list.
+        let askedBy = summary.askedBy.flatMap { connection.session($0) }
         let helpers = connection.sessions.filter { $0.helperOf == summary.id }
         let asking = helpers.filter { $0.status == .needsApproval }.max { $0.updatedMs < $1.updatedMs }
         let permission = asking.flatMap { h -> PermissionItem? in
@@ -3233,11 +3236,14 @@ struct HelperLinks: View {
             .padding(.horizontal, 12).padding(.top, 6)
             .frame(maxWidth: .infinity)
         }
-        if asker != nil || !helpers.isEmpty {
+        if asker != nil || askedBy != nil || !helpers.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     if let asker {
                         chip(asker, "Helping \(asker.agent.displayName) · \(asker.repoName)", "arrow.turn.up.left")
+                    }
+                    if let askedBy {
+                        chip(askedBy, "Asked by \(askedBy.agent.displayName) · \(askedBy.repoName)", "bubble.left")
                     }
                     ForEach(helpers) { h in
                         chip(h, "\(h.agent.displayName) is helping", "arrow.turn.down.right")
