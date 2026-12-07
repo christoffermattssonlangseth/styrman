@@ -105,6 +105,32 @@ A persisted state machine per run, so it survives restarts, crashes and usage li
 - Morning notebook: leads ranked by evidence (with the optional evaluation's numbers marked
   "exploratory"), dead ends with reasons, and a "Confirm tonight" per lead.
 
+## Ideas as the night's work
+
+An explore night can take its directions from the folder's ideas (the 💡 list):
+
+- Pick ideas when planning (`ideas: [3, 7]` in the plan, or "pick small and medium ones"). Each idea
+  is one direction, done by the agent the idea names ("(Codex, M)"), in its own worktree.
+- Morning notebook: one entry per idea: what was built (its branch), tests passing or not,
+  figures and screenshots as result packages, open questions; "Review", "Merge as a change" or
+  "Discard". The idea gets a link to the attempt ("tried 7 Dec, branch ready"); it is marked done
+  only when merged.
+- Competing ideas can go to "Confirm tonight" to be measured.
+
+## Approvals at night
+
+Nobody is awake to press Allow, so the plan says what agents may do unattended:
+
+```yaml
+unattended:
+  allow: [inside_worktree, "cargo test", "cargo build", "xcodebuild", "python eval/"]
+  also: workspace_rules        # the workspace's Always allow rules
+  otherwise: deny_and_log      # never wait; the notebook lists what was refused
+```
+
+Writes outside the agent's own worktree are always refused. Nothing a night does touches the
+user's checkout or any branch but its own.
+
 ## Interfaces
 
 - CLI: `styr night new [--explore|--confirm] <name>` (writes a plan template),
