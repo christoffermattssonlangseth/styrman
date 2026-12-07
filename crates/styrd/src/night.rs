@@ -659,7 +659,7 @@ impl Daemon {
         if let Some(base) = base.filter(|_| !holdout.is_empty()) {
             let scratch = self
                 .nights_dir()?
-                .join(format!("check-{}", &check.id))
+                .join(format!("check-{}", check.id))
                 .join(format!("{}", now_ms()));
             let checkout = scratch.join("checkout");
             std::fs::create_dir_all(&scratch)?;
@@ -1273,7 +1273,7 @@ impl Daemon {
         let report = report_markdown(&n, &plan, &a, &runs, &headline, self.nights_dir()?.join(id));
         let chart_png = chart::render(
             &n.title,
-            &format!("{} vs baseline", primary.name),
+            &format!("change in {} vs baseline", primary.name),
             n.variants
                 .iter()
                 .skip(1)
@@ -1472,11 +1472,24 @@ fn chart_rows(n: &NightRow, primary: &stats::MetricDef) -> Vec<chart::Row> {
             };
             let note = match (&v.v.disqualified, &v.v.primary) {
                 (Some(why), _) => format!("disqualified: {why}"),
-                (None, Some(p)) => format!(
-                    "{}  {}",
-                    v.v.verdict.map_or("", |v| v.as_str()).replace('_', " "),
-                    change_words(&primary.name, primary.lower_better, p.delta, rel)
-                ),
+                (None, Some(p)) => {
+                    let failed: Vec<&str> =
+                        v.v.guardrails
+                            .iter()
+                            .filter(|g| !g.ok)
+                            .map(|g| g.metric.as_str())
+                            .collect();
+                    let guard = if failed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} not within margin", failed.join(", "))
+                    };
+                    format!(
+                        "{}: {}{guard}",
+                        v.v.verdict.map_or("", |v| v.as_str()).replace('_', " "),
+                        change_words(&primary.name, primary.lower_better, p.delta, rel)
+                    )
+                }
                 (None, None) => "no results".into(),
             };
             chart::Row {

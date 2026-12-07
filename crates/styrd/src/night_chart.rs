@@ -18,6 +18,8 @@ pub struct Row {
 }
 
 const W: usize = 900;
+/// The plot's width; the canvas grows to fit the notes on the right.
+const PLOT_W: usize = W - LEFT - RIGHT;
 const ROW_H: usize = 56;
 const TOP: usize = 70;
 const LEFT: usize = 150;
@@ -95,10 +97,18 @@ pub fn text_width(s: &str, scale: usize) -> usize {
 /// Draw the chart and encode it as PNG.
 pub fn render(title: &str, axis: &str, relative: bool, rows: &[Row]) -> Result<Vec<u8>> {
     let h = TOP + rows.len().max(1) * ROW_H + 50;
-    let mut c = Canvas::new(W, h);
+    let notes = rows
+        .iter()
+        .map(|r| text_width(&r.note, 2))
+        .max()
+        .unwrap_or(0);
+    let w = (LEFT + PLOT_W + 16 + notes + 20)
+        .max(W)
+        .max(text_width(title, 3) + 40);
+    let mut c = Canvas::new(w, h);
     c.text(20, 18, title, 3, INK);
     let plot_l = LEFT;
-    let plot_r = W - RIGHT;
+    let plot_r = LEFT + PLOT_W;
 
     // Scale: symmetric around 0, covering every interval.
     let mut extent = rows
