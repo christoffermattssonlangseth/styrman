@@ -7,6 +7,7 @@ mod codex_hooks;
 pub(crate) mod hook;
 pub(crate) mod launch;
 mod net;
+mod night;
 mod pty;
 mod restart;
 mod results;
@@ -78,6 +79,11 @@ enum Cmd {
     Ideas {
         #[command(subcommand)]
         action: Option<IdeasCmd>,
+    },
+    /// Overnight experiments: plan, check, start, and read the morning's verdict.
+    Night {
+        #[command(subcommand)]
+        action: night::NightCmd,
     },
     /// Files agents showed, kept with what made them: list this repo's, show one, approve a version.
     Results {
@@ -779,6 +785,7 @@ fn main() -> Result<()> {
                 })?;
             }
         },
+        Cmd::Night { action } => night::run(action)?,
         Cmd::Results {
             action,
             all,
