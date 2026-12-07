@@ -120,9 +120,16 @@ struct InboxView: View {
     @Environment(Machines.self) private var machines
     let open: (String) -> Void
     var openDeck: ((DeckSummary, DaemonConnection) -> Void)? = nil
+    var initialClaimFilter: InboxClaimFilter = .all
 
     @State private var cleared = InboxCleared.load()
     @State private var presentedDeck: (deck: DeckSummary, connection: DaemonConnection)?
+    @State private var claimFilter: InboxClaimFilter = .all
+    @State private var activeClaimTarget: ClaimTarget?
+
+    private var anyTeamMode: Bool {
+        machines.all.contains { $0.state == .connected && $0.teamModeSupported }
+    }
 
     private var connectedSessions: [SessionSummary] {
         machines.all
@@ -142,11 +149,19 @@ struct InboxView: View {
     }
 
     private var items: [SessionSummary] {
-        InboxFilter.visible(
+        let base = InboxFilter.visible(
             connectedSessions,
             openPermissions: openPermissionIds,
             cleared: cleared
         )
+        guard anyTeamMode else { return base }
+        return base.filter { s in
+            let conn = machines.connection(for: s.id)
+            return claimFilter.matches(
+                claim: conn.claim(for: .session, itemId: s.id),
+                myPersonId: conn.currentTeamPerson?.id
+            )
+        }
     }
 
     private var digestEntries: [(item: DigestItem, session: SessionSummary?)] {
@@ -159,13 +174,24 @@ struct InboxView: View {
             .flatMap { c in
                 c.adminRequests
                     .filter { $0.status == .pending }
+                    .filter { req in
+                        !anyTeamMode || claimFilter.matches(
+                            claim: c.claim(for: .adminRequest, itemId: req.id),
+                            myPersonId: c.currentTeamPerson?.id
+                        )
+                    }
                     .map { (request: $0, connection: c) }
             }
             .sorted { $0.request.createdMs > $1.request.createdMs }
     }
 
     private var openDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
-        machines.openDecks
+        machines.openDecks.filter { entry in
+            !anyTeamMode || claimFilter.matches(
+                claim: entry.connection.claim(for: .deck, itemId: entry.deck.id),
+                myPersonId: entry.connection.currentTeamPerson?.id
+            )
+        }
     }
 
     private var doneDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
@@ -174,21 +200,58 @@ struct InboxView: View {
 
     var body: some View {
         Group {
-            if items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVStack(spacing: Theme.Spacing.md) {
+                        if anyTeamMode {
+                            Picker("Filter", selection: $claimFilter) {
+                                ForEach(InboxClaimFilter.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        if items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                            && doneDeckEntries.isEmpty {
+                            ContentUnavailableView(
+                                claimFilter == .mine ? "Nothing claimed by you"
+                                    : claimFilter == .unclaimed ? "Everything is claimed"
+                                    : "All caught up",
+                                systemImage: "tray",
+                                description: Text("Switch filter to see other team items.")
+                            )
+                            .padding(.top, 48)
+                        }
                         ForEach(openDeckEntries, id: \.deck.id) { entry in
-                            DeckSummaryRow(
-                                deck: entry.deck,
-                                machine: machines.several ? entry.connection.host : nil
-                            ) {
-                                if let openDeck {
-                                    openDeck(entry.deck, entry.connection)
-                                } else {
-                                    presentedDeck = entry
+                            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                                DeckSummaryRow(
+                                    deck: entry.deck,
+                                    machine: machines.several ? entry.connection.host : nil
+                                ) {
+                                    if let openDeck {
+                                        openDeck(entry.deck, entry.connection)
+                                    } else {
+                                        presentedDeck = entry
+                                    }
+                                }
+                                if entry.connection.teamModeSupported {
+                                    ClaimRowBar(
+                                        kind: .deck,
+                                        itemId: entry.deck.id,
+                                        itemTitle: entry.deck.title
+                                    ) {
+                                        activeClaimTarget = ClaimTarget(
+                                            kind: .deck,
+                                            itemId: entry.deck.id,
+                                            title: entry.deck.title,
+                                            connection: entry.connection
+                                        )
+                                    }
+                                    .environment(entry.connection)
+                                    .padding(.horizontal, 4)
                                 }
                             }
                         }
@@ -209,11 +272,19 @@ struct InboxView: View {
                         ForEach(pendingAdminEntries, id: \.request.id) { entry in
                             AdminApprovalCard(
                                 request: entry.request,
-                                machine: machines.several ? entry.connection.host : nil
+                                machine: machines.several ? entry.connection.host : nil,
+                                openClaim: {
+                                    activeClaimTarget = ClaimTarget(
+                                        kind: .adminRequest,
+                                        itemId: entry.request.id,
+                                        title: entry.request.change.summary,
+                                        connection: entry.connection
+                                    )
+                                }
                             )
                             .environment(entry.connection)
                         }
-                        if !digestEntries.isEmpty {
+                        if !digestEntries.isEmpty && claimFilter == .all {
                             digestSection
                         }
                         ForEach(items) { session in
@@ -227,6 +298,14 @@ struct InboxView: View {
                                     withAnimation(Theme.Motion.snappy) {
                                         cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs)
                                     }
+                                },
+                                openClaim: {
+                                    activeClaimTarget = ClaimTarget(
+                                        kind: .session,
+                                        itemId: session.id,
+                                        title: InboxLabel.primary(session),
+                                        connection: connection
+                                    )
                                 }
                             )
                             .environment(connection)
@@ -241,12 +320,20 @@ struct InboxView: View {
         }
         .background(Theme.canvas)
         .navigationTitle("Inbox")
-        .onAppear { cleared = InboxCleared.load() }
+        .onAppear {
+            cleared = InboxCleared.load()
+            claimFilter = initialClaimFilter
+        }
         .task {
             for c in machines.all where c.state == .connected && c.teamModeSupported {
                 await c.refreshTeamState()
             }
             await machines.refreshDecks()
+        }
+        .sheet(item: $activeClaimTarget) { target in
+            ClaimDetailSheet(kind: target.kind, itemId: target.itemId, itemTitle: target.title)
+                .environment(target.connection)
+                .macSheet(width: 500, height: 560)
         }
         .sheet(isPresented: Binding(
             get: { presentedDeck != nil },
@@ -312,6 +399,7 @@ private struct InboxCard: View {
     let machine: String?
     let open: () -> Void
     let markDone: () -> Void
+    let openClaim: () -> Void
 
     @State private var reply = ""
     @State private var expanded = false
@@ -388,6 +476,16 @@ private struct InboxCard: View {
                     .font(.footnote)
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if connection.teamModeSupported {
+                Divider().overlay(Theme.hairline)
+                ClaimRowBar(
+                    kind: .session,
+                    itemId: session.id,
+                    itemTitle: InboxLabel.primary(session),
+                    onOpenDetail: openClaim
+                )
             }
         }
         .padding(Theme.Spacing.lg)
@@ -542,6 +640,7 @@ private struct AdminApprovalCard: View {
     @Environment(DaemonConnection.self) private var connection
     let request: AdminRequest
     let machine: String?
+    let openClaim: () -> Void
     @State private var busy = false
     @State private var error: String?
 
@@ -615,6 +714,16 @@ private struct AdminApprovalCard: View {
                 }
                 .buttonStyle(StyrmanDestructiveButtonStyle(fullWidth: true))
                 .disabled(busy)
+            }
+
+            if connection.teamModeSupported {
+                Divider().overlay(Theme.hairline)
+                ClaimRowBar(
+                    kind: .adminRequest,
+                    itemId: request.id,
+                    itemTitle: request.change.summary,
+                    onOpenDetail: openClaim
+                )
             }
         }
         .padding(Theme.Spacing.lg)

@@ -125,6 +125,8 @@ final class DaemonConnection {
     private(set) var teamPeople: [TeamPerson] = []
     private(set) var teamWorkspaces: [TeamWorkspace] = []
     private(set) var adminRequests: [AdminRequest] = []
+    /// Active team Inbox claims on this machine.
+    var claims: [InboxClaim] = []
     /// The first message of a session being started, shown as pending once it opens.
     @ObservationIgnored private var startPrompt: String?
     /// APNs device token (hex), sent to the daemon on every connection.
@@ -1368,6 +1370,7 @@ final class DaemonConnection {
                 teamPeople = []
                 teamWorkspaces = []
                 adminRequests = []
+                claims = []
                 return
             }
             if err.status == 403 {
@@ -1396,6 +1399,10 @@ final class DaemonConnection {
             }
         } catch {
             // Transient network error: keep previous state.
+        }
+
+        if teamModeSupported {
+            await refreshClaims()
         }
     }
 
@@ -1540,7 +1547,8 @@ final class DaemonConnection {
         teamPeople: [TeamPerson] = [],
         teamWorkspaces: [TeamWorkspace] = [],
         adminRequests: [AdminRequest] = [],
-        decks: [DeckSummary] = []
+        decks: [DeckSummary] = [],
+        claims: [InboxClaim] = []
     ) {
         self.state = state
         self.sessionsLoaded = sessionsLoaded
@@ -1563,6 +1571,7 @@ final class DaemonConnection {
         self.teamWorkspaces = teamWorkspaces
         self.adminRequests = adminRequests
         self.decks = decks
+        self.claims = claims
         for (id, events) in timelines {
             let tl = SessionTimeline(sessionId: id)
             tl.apply(events)

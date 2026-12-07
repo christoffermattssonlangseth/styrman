@@ -25,6 +25,7 @@ struct SessionDetailView: View {
     @State private var showFiles = false
     @State private var showModel = false
     @State private var showUsage = false
+    @State private var showClaimSheet = false
     @State private var composerPrefill: String?
     @State private var renaming: SessionSummary?
     /// A file a reply names, fetched from the Mac, open in Quick Look.
@@ -882,6 +883,29 @@ struct SessionDetailView: View {
                 HelperLinks(summary: summary)
                 if let brief = connection.briefs[briefLead] {
                     GoalStrip(brief: brief) { showBrief = true }
+                }
+                if connection.teamModeSupported && (connection.claim(for: .session, itemId: sessionId) != nil || summary.status.needsUser) {
+                    ClaimRowBar(
+                        kind: .session,
+                        itemId: sessionId,
+                        itemTitle: summary.name ?? summary.repoName
+                    ) {
+                        showClaimSheet = true
+                    }
+                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: Theme.readingWidth + 2 * Theme.Spacing.md)
+                    .frame(maxWidth: .infinity)
+                    .background(Theme.canvas)
+                    .sheet(isPresented: $showClaimSheet) {
+                        ClaimDetailSheet(
+                            kind: .session,
+                            itemId: sessionId,
+                            itemTitle: summary.name ?? summary.repoName
+                        )
+                        .environment(connection)
+                        .macSheet(width: 500, height: 560)
+                    }
                 }
                 if let p = permission {
                     Group {

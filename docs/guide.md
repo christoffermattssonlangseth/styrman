@@ -287,6 +287,18 @@ In team mode, each workspace can define approval-level rules matched against an 
 
 Most specific rule wins (longest command prefix; specific tool kind beats `any`); at equal specificity, `deny` beats `approver` beats `member` beats `auto_allow`. Manage rules from the Mac CLI with `styr rules workspace <ws> list|allow|member|approver|deny <prefix-or-kind>|remove <id>`, or from the app via **Settings → Rules → Approval rules** and **"Always allow in <workspace>…"** on approval cards (submitted as owner-approved admin requests).
 
+#### Claim and hand off
+
+In team mode, teammates can claim an Inbox item (a session waiting for approval or an answer, an open card deck, or a pending admin request) so two people don't investigate the same question at once. Claims carry a short teammate-only notes thread (never sent to the agent) and can be handed off to another teammate.
+
+- `GET /v1/claims` returns `{"claims":[…]}` with each active claim (`item_kind`: `session` | `deck` | `admin_request`, `item_id`, `claimed_by`, `claimed_by_name`, `claimed_ms`, optional `handed_by`/`handed_by_name`, and `notes`).
+- `POST /v1/claims` `{"item_kind":"session","item_id":"…"}` claims an unclaimed item (`409` if already claimed by someone else).
+- `POST /v1/claims/unclaim` `{"item_kind":"…","item_id":"…"}` releases your own claim (approvers and owners may unclaim anyone's).
+- `POST /v1/claims/notes` `{"item_kind":"…","item_id":"…","text":"…"}` appends a teammate note.
+- `POST /v1/claims/handoff` `{"item_kind":"…","item_id":"…","to_person_id":"…","note":"…"}` hands off your claim to another member (approvers and owners may reassign any claim) and sends a privacy-preserving `HANDOFF` push to that teammate's devices with only `"<name> handed you an item"`.
+
+Viewers can read claims but cannot claim, unclaim, add notes, or hand off. Claims clear automatically when the underlying item is resolved (approval answered, user reply sent, session ended, or admin request decided). In personal mode, claim controls and filters are hidden.
+
 ## Usage monitoring
 
 Open **Usage** from the mobile session list to see the available quota windows, reset times, and activity estimates. Run a KarvMac build with local quota export on the same Mac as `styrd`, then sync Karv once. Styrman reads the export and sends the quota figures over its paired connection. Provider credentials stay with Karv.
