@@ -7,9 +7,18 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const CANDIDATES: [&str; 4] = [
+/// Where the Tailscale CLI may be: the Mac app's binary and Homebrew's on macOS;
+/// the distribution package's on Linux (and `tailscale` on PATH everywhere).
+#[cfg(target_os = "macos")]
+pub const CANDIDATES: &[&str] = &[
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+    "tailscale",
+];
+#[cfg(not(target_os = "macos"))]
+pub const CANDIDATES: &[&str] = &[
+    "/usr/bin/tailscale",
     "/usr/local/bin/tailscale",
     "tailscale",
 ];

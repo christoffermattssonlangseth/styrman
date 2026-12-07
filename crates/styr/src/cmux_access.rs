@@ -11,6 +11,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 pub fn cmux_bin() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
     let app = PathBuf::from("/Applications/cmux.app/Contents/Resources/bin/cmux");
     app.exists().then_some(app)
 }

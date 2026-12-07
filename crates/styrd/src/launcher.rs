@@ -113,7 +113,11 @@ pub(crate) fn resume_command(agent: AgentKind, native: &str, mode: Option<&str>)
     Ok(command)
 }
 
+/// cmux (a Mac app); never on Linux, where sessions run in tmux.
 fn cmux_bin() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
     let app = PathBuf::from("/Applications/cmux.app/Contents/Resources/bin/cmux");
     if app.exists() {
         return Some(app);
@@ -457,6 +461,15 @@ pub(crate) fn open_terminal(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    if !cfg!(target_os = "macos") {
+        // A server has no Terminal app: tmux is the way.
+        if why.is_empty() {
+            bail!(
+                "Couldn't start the agent: install tmux on this machine (sessions from the phone run in tmux)"
+            );
+        }
+        bail!("Couldn't start the agent in tmux ({})", why.join("; "));
+    }
     let out = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &terminal_script(cwd, command)])
         .output()
@@ -491,17 +504,45 @@ fn tmux_bin() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+    dirs.extend([
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/home/linuxbrew/.linuxbrew/bin".into(),
+    ]);
     dirs.into_iter()
         .map(|d| d.join("tmux"))
         .find(|p| p.is_file())
 }
 
+/// `$SHELL`, else the account's shell (a systemd user service has no `$SHELL`),
+/// else zsh on macOS and bash elsewhere.
 fn login_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .filter(|s| s.starts_with('/'))
-        .unwrap_or_else(|| "/bin/zsh".into())
+        .or_else(passwd_shell)
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".into()
+            } else {
+                "/bin/bash".into()
+            }
+        })
+}
+
+fn passwd_shell() -> Option<String> {
+    // SAFETY: getpwuid returns a pointer into static storage or null; we copy out at once.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_shell.is_null() {
+            return None;
+        }
+        let s = std::ffi::CStr::from_ptr((*pw).pw_shell)
+            .to_string_lossy()
+            .into_owned();
+        (s.starts_with('/') && std::path::Path::new(&s).is_file()).then_some(s)
+    }
 }
 
 /// A detached tmux session in `cwd` running `command` in the user's login shell (for
