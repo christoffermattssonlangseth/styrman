@@ -297,7 +297,7 @@ A session belongs to the workspace of its own folder and of the folder its agent
 
 #### Workspace approval levels
 
-In team mode, each workspace can define approval-level rules matched against an agent's permission request by tool kind (`execute`, `edit`, `read`, `delete`, `fetch`, `search`, `other`, `any`) and optional command prefix (e.g. `cargo test`, `git commit`):
+In team mode, each workspace can define approval-level rules matched against an agent's permission request by tool kind (`execute`, `edit`, `read`, `delete`, `move`, `fetch`, `search`, `think`, `mcp`, `other`, `any`) and optional command prefix (e.g. `cargo test`, `git commit`):
 
 - **`auto_allow`**: the daemon answers the permission request itself (`allow_once`), records `"Allowed by workspace rule …"` in the timeline and audit log, and sends no push.
 - **`member`**: any workspace member may approve on their own session.
@@ -305,6 +305,8 @@ In team mode, each workspace can define approval-level rules matched against an 
 - **`deny`**: the daemon denies the request automatically and records it in the timeline and audit log.
 
 Shell commands containing `&`, `|`, `;`, newlines, backticks, `$(…)`, process substitution, or redirections require an approver. An `auto_allow` or `member` rule can make an explicit exception with `--allow-chaining`.
+
+The daemon, `styr` and the app validate rules the same way: prefixes are one line, at most 200 characters, with balanced quotes; an `auto_allow` or `member` prefix with chaining operators is refused unless it allows chaining (it could never match), and allow-list prefixes can't contain shell syntax.
 
 Most specific rule wins (longest command prefix; specific tool kind beats `any`); at equal specificity, `deny` beats `approver` beats `member` beats `auto_allow`. Manage rules from the Mac CLI with `styr rules workspace <ws> list|allow|member|approver|deny <prefix-or-kind>|remove <id>`, or from the app via **Settings → Rules → Approval rules** and **"Always allow in <workspace>…"** on approval cards (submitted as owner-approved admin requests).
 

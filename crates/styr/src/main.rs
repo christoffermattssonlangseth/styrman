@@ -676,16 +676,7 @@ fn main() -> Result<()> {
             Some(RulesCmd::Workspace { workspace, action }) => {
                 use styr_core::team::ApprovalLevel;
                 let parse_target = |raw: &str| -> Result<(String, Option<String>)> {
-                    let trimmed = raw.trim();
-                    anyhow::ensure!(!trimmed.is_empty(), "rule target cannot be empty");
-                    let lower = trimmed.to_ascii_lowercase();
-                    if matches!(
-                        lower.as_str(),
-                        "read" | "edit" | "delete" | "execute" | "search" | "fetch" | "other" | "any"
-                    ) {
-                        return Ok((lower, None));
-                    }
-                    Ok(("execute".into(), Some(trimmed.to_owned())))
+                    styr_core::team::parse_rule_target(raw).map_err(anyhow::Error::msg)
                 };
                 match action {
                     WorkspaceRuleAction::List => {
@@ -1097,7 +1088,9 @@ fn main() -> Result<()> {
         } => {
             let inputs = inputs
                 .iter()
-                .map(|p| std::path::absolute(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display())))
+                .map(|p| {
+                    std::path::absolute(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let launch_id = std::env::var("STYR_LAUNCH_ID")
                 .ok()

@@ -746,47 +746,35 @@ impl Daemon {
                 *person = Self::resolve_person_id(store, person)?.id;
             }
             SetWorkspaceAllow {
-                workspace, prefix, ..
+                workspace,
+                prefix,
+                remove,
             } => {
-                anyhow::ensure!(
-                    !prefix.chars().any(|ch| ch.is_control() && ch != '\t'),
-                    "allow-list prefix must be one line"
-                );
-                *prefix = policy::normalize_prefix(prefix)
-                    .context("allow-list prefix must be nonempty with balanced quotes")?;
+                // Removing takes the stored prefix as is; adding must be able to match.
+                *prefix = if *remove {
+                    policy::normalize_prefix(prefix).context("allow-list prefix is empty")?
+                } else {
+                    styr_core::team::validate_allow_prefix(prefix).map_err(anyhow::Error::msg)?
+                };
                 *workspace = Self::resolve_workspace_id(store, workspace)?;
             }
             AddWorkspaceRule {
                 workspace,
                 tool_kind,
                 prefix,
-                ..
+                level,
+                allow_shell_chaining,
             } => {
                 *workspace = Self::resolve_workspace_id(store, workspace)?;
-                let kind = tool_kind.trim().to_ascii_lowercase();
-                anyhow::ensure!(
-                    matches!(
-                        kind.as_str(),
-                        "read"
-                            | "edit"
-                            | "delete"
-                            | "execute"
-                            | "search"
-                            | "fetch"
-                            | "other"
-                            | "any"
-                    ),
-                    "unknown tool kind '{tool_kind}'"
-                );
+                let (kind, normalized) = styr_core::team::validate_rule(
+                    tool_kind,
+                    prefix.as_deref(),
+                    *level,
+                    *allow_shell_chaining,
+                )
+                .map_err(anyhow::Error::msg)?;
                 *tool_kind = kind;
-                if let Some(raw) = prefix.as_mut() {
-                    anyhow::ensure!(
-                        !raw.chars().any(|ch| ch.is_control() && ch != '\t'),
-                        "rule prefix must be one line"
-                    );
-                    *raw = policy::normalize_prefix(raw)
-                        .context("rule prefix must be nonempty with balanced quotes")?;
-                }
+                *prefix = normalized;
             }
             RemoveWorkspaceRule { workspace, rule_id } => {
                 *workspace = Self::resolve_workspace_id(store, workspace)?;

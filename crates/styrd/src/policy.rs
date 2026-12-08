@@ -246,30 +246,7 @@ pub(crate) fn authorize_workspace(
     }
 }
 
-/// Normalize argument separators while preserving whitespace inside quotes.
-pub(crate) fn normalize_prefix(prefix: &str) -> Option<String> {
-    let mut normalized = String::new();
-    let mut quote = None;
-    let mut space = false;
-    for ch in prefix.chars() {
-        if let Some(delimiter) = quote {
-            if ch == delimiter {
-                quote = None;
-            }
-        } else if matches!(ch, ' ' | '\t') {
-            space = !normalized.is_empty();
-            continue;
-        } else if matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-        }
-        if space {
-            normalized.push(' ');
-            space = false;
-        }
-        normalized.push(ch);
-    }
-    (quote.is_none() && !normalized.is_empty()).then_some(normalized)
-}
+pub(crate) use styr_core::team::{has_shell_chaining, normalize_prefix};
 
 /// A shell prefix covers a single command and ends at an argument boundary.
 /// Compound shell syntax requires a workspace approver.
@@ -317,42 +294,6 @@ pub(crate) fn tool_kind_str(kind: styr_core::event::ToolKind) -> &'static str {
         ToolKind::Mcp => "mcp",
         ToolKind::Other => "other",
     }
-}
-
-/// Parse a CLI/user target like `"edit"` (a tool kind) or `"cargo test"` (a shell prefix)
-/// into `(tool_kind, optional_normalized_prefix)`.
-#[allow(dead_code)]
-pub(crate) fn parse_rule_target(raw: &str) -> Option<(String, Option<String>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "read"
-            | "edit"
-            | "delete"
-            | "move"
-            | "execute"
-            | "search"
-            | "think"
-            | "fetch"
-            | "mcp"
-            | "other"
-            | "any"
-    ) {
-        return Some((lower, None));
-    }
-    let normalized = normalize_prefix(trimmed)?;
-    Some(("execute".into(), Some(normalized)))
-}
-
-/// Detect shell chaining, substitution, redirection, and control characters.
-pub(crate) fn has_shell_chaining(s: &str) -> bool {
-    s.contains([';', '|', '&', '<', '>', '`'])
-        || s.contains("$(")
-        || s.chars().any(|ch| ch.is_control() && ch != '\t')
 }
 
 /// Evaluate workspace approval rules against a tool request.
@@ -914,13 +855,6 @@ mod tests {
         assert_eq!(
             evaluate_workspace_rules(&deny_rules, &bash("rm -rf / && echo done")).map(|r| r.level),
             Some(ApprovalLevel::Deny)
-        );
-
-        // parse_rule_target distinguishes tool kinds from shell prefixes.
-        assert_eq!(parse_rule_target("edit"), Some(("edit".into(), None)));
-        assert_eq!(
-            parse_rule_target("  cargo   test "),
-            Some(("execute".into(), Some("cargo test".into())))
         );
     }
 }

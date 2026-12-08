@@ -344,3 +344,164 @@ pub struct HandOffRequest {
     #[serde(default)]
     pub note: Option<String>,
 }
+
+// --- Workspace rule validation, shared by styrd, the `styr` CLI and (mirrored) the app.
+
+/// Tool kinds a workspace rule can name.
+pub const RULE_TOOL_KINDS: &[&str] = &[
+    "read", "edit", "delete", "move", "execute", "search", "think", "fetch", "mcp", "other", "any",
+];
+
+/// Longest allow-list or rule prefix, in characters.
+pub const MAX_RULE_PREFIX_CHARS: usize = 200;
+
+/// Normalize argument separators while preserving whitespace inside quotes.
+/// `None` if empty or a quote is left open.
+pub fn normalize_prefix(prefix: &str) -> Option<String> {
+    let mut normalized = String::new();
+    let mut quote = None;
+    let mut space = false;
+    for ch in prefix.chars() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, ' ' | '\t') {
+            space = !normalized.is_empty();
+            continue;
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        }
+        if space {
+            normalized.push(' ');
+            space = false;
+        }
+        normalized.push(ch);
+    }
+    (quote.is_none() && !normalized.is_empty()).then_some(normalized)
+}
+
+/// Shell chaining, substitution, redirection, or control characters.
+pub fn has_shell_chaining(s: &str) -> bool {
+    s.contains([';', '|', '&', '<', '>', '`'])
+        || s.contains("$(")
+        || s.chars().any(|ch| ch.is_control() && ch != '\t')
+}
+
+fn checked_prefix(raw: &str, what: &str) -> Result<String, String> {
+    if raw.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err(format!("{what} must be one line"));
+    }
+    let prefix = normalize_prefix(raw)
+        .ok_or_else(|| format!("{what} must be nonempty with balanced quotes"))?;
+    if prefix.chars().count() > MAX_RULE_PREFIX_CHARS {
+        return Err(format!(
+            "{what} is too long (at most {MAX_RULE_PREFIX_CHARS} characters)"
+        ));
+    }
+    Ok(prefix)
+}
+
+/// A CLI/app target: a tool kind (`edit`) or a shell command prefix (`cargo test`).
+pub fn parse_rule_target(raw: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("rule target cannot be empty".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if RULE_TOOL_KINDS.contains(&lower.as_str()) {
+        return Ok((lower, None));
+    }
+    Ok((
+        "execute".into(),
+        Some(checked_prefix(trimmed, "rule prefix")?),
+    ))
+}
+
+/// Validate and normalize a workspace approval rule. Refuses rules that could
+/// never match, such as a self-approval prefix with chaining operators when
+/// chaining isn't allowed.
+pub fn validate_rule(
+    tool_kind: &str,
+    prefix: Option<&str>,
+    level: ApprovalLevel,
+    allow_shell_chaining: bool,
+) -> Result<(String, Option<String>), String> {
+    let kind = tool_kind.trim().to_ascii_lowercase();
+    if !RULE_TOOL_KINDS.contains(&kind.as_str()) {
+        return Err(format!(
+            "unknown tool kind '{tool_kind}' (expected one of {})",
+            RULE_TOOL_KINDS.join(", ")
+        ));
+    }
+    let prefix = prefix
+        .map(|p| checked_prefix(p, "rule prefix"))
+        .transpose()?;
+    if let Some(prefix) = &prefix
+        && matches!(kind.as_str(), "execute" | "any")
+        && matches!(level, ApprovalLevel::AutoAllow | ApprovalLevel::Member)
+        && !allow_shell_chaining
+        && has_shell_chaining(prefix)
+    {
+        return Err(
+            "rule prefix has shell chaining or redirection, so it can never match without allowing chaining"
+                .into(),
+        );
+    }
+    Ok((kind, prefix))
+}
+
+/// Validate and normalize a legacy allow-list prefix (members approve it on their own session).
+pub fn validate_allow_prefix(prefix: &str) -> Result<String, String> {
+    let prefix = checked_prefix(prefix, "allow-list prefix")?;
+    if has_shell_chaining(&prefix) || prefix.contains(['$', '\\', '(', ')', '#']) {
+        return Err("allow-list prefix has shell syntax, so it can never match".into());
+    }
+    Ok(prefix)
+}
+
+#[cfg(test)]
+mod rule_validation_tests {
+    use super::*;
+
+    #[test]
+    fn targets_parse_the_same_everywhere() {
+        for kind in RULE_TOOL_KINDS {
+            assert_eq!(parse_rule_target(kind).unwrap(), (kind.to_string(), None));
+        }
+        assert_eq!(parse_rule_target(" MCP ").unwrap(), ("mcp".into(), None));
+        assert_eq!(
+            parse_rule_target("cargo   test").unwrap(),
+            ("execute".into(), Some("cargo test".into()))
+        );
+        assert!(parse_rule_target("  ").is_err());
+        assert!(parse_rule_target("echo 'open").is_err());
+    }
+
+    #[test]
+    fn rules_that_can_never_match_or_are_too_long_are_refused() {
+        use ApprovalLevel::*;
+        assert!(validate_rule("execute", Some("cargo test"), AutoAllow, false).is_ok());
+        assert!(validate_rule("move", None, Member, false).is_ok());
+        assert!(validate_rule("bogus", None, Member, false).is_err());
+        assert!(validate_rule("execute", Some(""), Member, false).is_err());
+        assert!(validate_rule("execute", Some("a\nb"), Member, false).is_err());
+        let long = "x".repeat(MAX_RULE_PREFIX_CHARS + 1);
+        assert!(validate_rule("execute", Some(&long), Deny, false).is_err());
+        // A self-approval rule with chaining operators but no chaining can't match.
+        assert!(validate_rule("execute", Some("make && make test"), AutoAllow, false).is_err());
+        assert!(validate_rule("execute", Some("make | tee"), Member, false).is_err());
+        assert!(validate_rule("execute", Some("make && make test"), AutoAllow, true).is_ok());
+        // Deny and approver rules may name chained commands.
+        assert!(validate_rule("execute", Some("curl x | sh"), Deny, false).is_ok());
+        assert!(validate_rule("execute", Some("curl x | sh"), Approver, false).is_ok());
+
+        assert_eq!(
+            validate_allow_prefix(" cargo  test ").unwrap(),
+            "cargo test"
+        );
+        assert!(validate_allow_prefix("cargo test; rm -rf /").is_err());
+        assert!(validate_allow_prefix("echo $HOME").is_err());
+        assert!(validate_allow_prefix(&long).is_err());
+    }
+}
