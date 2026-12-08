@@ -36,26 +36,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.christoffermattssonlangseth.styrman.DaemonConnection
+import com.christoffermattssonlangseth.styrman.Machines
 import com.christoffermattssonlangseth.styrman.SessionStatus
 import com.christoffermattssonlangseth.styrman.SessionSummary
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionListScreen(
-    connection: DaemonConnection,
+    machines: Machines,
     onOpen: (String) -> Unit,
     onUsage: () -> Unit,
     onSettings: () -> Unit,
     onNewSession: () -> Unit,
 ) {
-    val sessions = connection.sessions.toList()
+    val sessions = machines.sessions
     // Busy agents first, then the ones waiting for you.
     val groups = listOf(
         "Working" to sessions.filter { it.status == SessionStatus.Working },
         "Needs you" to sessions.filter { it.status in setOf(SessionStatus.NeedsApproval, SessionStatus.Waiting, SessionStatus.Error) },
         "Done" to sessions.filter { it.status == SessionStatus.Done || it.status == SessionStatus.Unknown },
     ).filter { it.second.isNotEmpty() }
-    val connected = connection.state == DaemonConnection.State.Connected
+    val connected = machines.all.any { it.state == DaemonConnection.State.Connected }
 
     Scaffold(
         topBar = {
@@ -69,10 +70,12 @@ fun SessionListScreen(
             )
         },
     ) { pad ->
-        PullToRefreshBox(isRefreshing = false, onRefresh = { connection.refresh() }, modifier = Modifier.padding(pad)) {
+        PullToRefreshBox(isRefreshing = false, onRefresh = { machines.refresh() }, modifier = Modifier.padding(pad)) {
             LazyColumn(Modifier.fillMaxSize()) {
-                connectionBanner(connection)?.let { banner -> item { banner() } }
-                connection.warnings.forEach { w -> item { Notice(w) } }
+                machines.all.forEach { c ->
+                    connectionBanner(c)?.let { banner -> item { banner() } }
+                    c.warnings.forEach { w -> item { Notice(if (machines.several) "${c.host}: $w" else w) } }
+                }
                 if (sessions.isEmpty() && connected) {
                     item {
                         Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -94,7 +97,9 @@ fun SessionListScreen(
                             modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp),
                         )
                     }
-                    items(list, key = { it.id }) { s -> SwipeRow(connection, s, onOpen) }
+                    items(list, key = { it.id }) { s ->
+                        machines.connection(s.id)?.let { SwipeRow(it, s, machines.machineName(s.id), onOpen) }
+                    }
                 }
             }
         }
@@ -103,7 +108,7 @@ fun SessionListScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SwipeRow(connection: DaemonConnection, s: SessionSummary, onOpen: (String) -> Unit) {
+private fun SwipeRow(connection: DaemonConnection, s: SessionSummary, machine: String?, onOpen: (String) -> Unit) {
     val state = rememberSwipeToDismissBoxState(confirmValueChange = {
         if (it == SwipeToDismissBoxValue.EndToStart) { connection.stopSharing(s.id); true } else false
     })
@@ -127,7 +132,7 @@ private fun SwipeRow(connection: DaemonConnection, s: SessionSummary, onOpen: (S
             Column(Modifier.weight(1f)) {
                 Text(s.name ?: s.repoName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 // What it's about: its title (first message), else what it last did, as on iOS.
-                val subtitle = listOfNotNull(s.agent.displayName, s.title?.takeIf { it.isNotBlank() } ?: s.activity).joinToString(" · ")
+                val subtitle = listOfNotNull(s.agent.displayName, machine, s.title?.takeIf { it.isNotBlank() } ?: s.activity).joinToString(" · ")
                 Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }

@@ -13,7 +13,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import com.christoffermattssonlangseth.styrman.DaemonConnection
+import com.christoffermattssonlangseth.styrman.Machines
+import com.christoffermattssonlangseth.styrman.Nav
 import com.christoffermattssonlangseth.styrman.Notifier
 import com.christoffermattssonlangseth.styrman.PairingLink
 import com.christoffermattssonlangseth.styrman.PushTokens
@@ -21,7 +22,7 @@ import com.christoffermattssonlangseth.styrman.Speaker
 
 /** Top-level navigation: pairing, the session list, a session, settings. */
 @Composable
-fun StyrmanApp(connection: DaemonConnection, speaker: Speaker, incomingLink: PairingLink?, consumeLink: () -> Unit) {
+fun StyrmanApp(machines: Machines, speaker: Speaker, incomingLink: PairingLink?, consumeLink: () -> Unit) {
     // The open sessions, the top one shown; saved as one string so it survives rotation.
     var stack by rememberSaveable { mutableStateOf("") }
     val open = stack.split('\n').lastOrNull { it.isNotEmpty() }
@@ -31,22 +32,23 @@ fun StyrmanApp(connection: DaemonConnection, speaker: Speaker, incomingLink: Pai
     var newSession by remember { mutableStateOf(false) }
 
     // A session started from this phone opens as soon as the Mac answers.
-    LaunchedEffect(connection.requestedSession) {
-        connection.requestedSession?.let { stack = it; connection.requestedSession = null }
+    var adding by remember { mutableStateOf(false) }
+    LaunchedEffect(Nav.requestedSession) {
+        Nav.requestedSession?.let { stack = it; Nav.requestedSession = null }
     }
-    LaunchedEffect(connection.pushedSession) {
-        connection.pushedSession?.let { if (it != open) stack = if (stack.isEmpty()) it else stack + "\n" + it }
-        connection.pushedSession = null
+    LaunchedEffect(Nav.pushedSession) {
+        Nav.pushedSession?.let { if (it != open) stack = if (stack.isEmpty()) it else stack + "\n" + it }
+        Nav.pushedSession = null
     }
 
-    val paired = connection.credentials != null
+    val paired = machines.paired
     val context = LocalContext.current
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) PushTokens.refresh(context.applicationContext) { connection.updatePushToken(it) }
+        if (granted) PushTokens.refresh(context.applicationContext) { machines.updatePushToken(it) }
     }
     LaunchedEffect(paired) {
         if (paired) {
-            PushTokens.refresh(context.applicationContext) { connection.updatePushToken(it) }
+            PushTokens.refresh(context.applicationContext) { machines.updatePushToken(it) }
             if (Build.VERSION.SDK_INT >= 33 && !Notifier.allowed(context) && !Notifier.hasAskedPermission(context)) {
                 Notifier.markAskedPermission(context)
                 askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -54,27 +56,30 @@ fun StyrmanApp(connection: DaemonConnection, speaker: Speaker, incomingLink: Pai
         }
     }
     when {
-        !paired || incomingLink != null -> PairScreen(connection, incomingLink, onDone = consumeLink)
+        !paired || incomingLink != null || adding -> {
+            if (adding) BackHandler { adding = false }
+            PairScreen(machines, incomingLink, adding = paired, onDone = { consumeLink(); adding = false })
+        }
         usage -> {
             BackHandler { usage = false }
-            UsageScreen(connection, onClose = { usage = false })
+            machines.current?.let { UsageScreen(it, onClose = { usage = false }) }
         }
         settings -> {
             BackHandler { settings = false }
-            SettingsScreen(connection, speaker, onClose = { settings = false })
+            SettingsScreen(machines, speaker, onAddMachine = { adding = true }, onClose = { settings = false })
         }
         open != null -> {
             BackHandler { back() }
             // Keyed: opening a helper from a session starts its screen afresh.
-            androidx.compose.runtime.key(open) { SessionScreen(connection, speaker, open, onBack = { back() }) }
+            androidx.compose.runtime.key(open) { machines.connection(open)?.let { SessionScreen(it, speaker, open, onBack = { back() }) } }
         }
         else -> SessionListScreen(
-            connection,
+            machines,
             onOpen = { stack = it },
             onUsage = { usage = true },
             onSettings = { settings = true },
             onNewSession = { newSession = true },
         )
     }
-    if (newSession) NewSessionSheet(connection, onDismiss = { newSession = false })
+    if (newSession) NewSessionSheet(machines, onDismiss = { newSession = false })
 }

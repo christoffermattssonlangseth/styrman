@@ -158,4 +158,14 @@ class PushTest {
         )!!
         assertTrue(PushNotificationBuilder.build(payload, details).actions.isEmpty())
     }
+
+    @Test
+    fun pushPicksTheMacItNames() {
+        val a = Credentials("wss://a/ws", "t", "dev-a", "Studio")
+        val b = Credentials("wss://b/ws", "t", "dev-b", "Laptop")
+        assertEquals(b, namedMachine(listOf(a, b), "laptop"))
+        assertEquals(a, namedMachine(listOf(a, b), "dev-a"))
+        assertNull(namedMachine(listOf(a, b), "Other"))
+        assertNull(namedMachine(listOf(a, b), null))
+    }
 }

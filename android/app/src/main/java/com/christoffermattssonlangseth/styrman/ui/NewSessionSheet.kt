@@ -41,11 +41,38 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.christoffermattssonlangseth.styrman.AgentKind
 import com.christoffermattssonlangseth.styrman.DaemonConnection
+import com.christoffermattssonlangseth.styrman.Machines
+import androidx.compose.runtime.key
 
 /** Start a session on the Mac: an agent and a folder in your home; it opens in a new terminal (cmux, tmux or Terminal). */
+@Composable
+fun NewSessionSheet(machines: Machines, onDismiss: () -> Unit) {
+    val c = machines.current ?: return
+    // With several Macs: which one it starts on (the last one chosen).
+    key(c) {
+        NewSessionSheetFor(c, picker = {
+            if (machines.several) MachinePicker(machines)
+        }, onDismiss)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NewSessionSheet(connection: DaemonConnection, onDismiss: () -> Unit) {
+private fun MachinePicker(machines: Machines) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        machines.all.forEachIndexed { i, m ->
+            SegmentedButton(
+                selected = m === machines.current,
+                onClick = { machines.select(m) },
+                shape = SegmentedButtonDefaults.itemShape(i, machines.all.size),
+            ) { Text(m.host.ifEmpty { "Mac" }, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NewSessionSheetFor(connection: DaemonConnection, picker: @Composable () -> Unit, onDismiss: () -> Unit) {
     val listing = connection.folders
     var agent by remember { mutableStateOf<AgentKind?>(null) }
     var folder by remember { mutableStateOf<String?>(null) }
@@ -65,6 +92,7 @@ fun NewSessionSheet(connection: DaemonConnection, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("New session", style = MaterialTheme.typography.titleLarge)
+            picker()
             val agents = listing?.agents.orEmpty()
             if (agents.isEmpty() && listing != null) Text("No agents are set up on the Mac. Run `styr setup` there.")
             if (agents.isNotEmpty()) SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {

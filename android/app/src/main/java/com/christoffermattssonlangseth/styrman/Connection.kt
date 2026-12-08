@@ -27,7 +27,8 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
 /** The connection to styrd's phone API, and everything it knows (Compose state). */
-class DaemonConnection private constructor(context: Context) {
+/** One paired Mac: its connection and what it says. [Machines] holds one per Mac. */
+class DaemonConnection(context: Context, initial: Credentials?) {
     sealed interface State {
         data object Unpaired : State
         data object Connecting : State
@@ -44,7 +45,7 @@ class DaemonConnection private constructor(context: Context) {
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    var credentials: Credentials? by mutableStateOf(store.load())
+    var credentials: Credentials? by mutableStateOf(initial)
         private set
     var state: State by mutableStateOf(if (credentials == null) State.Unpaired else State.Connecting)
         private set
@@ -60,9 +61,13 @@ class DaemonConnection private constructor(context: Context) {
     /** Last error the daemon reported for something this phone asked (shown briefly). */
     var lastError: String? by mutableStateOf(null)
     /** A session to open (just started from the phone). */
-    var requestedSession: String? by mutableStateOf(null)
+    var requestedSession: String?
+        get() = Nav.requestedSession
+        set(v) { Nav.requestedSession = v }
     /** Opened from inside a session (a helper's chip or chat): goes on top, Back returns. */
-    var pushedSession: String? by mutableStateOf(null)
+    var pushedSession: String?
+        get() = Nav.pushedSession
+        set(v) { Nav.pushedSession = v }
     var folders: FolderListing? by mutableStateOf(null)
         private set
     /** True while connected over the local-network fallback (Tailscale unreachable). */
@@ -101,13 +106,6 @@ class DaemonConnection private constructor(context: Context) {
         /** The [hold] name of the visible app. */
         const val APP = "app"
 
-        @Volatile private var instance: DaemonConnection? = null
-
-        /** The one connection, shared by the app and the background service. */
-        fun shared(context: Context): DaemonConnection =
-            instance ?: synchronized(this) { instance ?: DaemonConnection(context.applicationContext).also { instance = it } }
-
-        fun sharedIfCreated(): DaemonConnection? = instance
     }
 
     fun timeline(id: String) = timelines.getOrPut(id) { SessionTimeline(id) }
@@ -120,7 +118,7 @@ class DaemonConnection private constructor(context: Context) {
     fun hold(who: String) {
         val first = holders.isEmpty()
         holders += who
-        if (first) start()
+        if (first && !wanted) start()
     }
 
     fun release(who: String) {
@@ -145,7 +143,7 @@ class DaemonConnection private constructor(context: Context) {
     fun adopt(c: Credentials) {
         usage = null
         usageSupported = false
-        store.save(c)
+        store.save(c, previous = credentials)
         credentials = c
         host = c.host
         backoffMs = 1000
@@ -157,7 +155,7 @@ class DaemonConnection private constructor(context: Context) {
         stop()
         usage = null
         usageSupported = false
-        store.clear()
+        credentials?.let(store::remove)
         credentials = null
         sessions.clear()
         alerts.clear()
@@ -242,7 +240,7 @@ class DaemonConnection private constructor(context: Context) {
         val c = credentials ?: return
         if (lan == null || (c.lanUrls == lan.urls && c.lanCert == lan.cert)) return
         val updated = c.copy(lanUrls = lan.urls, lanCert = lan.cert)
-        store.save(updated)
+        store.save(updated, previous = c)
         credentials = updated
     }
 
@@ -318,7 +316,7 @@ class DaemonConnection private constructor(context: Context) {
      *  notified only from the background, with the setting on. */
     private fun noticeStatus(s: SessionSummary) {
         val alert = alerts.check(s) ?: return
-        if (!appVisible && Notifier.enabled(app)) Notifier.post(app, alert)
+        if (!appVisible && Notifier.enabled(app)) Notifier.post(app, alert, credentials?.deviceId)
     }
 
     // ---- files an agent showed ----
@@ -538,4 +536,12 @@ class PinnedTrust(private val pin: String) : X509TrustManager {
         fun fingerprint(der: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }
     }
+}
+
+/** Where the app goes next, whichever Mac asked: shared by every connection. */
+object Nav {
+    /** A session to open (just started from the phone, or from a notification). */
+    var requestedSession: String? by mutableStateOf(null)
+    /** Opened from inside a session (a helper's chip or chat): goes on top, Back returns. */
+    var pushedSession: String? by mutableStateOf(null)
 }

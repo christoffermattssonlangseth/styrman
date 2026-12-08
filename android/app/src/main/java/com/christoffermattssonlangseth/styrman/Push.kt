@@ -157,7 +157,7 @@ object PushTokens {
         if (token.isBlank()) return
         save(context, token)
         listener?.invoke(token)
-        DaemonConnection.sharedIfCreated()?.updatePushToken(token)
+        Machines.sharedIfCreated()?.updatePushToken(token)
     }
 
     fun refresh(context: Context, onToken: (String) -> Unit) {
@@ -212,7 +212,7 @@ class StyrmanMessagingService : FirebaseMessagingService() {
                 payload = payload,
                 details = details,
                 brief = brief,
-                resolvedMachine = payload.machine,
+                resolvedMachine = creds?.deviceId ?: payload.machine,
             )
             Notifier.postPush(applicationContext, spec)
         }
@@ -257,6 +257,20 @@ class PermissionActionReceiver : BroadcastReceiver() {
     }
 }
 
-/** The paired Mac to ask about [session]. */
-internal suspend fun resolveCredentials(context: Context, session: String?, machine: String?): Credentials? =
-    CredentialStore(context).load()
+/** The paired Mac a push is about: the one named (styrd sends its host name; a
+ *  notification's own extras carry the device id), else the one that has [session]. */
+internal suspend fun resolveCredentials(context: Context, session: String?, machine: String?): Credentials? {
+    val all = CredentialStore(context).loadAll()
+    if (all.size <= 1) return all.firstOrNull()
+    namedMachine(all, machine)?.let { return it }
+    if (session == null) return null
+    Machines.sharedIfCreated()?.all?.firstOrNull { it.session(session) != null }?.credentials?.let { c ->
+        all.firstOrNull { it.deviceId == c.deviceId }?.let { return it }
+    }
+    // Ask each Mac whether it has the session.
+    return all.firstOrNull { c -> withTimeoutOrNull(4_000) { runCatching { QuickAnswer.brief(c, session) }.isSuccess } == true }
+}
+
+/** The Mac [machine] names: by device id, or by the host name styrd puts in a push. */
+internal fun namedMachine(all: List<Credentials>, machine: String?): Credentials? =
+    machine?.takeIf { it.isNotBlank() }?.let { m -> all.firstOrNull { it.deviceId == m || it.host.equals(m, ignoreCase = true) } }

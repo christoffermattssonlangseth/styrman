@@ -38,12 +38,12 @@ class WatchService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        DaemonConnection.shared(this).hold(HOLDER)
+        Machines.shared(this).hold(HOLDER)
         return START_STICKY
     }
 
     override fun onDestroy() {
-        DaemonConnection.shared(this).release(HOLDER)
+        Machines.shared(this).release(HOLDER)
         super.onDestroy()
     }
 

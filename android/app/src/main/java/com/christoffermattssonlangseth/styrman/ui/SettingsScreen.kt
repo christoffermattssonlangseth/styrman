@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.christoffermattssonlangseth.styrman.AgentKind
 import com.christoffermattssonlangseth.styrman.DaemonConnection
+import com.christoffermattssonlangseth.styrman.Machines
 import com.christoffermattssonlangseth.styrman.Notifier
 import com.christoffermattssonlangseth.styrman.PushTokens
 import com.christoffermattssonlangseth.styrman.WatchService
@@ -51,8 +52,8 @@ import com.christoffermattssonlangseth.styrman.Speaker
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -> Unit) {
-    var confirmForget by remember { mutableStateOf(false) }
+fun SettingsScreen(machines: Machines, speaker: Speaker, onAddMachine: () -> Unit, onClose: () -> Unit) {
+    var confirmForget by remember { mutableStateOf<DaemonConnection?>(null) }
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Settings") },
@@ -63,17 +64,22 @@ fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -
             Modifier.fillMaxSize().padding(pad).padding(16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Mac", style = MaterialTheme.typography.titleMedium)
-            Text("Name: ${connection.host.ifEmpty { "—" }}")
-            Text("Status: " + when (val s = connection.state) {
-                DaemonConnection.State.Connected ->
-                    if (connection.overLocalNetwork) "Connected over Wi-Fi (Tailscale unreachable)" else "Connected"
-                DaemonConnection.State.Connecting -> "Connecting"
-                is DaemonConnection.State.Offline -> "Offline"
-                DaemonConnection.State.Unauthorized -> "Not authorized"
-                DaemonConnection.State.Unpaired -> "Not paired"
-            })
-            TextButton(onClick = { confirmForget = true }) { Text("Forget this Mac", color = MaterialTheme.colorScheme.error) }
+            Text(if (machines.several) "Macs" else "Mac", style = MaterialTheme.typography.titleMedium)
+            machines.all.forEach { connection ->
+                Text("Name: ${connection.host.ifEmpty { "—" }}")
+                Text("Status: " + when (val s = connection.state) {
+                    DaemonConnection.State.Connected ->
+                        if (connection.overLocalNetwork) "Connected over Wi-Fi (Tailscale unreachable)" else "Connected"
+                    DaemonConnection.State.Connecting -> "Connecting"
+                    is DaemonConnection.State.Offline -> "Offline"
+                    DaemonConnection.State.Unauthorized -> "Not authorized"
+                    DaemonConnection.State.Unpaired -> "Not paired"
+                })
+                TextButton(onClick = { confirmForget = connection }) {
+                    Text(if (machines.several) "Forget ${connection.host}" else "Forget this Mac", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            TextButton(onClick = onAddMachine) { Text("Add a machine…") }
             Text("To revoke this phone from the Mac side, run `styr devices revoke`.", style = MaterialTheme.typography.bodySmall)
             HorizontalDivider()
 
@@ -93,12 +99,12 @@ fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -
             NotificationSettings()
         }
     }
-    if (confirmForget) AlertDialog(
-        onDismissRequest = { confirmForget = false },
+    confirmForget?.let { connection -> AlertDialog(
+        onDismissRequest = { confirmForget = null },
         title = { Text("Forget ${connection.host}?") },
-        confirmButton = { TextButton(onClick = { connection.forget(); confirmForget = false; onClose() }) { Text("Forget") } },
-        dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } },
-    )
+        confirmButton = { TextButton(onClick = { machines.forget(connection); confirmForget = null; onClose() }) { Text("Forget") } },
+        dismissButton = { TextButton(onClick = { confirmForget = null }) { Text("Cancel") } },
+    ) }
 }
 
 /** "Notify me in the background": a fallback to push, keeping the connection open in a

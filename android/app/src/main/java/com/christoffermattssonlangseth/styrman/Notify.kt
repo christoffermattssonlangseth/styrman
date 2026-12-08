@@ -108,7 +108,7 @@ object Notifier {
     }
 
     /** One notification per session: a newer one replaces it. */
-    fun post(context: Context, alert: Alert) {
+    fun post(context: Context, alert: Alert, machine: String? = null) {
         if (!allowed(context)) return
         channels(context)
         val channel = if (alert.approval) CHANNEL_APPROVALS else CHANNEL_FINISHED
@@ -116,7 +116,7 @@ object Notifier {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(alert.title)
             .apply { alert.body?.let { setContentText(it).setStyle(Notification.BigTextStyle().bigText(it)) } }
-            .setContentIntent(open(context, alert.session))
+            .setContentIntent(open(context, alert.session, machine))
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_MESSAGE)
             .build()
