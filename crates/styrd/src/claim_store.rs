@@ -32,6 +32,16 @@ CREATE INDEX IF NOT EXISTS claim_notes_item ON claim_notes(item_kind, item_id, c
 
 const MAX_NOTE_CHARS: usize = 2000;
 
+pub(crate) fn validate_note(text: &str) -> Result<&str> {
+    let text = text.trim();
+    ensure!(!text.is_empty(), "note text is empty");
+    ensure!(
+        text.chars().count() <= MAX_NOTE_CHARS,
+        "note is too long (at most {MAX_NOTE_CHARS} characters)"
+    );
+    Ok(text)
+}
+
 impl Store {
     pub fn list_claims(&self) -> Result<Vec<InboxClaim>> {
         let mut stmt = self.conn.prepare(
@@ -168,12 +178,7 @@ impl Store {
         text: &str,
         now_ms: i64,
     ) -> Result<InboxClaim> {
-        let text = text.trim();
-        ensure!(!text.is_empty(), "note text is empty");
-        ensure!(
-            text.chars().count() <= MAX_NOTE_CHARS,
-            "note is too long (at most {MAX_NOTE_CHARS} characters)"
-        );
+        let text = validate_note(text)?;
         self.conn.execute(
             "INSERT INTO claim_notes (id, item_kind, item_id, author_id, author_name, text, created_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
