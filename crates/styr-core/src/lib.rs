@@ -2,6 +2,7 @@
 //! session status, and the local IPC wire types shared by `styrd` and `styr`.
 
 pub mod adapter;
+pub mod agy_menu;
 pub mod audit;
 pub mod codex_menu;
 pub mod command;

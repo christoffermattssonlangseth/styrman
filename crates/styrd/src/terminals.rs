@@ -21,6 +21,7 @@ use styr_core::event::{
     EventKind, EventSource, OptionKind, PermissionOption, PermissionOutcome, Resolver, ToolInfo,
     ToolKind,
 };
+use styr_core::ids::AgentKind;
 use styr_core::ids::{DeviceId, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{SessionUpdate, TerminalPrompt};
 use tokio::sync::oneshot;
@@ -909,14 +910,23 @@ impl Daemon {
         launch: &str,
         prompt: Option<TerminalPrompt>,
     ) -> anyhow::Result<bool> {
-        // A Codex dialog the wrapper couldn't read (an older `styr` misses the options
-        // when the list scrolls): read the screen it sent once more here, so the phone
-        // gets Allow and Deny rather than "open the terminal".
+        // A Codex or agy dialog the wrapper couldn't read (an older `styr` misses the
+        // options when the list scrolls, or agy's long options wrap at column 0): read
+        // the screen it sent once more here, so the phone gets Allow and Deny rather
+        // than "open the terminal".
         let prompt = prompt.map(|p| {
-            if !p.options.is_empty() || !self.runs_codex(launch) {
+            if !p.options.is_empty() {
                 return p;
             }
-            styr_core::codex_menu::detect_codex_prompt(&p.detail).unwrap_or(p)
+            match self.agent_of(launch) {
+                Some(AgentKind::Codex) => {
+                    styr_core::codex_menu::detect_codex_prompt(&p.detail).unwrap_or(p)
+                }
+                Some(AgentKind::Antigravity) => {
+                    styr_core::agy_menu::detect_agy_prompt(&p.detail).unwrap_or(p)
+                }
+                _ => p,
+            }
         });
         let previous = self.terminals.lock().on_screen.get(launch).cloned();
         if prompt.is_some()
@@ -1065,13 +1075,12 @@ impl Daemon {
         Ok(false)
     }
 
-    fn runs_codex(&self, launch: &str) -> bool {
-        self.terminals.sessions_of(launch).iter().any(|s| {
-            self.summary(s)
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.agent == styr_core::ids::AgentKind::Codex)
-        })
+    /// The agent running in this terminal, from the first session it has.
+    fn agent_of(&self, launch: &str) -> Option<AgentKind> {
+        self.terminals
+            .sessions_of(launch)
+            .iter()
+            .find_map(|s| self.summary(s).ok().flatten().map(|s| s.agent))
     }
 
     /// A readable menu reported gone `MENU_GONE_AFTER` ago: close its card if it
