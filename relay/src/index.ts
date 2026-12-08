@@ -10,12 +10,15 @@
 //   POST /v1/push      Authorization: Bearer <install_id>.<secret>, body: PushRequest
 //   POST /v1/live      same auth, body: LiveRequest (Live Activity: counts and
 //                      agent · folder · status rows, nothing else)
+//   POST /v1/fcm       same auth, body: FcmRequest (Android data-only push)
 //   GET  /v1/health
 
-import { LIMITS, apnsPayload, b64url, livePayload, parseLive, parsePush, sameHex, sha256Hex, signApnsJwt } from "./lib";
+import { LIMITS, apnsPayload, b64url, livePayload, parseLive, parsePush, sameHex, sha256Hex, signApnsJwt } from "./lib.ts";
+import { deliverFcm, parseFcm } from "./fcm.ts";
 
 export interface Env {
   INSTALLS: KVNamespace; // install_id → sha256(secret); also rate-limit counters
+  FCM_SERVICE_ACCOUNT?: string; // Firebase service account JSON (secret)
   APNS_KEY: string; // contents of AuthKey_XXXX.p8 (secret)
   APNS_KEY_ID: string;
   APNS_TEAM_ID: string;
@@ -123,12 +126,33 @@ async function push(req: Request, env: Env): Promise<Response> {
   return deliver(p.token, p.env, headers, apnsPayload(p));
 }
 
+async function fcm(req: Request, env: Env): Promise<Response> {
+  const id = await authorize(req, env);
+  if (id instanceof Response) return id;
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "bad json" }, 400);
+  }
+  const p = parseFcm(body);
+  if (typeof p === "string") return json({ error: p }, 400);
+  if (!env.FCM_SERVICE_ACCOUNT) return json({ result: "failed", reason: "FCM is not configured" }, 503);
+  try {
+    const result = await deliverFcm(p, env.FCM_SERVICE_ACCOUNT);
+    return json(result, result.result === "failed" ? 502 : 200);
+  } catch {
+    return json({ result: "failed", reason: "FCM delivery failed" }, 502);
+  }
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(req.url);
     if (req.method === "GET" && pathname === "/v1/health") return json({ ok: true });
     if (req.method === "POST" && pathname === "/v1/register") return register(req, env);
     if (req.method === "POST" && pathname === "/v1/push") return push(req, env);
+    if (req.method === "POST" && pathname === "/v1/fcm") return fcm(req, env);
     if (req.method === "POST" && pathname === "/v1/live") return live(req, env);
     return json({ error: "not found" }, 404);
   },
