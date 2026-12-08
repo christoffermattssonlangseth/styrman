@@ -76,31 +76,31 @@ An **Unknown / Unlinked / Revoked / Reauth-required device** is denied for **eve
 1. **Fixed in `1891bce`**. The workspace approval test finds the owner by role, so people created in the same millisecond can sort in either order.
 2. **Fixed in `450a3e3`**. Both `AutoAllow` and `Member` rules check shell chaining, including single `&`, process substitution, and redirections. Rules that explicitly enable chaining still match. The legacy allow-list uses the same chaining check and retains its additional shell syntax checks.
 
-Holes 3–10 remain open. Resume in severity order (5, 3, 6, 4, then 7–10). The end-to-end team scenario is pending.
+All holes are fixed, in the order 5, 3, 6, 4, 7–10. The end-to-end team scenario is in `1b16a87` (`team::scenario_tests`); it also found that a demoted approver kept approving through the workspace approver flag, which now counts only with the approver or owner role.
 
-3. **HIGH — Session `cd` into a nested/different workspace bypasses workspace policy (`store.rs`)**:
+3. **Fixed in `504b41b`**. Sessions record their current folder (schema v17); policy checks the workspaces of the session's own and current folders, and the stricter wins. Was: **HIGH — Session `cd` into a nested/different workspace bypasses workspace policy (`store.rs`)**:
    - `upsert_session` keeps the original `cwd` whenever the new `cwd` starts with `old_cwd/`. A session started outside a workspace (or in an outer workspace) that `cd`s into a child workspace stays bound to the outer `cwd`.
-4. **HIGH — Path canonicalization fallback & APFS case/symlink gaps (`pipeline.rs`, `workspace_store.rs`, `daemon.rs`)**:
+4. **Fixed in `f75e720`**. A missing folder resolves through its nearest existing ancestor; matching ignores case on case-insensitive volumes; workspace lookups accept trailing slashes and `..`. Was: **HIGH — Path canonicalization fallback & APFS case/symlink gaps (`pipeline.rs`, `workspace_store.rs`, `daemon.rs`)**:
    - When a workspace folder or child folder is deleted/renamed, `pipeline::folder` does not canonicalize existing ancestors (so `/tmp/...` fails to match `/private/tmp/...` on macOS).
    - On macOS (APFS), case differences on deleted folders fail `Path::starts_with` matching.
    - `resolve_workspace_id` fails to match deleted workspace paths passed with trailing slash or `..`.
-5. **HIGH — Stale permissions after person removal or workspace removal (`policy.rs`, `daemon.rs`, `store.rs`, `shells.rs`, `team.rs`)**:
+5. **Fixed in `0ce1fe9`**. A session's owner counts only while an active member of its workspace (steering, own-session approvals, notifications, task dispatch); questions route like steering; removing a person releases their claims; terminals whose owner lost access close and phones reconnect, also after `styr team terminals deny`. Was: **HIGH — Stale permissions after person removal or workspace removal (`policy.rs`, `daemon.rs`, `store.rs`, `shells.rs`, `team.rs`)**:
    - Removing a member from a workspace (`SetWorkspacePerson { remove: true }`) still lets them steer (`Steer`) and approve allow-listed commands (`Permission`) on their already-open session in that workspace.
    - Removing or demoting a person (or running `styr team terminals deny`) leaves their open PTY shells running in `Shells`, and `TeamShell` does not disconnect phones.
    - Removing a person leaves their active `inbox_claims` behind (blocking teammates with 409).
    - `claim_task` still dispatches queued tasks submitted by a member who was demoted to `Viewer` or removed from the task's workspace.
    - `can_receive_notification` routes `AskUserQuestion` away from the session owner, and routes allow-listed permissions to a removed workspace member.
-6. **HIGH — Non-owners can claim / note / hand off `AdminRequest` Inbox items (`team.rs`)**:
+6. **Fixed in `26a2ced`**. Admin request items are owner-only to claim, note, unclaim, hand off (to owners only) and see in claim lists. Was: **HIGH — Non-owners can claim / note / hand off `AdminRequest` Inbox items (`team.rs`)**:
    - `claim_item`, `unclaim_item`, `add_claim_note`, and `hand_off_item` only require `Role::Member`, allowing Members/Approvers to claim and probe `ClaimKind::AdminRequest` items and hand them off to non-owners.
-7. **MEDIUM — Permission approval audit written before resolution (`api.rs`)**:
+7. **Fixed in `f736592`**. Answers are audited only after they resolve, on both the notification route and the live connection. Was: **MEDIUM — Permission approval audit written before resolution (`api.rs`)**:
    - When two phones race to answer a permission (or one submits an invalid option), both write `AuditKind::Approve` before `answer_permission` runs; the losing phone's failed attempt is falsely audited as an approval.
-8. **MEDIUM — Admin request expiry & team mode toggle cleanup (`team.rs`, `team_store.rs`)**:
+8. **Fixed in `2f31c58`**. Pending admin requests expire after 7 days (`expired` status); turning team mode off expires pending requests and releases all claims, audited. Was: **MEDIUM — Admin request expiry & team mode toggle cleanup (`team.rs`, `team_store.rs`)**:
    - Pending `admin_requests` never expire (stale requests remain approvable indefinitely).
    - Turning team mode off (`SetTeamMode { mode: "personal" }`) leaves pending `admin_requests` and `inbox_claims` alive so they resurface if team mode is later turned back on.
-9. **MEDIUM — Workspace rule validation gaps (`team.rs`, `styr/src/main.rs`, `WorkspaceRulesViews.swift`)**:
+9. **Fixed in `c6138b2`**. `styr_core::team` validates rule kinds, targets and prefixes for styrd and `styr` (200-character cap, never-matching chained self-approval prefixes refused, `move`/`think`/`mcp` accepted); the app mirrors it in `e5c7526`. Was: **MEDIUM — Workspace rule validation gaps (`team.rs`, `styr/src/main.rs`, `WorkspaceRulesViews.swift`)**:
    - No length cap on allow-list or rule prefixes.
    - Tool kinds `"move"`, `"think"`, `"mcp"` are accepted by `policy::parse_rule_target` and iOS `AddWorkspaceRuleSheet`, but rejected by `team.rs::prepare_admin` and `styr` CLI.
    - `SetWorkspaceAllow` / `AddWorkspaceRule` with `AutoAllow` + `allow_shell_chaining = false` accepts prefixes containing shell chaining operators that can never match.
-10. **LOW/MEDIUM — CLI ergonomics & iOS team bugs**:
+10. **Fixed in `e5c7526`**. `--json` on `styr people`, `styr workspace` and `styr rules workspace <ws> list`; consistent unexpected-response errors; the app offers the approver role and validates rule input. Was: **LOW/MEDIUM — CLI ergonomics & iOS team bugs**:
     - `styr workspace` and `styr people` lack `--json` on list commands; some errors are inconsistent.
     - iOS `PeopleView` omits `"approver"` from role picker in `AddPersonSheet` and "Change role" menu; `AddWorkspaceRuleSheet` allows submitting empty/chained prefixes without validation feedback.
