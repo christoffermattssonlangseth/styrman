@@ -268,8 +268,17 @@ struct DemoSessionList: View {
 struct DemoBanner: ViewModifier {
     @Environment(\.pairFromDemo) private var pair
 
+    private var hidden: Bool {
+        #if DEBUG
+        // Screenshots (simulator): STYR_NO_BANNER=1 hides the demo banner.
+        return ProcessInfo.processInfo.environment["STYR_NO_BANNER"] == "1"
+        #else
+        return false
+        #endif
+    }
+
     func body(content: Content) -> some View {
-        if let pair {
+        if let pair, !hidden {
             content.safeAreaInset(edge: .top, spacing: 0) {
                 HStack {
                     Label("Demo", systemImage: "play.circle.fill")

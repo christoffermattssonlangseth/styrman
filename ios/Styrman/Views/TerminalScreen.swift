@@ -371,7 +371,13 @@ struct TerminalScreen: View {
             OwnTerminal(connection: connection, shellId: shell.id, handle: handle,
                         fontSize: fontSize, fixtureScreen: screen)
                 .padding(.horizontal, 4)
-                .onAppear { if screen == nil { handle.focus() } }
+                .onAppear {
+                    #if DEBUG
+                    // Screenshots (simulator): STYR_NO_KEYBOARD=1 leaves the keyboard down.
+                    if ProcessInfo.processInfo.environment["STYR_NO_KEYBOARD"] == "1" { return }
+                    #endif
+                    if screen == nil { handle.focus() }
+                }
             TerminalKeyRow(handle: handle)
         }
     }
