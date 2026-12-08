@@ -186,11 +186,14 @@ pub async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<boo
         let Some(pusher) = daemon.pusher() else {
             continue;
         };
+        if !pusher.supports_apns() {
+            continue;
+        }
         let Ok(sessions) = daemon.summaries(false) else {
             continue;
         };
         // The one-line text only with details on, and never through a relay.
-        let details = pusher.cfg.details && pusher.relay_url().is_none();
+        let details = pusher.apns_details();
         let state = LiveState::of(&sessions, details);
         let Ok(devices) = daemon.lock_store_devices() else {
             continue;

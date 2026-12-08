@@ -742,13 +742,15 @@ struct SessionDetailView: View {
                         }
                     }
                     Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }
-                    Toggle(isOn: Binding(get: { speaker.autoRead }, set: { on in
-                        speaker.autoRead = on
-                        if !on { speaker.stop() }
-                    })) {
-                        Label("Read replies aloud", systemImage: "speaker.wave.2")
+                    if !connection.isDemo {
+                        Toggle(isOn: Binding(get: { speaker.autoRead }, set: { on in
+                            speaker.autoRead = on
+                            if !on { speaker.stop() }
+                        })) {
+                            Label("Read replies aloud", systemImage: "speaker.wave.2")
+                        }
                     }
-                    if summary.acceptsPrompts, summary.status != .done {
+                    if !connection.isDemo, summary.acceptsPrompts, summary.status != .done {
                         Toggle(isOn: Binding(get: { summary.worker }, set: { on in
                             connection.setWorker(sessionId, on: on)
                         })) {
@@ -2004,7 +2006,7 @@ struct Composer: View {
                     text = ""
                     attachments = []
                     armStopDelay()
-                } else {
+                } else if !connection.isDemo {
                     UserDefaults.standard.removeObject(forKey: "draft.\(target)")
                 }
             }
@@ -2028,14 +2030,16 @@ struct Composer: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .foregroundStyle(Theme.textSecondary)
-            .disabled(status == .done || sending)
+            .disabled(connection.isDemo || status == .done || sending)
             .accessibilityLabel("Attach images or files")
 
             // Ideas kept for later: one goes into this box.
-            IdeasButton(folder: connection.sessions.first { $0.id == sessionId }?.cwd,
-                        machine: connection.credentials?.deviceId) { idea in
-                text = text.isEmpty ? idea : text + "\n" + idea
-                focused = true
+            if !connection.isDemo {
+                IdeasButton(folder: connection.sessions.first { $0.id == sessionId }?.cwd,
+                            machine: connection.credentials?.deviceId) { idea in
+                    text = text.isEmpty ? idea : text + "\n" + idea
+                    focused = true
+                }
             }
 
             // The model, where you write (as the Claude app has it), not in the ⋯ menu.
@@ -2079,7 +2083,7 @@ struct Composer: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(isDictating ? Theme.error : Theme.textSecondary)
-            .disabled(status == .done)
+            .disabled(connection.isDemo || status == .done)
             .accessibilityLabel(isDictating ? "Stop dictation" : "Dictate")
 
             if showsStop {
@@ -2158,7 +2162,7 @@ struct Composer: View {
                         }
                         #endif
                         .onAppear {
-                            if text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
+                            if !connection.isDemo, text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
                             if let incoming = prefill {
                                 text = AskAnother.prefilled(incoming, draft: text)
                                 focused = true
@@ -2198,9 +2202,10 @@ struct Composer: View {
                             dictation?.stop()
                             beforeDictation = ""
                             attachments = []
-                            text = UserDefaults.standard.string(forKey: draftKey) ?? ""
+                            text = connection.isDemo ? "" : UserDefaults.standard.string(forKey: draftKey) ?? ""
                         }
                         .onChange(of: text) { _, t in
+                            guard !connection.isDemo else { return }
                             let d = UserDefaults.standard
                             if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 d.removeObject(forKey: draftKey)
@@ -2504,28 +2509,6 @@ struct PendingPromptRow: View {
                     .font(.footnote)
                 }
             }
-    }
-}
-
-/// A message another agent sent through Styrman (`styr ask`), as the receiving agent
-/// read it: "Message from Claude (repo), sent through Styrman:\n\n<body>\n\n(Reply …)".
-struct AgentMessage: Equatable {
-    let sender: String   // "Claude (styrman)"
-    let agent: AgentKind
-    let body: String
-
-    init?(_ text: String) {
-        let prefix = "Message from "
-        guard text.hasPrefix(prefix), let head = text.range(of: ", sent through Styrman:") else { return nil }
-        sender = String(text[text.index(text.startIndex, offsetBy: prefix.count)..<head.lowerBound])
-        var rest = String(text[head.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        if let tail = rest.range(of: "\n\n(Reply as you normally would", options: .backwards) {
-            rest = String(rest[..<tail.lowerBound])
-        }
-        body = rest.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = sender.lowercased()
-        agent = lower.hasPrefix("claude") ? .claude : lower.hasPrefix("codex") ? .codex
-            : lower.hasPrefix("agy") ? .antigravity : .unknown
     }
 }
 

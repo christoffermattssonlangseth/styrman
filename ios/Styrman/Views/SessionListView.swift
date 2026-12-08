@@ -97,6 +97,7 @@ struct SessionListView: View {
 
     /// Command instead of the chats: every agent in one feed, one message box.
     @AppStorage("commandMode") private var commandMode = false
+    @Environment(\.startDemo) private var startDemo
     #if DEBUG
     /// Phone-style single-column list for snapshot tests on Mac Catalyst (where `chats`
     /// uses `NavigationSplitView` and collapses to the empty detail pane at phone width).
@@ -113,7 +114,7 @@ struct SessionListView: View {
             NavigationStack {
                 sessions
             }
-        } else if commandMode {
+        } else if commandMode && !machines.isDemo {
             CommandView(open: { id in
                 commandMode = false
                 show(id)
@@ -122,7 +123,7 @@ struct SessionListView: View {
             chats
         }
         #else
-        if commandMode {
+        if commandMode && !machines.isDemo {
             CommandView(open: { id in
                 commandMode = false
                 show(id)
@@ -255,7 +256,7 @@ struct SessionListView: View {
                     if path.last != id { path.append(id) }
                     machines.pushedSession = nil
                 }
-                .task { await AppDelegate.enablePush() }
+                .task { if !machines.isDemo { await AppDelegate.enablePush() } }
                 // Fetch the active sessions' conversations ahead, so opening one is instant.
                 .onChange(of: activeIds, initial: true) { _, ids in machines.preload(ids) }
                 #if DEBUG && targetEnvironment(macCatalyst)
@@ -347,7 +348,7 @@ struct SessionListView: View {
                         .font(.footnote).foregroundStyle(.orange).plainRow()
                 }
             }
-            if order.mode == .fixed {
+            if !machines.isDemo && order.mode == .fixed {
                 // One list in your order: nothing moves unless you move it.
                 let tops = order.ordered(all)
                 let topIds = Set(tops.map(\.id))
@@ -358,7 +359,7 @@ struct SessionListView: View {
             }
         }
         .onAppear {
-            folded = SessionSection.migrateFolded(folded)
+            folded = machines.isDemo ? [] : SessionSection.migrateFolded(folded)
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -412,37 +413,47 @@ struct SessionListView: View {
         ToolbarItem(placement: .topBarLeading) {
             Button { showAbout = true } label: { WheelMark(size: 26) }
                 .accessibilityLabel("About Styrman")
+                .disabled(machines.isDemo)
         }
         // On the left, on its own: on an iPhone the right side is full, and a sixth
         // button there drops into an overflow menu where nobody finds it.
         ToolbarItem(placement: .topBarLeading) {
             Button { showNewSession = true } label: { Image(systemName: "plus") }
                 .accessibilityLabel("New session")
-                .disabled(!machines.all.contains { $0.state == .connected })
+                .disabled(machines.isDemo || !machines.all.contains { $0.state == .connected })
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button { showInbox = true } label: { inboxIcon }
                 .accessibilityLabel(inboxCount == 0 ? "Inbox" : "Inbox, \(inboxCount) waiting")
         }
-        ToolbarItem(placement: .topBarTrailing) {
-            Button { commandMode = true } label: { Image(systemName: "sparkles") }
-                .accessibilityLabel("Command")
+        if !machines.isDemo {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { commandMode = true } label: { Image(systemName: "sparkles") }
+                    .accessibilityLabel("Command")
+            }
         }
         // Few enough buttons that iOS never folds them into its own overflow ⋯, which
         // is rebuilt whenever any agent updates and then doesn't open. This menu's
         // content never changes, so it stays put while you tap.
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
-                Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
                 Button { showResults = true } label: { Label("Results", systemImage: "photo.on.rectangle.angled") }
-                Button { showNights = true } label: { Label("Night runs", systemImage: "moon.stars") }
                 Button { showTerminals = true } label: { Label("Terminal", systemImage: "apple.terminal") }
-                if UIDevice.current.userInterfaceIdiom == .pad {
-                    Button { showFleet = true } label: { Label("Fleet", systemImage: "point.3.connected.trianglepath.dotted") }
+                if !machines.isDemo {
+                    Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
+                    Button { showNights = true } label: { Label("Night runs", systemImage: "moon.stars") }
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        Button { showFleet = true } label: { Label("Fleet", systemImage: "point.3.connected.trianglepath.dotted") }
+                    }
+                    Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
+                    Divider()
+                    if let startDemo {
+                        #if !targetEnvironment(macCatalyst)
+                        Button("Try a demo", systemImage: "play.circle", action: startDemo)
+                        #endif
+                    }
+                    Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                 }
-                Button { showUsage = true } label: { Label("Usage", systemImage: "chart.bar") }
-                Divider()
-                Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
             } label: { Image(systemName: "ellipsis.circle") }
                 .accessibilityLabel("More")
         }
@@ -451,7 +462,7 @@ struct SessionListView: View {
     #if targetEnvironment(macCatalyst)
     /// The sessions in the order the list shows them (folded sections and helpers left out).
     private var shownOrder: [String] {
-        if order.mode == .fixed {
+        if !machines.isDemo && order.mode == .fixed {
             let tops = order.ordered(all)
             let topIds = Set(tops.map(\.id))
             return SessionLine.lines(tops + all.filter { !topIds.contains($0.id) }, open: openHelpers, shut: shutHelpers)
@@ -482,7 +493,7 @@ struct SessionListView: View {
                 }
                 .macHoverHighlight(cornerRadius: 6)
                 .help("New Session (⌘N)")
-                .disabled(!machines.all.contains { $0.state == .connected })
+                .disabled(machines.isDemo || !machines.all.contains { $0.state == .connected })
                 // Inbox, Command and Pipeline are the sidebar's first rows; Usage
                 // and Settings live in the menu bar (View, Styrman → Settings… ⌘,).
                 Spacer(minLength: 4)
@@ -796,7 +807,7 @@ struct SessionListView: View {
                     Label("Open Folder in Terminal", systemImage: "terminal")
                 }
             }
-            if order.mode == .fixed, parent == nil {
+            if !machines.isDemo && order.mode == .fixed, parent == nil {
                 Divider()
                 Button { withAnimation(.snappy) { order.moveToTop(s.id) } } label: {
                     Label("Move to Top", systemImage: "arrow.up.to.line")
@@ -864,8 +875,17 @@ struct SessionListView: View {
                     .padding(.horizontal, Theme.Spacing.lg)
                 VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                     if who.id != s.id { HelperAsks(helper: who) }
-                    SessionQuickApproval(session: who.id, cwd: who.cwd, permission: permission)
-                        .environment(connection)
+                    if permission.isQuestion,
+                       let question = AgentQuestion.all(in: permission.tool.input).first {
+                        Button { show(who.id) } label: {
+                            Label(question.question, systemImage: "questionmark.bubble")
+                                .font(.subheadline)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        SessionQuickApproval(session: who.id, cwd: who.cwd, permission: permission)
+                            .environment(connection)
+                    }
                 }
                 .id(permission.request)
                 .padding(.horizontal, Theme.Spacing.lg)
@@ -892,7 +912,7 @@ struct SessionListView: View {
             Button("Rename") { renaming = s }.tint(.blue)
         }
         .contextMenu {
-            if order.mode == .fixed, parent == nil {
+            if !machines.isDemo && order.mode == .fixed, parent == nil {
                 Button { withAnimation(.snappy) { order.moveToTop(s.id) } } label: {
                     Label("Move to top", systemImage: "arrow.up.to.line")
                 }

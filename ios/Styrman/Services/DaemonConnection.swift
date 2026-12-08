@@ -5,6 +5,16 @@ import CryptoKit
 import Foundation
 import Observation
 
+/// A local peer for the same commands and API requests used by the live connection.
+@MainActor
+protocol LocalDaemon {
+    var host: String { get }
+    func start(on connection: DaemonConnection)
+    func send(_ message: ClientMsg, on connection: DaemonConnection) -> Bool
+    func request(_ path: String, query: [URLQueryItem], method: String, body: Data?,
+                 on connection: DaemonConnection) throws -> (Data, Int)
+}
+
 @MainActor
 @Observable
 final class DaemonConnection {
@@ -184,6 +194,9 @@ final class DaemonConnection {
     /// The machines this one is among (pairing and forgetting go through them).
     @ObservationIgnored weak var machines: Machines?
 
+    @ObservationIgnored private var local: (any LocalDaemon)?
+    var isDemo: Bool { local != nil }
+
     /// `nil` credentials: a connection about to be paired.
     init(credentials: Credentials?) {
         let cfg = URLSessionConfiguration.default
@@ -200,6 +213,25 @@ final class DaemonConnection {
         self.host = credentials?.host ?? ""
         self.state = credentials == nil ? .unpaired : .offline("Not connected yet")
         restoreOutbox()
+    }
+
+    convenience init(local: any LocalDaemon) {
+        self.init(credentials: nil)
+        self.local = local
+        host = local.host
+        state = .connected
+        shellSupported = true
+        ideasSupported = false
+        local.start(on: self)
+    }
+
+    /// Feed synthetic responses through the same reducers as daemon responses.
+    func receiveLocal(_ message: ServerMsg) {
+        guard isDemo else { return }
+        if case .event(let event) = message {
+            timeline(for: event.session).isLive = true
+        }
+        handle(message, frame: Data())
     }
 
     // MARK: Outbox
@@ -333,6 +365,7 @@ final class DaemonConnection {
     }
 
     func disconnect() {
+        guard !isDemo else { return }
         retryDelay?.cancel()
         retryDelay = nil
         backoff = .seconds(1)
@@ -455,6 +488,10 @@ final class DaemonConnection {
 
     /// Send a message; `failed` runs (on the main actor) if it didn't leave the phone.
     private func send(_ msg: ClientMsg, failed: (@MainActor () -> Void)? = nil) {
+        if let local {
+            if !local.send(msg, on: self) { failed?() }
+            return
+        }
         guard let task, let data = try? encoder.encode(msg), let text = String(data: data, encoding: .utf8) else {
             failed?()
             return
@@ -795,6 +832,7 @@ final class DaemonConnection {
     func timeline(for id: String) -> SessionTimeline {
         if let t = timelines[id] { return t }
         let t = SessionTimeline(sessionId: id)
+        t.isLive = isDemo
         timelines[id] = t
         loadHistory(id, timeline: t)
         return t
@@ -850,6 +888,7 @@ final class DaemonConnection {
     }
 
     private func unsubscribe(_ id: String) {
+        guard !isDemo else { return }
         // Let the outstanding acknowledgement distinguish this request from a
         // new watch of the same session on this socket.
         if subscriptions[id] == nil { send(.unsubscribe(session: id)) }
@@ -1238,6 +1277,7 @@ final class DaemonConnection {
     /// A call to the Mac's HTTP API with this phone's token (used by Results and Decks).
     func httpCall(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
                   body: Data? = nil, timeout: TimeInterval = 30, ephemeral: Bool = false) async throws -> (Data, Int) {
+        if let local { return try local.request(path, query: query, method: method, body: body, on: self) }
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
         let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
         var c = URLComponents(url: base.appending(path: path), resolvingAgainstBaseURL: false)

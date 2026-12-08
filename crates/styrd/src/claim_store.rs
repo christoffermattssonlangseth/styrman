@@ -224,7 +224,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn migrates_safely_from_v14_to_v15() {
+    fn migrates_claims_from_v14() {
         let dir = tempdir().unwrap();
         let db = dir.path().join("styrman.db");
 
@@ -241,13 +241,13 @@ mod tests {
             .unwrap();
         }
 
-        // Re-opening must migrate forward cleanly to v15.
+        // Re-opening must migrate forward cleanly to the current schema.
         let store = Store::open(&db).unwrap();
         let version: i64 = store
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, super::super::SCHEMA_VERSION);
 
         let claim = store
             .upsert_claim(ClaimKind::Session, "sess-1", "p-anna", "Anna", 1000, None)

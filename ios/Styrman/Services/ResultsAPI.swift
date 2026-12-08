@@ -30,12 +30,12 @@ extension DaemonConnection {
     /// A version's bytes. A version never changes, so they're cached in memory.
     func resultFile(_ id: String, version: Int) async throws -> Data {
         let key = "\(credentials?.deviceId ?? "")/\(id)/\(version)" as NSString
-        if let hit = ResultFileCache.shared.object(forKey: key) { return hit as Data }
+        if !isDemo, let hit = ResultFileCache.shared.object(forKey: key) { return hit as Data }
         let (data, status) = try await httpCall("v1/results/\(id)/file",
                                                 query: [URLQueryItem(name: "version", value: String(version))],
                                                 timeout: 60)
         guard status == 200 else { throw Self.resultsFailure(status, data) }
-        ResultFileCache.shared.setObject(data as NSData, forKey: key, cost: data.count)
+        if !isDemo { ResultFileCache.shared.setObject(data as NSData, forKey: key, cost: data.count) }
         return data
     }
 

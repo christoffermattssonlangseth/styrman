@@ -60,7 +60,7 @@ extension DaemonConnection {
         #if DEBUG
         if isFixture { return }
         #endif
-        guard state == .connected, credentials != nil else { return }
+        guard state == .connected, credentials != nil || isDemo else { return }
         do {
             let list = try await fetchDecks()
             self.decks = list

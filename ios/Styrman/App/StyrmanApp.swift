@@ -5,6 +5,8 @@ struct StyrmanApp: App {
     @UIApplicationDelegateAdaptor private var appDelegate: AppDelegate
     @State private var machines = Machines()
     @State private var pendingLink: PairingLink?
+    @State private var demo: Machines?
+    @State private var showPairing = false
     @Environment(\.scenePhase) private var scenePhase
     #if targetEnvironment(macCatalyst)
     @Environment(\.openWindow) private var openWindow
@@ -15,50 +17,20 @@ struct StyrmanApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(pendingLink: $pendingLink)
-                .environment(machines)
-                .environment(connection)
-                .tint(Theme.accent)
-                .onOpenURL { url in
-                    // styrman://session/<id>: from the Live Activity or the widget.
-                    if url.scheme == "styrman", url.host() == "session", let id = url.pathComponents.dropFirst().first {
-                        machines.open(session: id)
-                    } else if let link = PairingLink(url: url) {
-                        pendingLink = link
-                    }
+            #if targetEnvironment(macCatalyst)
+            liveRoot
+            #else
+            Group {
+                if let demo {
+                    DemoSessionList(onPair: leaveDemo)
+                        .environment(demo)
+                        .environment(demo.current)
+                } else {
+                    liveRoot
                 }
-                .onChange(of: connection.sessions, initial: true) { _, sessions in
-                    LiveActivities.shared.connection = connection
-                    if connection.state == .connected {
-                        LiveActivities.shared.update(sessions, host: connection.host)
-                    }
-                }
-                .onChange(of: connection.state, initial: true) { _, state in
-                    // Whether the Mac has natural voices (and wake them up).
-                    Speaker.shared.connection = connection
-                    if state == .connected { Task { await Speaker.shared.refreshMac() } }
-                }
-                .onChange(of: connection.sessionsLoaded) { _, loaded in
-                    if loaded {
-                        LiveActivities.shared.update(connection.sessions, host: connection.host)
-                    }
-                }
-                .onChange(of: scenePhase, initial: true) { _, phase in
-                    switch phase {
-                    case .active:
-                        appDelegate.machines = machines
-                        IdeasStore.shared.machines = machines
-                        machines.setActive(true)
-                        if let leftAt = AwayTracker.consumeIfAway() {
-                            machines.requestDigest(sinceMs: leftAt)
-                        }
-                        if machines.paired { Task { await AppDelegate.enablePush() } }
-                    case .background:
-                        AwayTracker.recordLeft()
-                        machines.setActive(false)
-                    default: break
-                    }
-                }
+            }
+            .tint(Theme.accent)
+            #endif
         }
         #if targetEnvironment(macCatalyst)
         .commands {
@@ -168,20 +140,85 @@ struct StyrmanApp: App {
         .defaultSize(width: 560, height: 640)
         #endif
     }
+    private func enterDemo() {
+        machines.setActive(false)
+        LiveActivities.shared.connection = nil
+        Speaker.shared.connection = nil
+        appDelegate.machines = nil
+        IdeasStore.shared.machines = nil
+        demo = DemoConnection.machines()
+    }
+
+    private func leaveDemo() {
+        showPairing = true
+        demo = nil
+    }
+
+    private var liveRoot: some View {
+        RootView(pendingLink: $pendingLink, showPairing: $showPairing)
+            .environment(\.startDemo, enterDemo)
+            .environment(machines)
+            .environment(connection)
+            .tint(Theme.accent)
+            .onOpenURL { url in
+                // styrman://session/<id>: from the Live Activity or the widget.
+                if url.scheme == "styrman", url.host() == "session", let id = url.pathComponents.dropFirst().first {
+                    machines.open(session: id)
+                } else if let link = PairingLink(url: url) {
+                    pendingLink = link
+                }
+            }
+            .onChange(of: connection.sessions, initial: true) { _, sessions in
+                LiveActivities.shared.connection = connection
+                if connection.state == .connected {
+                    LiveActivities.shared.update(sessions, host: connection.host)
+                }
+            }
+            .onChange(of: connection.state, initial: true) { _, state in
+                // Whether the Mac has natural voices (and wake them up).
+                Speaker.shared.connection = connection
+                if state == .connected { Task { await Speaker.shared.refreshMac() } }
+            }
+            .onChange(of: connection.sessionsLoaded) { _, loaded in
+                if loaded {
+                    LiveActivities.shared.update(connection.sessions, host: connection.host)
+                }
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                switch phase {
+                case .active:
+                    appDelegate.machines = machines
+                    IdeasStore.shared.machines = machines
+                    machines.setActive(true)
+                    if let leftAt = AwayTracker.consumeIfAway() {
+                        machines.requestDigest(sinceMs: leftAt)
+                    }
+                    if machines.paired { Task { await AppDelegate.enablePush() } }
+                case .background:
+                    AwayTracker.recordLeft()
+                    machines.setActive(false)
+                default: break
+                }
+            }
+    }
 }
 
 struct RootView: View {
     @Environment(Machines.self) private var machines
     @Binding var pendingLink: PairingLink?
+    @Binding var showPairing: Bool
 
     var body: some View {
         @Bindable var machines = machines
         Group {
-            if !machines.paired {
-                PairingView()
+            if showPairing || !machines.paired {
+                PairingView(onBack: machines.paired ? { showPairing = false } : nil)
             } else {
                 SessionListView()
             }
+        }
+        .onChange(of: machines.all.map(\.credentials?.deviceId)) {
+            if machines.paired { showPairing = false }
         }
         .sheet(item: $pendingLink) { link in
             ConfirmPairingView(link: link)
@@ -203,4 +240,46 @@ struct RootView: View {
 
 extension PairingLink: Identifiable {
     var id: String { wsURL.absoluteString + code }
+}
+
+extension EnvironmentValues {
+    @Entry var startDemo: (() -> Void)? = nil
+    @Entry var pairFromDemo: (() -> Void)? = nil
+}
+
+struct DemoSessionList: View {
+    let onPair: () -> Void
+
+    var body: some View {
+        SessionListView()
+            .modifier(DemoBanner())
+            .environment(\.pairFromDemo, onPair)
+    }
+}
+
+/// Also applied to the standard sheets, where the parent banner is covered.
+struct DemoBanner: ViewModifier {
+    @Environment(\.pairFromDemo) private var pair
+
+    func body(content: Content) -> some View {
+        if let pair {
+            content.safeAreaInset(edge: .top, spacing: 0) {
+                HStack {
+                    Label("Demo", systemImage: "play.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Demo Mac")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Pair your Mac", action: pair)
+                        .font(.subheadline.weight(.semibold))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.regularMaterial)
+            }
+        } else {
+            content
+        }
+    }
 }

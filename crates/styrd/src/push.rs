@@ -1,10 +1,4 @@
-//! Push notifications through Apple's APNs, straight from the daemon (token auth:
-//! an ES256 JWT signed with the team's `.p8` key). Apple's push service is the only
-//! third party Styrman talks to, and by default it only sees "agent · repo needs
-//! your approval / finished": no commands, code or replies unless `details` is on.
-//!
-//! Config lives in the data dir: `apns.json` + `apns-key.p8` (0600), written by
-//! `styr push setup`.
+//! Phone notifications through APNs and FCM, directly or through the push relay.
 
 use crate::daemon::{BusMsg, Daemon};
 use anyhow::{Context, Result};
@@ -15,14 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use styr_core::event::{EventKind, TurnEndReason, now_ms};
 use styr_core::ids::SessionId;
+use styr_core::phone::PushPlatform;
 
 pub const CONFIG_FILE: &str = "apns.json";
 pub const KEY_FILE: &str = "apns-key.p8";
 /// Credentials for a push relay (`styr push relay <url>`), used when there's no own key.
 pub const RELAY_FILE: &str = "relay.json";
 /// What the relay accepts (it refuses longer text: only short alerts pass through it).
-const RELAY_MAX_TITLE: usize = 120;
-const RELAY_MAX_BODY: usize = 240;
+pub(crate) const RELAY_MAX_TITLE: usize = 120;
+pub(crate) const RELAY_MAX_BODY: usize = 240;
 
 /// A push relay registration: the relay holds the app publisher's APNs key, so people
 /// without an Apple developer key still get notifications. It only ever receives the
@@ -102,64 +97,86 @@ pub enum SendResult {
 
 pub struct Pusher {
     pub cfg: PushConfig,
-    mode: Mode,
+    apns_key: Option<jsonwebtoken::EncodingKey>,
+    fcm: Option<crate::fcm::Fcm>,
+    relay: Option<RelayConfig>,
     client: reqwest::Client,
     jwt: Mutex<Option<(String, Instant)>>,
-}
-
-enum Mode {
-    /// Our own APNs key (`styr push setup`).
-    Direct(jsonwebtoken::EncodingKey),
-    Relay(RelayConfig),
 }
 
 impl Pusher {
     /// `Ok(None)` when push isn't set up.
     pub fn load(dir: &Path) -> Result<Option<Self>> {
         let cfg_path = dir.join(CONFIG_FILE);
-        if !cfg_path.exists() {
-            let relay_path = dir.join(RELAY_FILE);
-            if !relay_path.exists() {
-                return Ok(None);
-            }
-            let relay: RelayConfig = serde_json::from_slice(&std::fs::read(&relay_path)?)
-                .context("reading relay.json")?;
-            return Ok(Some(Self {
-                cfg: PushConfig {
+        let (mut cfg, apns_key) = if cfg_path.exists() {
+            let cfg =
+                serde_json::from_slice(&std::fs::read(&cfg_path)?).context("reading apns.json")?;
+            let pem = std::fs::read(dir.join(KEY_FILE)).context("reading the APNs key")?;
+            let key = jsonwebtoken::EncodingKey::from_ec_pem(&pem)
+                .context("the APNs key is not a valid .p8 (EC) key")?;
+            (cfg, Some(key))
+        } else {
+            (
+                PushConfig {
                     key_id: String::new(),
                     team_id: String::new(),
                     topic: String::new(),
                     details: false,
                 },
-                mode: Mode::Relay(relay),
-                client: reqwest::Client::builder()
-                    .timeout(Duration::from_secs(15))
-                    .build()?,
-                jwt: Mutex::new(None),
-            }));
+                None,
+            )
+        };
+        let fcm = crate::fcm::Fcm::load(dir)?;
+        let fcm_details_path = dir.join(styr_core::paths::FCM_DETAILS_FILE);
+        if apns_key.is_none() && fcm.is_some() && fcm_details_path.exists() {
+            cfg.details = serde_json::from_slice::<serde_json::Value>(&std::fs::read(
+                fcm_details_path,
+            )?)?["details"]
+                .as_bool()
+                .unwrap_or(false);
         }
-        let cfg: PushConfig =
-            serde_json::from_slice(&std::fs::read(&cfg_path)?).context("reading apns.json")?;
-        let pem = std::fs::read(dir.join(KEY_FILE)).context("reading the APNs key")?;
-        let key = jsonwebtoken::EncodingKey::from_ec_pem(&pem)
-            .context("the APNs key is not a valid .p8 (EC) key")?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let relay_path = dir.join(RELAY_FILE);
+        let relay = if relay_path.exists() && (apns_key.is_none() || fcm.is_none()) {
+            Some(
+                serde_json::from_slice(&std::fs::read(&relay_path)?)
+                    .context("reading relay.json")?,
+            )
+        } else {
+            None
+        };
+        if apns_key.is_none() && fcm.is_none() && relay.is_none() {
+            return Ok(None);
+        }
         Ok(Some(Self {
             cfg,
-            mode: Mode::Direct(key),
-            client,
+            apns_key,
+            fcm,
+            relay,
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()?,
             jwt: Mutex::new(None),
         }))
     }
 
-    /// The relay's URL when notifications go through one.
     pub fn relay_url(&self) -> Option<&str> {
-        match &self.mode {
-            Mode::Relay(r) => Some(&r.url),
-            Mode::Direct(_) => None,
-        }
+        self.relay.as_ref().map(|r| r.url.as_str())
+    }
+
+    pub fn supports_apns(&self) -> bool {
+        self.apns_key.is_some() || self.relay.is_some()
+    }
+
+    pub(crate) fn apns_details(&self) -> bool {
+        self.send_details(PushPlatform::Apns)
+    }
+
+    fn send_details(&self, platform: PushPlatform) -> bool {
+        self.cfg.details
+            && match platform {
+                PushPlatform::Apns => self.apns_key.is_some(),
+                PushPlatform::Fcm => self.fcm.is_some(),
+            }
     }
 
     fn token(&self, key: &jsonwebtoken::EncodingKey) -> Result<String> {
@@ -178,9 +195,11 @@ impl Pusher {
     }
 
     pub async fn send(&self, device_token: &str, env: &str, n: &Notification) -> SendResult {
-        let key = match &self.mode {
-            Mode::Direct(k) => k,
-            Mode::Relay(r) => return self.send_via_relay(r, device_token, env, n).await,
+        let Some(key) = &self.apns_key else {
+            return match &self.relay {
+                Some(r) => self.send_via_relay(r, device_token, env, n).await,
+                None => SendResult::Failed("APNs is not configured".into()),
+            };
         };
         self.apns(
             key,
@@ -203,30 +222,69 @@ impl Pusher {
         payload: &serde_json::Value,
         priority: u8,
     ) -> SendResult {
-        match &self.mode {
-            Mode::Direct(k) => {
-                let topic = format!("{}.push-type.liveactivity", self.cfg.topic);
-                self.apns(
-                    k,
-                    token,
-                    env,
-                    "liveactivity",
-                    &topic,
-                    priority,
-                    None,
-                    payload,
-                )
-                .await
-            }
-            Mode::Relay(r) => {
-                self.relay_post(
-                    r,
-                    "live",
-                    &relay_live_request(token, env, payload, priority),
-                )
-                .await
-            }
+        if let Some(key) = &self.apns_key {
+            let topic = format!("{}.push-type.liveactivity", self.cfg.topic);
+            self.apns(
+                key,
+                token,
+                env,
+                "liveactivity",
+                &topic,
+                priority,
+                None,
+                payload,
+            )
+            .await
+        } else if let Some(r) = &self.relay {
+            self.relay_post(
+                r,
+                "live",
+                &relay_live_request(token, env, payload, priority),
+            )
+            .await
+        } else {
+            SendResult::Failed("APNs is not configured".into())
         }
+    }
+
+    async fn send_to_device(
+        &self,
+        device: &crate::store::DeviceRecord,
+        token: &str,
+        notification: &Notification,
+        detailed: Option<&Notification>,
+    ) -> SendResult {
+        let n = if self.send_details(device.push_platform) {
+            detailed.unwrap_or(notification)
+        } else {
+            notification
+        };
+        match device.push_platform {
+            PushPlatform::Apns => {
+                let env = device.push_env.as_deref().unwrap_or("sandbox");
+                self.send(token, env, n).await
+            }
+            PushPlatform::Fcm => self.send_fcm(token, n, &Daemon::host_name()).await,
+        }
+    }
+
+    async fn send_fcm(&self, token: &str, n: &Notification, machine: &str) -> SendResult {
+        if let Some(fcm) = &self.fcm {
+            return fcm
+                .send(&self.client, token, n, machine)
+                .await
+                .unwrap_or_else(|e| SendResult::Failed(format!("FCM: {e}")));
+        }
+        let Some(relay) = &self.relay else {
+            return SendResult::Failed("FCM is not configured".into());
+        };
+        let body = serde_json::json!({
+            "platform": "fcm",
+            "token": token,
+            "data": crate::fcm::data(n, machine, true),
+            "collapse_key": n.collapse_id,
+        });
+        self.relay_post(relay, "fcm", &body).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -331,20 +389,21 @@ impl Pusher {
     }
 }
 
+pub(crate) fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(max - 1).collect::<String>())
+    }
+}
+
 /// What we send the relay: the token and the short alert, nothing else.
 pub fn relay_request(device_token: &str, env: &str, n: &Notification) -> serde_json::Value {
-    let cut = |s: &str, max: usize| -> String {
-        if s.chars().count() <= max {
-            s.to_owned()
-        } else {
-            format!("{}…", s.chars().take(max - 1).collect::<String>())
-        }
-    };
     let mut v = serde_json::json!({
         "token": device_token,
         "env": if env == "production" { "production" } else { "sandbox" },
-        "title": cut(&n.title, RELAY_MAX_TITLE),
-        "body": cut(&n.body, RELAY_MAX_BODY),
+        "title": shorten(&n.title, RELAY_MAX_TITLE),
+        "body": shorten(&n.body, RELAY_MAX_BODY),
     });
     if let Some(s) = &n.session {
         v["session"] = s.as_str().into();
@@ -534,6 +593,16 @@ impl Daemon {
         n: &Notification,
         include_connected: bool,
     ) -> Vec<(String, SendResult)> {
+        self.push_to_devices_with_details(n, None, include_connected)
+            .await
+    }
+
+    async fn push_to_devices_with_details(
+        self: &Arc<Self>,
+        n: &Notification,
+        detailed: Option<&Notification>,
+        include_connected: bool,
+    ) -> Vec<(String, SendResult)> {
         let Some(pusher) = self.pusher() else {
             return vec![];
         };
@@ -565,13 +634,12 @@ impl Daemon {
             if !wants(&d, n.category) || !can_receive {
                 continue;
             }
-            let env = d.push_env.clone().unwrap_or_else(|| "sandbox".into());
-            let r = pusher.send(&token, &env, n).await;
+            let r = pusher.send_to_device(&d, &token, n, detailed).await;
             match &r {
                 SendResult::Sent => tracing::info!(device = %d.id, title = %n.title, "push sent"),
                 SendResult::BadToken(why) => {
-                    tracing::warn!(device = %d.id, %why, "APNs rejected the token; forgetting it");
-                    let _ = self.set_push_token(&d.id, None, None);
+                    tracing::warn!(device = %d.id, %why, "push provider rejected the token; forgetting it");
+                    let _ = self.forget_push_token(&d);
                 }
                 SendResult::Failed(why) => tracing::warn!(device = %d.id, %why, "push failed"),
             }
@@ -605,13 +673,12 @@ impl Daemon {
             if !wants(&d, n.category) || !self.device_belongs_to_person(&d.id, person_id) {
                 continue;
             }
-            let env = d.push_env.clone().unwrap_or_else(|| "sandbox".into());
-            let r = pusher.send(&token, &env, n).await;
+            let r = pusher.send_to_device(&d, &token, n, None).await;
             match &r {
                 SendResult::Sent => tracing::info!(device = %d.id, title = %n.title, "hand-off push sent"),
                 SendResult::BadToken(why) => {
-                    tracing::warn!(device = %d.id, %why, "APNs rejected the token; forgetting it");
-                    let _ = self.set_push_token(&d.id, None, None);
+                    tracing::warn!(device = %d.id, %why, "push provider rejected the token; forgetting it");
+                    let _ = self.forget_push_token(&d);
                 }
                 SendResult::Failed(why) => tracing::warn!(device = %d.id, %why, "hand-off push failed"),
             }
@@ -659,9 +726,9 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
         ) {
             continue;
         }
-        let Some(pusher) = daemon.pusher() else {
+        if daemon.pusher().is_none() {
             continue;
-        };
+        }
         let Ok(Some(summary)) = daemon.summary(&ev.session) else {
             continue;
         };
@@ -694,19 +761,18 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
         } else {
             None
         };
-        let Some(mut n) = notification_for(
-            &ev.kind,
-            &ev.session,
-            agent,
-            &repo,
-            pusher.cfg.details,
-            took,
-        ) else {
+        let Some(mut n) = notification_for(&ev.kind, &ev.session, agent, &repo, false, took) else {
             continue;
         };
         if matches!(ev.kind, EventKind::TurnEnded { .. }) {
             n.request = Some(format!("turn-{}", ev.seq));
         }
+        let detailed = notification_for(&ev.kind, &ev.session, agent, &repo, true, took).map(
+            |mut detailed| {
+                detailed.request.clone_from(&n.request);
+                detailed
+            },
+        );
         let d = daemon.clone();
         if let EventKind::PermissionRequested { request, .. } = &ev.kind {
             let request = request.clone();
@@ -716,12 +782,14 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
                 // Still unanswered? Hook approvals (Claude) and menus read off the
                 // screen (Codex, agy) both show as an open request on the session.
                 if d.request_open(&session, &request) {
-                    d.push_to_devices(&n, false).await;
+                    d.push_to_devices_with_details(&n, detailed.as_ref(), false)
+                        .await;
                 }
             });
         } else {
             tokio::spawn(async move {
-                d.push_to_devices(&n, false).await;
+                d.push_to_devices_with_details(&n, detailed.as_ref(), false)
+                    .await;
             });
         }
     }
@@ -800,6 +868,7 @@ mod tests {
             revoked: false,
             push_token: None,
             push_env: None,
+            push_platform: PushPlatform::Apns,
             activity_token: None,
             start_token: None,
             notify,
@@ -977,9 +1046,7 @@ mod tests {
         )
         .unwrap();
         let p = Pusher::load(dir.path()).unwrap().unwrap();
-        let Mode::Direct(key) = &p.mode else {
-            panic!("own key: direct mode")
-        };
+        let key = p.apns_key.as_ref().unwrap();
         let jwt = p.token(key).unwrap();
         assert_eq!(jwt.split('.').count(), 3);
         assert_eq!(p.token(key).unwrap(), jwt, "cached");

@@ -25,3 +25,11 @@ Notes:
   relay once it's deployed).
 - `ITSAppUsesNonExemptEncryption` is `false` (only Apple's TLS/WebSocket), so no export
   compliance questions. `PrivacyInfo.xcprivacy` declares no tracking and no collected data.
+
+## App Review notes
+
+> Tap **Try a demo** on the first screen to open Demo Mac. You can try agent
+> conversations, answer an approval or a question, swipe the review cards, and
+> open a simulated terminal from the More menu. The demo works offline without
+> a Mac, an account, or a pairing code. Tap **Pair your Mac** in the Demo banner
+> to return to pairing.

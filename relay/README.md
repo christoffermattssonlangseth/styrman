@@ -1,49 +1,101 @@
 # Styrman push relay
 
-People who install Styrman from TestFlight/Homebrew don't have the Apple key that
-sends notifications to the Styrman app. This tiny Cloudflare Worker holds it (as a
-secret) and delivers short alerts for them.
+The Cloudflare Worker delivers short push alerts to Android through Firebase
+Cloud Messaging (FCM) and to iPhone through Apple Push Notification service
+(APNs). Each Mac registers once and gets its own credentials. The relay limits
+pushes to 200 per Mac per hour and registrations to 10 per IP per hour.
 
-What it sees, per notification: the phone's push token, a short alert such as
-"Codex · styrman / Needs your approval" (≤ 240 characters) and, for approvals, the
-request's random id (the phone uses it to fetch the command from the Mac over the
-tailnet). For the Live Activity (`POST /v1/live`): the activity's push token, counts
-of working and waiting agents, and up to three agent · folder · status rows.
-Anything else is rejected. No commands, code or replies: Styrman always turns details
-off when it uses a relay. Each Mac registers once and gets its own credentials; pushes are
-rate-limited per Mac (200/hour) and registrations per IP (10/hour).
+A session alert contains the phone's push token, a title such as “Codex ·
+styrman”, a short status such as “Needs your approval”, and IDs the app can use
+to look up the session or request on the Mac. Android alerts also carry the
+Mac's name. Live Activity updates carry summary counts and up to three
+agent · folder · status rows. Commands, code, and reply excerpts stay off the
+relay.
 
-## Deploy (once)
+## Set up Firebase for Android
 
-You need a Cloudflare account (the free plan is enough) and the APNs key
-(`AuthKey_NQ6KX5Y2L6.p8`).
+1. Open the [Firebase console](https://console.firebase.google.com/), choose
+   **Create a project**, name it, and finish setup. Google Analytics is optional.
+2. On the project overview, click the Android icon to add an app. Enter
+   `com.christoffermattssonlangseth.styrman` as the Android package name and
+   click **Register app**. You can leave the SHA-1 field blank for push.
+3. Click **Download google-services.json**. Put the file at
+   `android/app/google-services.json` in the Android app checkout before building
+   the app. Keep the filename exactly as shown. Use the Android app branch
+   with FCM support. [Firebase Android setup](https://firebase.google.com/docs/android/setup)
+4. In Firebase, open the gear menu, then **Project settings → Cloud Messaging**.
+   Confirm that **Firebase Cloud Messaging API (V1)** is enabled. If it is disabled,
+   follow the link to Google Cloud and enable the API for this project.
+5. In **Project settings → Service accounts → Firebase Admin SDK**, click
+   **Generate new private key**, then confirm with **Generate key**. Save the
+   download as `~/Downloads/styrman-firebase-service-account.json` for the
+   commands below. Keep this key private. [FCM HTTP v1 setup](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+
+## Deploy the Worker
+
+For a relay you already run, keep its existing Worker name, KV namespace ID,
+and Apple settings in `wrangler.toml`, then skip the namespace creation step.
+For a new relay, use a Cloudflare account with Workers enabled.
+
+1. From the repository root, run:
+
+   ```sh
+   cd relay
+   npm ci
+   npx wrangler login
+   ```
+
+2. For a new relay, run `npx wrangler kv namespace create INSTALLS`. Copy the
+   returned namespace ID into the `id` field under `[[kv_namespaces]]` in
+   `wrangler.toml`.
+3. Deploy the Worker and upload the Firebase service account as a Worker secret.
+   Save the HTTPS Worker URL printed by Wrangler.
+
+   ```sh
+   npx wrangler deploy
+   npx wrangler secret put FCM_SERVICE_ACCOUNT < ~/Downloads/styrman-firebase-service-account.json
+   ```
+
+4. If the relay should also serve iPhone notifications, set `APNS_KEY_ID`,
+   `APNS_TEAM_ID`, and `APNS_TOPIC` in `wrangler.toml` for your Apple key and app.
+   Deploy any changes to those settings, then upload the APNs key if the Worker
+   does not already have it.
+
+   ```sh
+   npx wrangler deploy
+   npx wrangler secret put APNS_KEY < ~/Downloads/AuthKey_NQ6KX5Y2L6.p8
+   ```
+
+   Use the path to your actual `.p8` file. Wrangler deploys each secret when
+   you upload it. [Cloudflare Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+
+## Check Android delivery
+
+On the Mac running a build with FCM support, register the Worker URL. Then open
+the paired Android app and allow notifications. Run status and send a test.
 
 ```sh
-cd relay
-npm install
-npx wrangler login
-npx wrangler kv namespace create INSTALLS     # paste the printed id into wrangler.toml
-npx wrangler secret put APNS_KEY < ~/Downloads/AuthKey_NQ6KX5Y2L6.p8
-npx wrangler deploy                           # prints https://styrman-push-relay.<you>.workers.dev
+styr push relay https://styrman-push-relay.YOUR-SUBDOMAIN.workers.dev
+styr push status
+styr push test
 ```
 
-## Check it end to end
+Status lists the Android phone with `(fcm)` after its name. The test should show
+`Sent` and the phone should display a Styrman notification. If the Mac already
+uses this Worker, you can reuse its relay registration.
 
-On a Mac whose phone is paired (temporarily move your own key aside, since an own
-key takes precedence):
+For direct development delivery, use the same project's service account key on
+the Mac. A direct key takes precedence for its platform.
 
 ```sh
-mv ~/Library/Application\ Support/Styrman/apns.json /tmp/apns.json.bak
-styr push relay https://styrman-push-relay.<you>.workers.dev
-styr push test          # the phone should get "Styrman" / test notification
-mv /tmp/apns.json.bak ~/Library/Application\ Support/Styrman/apns.json && styr push status
+styr push setup --fcm ~/Downloads/styrman-firebase-service-account.json
+styr push status
+styr push test
 ```
-
-If `styr push test` reports `relay: 502 …`, the relay couldn't talk to Apple; the
-reason is Apple's (e.g. `BadDeviceToken` for a sandbox token sent to production).
 
 ## Tests
 
 ```sh
-npm test     # request validation, payload shape, JWT signing (Node's test runner)
+cd relay
+npm test
 ```

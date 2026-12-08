@@ -122,7 +122,7 @@ struct InboxView: View {
     var openDeck: ((DeckSummary, DaemonConnection) -> Void)? = nil
     var initialClaimFilter: InboxClaimFilter = .all
 
-    @State private var cleared = InboxCleared.load()
+    @State private var cleared = InboxCleared()
     @State private var presentedDeck: (deck: DeckSummary, connection: DaemonConnection)?
     @State private var claimFilter: InboxClaimFilter = .all
     @State private var activeClaimTarget: ClaimTarget?
@@ -296,7 +296,8 @@ struct InboxView: View {
                                 open: { open(session.id) },
                                 markDone: {
                                     withAnimation(Theme.Motion.snappy) {
-                                        cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs)
+                                        cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs,
+                                                         saveTo: machines.isDemo ? nil : .standard)
                                     }
                                 },
                                 openClaim: {
@@ -321,7 +322,7 @@ struct InboxView: View {
         .background(Theme.canvas)
         .navigationTitle("Inbox")
         .onAppear {
-            cleared = InboxCleared.load()
+            if !machines.isDemo { cleared = InboxCleared.load() }
             claimFilter = initialClaimFilter
         }
         .task {

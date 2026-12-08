@@ -1318,48 +1318,6 @@ pub fn claude_mode(contents: &str) -> Option<&'static str> {
         .then_some("default")
 }
 
-/// agy's menus (permissions, file edits, plan approvals, questions, workspace trust):
-///
-/// ```text
-/// Requesting permission for:
-///    touch agy-probe2.txt
-/// Run this command?
-/// > 1. Yes, run command
-///   2. Yes, and always allow in this conversation for …
-///   4. No, cancel
-///
-///   ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
-/// ```
-///
-/// Anchored on the live footer at the bottom of the screen and parsed upward, so
-/// wrapped options stay intact, a `?` in the command/detail never cuts the prompt
-/// short, and past transcript text that looks like a menu is ignored.
-pub fn detect_agy_prompt(screen: &str) -> Option<TerminalPrompt> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let footer = agy_footer(&lines)?;
-    // Options sit directly above the footer (blank lines aside).
-    let mut end = footer;
-    while end > 0 && lines[end - 1].trim().is_empty() {
-        end -= 1;
-    }
-    if end == 0 {
-        return None;
-    }
-    let (first_option, options, selected) =
-        parse_agy_numbered(&lines, end).or_else(|| parse_agy_unnumbered(&lines, end))?;
-    let block_start = first_option.saturating_sub(30);
-    let title_at = find_agy_title(&lines, block_start, first_option)?;
-    let title = lines[title_at].trim().to_owned();
-    let detail = agy_detail(&lines, block_start, title_at, first_option);
-    Some(TerminalPrompt {
-        title,
-        detail: detail.join("\n"),
-        options,
-        selected,
-        keys: Vec::new(),
-    })
-}
-
 /// Claude's "trust this folder?" question, the one menu of Claude's that comes before
 /// any hook can ask the phone (its other questions do come through hooks):
 /// ` Accessing workspace:` / the folder / `❯ No, exit` / `  Yes, I trust this folder` /
@@ -1424,238 +1382,9 @@ pub fn detect_claude_prompt(screen: &str) -> Option<TerminalPrompt> {
     })
 }
 
-/// Live footer at the bottom of an agy menu (case-insensitive):
-/// `↑/↓ Navigate · tab Amend · …`, `↑/↓ Navigate · enter Confirm`,
-/// `↑/↓ navigate · 1-3 select · enter confirm · esc dismiss`,
-/// `y/enter confirm · n/esc cancel`.
-/// Nothing like `? for shortcuts` (the idle input box) may sit below it.
-fn agy_footer(lines: &[&str]) -> Option<usize> {
-    let footer = lines.iter().rposition(|l| {
-        let lower = l.to_lowercase();
-        (lower.contains("↑/↓") && lower.contains("navigate")) || lower.contains("enter confirm")
-    })?;
-    let below = &lines[footer + 1..];
-    if below.iter().any(|l| l.contains("? for shortcuts")) {
-        return None;
-    }
-    // At most agy's status bar (mode · model · effort) may appear below the footer.
-    if below.iter().filter(|l| !l.trim().is_empty()).count() > 3 {
-        return None;
-    }
-    Some(footer)
-}
-
-/// Numbered agy options above `end` (`> 1. Label` / `  2. Label`), joining wrapped
-/// continuation lines onto their option.
-fn parse_agy_numbered(lines: &[&str], end: usize) -> Option<(usize, Vec<String>, usize)> {
-    let continuation = |l: &str| {
-        let t = l.trim_start();
-        !t.is_empty() && l.len() - t.len() >= 4 && numbered(l).is_none()
-    };
-    let mut first = end;
-    while first > 0 && (numbered(lines[first - 1]).is_some() || continuation(lines[first - 1])) {
-        first -= 1;
-    }
-    while first < end && numbered(lines[first]).is_none() {
-        first += 1;
-    }
-    let mut options: Vec<String> = Vec::new();
-    let mut selected = None;
-    for l in &lines[first..end] {
-        match numbered(l) {
-            Some((marked, label)) => {
-                if marked {
-                    selected = Some(options.len());
-                }
-                options.push(label.trim().to_owned());
-            }
-            None => {
-                let last = options.last_mut()?;
-                if !last.ends_with('-') && !last.ends_with('/') {
-                    last.push(' ');
-                }
-                last.push_str(l.trim());
-            }
-        }
-    }
-    let selected = selected?;
-    (options.len() >= 2).then_some((first, options, selected))
-}
-
-/// Unnumbered agy options above `end` (`> Yes, I trust this folder` / `  No, exit`),
-/// joining deeper-indented wrapped lines onto the option above them.
-fn parse_agy_unnumbered(lines: &[&str], end: usize) -> Option<(usize, Vec<String>, usize)> {
-    let mut first = end;
-    while first > 0 && !lines[first - 1].trim().is_empty() {
-        first -= 1;
-    }
-    let block = &lines[first..end];
-    // Find the column where option text starts (from the `> ` marked line, or the
-    // shallowest non-empty line in the block).
-    let marker_col = block.iter().find_map(|l| {
-        let lead = l.len() - l.trim_start().len();
-        l.trim_start().starts_with('>').then_some(lead)
-    })?;
-    let text_col = marker_col + 2;
-    let mut options: Vec<String> = Vec::new();
-    let mut selected = None;
-    for l in block {
-        let t = l.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let lead = l.len() - l.trim_start().len();
-        if let Some(rest) = t.strip_prefix('>') {
-            selected = Some(options.len());
-            options.push(rest.trim().to_owned());
-        } else if !options.is_empty() && lead >= text_col + 2 {
-            let last = options.last_mut().expect("checked");
-            if !last.ends_with('-') && !last.ends_with('/') {
-                last.push(' ');
-            }
-            last.push_str(t);
-        } else {
-            options.push(t.to_owned());
-        }
-    }
-    let selected = selected?;
-    (options.len() >= 2).then_some((first, options, selected))
-}
-
-/// The heading line of a permission block (`Requesting permission for:`,
-/// `Requesting your permission to open URL:`, `Requesting permission for a one-time
-/// admin escalation. …`), not the question itself.
-fn is_agy_permission_heading(t: &str) -> bool {
-    t.starts_with("Requesting permission") || t.starts_with("Requesting your permission")
-}
-
-/// The question or prompt title above `first_option`: prefers the last `?` line,
-/// else a `Question …` line or a `…:` prompt (such as `Select login method:`) that
-/// isn't a section header like `Accessing workspace:`.
-fn find_agy_title(lines: &[&str], block_start: usize, first_option: usize) -> Option<usize> {
-    let slice = &lines[block_start..first_option];
-    if let Some(rel) = slice.iter().rposition(|l| l.trim().ends_with('?')) {
-        return Some(block_start + rel);
-    }
-    slice
-        .iter()
-        .rposition(|l| {
-            let t = l.trim();
-            t.starts_with("Question ")
-                || (t.ends_with(':')
-                    && !is_agy_permission_heading(t)
-                    && !t.contains("Accessing workspace:"))
-        })
-        .map(|rel| block_start + rel)
-}
-
-/// Detail lines for an agy menu: what sits under a permission/workspace/plan heading
-/// above `title_at`, plus any explanatory lines between `title_at` and the options.
-fn agy_detail(
-    lines: &[&str],
-    block_start: usize,
-    title_at: usize,
-    first_option: usize,
-) -> Vec<String> {
-    let mut detail: Vec<String> = Vec::new();
-    let above = &lines[block_start..title_at];
-    if let Some(rel) = above
-        .iter()
-        .rposition(|l| is_agy_permission_heading(l.trim()))
-    {
-        let req = block_start + rel;
-        let from = if lines[req].trim().ends_with(':') {
-            req + 1
-        } else {
-            req
-        };
-        for l in &lines[from..title_at] {
-            let t = l.trim();
-            if !t.is_empty() {
-                detail.push(t.to_owned());
-            }
-        }
-    } else if let Some(rel) = above
-        .iter()
-        .rposition(|l| l.contains("Accessing workspace:"))
-    {
-        let ws = block_start + rel;
-        if let Some(path) = lines[ws + 1..title_at]
-            .iter()
-            .map(|l| l.trim())
-            .find(|p| !p.is_empty())
-        {
-            detail.push(path.to_owned());
-        }
-    } else if let Some(rel) = above
-        .iter()
-        .rposition(|l| l.trim().starts_with("Your Plan:"))
-    {
-        let plan = block_start + rel;
-        for l in &lines[plan..title_at] {
-            let t = l.trim();
-            if !t.is_empty() {
-                detail.push(t.to_owned());
-            }
-        }
-    } else {
-        // E.g. "Edit: src/main.rs" / "New file: foo.txt" right above the question.
-        let mut cur = title_at;
-        while cur > block_start && lines[cur - 1].trim().is_empty() {
-            cur -= 1;
-        }
-        let mut top = cur;
-        while top > block_start && !lines[top - 1].trim().is_empty() {
-            top -= 1;
-        }
-        let labelled = |t: &str| {
-            [
-                "Edit: ",
-                "New file: ",
-                "File: ",
-                "Path: ",
-                "URL: ",
-                "Tool: ",
-                "Reason: ",
-            ]
-            .iter()
-            .any(|p| t.starts_with(p))
-        };
-        if lines[top..cur].iter().any(|l| labelled(l.trim())) {
-            for l in &lines[top..cur] {
-                let t = l.trim();
-                if !t.is_empty() {
-                    detail.push(t.to_owned());
-                }
-            }
-        }
-    }
-    for l in &lines[title_at + 1..first_option] {
-        let t = l.trim();
-        if !t.is_empty() {
-            detail.push(t.to_owned());
-        }
-    }
-    detail
-}
-
+pub use styr_core::agy_menu::detect_agy_prompt;
+use styr_core::agy_menu::numbered;
 pub use styr_core::codex_menu::detect_codex_prompt;
-
-/// `› 2. Label` / `  1. Label` → (selected, label).
-fn numbered(line: &str) -> Option<(bool, &str)> {
-    let t = line.trim_start();
-    let (marked, rest) = match t.strip_prefix('›').or_else(|| t.strip_prefix('>')) {
-        Some(r) => (true, r.trim_start()),
-        None => (false, t),
-    };
-    let digits = rest.chars().take_while(char::is_ascii_digit).count();
-    if digits == 0 {
-        return None;
-    }
-    rest[digits..]
-        .strip_prefix(". ")
-        .map(|l| (marked, l.trim_end()))
-}
 
 pub fn run(
     bin: &Path,
@@ -2105,7 +1834,6 @@ pub fn run(
     Ok(code)
 }
 
-
 /// Codex is at its input box: no menu open, and the box or its footer is on screen.
 /// The footer changes with the width (a narrow pane drops "? for shortcuts" and shows
 /// "← for agents  ⚠ 3 warnings"), so any of these marks counts.
@@ -2183,6 +1911,18 @@ struct Waiting {
     shown: Option<TerminalPrompt>,
 }
 
+/// The same dialog text, ignoring the highlight marker and spacing.
+fn same_text(a: &str, b: &str) -> bool {
+    let flat = |s: &str| {
+        s.split_whitespace()
+            .filter(|w| !matches!(*w, ">" | "›" | "❯"))
+            .map(|w| w.trim_start_matches(['>', '›', '❯']))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    flat(a) == flat(b)
+}
+
 /// How long a dialog must stay on screen before the phone hears of it.
 const WAITING_AFTER: Duration = Duration::from_secs(5);
 
@@ -2193,7 +1933,14 @@ impl Waiting {
             return None;
         };
         if let Some(p) = &self.shown {
-            return Some(p.clone());
+            // The same dialog, perhaps with the highlight moved: the same report. A
+            // different one (agy's next approval right after the last, with its footer
+            // never leaving the screen) starts over, or the phone would keep seeing
+            // the one already answered.
+            if same_text(&p.detail, &detail) {
+                return Some(p.clone());
+            }
+            *self = Self::default();
         }
         if screen != self.last {
             self.last = screen.to_owned();
@@ -3574,6 +3321,22 @@ mod tests {
                 .is_none(),
             "gone"
         );
+    }
+
+    #[test]
+    fn the_next_dialog_right_after_the_last_is_reported_anew() {
+        let first = "Run this command?\n   git add a.md\n> 1. Yes\n  2. No\n  ↑/↓ Navigate\nesc to cancel\n";
+        let second = first.replace("a.md", "b.rs");
+        let t0 = std::time::Instant::now();
+        let mut w = Waiting::default();
+        w.check(first, t0);
+        let p = w.check(first, t0 + WAITING_AFTER).expect("first reported");
+        assert!(p.detail.contains("a.md"));
+        // Answered; agy shows its next approval with no screen in between.
+        let t1 = t0 + WAITING_AFTER + Duration::from_secs(1);
+        assert!(w.check(&second, t1).is_none(), "not the answered one again");
+        let p = w.check(&second, t1 + WAITING_AFTER).expect("second reported");
+        assert!(p.detail.contains("b.rs"), "{}", p.detail);
     }
 
     #[test]

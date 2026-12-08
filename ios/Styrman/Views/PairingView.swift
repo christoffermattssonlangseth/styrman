@@ -5,6 +5,8 @@ import VisionKit
 struct PairingView: View {
     /// Pairing one more machine (in a sheet, with a way back).
     var adding = false
+    var onBack: (() -> Void)? = nil
+    @Environment(\.startDemo) private var startDemo
     @Environment(\.dismiss) private var dismiss
     @State private var scanned: PairingLink?
     @State private var showManual = false
@@ -22,48 +24,62 @@ struct PairingView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 24) {
-                VStack(spacing: 12) {
-                    WheelMark(size: 72)
-                    Text(adding ? "Add a machine" : "Pair with your Mac").font(.title.bold())
-                    Text(intro)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.top, 24)
+            ScrollView {
+                VStack(spacing: 24) {
+                    VStack(spacing: 12) {
+                        WheelMark(size: 72)
+                        Text(adding ? "Add a machine" : "Pair with your Mac")
+                            .font(.title.bold())
+                            .multilineTextAlignment(.center)
+                        Text(intro)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 24)
 
-                if QRScanner.isAvailable && !scannerFailed {
-                    QRScanner(onLink: { scanned = $0 }, onFailure: { scannerFailed = true })
-                        .id(scanAttempt)
-                        .clipShape(RoundedRectangle(cornerRadius: 20))
-                        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.quaternary))
-                        .frame(maxHeight: 360)
-                } else {
-                    #if targetEnvironment(macCatalyst)
-                    // No camera to scan with: `styr pair` prints a link that opens here.
-                    ContentUnavailableView(
-                        "Open the pairing link",
-                        systemImage: "link",
-                        description: Text("In Terminal, run **styr pair** on the machine and open the link it prints, or enter the address and code."))
-                        .frame(maxHeight: 260)
-                    #else
-                    ContentUnavailableView(
-                        "Camera unavailable",
-                        systemImage: "qrcode.viewfinder",
-                        description: Text("Scan the code with the Camera app, or enter it by hand."))
-                        .frame(maxHeight: 260)
+                    if QRScanner.isAvailable && !scannerFailed {
+                        QRScanner(onLink: { scanned = $0 }, onFailure: { scannerFailed = true })
+                            .id(scanAttempt)
+                            .clipShape(RoundedRectangle(cornerRadius: 20))
+                            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.quaternary))
+                            .frame(height: 320)
+                    } else {
+                        #if targetEnvironment(macCatalyst)
+                        // No camera to scan with: `styr pair` prints a link that opens here.
+                        ContentUnavailableView(
+                            "Open the pairing link",
+                            systemImage: "link",
+                            description: Text("In Terminal, run **styr pair** on the machine and open the link it prints, or enter the address and code."))
+                            .frame(minHeight: 220)
+                        #else
+                        ContentUnavailableView(
+                            "Camera unavailable",
+                            systemImage: "qrcode.viewfinder",
+                            description: Text("Scan the code with the Camera app, or enter it by hand."))
+                            .frame(minHeight: 220)
+                        #endif
+                    }
+
+                    Button("Enter address and code") { showManual = true }
+                        .buttonStyle(.bordered)
+                    #if !targetEnvironment(macCatalyst)
+                    if !adding, let startDemo {
+                        Button("Try a demo", action: startDemo)
+                            .buttonStyle(.bordered)
+                    }
                     #endif
                 }
-
-                Button("Enter address and code") { showManual = true }
-                    .buttonStyle(.bordered)
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 24)
             }
-            .padding(.horizontal, 24)
             .navigationTitle("Styrman")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if adding { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+                if let onBack {
+                    ToolbarItem(placement: .cancellationAction) { Button("Sessions", action: onBack) }
+                }
             }
             .sheet(item: $scanned, onDismiss: { scanAttempt += 1 }) { link in ConfirmPairingView(link: link) }
             .sheet(isPresented: $showManual) { ManualPairingView() }

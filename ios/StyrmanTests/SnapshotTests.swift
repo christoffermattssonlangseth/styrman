@@ -60,6 +60,48 @@ struct SnapshotTests {
             .appendingPathComponent("styrman-snapshots/\(tag)", isDirectory: true)
     }
 
+    @Test func renderDemo() async throws {
+        guard enabled || ProcessInfo.processInfo.environment["STYR_DEMO_SNAPSHOTS"] == "1"
+        else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let demo = DemoConnection.machines()
+        let live = Machines(offline: [])
+        #if !targetEnvironment(macCatalyst)
+        try await capture("demo-pairing", size: Self.phoneSize) {
+            PairingView()
+                .environment(live)
+                .environment(live.current)
+                .environment(\.startDemo, {})
+        }
+        try await capture("demo-sessions", size: Self.phoneSize) {
+            DemoSessionList(onPair: {})
+                .environment(demo)
+                .environment(demo.current)
+        }
+        #endif
+        try await capture("demo-deck", size: Self.phoneSize) {
+            DeckView(deckId: "demo-deck", titleHint: "Review fluorescence spots")
+                .macSheet()
+                .environment(\.pairFromDemo, {})
+                .environment(demo)
+                .environment(demo.current)
+        }
+        try await capture("demo-finished", size: Self.phoneSize) {
+            NavigationStack { SessionDetailView(sessionId: "demo-done") }
+                .modifier(DemoBanner())
+                .environment(\.pairFromDemo, {})
+                .environment(demo)
+                .environment(demo.current)
+        }
+        try await capture("demo-terminal", size: Self.phoneSize) {
+            NavigationStack { TerminalScreen(place: .home) }
+                .macSheet()
+                .environment(\.pairFromDemo, {})
+                .environment(demo)
+                .environment(demo.current)
+        }
+    }
+
     @Test func renderResumePreview() async throws {
         guard enabled else { return }
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)

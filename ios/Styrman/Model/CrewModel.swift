@@ -333,3 +333,25 @@ enum FleetModel {
         }
     }
 }
+
+/// A message another agent sent through Styrman (`styr ask`), as the receiving agent
+/// read it: "Message from Claude (repo), sent through Styrman:\n\n<body>\n\n(Reply …)".
+struct AgentMessage: Equatable {
+    let sender: String   // "Claude (styrman)"
+    let agent: AgentKind
+    let body: String
+
+    init?(_ text: String) {
+        let prefix = "Message from "
+        guard text.hasPrefix(prefix), let head = text.range(of: ", sent through Styrman:") else { return nil }
+        sender = String(text[text.index(text.startIndex, offsetBy: prefix.count)..<head.lowerBound])
+        var rest = String(text[head.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let tail = rest.range(of: "\n\n(Reply as you normally would", options: .backwards) {
+            rest = String(rest[..<tail.lowerBound])
+        }
+        body = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = sender.lowercased()
+        agent = lower.hasPrefix("claude") ? .claude : lower.hasPrefix("codex") ? .codex
+            : lower.hasPrefix("agy") ? .antigravity : .unknown
+    }
+}

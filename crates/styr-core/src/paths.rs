@@ -8,6 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
+pub const FCM_KEY_FILE: &str = "fcm-service-account.json";
+pub const FCM_DETAILS_FILE: &str = "fcm-details.json";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub data_dir: PathBuf,
