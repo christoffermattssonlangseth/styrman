@@ -236,6 +236,7 @@ styr team on                                # needs at least one owner
 - **Roles.** Viewers read. Members start agents and talk to their own sessions. Approvers also answer other people's approvals and commit. Owners do everything, including admin.
 - **Workspaces.** A workspace is a folder with its own members and approvers (`styr workspace add ~/lab/pictor --name pictor`, `styr workspace person pictor Ada --approver`). Members can start agents only in workspaces they belong to; commits need a workspace approver.
 - **Allowed commands.** `styr workspace allow pictor "pytest"` lets the person who started a session approve that command (and tools by exact name) themselves. Everything else, including chained commands like `a && b`, goes to the workspace's approvers, or to owners when it has none.
+- **Scripting.** `styr people --json`, `styr workspace --json` and `styr rules workspace <ws> list --json` print the lists as JSON.
 - **Audit log.** Prompts, answers, approvals, commits, reverts, session starts and refusals, by person and session, kept 180 days: `styr audit`.
 - Phones are disconnected and checked again whenever people, roles, workspaces or the mode change. A phone not linked to anyone is refused.
 

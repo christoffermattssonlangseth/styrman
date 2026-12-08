@@ -135,6 +135,75 @@ struct TeamWorkspaces: Codable, Equatable, Sendable {
 
 // MARK: - Workspace approval levels
 
+/// Workspace rule input checks, mirroring `styr_core::team` (used by styrd and
+/// `styr`), so the app refuses the same rules before submitting them.
+enum WorkspaceRuleValidation {
+    static let toolKinds: Set<String> = [
+        "read", "edit", "delete", "move", "execute", "search", "think", "fetch", "mcp", "other", "any",
+    ]
+    static let maxPrefixCharacters = 200
+
+    /// Collapse argument separators outside quotes; nil if empty or a quote is open.
+    static func normalizePrefix(_ prefix: String) -> String? {
+        var out = ""
+        var quote: Character?
+        var space = false
+        for ch in prefix {
+            if let delimiter = quote {
+                if ch == delimiter { quote = nil }
+            } else if ch == " " || ch == "\t" {
+                space = !out.isEmpty
+                continue
+            } else if ch == "'" || ch == "\"" {
+                quote = ch
+            }
+            if space {
+                out.append(" ")
+                space = false
+            }
+            out.append(ch)
+        }
+        return quote == nil && !out.isEmpty ? out : nil
+    }
+
+    /// Shell chaining, substitution, redirection, or control characters.
+    static func hasShellChaining(_ text: String) -> Bool {
+        if text.contains(where: { ";|&<>`".contains($0) }) || text.contains("$(") { return true }
+        return text.unicodeScalars.contains { $0 != "\t" && CharacterSet.controlCharacters.contains($0) }
+    }
+
+    /// A tool kind (`edit`) or a command prefix (`cargo test`), checked for `level`.
+    /// Returns the rule's tool kind and prefix, or a message saying what's wrong.
+    static func rule(
+        target: String,
+        level: ApprovalLevel,
+        allowShellChaining: Bool = false
+    ) -> Result<(toolKind: String, prefix: String?), RuleInputError> {
+        let trimmed = target.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return .failure(RuleInputError("Enter a command prefix or tool kind.")) }
+        let lower = trimmed.lowercased()
+        if toolKinds.contains(lower) { return .success((lower, nil)) }
+        if trimmed.unicodeScalars.contains(where: { $0 != "\t" && CharacterSet.controlCharacters.contains($0) }) {
+            return .failure(RuleInputError("The prefix must be one line."))
+        }
+        guard let prefix = normalizePrefix(trimmed) else {
+            return .failure(RuleInputError("Close the quote in the prefix."))
+        }
+        if prefix.count > maxPrefixCharacters {
+            return .failure(RuleInputError("The prefix is too long (at most \(maxPrefixCharacters) characters)."))
+        }
+        if (level == .autoAllow || level == .member) && !allowShellChaining && hasShellChaining(prefix) {
+            return .failure(RuleInputError("Chained or redirected commands can't be allowed without an approver."))
+        }
+        return .success(("execute", prefix))
+    }
+}
+
+struct RuleInputError: Error, Equatable {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
 enum ApprovalLevel: String, Codable, CaseIterable, Equatable, Hashable, Identifiable, Sendable {
     case autoAllow = "auto_allow"
     case member
@@ -251,11 +320,7 @@ enum WorkspaceRuleHelper {
     }
 
     static func hasShellChaining(_ text: String) -> Bool {
-        if text.contains("\n") || text.contains("\r") { return true }
-        for op in [";", "&&", "||", "|", "`", "$("] {
-            if text.contains(op) { return true }
-        }
-        return false
+        WorkspaceRuleValidation.hasShellChaining(text)
     }
 
     static func matchingRule(
@@ -290,12 +355,12 @@ enum WorkspaceRuleHelper {
                     guard let cmd = normCmd, cmd.hasPrefix(normP) else { continue }
                     let rest = cmd.dropFirst(normP.count)
                     guard rest.isEmpty || rest.first == " " else { continue }
-                    if rule.level == .autoAllow && !rule.allowShellChaining && hasShellChaining(command ?? "") {
+                    if (rule.level == .autoAllow || rule.level == .member) && !rule.allowShellChaining && hasShellChaining(command ?? "") {
                         continue
                     }
                     prefixLen = normP.count
                 } else {
-                    if rule.level == .autoAllow && !rule.allowShellChaining && hasShellChaining(command ?? "") {
+                    if (rule.level == .autoAllow || rule.level == .member) && !rule.allowShellChaining && hasShellChaining(command ?? "") {
                         continue
                     }
                     prefixLen = 0

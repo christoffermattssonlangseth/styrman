@@ -287,11 +287,17 @@ enum Cmd {
     },
     /// Manage people and roles for team mode.
     People {
+        /// List people as JSON.
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         action: Option<PeopleCmd>,
     },
     /// List or manage team workspaces.
     Workspace {
+        /// List workspaces as JSON.
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         action: Option<WorkspaceCmd>,
     },
@@ -337,7 +343,11 @@ enum RulesCmd {
 #[derive(Subcommand)]
 enum WorkspaceRuleAction {
     /// List approval rules for this workspace.
-    List,
+    List {
+        /// Print the rules as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Auto-allow a command prefix or tool kind (e.g. "cargo test" or "edit").
     Allow {
         target: String,
@@ -510,12 +520,16 @@ enum WorkspaceCmd {
     Disallow { workspace: String, prefix: String },
 }
 
-fn workspace(action: Option<WorkspaceCmd>) -> Result<()> {
+fn workspace(action: Option<WorkspaceCmd>, json: bool) -> Result<()> {
     let request = match action {
         None => {
             let Response::Workspaces { workspaces } = call(Request::ListWorkspaces)? else {
-                bail!("unexpected response");
+                bail!("unexpected response from styrd");
             };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&workspaces)?);
+                return Ok(());
+            }
             if workspaces.is_empty() {
                 println!("no workspaces yet");
             }
@@ -567,10 +581,15 @@ fn workspace(action: Option<WorkspaceCmd>) -> Result<()> {
             remove: true,
         },
     };
-    if call(request)? != Response::Ok {
-        bail!("unexpected response");
+    expect_ok(call(request)?)
+}
+
+/// Every team change answers `Ok`; anything else is reported the same way.
+fn expect_ok(response: Response) -> Result<()> {
+    match response {
+        Response::Ok => Ok(()),
+        other => bail!("unexpected response from styrd: {other:?}"),
     }
-    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -679,13 +698,15 @@ fn main() -> Result<()> {
                     styr_core::team::parse_rule_target(raw).map_err(anyhow::Error::msg)
                 };
                 match action {
-                    WorkspaceRuleAction::List => {
+                    WorkspaceRuleAction::List { json } => {
                         let Response::WorkspaceRules { rules } =
                             call(Request::ListWorkspaceRules { workspace })?
                         else {
-                            bail!("unexpected response");
+                            bail!("unexpected response from styrd");
                         };
-                        if rules.is_empty() {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&rules)?);
+                        } else if rules.is_empty() {
                             println!("No workspace approval rules.");
                         } else {
                             for r in rules {
@@ -711,64 +732,54 @@ fn main() -> Result<()> {
                         allow_chaining,
                     } => {
                         let (tool_kind, prefix) = parse_target(&target)?;
-                        match call(Request::AddWorkspaceRule {
+                        expect_ok(call(Request::AddWorkspaceRule {
                             workspace,
                             tool_kind,
                             prefix,
                             level: ApprovalLevel::AutoAllow,
                             allow_shell_chaining: allow_chaining,
-                        })? {
-                            Response::Ok => println!("Added auto_allow rule."),
-                            other => bail!("unexpected response: {other:?}"),
-                        }
+                        })?)?;
+                        println!("Added auto_allow rule.");
                     }
                     WorkspaceRuleAction::Member { target } => {
                         let (tool_kind, prefix) = parse_target(&target)?;
-                        match call(Request::AddWorkspaceRule {
+                        expect_ok(call(Request::AddWorkspaceRule {
                             workspace,
                             tool_kind,
                             prefix,
                             level: ApprovalLevel::Member,
                             allow_shell_chaining: false,
-                        })? {
-                            Response::Ok => println!("Added member rule."),
-                            other => bail!("unexpected response: {other:?}"),
-                        }
+                        })?)?;
+                        println!("Added member rule.");
                     }
                     WorkspaceRuleAction::Approver { target } => {
                         let (tool_kind, prefix) = parse_target(&target)?;
-                        match call(Request::AddWorkspaceRule {
+                        expect_ok(call(Request::AddWorkspaceRule {
                             workspace,
                             tool_kind,
                             prefix,
                             level: ApprovalLevel::Approver,
                             allow_shell_chaining: false,
-                        })? {
-                            Response::Ok => println!("Added approver rule."),
-                            other => bail!("unexpected response: {other:?}"),
-                        }
+                        })?)?;
+                        println!("Added approver rule.");
                     }
                     WorkspaceRuleAction::Deny { target } => {
                         let (tool_kind, prefix) = parse_target(&target)?;
-                        match call(Request::AddWorkspaceRule {
+                        expect_ok(call(Request::AddWorkspaceRule {
                             workspace,
                             tool_kind,
                             prefix,
                             level: ApprovalLevel::Deny,
                             allow_shell_chaining: false,
-                        })? {
-                            Response::Ok => println!("Added deny rule."),
-                            other => bail!("unexpected response: {other:?}"),
-                        }
+                        })?)?;
+                        println!("Added deny rule.");
                     }
                     WorkspaceRuleAction::Remove { id } => {
-                        match call(Request::RemoveWorkspaceRule {
+                        expect_ok(call(Request::RemoveWorkspaceRule {
                             workspace,
                             rule_id: id,
-                        })? {
-                            Response::Ok => println!("Removed rule."),
-                            other => bail!("unexpected response: {other:?}"),
-                        }
+                        })?)?;
+                        println!("Removed rule.");
                     }
                 }
             }
@@ -1262,15 +1273,17 @@ fn main() -> Result<()> {
             call(Request::RevokeDevice { id: d.id.clone() })?;
             println!("revoked {} ({})", d.name, d.id);
         }
-        Cmd::Workspace { action } => workspace(action)?,
-        Cmd::People { action: None } => {
+        Cmd::Workspace { action, json } => workspace(action, json)?,
+        Cmd::People { action: None, json } => {
             let Response::People { people } = call(Request::ListPeople)? else {
-                bail!("unexpected response");
+                bail!("unexpected response from styrd");
             };
-            if people.is_empty() {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&people)?);
+            } else if people.is_empty() {
                 println!("no people yet (run `styr people add <name> --role owner`)");
             }
-            for p in people {
+            for p in people.iter().filter(|_| !json) {
                 let short = &p.id[..p.id.len().min(8)];
                 let devs = if p.devices.is_empty() {
                     "-".to_owned()
@@ -1287,6 +1300,7 @@ fn main() -> Result<()> {
         }
         Cmd::People {
             action: Some(PeopleCmd::Add { name, role, email }),
+            ..
         } => {
             let request = match email {
                 Some(email) => Request::AddPersonWithEmail { name, role, email },
@@ -1299,19 +1313,21 @@ fn main() -> Result<()> {
         }
         Cmd::People {
             action: Some(PeopleCmd::Role { person, role }),
+            ..
         } => {
-            call(Request::SetPersonRole {
+            expect_ok(call(Request::SetPersonRole {
                 person: person.clone(),
                 role: role.clone(),
-            })?;
+            })?)?;
             println!("set {person} role to {role}");
         }
         Cmd::People {
             action: Some(PeopleCmd::Remove { person }),
+            ..
         } => {
-            call(Request::RemovePerson {
+            expect_ok(call(Request::RemovePerson {
                 person: person.clone(),
-            })?;
+            })?)?;
             println!("removed {person}");
         }
         Cmd::People {
@@ -1321,21 +1337,23 @@ fn main() -> Result<()> {
                     provider,
                     subject,
                 }),
+            ..
         } => {
-            call(Request::SetPersonIdentity {
+            expect_ok(call(Request::SetPersonIdentity {
                 person,
                 provider,
                 subject,
-            })?;
+            })?)?;
             println!("identity linked");
         }
         Cmd::People {
             action: Some(PeopleCmd::Link { device, person }),
+            ..
         } => {
-            call(Request::LinkDevice {
+            expect_ok(call(Request::LinkDevice {
                 device: device.clone(),
                 person: person.clone(),
-            })?;
+            })?)?;
             println!("linked device {device} to {person}");
         }
         Cmd::Team {
@@ -1820,6 +1838,17 @@ fn push(action: PushCmd) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_lists_print_json() {
+        for args in [
+            &["styr", "people", "--json"][..],
+            &["styr", "workspace", "--json"],
+            &["styr", "rules", "workspace", "harbor", "list", "--json"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+    }
 
     #[test]
     fn push_setup_accepts_one_provider_key() {

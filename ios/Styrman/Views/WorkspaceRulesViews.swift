@@ -364,6 +364,13 @@ private struct AddWorkspaceRuleSheet: View {
     @State private var submitting = false
 
     private var trimmed: String { target.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var validated: Result<(toolKind: String, prefix: String?), RuleInputError> {
+        WorkspaceRuleValidation.rule(target: target, level: level)
+    }
+    private var problem: String? {
+        guard !trimmed.isEmpty, case .failure(let error) = validated else { return nil }
+        return error.message
+    }
 
     var body: some View {
         NavigationStack {
@@ -379,7 +386,11 @@ private struct AddWorkspaceRuleSheet: View {
                 } header: {
                     Text(workspace.name)
                 } footer: {
-                    Text("Submits an admin request for owner approval.")
+                    if let problem {
+                        Text(problem).foregroundStyle(.red)
+                    } else {
+                        Text("Submits an admin request for owner approval.")
+                    }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -390,16 +401,14 @@ private struct AddWorkspaceRuleSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Request") {
+                        guard case .success(let rule) = validated else { return }
                         submitting = true
-                        let lower = trimmed.lowercased()
-                        let kinds: Set<String> = ["read", "edit", "delete", "move", "execute", "search", "think", "fetch", "mcp", "other", "any"]
-                        let (kind, prefix): (String, String?) = kinds.contains(lower) ? (lower, nil) : ("execute", trimmed)
                         Task {
-                            await onSubmit(kind, prefix, level)
+                            await onSubmit(rule.toolKind, rule.prefix, level)
                             dismiss()
                         }
                     }
-                    .disabled(trimmed.isEmpty || submitting)
+                    .disabled(trimmed.isEmpty || problem != nil || submitting)
                 }
             }
         }

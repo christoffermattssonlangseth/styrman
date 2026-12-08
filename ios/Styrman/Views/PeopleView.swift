@@ -193,7 +193,7 @@ struct PeopleView: View {
                 if connection.isTeamOwner {
                     Menu {
                         Menu("Change role") {
-                            ForEach(["owner", "member", "viewer"], id: \.self) { role in
+                            ForEach(["owner", "approver", "member", "viewer"], id: \.self) { role in
                                 Button {
                                     Task { await submit(.setPersonRole(person: person.id, role: role)) }
                                 } label: {
@@ -339,6 +339,7 @@ private struct AddPersonSheet: View {
                         .keyboardType(.emailAddress)
                     Picker("Role", selection: $role) {
                         Text("Member").tag("member")
+                        Text("Approver").tag("approver")
                         Text("Viewer").tag("viewer")
                         Text("Owner").tag("owner")
                     }
