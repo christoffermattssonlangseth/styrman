@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// Mac-native sheet sizing: form-sized with sensible fixed dimensions on Mac Catalyst,
-/// and a no-op on iPhone/iPad so phone sheets stay unchanged.
+/// with the demo banner on iPhone and iPad when a sheet covers the session list.
 extension View {
     @ViewBuilder
     func macSheet(width: CGFloat = 540, height: CGFloat = 560) -> some View {
@@ -11,7 +11,7 @@ extension View {
             .frame(minWidth: min(width, 420), idealWidth: width, minHeight: min(height, 360), idealHeight: height)
             .presentationSizing(.form)
         #else
-        self
+        modifier(DemoBanner())
         #endif
     }
 

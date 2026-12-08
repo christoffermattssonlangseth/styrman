@@ -362,7 +362,8 @@ private struct ResultPreview: View {
             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).strokeBorder(Theme.hairline))
         }
         .buttonStyle(.plain)
-        .accessibilityHint("Opens it full screen")
+        .disabled(connection.isDemo)
+        .accessibilityHint(connection.isDemo ? "" : "Opens it full screen")
         .task(id: version.version) { await loadImage() }
         if let failed { Text(failed).font(.caption).foregroundStyle(.secondary) }
     }

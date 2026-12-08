@@ -75,17 +75,19 @@ final class Machines {
         regroup()
     }
 
-    #if DEBUG
     /// Offline machine set for previews and snapshot tests (no Keychain I/O).
-    init(fixture connections: [DaemonConnection]) {
+    init(offline connections: [DaemonConnection]) {
         self.all = connections
         self.current = connections.first ?? DaemonConnection(credentials: nil)
         for c in connections { c.machines = self }
         current.machines = self
         regroup()
     }
+    #if DEBUG
+    convenience init(fixture connections: [DaemonConnection]) { self.init(offline: connections) }
     #endif
 
+    var isDemo: Bool { current.isDemo }
     var paired: Bool { current.credentials != nil }
     /// More than one machine: sessions say which they're on.
     var several: Bool { all.count > 1 }
