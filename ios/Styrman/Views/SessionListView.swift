@@ -298,6 +298,10 @@ struct SessionListView: View {
                     case "new": showNewSession = true
                     case "usage": showUsage = true
                     case "settings": showSettings = true
+                    case "deck":
+                        if activeDeck == nil, let first = machines.openDecks.first {
+                            activeDeck = ActiveDeck(id: first.deck.id, titleHint: first.deck.title, connection: first.connection)
+                        }
                     default: break
                     }
                 }

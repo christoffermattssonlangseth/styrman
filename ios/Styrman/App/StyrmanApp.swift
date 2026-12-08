@@ -30,6 +30,13 @@ struct StyrmanApp: App {
                 }
             }
             .tint(Theme.accent)
+            #if DEBUG
+            .task {
+                if ProcessInfo.processInfo.environment["STYR_DEMO"] == "1", demo == nil {
+                    enterDemo()
+                }
+            }
+            #endif
             #endif
         }
         #if targetEnvironment(macCatalyst)
