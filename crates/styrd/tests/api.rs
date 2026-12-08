@@ -1371,3 +1371,77 @@ async fn android_push_registers_sends_a_test_and_forgets_an_unregistered_token()
     d.stop().await;
     relay_task.abort();
 }
+
+/// A failed answer (nothing waiting, or a race lost) is not audited as an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_resolved_answers_are_audited() {
+    let d = Daemon::start().await;
+    let (ws_url, token) = paired_phone(&d).await;
+    let base = http_base(&ws_url);
+    d.call(Request::SetSharing {
+        native: NativeSessionRef::new(AgentKind::Claude, "s1"),
+        shared: true,
+    })
+    .await;
+    d.ingest(
+        "s1",
+        vec![EventKind::PermissionRequested {
+            request: RequestId::from("r-1"),
+            call: None,
+            reason: None,
+            options: vec![PermissionOption {
+                id: "allow".into(),
+                label: "Allow".into(),
+                kind: OptionKind::AllowOnce,
+            }],
+            expires_at_ms: None,
+            tool: ToolInfo {
+                name: "Bash".into(),
+                kind: ToolKind::Execute,
+                title: "ls".into(),
+                input: json!({"command": "ls"}),
+                locations: vec![],
+            },
+        }],
+    )
+    .await;
+    let mut ws = connect(&ws_url, &token).await.unwrap();
+    let _hello = recv(&mut ws).await;
+    let ServerMsg::Sessions { sessions } = recv(&mut ws).await else {
+        panic!()
+    };
+    let sid = sessions[0].id.clone();
+
+    // No agent is waiting on r-1, so both answers fail.
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/permission/{sid}/r-1"))
+        .bearer_auth(&token)
+        .json(&json!({"option": "allow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 409);
+    send(
+        &mut ws,
+        json!({"type": "command", "session": sid, "command": {"type": "resolve_permission", "request": "r-1", "option": "allow"}}),
+    )
+    .await;
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Error { .. }));
+
+    let Response::Audit { entries } = d
+        .call(Request::Audit {
+            since_ms: 0,
+            limit: 100,
+            person: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.kind == styr_core::audit::AuditKind::Approve),
+        "{entries:?}"
+    );
+}

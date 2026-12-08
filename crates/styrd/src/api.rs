@@ -1173,17 +1173,14 @@ async fn permission_answer(
         Ok(auth) => auth,
         Err(r) => return r,
     };
-    audit_as(
-        &st.daemon,
-        &device,
-        person.as_ref(),
-        permission_audit(&st.daemon, &session, &request, &body.option),
-    );
+    // Audit only an answer that took effect (not a lost race or a bad option).
+    let audit = permission_audit(&st.daemon, &session, &request, &body.option);
     match st
         .daemon
         .answer_permission(&session, &request, &body.option, device.as_str().into())
     {
         Ok(()) => {
+            audit_as(&st.daemon, &device, person.as_ref(), audit);
             tracing::info!(%device, %request, option = %body.option, "permission answered from a notification");
             Json(serde_json::json!({"ok": true})).into_response()
         }
@@ -1600,7 +1597,7 @@ impl Connection {
                 return send(tx, &denial_message(&denied)).await;
             }
         };
-        if let Some(entry) = audit_entry(&self.daemon, &msg) {
+        if let Some(entry) = audit_entry(&msg) {
             audit_as(&self.daemon, &device, person.as_ref(), entry);
         }
         self.handle_client(tx, msg, person.as_ref(), mode).await
@@ -1922,6 +1919,8 @@ impl Connection {
                 session,
                 command: styr_core::Command::ResolvePermission { request, option },
             } => {
+                // Audit only an answer that took effect.
+                let audit = permission_audit(&self.daemon, &session, &request, &option);
                 let result = self.daemon.answer_permission(
                     &session,
                     &request,
@@ -1930,6 +1929,7 @@ impl Connection {
                 );
                 match result {
                     Ok(()) => {
+                        audit_as(&self.daemon, &self.device, actor, audit);
                         tracing::info!(device = %self.device, %request, %option, "permission answered from the phone");
                         Ok(())
                     }
@@ -2466,7 +2466,7 @@ fn permission_audit(
 
 /// The audit entry for a message that steers an agent, without device or person
 /// (the caller adds them); None for reads and housekeeping.
-fn audit_entry(daemon: &Daemon, msg: &ClientMsg) -> Option<AuditEntry> {
+fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
     use styr_core::Command as C;
     let (kind, detail, session) = match msg {
         ClientMsg::StartSession {
@@ -2510,9 +2510,8 @@ fn audit_entry(daemon: &Daemon, msg: &ClientMsg) -> Option<AuditEntry> {
         ),
         ClientMsg::Command { session, command } => match command {
             C::SendPrompt { text, .. } => (AuditKind::Prompt, text.clone(), Some(session)),
-            C::ResolvePermission { request, option } => {
-                return Some(permission_audit(daemon, session, request, option));
-            }
+            // Audited once it resolves, in `handle_client`.
+            C::ResolvePermission { .. } => return None,
             C::PressKeys { keys } => (AuditKind::Answer, keys.join(" "), Some(session)),
             C::Interrupt => (AuditKind::Prompt, "interrupt".into(), Some(session)),
             C::EndSession => (AuditKind::EndSession, String::new(), Some(session)),
