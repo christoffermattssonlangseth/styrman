@@ -23,6 +23,42 @@ impl From<anyhow::Error> for TeamError {
     }
 }
 
+/// Pending admin requests not decided within a week expire.
+pub(crate) const ADMIN_REQUEST_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// Expire week-old admin requests, audited.
+fn expire_stale_admin(store: &Store) -> Result<()> {
+    let now = now_ms();
+    for id in store.expire_admin(Some(now - ADMIN_REQUEST_TTL_MS), now)? {
+        store.insert_audit(&AuditEntry::new(
+            AuditKind::PeopleChange,
+            format!("admin request {id} expired undecided after 7 days"),
+        ))?;
+    }
+    Ok(())
+}
+
+/// Turning team mode off drops pending admin requests and Inbox claims so
+/// they don't resurface when it's turned back on.
+fn clear_team_leftovers(store: &Store) -> Result<()> {
+    if store.team_mode()? == Mode::Team {
+        return Ok(());
+    }
+    let requests = store.expire_admin(None, now_ms())?.len();
+    let claims = store.clear_all_claims()?;
+    if requests + claims > 0 {
+        store.insert_audit(&AuditEntry::new(
+            AuditKind::ModeChange,
+            format!(
+                "team mode off: cleared {requests} pending admin request{} and {claims} Inbox claim{}",
+                if requests == 1 { "" } else { "s" },
+                if claims == 1 { "" } else { "s" },
+            ),
+        ))?;
+    }
+    Ok(())
+}
+
 fn denied(message: &str) -> TeamError {
     TeamError(StatusCode::FORBIDDEN, message.into())
 }
@@ -545,6 +581,7 @@ impl Daemon {
         let response = g.store.atomic_team(|store| {
             let response = apply_admin(store, &change, Some("CLI"))?;
             store.insert_audit(&admin_audit(&change, "applied from the Mac"))?;
+            clear_team_leftovers(store)?;
             Ok(response)
         })?;
         drop(g);
@@ -559,6 +596,7 @@ impl Daemon {
     ) -> Result<AdminRequest, TeamError> {
         let mut g = self.lock();
         let actor = team_actor(&g.store, device, true)?;
+        expire_stale_admin(&g.store)?;
         Self::prepare_admin(&g.store, &mut change).map_err(|error| invalid(error.to_string()))?;
         if g.store.pending_admin(None)?.len() >= 100 {
             return Err(TeamError(
@@ -593,6 +631,7 @@ impl Daemon {
     pub(crate) fn list_admin(&self, device: &str) -> Result<PendingAdminRequests, TeamError> {
         let g = self.lock();
         team_actor(&g.store, device, true)?;
+        expire_stale_admin(&g.store)?;
         Ok(PendingAdminRequests {
             requests: g.store.pending_admin(None)?,
         })
@@ -606,6 +645,7 @@ impl Daemon {
     ) -> Result<AdminRequest, TeamError> {
         let mut g = self.lock();
         let actor = team_actor(&g.store, device, true)?;
+        expire_stale_admin(&g.store)?;
         let mut request = g.store.pending_admin(Some(id))?.pop().ok_or_else(|| {
             TeamError(
                 StatusCode::NOT_FOUND,
@@ -630,6 +670,7 @@ impl Daemon {
                 }
                 store.decide_admin(id, approved, &actor.id, now)?;
                 store.clear_claim(ClaimKind::AdminRequest, id)?;
+                clear_team_leftovers(store)?;
                 store.insert_audit(
                     &admin_audit(&request.change, &format!("request {id} {status}"))
                         .person(&actor.id)
@@ -2361,5 +2402,84 @@ mod path_tests {
                 .as_deref(),
             Some("old")
         );
+    }
+}
+
+#[cfg(test)]
+mod admin_expiry_tests {
+    use super::tests::fixture;
+    use super::*;
+
+    fn audited(d: &Daemon, needle: &str) -> bool {
+        d.lock()
+            .store
+            .audit_entries(0, 100, None)
+            .unwrap()
+            .iter()
+            .any(|a| a.detail.contains(needle))
+    }
+
+    #[test]
+    fn stale_admin_requests_expire() {
+        let f = fixture();
+        let d = &f.d;
+        let old = AdminRequest {
+            id: "old-request".into(),
+            change: AdminChange::RemovePerson {
+                person: f.sam.clone(),
+            },
+            status: AdminStatus::Pending,
+            requested_by: "p-ada".into(),
+            requested_device: f.ada_dev.clone(),
+            created_ms: now_ms() - ADMIN_REQUEST_TTL_MS - 1000,
+            decided_by: None,
+            decided_ms: None,
+        };
+        d.lock().store.insert_admin(&old).unwrap();
+        assert!(d.list_admin(&f.ada_dev).unwrap().requests.is_empty());
+        assert_eq!(
+            d.resolve_admin(&f.ada_dev, "old-request", AdminDecision::Approve)
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert!(
+            d.lock().store.person(&f.sam).unwrap().is_some(),
+            "not applied"
+        );
+        assert!(audited(d, "request old-request expired"));
+    }
+
+    #[test]
+    fn team_mode_off_clears_pending_admin_requests_and_claims() {
+        let f = fixture();
+        let d = &f.d;
+        let request = d
+            .submit_admin(
+                &f.ada_dev,
+                AdminChange::RemovePerson {
+                    person: f.sam.clone(),
+                },
+            )
+            .unwrap();
+        d.claim_item(
+            &f.ada_dev,
+            ClaimItemRequest {
+                item_kind: ClaimKind::AdminRequest,
+                item_id: request.id.clone(),
+            },
+        )
+        .unwrap();
+        d.apply_admin_direct(AdminChange::SetTeamMode {
+            mode: "personal".into(),
+        })
+        .unwrap();
+        d.apply_admin_direct(AdminChange::SetTeamMode {
+            mode: "team".into(),
+        })
+        .unwrap();
+        assert!(d.list_admin(&f.ada_dev).unwrap().requests.is_empty());
+        assert!(d.list_claims(&f.ada_dev).unwrap().claims.is_empty());
+        assert!(audited(d, "cleared 1 pending admin request"));
     }
 }

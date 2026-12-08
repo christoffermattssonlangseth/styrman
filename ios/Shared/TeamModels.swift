@@ -514,6 +514,7 @@ enum AdminStatus: String, Codable, Equatable, Hashable, Sendable {
     case pending
     case approved
     case denied
+    case expired
 }
 
 struct AdminRequest: Codable, Equatable, Hashable, Identifiable, Sendable {

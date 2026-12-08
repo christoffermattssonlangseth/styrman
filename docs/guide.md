@@ -275,7 +275,7 @@ Team-mode routes require a linked, authorized bearer token. The Mac CLI continue
 - `POST /v1/admin/requests` accepts a change below and returns `202` with an admin request. `GET /v1/admin/requests` returns `{"requests":[…]}` for pending requests. Only owners can submit, list, and decide. An owner may explicitly approve their own request.
 - `POST /v1/admin/requests/{id}/decision` accepts `{"decision":"approve"}` or `{"decision":"deny"}` and returns the resolved admin request. Approval applies the stored change atomically. A conflict returns `409` and leaves it pending. An already decided or unknown ID returns `404`. Outside team mode, these routes return `404`.
 
-An admin request contains `id`, `change`, `status` (`pending`, `approved`, or `denied`), `requested_by`, `requested_device`, `created_ms`, and nullable `decided_by` and `decided_ms`. Owners receive a generic `ADMIN` push with the request ID in `request`. Fetch the request list to review the change. Submission and decision are audited.
+An admin request contains `id`, `change`, `status` (`pending`, `approved`, `denied`, or `expired`), `requested_by`, `requested_device`, `created_ms`, and nullable `decided_by` and `decided_ms`. Owners receive a generic `ADMIN` push with the request ID in `request`. Fetch the request list to review the change. Submission and decision are audited. A request not decided within 7 days expires and can no longer be approved. Turning team mode off expires every pending request and releases all Inbox claims, so they don't come back when team mode is turned on again; both are audited.
 
 | Change `type` | Other fields |
 | --- | --- |

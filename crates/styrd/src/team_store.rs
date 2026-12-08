@@ -1,6 +1,6 @@
 use super::*;
 use crate::idp::Identity;
-use styr_core::team::{AdminRequest, AdminStatus, SignInConfig};
+use styr_core::team::{AdminRequest, AdminStatus, ClaimKind, SignInConfig};
 
 pub(crate) struct DeviceIdentity {
     pub person: String,
@@ -153,9 +153,11 @@ impl Store {
     pub(crate) fn pending_admin(&self, id: Option<&str>) -> Result<Vec<AdminRequest>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, change_json, requested_by, requested_device, created_ms FROM admin_requests
-             WHERE status = 'pending' AND (?1 IS NULL OR id = ?1) ORDER BY created_ms, id",
+             WHERE status = 'pending' AND created_ms > ?2 AND (?1 IS NULL OR id = ?1)
+             ORDER BY created_ms, id",
         )?;
-        let mut rows = stmt.query([id])?;
+        let fresh_after = styr_core::event::now_ms() - crate::daemon::team::ADMIN_REQUEST_TTL_MS;
+        let mut rows = stmt.query(params![id, fresh_after])?;
         let mut requests = Vec::new();
         while let Some(row) = rows.next()? {
             requests.push(AdminRequest {
@@ -170,6 +172,27 @@ impl Store {
             });
         }
         Ok(requests)
+    }
+
+    /// Mark pending requests created at or before `created_before` (all with
+    /// `None`) expired and release their claims. Returns their ids.
+    pub(crate) fn expire_admin(
+        &self,
+        created_before: Option<i64>,
+        now: i64,
+    ) -> Result<Vec<String>> {
+        let ids: Vec<String> = self
+            .conn
+            .prepare(
+                "UPDATE admin_requests SET status = 'expired', decided_ms = ?2
+                 WHERE status = 'pending' AND (?1 IS NULL OR created_ms <= ?1) RETURNING id",
+            )?
+            .query_map(params![created_before, now], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in &ids {
+            self.clear_claim(ClaimKind::AdminRequest, id)?;
+        }
+        Ok(ids)
     }
 
     pub(crate) fn decide_admin(

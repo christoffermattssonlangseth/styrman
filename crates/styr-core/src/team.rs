@@ -221,6 +221,8 @@ pub enum AdminStatus {
     Pending,
     Approved,
     Denied,
+    /// Not decided in time, or dropped when team mode was turned off.
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

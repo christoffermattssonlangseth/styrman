@@ -175,6 +175,11 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Release every claim (team mode turned off). Returns how many.
+    pub fn clear_all_claims(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM inbox_claims", [])?)
+    }
+
     pub fn add_claim_note(
         &self,
         note_id: &str,
