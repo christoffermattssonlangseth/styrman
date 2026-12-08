@@ -493,6 +493,17 @@ object ClientMsg {
         put("type", "start_session"); put("agent", agent.wire); put("cwd", cwd)
         if (!prompt.isNullOrBlank()) put("prompt", prompt)
     }
+    fun registerPush(token: String, platform: String = "fcm", env: String = "production") = buildJsonObject {
+        put("type", "register_push")
+        put("token", token)
+        put("env", env)
+        put("platform", platform)
+    }
+    fun setNotifications(on: Boolean, finished: Boolean) = buildJsonObject {
+        put("type", "set_notifications")
+        put("on", on)
+        put("finished", finished)
+    }
 }
 
 private fun JsonArray?.orEmpty(): List<JsonElement> = this ?: emptyList()

@@ -1,0 +1,5 @@
+# Local signing and Firebase config (never committed)
+keystore.properties
+*.jks
+*.keystore
+app/google-services.json

@@ -1,6 +1,10 @@
 package com.christoffermattssonlangseth.styrman.ui
 
+import android.Manifest
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -8,8 +12,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import com.christoffermattssonlangseth.styrman.DaemonConnection
+import com.christoffermattssonlangseth.styrman.Notifier
 import com.christoffermattssonlangseth.styrman.PairingLink
+import com.christoffermattssonlangseth.styrman.PushTokens
 import com.christoffermattssonlangseth.styrman.Speaker
 
 /** Top-level navigation: pairing, the session list, a session, settings. */
@@ -33,6 +40,19 @@ fun StyrmanApp(connection: DaemonConnection, speaker: Speaker, incomingLink: Pai
     }
 
     val paired = connection.credentials != null
+    val context = LocalContext.current
+    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) PushTokens.refresh(context.applicationContext) { connection.updatePushToken(it) }
+    }
+    LaunchedEffect(paired) {
+        if (paired) {
+            PushTokens.refresh(context.applicationContext) { connection.updatePushToken(it) }
+            if (Build.VERSION.SDK_INT >= 33 && !Notifier.allowed(context) && !Notifier.hasAskedPermission(context)) {
+                Notifier.markAskedPermission(context)
+                askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
     when {
         !paired || incomingLink != null -> PairScreen(connection, incomingLink, onDone = consumeLink)
         usage -> {

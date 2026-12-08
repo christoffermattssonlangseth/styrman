@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.christoffermattssonlangseth.styrman.AgentKind
 import com.christoffermattssonlangseth.styrman.DaemonConnection
 import com.christoffermattssonlangseth.styrman.Notifier
+import com.christoffermattssonlangseth.styrman.PushTokens
 import com.christoffermattssonlangseth.styrman.WatchService
 import com.christoffermattssonlangseth.styrman.Speaker
 
@@ -100,8 +101,8 @@ fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -
     )
 }
 
-/** "Notify me in the background": the Mac pushes only through Apple, so on Android the
- *  app keeps its connection open in a foreground service (WatchService) instead. */
+/** "Notify me in the background": a fallback to push, keeping the connection open in a
+ *  foreground service (WatchService). */
 @Composable
 private fun NotificationSettings() {
     val context = LocalContext.current
@@ -129,9 +130,11 @@ private fun NotificationSettings() {
     }
     Text(
         if (denied) "Styrman isn't allowed to post notifications. Allow it in Android Settings › Apps › Styrman › Notifications."
-        else "Tells you when a session needs your approval or has finished. Styrman's Mac side pushes only through " +
-            "Apple, so the app keeps its connection open instead, with a quiet notification while it does; this " +
-            "uses some battery.",
+        else if (PushTokens.isConfigured(context)) "Your Mac tells you through push notifications when a session needs " +
+            "your approval or has finished. Turn this on only if they don't arrive: the app then keeps its connection " +
+            "open, with a quiet notification while it does; this uses some battery."
+        else "Tells you when a session needs your approval or has finished. This build has no push service, so the app " +
+            "keeps its connection open instead, with a quiet notification while it does; this uses some battery.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )

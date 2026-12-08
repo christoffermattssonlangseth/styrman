@@ -95,6 +95,7 @@ class DaemonConnection private constructor(context: Context) {
     /** The app is on screen (then nothing is notified: the user sees it). */
     val appVisible get() = APP in holders
     private val alerts = Alerts()
+    @Volatile private var pushToken: String? = PushTokens.cached(app)
 
     companion object {
         /** The [hold] name of the visible app. */
@@ -105,6 +106,8 @@ class DaemonConnection private constructor(context: Context) {
         /** The one connection, shared by the app and the background service. */
         fun shared(context: Context): DaemonConnection =
             instance ?: synchronized(this) { instance ?: DaemonConnection(context.applicationContext).also { instance = it } }
+
+        fun sharedIfCreated(): DaemonConnection? = instance
     }
 
     fun timeline(id: String) = timelines.getOrPut(id) { SessionTimeline(id) }
@@ -257,6 +260,7 @@ class DaemonConnection private constructor(context: Context) {
                 state = State.Connected
                 activeUrl = connectingUrl
                 backoffMs = 1000
+                registerPushIfReady()
                 watched.forEach { subscribe(it) }
             }
             is ServerMsg.Usage -> usage = msg.providers
@@ -493,6 +497,19 @@ class DaemonConnection private constructor(context: Context) {
 
     fun listFolders(path: String? = null) {
         if (state == State.Connected) send(ClientMsg.listFolders(path))
+    }
+
+    fun updatePushToken(token: String?) {
+        if (token.isNullOrBlank()) return
+        pushToken = token
+        main.post { registerPushIfReady() }
+    }
+
+    private fun registerPushIfReady() {
+        val token = pushToken?.takeIf { it.isNotBlank() } ?: return
+        if (state == State.Connected) {
+            send(ClientMsg.registerPush(token, platform = "fcm", env = "production"))
+        }
     }
 
     fun startSession(agent: AgentKind, cwd: String, prompt: String?): Boolean {

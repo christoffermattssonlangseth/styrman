@@ -20,6 +20,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         connection = DaemonConnection.shared(this)
         speaker = Speaker(applicationContext)
+        Notifier.channels(this)
         handle(intent)
         setContent {
             StyrmanTheme {
@@ -47,6 +48,9 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         connection.hold(DaemonConnection.APP)
+        if (connection.credentials != null) {
+            PushTokens.refresh(applicationContext) { connection.updatePushToken(it) }
+        }
         WatchService.sync(this)
     }
 
