@@ -148,6 +148,7 @@ struct SessionDetailView: View {
         .task {
             switch ProcessInfo.processInfo.environment["STYR_SHOW"] {
             case "terminal": try? await Task.sleep(for: .seconds(6)); showTerminal = true
+            case "own-terminal": try? await Task.sleep(for: .seconds(1)); showOwnTerminal = true
             case "changes": try? await Task.sleep(for: .seconds(6)); showChanges = true
             default: break
             }
