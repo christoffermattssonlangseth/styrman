@@ -627,6 +627,7 @@ impl Daemon {
                     );
                 }
                 store.decide_admin(id, approved, &actor.id, now)?;
+                store.clear_claim(ClaimKind::AdminRequest, id)?;
                 store.insert_audit(
                     &admin_audit(&request.change, &format!("request {id} {status}"))
                         .person(&actor.id)
@@ -650,6 +651,12 @@ impl Daemon {
 
     pub(crate) fn can_receive_admin(&self, device: &str) -> bool {
         team_actor(&self.lock().store, device, true).is_ok()
+    }
+
+    pub(crate) fn device_belongs_to_person(&self, device: &str, person_id: &str) -> bool {
+        team_actor(&self.lock().store, device, false)
+            .map(|p| p.id == person_id)
+            .unwrap_or(false)
     }
 
     fn prepare_admin(store: &Store, change: &mut AdminChange) -> Result<()> {
@@ -752,6 +759,174 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+
+    // MARK: - Inbox claims & hand-offs
+
+    pub(crate) fn list_claims(&self, device: &str) -> Result<InboxClaims, TeamError> {
+        let g = self.lock();
+        let _actor = team_actor(&g.store, device, false)?;
+        Ok(InboxClaims {
+            claims: g.store.list_claims()?,
+        })
+    }
+
+    pub(crate) fn claim_item(
+        &self,
+        device: &str,
+        req: ClaimItemRequest,
+    ) -> Result<InboxClaim, TeamError> {
+        let item_id = req.item_id.trim();
+        if item_id.is_empty() {
+            return Err(invalid("item_id is empty"));
+        }
+        let g = self.lock();
+        let actor = team_actor(&g.store, device, false)?;
+        if actor.role < Role::Member {
+            return Err(denied("viewers cannot claim items"));
+        }
+        if let Some(existing) = g.store.get_claim(req.item_kind, item_id)?
+            && existing.claimed_by != actor.id
+        {
+            return Err(TeamError(
+                StatusCode::CONFLICT,
+                format!("already claimed by {}", existing.claimed_by_name),
+            ));
+        }
+        let claim = g.store.upsert_claim(
+            req.item_kind,
+            item_id,
+            &actor.id,
+            &actor.name,
+            now_ms(),
+            None,
+        )?;
+        Ok(claim)
+    }
+
+    pub(crate) fn unclaim_item(
+        &self,
+        device: &str,
+        req: UnclaimItemRequest,
+    ) -> Result<bool, TeamError> {
+        let item_id = req.item_id.trim();
+        if item_id.is_empty() {
+            return Err(invalid("item_id is empty"));
+        }
+        let g = self.lock();
+        let actor = team_actor(&g.store, device, false)?;
+        if actor.role < Role::Member {
+            return Err(denied("viewers cannot unclaim items"));
+        }
+        let Some(existing) = g.store.get_claim(req.item_kind, item_id)? else {
+            return Ok(false);
+        };
+        if existing.claimed_by != actor.id && actor.role < Role::Approver {
+            return Err(denied(
+                "only the claimant, an approver, or an owner can unclaim this item",
+            ));
+        }
+        Ok(g.store.clear_claim(req.item_kind, item_id)?)
+    }
+
+    pub(crate) fn add_claim_note(
+        &self,
+        device: &str,
+        req: AddClaimNoteRequest,
+    ) -> Result<InboxClaim, TeamError> {
+        let item_id = req.item_id.trim();
+        if item_id.is_empty() {
+            return Err(invalid("item_id is empty"));
+        }
+        let text = req.text.trim();
+        if text.is_empty() {
+            return Err(invalid("note text is empty"));
+        }
+        let g = self.lock();
+        let actor = team_actor(&g.store, device, false)?;
+        if actor.role < Role::Member {
+            return Err(denied("viewers cannot add notes"));
+        }
+        let now = now_ms();
+        if g.store.get_claim(req.item_kind, item_id)?.is_none() {
+            g.store
+                .upsert_claim(req.item_kind, item_id, &actor.id, &actor.name, now, None)?;
+        }
+        let claim = g
+            .store
+            .add_claim_note(
+                SessionId::generate().as_str(),
+                req.item_kind,
+                item_id,
+                &actor.id,
+                &actor.name,
+                text,
+                now,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(claim)
+    }
+
+    /// Hand off an item to another teammate. Returns `(updated_claim, target_person_id, actor_id, actor_name)`.
+    pub(crate) fn hand_off_item(
+        &self,
+        device: &str,
+        req: HandOffRequest,
+    ) -> Result<(InboxClaim, String, String, String), TeamError> {
+        let item_id = req.item_id.trim();
+        if item_id.is_empty() {
+            return Err(invalid("item_id is empty"));
+        }
+        let g = self.lock();
+        let actor = team_actor(&g.store, device, false)?;
+        if actor.role < Role::Member {
+            return Err(denied("viewers cannot hand off items"));
+        }
+        let target = g
+            .store
+            .person(req.to_person_id.trim())?
+            .ok_or_else(|| TeamError(StatusCode::NOT_FOUND, "teammate not found".into()))?;
+        if target.role < Role::Member {
+            return Err(invalid("cannot hand off an item to a viewer"));
+        }
+        let existing = g.store.get_claim(req.item_kind, item_id)?;
+        match &existing {
+            Some(c) if c.claimed_by != actor.id && actor.role < Role::Approver => {
+                return Err(denied(
+                    "only approvers or owners can reassign someone else's claim",
+                ));
+            }
+            None if target.id != actor.id && actor.role < Role::Approver => {
+                return Err(denied(
+                    "claim the item first, or ask an approver or owner to assign it",
+                ));
+            }
+            _ => {}
+        }
+        let now = now_ms();
+        let mut claim = g.store.upsert_claim(
+            req.item_kind,
+            item_id,
+            &target.id,
+            &target.name,
+            now,
+            Some((&actor.id, &actor.name)),
+        )?;
+        if let Some(note_text) = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            claim = g
+                .store
+                .add_claim_note(
+                    SessionId::generate().as_str(),
+                    req.item_kind,
+                    item_id,
+                    &actor.id,
+                    &actor.name,
+                    note_text,
+                    now,
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+        }
+        Ok((claim, target.id, actor.id, actor.name))
     }
 }
 
@@ -1321,5 +1496,187 @@ mod tests {
             d.check(&owner_dev.device_id, Need::Permission(&req_id), Some(&sid),)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn claims_permissions_handoff_and_clear_on_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("styrman.db")).unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+
+        let (owner_id, approver_id, anna_id, bo_id, viewer_id, owner_dev, approver_dev, anna_dev, bo_dev, viewer_dev) = {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            let owner = g.store.add_person("p-owner", "Ada", Role::Owner, 1).unwrap();
+            let approver = g.store.add_person("p-approver", "Pat", Role::Approver, 2).unwrap();
+            let anna = g.store.add_person("p-anna", "Anna", Role::Member, 3).unwrap();
+            let bo = g.store.add_person("p-bo", "Bo", Role::Member, 4).unwrap();
+            let viewer = g.store.add_person("p-viewer", "Vic", Role::Viewer, 5).unwrap();
+            let owner_dev = mint_device(&g.store, "Ada iPhone", Some(&owner.id), true).unwrap();
+            let approver_dev = mint_device(&g.store, "Pat iPhone", Some(&approver.id), true).unwrap();
+            let anna_dev = mint_device(&g.store, "Anna iPhone", Some(&anna.id), true).unwrap();
+            let bo_dev = mint_device(&g.store, "Bo iPhone", Some(&bo.id), true).unwrap();
+            let viewer_dev = mint_device(&g.store, "Vic iPhone", Some(&viewer.id), true).unwrap();
+            (
+                owner.id,
+                approver.id,
+                anna.id,
+                bo.id,
+                viewer.id,
+                owner_dev.device_id,
+                approver_dev.device_id,
+                anna_dev.device_id,
+                bo_dev.device_id,
+                viewer_dev.device_id,
+            )
+        };
+        let _ = (&owner_id, &approver_id, &viewer_id);
+
+        // Create a shared session so we can test clearing on PermissionResolved / UserMessage.
+        let update = SessionUpdate {
+            native: Some(NativeSessionRef::new(AgentKind::Claude, "claim-test-1")),
+            cwd: Some(dir.path().to_path_buf()),
+            transcript_path: None,
+            model: None,
+            title: Some("Claim test".into()),
+            agent_pid: None,
+            launch_id: None,
+        };
+        let (sid, _) = d
+            .ingest(&update, EventSource::Hook, vec![EventKind::SharingChanged { shared: true }])
+            .unwrap();
+
+        // Viewer can list claims, but cannot claim.
+        assert!(d.list_claims(&viewer_dev).is_ok());
+        assert_eq!(
+            d.claim_item(
+                &viewer_dev,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Anna (member) claims the session and leaves a note.
+        let c = d
+            .claim_item(
+                &anna_dev,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(c.claimed_by, anna_id);
+        let c = d
+            .add_claim_note(
+                &anna_dev,
+                AddClaimNoteRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                    text: "Looking at the logs".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(c.notes.len(), 1);
+
+        // Bo (member) gets 409 trying to claim Anna's item, 403 trying to unclaim or reassign it.
+        assert_eq!(
+            d.claim_item(
+                &bo_dev,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            d.unclaim_item(
+                &bo_dev,
+                UnclaimItemRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            d.hand_off_item(
+                &bo_dev,
+                HandOffRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                    to_person_id: bo_id.clone(),
+                    note: None,
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Pat (approver) CAN reassign Anna's claim to Bo, with a note.
+        let (reassigned, target, _, actor_name) = d
+            .hand_off_item(
+                &approver_dev,
+                HandOffRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                    to_person_id: bo_id.clone(),
+                    note: Some("Bo knows this repo".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(reassigned.claimed_by, bo_id);
+        assert_eq!(target, bo_id);
+        assert_eq!(actor_name, "Pat");
+        assert_eq!(reassigned.handed_by_name.as_deref(), Some("Pat"));
+        assert_eq!(reassigned.notes.len(), 2);
+
+        // Resolving a permission on the session clears the claim automatically.
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::PermissionResolved {
+                request: RequestId::from("req-1"),
+                outcome: PermissionOutcome::Cancelled,
+                by: styr_core::event::Resolver::Terminal,
+            }],
+        )
+        .unwrap();
+        assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
+
+        // Claim an admin request, then resolve it → claim clears automatically.
+        let admin_req = d
+            .submit_admin(
+                &owner_dev,
+                AdminChange::AddPerson {
+                    name: "Newbie".into(),
+                    role: "member".into(),
+                    email: None,
+                },
+            )
+            .unwrap();
+        d.claim_item(
+            &owner_dev,
+            ClaimItemRequest {
+                item_kind: ClaimKind::AdminRequest,
+                item_id: admin_req.id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(d.list_claims(&owner_dev).unwrap().claims.len(), 1);
+        d.resolve_admin(&owner_dev, &admin_req.id, AdminDecision::Deny)
+            .unwrap();
+        assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
     }
 }

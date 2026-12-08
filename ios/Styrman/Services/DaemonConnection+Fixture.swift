@@ -408,7 +408,10 @@ extension DaemonConnection {
                 name: "Alice Chen",
                 role: "owner",
                 email: "alice@acme.dev",
-                devices: [TeamDevice(id: "dev-1", name: "Alice’s iPhone")],
+                devices: [
+                    TeamDevice(id: deviceId, name: "Alice’s iPhone"),
+                    TeamDevice(id: "dev-1", name: "Alice’s Mac")
+                ],
                 workspaces: [
                     TeamMembership(id: "ws-harbor", name: "harbor", approver: true),
                     TeamMembership(id: "ws-beacon", name: "beacon", approver: true)
@@ -557,7 +560,52 @@ extension DaemonConnection {
             teamPeople: fixturePeople,
             teamWorkspaces: fixtureWorkspaces,
             adminRequests: fixtureAdminRequests,
-            decks: [fixtureDeck.summary]
+            decks: [fixtureDeck.summary],
+            claims: [
+                InboxClaim(
+                    itemKind: .deck,
+                    itemId: fixtureDeck.id,
+                    claimedBy: "person-sam",
+                    claimedByName: "Sam Patel",
+                    claimedMs: nowMs - 8 * minMs,
+                    handedBy: nil,
+                    handedByName: nil,
+                    notes: [
+                        ClaimNote(
+                            id: "note-deck-1",
+                            authorId: "person-sam",
+                            authorName: "Sam Patel",
+                            text: "Reviewing the At488 channel spots now.",
+                            createdMs: nowMs - 7 * minMs
+                        )
+                    ]
+                ),
+                InboxClaim(
+                    itemKind: .session,
+                    itemId: harborLead.id,
+                    claimedBy: "person-sam",
+                    claimedByName: "Sam Patel",
+                    claimedMs: nowMs - 4 * minMs,
+                    handedBy: "person-alice",
+                    handedByName: "Alice Chen",
+                    notes: [
+                        ClaimNote(
+                            id: "note-1",
+                            authorId: "person-alice",
+                            authorName: "Alice Chen",
+                            text: "Double-check the retry ceiling before approving cargo test.",
+                            createdMs: nowMs - 5 * minMs
+                        ),
+                        ClaimNote(
+                            id: "note-2",
+                            authorId: "person-sam",
+                            authorName: "Sam Patel",
+                            text: "On it — checking src/queue/retry.rs now.",
+                            createdMs: nowMs - 3 * minMs
+                        ),
+                    ]
+                )
+            ]
         )
         return conn
     }

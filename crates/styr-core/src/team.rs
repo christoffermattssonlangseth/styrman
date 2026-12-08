@@ -244,3 +244,101 @@ pub struct PendingAdminRequests {
 pub struct DecideAdminRequest {
     pub decision: AdminDecision,
 }
+
+// MARK: - Inbox claims & hand-offs (team mode)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimKind {
+    Session,
+    Deck,
+    AdminRequest,
+}
+
+impl ClaimKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Deck => "deck",
+            Self::AdminRequest => "admin_request",
+        }
+    }
+}
+
+impl fmt::Display for ClaimKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ClaimKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "session" => Ok(Self::Session),
+            "deck" => Ok(Self::Deck),
+            "admin_request" | "admin" => Ok(Self::AdminRequest),
+            other => Err(format!(
+                "unknown claim kind '{other}' (expected session, deck, or admin_request)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimNote {
+    pub id: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub text: String,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxClaim {
+    pub item_kind: ClaimKind,
+    pub item_id: String,
+    pub claimed_by: String,
+    pub claimed_by_name: String,
+    pub claimed_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_by_name: Option<String>,
+    #[serde(default)]
+    pub notes: Vec<ClaimNote>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxClaims {
+    pub claims: Vec<InboxClaim>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimItemRequest {
+    pub item_kind: ClaimKind,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnclaimItemRequest {
+    pub item_kind: ClaimKind,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddClaimNoteRequest {
+    pub item_kind: ClaimKind,
+    pub item_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandOffRequest {
+    pub item_kind: ClaimKind,
+    pub item_id: String,
+    pub to_person_id: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}

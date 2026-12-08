@@ -98,6 +98,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             UNNotificationCategory(identifier: "SHARED", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "DECK", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Cards to review", options: []),
+            UNNotificationCategory(identifier: "HANDOFF", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Handed you an item", options: []),
         ])
         return true
     }
@@ -211,6 +213,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                 n.userInfo = ["request": requestId, "machine": machine ?? ""]
                 n.categoryIdentifier = "ADMIN"
                 try? await center.add(UNNotificationRequest(identifier: "admin-failed-\(requestId)", content: n, trigger: nil))
+            }
+            return
+        }
+        if content.categoryIdentifier == "HANDOFF" {
+            await MainActor.run {
+                self.machines?.requestedInbox = true
             }
             return
         }

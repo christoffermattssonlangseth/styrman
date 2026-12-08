@@ -807,6 +807,16 @@ impl Daemon {
                 };
                 let ev = inner.store.append(&rec.id, source, kind, now)?;
                 seqs.push(ev.seq);
+                if matches!(
+                    ev.kind,
+                    EventKind::PermissionResolved { .. }
+                        | EventKind::UserMessage { .. }
+                        | EventKind::SessionEnded { .. }
+                ) {
+                    let _ = inner
+                        .store
+                        .clear_claim(styr_core::team::ClaimKind::Session, rec.id.as_str());
+                }
                 if shared && let Some(label) = user_label {
                     checkpoint_turn = Some((ev.seq, label));
                 }

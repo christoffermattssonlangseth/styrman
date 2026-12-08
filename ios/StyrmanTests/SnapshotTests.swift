@@ -346,6 +346,31 @@ struct SnapshotTests {
         }
     }
 
+    @Test func renderClaims() async throws {
+        guard enabled else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let machines = Machines.fixture()
+        let conn = machines.current
+
+        // 1. Team Inbox with Mine / Unclaimed / All filter, "Claimed by Bob Patel", and "Claim" buttons
+        try await capture("claim-inbox", size: Self.phoneSize) {
+            NavigationStack {
+                InboxView(open: { _ in })
+                    .environment(machines)
+            }
+        }
+
+        // 2. Claim detail sheet with teammate notes thread and "Hand off to…"
+        try await capture("claim-detail", size: Self.phoneSize) {
+            ClaimDetailSheet(
+                kind: .session,
+                itemId: Self.leadSessionId,
+                itemTitle: "harbor"
+            )
+            .environment(conn)
+        }
+    }
+
     @Test func renderAllScreens() async throws {
         guard enabled else { return }
 
