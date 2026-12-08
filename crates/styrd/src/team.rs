@@ -2,6 +2,7 @@ use super::*;
 use crate::auth::{hash_secret, make_token, new_secret};
 use crate::idp::{Expect, Identity, Provider};
 use crate::policy::{Mode, Person, Role};
+use crate::store::claim_store::validate_note;
 use axum::http::StatusCode;
 use styr_core::audit::{AuditEntry, AuditKind};
 use styr_core::ipc::PersonInfo;
@@ -771,6 +772,27 @@ impl Daemon {
         })
     }
 
+    fn check_claim_target(inner: &Inner, kind: ClaimKind, item_id: &str) -> Result<(), TeamError> {
+        let open = match kind {
+            ClaimKind::Session => {
+                let id = SessionId::from(item_id);
+                inner.store.session(&id)?.is_some_and(|session| {
+                    session.shared && Self::summary_of(inner, session).status.needs_user()
+                })
+            }
+            ClaimKind::AdminRequest => !inner.store.pending_admin(Some(item_id))?.is_empty(),
+            // This branch has the deck client but no daemon deck registry.
+            ClaimKind::Deck => false,
+        };
+        if !open {
+            return Err(TeamError(
+                StatusCode::NOT_FOUND,
+                "open Inbox item not found".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn claim_item(
         &self,
         device: &str,
@@ -785,6 +807,7 @@ impl Daemon {
         if actor.role < Role::Member {
             return Err(denied("viewers cannot claim items"));
         }
+        Self::check_claim_target(&g, req.item_kind, item_id)?;
         if let Some(existing) = g.store.get_claim(req.item_kind, item_id)?
             && existing.claimed_by != actor.id
         {
@@ -838,23 +861,19 @@ impl Daemon {
         if item_id.is_empty() {
             return Err(invalid("item_id is empty"));
         }
-        let text = req.text.trim();
-        if text.is_empty() {
-            return Err(invalid("note text is empty"));
-        }
-        let g = self.lock();
+        let mut g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
         if actor.role < Role::Member {
             return Err(denied("viewers cannot add notes"));
         }
+        Self::check_claim_target(&g, req.item_kind, item_id)?;
+        let text = validate_note(&req.text).map_err(|e| invalid(e.to_string()))?;
         let now = now_ms();
-        if g.store.get_claim(req.item_kind, item_id)?.is_none() {
-            g.store
-                .upsert_claim(req.item_kind, item_id, &actor.id, &actor.name, now, None)?;
-        }
-        let claim = g
-            .store
-            .add_claim_note(
+        Ok(g.store.atomic_team(|store| {
+            if store.get_claim(req.item_kind, item_id)?.is_none() {
+                store.upsert_claim(req.item_kind, item_id, &actor.id, &actor.name, now, None)?;
+            }
+            store.add_claim_note(
                 SessionId::generate().as_str(),
                 req.item_kind,
                 item_id,
@@ -863,8 +882,7 @@ impl Daemon {
                 text,
                 now,
             )
-            .map_err(|e| invalid(e.to_string()))?;
-        Ok(claim)
+        })?)
     }
 
     /// Hand off an item to another teammate. Returns `(updated_claim, target_person_id, actor_id, actor_name)`.
@@ -877,11 +895,12 @@ impl Daemon {
         if item_id.is_empty() {
             return Err(invalid("item_id is empty"));
         }
-        let g = self.lock();
+        let mut g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
         if actor.role < Role::Member {
             return Err(denied("viewers cannot hand off items"));
         }
+        Self::check_claim_target(&g, req.item_kind, item_id)?;
         let target = g
             .store
             .person(req.to_person_id.trim())?
@@ -903,29 +922,37 @@ impl Daemon {
             }
             _ => {}
         }
+        let note = req
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_note)
+            .transpose()
+            .map_err(|e| invalid(e.to_string()))?;
         let now = now_ms();
-        let mut claim = g.store.upsert_claim(
-            req.item_kind,
-            item_id,
-            &target.id,
-            &target.name,
-            now,
-            Some((&actor.id, &actor.name)),
-        )?;
-        if let Some(note_text) = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            claim = g
-                .store
-                .add_claim_note(
+        let claim = g.store.atomic_team(|store| {
+            let claim = store.upsert_claim(
+                req.item_kind,
+                item_id,
+                &target.id,
+                &target.name,
+                now,
+                Some((&actor.id, &actor.name)),
+            )?;
+            match note {
+                Some(text) => store.add_claim_note(
                     SessionId::generate().as_str(),
                     req.item_kind,
                     item_id,
                     &actor.id,
                     &actor.name,
-                    note_text,
+                    text,
                     now,
-                )
-                .map_err(|e| invalid(e.to_string()))?;
-        }
+                ),
+                None => Ok(claim),
+            }
+        })?;
         Ok((claim, target.id, actor.id, actor.name))
     }
 }
@@ -1561,6 +1588,37 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
+        // A failed note must not implicitly claim the item.
+        assert_eq!(
+            d.add_claim_note(
+                &anna_dev,
+                AddClaimNoteRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                    text: "é".repeat(2001),
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST,
+        );
+        assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
+
+        for kind in [ClaimKind::Session, ClaimKind::AdminRequest, ClaimKind::Deck] {
+            assert_eq!(
+                d.claim_item(
+                    &anna_dev,
+                    ClaimItemRequest {
+                        item_kind: kind,
+                        item_id: "missing".into(),
+                    }
+                )
+                .unwrap_err()
+                .0,
+                StatusCode::NOT_FOUND,
+            );
+        }
+
         // Anna (member) claims the session and leaves a note.
         let c = d
             .claim_item(
@@ -1624,6 +1682,24 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
+        // An invalid handoff note preserves the claimant, note, and metadata.
+        let original = d.list_claims(&owner_dev).unwrap().claims;
+        assert_eq!(
+            d.hand_off_item(
+                &approver_dev,
+                HandOffRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                    to_person_id: bo_id.clone(),
+                    note: Some("é".repeat(2001)),
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(d.list_claims(&owner_dev).unwrap().claims, original);
+
         // Pat (approver) CAN reassign Anna's claim to Bo, with a note.
         let (reassigned, target, _, actor_name) = d
             .hand_off_item(
@@ -1655,6 +1731,52 @@ mod tests {
         .unwrap();
         assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
 
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::SessionEnded { reason: None }],
+        )
+        .unwrap();
+        assert_eq!(
+            d.claim_item(
+                &anna_dev,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND,
+        );
+        assert_eq!(
+            d.add_claim_note(
+                &anna_dev,
+                AddClaimNoteRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                    text: "stale note".into(),
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND,
+        );
+        assert_eq!(
+            d.hand_off_item(
+                &approver_dev,
+                HandOffRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                    to_person_id: bo_id,
+                    note: None,
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND,
+        );
+
         // Claim an admin request, then resolve it → claim clears automatically.
         let admin_req = d
             .submit_admin(
@@ -1678,5 +1800,17 @@ mod tests {
         d.resolve_admin(&owner_dev, &admin_req.id, AdminDecision::Deny)
             .unwrap();
         assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
+        assert_eq!(
+            d.claim_item(
+                &owner_dev,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::AdminRequest,
+                    item_id: admin_req.id,
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND,
+        );
     }
 }
