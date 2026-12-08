@@ -1245,10 +1245,17 @@ impl Daemon {
     pub fn set_push_token(
         &self,
         device: &str,
-        token: Option<&str>,
-        env: Option<&str>,
+        token: &str,
+        env: &str,
+        platform: styr_core::phone::PushPlatform,
     ) -> Result<()> {
-        self.lock().store.set_push_token(device, token, env)
+        self.lock()
+            .store
+            .set_push_token(device, token, env, platform)
+    }
+
+    pub(crate) fn forget_push_token(&self, device: &crate::store::DeviceRecord) -> Result<()> {
+        self.lock().store.forget_push_token(device)
     }
 
     pub fn set_notify(&self, device: &str, on: bool, finished: bool) -> Result<()> {
@@ -2027,7 +2034,10 @@ impl Daemon {
             .unwrap_or_default()
             .into_iter()
             .filter(|d| !d.revoked && d.push_token.is_some())
-            .map(|d| d.name)
+            .map(|d| match d.push_platform {
+                styr_core::phone::PushPlatform::Apns => d.name,
+                styr_core::phone::PushPlatform::Fcm => format!("{} (fcm)", d.name),
+            })
             .collect()
     }
 

@@ -1299,3 +1299,75 @@ async fn phone_team_admin_changes_need_an_owner_decision() {
     }
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn android_push_registers_sends_a_test_and_forgets_an_unregistered_token() {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+
+    let (observed, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+    let relay = Router::new()
+        .route(
+            "/v1/register",
+            post(|| async { Json(json!({"install_id": "install", "secret": "secret"})) }),
+        )
+        .route(
+            "/v1/fcm",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let observed = observed.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer install.secret");
+                    observed.send(body).unwrap();
+                    Json(json!({"result": "bad_token", "reason": "UNREGISTERED"}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let relay_task = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+
+    let d = Daemon::start().await;
+    assert!(matches!(
+        d.call(Request::PushRelay { url }).await,
+        Response::PushStatus {
+            configured: true,
+            ..
+        }
+    ));
+    let (ws_url, token) = paired_phone(&d).await;
+    let mut ws = connect(&ws_url, &token).await.unwrap();
+    let ServerMsg::Hello { host, .. } = recv(&mut ws).await else {
+        panic!("expected hello")
+    };
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Sessions { .. }));
+    send(&mut ws, json!({
+        "type": "register_push", "platform": "fcm", "token": "FCM:Mixed-Case", "env": "production"
+    })).await;
+    // The following response arrives after the registration has been handled.
+    send(&mut ws, json!({"type": "get_usage"})).await;
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Usage { .. }));
+
+    assert!(
+        matches!(d.call(Request::PushStatus).await, Response::PushStatus {
+        devices_with_token, ..
+    } if devices_with_token == ["Test iPhone (fcm)"])
+    );
+    assert!(
+        matches!(d.call(Request::PushTest).await, Response::PushResults { results }
+        if results.len() == 1 && results[0].1.contains("UNREGISTERED"))
+    );
+    assert_eq!(
+        deliveries.try_recv().unwrap(),
+        json!({
+            "platform": "fcm", "token": "FCM:Mixed-Case", "collapse_key": "styrman-test",
+            "data": {"title": "Styrman", "body": "Push notifications work.", "category": "", "session": "", "machine": host}
+        })
+    );
+    assert!(
+        matches!(d.call(Request::PushStatus).await, Response::PushStatus {
+        devices_with_token, ..
+    } if devices_with_token.is_empty())
+    );
+    drop(ws);
+    d.stop().await;
+    relay_task.abort();
+}
