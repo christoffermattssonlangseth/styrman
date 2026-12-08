@@ -26,7 +26,7 @@ struct NotificationCard: Sendable {
         switch category {
         case "TURN", "TURN_FAILED", "TURN_REPLY": kind = .turn
         case let id where id.hasPrefix("TURN_STEPS_"): kind = .turn
-        case "PERMISSION", "PERMISSION_ACT": kind = .approval
+        case "PERMISSION", "PERMISSION_ACT", "PERMISSION_ACT_ALWAYS": kind = .approval
         case "QUESTION": kind = .question
         default: kind = .update
         }

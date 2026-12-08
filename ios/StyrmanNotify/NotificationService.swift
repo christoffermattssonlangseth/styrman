@@ -119,11 +119,13 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             }
             switch unchanged.categoryIdentifier {
             case "PERMISSION":
-                if let d, d.open, let allow = d.allowOnce, let deny = d.deny {
+                // Allow once when the agent offers it; otherwise (e.g. agy's "Do you trust
+                // this folder?") its only Allow, on a button that says it's for always.
+                if let d, d.open, let allow = d.allowOnce ?? d.allowAlways, let deny = d.deny {
                     if b?.asked == nil { content.subtitle = "Needs your approval" }
                     let text = d.text.count > 400 ? String(d.text.prefix(399)) + "…" : d.text
                     content.body = b?.asked == nil ? text : "Needs approval: \(text)"
-                    content.categoryIdentifier = "PERMISSION_ACT"
+                    content.categoryIdentifier = d.allowOnce != nil ? "PERMISSION_ACT" : "PERMISSION_ACT_ALWAYS"
                     content.userInfo["allow"] = allow.id
                     content.userInfo["deny"] = deny.id
                     changed = true
