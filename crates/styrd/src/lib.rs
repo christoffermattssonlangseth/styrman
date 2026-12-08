@@ -163,6 +163,7 @@ pub async fn run_with(
     let _ = reaper.await;
     // Every change to the prompt queues is in the store before stopping.
     keeper.flush_queues();
+    keeper.shells.shutdown();
     let _ = std::fs::remove_file(&paths.socket);
     tracing::info!("styrd stopped");
     result

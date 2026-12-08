@@ -167,7 +167,7 @@ It's a login shell (your `$SHELL`, with your profile) in a full terminal that fo
 
 **Done** leaves the shell running. Open it again from **Terminal** later, on this device or another of yours. **Close terminal** hangs up the shell and everything running in it. A terminal also closes when its shell exits, when styrd restarts, or after 12 hours with nobody typing in it or looking at it. Up to 8 can be open on a machine at once.
 
-It isn't an agent session. It isn't shared with peers or other people, and it doesn't appear in the session list. It keeps no history. Because a shell can do anything you can, only the machine's owner may open one. In team mode, approvers may too once the owner allows it (`styr team terminals allow`; `deny` takes it back). Members and viewers never may, and nobody sees anyone else's terminals. The audit log (`styr audit`) records that a terminal was opened (where) and closed, never what was typed in it.
+It isn't an agent session. It isn't shared with peers or other people, and it doesn't appear in the session list. The login shell keeps its normal command history according to your shell configuration. Because a shell can do anything you can, only the machine's owner may open one. In team mode, approvers may too once the owner allows it (`styr team terminals allow`; `deny` takes it back). Members and viewers never may, and nobody sees anyone else's terminals. The audit log (`styr audit`) records that a terminal was opened (where) and why it closed. Typed input is excluded from the Styrman audit log.
 
 It works the same on a Linux server ([Server mode](#server-mode-linux)), where it's the quickest way to get a shell on the server from your phone.
 
