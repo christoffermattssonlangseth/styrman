@@ -2112,10 +2112,6 @@ impl Daemon {
         policy::authorize(mode, person.as_ref(), action)
     }
 
-    pub fn team_mode_on(&self) -> bool {
-        self.lock().store.team_mode().ok() == Some(policy::Mode::Team)
-    }
-
     fn team_shell_allowed_in(store: &crate::store::Store) -> bool {
         store.meta(TEAM_SHELL_META_KEY).ok().flatten().as_deref() == Some("allow")
     }
@@ -2135,12 +2131,13 @@ impl Daemon {
     /// else `cwd` (`~` is the home folder), else the home folder. `owner` is who
     /// may see and type in it.
     pub(crate) fn open_shell(
-        &self,
+        self: &Arc<Self>,
         owner: &str,
         session: Option<&SessionId>,
         cwd: Option<&str>,
         cols: u16,
         rows: u16,
+        actor: crate::shells::ShellActor,
     ) -> Result<styr_core::phone::ShellInfo> {
         let home = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
@@ -2158,13 +2155,19 @@ impl Daemon {
         };
         let folder = std::fs::canonicalize(&folder)
             .with_context(|| format!("{} doesn't exist", folder.display()))?;
+        let daemon = Arc::downgrade(self);
         self.shells.open(
             self.bus.clone(),
             owner,
             &crate::launcher::login_shell(),
             &folder,
-            cols,
-            rows,
+            (cols, rows),
+            actor,
+            move |entry| {
+                if let Some(daemon) = daemon.upgrade() {
+                    daemon.audit(entry);
+                }
+            },
         )
     }
 
@@ -2175,6 +2178,7 @@ impl Daemon {
         session: Option<&SessionId>,
     ) -> Result<Option<policy::Person>, policy::Denied> {
         self.check_phone_targets(device, [(need, session)], "")
+            .map(|(person, _)| person)
             .map_err(|(_, _, denied)| denied)
     }
 
@@ -2183,8 +2187,10 @@ impl Daemon {
         device: &str,
         checks: impl IntoIterator<Item = (crate::api::Need<'a>, Option<&'a SessionId>)>,
         cwd: &str,
-    ) -> Result<Option<policy::Person>, (crate::api::Need<'a>, Option<&'a SessionId>, policy::Denied)>
-    {
+    ) -> Result<
+        (Option<policy::Person>, policy::Mode),
+        (crate::api::Need<'a>, Option<&'a SessionId>, policy::Denied),
+    > {
         use crate::api::Need;
         use policy::{Action, Denied, WorkspaceAccess, WorkspaceAction};
 
@@ -2213,7 +2219,7 @@ impl Daemon {
                 )
             })?;
         if mode == policy::Mode::Personal {
-            return Ok(person);
+            return Ok((person, mode));
         }
 
         if g.store.reauth_required(device).map_err(|_| {
@@ -2325,7 +2331,7 @@ impl Daemon {
             )
             .map_err(denied)?;
         }
-        Ok(person)
+        Ok((person, mode))
     }
 
     /// Whether a non-approver workspace member may approve `tool` on their own session.

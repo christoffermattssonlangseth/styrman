@@ -664,6 +664,7 @@ impl Daemon {
             [(Need::Start, None)],
             dir.to_str().context("invalid target folder")?,
         )
+        .map(|(person, _)| person)
         .map_err(|(_, _, denied)| denied.into())
     }
 

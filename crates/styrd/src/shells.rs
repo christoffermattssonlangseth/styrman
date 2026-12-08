@@ -1,26 +1,20 @@
 //! Your own terminal: a login shell on this machine, opened from the app.
 //!
-//! It is not an agent session: it isn't shared with peers, isn't in the session
-//! list and keeps no history. The screen goes to the app the way an agent's live
-//! terminal does (vt100 snapshots and diffs as base64 ANSI, `ServerMsg::ShellFrame`),
-//! and only to the person who opened it. What's typed is never logged or stored;
-//! opening and closing are (audit log, `AuditKind::Terminal`).
-//!
-//! A shell lives until it exits, the app closes it, styrd stops (its PTY closes,
-//! so the shell gets a hangup), or nobody has typed in it or looked at it for
-//! `IDLE`.
+//! Styrman streams the live screen to authorized viewers and audits the terminal
+//! lifecycle. The login shell uses its usual history settings.
 
 use crate::daemon::BusMsg;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use styr_core::audit::{AuditEntry, AuditKind};
 use styr_core::phone::ShellInfo;
 use tokio::sync::broadcast;
 
@@ -34,13 +28,48 @@ const FULL_FRAME_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(12 * 3600);
 /// One keystroke message at most (a paste).
 pub const MAX_INPUT: usize = 64 * 1024;
+const INPUT_QUEUE: usize = 8;
+const CLOSE_GRACE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Default)]
+pub(crate) struct ShellActor {
+    pub device: String,
+    pub person: Option<String>,
+}
+
+impl ShellActor {
+    fn audit(&self, detail: String) -> AuditEntry {
+        let mut entry = AuditEntry::new(AuditKind::Terminal, detail).device(&self.device);
+        if let Some(person) = &self.person {
+            entry = entry.person(person);
+        }
+        entry
+    }
+}
+
+enum CloseReason {
+    Requested(ShellActor),
+    Idle,
+    Shutdown,
+}
+
+impl CloseReason {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Requested(_) => "close requested",
+            Self::Idle => "idle timeout",
+            Self::Shutdown => "daemon shutdown",
+        }
+    }
+}
 
 pub struct Shell {
     pub info: ShellInfo,
     /// Whose it is: the person's id in team mode, else "" (you).
     owner: String,
     master: std::fs::File,
-    pid: i32,
+    input: mpsc::SyncSender<Vec<u8>>,
+    closing: Mutex<Option<CloseReason>>,
     parser: Mutex<vt100::Parser>,
     frames: Mutex<Frames>,
     dirty: AtomicBool,
@@ -61,6 +90,8 @@ type Map = Arc<Mutex<HashMap<String, Arc<Shell>>>>;
 #[derive(Default)]
 pub struct Shells {
     map: Map,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    stopping: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -79,24 +110,31 @@ fn size(cols: u16, rows: u16) -> (u16, u16) {
 
 impl Shells {
     /// Start `program` as a login shell in `cwd`, `cols`×`rows` (0: 80×24).
-    pub fn open(
+    pub(crate) fn open(
         &self,
         bus: broadcast::Sender<BusMsg>,
         owner: &str,
         program: &str,
         cwd: &Path,
-        cols: u16,
-        rows: u16,
+        dimensions: (u16, u16),
+        actor: ShellActor,
+        audit: impl Fn(AuditEntry) + Send + 'static,
     ) -> Result<ShellInfo> {
         if !cwd.is_dir() {
             bail!("{} is not a folder", cwd.display());
         }
-        if lock(&self.map).len() >= MAX_SHELLS {
+        let mut workers = lock(&self.workers);
+        if self.stopping.load(Ordering::SeqCst) {
+            bail!("the daemon is shutting down");
+        }
+        workers.retain(|worker| !worker.is_finished());
+        let mut map = lock(&self.map);
+        if map.len() >= MAX_SHELLS {
             bail!("{MAX_SHELLS} terminals are open on this machine already; close one first");
         }
-        let (cols, rows) = size(cols, rows);
-        let (master, child) = spawn(program, cwd, cols, rows)?;
-        let pid = child.id() as i32;
+        let (cols, rows) = size(dimensions.0, dimensions.1);
+        let (start, started) = mpsc::channel();
+        let (input, pending_input) = mpsc::sync_channel(INPUT_QUEUE);
         let id = format!("sh-{}", ulid::Ulid::generate().to_string().to_lowercase());
         let name = Path::new(program)
             .file_name()
@@ -108,11 +146,21 @@ impl Shells {
             name,
             opened_ms: styr_core::event::now_ms(),
         };
+        let worker_map = self.map.clone();
+        let worker = std::thread::Builder::new()
+            .name(format!("{id}-pty"))
+            .spawn(move || {
+                if let Ok((shell, child)) = started.recv() {
+                    run_shell(shell, child, pending_input, worker_map, bus, actor, audit);
+                }
+            })?;
+        let (master, child) = spawn(program, cwd, cols, rows)?;
         let shell = Arc::new(Shell {
             info: info.clone(),
             owner: owner.to_owned(),
             master,
-            pid,
+            input,
+            closing: Mutex::default(),
             parser: Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 0)),
             frames: Mutex::default(),
             dirty: AtomicBool::new(true),
@@ -120,17 +168,10 @@ impl Shells {
             touched: Mutex::new(Instant::now()),
             closed: AtomicBool::new(false),
         });
-        lock(&self.map).insert(id.clone(), shell.clone());
-
-        let reader = shell.master.try_clone().context("cloning the terminal")?;
-        let (s, map, b) = (shell.clone(), self.map.clone(), bus.clone());
-        std::thread::Builder::new()
-            .name(format!("{id}-read"))
-            .spawn(move || read_loop(s, reader, child, map, b))?;
-        let s = shell;
-        std::thread::Builder::new()
-            .name(format!("{id}-frames"))
-            .spawn(move || frame_loop(s, bus))?;
+        map.insert(id, shell.clone());
+        // The worker is waiting for its PTY and child.
+        start.send((shell, child)).expect("terminal worker waiting");
+        workers.push(worker);
         Ok(info)
     }
 
@@ -153,11 +194,6 @@ impl Shells {
         out
     }
 
-    /// Whether `id` is `owner`'s and open (the API checks before forwarding frames).
-    pub fn owns(&self, id: &str, owner: &str) -> bool {
-        self.get(id, owner).is_ok()
-    }
-
     /// Send a whole screen next (a new viewer, or one that missed frames).
     pub fn attach(&self, id: &str, owner: &str) -> Result<ShellInfo> {
         let s = self.get(id, owner)?;
@@ -167,29 +203,29 @@ impl Shells {
         Ok(s.info.clone())
     }
 
-    /// `attach` for a viewer that already checked it may see `id`.
-    pub fn reattach(&self, id: &str) -> bool {
-        let Some(s) = lock(&self.map).get(id).cloned() else {
-            return false;
-        };
-        s.revision.fetch_add(1, Ordering::SeqCst);
-        s.dirty.store(true, Ordering::SeqCst);
-        true
-    }
-
-    pub fn input(&self, id: &str, owner: &str, bytes: &[u8]) -> Result<()> {
+    pub fn input(&self, id: &str, owner: &str, bytes: Vec<u8>) -> Result<()> {
         if bytes.len() > MAX_INPUT {
             bail!("too much input at once");
         }
         let s = self.get(id, owner)?;
+        let closing = lock(&s.closing);
+        if closing.is_some() || s.closed.load(Ordering::SeqCst) {
+            bail!("that terminal is closed");
+        }
+        s.input.try_send(bytes).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => anyhow::anyhow!("terminal input queue is full"),
+            mpsc::TrySendError::Disconnected(_) => anyhow::anyhow!("that terminal is closed"),
+        })?;
         s.touch();
-        (&s.master)
-            .write_all(bytes)
-            .context("writing to the terminal")
+        Ok(())
     }
 
     pub fn resize(&self, id: &str, owner: &str, cols: u16, rows: u16) -> Result<()> {
         let s = self.get(id, owner)?;
+        let closing = lock(&s.closing);
+        if closing.is_some() || s.closed.load(Ordering::SeqCst) {
+            bail!("that terminal is closed");
+        }
         s.touch();
         if (cols, rows) == (0, 0) {
             return Ok(());
@@ -210,11 +246,29 @@ impl Shells {
         Ok(())
     }
 
-    /// Hang up the shell and everything it started.
-    pub fn close(&self, id: &str, owner: &str) -> Result<ShellInfo> {
-        let s = self.get(id, owner)?;
-        s.hang_up();
-        Ok(s.info.clone())
+    pub(crate) fn close(&self, id: &str, owner: &str, actor: ShellActor) -> Result<()> {
+        let mut map = lock(&self.map);
+        let shell = map
+            .get(id)
+            .filter(|s| s.owner == owner)
+            .context("that terminal is closed")?;
+        *lock(&shell.closing) = Some(CloseReason::Requested(actor));
+        map.remove(id);
+        Ok(())
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let mut workers = lock(&self.workers);
+        self.stopping.store(true, Ordering::SeqCst);
+        {
+            let mut map = lock(&self.map);
+            for (_, shell) in map.drain() {
+                *lock(&shell.closing) = Some(CloseReason::Shutdown);
+            }
+        }
+        for worker in workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 
     /// The screen as plain text (tests).
@@ -227,15 +281,6 @@ impl Shells {
 impl Shell {
     fn touch(&self) {
         *lock(&self.touched) = Instant::now();
-    }
-
-    fn hang_up(&self) {
-        // The shell leads its own session and process group (setsid).
-        // SAFETY: plain kill(2) calls on our child's group and pid.
-        unsafe {
-            libc::kill(-self.pid, libc::SIGHUP);
-            libc::kill(self.pid, libc::SIGHUP);
-        }
     }
 
     /// The next frame to send: the whole screen, or what changed since the last.
@@ -323,6 +368,12 @@ fn spawn(
         )
     };
 
+    // The worker must be able to check for Close even if the slave stops
+    // consuming input. All operations on the master use nonblocking I/O.
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("setting nonblocking PTY mode");
+    }
+
     let mut cmd = std::process::Command::new(program);
     cmd.arg("-l")
         .current_dir(cwd)
@@ -354,30 +405,138 @@ fn spawn(
     Ok((master, child))
 }
 
-fn read_loop(
+fn signal_shell(pid: i32, signal: i32) {
+    // The worker owns the child and does not reap it before the last signal.
+    // The foreground job can have its own process group within the PTY session.
+    unsafe {
+        libc::kill(-pid, signal);
+        libc::kill(pid, signal);
+    }
+}
+
+fn signal_foreground(master: &std::fs::File, pid: i32, signal: i32) {
+    unsafe {
+        let group = libc::tcgetpgrp(master.as_raw_fd());
+        if group > 0 && group != pid {
+            libc::kill(-group, signal);
+        }
+    }
+}
+
+fn run_shell(
     shell: Arc<Shell>,
-    mut reader: std::fs::File,
     mut child: std::process::Child,
+    input: mpsc::Receiver<Vec<u8>>,
     map: Map,
     bus: broadcast::Sender<BusMsg>,
+    actor: ShellActor,
+    audit: impl Fn(AuditEntry),
 ) {
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        match reader.read(&mut buf) {
+    audit(actor.audit(format!(
+        "opened a terminal ({}) in {}",
+        shell.info.name, shell.info.cwd
+    )));
+    let pid = child.id() as i32;
+    let mut buf = [0; 16 * 1024];
+    let mut pending = Vec::new();
+    let mut written = 0;
+    let mut escalation = None;
+    let status = loop {
+        {
+            let mut map = lock(&map);
+            let mut closing = lock(&shell.closing);
+            if closing.is_none() && lock(&shell.touched).elapsed() > IDLE {
+                *closing = Some(CloseReason::Idle);
+                map.remove(&shell.info.id);
+            }
+            if closing.is_some() {
+                let signal = match escalation {
+                    None => Some(libc::SIGHUP),
+                    Some((sent, at)) if Instant::now().duration_since(at) >= CLOSE_GRACE => {
+                        Some(if sent == libc::SIGHUP {
+                            libc::SIGTERM
+                        } else {
+                            libc::SIGKILL
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(signal) = signal {
+                    signal_foreground(&shell.master, pid, signal);
+                    signal_shell(pid, signal);
+                    escalation = Some((signal, Instant::now()));
+                    if signal == libc::SIGKILL {
+                        break None;
+                    }
+                }
+            } else {
+                match child.try_wait() {
+                    Ok(None) => {}
+                    result => {
+                        shell.closed.store(true, Ordering::SeqCst);
+                        map.remove(&shell.info.id);
+                        break Some(result);
+                    }
+                }
+                if written == pending.len() {
+                    pending = input.try_recv().unwrap_or_default();
+                    written = 0;
+                }
+                if written < pending.len() {
+                    if let Ok(n) = (&shell.master).write(&pending[written..]) {
+                        written += n;
+                    }
+                }
+            }
+        }
+        read_screen(&shell, &mut buf);
+        send_frame(&shell, &bus);
+        std::thread::sleep(FRAME_EVERY);
+    };
+
+    read_screen(&shell, &mut buf);
+    send_frame(&shell, &bus);
+    let status = status
+        .unwrap_or_else(|| child.wait().map(Some))
+        .ok()
+        .flatten();
+    let code = status.and_then(|status| status.code());
+    let closing = lock(&shell.closing);
+    let audit_actor = match closing.as_ref() {
+        Some(CloseReason::Requested(requester)) => requester,
+        _ => &actor,
+    };
+    let reason = closing.as_ref().map_or("shell exited", CloseReason::label);
+    let outcome = status.map_or_else(
+        || "exit status unavailable".into(),
+        |status| status.to_string(),
+    );
+    audit(audit_actor.audit(format!(
+        "closed the terminal in {} ({reason}, {outcome})",
+        shell.info.cwd
+    )));
+    let _ = bus.send(BusMsg::ShellClosed(shell.info.id.clone(), code));
+}
+
+fn read_screen(shell: &Shell, buf: &mut [u8]) {
+    // Bound the work per tick so a flood of output cannot starve Close.
+    for _ in 0..16 {
+        match (&shell.master).read(buf) {
             Ok(0) => break,
             Ok(n) => {
                 lock(&shell.parser).process(&buf[..n]);
                 shell.dirty.store(true, Ordering::SeqCst);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            // EIO: the shell and everything holding the terminal are gone.
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    let code = child.wait().ok().and_then(|s| s.code());
-    // The last of the screen first, then the close.
-    shell.dirty.store(true, Ordering::SeqCst);
-    if let Some((data, full, cols, rows)) = shell.frame() {
+}
+
+fn send_frame(shell: &Shell, bus: &broadcast::Sender<BusMsg>) {
+    if shell.dirty.swap(false, Ordering::SeqCst)
+        && let Some((data, full, cols, rows)) = shell.frame()
+    {
         let _ = bus.send(BusMsg::ShellFrame(
             shell.info.id.clone(),
             data,
@@ -386,37 +545,29 @@ fn read_loop(
             rows,
         ));
     }
-    shell.closed.store(true, Ordering::SeqCst);
-    lock(&map).remove(&shell.info.id);
-    tracing::info!(shell = %shell.info.id, ?code, "terminal closed");
-    let _ = bus.send(BusMsg::ShellClosed(shell.info.id.clone(), code));
-}
-
-fn frame_loop(shell: Arc<Shell>, bus: broadcast::Sender<BusMsg>) {
-    while !shell.closed.load(Ordering::SeqCst) {
-        std::thread::sleep(FRAME_EVERY);
-        if lock(&shell.touched).elapsed() > IDLE {
-            tracing::info!(shell = %shell.info.id, "closing an idle terminal");
-            shell.hang_up();
-        }
-        if !shell.dirty.swap(false, Ordering::SeqCst) {
-            continue;
-        }
-        if let Some((data, full, cols, rows)) = shell.frame() {
-            let _ = bus.send(BusMsg::ShellFrame(
-                shell.info.id.clone(),
-                data,
-                full,
-                cols,
-                rows,
-            ));
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_open(
+        shells: &Shells,
+        bus: broadcast::Sender<BusMsg>,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<ShellInfo> {
+        shells.open(
+            bus,
+            "",
+            "/bin/sh",
+            cwd,
+            (cols, rows),
+            ShellActor::default(),
+            |_| {},
+        )
+    }
 
     fn wait_for(shells: &Shells, id: &str, text: &str) {
         for _ in 0..500 {
@@ -433,13 +584,19 @@ mod tests {
         let (bus, mut rx) = broadcast::channel(1024);
         let shells = Shells::default();
         let dir = tempfile::tempdir().unwrap();
-        let info = shells.open(bus, "", "/bin/sh", dir.path(), 80, 24).unwrap();
+        let info = test_open(&shells, bus, dir.path(), 80, 24).unwrap();
         assert_eq!(info.name, "sh");
         assert_eq!(shells.list("").len(), 1);
         assert!(shells.list("someone else").is_empty());
-        assert!(shells.input(&info.id, "someone else", b"x").is_err());
+        assert!(
+            shells
+                .input(&info.id, "someone else", b"x".to_vec())
+                .is_err()
+        );
 
-        shells.input(&info.id, "", b"echo h''i; pwd\r").unwrap();
+        shells
+            .input(&info.id, "", b"echo h''i; pwd\r".to_vec())
+            .unwrap();
         wait_for(&shells, &info.id, "hi\n");
         let real = std::fs::canonicalize(dir.path()).unwrap();
         wait_for(&shells, &info.id, &real.display().to_string());
@@ -463,13 +620,13 @@ mod tests {
         assert_eq!(frames.first(), Some(&(true, 80, 24)), "{frames:?}");
 
         shells.resize(&info.id, "", 100, 30).unwrap();
-        shells.input(&info.id, "", b"stty size\r").unwrap();
+        shells.input(&info.id, "", b"stty size\r".to_vec()).unwrap();
         wait_for(&shells, &info.id, "30 100");
         collect_until((true, 100, 30), &mut frames);
         assert!(frames.contains(&(true, 100, 30)), "{frames:?}");
         drop(collect_until);
 
-        shells.close(&info.id, "").unwrap();
+        shells.close(&info.id, "", ShellActor::default()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match rx.try_recv() {
@@ -482,17 +639,15 @@ mod tests {
             }
         }
         assert!(shells.list("").is_empty());
-        assert!(shells.input(&info.id, "", b"x").is_err());
+        assert!(shells.input(&info.id, "", b"x".to_vec()).is_err());
     }
 
     #[test]
     fn exit_closes_it_with_the_status() {
         let (bus, mut rx) = broadcast::channel(1024);
         let shells = Shells::default();
-        let info = shells
-            .open(bus, "", "/bin/sh", Path::new("/"), 0, 0)
-            .unwrap();
-        shells.input(&info.id, "", b"exit 3\r").unwrap();
+        let info = test_open(&shells, bus, Path::new("/"), 0, 0).unwrap();
+        shells.input(&info.id, "", b"exit 3\r".to_vec()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let code = loop {
             match rx.try_recv() {
@@ -508,11 +663,61 @@ mod tests {
     }
 
     #[test]
+    fn close_frees_the_slot_and_kills_a_shell_that_ignores_hangup_and_term() {
+        let (bus, mut events) = broadcast::channel(64);
+        let shells = Shells::default();
+        let info = test_open(&shells, bus, Path::new("/"), 0, 0).unwrap();
+        shells
+            .input(&info.id, "", b"trap '' HUP TERM; echo re''ady\r".to_vec())
+            .unwrap();
+        wait_for(&shells, &info.id, "ready\n");
+
+        shells.close(&info.id, "", ShellActor::default()).unwrap();
+        assert!(shells.list("").is_empty());
+        assert!(shells.input(&info.id, "", b"x".to_vec()).is_err());
+        assert!(shells.resize(&info.id, "", 100, 30).is_err());
+        shells.shutdown();
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, BusMsg::ShellClosed(id, None) if id == info.id))
+        );
+    }
+
+    #[test]
+    fn concurrent_opens_respect_the_machine_limit() {
+        let (bus, _) = broadcast::channel(64);
+        let shells = Shells::default();
+        let barrier = std::sync::Barrier::new(MAX_SHELLS + 2);
+        let opened = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..MAX_SHELLS + 2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        test_open(&shells, bus.clone(), Path::new("/"), 0, 0)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|thread| thread.join().unwrap().ok())
+                .count()
+        });
+        assert_eq!(opened, MAX_SHELLS);
+        assert_eq!(shells.list("").len(), MAX_SHELLS);
+        shells.shutdown();
+    }
+
+    #[test]
     fn a_missing_folder_is_refused() {
         let (bus, _rx) = broadcast::channel(8);
-        let err = Shells::default()
-            .open(bus, "", "/bin/sh", Path::new("/no/such/folder"), 80, 24)
-            .unwrap_err();
+        let err = test_open(
+            &Shells::default(),
+            bus,
+            Path::new("/no/such/folder"),
+            80,
+            24,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("not a folder"), "{err}");
     }
 }

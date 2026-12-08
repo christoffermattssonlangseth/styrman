@@ -198,6 +198,50 @@ async fn open_type_read_resize_and_close_a_terminal() {
     d.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_exit_audits_reason_and_opening_device() {
+    let d = Daemon::start().await;
+    let (url, token) = paired_phone(&d).await;
+    let mut ws = connect(&url, &token).await.unwrap();
+    let shell = open(&mut ws, "~").await;
+    send(
+        &mut ws,
+        json!({"type": "shell_input", "shell": shell.id, "data": input("exit 7\r")}),
+    )
+    .await;
+    loop {
+        if let ServerMsg::ShellClosed { shell: id, code } = recv(&mut ws).await {
+            assert_eq!(id, shell.id);
+            assert_eq!(code, Some(7));
+            break;
+        }
+    }
+
+    let Response::Audit { entries } = d
+        .call(Request::Audit {
+            since_ms: 0,
+            limit: 50,
+            person: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    let opened = entries
+        .iter()
+        .find(|entry| entry.detail.starts_with("opened a terminal"))
+        .unwrap();
+    let closed = entries
+        .iter()
+        .find(|entry| entry.detail.starts_with("closed the terminal"))
+        .unwrap();
+    assert!(opened.device_id.is_some());
+    assert_eq!(opened.device_id, closed.device_id);
+    assert!(closed.detail.contains("shell exited"));
+    assert!(closed.detail.contains("exit status: 7"));
+    d.stop().await;
+}
+
 async fn person(d: &Daemon, name: &str, role: &str) -> String {
     match d
         .call(Request::AddPerson {
