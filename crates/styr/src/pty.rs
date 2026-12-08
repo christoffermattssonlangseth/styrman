@@ -1911,6 +1911,18 @@ struct Waiting {
     shown: Option<TerminalPrompt>,
 }
 
+/// The same dialog text, ignoring the highlight marker and spacing.
+fn same_text(a: &str, b: &str) -> bool {
+    let flat = |s: &str| {
+        s.split_whitespace()
+            .filter(|w| !matches!(*w, ">" | "›" | "❯"))
+            .map(|w| w.trim_start_matches(['>', '›', '❯']))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    flat(a) == flat(b)
+}
+
 /// How long a dialog must stay on screen before the phone hears of it.
 const WAITING_AFTER: Duration = Duration::from_secs(5);
 
@@ -1921,7 +1933,14 @@ impl Waiting {
             return None;
         };
         if let Some(p) = &self.shown {
-            return Some(p.clone());
+            // The same dialog, perhaps with the highlight moved: the same report. A
+            // different one (agy's next approval right after the last, with its footer
+            // never leaving the screen) starts over, or the phone would keep seeing
+            // the one already answered.
+            if same_text(&p.detail, &detail) {
+                return Some(p.clone());
+            }
+            *self = Self::default();
         }
         if screen != self.last {
             self.last = screen.to_owned();
@@ -3302,6 +3321,22 @@ mod tests {
                 .is_none(),
             "gone"
         );
+    }
+
+    #[test]
+    fn the_next_dialog_right_after_the_last_is_reported_anew() {
+        let first = "Run this command?\n   git add a.md\n> 1. Yes\n  2. No\n  ↑/↓ Navigate\nesc to cancel\n";
+        let second = first.replace("a.md", "b.rs");
+        let t0 = std::time::Instant::now();
+        let mut w = Waiting::default();
+        w.check(first, t0);
+        let p = w.check(first, t0 + WAITING_AFTER).expect("first reported");
+        assert!(p.detail.contains("a.md"));
+        // Answered; agy shows its next approval with no screen in between.
+        let t1 = t0 + WAITING_AFTER + Duration::from_secs(1);
+        assert!(w.check(&second, t1).is_none(), "not the answered one again");
+        let p = w.check(&second, t1 + WAITING_AFTER).expect("second reported");
+        assert!(p.detail.contains("b.rs"), "{}", p.detail);
     }
 
     #[test]
