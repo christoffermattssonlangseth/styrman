@@ -249,4 +249,103 @@ class ProtocolTest {
             m,
         )
     }
+
+    @Test
+    fun currentStyrdMessagesAndUnknownFieldsDecodeSafely() {
+        val hello = ServerMsg.parse(
+            """{"type":"hello","protocol":1,"daemon_version":"0.4.0","device_id":"dev-1","host":"Mini",
+               "warnings":[],"usage_supported":true,"resume_supported":true,"shell_supported":true,
+               "future_flag":{"nested":123}}""",
+        ) as ServerMsg.Hello
+        assertEquals("Mini", hello.host)
+        assertEquals("dev-1", hello.deviceId)
+        assertTrue(hello.usageSupported)
+
+        val newerTypes = listOf(
+            """{"type":"rules","rules":[]}""",
+            """{"type":"ideas","ideas":[]}""",
+            """{"type":"briefs","briefs":[]}""",
+            """{"type":"digest","since_ms":1,"items":[]}""",
+            """{"type":"tasks","tasks":[],"paused":false}""",
+            """{"type":"models","session":"S","models":[]}""",
+            """{"type":"committed","session":"S","commit":"abc","pushed":true}""",
+            """{"type":"terminal_frame","session":"S","data":"","full":true,"cols":80,"rows":24}""",
+            """{"type":"shell_opened","shell":{"id":"sh1"}}""",
+            """{"type":"shells","shells":[]}""",
+            """{"type":"shell_frame","shell":"sh1","data":"","full":true,"cols":80,"rows":24}""",
+            """{"type":"shell_closed","shell":"sh1","code":0}""",
+            """{"type":"checkpoints","session":"S","checkpoints":[]}""",
+            """{"type":"revert_preview","session":"S","seq":1,"label":"t","at_ms":1,"diff":""}""",
+            """{"type":"reverted","session":"S","seq":1,"undo_seq":2}""",
+        )
+        for (raw in newerTypes) {
+            assertTrue("expected Unknown for $raw", ServerMsg.parse(raw) is ServerMsg.Unknown)
+        }
+
+        val s = (ServerMsg.parse(
+            """{"type":"session_updated","session":{"id":"S","agent":"antigravity","native_id":"n",
+               "cwd":"/Users/me/proj","title":"t","model":"m","shared":true,"status":"working",
+               "created_ms":1,"updated_ms":2,"last_seq":3,"in_terminal_wrapper":true,"accepts_prompts":true,
+               "behind":true,"effort":"high","asked_by":"lead","worker":true,"spoke_ms":99,"future_field":"x"}}""",
+        ) as ServerMsg.SessionUpdated).session
+        assertTrue(s.behind)
+        assertEquals("high", s.effort)
+        assertEquals("lead", s.askedBy)
+        assertTrue(s.worker)
+        assertEquals(99L, s.spokeMs)
+
+        // Unknown event kinds (like reasoning) and extra fields do not break an Events batch.
+        val batch = ServerMsg.parse(
+            """{"type":"events","session":"S","events":[
+                {"session":"S","seq":1,"at_ms":10,"source":"protocol","kind":{"type":"reasoning","message":"r1","text":"thinking","mode":"final"}},
+                {"session":"S","seq":2,"at_ms":20,"source":"daemon","kind":{"type":"future_event","extra":[1,2,3]}},
+                {"session":"S","seq":3,"at_ms":30,"source":"hook","kind":{"type":"assistant_message","message":"m1","text":"Done.","mode":"final"}}
+            ]}""",
+        ) as ServerMsg.Events
+        assertEquals(3, batch.events.size)
+        assertTrue(batch.events[0].kind is EventKind.Unknown)
+        assertTrue(batch.events[1].kind is EventKind.Unknown)
+        val tl = SessionTimeline("S")
+        tl.apply(batch.events)
+        assertEquals(3L, tl.lastSeq)
+        assertEquals(1, tl.items.size)
+        assertEquals("Done.", (tl.items.single() as TimelineItem.Assistant).text)
+    }
+
+    @Test
+    fun allowAlwaysOnlyAndTerminalPromptsWithOptions() {
+        val tl = SessionTimeline("S")
+        val folderTrust = ServerMsg.parse(
+            """{"type":"event","event":{"session":"S","seq":1,"at_ms":10,"source":"pty","kind":{
+                "type":"permission_requested","request":"r-trust","call":null,
+                "tool":{"name":"terminal","kind":"other","title":"Do you trust this folder?","input":{"screen":"Trust?"},"locations":[]},
+                "reason":null,
+                "options":[
+                    {"id":"opt-0","kind":"allow_always","label":"Yes, trust this folder"},
+                    {"id":"opt-1","kind":"reject_once","label":"No, exit"},
+                    {"id":"opt-2","kind":"future_kind","label":"More info"}
+                ],
+                "expires_at_ms":null}}}""",
+        ) as ServerMsg.EventMsg
+        val bareWait = ServerMsg.parse(
+            """{"type":"event","event":{"session":"S","seq":2,"at_ms":20,"source":"pty","kind":{
+                "type":"permission_requested","request":"r-wait","call":null,
+                "tool":{"name":"terminal","kind":"other","title":"Waiting","input":{"screen":"Press any key"},"locations":[]},
+                "reason":null,"options":[],"expires_at_ms":null}}}""",
+        ) as ServerMsg.EventMsg
+
+        tl.apply(listOf(folderTrust.event, bareWait.event))
+        val trustItem = tl.items[0] as TimelineItem.Permission
+        assertFalse("terminal prompt with options should render buttons, not terminal wait", trustItem.isTerminalWait)
+        assertNull(trustItem.allowOnce)
+        assertEquals("opt-0", trustItem.allowAlways?.id)
+        assertEquals("opt-0", trustItem.primaryAllow?.id)
+        assertEquals("opt-1", trustItem.deny?.id)
+        assertEquals(OptionKind.Other, trustItem.options[2].kind)
+        assertEquals("More info", trustItem.options[2].label)
+
+        val waitItem = tl.items[1] as TimelineItem.Permission
+        assertTrue("terminal prompt with no options is a terminal wait", waitItem.isTerminalWait)
+        assertEquals("Press any key", waitItem.screen)
+    }
 }

@@ -492,6 +492,7 @@ private fun PermissionCard(
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (item.isOpen) {
+            val primaryAllowId = item.primaryAllow?.id
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item.options.forEach { opt ->
                     Button(
@@ -500,7 +501,7 @@ private fun PermissionCard(
                         colors = ButtonDefaults.buttonColors(
                             containerColor = when {
                                 opt.kind.isReject -> MaterialTheme.colorScheme.errorContainer
-                                opt.kind.name == "AllowOnce" -> attention.copy(alpha = 0.18f)
+                                opt.id == primaryAllowId -> attention.copy(alpha = 0.18f)
                                 else -> MaterialTheme.colorScheme.surfaceVariant
                             },
                             contentColor = if (opt.kind.isReject) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
