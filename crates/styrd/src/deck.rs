@@ -386,6 +386,52 @@ mod tests {
     }
 
     #[test]
+    fn only_open_decks_can_be_claimed() {
+        use crate::policy::{Mode, Role};
+        use axum::http::StatusCode;
+        use styr_core::team::{ClaimItemRequest, ClaimKind};
+
+        let (_dir, d, folder) = setup();
+        {
+            let mut inner = d.lock();
+            inner.store.set_team_mode(Mode::Team).unwrap();
+            inner
+                .store
+                .add_person("p1", "Pat", Role::Member, 0)
+                .unwrap();
+            inner
+                .store
+                .insert_paired_device("phone", "Pat's phone", &[], 0, Some("p1"))
+                .unwrap();
+        }
+        let claim = |id: &str| {
+            d.claim_item(
+                "phone",
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Deck,
+                    item_id: id.into(),
+                },
+            )
+        };
+        let labels = DeckLabels::parse("right=real,left=false").unwrap();
+        let deck = d.create_deck(&folder, labels).unwrap();
+
+        assert_eq!(claim("missing").unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(claim(&deck.id).unwrap().claimed_by, "p1");
+
+        for item in ["s1", "s2", "s3"] {
+            d.answer_deck(&deck.id, item, "real", "Pat").unwrap();
+        }
+        assert_eq!(claim(&deck.id).unwrap_err().0, StatusCode::NOT_FOUND);
+
+        d.answer_deck(&deck.id, "s3", "unset", "Pat").unwrap();
+        assert!(claim(&deck.id).is_ok());
+
+        d.cancel_deck(&deck.id).unwrap();
+        assert_eq!(claim(&deck.id).unwrap_err().0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
     fn decks_list_open_first_and_cancel() {
         let (_dir, d, folder) = setup();
         let labels = DeckLabels::parse("right=real,left=false").unwrap();

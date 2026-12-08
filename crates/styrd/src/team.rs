@@ -5,6 +5,7 @@ use crate::policy::{Mode, Person, Role};
 use crate::store::claim_store::validate_note;
 use axum::http::StatusCode;
 use styr_core::audit::{AuditEntry, AuditKind};
+use styr_core::deck::DeckState;
 use styr_core::ipc::PersonInfo;
 use styr_core::phone::{PairRequest, PairResponse};
 use styr_core::team::*;
@@ -772,7 +773,12 @@ impl Daemon {
         })
     }
 
-    fn check_claim_target(inner: &Inner, kind: ClaimKind, item_id: &str) -> Result<(), TeamError> {
+    fn check_claim_target(
+        &self,
+        inner: &Inner,
+        kind: ClaimKind,
+        item_id: &str,
+    ) -> Result<(), TeamError> {
         let open = match kind {
             ClaimKind::Session => {
                 let id = SessionId::from(item_id);
@@ -781,8 +787,9 @@ impl Daemon {
                 })
             }
             ClaimKind::AdminRequest => !inner.store.pending_admin(Some(item_id))?.is_empty(),
-            // This branch has the deck client but no daemon deck registry.
-            ClaimKind::Deck => false,
+            ClaimKind::Deck => self
+                .deck_summary(item_id)
+                .is_ok_and(|deck| deck.state == DeckState::Open),
         };
         if !open {
             return Err(TeamError(
@@ -807,7 +814,7 @@ impl Daemon {
         if actor.role < Role::Member {
             return Err(denied("viewers cannot claim items"));
         }
-        Self::check_claim_target(&g, req.item_kind, item_id)?;
+        self.check_claim_target(&g, req.item_kind, item_id)?;
         if let Some(existing) = g.store.get_claim(req.item_kind, item_id)?
             && existing.claimed_by != actor.id
         {
@@ -866,7 +873,7 @@ impl Daemon {
         if actor.role < Role::Member {
             return Err(denied("viewers cannot add notes"));
         }
-        Self::check_claim_target(&g, req.item_kind, item_id)?;
+        self.check_claim_target(&g, req.item_kind, item_id)?;
         let text = validate_note(&req.text).map_err(|e| invalid(e.to_string()))?;
         let now = now_ms();
         Ok(g.store.atomic_team(|store| {
@@ -900,7 +907,7 @@ impl Daemon {
         if actor.role < Role::Member {
             return Err(denied("viewers cannot hand off items"));
         }
-        Self::check_claim_target(&g, req.item_kind, item_id)?;
+        self.check_claim_target(&g, req.item_kind, item_id)?;
         let target = g
             .store
             .person(req.to_person_id.trim())?
