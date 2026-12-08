@@ -422,10 +422,14 @@ enum ServiceCmd {
 
 #[derive(Subcommand)]
 enum PushCmd {
-    /// Install your APNs key (.p8 from developer.apple.com › Keys) and turn push on.
+    /// Install an APNs key or a Firebase service account key for direct push.
     Setup {
         /// Path to AuthKey_XXXXXXXXXX.p8
-        key: std::path::PathBuf,
+        #[arg(required_unless_present = "fcm")]
+        key: Option<std::path::PathBuf>,
+        /// Path to a Firebase service account JSON key (Android).
+        #[arg(long, conflicts_with_all = ["key", "key_id"])]
+        fcm: Option<std::path::PathBuf>,
         /// Key ID (default: from the file name).
         #[arg(long)]
         key_id: Option<String>,
@@ -1678,14 +1682,15 @@ fn push(action: PushCmd) -> Result<()> {
             if configured {
                 "on"
             } else {
-                "off (run `styr push setup <key.p8>`)"
+                "off (run `styr push relay <url>` or `styr push setup --help`)"
             }
         );
         if let Some(url) = &relay {
             println!("via relay: {url} (only short alerts; details are always off)");
-        } else if configured {
+        }
+        if configured {
             println!(
-                "details in notifications: {}",
+                "details in direct notifications: {}",
                 if details { "on" } else { "off" }
             );
         }
@@ -1697,12 +1702,44 @@ fn push(action: PushCmd) -> Result<()> {
         Ok(())
     };
     match action {
+        PushCmd::Setup { fcm: Some(key), .. } => {
+            use std::io::Write;
+            let source =
+                std::fs::read(&key).with_context(|| format!("reading {}", key.display()))?;
+            let account: serde_json::Value =
+                serde_json::from_slice(&source).context("reading Firebase service account JSON")?;
+            anyhow::ensure!(
+                account["type"] == "service_account"
+                    && account["project_id"].as_str().is_some_and(|s| !s.is_empty()
+                        && s.bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+                    && account["client_email"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    && account["private_key"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("-----BEGIN PRIVATE KEY-----")),
+                "expected a Firebase service account JSON key"
+            );
+            std::fs::create_dir_all(&paths.data_dir)?;
+            let dest = paths.data_dir.join(styr_core::paths::FCM_KEY_FILE);
+            let mut file = tempfile::NamedTempFile::new_in(&paths.data_dir)?;
+            file.write_all(&source)?;
+            file.persist(&dest)?;
+            println!(
+                "installed Firebase service account key ({})",
+                dest.display()
+            );
+            print_status(call(Request::PushReload)?)?;
+        }
         PushCmd::Setup {
             key,
             key_id,
             team,
             topic,
+            fcm: None,
         } => {
+            let key = key.context("pass an APNs key or --fcm")?;
             let pem = std::fs::read_to_string(&key)
                 .with_context(|| format!("reading {}", key.display()))?;
             anyhow::ensure!(
@@ -1747,11 +1784,6 @@ fn push(action: PushCmd) -> Result<()> {
         }
         PushCmd::Status => print_status(call(Request::PushStatus)?)?,
         PushCmd::Relay { url } => {
-            anyhow::ensure!(
-                !cfg_path.exists(),
-                "you have your own APNs key set up (styr push setup), which takes precedence; remove {} to use a relay",
-                cfg_path.display()
-            );
             print_status(call(Request::PushRelay { url })?)?;
         }
         PushCmd::Test => {
@@ -1771,10 +1803,21 @@ fn push(action: PushCmd) -> Result<()> {
                 "off" => false,
                 _ => bail!("use `on` or `off`"),
             };
-            let mut cfg: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&cfg_path).context("push is not set up")?)?;
+            let (path, mut cfg) = if cfg_path.exists() {
+                let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&cfg_path)?)?;
+                (cfg_path, cfg)
+            } else {
+                anyhow::ensure!(
+                    paths.data_dir.join(styr_core::paths::FCM_KEY_FILE).exists(),
+                    "direct push is not set up"
+                );
+                (
+                    paths.data_dir.join(styr_core::paths::FCM_DETAILS_FILE),
+                    serde_json::json!({}),
+                )
+            };
             cfg["details"] = on.into();
-            std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg)?)?;
+            std::fs::write(path, serde_json::to_vec_pretty(&cfg)?)?;
             print_status(call(Request::PushReload)?)?;
         }
     }
@@ -1784,6 +1827,24 @@ fn push(action: PushCmd) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_setup_accepts_one_provider_key() {
+        assert!(Cli::try_parse_from(["styr", "push", "setup", "AuthKey_ABC.p8"]).is_ok());
+        assert!(Cli::try_parse_from(["styr", "push", "setup", "--fcm", "firebase.json"]).is_ok());
+        assert!(Cli::try_parse_from(["styr", "push", "setup"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "styr",
+                "push",
+                "setup",
+                "AuthKey_ABC.p8",
+                "--fcm",
+                "firebase.json"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn ideas_cli_accepts_a_folder_for_add_and_done() {
