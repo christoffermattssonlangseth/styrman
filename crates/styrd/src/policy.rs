@@ -200,6 +200,7 @@ impl WorkspaceAccess {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum WorkspaceAction {
     Start,
     Steer,

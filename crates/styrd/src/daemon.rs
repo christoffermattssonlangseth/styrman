@@ -2331,7 +2331,11 @@ impl Daemon {
                     } else {
                         None
                     };
-                    (WorkspaceAction::Start, workspace, false)
+                    (
+                        WorkspaceAction::Start,
+                        workspace.into_iter().collect(),
+                        false,
+                    )
                 }
                 Need::Prompt | Need::Answer | Need::Permission(_) | Need::Commit => {
                     let session = session.ok_or_else(|| denied(Denied::new("missing session")))?;
@@ -2353,35 +2357,38 @@ impl Daemon {
                     if actor.role == policy::Role::Owner {
                         continue;
                     }
-                    let (workspace, owner) =
-                        Self::session_workspace(&g.store, session).map_err(|_| {
+                    let (workspaces, owner) =
+                        Self::session_workspaces(&g.store, session).map_err(|_| {
                             denied(Denied::new("couldn't look up the session workspace"))
                         })?;
                     let action = match action {
                         Some(tool) if tool.name == "AskUserQuestion" => WorkspaceAction::Steer,
                         Some(tool) => WorkspaceAction::Permission {
-                            allow_listed: workspace
-                                .as_ref()
-                                .is_some_and(|w| Self::member_may_approve(w, &tool)),
+                            allow_listed: Self::members_may_approve(&workspaces, &tool),
                         },
                         None if need == Need::Commit => WorkspaceAction::Commit,
                         None => WorkspaceAction::Steer,
                     };
                     (
                         action,
-                        workspace,
+                        workspaces,
                         owner.as_deref() == Some(actor.id.as_str()),
                     )
                 }
             };
-            let (action, workspace, own_session) = scoped;
-            policy::authorize_workspace(
-                actor,
-                action,
-                WorkspaceAccess::for_person(workspace.as_ref(), actor),
-                own_session,
-            )
-            .map_err(denied)?;
+            let (action, workspaces, own_session) = scoped;
+            // Every workspace the session is in must allow it (the stricter wins).
+            let accesses: Vec<WorkspaceAccess> = if workspaces.is_empty() {
+                vec![WorkspaceAccess::for_person(None, actor)]
+            } else {
+                workspaces
+                    .iter()
+                    .map(|w| WorkspaceAccess::for_person(Some(w), actor))
+                    .collect()
+            };
+            for access in accesses {
+                policy::authorize_workspace(actor, action, access, own_session).map_err(denied)?;
+            }
         }
         Ok((person, mode))
     }
@@ -2401,6 +2408,14 @@ impl Daemon {
         policy::permission_allowed(&workspace.allow, tool)
     }
 
+    /// Whether members may approve `tool` on their own session in every one of `workspaces`.
+    fn members_may_approve(
+        workspaces: &[styr_core::ipc::WorkspaceInfo],
+        tool: &styr_core::event::ToolInfo,
+    ) -> bool {
+        !workspaces.is_empty() && workspaces.iter().all(|w| Self::member_may_approve(w, tool))
+    }
+
     /// Evaluate workspace auto-allow / deny rules when a permission request arrives.
     fn auto_decide_permission(
         &self,
@@ -2417,18 +2432,36 @@ impl Daemon {
         if g.store.team_mode()? != policy::Mode::Team {
             return Ok(None);
         }
-        let stored_cwd = if cwd.is_none() {
-            g.store.session(session)?.and_then(|s| s.cwd)
-        } else {
-            None
+        // The hook's folder and the session's own and current folders: any
+        // deny denies; it auto-allows only if every workspace auto-allows.
+        let mut workspaces = Self::session_workspaces(&g.store, session)?.0;
+        if let Some(cwd) = cwd
+            && let Some(workspace) = Self::folder_workspace(&g.store, cwd)?
+            && !workspaces.iter().any(|w| w.id == workspace.id)
+        {
+            workspaces.push(workspace);
+        }
+        let decisions: Vec<_> = workspaces
+            .iter()
+            .map(|w| (w, policy::evaluate_workspace_rules(&w.rules, tool)))
+            .collect();
+        let deny = decisions
+            .iter()
+            .find(|(_, rule)| rule.is_some_and(|r| r.level == ApprovalLevel::Deny));
+        let decided = match deny {
+            Some((w, rule)) => Some((*w, rule.expect("deny rule"))),
+            None if !decisions.is_empty()
+                && decisions
+                    .iter()
+                    .all(|(_, rule)| rule.is_some_and(|r| r.level == ApprovalLevel::AutoAllow)) =>
+            {
+                decisions
+                    .first()
+                    .map(|(w, rule)| (*w, rule.expect("allow rule")))
+            }
+            None => None,
         };
-        let Some(cwd) = cwd.or(stored_cwd.as_deref()) else {
-            return Ok(None);
-        };
-        let Some(workspace) = Self::resolve_workspace(&g.store, cwd)? else {
-            return Ok(None);
-        };
-        let Some(rule) = policy::evaluate_workspace_rules(&workspace.rules, tool) else {
+        let Some((workspace, rule)) = decided else {
             return Ok(None);
         };
         match rule.level {
@@ -2499,23 +2532,39 @@ impl Daemon {
         }
     }
 
-    fn session_workspace(
+    fn folder_workspace(
+        store: &Store,
+        path: &std::path::Path,
+    ) -> Result<Option<styr_core::ipc::WorkspaceInfo>> {
+        if !path.is_absolute() {
+            return Ok(None);
+        }
+        match path.canonicalize() {
+            Ok(path) => store.workspace_for_path(&path),
+            // Keep a historical session scoped to its folder after the folder is removed.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                store.workspace_for_path(&pipeline::folder(path)?)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The workspaces of a session's own folder and of the folder its agent is in
+    /// now (it may have `cd`'d into another workspace), and who started it.
+    fn session_workspaces(
         store: &Store,
         session: &SessionId,
-    ) -> Result<(Option<styr_core::ipc::WorkspaceInfo>, Option<String>)> {
-        let session = store.session(session)?.context("unknown session")?;
-        let workspace = match session.cwd {
-            Some(path) if path.is_absolute() => match path.canonicalize() {
-                Ok(path) => store.workspace_for_path(&path)?,
-                // Keep a historical session scoped to its folder after the folder is removed.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    store.workspace_for_path(&pipeline::folder(&path)?)?
-                }
-                Err(error) => return Err(error.into()),
-            },
-            _ => None,
-        };
-        Ok((workspace, store.session_started_by(&session.id)?))
+    ) -> Result<(Vec<styr_core::ipc::WorkspaceInfo>, Option<String>)> {
+        anyhow::ensure!(store.session(session)?.is_some(), "unknown session");
+        let mut workspaces: Vec<styr_core::ipc::WorkspaceInfo> = Vec::new();
+        for folder in store.session_folders(session)? {
+            if let Some(workspace) = Self::folder_workspace(store, &folder)?
+                && !workspaces.iter().any(|w| w.id == workspace.id)
+            {
+                workspaces.push(workspace);
+            }
+        }
+        Ok((workspaces, store.session_started_by(session)?))
     }
 
     fn pending_permission(
@@ -2575,19 +2624,24 @@ impl Daemon {
         let Some(session) = session else {
             return Ok(true);
         };
-        let (workspace, owner) = Self::session_workspace(&g.store, session)?;
-        let access = policy::WorkspaceAccess::for_person(workspace.as_ref(), &person);
-        // The session's owner counts only while they're an active member of its workspace.
+        let (workspaces, owner) = Self::session_workspaces(&g.store, session)?;
+        // Every workspace the session is in must agree (the stricter wins).
+        let approver = !workspaces.is_empty()
+            && workspaces
+                .iter()
+                .all(|w| policy::WorkspaceAccess::for_person(Some(w), &person).approver);
+        // The session's owner counts only while they're an active member of its workspaces.
         let owner_active = |id: &str| -> Result<bool> {
-            Ok(workspace
-                .as_ref()
-                .is_some_and(|w| w.people.iter().any(|p| p.id == id))
+            Ok(!workspaces.is_empty()
+                && workspaces
+                    .iter()
+                    .all(|w| w.people.iter().any(|p| p.id == id))
                 && g.store
                     .person(id)?
                     .is_some_and(|p| p.role != policy::Role::Viewer))
         };
         let own_session = owner.as_deref() == Some(person.id.as_str()) && owner_active(&person.id)?;
-        let steer = own_session || access.approver;
+        let steer = own_session || approver;
         let Some(request) = request else {
             return Ok(steer);
         };
@@ -2599,19 +2653,19 @@ impl Daemon {
         if tool.name == "AskUserQuestion" {
             return Ok(steer);
         }
-        if let Some(workspace) = &workspace
-            && Self::member_may_approve(workspace, &tool)
+        if Self::members_may_approve(&workspaces, &tool)
             && let Some(owner) = owner.as_deref()
             && owner_active(owner)?
         {
             return Ok(own_session);
         }
-        let has_approvers = workspace.as_ref().is_some_and(|w| {
-            w.people
-                .iter()
-                .any(|p| p.approver && p.role != policy::Role::Viewer.as_str())
-        });
-        Ok(access.approver || (!has_approvers && person.role == policy::Role::Owner))
+        let has_approvers = !workspaces.is_empty()
+            && workspaces.iter().all(|w| {
+                w.people
+                    .iter()
+                    .any(|p| p.approver && p.role != policy::Role::Viewer.as_str())
+            });
+        Ok(approver || (!has_approvers && person.role == policy::Role::Owner))
     }
 
     fn disconnect_all_phones(&self) {

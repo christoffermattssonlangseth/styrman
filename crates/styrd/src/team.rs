@@ -2129,3 +2129,83 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod folder_tests {
+    use super::tests::{ask, fixture};
+    use super::*;
+    use crate::api::Need;
+    use styr_core::event::{ToolInfo, ToolKind};
+
+    fn bash(command: &str) -> ToolInfo {
+        ToolInfo {
+            name: "Bash".into(),
+            kind: ToolKind::Execute,
+            title: command.into(),
+            input: serde_json::json!({"command": command}),
+            locations: vec![],
+        }
+    }
+
+    #[test]
+    fn a_session_follows_its_current_folder_into_a_nested_workspace() {
+        let mut f = fixture();
+        let dock = f.ws.join("dock");
+        std::fs::create_dir(&dock).unwrap();
+        f.d.apply_admin_direct(AdminChange::AddWorkspace {
+            path: dock.clone(),
+            name: Some("dock".into()),
+        })
+        .unwrap();
+        f.d.apply_admin_direct(AdminChange::SetWorkspaceAllow {
+            workspace: "harbor".into(),
+            prefix: "cargo test".into(),
+            remove: false,
+        })
+        .unwrap();
+        f.d.apply_admin_direct(AdminChange::AddWorkspaceRule {
+            workspace: "harbor".into(),
+            tool_kind: "execute".into(),
+            prefix: Some("make".into()),
+            level: styr_core::team::ApprovalLevel::AutoAllow,
+            allow_shell_chaining: false,
+        })
+        .unwrap();
+        assert!(f.d.check(&f.sam_dev, Need::Prompt, Some(&f.sid)).is_ok());
+        assert!(
+            f.d.auto_decide_permission(&f.sid, None, &bash("make"), &[])
+                .unwrap()
+                .is_some()
+        );
+
+        // The agent `cd`s into dock, where Sam isn't a member and no rule auto-allows.
+        f.update.cwd = Some(dock.clone());
+        f.d.ingest(&f.update, EventSource::Hook, vec![]).unwrap();
+        assert!(f.d.check(&f.sam_dev, Need::Prompt, Some(&f.sid)).is_err());
+        let cargo = ask(&f, "req-cargo", "Bash", "cargo test");
+        assert!(
+            f.d.check(&f.sam_dev, Need::Permission(&cargo), Some(&f.sid))
+                .is_err()
+        );
+        assert!(
+            f.d.auto_decide_permission(&f.sid, None, &bash("make"), &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            f.d.auto_decide_permission(&f.sid, Some(&f.ws), &bash("make"), &[])
+                .unwrap()
+                .is_none(),
+            "the stricter of the two workspaces applies"
+        );
+        assert!(
+            !f.d.can_receive_notification(&f.sam_dev, Some(&f.sid), None)
+                .unwrap()
+        );
+
+        // Back in harbor, Sam steers again.
+        f.update.cwd = Some(f.ws.clone());
+        f.d.ingest(&f.update, EventSource::Hook, vec![]).unwrap();
+        assert!(f.d.check(&f.sam_dev, Need::Prompt, Some(&f.sid)).is_ok());
+    }
+}

@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -406,6 +406,19 @@ impl Store {
             tx.commit()?;
         }
 
+        // v17: a session's current folder (where its agent last was), for workspace policy.
+        if version < 17 {
+            let tx = conn.unchecked_transaction()?;
+            let has_current = tx
+                .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'current_cwd'")?
+                .exists([])?;
+            if !has_current {
+                tx.execute_batch("ALTER TABLE sessions ADD COLUMN current_cwd TEXT;")?;
+            }
+            tx.pragma_update(None, "user_version", 17)?;
+            tx.commit()?;
+        }
+
         Ok(Self { conn })
     }
 
@@ -706,6 +719,7 @@ impl Store {
             rows.collect::<rusqlite::Result<_>>()?
         };
 
+        let worker_folders = self.session_folders(session)?;
         let mut next = None;
         for (id, folder, text, submitted_by) in candidates {
             if !cwd.starts_with(&folder) {
@@ -725,17 +739,34 @@ impl Store {
                 };
                 // Dispatching steers the worker: the submitter must still be
                 // allowed to steer it now, not just when they queued the task.
-                let workspace = self.workspace_for_path(cwd)?;
-                let access =
-                    crate::policy::WorkspaceAccess::for_person(workspace.as_ref(), &person);
-                if crate::policy::authorize_workspace(
-                    &person,
-                    crate::policy::WorkspaceAction::Steer,
-                    access,
-                    worker_owner.as_deref() == Some(sub),
-                )
-                .is_err()
-                {
+                // Every workspace the worker is in must allow it.
+                let mut workspaces = Vec::new();
+                for folder in std::iter::once(cwd.to_path_buf()).chain(worker_folders.clone()) {
+                    if let Some(w) = self.workspace_for_path(&folder)?
+                        && !workspaces
+                            .iter()
+                            .any(|o: &styr_core::ipc::WorkspaceInfo| o.id == w.id)
+                    {
+                        workspaces.push(w);
+                    }
+                }
+                let accesses: Vec<_> = if workspaces.is_empty() {
+                    vec![crate::policy::WorkspaceAccess::for_person(None, &person)]
+                } else {
+                    workspaces
+                        .iter()
+                        .map(|w| crate::policy::WorkspaceAccess::for_person(Some(w), &person))
+                        .collect()
+                };
+                if accesses.into_iter().any(|access| {
+                    crate::policy::authorize_workspace(
+                        &person,
+                        crate::policy::WorkspaceAction::Steer,
+                        access,
+                        worker_owner.as_deref() == Some(sub),
+                    )
+                    .is_err()
+                }) {
                     continue;
                 }
             }
@@ -914,6 +945,7 @@ impl Store {
                             WHEN ?2 IS NULL THEN cwd
                             WHEN cwd IS NOT NULL AND substr(?2, 1, length(cwd) + 1) = cwd || '/' THEN cwd
                             ELSE ?2 END,
+                        current_cwd = COALESCE(?2, current_cwd),
                         transcript_path = COALESCE(?3, transcript_path),
                         model = COALESCE(?4, model),
                         title = COALESCE(?5, title),
@@ -937,8 +969,8 @@ impl Store {
             None => {
                 let id = SessionId::generate().0;
                 tx.execute(
-                    "INSERT INTO sessions (id, agent, native_id, cwd, transcript_path, model, title, created_ms, updated_ms, agent_pid, launch_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
+                    "INSERT INTO sessions (id, agent, native_id, cwd, current_cwd, transcript_path, model, title, created_ms, updated_ms, agent_pid, launch_id)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
                     params![
                         id,
                         native.agent.as_str(),
@@ -1619,6 +1651,26 @@ impl Store {
             "UPDATE sessions SET started_by = ?2 WHERE id = ?1",
             params![session.as_str(), person_id],
         )? > 0)
+    }
+
+    /// The session's own folder and, if different, the folder its agent is in now.
+    pub fn session_folders(&self, session: &SessionId) -> Result<Vec<PathBuf>> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT cwd, current_cwd FROM sessions WHERE id = ?1",
+                [session.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for folder in row.into_iter().flat_map(|(a, b)| [a, b]).flatten() {
+            let folder = PathBuf::from(folder);
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        Ok(folders)
     }
 
     pub fn session_started_by(&self, session: &SessionId) -> Result<Option<String>> {
