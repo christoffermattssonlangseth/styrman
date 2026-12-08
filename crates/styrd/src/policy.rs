@@ -195,7 +195,9 @@ impl WorkspaceAccess {
         Self {
             exists: workspace.is_some(),
             member: membership.is_some(),
-            approver: membership.is_some_and(|p| p.approver) && person.role != Role::Viewer,
+            // The workspace flag counts only with the approver (or owner) role, so a
+            // demotion takes it away at once.
+            approver: membership.is_some_and(|p| p.approver) && person.role >= Role::Approver,
         }
     }
 }

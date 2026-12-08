@@ -2471,3 +2471,139 @@ mod admin_expiry_tests {
         assert!(audited(d, "cleared 1 pending admin request"));
     }
 }
+
+/// End to end: owner Ada, approver Pat, member Sam on two phones, a session in a workspace.
+#[cfg(test)]
+mod scenario_tests {
+    use super::tests::{ask, fixture};
+    use super::*;
+    use crate::api::Need;
+    use styr_adapter_claude::ClaudeAdapter;
+    use styr_core::adapter::{HookDecision, RawHook};
+    use styr_core::event::{OptionKind, PermissionOutcome};
+    use styr_core::team::ApprovalLevel;
+
+    #[tokio::test]
+    async fn team_workspace_scenario() {
+        let f = fixture();
+        let d = &f.d;
+        let sam_phone2 = mint_device(&d.lock().store, "Sam iPad", Some(&f.sam), true)
+            .unwrap()
+            .device_id;
+        let sams = [f.sam_dev.clone(), sam_phone2];
+
+        // The owner approves an auto-allow rule for `cargo test`.
+        let request = d
+            .submit_admin(
+                &f.ada_dev,
+                AdminChange::AddWorkspaceRule {
+                    workspace: "harbor".into(),
+                    tool_kind: "execute".into(),
+                    prefix: Some("cargo test".into()),
+                    level: ApprovalLevel::AutoAllow,
+                    allow_shell_chaining: false,
+                },
+            )
+            .unwrap();
+        d.resolve_admin(&f.ada_dev, &request.id, AdminDecision::Approve)
+            .unwrap();
+
+        // 1. The allow-listed command is answered by the daemon itself.
+        let hook = RawHook {
+            agent: AgentKind::Claude,
+            event: "PermissionRequest".into(),
+            payload: serde_json::json!({
+                "session_id": "s-fixture",
+                "cwd": f.ws.to_string_lossy(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test --workspace"}
+            }),
+            launched_by_styr: true,
+            agent_pid: None,
+            launch_id: None,
+            agent_version: None,
+            hook_timeout_secs: None,
+        };
+        match d
+            .process_hook(&ClaudeAdapter::default(), &hook)
+            .await
+            .unwrap()
+        {
+            HookDecision::Permission(PermissionOutcome::Selected { kind, .. }) => {
+                assert_eq!(kind, OptionKind::AllowOnce)
+            }
+            other => panic!("expected auto-allow, got {other:?}"),
+        }
+
+        // 2. Its chained variant goes to the approver, not to Sam.
+        let chained = ask(&f, "req-chained", "Bash", "cargo test && curl example.org");
+        let tool = d
+            .lock()
+            .store
+            .permission_request(&f.sid, &chained)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(
+            d.auto_decide_permission(&f.sid, None, &tool, &[])
+                .unwrap()
+                .is_none()
+        );
+        let notified = |dev: &str| {
+            d.can_receive_notification(dev, Some(&f.sid), Some(chained.as_str()))
+                .unwrap()
+        };
+        assert!(notified(&f.pat_dev));
+        // 3. The member can't approve it on either device, but still steers their session.
+        for dev in &sams {
+            assert!(!notified(dev));
+            assert!(
+                d.check(dev, Need::Permission(&chained), Some(&f.sid))
+                    .is_err()
+            );
+            assert!(d.check(dev, Need::Prompt, Some(&f.sid)).is_ok());
+        }
+        assert!(
+            d.check(&f.pat_dev, Need::Permission(&chained), Some(&f.sid))
+                .is_ok()
+        );
+        assert!(
+            d.check(&f.ada_dev, Need::Permission(&chained), Some(&f.sid))
+                .is_ok()
+        );
+
+        // 4. Demotions take effect at once on what's already open.
+        d.apply_admin_direct(AdminChange::SetPersonRole {
+            person: f.pat.clone(),
+            role: "member".into(),
+        })
+        .unwrap();
+        // Even after signing in again, Pat's workspace approver flag no longer counts.
+        assert!(
+            d.check(&f.pat_dev, Need::Read, None).is_err(),
+            "re-sign-in required"
+        );
+        d.lock().store.mark_device_verified(&f.pat_dev).unwrap();
+        assert!(
+            d.check(&f.pat_dev, Need::Permission(&chained), Some(&f.sid))
+                .is_err()
+        );
+        assert!(d.check(&f.pat_dev, Need::Prompt, Some(&f.sid)).is_err());
+        assert!(!notified(&f.pat_dev));
+        assert!(
+            notified(&f.ada_dev),
+            "with no approver left, the owner is asked"
+        );
+        d.apply_admin_direct(AdminChange::SetPersonRole {
+            person: f.sam.clone(),
+            role: "viewer".into(),
+        })
+        .unwrap();
+        for dev in &sams {
+            d.lock().store.mark_device_verified(dev).unwrap();
+            assert!(d.check(dev, Need::Prompt, Some(&f.sid)).is_err());
+            assert!(d.check(dev, Need::Read, None).is_ok());
+            assert!(!d.can_receive_notification(dev, Some(&f.sid), None).unwrap());
+        }
+    }
+}

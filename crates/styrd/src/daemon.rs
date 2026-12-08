@@ -2661,9 +2661,12 @@ impl Daemon {
         }
         let has_approvers = !workspaces.is_empty()
             && workspaces.iter().all(|w| {
-                w.people
-                    .iter()
-                    .any(|p| p.approver && p.role != policy::Role::Viewer.as_str())
+                w.people.iter().any(|p| {
+                    p.approver
+                        && p.role
+                            .parse::<policy::Role>()
+                            .is_ok_and(|r| r >= policy::Role::Approver)
+                })
             });
         Ok(approver || (!has_approvers && person.role == policy::Role::Owner))
     }
