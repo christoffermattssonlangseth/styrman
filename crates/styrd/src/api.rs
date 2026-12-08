@@ -1771,10 +1771,20 @@ impl Connection {
                 let last_seq = self.subs[&session];
                 send(tx, &ServerMsg::Subscribed { session, last_seq }).await
             }
-            ClientMsg::RegisterPush { token, env } => {
-                let valid = (32..=200).contains(&token.len())
-                    && token.chars().all(|c| c.is_ascii_hexdigit())
-                    && (env == "sandbox" || env == "production");
+            ClientMsg::RegisterPush {
+                token,
+                env,
+                platform,
+            } => {
+                use styr_core::phone::PushPlatform;
+                let valid = match platform {
+                    PushPlatform::Apns => {
+                        (32..=200).contains(&token.len())
+                            && token.bytes().all(|c| c.is_ascii_hexdigit())
+                            && (env == "sandbox" || env == "production")
+                    }
+                    PushPlatform::Fcm => PushPlatform::valid_fcm_token(&token),
+                };
                 if !valid {
                     return send(
                         tx,
@@ -1785,12 +1795,13 @@ impl Connection {
                     )
                     .await;
                 }
-                self.daemon.set_push_token(
-                    &self.device,
-                    Some(&token.to_ascii_lowercase()),
-                    Some(&env),
-                )?;
-                tracing::info!(device = %self.device, %env, "push token registered");
+                let (token, env) = match platform {
+                    PushPlatform::Apns => (token.to_ascii_lowercase(), env.as_str()),
+                    PushPlatform::Fcm => (token, "production"),
+                };
+                self.daemon
+                    .set_push_token(&self.device, &token, env, platform)?;
+                tracing::info!(device = %self.device, platform = platform.as_str(), %env, "push token registered");
                 Ok(())
             }
             ClientMsg::ListFolders { path } => match self.daemon.list_folders(path.as_deref()) {

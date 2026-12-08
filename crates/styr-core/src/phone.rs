@@ -104,6 +104,28 @@ pub struct Task {
     pub position: i64,
 }
 
+/// Push provider used by the paired phone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PushPlatform {
+    #[default]
+    Apns,
+    Fcm,
+}
+
+impl PushPlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apns => "apns",
+            Self::Fcm => "fcm",
+        }
+    }
+
+    pub fn valid_fcm_token(token: &str) -> bool {
+        (1..=4096).contains(&token.len()) && token.bytes().all(|c| c.is_ascii_graphic())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -168,10 +190,12 @@ pub enum ClientMsg {
         session: SessionId,
         command: Command,
     },
-    /// The app's APNs device token (hex) and environment ("sandbox" | "production").
+    /// The app's push token. The environment is used only for APNs.
     RegisterPush {
         token: String,
         env: String,
+        #[serde(default)]
+        platform: PushPlatform,
     },
     /// Which notifications this phone wants: none (`on` false), or approvals and
     /// errors only (`finished` false), or also finished turns and new sessions.
@@ -677,6 +701,30 @@ pub struct ShellInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_registration_defaults_to_apns_and_round_trips_fcm() {
+        let legacy = serde_json::json!({"type": "register_push", "token": "abc", "env": "sandbox"});
+        assert!(matches!(
+            serde_json::from_value::<ClientMsg>(legacy).unwrap(),
+            ClientMsg::RegisterPush {
+                platform: PushPlatform::Apns,
+                ..
+            }
+        ));
+        let fcm = serde_json::json!({
+            "type": "register_push", "token": "Token:Ab-C_d", "env": "production", "platform": "fcm"
+        });
+        let parsed = serde_json::from_value::<ClientMsg>(fcm.clone()).unwrap();
+        assert!(matches!(
+            parsed,
+            ClientMsg::RegisterPush {
+                platform: PushPlatform::Fcm,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), fcm);
+    }
 
     #[test]
     fn link_is_url_safe() {

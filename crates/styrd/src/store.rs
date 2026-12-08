@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -77,6 +77,8 @@ pub struct DeviceRecord {
     /// "sandbox" or "production".
     #[serde(skip)]
     pub push_env: Option<String>,
+    #[serde(skip)]
+    pub push_platform: styr_core::phone::PushPlatform,
     /// The phone's current Live Activity push token (updates and ends it).
     #[serde(skip)]
     pub activity_token: Option<String>,
@@ -386,6 +388,21 @@ impl Store {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(claim_store::SCHEMA_V15)?;
             tx.pragma_update(None, "user_version", 15)?;
+            tx.commit()?;
+        }
+
+        // v16: paired devices can use FCM instead of APNs.
+        if version < 16 {
+            let tx = conn.unchecked_transaction()?;
+            let has_platform = tx
+                .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'push_platform'")?
+                .exists([])?;
+            if !has_platform {
+                tx.execute_batch(
+                    "ALTER TABLE devices ADD COLUMN push_platform TEXT NOT NULL DEFAULT 'apns';",
+                )?;
+            }
+            tx.pragma_update(None, "user_version", 16)?;
             tx.commit()?;
         }
 
@@ -1234,6 +1251,11 @@ impl Store {
             revoked: r.get::<_, i64>("revoked")? != 0,
             push_token: r.get("push_token")?,
             push_env: r.get("push_env")?,
+            push_platform: if r.get::<_, String>("push_platform")? == "fcm" {
+                styr_core::phone::PushPlatform::Fcm
+            } else {
+                styr_core::phone::PushPlatform::Apns
+            },
             activity_token: r.get("activity_token")?,
             start_token: r.get("start_token")?,
             notify: r.get::<_, i64>("notify")? != 0,
@@ -1271,12 +1293,27 @@ impl Store {
     pub fn set_push_token(
         &mut self,
         id: &str,
-        token: Option<&str>,
-        env: Option<&str>,
+        token: &str,
+        env: &str,
+        platform: styr_core::phone::PushPlatform,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE devices SET push_token = ?2, push_env = ?3 WHERE id = ?1",
-            params![id, token, env],
+            "UPDATE devices SET push_token = ?2, push_env = ?3, push_platform = ?4 WHERE id = ?1 AND NOT revoked",
+            params![id, token, env, platform.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_push_token(&mut self, device: &DeviceRecord) -> Result<()> {
+        self.conn.execute(
+            "UPDATE devices SET push_token = NULL, push_env = NULL
+             WHERE id = ?1 AND push_token = ?2 AND push_env IS ?3 AND push_platform = ?4",
+            params![
+                device.id,
+                device.push_token,
+                device.push_env,
+                device.push_platform.as_str()
+            ],
         )?;
         Ok(())
     }
@@ -1602,6 +1639,36 @@ pub(crate) mod claim_store;
 mod tests {
     use super::*;
     use styr_core::event::TurnEndReason;
+
+    #[test]
+    fn push_platform_migrates_existing_registrations_and_guards_against_stale_rejection() {
+        use styr_core::phone::PushPlatform;
+
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_device("phone", "Phone", &[], 0).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE devices DROP COLUMN push_platform;
+             UPDATE devices SET push_token = 'old', push_env = 'sandbox';
+             PRAGMA user_version = 15;",
+            )
+            .unwrap();
+        let mut store = Store::init(store.conn).unwrap();
+        let old = store.device("phone").unwrap().unwrap();
+        assert_eq!(old.push_platform, PushPlatform::Apns);
+        assert_eq!(old.push_token.as_deref(), Some("old"));
+
+        store
+            .set_push_token("phone", "FCM:MixedCase", "production", PushPlatform::Fcm)
+            .unwrap();
+        store.forget_push_token(&old).unwrap();
+        let new = store.device("phone").unwrap().unwrap();
+        assert_eq!(new.push_platform, PushPlatform::Fcm);
+        assert_eq!(new.push_token.as_deref(), Some("FCM:MixedCase"));
+        store.forget_push_token(&new).unwrap();
+        assert!(store.device("phone").unwrap().unwrap().push_token.is_none());
+    }
 
     #[test]
     fn audit_filters_orders_limits_and_prunes() {

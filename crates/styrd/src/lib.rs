@@ -6,6 +6,7 @@ pub mod changes;
 pub mod checkpoints;
 pub mod daemon;
 pub mod diagnostics;
+mod fcm;
 pub mod follow;
 pub mod gatekeeper;
 pub mod idp;
