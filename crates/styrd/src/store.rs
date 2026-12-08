@@ -723,7 +723,19 @@ impl Store {
                 let Some(person) = self.person(sub)? else {
                     continue;
                 };
-                if person.role < Role::Approver && worker_owner.as_deref() != Some(sub) {
+                // Dispatching steers the worker: the submitter must still be
+                // allowed to steer it now, not just when they queued the task.
+                let workspace = self.workspace_for_path(cwd)?;
+                let access =
+                    crate::policy::WorkspaceAccess::for_person(workspace.as_ref(), &person);
+                if crate::policy::authorize_workspace(
+                    &person,
+                    crate::policy::WorkspaceAction::Steer,
+                    access,
+                    worker_owner.as_deref() == Some(sub),
+                )
+                .is_err()
+                {
                     continue;
                 }
             }
@@ -1515,6 +1527,8 @@ impl Store {
                 "UPDATE devices SET person_id = NULL WHERE person_id = ?1",
                 [id],
             )?;
+            // Release their Inbox claims so teammates can pick the items up.
+            tx.execute("DELETE FROM inbox_claims WHERE claimed_by = ?1", [id])?;
         }
         tx.commit()?;
         Ok(changed)

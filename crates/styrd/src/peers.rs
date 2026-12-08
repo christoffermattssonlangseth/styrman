@@ -412,7 +412,6 @@ impl Daemon {
             .filter(|asker| !self.same_folder(asker, id))
     }
 
-
     /// Who `to` means. An agent name, asked from a session in a folder, means a
     /// helper of its own in that folder: the one it started before (follow-ups), or a
     /// new one. Never someone else's session that happens to be open there (it may
@@ -668,10 +667,17 @@ mod tests {
     fn a_question_from_another_project_does_not_move_the_session() {
         let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
         let mut ids = Vec::new();
-        for (n, cwd) in [("asker", "/work/pictor"), ("here", "/work/styrman"), ("near", "/work/pictor")] {
+        for (n, cwd) in [
+            ("asker", "/work/pictor"),
+            ("here", "/work/styrman"),
+            ("near", "/work/pictor"),
+        ] {
             let native = styr_core::ids::NativeSessionRef::new(AgentKind::Claude, n);
             d.ingest(
-                &SessionUpdate { cwd: Some(cwd.into()), ..SessionUpdate::for_native(native.clone()) },
+                &SessionUpdate {
+                    cwd: Some(cwd.into()),
+                    ..SessionUpdate::for_native(native.clone())
+                },
                 EventSource::Daemon,
                 vec![],
             )
@@ -681,7 +687,10 @@ mod tests {
         let device = format!("{AGENT_DEVICE_PREFIX}{}", ids[0]);
         for n in ["here", "near"] {
             d.ingest(
-                &SessionUpdate::for_native(styr_core::ids::NativeSessionRef::new(AgentKind::Claude, n)),
+                &SessionUpdate::for_native(styr_core::ids::NativeSessionRef::new(
+                    AgentKind::Claude,
+                    n,
+                )),
                 EventSource::Daemon,
                 vec![EventKind::UserMessage {
                     text: "a question".into(),
@@ -693,7 +702,11 @@ mod tests {
         }
         assert_eq!(d.helper_of(&ids[1]), None, "another project: not moved");
         assert_eq!(d.asked_from_elsewhere(&ids[1]), Some(ids[0].clone()));
-        assert_eq!(d.helper_of(&ids[2]), Some(ids[0].clone()), "same folder: its reviewer");
+        assert_eq!(
+            d.helper_of(&ids[2]),
+            Some(ids[0].clone()),
+            "same folder: its reviewer"
+        );
         assert_eq!(d.asked_from_elsewhere(&ids[2]), None);
     }
 

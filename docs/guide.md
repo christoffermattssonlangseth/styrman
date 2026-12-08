@@ -291,6 +291,8 @@ An admin request contains `id`, `change`, `status` (`pending`, `approved`, or `d
 | `remove_workspace_rule` | `workspace`, `rule_id` |
 | `set_team_mode` | `mode` (`team` or `personal`) |
 
+People and workspace changes apply at once to things already open. Removing someone from a workspace, demoting them, or removing them stops them steering, answering or approving on their open sessions there (only active workspace members count as a session's owner), routes those sessions' notifications to the workspace approvers instead, and keeps their queued tasks from being dispatched. Removing a person releases their Inbox claims. Terminals whose owner may no longer open one (after a demotion, removal, or `styr team terminals deny`) are closed, and every phone reconnects under the new rules. Questions (`AskUserQuestion`) go to the session's owner and the workspace approvers, like steering.
+
 #### Workspace approval levels
 
 In team mode, each workspace can define approval-level rules matched against an agent's permission request by tool kind (`execute`, `edit`, `read`, `delete`, `fetch`, `search`, `other`, `any`) and optional command prefix (e.g. `cargo test`, `git commit`):

@@ -71,12 +71,12 @@ pub(crate) mod team;
 #[path = "resume.rs"]
 pub(crate) mod resume;
 
+#[path = "deck.rs"]
+pub(crate) mod deck;
 #[path = "night.rs"]
 pub(crate) mod night;
 #[path = "results.rs"]
 pub(crate) mod results;
-#[path = "deck.rs"]
-pub(crate) mod deck;
 
 pub struct Daemon {
     inner: Mutex<Inner>,
@@ -2137,6 +2137,48 @@ impl Daemon {
             .set_meta(TEAM_SHELL_META_KEY, if allow { "allow" } else { "deny" })
     }
 
+    /// `styr team terminals allow|deny`: audited, and a deny closes approvers'
+    /// terminals and drops their connections at once.
+    pub(crate) fn set_team_shell_audited(&self, allow: bool) -> Result<()> {
+        self.set_team_shell(allow)?;
+        self.audit(styr_core::audit::AuditEntry::new(
+            styr_core::audit::AuditKind::ModeChange,
+            if allow {
+                "approvers may open terminals"
+            } else {
+                "only the owner may open terminals"
+            },
+        ));
+        if !allow {
+            self.revoke_stale_access();
+        }
+        Ok(())
+    }
+
+    /// After a people, workspace or terminal change: close terminals their
+    /// owners may no longer open, and drop every phone connection so each
+    /// reconnects under the new rules.
+    pub(crate) fn revoke_stale_access(&self) {
+        let still_allowed = {
+            let g = self.lock();
+            let team = g.store.team_mode().ok() == Some(policy::Mode::Team);
+            let shell_allowed = Self::team_shell_allowed_in(&g.store);
+            let people = g.store.people().unwrap_or_default();
+            move |owner: &str| {
+                if owner.is_empty() {
+                    return !team;
+                }
+                team && people.iter().any(|p| {
+                    p.id == owner
+                        && (p.role == policy::Role::Owner
+                            || (p.role == policy::Role::Approver && shell_allowed))
+                })
+            }
+        };
+        self.shells.close_unless(still_allowed);
+        self.disconnect_all_phones();
+    }
+
     /// Open a terminal of your own (`ClientMsg::OpenShell`): in `session`'s folder,
     /// else `cwd` (`~` is the home folder), else the home folder. `owner` is who
     /// may see and type in it.
@@ -2534,21 +2576,33 @@ impl Daemon {
             return Ok(true);
         };
         let (workspace, owner) = Self::session_workspace(&g.store, session)?;
-        let own_session = owner.as_deref() == Some(person.id.as_str());
         let access = policy::WorkspaceAccess::for_person(workspace.as_ref(), &person);
+        // The session's owner counts only while they're an active member of its workspace.
+        let owner_active = |id: &str| -> Result<bool> {
+            Ok(workspace
+                .as_ref()
+                .is_some_and(|w| w.people.iter().any(|p| p.id == id))
+                && g.store
+                    .person(id)?
+                    .is_some_and(|p| p.role != policy::Role::Viewer))
+        };
+        let own_session = owner.as_deref() == Some(person.id.as_str()) && owner_active(&person.id)?;
+        let steer = own_session || access.approver;
         let Some(request) = request else {
-            return Ok(own_session || access.approver);
+            return Ok(steer);
         };
         let Some((tool, _)) = Self::pending_permission(&g, session, &RequestId::from(request))?
         else {
             return Ok(false);
         };
+        // A question is steering: it goes to the owner and the approvers.
+        if tool.name == "AskUserQuestion" {
+            return Ok(steer);
+        }
         if let Some(workspace) = &workspace
             && Self::member_may_approve(workspace, &tool)
             && let Some(owner) = owner.as_deref()
-            && g.store
-                .person(owner)?
-                .is_some_and(|p| p.role != policy::Role::Viewer)
+            && owner_active(owner)?
         {
             return Ok(own_session);
         }
@@ -2827,15 +2881,7 @@ impl Daemon {
             }
             Request::TeamShell { allow } => (|| {
                 if let Some(allow) = allow {
-                    self.set_team_shell(allow)?;
-                    self.audit(styr_core::audit::AuditEntry::new(
-                        styr_core::audit::AuditKind::ModeChange,
-                        if allow {
-                            "approvers may open terminals"
-                        } else {
-                            "only the owner may open terminals"
-                        },
-                    ));
+                    self.set_team_shell_audited(allow)?;
                 }
                 Ok(Response::TeamShell {
                     allow: self.team_shell_allowed(),

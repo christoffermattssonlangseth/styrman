@@ -66,8 +66,15 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (kind_raw, item_id, claimed_by, claimed_by_name, claimed_ms, handed_by, handed_by_name)
-            in rows
+        for (
+            kind_raw,
+            item_id,
+            claimed_by,
+            claimed_by_name,
+            claimed_ms,
+            handed_by,
+            handed_by_name,
+        ) in rows
         {
             let Ok(item_kind) = kind_raw.parse::<ClaimKind>() else {
                 continue;
@@ -269,7 +276,15 @@ mod tests {
         assert_eq!(c.claimed_by_name, "Anna");
 
         let c = store
-            .add_claim_note("n1", ClaimKind::Deck, "deck-1", "p-anna", "Anna", "Checking channel 2", 1100)
+            .add_claim_note(
+                "n1",
+                ClaimKind::Deck,
+                "deck-1",
+                "p-anna",
+                "Anna",
+                "Checking channel 2",
+                1100,
+            )
             .unwrap();
         assert_eq!(c.notes.len(), 1);
         assert_eq!(c.notes[0].text, "Checking channel 2");
@@ -292,7 +307,12 @@ mod tests {
 
         // Clearing removes the claim and cascades to its notes.
         assert!(store.clear_claim(ClaimKind::Deck, "deck-1").unwrap());
-        assert!(store.get_claim(ClaimKind::Deck, "deck-1").unwrap().is_none());
+        assert!(
+            store
+                .get_claim(ClaimKind::Deck, "deck-1")
+                .unwrap()
+                .is_none()
+        );
         let remaining_notes: i64 = store
             .conn
             .query_row("SELECT COUNT(*) FROM claim_notes", [], |r| r.get(0))

@@ -21,11 +21,11 @@ pub mod policy;
 pub mod prompts;
 pub mod push;
 pub mod quick;
+pub mod shells;
 pub mod shown;
 pub mod speech;
 pub mod store;
 pub mod terminals;
-pub mod shells;
 pub mod uploads;
 mod usage;
 

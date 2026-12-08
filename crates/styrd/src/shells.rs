@@ -51,6 +51,7 @@ enum CloseReason {
     Requested(ShellActor),
     Idle,
     Shutdown,
+    Revoked,
 }
 
 impl CloseReason {
@@ -59,6 +60,7 @@ impl CloseReason {
             Self::Requested(_) => "close requested",
             Self::Idle => "idle timeout",
             Self::Shutdown => "daemon shutdown",
+            Self::Revoked => "access revoked",
         }
     }
 }
@@ -255,6 +257,18 @@ impl Shells {
         *lock(&shell.closing) = Some(CloseReason::Requested(actor));
         map.remove(id);
         Ok(())
+    }
+
+    /// Close every terminal whose owner fails `keep` (access was revoked).
+    pub(crate) fn close_unless(&self, keep: impl Fn(&str) -> bool) {
+        let mut map = lock(&self.map);
+        map.retain(|_, shell| {
+            if keep(&shell.owner) {
+                return true;
+            }
+            *lock(&shell.closing) = Some(CloseReason::Revoked);
+            false
+        });
     }
 
     pub(crate) fn shutdown(&self) {

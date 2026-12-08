@@ -871,6 +871,15 @@ mod tests {
             g.store
                 .set_session_started_by(&w_bob, Some(&bob.id))
                 .unwrap();
+            // Steering needs workspace membership; the approver approves here.
+            g.store
+                .add_workspace("ws", "repo", Path::new("/test-pipeline"), 1)
+                .unwrap();
+            for (person, approves) in [(&alice.id, false), (&bob.id, false), (&approver.id, true)] {
+                g.store
+                    .set_workspace_person("ws", person, approves, false)
+                    .unwrap();
+            }
             g.store.set_team_mode(Mode::Team).unwrap();
             (approver, alice)
         };

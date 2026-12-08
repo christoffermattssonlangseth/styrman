@@ -675,12 +675,16 @@ impl Daemon {
             }
             let r = pusher.send_to_device(&d, &token, n, None).await;
             match &r {
-                SendResult::Sent => tracing::info!(device = %d.id, title = %n.title, "hand-off push sent"),
+                SendResult::Sent => {
+                    tracing::info!(device = %d.id, title = %n.title, "hand-off push sent")
+                }
                 SendResult::BadToken(why) => {
                     tracing::warn!(device = %d.id, %why, "push provider rejected the token; forgetting it");
                     let _ = self.forget_push_token(&d);
                 }
-                SendResult::Failed(why) => tracing::warn!(device = %d.id, %why, "hand-off push failed"),
+                SendResult::Failed(why) => {
+                    tracing::warn!(device = %d.id, %why, "hand-off push failed")
+                }
             }
             results.push((d.id, r));
         }

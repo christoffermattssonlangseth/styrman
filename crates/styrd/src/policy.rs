@@ -219,6 +219,8 @@ pub(crate) fn authorize_workspace(
     if person.role == Role::Viewer {
         return Err(Denied::new("viewers have read-only access"));
     }
+    // Owning a session counts only while you're still in its workspace.
+    let own_session = own_session && workspace.member;
     match action {
         WorkspaceAction::Start if workspace.member => Ok(()),
         WorkspaceAction::Start => Err(Denied::new("starting work requires workspace membership")),

@@ -548,7 +548,7 @@ impl Daemon {
             Ok(response)
         })?;
         drop(g);
-        self.disconnect_all_phones();
+        self.revoke_stale_access();
         Ok(response)
     }
 
@@ -646,7 +646,7 @@ impl Daemon {
         request.decided_ms = Some(now);
         drop(g);
         if approved {
-            self.disconnect_all_phones();
+            self.revoke_stale_access();
         }
         Ok(request)
     }
@@ -1546,16 +1546,40 @@ mod tests {
         let store = Store::open(&dir.path().join("styrman.db")).unwrap();
         let d = Daemon::open(store, vec![]).unwrap();
 
-        let (owner_id, approver_id, anna_id, bo_id, viewer_id, owner_dev, approver_dev, anna_dev, bo_dev, viewer_dev) = {
+        let (
+            owner_id,
+            approver_id,
+            anna_id,
+            bo_id,
+            viewer_id,
+            owner_dev,
+            approver_dev,
+            anna_dev,
+            bo_dev,
+            viewer_dev,
+        ) = {
             let mut g = d.lock();
             g.store.set_team_mode(Mode::Team).unwrap();
-            let owner = g.store.add_person("p-owner", "Ada", Role::Owner, 1).unwrap();
-            let approver = g.store.add_person("p-approver", "Pat", Role::Approver, 2).unwrap();
-            let anna = g.store.add_person("p-anna", "Anna", Role::Member, 3).unwrap();
+            let owner = g
+                .store
+                .add_person("p-owner", "Ada", Role::Owner, 1)
+                .unwrap();
+            let approver = g
+                .store
+                .add_person("p-approver", "Pat", Role::Approver, 2)
+                .unwrap();
+            let anna = g
+                .store
+                .add_person("p-anna", "Anna", Role::Member, 3)
+                .unwrap();
             let bo = g.store.add_person("p-bo", "Bo", Role::Member, 4).unwrap();
-            let viewer = g.store.add_person("p-viewer", "Vic", Role::Viewer, 5).unwrap();
+            let viewer = g
+                .store
+                .add_person("p-viewer", "Vic", Role::Viewer, 5)
+                .unwrap();
             let owner_dev = mint_device(&g.store, "Ada iPhone", Some(&owner.id), true).unwrap();
-            let approver_dev = mint_device(&g.store, "Pat iPhone", Some(&approver.id), true).unwrap();
+            let approver_dev =
+                mint_device(&g.store, "Pat iPhone", Some(&approver.id), true).unwrap();
             let anna_dev = mint_device(&g.store, "Anna iPhone", Some(&anna.id), true).unwrap();
             let bo_dev = mint_device(&g.store, "Bo iPhone", Some(&bo.id), true).unwrap();
             let viewer_dev = mint_device(&g.store, "Vic iPhone", Some(&viewer.id), true).unwrap();
@@ -1585,7 +1609,11 @@ mod tests {
             launch_id: None,
         };
         let (sid, _) = d
-            .ingest(&update, EventSource::Hook, vec![EventKind::SharingChanged { shared: true }])
+            .ingest(
+                &update,
+                EventSource::Hook,
+                vec![EventKind::SharingChanged { shared: true }],
+            )
             .unwrap();
 
         // Viewer can list claims, but cannot claim.
@@ -1826,6 +1854,278 @@ mod tests {
             .unwrap_err()
             .0,
             StatusCode::NOT_FOUND,
+        );
+    }
+
+    /// Owner Ada, approver Pat (workspace approver), member Sam, all paired, and
+    /// a shared session started by Sam in workspace `harbor`.
+    #[allow(dead_code)]
+    pub(crate) struct Fixture {
+        pub d: Arc<Daemon>,
+        pub dir: tempfile::TempDir,
+        pub ws: std::path::PathBuf,
+        pub ada_dev: String,
+        pub pat: String,
+        pub pat_dev: String,
+        pub sam: String,
+        pub sam_dev: String,
+        pub sid: SessionId,
+        pub update: SessionUpdate,
+    }
+
+    pub(crate) fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("harbor");
+        std::fs::create_dir(&ws).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let (ada_dev, pat, pat_dev, sam, sam_dev) = {
+            let mut g = d.lock();
+            let ada = g.store.add_person("p-ada", "Ada", Role::Owner, 1).unwrap();
+            let pat = g
+                .store
+                .add_person("p-pat", "Pat", Role::Approver, 2)
+                .unwrap();
+            let sam = g.store.add_person("p-sam", "Sam", Role::Member, 3).unwrap();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            let ada_dev = mint_device(&g.store, "Ada iPhone", Some(&ada.id), true).unwrap();
+            let pat_dev = mint_device(&g.store, "Pat iPhone", Some(&pat.id), true).unwrap();
+            let sam_dev = mint_device(&g.store, "Sam iPhone", Some(&sam.id), true).unwrap();
+            (
+                ada_dev.device_id,
+                pat.id,
+                pat_dev.device_id,
+                sam.id,
+                sam_dev.device_id,
+            )
+        };
+        d.apply_admin_direct(AdminChange::AddWorkspace {
+            path: ws.clone(),
+            name: Some("harbor".into()),
+        })
+        .unwrap();
+        for (person, approver) in [(&sam, false), (&pat, true)] {
+            d.apply_admin_direct(AdminChange::SetWorkspacePerson {
+                workspace: "harbor".into(),
+                person: person.clone(),
+                approver,
+                remove: false,
+            })
+            .unwrap();
+        }
+        let native = NativeSessionRef::new(AgentKind::Claude, "s-fixture");
+        let mut update = SessionUpdate::for_native(native.clone());
+        update.cwd = Some(ws.clone());
+        let (sid, _) = d.ingest(&update, EventSource::Hook, vec![]).unwrap();
+        d.set_sharing(&native, true).unwrap();
+        d.lock()
+            .store
+            .set_session_started_by(&sid, Some(&sam))
+            .unwrap();
+        Fixture {
+            d,
+            dir,
+            ws,
+            ada_dev,
+            pat,
+            pat_dev,
+            sam,
+            sam_dev,
+            sid,
+            update,
+        }
+    }
+
+    pub(crate) fn ask(f: &Fixture, request: &str, name: &str, command: &str) -> RequestId {
+        use styr_core::event::{EventKind, PermissionOption, ToolInfo, ToolKind};
+        let request = RequestId::from(request);
+        let kind = if name == "Bash" {
+            ToolKind::Execute
+        } else {
+            ToolKind::Other
+        };
+        f.d.ingest(
+            &f.update,
+            EventSource::Hook,
+            vec![EventKind::PermissionRequested {
+                request: request.clone(),
+                call: None,
+                reason: None,
+                options: vec![
+                    PermissionOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        kind: styr_core::event::OptionKind::AllowOnce,
+                    },
+                    PermissionOption {
+                        id: "deny".into(),
+                        label: "Deny".into(),
+                        kind: styr_core::event::OptionKind::RejectOnce,
+                    },
+                ],
+                expires_at_ms: None,
+                tool: ToolInfo {
+                    name: name.into(),
+                    kind,
+                    title: command.into(),
+                    input: serde_json::json!({"command": command}),
+                    locations: vec![],
+                },
+            }],
+        )
+        .unwrap();
+        request
+    }
+
+    #[test]
+    fn removal_and_demotion_revoke_open_access() {
+        let f = fixture();
+        let d = &f.d;
+        d.apply_admin_direct(AdminChange::SetWorkspaceAllow {
+            workspace: "harbor".into(),
+            prefix: "cargo test".into(),
+            remove: false,
+        })
+        .unwrap();
+        let cargo = ask(&f, "req-cargo", "Bash", "cargo test");
+        let question = ask(&f, "req-ask", "AskUserQuestion", "Which one?");
+
+        // Before: Sam steers and answers their own session, and is notified.
+        assert!(d.check(&f.sam_dev, Need::Prompt, Some(&f.sid)).is_ok());
+        assert!(
+            d.check(&f.sam_dev, Need::Permission(&cargo), Some(&f.sid))
+                .is_ok()
+        );
+        let notified = |dev: &str, req: Option<&RequestId>| {
+            d.can_receive_notification(dev, Some(&f.sid), req.map(|r| r.as_str()))
+                .unwrap()
+        };
+        assert!(notified(&f.sam_dev, Some(&cargo)));
+        assert!(
+            notified(&f.sam_dev, Some(&question)),
+            "questions go to the session owner"
+        );
+        assert!(notified(&f.pat_dev, Some(&question)));
+
+        // Sam claims the session and queues a task for it.
+        d.claim_item(
+            &f.sam_dev,
+            ClaimItemRequest {
+                item_kind: ClaimKind::Session,
+                item_id: f.sid.to_string(),
+            },
+        )
+        .unwrap();
+        d.lock()
+            .store
+            .add_task(
+                "t-1",
+                &f.ws.to_string_lossy(),
+                "do it",
+                "Sam",
+                Some(&f.sam),
+                1,
+            )
+            .unwrap();
+
+        // Removing Sam from the workspace takes effect on the open session.
+        d.apply_admin_direct(AdminChange::SetWorkspacePerson {
+            workspace: "harbor".into(),
+            person: f.sam.clone(),
+            approver: false,
+            remove: true,
+        })
+        .unwrap();
+        assert!(d.check(&f.sam_dev, Need::Prompt, Some(&f.sid)).is_err());
+        assert!(d.check(&f.sam_dev, Need::Answer, Some(&f.sid)).is_err());
+        assert!(
+            d.check(&f.sam_dev, Need::Permission(&cargo), Some(&f.sid))
+                .is_err()
+        );
+        assert!(!notified(&f.sam_dev, Some(&cargo)));
+        assert!(!notified(&f.sam_dev, None));
+        assert!(
+            notified(&f.pat_dev, Some(&cargo)),
+            "the approver gets it instead"
+        );
+        assert!(
+            d.lock()
+                .store
+                .claim_task(&f.sid, &f.ws, 2)
+                .unwrap()
+                .is_none(),
+            "a removed member's queued task is not dispatched"
+        );
+
+        // Removing Sam entirely releases their Inbox claim.
+        d.apply_admin_direct(AdminChange::RemovePerson {
+            person: f.sam.clone(),
+        })
+        .unwrap();
+        assert!(d.list_claims(&f.pat_dev).unwrap().claims.is_empty());
+
+        // Pat opens a terminal; turning team terminals off closes it at once.
+        d.set_team_shell(true).unwrap();
+        assert!(d.check(&f.pat_dev, Need::Shell, None).is_ok());
+        let shell = d
+            .open_shell(
+                &f.pat,
+                None,
+                Some(&f.dir.path().to_string_lossy()),
+                80,
+                24,
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(d.shells.list(&f.pat).len(), 1);
+        d.set_team_shell_audited(false).unwrap();
+        assert!(d.shells.list(&f.pat).is_empty(), "{} still open", shell.id);
+
+        // Demoting Pat closes their terminal too.
+        d.set_team_shell_audited(true).unwrap();
+        d.open_shell(
+            &f.pat,
+            None,
+            Some(&f.dir.path().to_string_lossy()),
+            80,
+            24,
+            Default::default(),
+        )
+        .unwrap();
+        d.apply_admin_direct(AdminChange::SetPersonRole {
+            person: f.pat.clone(),
+            role: "member".into(),
+        })
+        .unwrap();
+        assert!(d.shells.list(&f.pat).is_empty());
+    }
+
+    #[test]
+    fn demoted_submitter_tasks_are_not_dispatched() {
+        let f = fixture();
+        let d = &f.d;
+        d.lock()
+            .store
+            .add_task(
+                "t-1",
+                &f.ws.to_string_lossy(),
+                "do it",
+                "Sam",
+                Some(&f.sam),
+                1,
+            )
+            .unwrap();
+        d.apply_admin_direct(AdminChange::SetPersonRole {
+            person: f.sam.clone(),
+            role: "viewer".into(),
+        })
+        .unwrap();
+        assert!(
+            d.lock()
+                .store
+                .claim_task(&f.sid, &f.ws, 2)
+                .unwrap()
+                .is_none()
         );
     }
 }
