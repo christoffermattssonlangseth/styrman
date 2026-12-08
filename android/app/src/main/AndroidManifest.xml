@@ -55,6 +55,18 @@
                 android:value="Keeps the user's own connection to their Mac open so it can notify them when a coding agent there needs an approval or has finished; the Mac has no push service for Android." />
         </service>
 
+        <service
+            android:name=".StyrmanMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".PermissionActionReceiver"
+            android:exported="false" />
+
         <!-- Files an agent showed, handed to the system viewer (zoom, share). -->
         <provider
             android:name="androidx.core.content.FileProvider"

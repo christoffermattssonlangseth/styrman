@@ -8,7 +8,12 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
@@ -88,33 +93,84 @@ fun httpBaseOf(wsUrl: String): String {
     return scheme + rest.substringBefore('/') + "/"
 }
 
-/** Device credentials: the token is encrypted with a key that never leaves the Android Keystore. */
+/** Device credentials, one per paired Mac: each token is encrypted with a key that never
+ *  leaves the Android Keystore. */
 class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("styrman", Context.MODE_PRIVATE)
 
-    fun load(): Credentials? {
-        val url = prefs.getString("ws_url", null) ?: return null
-        val sealed = prefs.getString("token", null) ?: return null
-        val token = runCatching { decrypt(sealed) }.getOrNull() ?: return null
-        return Credentials(
-            url, token, prefs.getString("device_id", "") ?: "", prefs.getString("host", "") ?: "",
-            lanUrls = prefs.getString("lan_urls", null)?.split("\n")?.filter { it.isNotEmpty() }.orEmpty(),
-            lanCert = prefs.getString("lan_cert", null),
-        )
+    /** Every paired Mac, in the order they were paired. */
+    fun loadAll(): List<Credentials> {
+        migrate()
+        val raw = prefs.getString("machines", null) ?: return emptyList()
+        val arr = runCatching { json.parseToJsonElement(raw) as? JsonArray }.getOrNull() ?: return emptyList()
+        return arr.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val url = o.str("ws_url") ?: return@mapNotNull null
+            val token = o.str("token")?.let { runCatching { decrypt(it) }.getOrNull() } ?: return@mapNotNull null
+            Credentials(
+                url, token, o.str("device_id") ?: "", o.str("host") ?: "",
+                lanUrls = o.arr("lan_urls")?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty(),
+                lanCert = o.str("lan_cert"),
+            )
+        }
     }
 
-    fun save(c: Credentials) {
-        prefs.edit()
-            .putString("ws_url", c.wsUrl)
-            .putString("token", encrypt(c.token))
-            .putString("device_id", c.deviceId)
-            .putString("host", c.host)
-            .putString("lan_urls", c.lanUrls.joinToString("\n"))
-            .putString("lan_cert", c.lanCert)
-            .apply()
+    /** The Mac new things go to by default, else the first. */
+    fun load(): Credentials? = loadAll().let { all -> all.firstOrNull { it.deviceId == currentId() } ?: all.firstOrNull() }
+
+    fun currentId(): String? = prefs.getString("current", null)
+
+    fun setCurrent(deviceId: String) = prefs.edit().putString("current", deviceId).apply()
+
+    /** Add [c], or replace an earlier pairing with the same Mac ([previous] or one with
+     *  its device id or URL). */
+    fun save(c: Credentials, previous: Credentials? = null) {
+        val all = loadAll().filterNot { it.sameMachine(c) || (previous != null && it.sameMachine(previous)) } + c
+        write(all)
+    }
+
+    fun remove(c: Credentials) {
+        write(loadAll().filterNot { it.sameMachine(c) })
+        if (currentId() == c.deviceId) prefs.edit().remove("current").apply()
     }
 
     fun clear() = prefs.edit().clear().apply()
+
+    private fun Credentials.sameMachine(o: Credentials) =
+        (deviceId.isNotEmpty() && deviceId == o.deviceId) || wsUrl == o.wsUrl
+
+    private fun write(all: List<Credentials>) {
+        val arr = buildJsonArray {
+            all.forEach { c ->
+                add(buildJsonObject {
+                    put("ws_url", c.wsUrl)
+                    put("token", encrypt(c.token))
+                    put("device_id", c.deviceId)
+                    put("host", c.host)
+                    put("lan_urls", buildJsonArray { c.lanUrls.forEach { add(JsonPrimitive(it)) } })
+                    c.lanCert?.let { put("lan_cert", it) }
+                })
+            }
+        }
+        prefs.edit().putString("machines", arr.toString()).commit()
+    }
+
+    /** One Mac, kept the way the first Android release did: moved into the list. */
+    private fun migrate() {
+        val url = prefs.getString("ws_url", null) ?: return
+        val sealed = prefs.getString("token", null)
+        val token = sealed?.let { runCatching { decrypt(it) }.getOrNull() }
+        val legacy = token?.let {
+            Credentials(
+                url, it, prefs.getString("device_id", "") ?: "", prefs.getString("host", "") ?: "",
+                lanUrls = prefs.getString("lan_urls", null)?.split("\n")?.filter { u -> u.isNotEmpty() }.orEmpty(),
+                lanCert = prefs.getString("lan_cert", null),
+            )
+        }
+        prefs.edit().remove("ws_url").remove("token").remove("device_id").remove("host")
+            .remove("lan_urls").remove("lan_cert").commit()
+        if (legacy != null && prefs.getString("machines", null) == null) write(listOf(legacy))
+    }
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

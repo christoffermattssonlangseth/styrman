@@ -16,7 +16,7 @@ class AlertsTest {
         val a = Alerts()
         assertNull(a.check(session(SessionStatus.Working))) // first sight: nothing
         assertEquals(
-            Alert("S", "Claude · styrman needs your approval", "Run npm test?"),
+            Alert("S", "Claude · styrman needs your approval", "Run npm test?", approval = true),
             a.check(session(SessionStatus.NeedsApproval, activity = "Run npm test?")),
         )
         assertNull(a.check(session(SessionStatus.NeedsApproval, activity = "Run npm test?"))) // same again

@@ -10,7 +10,7 @@ import com.christoffermattssonlangseth.styrman.ui.StyrmanApp
 import com.christoffermattssonlangseth.styrman.ui.StyrmanTheme
 
 class MainActivity : ComponentActivity() {
-    private lateinit var connection: DaemonConnection
+    private lateinit var machines: Machines
     private lateinit var speaker: Speaker
     /** A pairing link the app was opened with (scanned QR code). */
     private val incomingLink = mutableStateOf<PairingLink?>(null)
@@ -18,12 +18,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        connection = DaemonConnection.shared(this)
+        machines = Machines.shared(this)
         speaker = Speaker(applicationContext)
+        Notifier.channels(this)
         handle(intent)
         setContent {
             StyrmanTheme {
-                StyrmanApp(connection, speaker, incomingLink.value) { incomingLink.value = null }
+                StyrmanApp(machines, speaker, incomingLink.value) { incomingLink.value = null }
             }
         }
     }
@@ -38,7 +39,7 @@ class MainActivity : ComponentActivity() {
         // Tapped a notification: open that session.
         intent?.getStringExtra(Notifier.EXTRA_SESSION)?.let {
             intent.removeExtra(Notifier.EXTRA_SESSION)
-            connection.requestedSession = it
+            machines.open(it, intent.getStringExtra(Notifier.EXTRA_MACHINE))
         }
     }
 
@@ -46,13 +47,14 @@ class MainActivity : ComponentActivity() {
     // WatchService (the notification setting) holds the connection too.
     override fun onStart() {
         super.onStart()
-        connection.hold(DaemonConnection.APP)
+        machines.hold(DaemonConnection.APP)
+        if (machines.paired) PushTokens.refresh(applicationContext) { machines.updatePushToken(it) }
         WatchService.sync(this)
     }
 
     override fun onStop() {
         super.onStop()
-        connection.release(DaemonConnection.APP)
+        machines.release(DaemonConnection.APP)
     }
 
     override fun onDestroy() {

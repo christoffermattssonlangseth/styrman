@@ -1,0 +1,97 @@
+# Build the signed Android APK for a tag android-v<major>.<minor>.<patch> and attach it to
+# that tag's GitHub release. Styrman for Android is installed by link, not from Google
+# Play; the app checks these releases for updates. See docs/android-release.md.
+name: android-release
+on:
+  push:
+    tags: ["android-v*"]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version from the tag
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#android-v}"
+          if ! [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Tag $tag isn't android-v<major>.<minor>.<patch>"
+            exit 1
+          fi
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          if (( minor > 999 || patch > 999 )); then
+            echo "::error::minor and patch must be below 1000"
+            exit 1
+          fi
+          # Always increasing with the version: 1.2.3 -> 1002003.
+          echo "name=$version" >> "$GITHUB_OUTPUT"
+          echo "code=$(( major * 1000000 + minor * 1000 + patch ))" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Signing key and Firebase config from secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::The ANDROID_KEYSTORE_BASE64 secret is missing (docs/android-release.md)"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          # Without it the app builds without push notifications.
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+          else
+            echo "::warning::No ANDROID_GOOGLE_SERVICES_JSON_BASE64 secret: this APK has no push notifications"
+          fi
+
+      - name: Test and build
+        env:
+          STYRMAN_KEYSTORE: ${{ runner.temp }}/release.jks
+          STYRMAN_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          STYRMAN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          STYRMAN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease \
+            -PversionName=${{ steps.version.outputs.name }} -PversionCode=${{ steps.version.outputs.code }}
+          apk=app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$apk" ]; then
+            echo "::error::No signed APK: check the keystore password, alias and key password secrets"
+            exit 1
+          fi
+          cp "$apk" "$RUNNER_TEMP/styrman-${{ steps.version.outputs.name }}.apk"
+
+      # The R8 mapping turns crash stack traces back into names; kept with the run, not published.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mapping-${{ steps.version.outputs.name }}
+          path: android/app/build/outputs/mapping/release/mapping.txt
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.name }}
+        run: |
+          apk="$RUNNER_TEMP/styrman-$VERSION.apk"
+          sha=$(sha256sum "$apk" | cut -d' ' -f1)
+          notes="Styrman for Android $VERSION. Download styrman-$VERSION.apk on your phone and open it to install (see docs/android-release.md). SHA-256: $sha"
+          # Not marked latest: that stays with the Mac release (v*), which installers use.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$apk" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$apk" --title "Styrman for Android $VERSION" \
+              --notes "$notes" --latest=false
+          fi

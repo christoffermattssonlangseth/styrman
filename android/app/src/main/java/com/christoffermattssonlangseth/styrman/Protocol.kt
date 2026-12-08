@@ -88,6 +88,11 @@ data class SessionSummary(
     val name: String? = null,
     /** What it's doing or asking right now, in a line ("Run npm test?"). */
     val activity: String? = null,
+    val behind: Boolean = false,
+    val effort: String? = null,
+    val askedBy: String? = null,
+    val worker: Boolean = false,
+    val spokeMs: Long? = null,
 ) {
     /** Quit the agent from the phone: needs the wrapper. */
     val canEnd get() = inTerminalWrapper && status != SessionStatus.Done
@@ -122,6 +127,11 @@ data class SessionSummary(
             helperOf = o.str("helper_of"),
             name = o.str("name")?.takeIf { it.isNotBlank() },
             activity = o.str("activity")?.takeIf { it.isNotBlank() },
+            behind = o.bool("behind") ?: false,
+            effort = o.str("effort")?.takeIf { it.isNotBlank() },
+            askedBy = o.str("asked_by")?.takeIf { it.isNotBlank() },
+            worker = o.bool("worker") ?: false,
+            spokeMs = o.long("spoke_ms"),
         )
     }
 }
@@ -248,8 +258,8 @@ sealed interface EventKind {
             "turn_started" -> TurnStarted
             "user_message" -> UserMessage(o.str("text") ?: "", o.obj("origin")?.str("from") == "remote", o.str("prompt_id"))
             "assistant_message" -> AssistantMessage(o.str("message") ?: "", o.str("text") ?: "", o.str("mode") == "delta")
-            "plan" -> Plan(o.arr("entries").orEmpty().map {
-                val e = it.jsonObject
+            "plan" -> Plan(o.arr("entries").orEmpty().mapNotNull {
+                val e = it as? JsonObject ?: return@mapNotNull null
                 PlanEntry(e.str("content") ?: "", e.str("status") ?: "pending")
             })
             "tool_call" -> ToolCall(
@@ -262,8 +272,8 @@ sealed interface EventKind {
                 o.str("request") ?: "",
                 ToolInfo.parse(o.obj("tool")),
                 o.str("reason"),
-                o.arr("options").orEmpty().map {
-                    val p = it.jsonObject
+                o.arr("options").orEmpty().mapNotNull {
+                    val p = it as? JsonObject ?: return@mapNotNull null
                     PermissionOption(p.str("id") ?: "", OptionKind.of(p.str("kind")), p.str("label") ?: "")
                 },
             )
@@ -296,7 +306,9 @@ data class Event(val session: String, val seq: Long, val atMs: Long, val kind: E
             session = o.str("session") ?: "",
             seq = o.long("seq") ?: 0,
             atMs = o.long("at_ms") ?: 0,
-            kind = o.obj("kind")?.let { EventKind.parse(it) } ?: EventKind.Unknown("?"),
+            kind = o.obj("kind")?.let { k ->
+                runCatching { EventKind.parse(k) }.getOrElse { EventKind.Unknown(k.str("type") ?: "?") }
+            } ?: EventKind.Unknown("?"),
         )
     }
 }
@@ -329,8 +341,8 @@ data class FolderListing(
             path = o.str("path") ?: "",
             parent = o.str("parent"),
             home = o.str("home") ?: "",
-            entries = o.arr("entries").orEmpty().map {
-                val e = it.jsonObject
+            entries = o.arr("entries").orEmpty().mapNotNull {
+                val e = it as? JsonObject ?: return@mapNotNull null
                 FolderEntry(e.str("name") ?: "", e.str("path") ?: "", e.bool("is_repo") ?: false)
             },
             recent = o.arr("recent").orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull },
@@ -362,8 +374,8 @@ data class UsageProvider(
             id = o.str("id") ?: "",
             estimated = o.bool("estimated") ?: false,
             observedAtMs = o.long("observed_at_ms") ?: 0,
-            windows = o.arr("windows").orEmpty().map { entry ->
-                val window = entry.jsonObject
+            windows = o.arr("windows").orEmpty().mapNotNull { entry ->
+                val window = entry as? JsonObject ?: return@mapNotNull null
                 UsageWindow(
                     title = window.str("title") ?: "",
                     usedFraction = (window["used_fraction"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
@@ -378,7 +390,13 @@ data class UsageProvider(
 // ---- server → phone ----
 
 sealed interface ServerMsg {
-    data class Hello(val host: String, val warnings: List<String>, val usageSupported: Boolean, val lan: LanRoute? = null) : ServerMsg
+    data class Hello(
+        val host: String,
+        val warnings: List<String>,
+        val usageSupported: Boolean,
+        val lan: LanRoute? = null,
+        val deviceId: String = "",
+    ) : ServerMsg
     data class Usage(val providers: List<UsageProvider>) : ServerMsg
     data class Sessions(val sessions: List<SessionSummary>) : ServerMsg
     data class SessionUpdated(val session: SessionSummary) : ServerMsg
@@ -403,19 +421,20 @@ sealed interface ServerMsg {
 
     companion object {
         fun parse(text: String): ServerMsg {
-            val o = json.parseToJsonElement(text).jsonObject
+            val o = json.parseToJsonElement(text) as? JsonObject ?: return Unknown("?")
             return when (val type = o.str("type")) {
                 "hello" -> Hello(
                     o.str("host") ?: "",
                     o.arr("warnings").orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull },
                     o.bool("usage_supported") ?: false,
                     LanRoute.of(o.arr("lan_urls").orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }, o.str("lan_cert")),
+                    o.str("device_id") ?: "",
                 )
-                "usage" -> Usage(o.arr("providers").orEmpty().map { UsageProvider.parse(it.jsonObject) })
-                "sessions" -> Sessions(o.arr("sessions").orEmpty().map { SessionSummary.parse(it.jsonObject) })
+                "usage" -> Usage(o.arr("providers").orEmpty().mapNotNull { (it as? JsonObject)?.let(UsageProvider::parse) })
+                "sessions" -> Sessions(o.arr("sessions").orEmpty().mapNotNull { (it as? JsonObject)?.let(SessionSummary::parse) })
                 "session_updated" -> SessionUpdated(SessionSummary.parse(o.obj("session") ?: JsonObject(emptyMap())))
                 "session_removed" -> SessionRemoved(o.str("id") ?: "")
-                "events" -> Events(o.str("session") ?: "", o.arr("events").orEmpty().map { Event.parse(it.jsonObject) })
+                "events" -> Events(o.str("session") ?: "", o.arr("events").orEmpty().mapNotNull { (it as? JsonObject)?.let(Event::parse) })
                 "subscribed" -> Subscribed(o.str("session") ?: "")
                 "event" -> EventMsg(Event.parse(o.obj("event") ?: JsonObject(emptyMap())))
                 "prompt_queued" -> PromptQueued(o.str("session") ?: "", o.str("text") ?: "", o.str("id"))
@@ -473,6 +492,17 @@ object ClientMsg {
     fun startSession(agent: AgentKind, cwd: String, prompt: String?) = buildJsonObject {
         put("type", "start_session"); put("agent", agent.wire); put("cwd", cwd)
         if (!prompt.isNullOrBlank()) put("prompt", prompt)
+    }
+    fun registerPush(token: String, platform: String = "fcm", env: String = "production") = buildJsonObject {
+        put("type", "register_push")
+        put("token", token)
+        put("env", env)
+        put("platform", platform)
+    }
+    fun setNotifications(on: Boolean, finished: Boolean) = buildJsonObject {
+        put("type", "set_notifications")
+        put("on", on)
+        put("finished", finished)
     }
 }
 

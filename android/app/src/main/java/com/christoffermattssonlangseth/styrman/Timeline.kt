@@ -34,6 +34,13 @@ sealed interface TimelineItem {
 
         /** The terminal's text, for a terminal wait. */
         val screen get() = (tool.input as? kotlinx.serialization.json.JsonObject)?.str("screen") ?: ""
+
+        val allowOnce get() = options.firstOrNull { it.kind == OptionKind.AllowOnce }
+        val allowAlways get() = options.firstOrNull { it.kind == OptionKind.AllowAlways }
+        /** Primary allow option: AllowOnce when offered, else AllowAlways (e.g. agy's folder trust). */
+        val primaryAllow get() = allowOnce ?: allowAlways
+        val deny get() = options.firstOrNull { it.kind == OptionKind.RejectOnce }
+            ?: options.firstOrNull { it.kind == OptionKind.RejectAlways }
     }
     data class Plan(override val id: String, val entries: List<PlanEntry>) : TimelineItem
     /** [atMs]: when it came (0: unknown), for grouping agents' exchanges into rounds. */

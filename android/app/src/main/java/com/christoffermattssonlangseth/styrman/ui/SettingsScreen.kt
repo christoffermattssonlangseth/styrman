@@ -38,20 +38,26 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import com.christoffermattssonlangseth.styrman.BuildConfig
+import com.christoffermattssonlangseth.styrman.Updates
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.christoffermattssonlangseth.styrman.AgentKind
 import com.christoffermattssonlangseth.styrman.DaemonConnection
+import com.christoffermattssonlangseth.styrman.Machines
 import com.christoffermattssonlangseth.styrman.Notifier
+import com.christoffermattssonlangseth.styrman.PushTokens
 import com.christoffermattssonlangseth.styrman.WatchService
 import com.christoffermattssonlangseth.styrman.Speaker
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -> Unit) {
-    var confirmForget by remember { mutableStateOf(false) }
+fun SettingsScreen(machines: Machines, speaker: Speaker, onAddMachine: () -> Unit, onClose: () -> Unit) {
+    var confirmForget by remember { mutableStateOf<DaemonConnection?>(null) }
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Settings") },
@@ -62,17 +68,23 @@ fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -
             Modifier.fillMaxSize().padding(pad).padding(16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Mac", style = MaterialTheme.typography.titleMedium)
-            Text("Name: ${connection.host.ifEmpty { "—" }}")
-            Text("Status: " + when (val s = connection.state) {
-                DaemonConnection.State.Connected ->
-                    if (connection.overLocalNetwork) "Connected over Wi-Fi (Tailscale unreachable)" else "Connected"
-                DaemonConnection.State.Connecting -> "Connecting"
-                is DaemonConnection.State.Offline -> "Offline"
-                DaemonConnection.State.Unauthorized -> "Not authorized"
-                DaemonConnection.State.Unpaired -> "Not paired"
-            })
-            TextButton(onClick = { confirmForget = true }) { Text("Forget this Mac", color = MaterialTheme.colorScheme.error) }
+            Text(if (machines.several) "Macs" else "Mac", style = MaterialTheme.typography.titleMedium)
+            machines.all.forEach { connection ->
+                Text("Name: ${connection.host.ifEmpty { "—" }}")
+                Text("Status: " + when (val s = connection.state) {
+                    DaemonConnection.State.Connected ->
+                        if (connection.overLocalNetwork) "Connected over Wi-Fi (Tailscale unreachable)" else "Connected"
+                    DaemonConnection.State.Connecting -> "Connecting"
+                    is DaemonConnection.State.Offline -> "Offline"
+                    DaemonConnection.State.Unauthorized -> "Not authorized"
+                    DaemonConnection.State.Unpaired -> "Not paired"
+                })
+                if (connection.isDemo) TextButton(onClick = { machines.endDemo(); onClose() }) { Text("Leave the demo") }
+                else TextButton(onClick = { confirmForget = connection }) {
+                    Text(if (machines.several) "Forget ${connection.host}" else "Forget this Mac", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            if (machines.demo == null) TextButton(onClick = onAddMachine) { Text("Add a machine…") }
             Text("To revoke this phone from the Mac side, run `styr devices revoke`.", style = MaterialTheme.typography.bodySmall)
             HorizontalDivider()
 
@@ -90,18 +102,20 @@ fun SettingsScreen(connection: DaemonConnection, speaker: Speaker, onClose: () -
             )
             HorizontalDivider()
             NotificationSettings()
+            HorizontalDivider()
+            AboutSettings()
         }
     }
-    if (confirmForget) AlertDialog(
-        onDismissRequest = { confirmForget = false },
+    confirmForget?.let { connection -> AlertDialog(
+        onDismissRequest = { confirmForget = null },
         title = { Text("Forget ${connection.host}?") },
-        confirmButton = { TextButton(onClick = { connection.forget(); confirmForget = false; onClose() }) { Text("Forget") } },
-        dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } },
-    )
+        confirmButton = { TextButton(onClick = { machines.forget(connection); confirmForget = null; onClose() }) { Text("Forget") } },
+        dismissButton = { TextButton(onClick = { confirmForget = null }) { Text("Cancel") } },
+    ) }
 }
 
-/** "Notify me in the background": the Mac pushes only through Apple, so on Android the
- *  app keeps its connection open in a foreground service (WatchService) instead. */
+/** "Notify me in the background": a fallback to push, keeping the connection open in a
+ *  foreground service (WatchService). */
 @Composable
 private fun NotificationSettings() {
     val context = LocalContext.current
@@ -129,9 +143,11 @@ private fun NotificationSettings() {
     }
     Text(
         if (denied) "Styrman isn't allowed to post notifications. Allow it in Android Settings › Apps › Styrman › Notifications."
-        else "Tells you when a session needs your approval or has finished. Styrman's Mac side pushes only through " +
-            "Apple, so the app keeps its connection open instead, with a quiet notification while it does; this " +
-            "uses some battery.",
+        else if (PushTokens.isConfigured(context)) "Your Mac tells you through push notifications when a session needs " +
+            "your approval or has finished. Turn this on only if they don't arrive: the app then keeps its connection " +
+            "open, with a quiet notification while it does; this uses some battery."
+        else "Tells you when a session needs your approval or has finished. This build has no push service, so the app " +
+            "keeps its connection open instead, with a quiet notification while it does; this uses some battery.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -174,4 +190,27 @@ private fun label(v: Voice): String {
         else -> ""
     }
     return "${v.name}$q"
+}
+
+/** The version, and whether a newer release is out (released by link, not Google Play). */
+@Composable
+private fun AboutSettings() {
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var checked by remember { mutableStateOf(false) }
+    Text("About", style = MaterialTheme.typography.titleMedium)
+    Text("Styrman ${BuildConfig.VERSION_NAME}" + if (BuildConfig.DEBUG) " (development build)" else "")
+    val update = Updates.available
+    when {
+        update != null -> UpdateRow(update)
+        BuildConfig.DEBUG -> {}
+        else -> {
+            TextButton(enabled = !checking, onClick = {
+                checking = true
+                scope.launch { Updates.check(force = true); checking = false; checked = true }
+            }) { Text(if (checking) "Checking…" else "Check for updates") }
+            if (checked) Text("This is the latest version.", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }
