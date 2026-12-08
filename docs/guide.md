@@ -318,7 +318,7 @@ In team mode, teammates can claim an Inbox item (a session waiting for approval 
 - `POST /v1/claims/notes` `{"item_kind":"…","item_id":"…","text":"…"}` appends a teammate note.
 - `POST /v1/claims/handoff` `{"item_kind":"…","item_id":"…","to_person_id":"…","note":"…"}` hands off your claim to another member (approvers and owners may reassign any claim) and sends a privacy-preserving `HANDOFF` push to that teammate's devices with only `"<name> handed you an item"`.
 
-Viewers can read claims but cannot claim, unclaim, add notes, or hand off. Claims clear automatically when the underlying item is resolved (approval answered, user reply sent, session ended, or admin request decided). In personal mode, claim controls and filters are hidden.
+Viewers can read claims but cannot claim, unclaim, add notes, or hand off. Admin request items are owner-only: only owners see their claims, claim, note, unclaim or hand them off, and only to another owner. Claims clear automatically when the underlying item is resolved (approval answered, user reply sent, session ended, or admin request decided). In personal mode, claim controls and filters are hidden.
 
 ## Usage monitoring
 

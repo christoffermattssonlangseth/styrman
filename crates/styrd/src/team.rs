@@ -767,10 +767,24 @@ impl Daemon {
 
     pub(crate) fn list_claims(&self, device: &str) -> Result<InboxClaims, TeamError> {
         let g = self.lock();
-        let _actor = team_actor(&g.store, device, false)?;
-        Ok(InboxClaims {
-            claims: g.store.list_claims()?,
-        })
+        let actor = team_actor(&g.store, device, false)?;
+        let mut claims = g.store.list_claims()?;
+        // Admin requests are owners' business.
+        if actor.role != Role::Owner {
+            claims.retain(|c| c.item_kind != ClaimKind::AdminRequest);
+        }
+        Ok(InboxClaims { claims })
+    }
+
+    /// Admin request items are owner-only; everything else needs a member.
+    fn check_claim_role(actor: &Person, kind: ClaimKind, verb: &str) -> Result<(), TeamError> {
+        if kind == ClaimKind::AdminRequest && actor.role != Role::Owner {
+            return Err(denied("only owners can act on admin requests"));
+        }
+        if actor.role < Role::Member {
+            return Err(denied(&format!("viewers cannot {verb}")));
+        }
+        Ok(())
     }
 
     fn check_claim_target(
@@ -811,9 +825,7 @@ impl Daemon {
         }
         let g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
-        if actor.role < Role::Member {
-            return Err(denied("viewers cannot claim items"));
-        }
+        Self::check_claim_role(&actor, req.item_kind, "claim items")?;
         self.check_claim_target(&g, req.item_kind, item_id)?;
         if let Some(existing) = g.store.get_claim(req.item_kind, item_id)?
             && existing.claimed_by != actor.id
@@ -845,9 +857,7 @@ impl Daemon {
         }
         let g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
-        if actor.role < Role::Member {
-            return Err(denied("viewers cannot unclaim items"));
-        }
+        Self::check_claim_role(&actor, req.item_kind, "unclaim items")?;
         let Some(existing) = g.store.get_claim(req.item_kind, item_id)? else {
             return Ok(false);
         };
@@ -870,9 +880,7 @@ impl Daemon {
         }
         let mut g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
-        if actor.role < Role::Member {
-            return Err(denied("viewers cannot add notes"));
-        }
+        Self::check_claim_role(&actor, req.item_kind, "add notes")?;
         self.check_claim_target(&g, req.item_kind, item_id)?;
         let text = validate_note(&req.text).map_err(|e| invalid(e.to_string()))?;
         let now = now_ms();
@@ -904,9 +912,7 @@ impl Daemon {
         }
         let mut g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
-        if actor.role < Role::Member {
-            return Err(denied("viewers cannot hand off items"));
-        }
+        Self::check_claim_role(&actor, req.item_kind, "hand off items")?;
         self.check_claim_target(&g, req.item_kind, item_id)?;
         let target = g
             .store
@@ -914,6 +920,9 @@ impl Daemon {
             .ok_or_else(|| TeamError(StatusCode::NOT_FOUND, "teammate not found".into()))?;
         if target.role < Role::Member {
             return Err(invalid("cannot hand off an item to a viewer"));
+        }
+        if req.item_kind == ClaimKind::AdminRequest && target.role != Role::Owner {
+            return Err(invalid("admin requests can only be handed to an owner"));
         }
         let existing = g.store.get_claim(req.item_kind, item_id)?;
         match &existing {
@@ -1650,7 +1659,7 @@ mod tests {
         for kind in [ClaimKind::Session, ClaimKind::AdminRequest, ClaimKind::Deck] {
             assert_eq!(
                 d.claim_item(
-                    &anna_dev,
+                    &owner_dev,
                     ClaimItemRequest {
                         item_kind: kind,
                         item_id: "missing".into(),
@@ -2207,5 +2216,75 @@ mod folder_tests {
         f.update.cwd = Some(f.ws.clone());
         f.d.ingest(&f.update, EventSource::Hook, vec![]).unwrap();
         assert!(f.d.check(&f.sam_dev, Need::Prompt, Some(&f.sid)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod admin_claim_tests {
+    use super::tests::fixture;
+    use super::*;
+
+    #[test]
+    fn only_owners_touch_admin_request_inbox_items() {
+        let f = fixture();
+        let d = &f.d;
+        let request = d
+            .submit_admin(
+                &f.ada_dev,
+                AdminChange::SetPersonRole {
+                    person: f.sam.clone(),
+                    role: "approver".into(),
+                },
+            )
+            .unwrap();
+        let item = || ClaimItemRequest {
+            item_kind: ClaimKind::AdminRequest,
+            item_id: request.id.clone(),
+        };
+        for dev in [&f.pat_dev, &f.sam_dev] {
+            assert_eq!(
+                d.claim_item(dev, item()).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+            let note = AddClaimNoteRequest {
+                item_kind: ClaimKind::AdminRequest,
+                item_id: request.id.clone(),
+                text: "looking".into(),
+            };
+            assert_eq!(
+                d.add_claim_note(dev, note).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+            let hand = HandOffRequest {
+                item_kind: ClaimKind::AdminRequest,
+                item_id: request.id.clone(),
+                to_person_id: f.sam.clone(),
+                note: None,
+            };
+            assert_eq!(
+                d.hand_off_item(dev, hand).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        // The owner claims it but can't hand it to a non-owner.
+        d.claim_item(&f.ada_dev, item()).unwrap();
+        let hand = HandOffRequest {
+            item_kind: ClaimKind::AdminRequest,
+            item_id: request.id.clone(),
+            to_person_id: f.pat.clone(),
+            note: None,
+        };
+        assert!(d.hand_off_item(&f.ada_dev, hand).is_err());
+        let unclaim = UnclaimItemRequest {
+            item_kind: ClaimKind::AdminRequest,
+            item_id: request.id.clone(),
+        };
+        assert_eq!(
+            d.unclaim_item(&f.pat_dev, unclaim).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        // Non-owners don't see admin request claims.
+        assert!(d.list_claims(&f.pat_dev).unwrap().claims.is_empty());
+        assert_eq!(d.list_claims(&f.ada_dev).unwrap().claims.len(), 1);
     }
 }
