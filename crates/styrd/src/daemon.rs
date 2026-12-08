@@ -41,6 +41,10 @@ pub enum BusMsg {
     /// A session's terminal screen, while a phone watches (see `ServerMsg::Screen`).
     Screen(SessionId, String, u16),
     TerminalFrame(SessionId, String, bool, u16, u16),
+    /// A frame of a terminal of your own (see `ServerMsg::ShellFrame`).
+    ShellFrame(String, String, bool, u16, u16),
+    /// A terminal of your own closed (its exit status, if any).
+    ShellClosed(String, Option<i32>),
 }
 
 #[path = "audit.rs"]
@@ -90,6 +94,8 @@ pub struct Daemon {
     prompt_gate: Mutex<()>,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
+    /// Terminals of your own, opened from the app (`crate::shells`).
+    pub(crate) shells: crate::shells::Shells,
     /// `/styr` typed in a `styr <agent>` terminal before its session's first hook.
     pending_shares: Mutex<HashMap<String, bool>>,
     pub(crate) peer_state: crate::peers::Peers,
@@ -142,6 +148,9 @@ fn always_persisted(kind: &EventKind) -> bool {
             | EventKind::SharingChanged { .. }
     )
 }
+
+/// Store key: whether team approvers may open terminals of their own.
+const TEAM_SHELL_META_KEY: &str = "team_shell";
 
 /// How long a session's terminal may stay detached, when its agent never reported
 /// its process, before the session counts as ended (it closed, or its agent quit).
@@ -243,6 +252,7 @@ impl Daemon {
             prompt_gate: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             pending_shares: Mutex::new(HashMap::new()),
             peer_state: Default::default(),
             pusher: Default::default(),
@@ -2092,6 +2102,62 @@ impl Daemon {
         policy::authorize(mode, person.as_ref(), action)
     }
 
+    pub fn team_mode_on(&self) -> bool {
+        self.lock().store.team_mode().ok() == Some(policy::Mode::Team)
+    }
+
+    fn team_shell_allowed_in(store: &crate::store::Store) -> bool {
+        store.meta(TEAM_SHELL_META_KEY).ok().flatten().as_deref() == Some("allow")
+    }
+
+    /// Whether team approvers may open terminals of their own (owners always may).
+    pub fn team_shell_allowed(&self) -> bool {
+        Self::team_shell_allowed_in(&self.lock().store)
+    }
+
+    pub fn set_team_shell(&self, allow: bool) -> Result<()> {
+        self.lock()
+            .store
+            .set_meta(TEAM_SHELL_META_KEY, if allow { "allow" } else { "deny" })
+    }
+
+    /// Open a terminal of your own (`ClientMsg::OpenShell`): in `session`'s folder,
+    /// else `cwd` (`~` is the home folder), else the home folder. `owner` is who
+    /// may see and type in it.
+    pub(crate) fn open_shell(
+        &self,
+        owner: &str,
+        session: Option<&SessionId>,
+        cwd: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<styr_core::phone::ShellInfo> {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .context("HOME is not set")?;
+        let folder = match (session, cwd.map(str::trim).filter(|c| !c.is_empty())) {
+            (Some(s), _) => self
+                .summary(s)?
+                .and_then(|s| s.cwd)
+                .context("that session has no folder")?,
+            (None, Some("~")) | (None, None) => home,
+            (None, Some(c)) => match c.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => c.into(),
+            },
+        };
+        let folder = std::fs::canonicalize(&folder)
+            .with_context(|| format!("{} doesn't exist", folder.display()))?;
+        self.shells.open(
+            self.bus.clone(),
+            owner,
+            &crate::launcher::login_shell(),
+            &folder,
+            cols,
+            rows,
+        )
+    }
+
     pub(crate) fn check(
         &self,
         device: &str,
@@ -2163,6 +2229,19 @@ impl Daemon {
                 return Err(denied(Denied::new("this device isn't linked to a person")));
             };
             let scoped = match need {
+                // A terminal can do anything you can: the owner's, and approvers'
+                // only when the owner allows it (`styr team terminals allow`).
+                Need::Shell => {
+                    let allowed = actor.role == policy::Role::Owner
+                        || (actor.role == policy::Role::Approver
+                            && Self::team_shell_allowed_in(&g.store));
+                    if !allowed {
+                        return Err(denied(Denied::new(
+                            "only the owner can open a terminal on this machine",
+                        )));
+                    }
+                    continue;
+                }
                 Need::Read | Need::TaskEdit | Need::Approve => {
                     let action = match need {
                         Need::Read => Action::Read,
@@ -2720,6 +2799,22 @@ impl Daemon {
             Request::SetTeamMode { mode } => {
                 self.apply_admin_direct(styr_core::team::AdminChange::SetTeamMode { mode })
             }
+            Request::TeamShell { allow } => (|| {
+                if let Some(allow) = allow {
+                    self.set_team_shell(allow)?;
+                    self.audit(styr_core::audit::AuditEntry::new(
+                        styr_core::audit::AuditKind::ModeChange,
+                        if allow {
+                            "approvers may open terminals"
+                        } else {
+                            "only the owner may open terminals"
+                        },
+                    ));
+                }
+                Ok(Response::TeamShell {
+                    allow: self.team_shell_allowed(),
+                })
+            })(),
             Request::ListWorkspaces => self
                 .lock()
                 .store

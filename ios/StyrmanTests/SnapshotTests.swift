@@ -510,6 +510,49 @@ struct SnapshotTests {
         }
     }
 
+    @Test func renderOwnTerminal() async throws {
+        guard enabled else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let machines = Machines.fixture()
+        let conn = machines.current
+        let shell = ShellInfo(id: "sh-01", cwd: "/Users/ana/work/harbor", name: "zsh", openedMs: 1_765_000_000_000)
+        conn.applyShellFixture([
+            shell,
+            ShellInfo(id: "sh-02", cwd: "/Users/ana", name: "zsh", openedMs: 1_765_000_100_000),
+        ])
+        let esc = "\u{1B}"
+        let prompt = "\(esc)[1;32mana@studio\(esc)[0m \(esc)[1;34m~/work/harbor\(esc)[0m (\(esc)[35mwork/upload-retry\(esc)[0m) % "
+        let screen = [
+            prompt + "git status --short",
+            " \(esc)[31mM\(esc)[0m src/upload.rs",
+            "\(esc)[31m??\(esc)[0m tests/retry.rs",
+            prompt + "cargo test -q retry",
+            "",
+            "running 4 tests",
+            "....",
+            "test result: \(esc)[32mok\(esc)[0m. 4 passed; 0 failed; 0 ignored",
+            "",
+            prompt + "ls",
+            "Cargo.toml  README.md  \(esc)[1;34msrc\(esc)[0m  \(esc)[1;34mtests\(esc)[0m",
+            prompt,
+        ].joined(separator: "\r\n")
+        try await capture("terminal", size: Self.phoneSize) {
+            NavigationStack {
+                TerminalScreen(place: .open(shell), fixture: (shell, screen))
+            }
+            .environment(conn)
+        }
+        try await capture("terminal-mac", size: Self.macSize) {
+            NavigationStack {
+                TerminalScreen(place: .open(shell), fixture: (shell, screen))
+            }
+            .environment(conn)
+        }
+        try await capture("terminals", size: Self.phoneSize) {
+            TerminalsSheet().environment(machines)
+        }
+    }
+
     @Test func renderNightRuns() async throws {
         guard enabled else { return }
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)

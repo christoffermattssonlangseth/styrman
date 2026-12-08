@@ -517,7 +517,7 @@ fn tmux_bin() -> Option<PathBuf> {
 
 /// `$SHELL`, else the account's shell (a systemd user service has no `$SHELL`),
 /// else zsh on macOS and bash elsewhere.
-fn login_shell() -> String {
+pub(crate) fn login_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .filter(|s| s.starts_with('/'))

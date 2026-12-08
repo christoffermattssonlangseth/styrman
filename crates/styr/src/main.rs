@@ -577,6 +577,12 @@ enum TeamCmd {
     Off,
     /// Show the daemon's identity provider configuration.
     Config,
+    /// Whether approvers may open a terminal of their own from the app
+    /// (`allow` or `deny`; without one, shows it). The owner always may.
+    Terminals {
+        #[arg(value_parser = ["allow", "deny"])]
+        setting: Option<String>,
+    },
     /// Configure an identity provider for team pairing.
     Signin {
         #[arg(value_parser = ["google", "microsoft"])]
@@ -1334,6 +1340,21 @@ fn main() -> Result<()> {
                 person: person.clone(),
             })?;
             println!("linked device {device} to {person}");
+        }
+        Cmd::Team {
+            action: Some(TeamCmd::Terminals { setting }),
+        } => {
+            let Response::TeamShell { allow } = call(Request::TeamShell {
+                allow: setting.as_deref().map(|s| s == "allow"),
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            if allow {
+                println!("terminals: the owner and approvers may open one from the app");
+            } else {
+                println!("terminals: only the owner may open one from the app");
+            }
         }
         Cmd::Team {
             action: Some(TeamCmd::Config),
