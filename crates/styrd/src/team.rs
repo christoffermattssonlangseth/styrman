@@ -1367,7 +1367,15 @@ mod tests {
         .unwrap();
 
         // Pair an owner device, a member device, and an approver device.
-        let owner_id = d.lock().store.people().unwrap()[0].id.clone();
+        let owner_id = d
+            .lock()
+            .store
+            .people()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.role == Role::Owner)
+            .expect("owner person")
+            .id;
         let pair_for = |person_id: String| {
             let d = d.clone();
             async move {
