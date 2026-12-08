@@ -325,6 +325,10 @@ struct SessionDetailView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
+                // Animated here only: on the whole ScrollView, each flip of `atBottom`
+                // while a reply grows animated the conversation's position too, so it
+                // looked dragged up and let go.
+                ZStack {
                 if !atBottom && timeline.loaded {
                     Button {
                         // Follow again from now on. While a reply grows, the animated
@@ -346,8 +350,9 @@ struct SessionDetailView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
                     .accessibilityLabel("Jump to the latest")
                 }
+                }
+                .animation(.easeOut(duration: 0.2), value: atBottom)
             }
-            .animation(.easeOut(duration: 0.2), value: atBottom)
             .animation(.easeOut(duration: 0.2), value: timeline.loaded)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if let summary,
