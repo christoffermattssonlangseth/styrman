@@ -39,6 +39,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.material.icons.filled.Download
+import com.christoffermattssonlangseth.styrman.Update
+import com.christoffermattssonlangseth.styrman.Updates
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -93,6 +97,7 @@ fun SessionListScreen(
     ) { pad ->
         PullToRefreshBox(isRefreshing = false, onRefresh = { machines.refresh() }, modifier = Modifier.padding(pad)) {
             LazyColumn(Modifier.fillMaxSize()) {
+                Updates.available?.takeIf { !demo }?.let { u -> item { UpdateRow(u) } }
                 machines.all.forEach { c ->
                     connectionBanner(c)?.let { banner -> item { banner() } }
                     c.warnings.forEach { w -> item { Notice(if (machines.several) "${c.host}: $w" else w) } }
@@ -179,4 +184,22 @@ fun Notice(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
     )
+}
+
+/** A newer Styrman is out: tap to download it (Android then offers to install it). */
+@Composable
+fun UpdateRow(u: Update) {
+    val uri = LocalUriHandler.current
+    Row(
+        Modifier.fillMaxWidth().clickable { uri.openUri(u.apkUrl) }.padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Update available", fontWeight = FontWeight.SemiBold)
+            Text("Styrman ${u.version}. Tap to download it.", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(Icons.Filled.Download, null, tint = MaterialTheme.colorScheme.primary)
+    }
+    HorizontalDivider()
 }

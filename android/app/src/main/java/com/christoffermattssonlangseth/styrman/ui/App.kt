@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.christoffermattssonlangseth.styrman.Machines
 import com.christoffermattssonlangseth.styrman.Nav
+import com.christoffermattssonlangseth.styrman.Updates
 import com.christoffermattssonlangseth.styrman.Notifier
 import com.christoffermattssonlangseth.styrman.PairingLink
 import com.christoffermattssonlangseth.styrman.PushTokens
@@ -80,6 +81,7 @@ fun StyrmanApp(machines: Machines, speaker: Speaker, incomingLink: PairingLink?,
         }
     }
     val demo = machines.demo != null
+    LaunchedEffect(demo) { if (!demo) Updates.check() }
     // A pairing link or "Pair your Mac" ends the demo.
     LaunchedEffect(incomingLink, adding) { if (incomingLink != null || adding) machines.endDemo() }
     Column(Modifier.fillMaxSize()) {

@@ -38,6 +38,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import com.christoffermattssonlangseth.styrman.BuildConfig
+import com.christoffermattssonlangseth.styrman.Updates
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -98,6 +102,8 @@ fun SettingsScreen(machines: Machines, speaker: Speaker, onAddMachine: () -> Uni
             )
             HorizontalDivider()
             NotificationSettings()
+            HorizontalDivider()
+            AboutSettings()
         }
     }
     confirmForget?.let { connection -> AlertDialog(
@@ -184,4 +190,27 @@ private fun label(v: Voice): String {
         else -> ""
     }
     return "${v.name}$q"
+}
+
+/** The version, and whether a newer release is out (released by link, not Google Play). */
+@Composable
+private fun AboutSettings() {
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var checked by remember { mutableStateOf(false) }
+    Text("About", style = MaterialTheme.typography.titleMedium)
+    Text("Styrman ${BuildConfig.VERSION_NAME}" + if (BuildConfig.DEBUG) " (development build)" else "")
+    val update = Updates.available
+    when {
+        update != null -> UpdateRow(update)
+        BuildConfig.DEBUG -> {}
+        else -> {
+            TextButton(enabled = !checking, onClick = {
+                checking = true
+                scope.launch { Updates.check(force = true); checking = false; checked = true }
+            }) { Text(if (checking) "Checking…" else "Check for updates") }
+            if (checked) Text("This is the latest version.", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }
