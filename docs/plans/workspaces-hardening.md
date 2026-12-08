@@ -55,10 +55,10 @@ An **Unknown / Unlinked / Revoked / Reauth-required device** is denied for **eve
 | **Start session / Create folder / Add task** — **No-WS** | Always | Denied | Denied | Denied | Denied |
 | **Send prompt / Steer** (`SendPrompt`, `SetBrief`, `SetWorker`, `ReopenSession`, `TerminalInput`, `TerminalResize`, `PressKeys`, `Interrupt`, `Rename`, `EndSession`, `SetMode`, `SetModel`, `SetSharing`, `upload`, `prompt_from_notification`, `AskUserQuestion`) — **WS** | Always | If Own **or** WS-Approver | If Own *(bug: even if removed from WS)* | Denied | Denied |
 | **Send prompt / Steer** — **No-WS** | Always | Always | If Own | Denied | Denied |
-| **Approve command** (`ResolvePermission` WS/HTTP) — **WS, allow-listed or `Member`/`AutoAllow` rule** | Always | If WS-Approver **or** Own | If Own *(bug: even if removed from WS; `Member` rule ignores chaining)* | Denied | Denied |
+| **Approve command** (`ResolvePermission` WS/HTTP) — **WS, allow-listed or `Member`/`AutoAllow` rule** | Always | If WS-Approver **or** Own | If Own *(bug: even if removed from WS)* | Denied | Denied |
 | **Approve command** — **WS, not allow-listed or `Approver` rule** | Always | Only if WS-Approver | Denied | Denied | Denied |
 | **Approve command** — **No-WS** | Always | Denied | Denied | Denied | Denied |
-| **Auto-allow / Deny rule** (`process_hook` → `auto_decide_permission`) | Automatic (`AutoAllow` → `AllowOnce`, `Deny` → `RejectOnce`; `AutoAllow` blocks shell chaining unless `allow_shell_chaining = true`) | Same | Same | Same | N/A |
+| **Auto-allow / Deny rule** (`process_hook` → `auto_decide_permission`) | Automatic (`AutoAllow` → `AllowOnce`, `Deny` → `RejectOnce`; both `AutoAllow` and `Member` block shell chaining unless `allow_shell_chaining = true`) | Same | Same | Same | N/A |
 | **Commit / Revert** (`Commit`, `RevertTurn`) — **WS** | Always | Only if WS-Approver | Denied | Denied | Denied |
 | **Commit / Revert** — **No-WS** | Always | Denied | Denied | Denied | Denied |
 | **Claim Inbox item** (`claim_item`, `add_claim_note`) | Any open Session / Deck / AdminRequest | Any open Session / Deck / *(bug: AdminRequest)* | Any open Session / Deck / *(bug: AdminRequest)* | Denied | Denied |
@@ -73,10 +73,11 @@ An **Unknown / Unlinked / Revoked / Reauth-required device** is denied for **eve
 
 ## 4. Holes Identified for Hardening
 
-1. **Test flake (`team.rs`)**: `workspace_approval_levels_auto_allow_deny_and_approver_only` uses `people()[0]` assuming the owner sorts first when multiple people are created in the same millisecond.
-2. **HIGH — Shell chaining bypass on `Member` rules & incomplete metacharacter check in `has_shell_chaining` (`policy.rs`)**:
-   - `evaluate_workspace_rules` only checks `has_shell_chaining` for `ApprovalLevel::AutoAllow`, so a `Member` rule for `cargo test` allows a member to self-approve `cargo test && rm -rf /`.
-   - `has_shell_chaining` misses single `&` (background command execution: `cargo test & rm -rf /`), process substitution (`<(`, `>(`), and I/O redirection (`>`, `<`).
+1. **Fixed in `1891bce`**. The workspace approval test finds the owner by role, so people created in the same millisecond can sort in either order.
+2. **Fixed in `450a3e3`**. Both `AutoAllow` and `Member` rules check shell chaining, including single `&`, process substitution, and redirections. Rules that explicitly enable chaining still match. The legacy allow-list uses the same chaining check and retains its additional shell syntax checks.
+
+Holes 3–10 remain open. Resume in severity order (5, 3, 6, 4, then 7–10). The end-to-end team scenario is pending.
+
 3. **HIGH — Session `cd` into a nested/different workspace bypasses workspace policy (`store.rs`)**:
    - `upsert_session` keeps the original `cwd` whenever the new `cwd` starts with `old_cwd/`. A session started outside a workspace (or in an outer workspace) that `cd`s into a child workspace stays bound to the outer `cwd`.
 4. **HIGH — Path canonicalization fallback & APFS case/symlink gaps (`pipeline.rs`, `workspace_store.rs`, `daemon.rs`)**:

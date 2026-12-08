@@ -295,10 +295,12 @@ An admin request contains `id`, `change`, `status` (`pending`, `approved`, or `d
 
 In team mode, each workspace can define approval-level rules matched against an agent's permission request by tool kind (`execute`, `edit`, `read`, `delete`, `fetch`, `search`, `other`, `any`) and optional command prefix (e.g. `cargo test`, `git commit`):
 
-- **`auto_allow`**: the daemon answers the permission request itself (`allow_once`), records `"Allowed by workspace rule …"` in the timeline and audit log, and sends no push. For safety, `auto_allow` never applies when the command chains another command (`;`, `&&`, `||`, `|`, backticks, `$(`, or newlines) unless the rule explicitly enables `--allow-chaining`.
+- **`auto_allow`**: the daemon answers the permission request itself (`allow_once`), records `"Allowed by workspace rule …"` in the timeline and audit log, and sends no push.
 - **`member`**: any workspace member may approve on their own session.
 - **`approver`**: only the workspace's approvers or owners may approve; members see the card read-only (`"Waiting for an approver"`).
 - **`deny`**: the daemon denies the request automatically and records it in the timeline and audit log.
+
+Shell commands containing `&`, `|`, `;`, newlines, backticks, `$(…)`, process substitution, or redirections require an approver. An `auto_allow` or `member` rule can make an explicit exception with `--allow-chaining`.
 
 Most specific rule wins (longest command prefix; specific tool kind beats `any`); at equal specificity, `deny` beats `approver` beats `member` beats `auto_allow`. Manage rules from the Mac CLI with `styr rules workspace <ws> list|allow|member|approver|deny <prefix-or-kind>|remove <id>`, or from the app via **Settings → Rules → Approval rules** and **"Always allow in <workspace>…"** on approval cards (submitted as owner-approved admin requests).
 
