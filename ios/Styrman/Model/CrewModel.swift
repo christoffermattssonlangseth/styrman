@@ -47,15 +47,37 @@ struct CrewGraph: Equatable {
     let helpers: [CrewMember]
     let askedBy: CrewMember?
 
-    /// Helpers split evenly on either side of the centred lead avatar.
+    /// The most helpers the strip draws; the rest are a "+N" at the end, so a big
+    /// crew never makes the strip wider than a phone.
+    static let maxShownHelpers = 6
+
+    /// The helpers the strip draws, in their usual order: anyone waiting for you
+    /// first, then those working, then the rest; finished ones are left out first.
+    var shownHelpers: [CrewMember] {
+        let limit = askedBy == nil ? Self.maxShownHelpers : Self.maxShownHelpers - 1
+        guard helpers.count > limit else { return helpers }
+        let rank: (CrewMember) -> Int = { $0.isWaitingForUser ? 0 : $0.isWorking ? 1 : $0.isDone ? 3 : 2 }
+        let keep = Set(
+            helpers.enumerated()
+                .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+                .prefix(limit)
+                .map(\.offset)
+        )
+        return helpers.enumerated().filter { keep.contains($0.offset) }.map(\.element)
+    }
+
+    /// Helpers not drawn in the strip.
+    var hiddenHelperCount: Int { helpers.count - shownHelpers.count }
+
+    /// Shown helpers split evenly on either side of the centred lead avatar.
     var leftHelpers: [CrewMember] {
-        let mid = helpers.count / 2
-        return Array(helpers.prefix(mid))
+        let shown = shownHelpers
+        return Array(shown.prefix(shown.count / 2))
     }
 
     var rightHelpers: [CrewMember] {
-        let mid = helpers.count / 2
-        return Array(helpers.dropFirst(mid))
+        let shown = shownHelpers
+        return Array(shown.dropFirst(shown.count / 2))
     }
 
     /// True when the session belongs to a crew (has helpers or an `askedBy` peer).

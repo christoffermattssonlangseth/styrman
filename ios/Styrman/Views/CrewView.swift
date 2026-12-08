@@ -228,12 +228,23 @@ struct CrewStripView: View {
                     .frame(width: edgeWidth)
                     nodeButton(helper, subtitle: helper.shortLabel, phase: phase)
                 }
+
+                // More helpers than fit: a count, never a wider strip.
+                if graph.hiddenHelperCount > 0 {
+                    Text("+\(graph.hiddenHelperCount)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.leading, 6)
+                        .fixedSize()
+                        .accessibilityLabel("\(graph.hiddenHelperCount) more helpers")
+                }
             }
             .padding(.horizontal, Theme.Spacing.lg)
             .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 30 : 24)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .frame(maxWidth: .infinity, alignment: .center)
+        .clipped()
     }
 
     @ViewBuilder
