@@ -13,12 +13,14 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
         center.delegate = self
 
         let allow = UNNotificationAction(identifier: "ALLOW", title: "Allow once", options: [])
+        let allowAlways = UNNotificationAction(identifier: "ALLOW", title: "Allow always", options: [])
         let deny = UNNotificationAction(identifier: "DENY", title: "Deny", options: [.destructive])
         let adminApprove = UNNotificationAction(identifier: "ADMIN_APPROVE", title: "Approve", options: [])
         let adminDeny = UNNotificationAction(identifier: "ADMIN_DENY", title: "Deny", options: [.destructive])
 
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "PERMISSION_ACT", actions: [allow, deny], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "PERMISSION_ACT_ALWAYS", actions: [allowAlways, deny], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "PERMISSION", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "ADMIN_ACT", actions: [adminApprove, adminDeny], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "ADMIN", actions: [adminApprove, adminDeny], intentIdentifiers: [], options: []),

@@ -179,7 +179,7 @@ struct CrewStripView: View {
     }
 
     private func stripContent(phase: Double) -> some View {
-        let edgeWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 18 : 22
+        let edgeWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 16 : 18
 
         // A fixed row (not a scroller), so long names shorten and every agent stays in view.
         return Group {
@@ -230,40 +230,23 @@ struct CrewStripView: View {
                 }
             }
             .padding(.horizontal, Theme.Spacing.lg)
-            .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 44 : 34)
-            .frame(maxWidth: .infinity)
+            .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 30 : 24)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .frame(maxWidth: Theme.readingWidth + 2 * Theme.Spacing.md)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     @ViewBuilder
     private func nodeButton(_ member: CrewMember, subtitle: String, isLead: Bool = false, phase: Double) -> some View {
-        // One slim row: a small icon with its name beside it.
-        let content = HStack(spacing: 5) {
-            CrewNodeAvatar(
-                member: member,
-                size: isLead ? 20 : 18,
-                phase: phase,
-                reduceMotion: reduceMotion
-            )
-            // At the largest text sizes only the lead keeps its name; the others are icons
-            // (their names are in the accessibility label).
-            if isLead || !dynamicTypeSize.isAccessibilitySize {
-            Text(subtitle)
-                .font(.caption2.weight(member.isCurrent || isLead ? .semibold : .regular))
-                .foregroundStyle(
-                    member.isWaitingForUser ? Theme.attention
-                    : member.isDone ? Theme.textSecondary.opacity(0.65)
-                    : member.isCurrent ? Theme.textPrimary : Theme.textSecondary
-                )
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? 110 : (isLead ? 84 : 62), alignment: .leading)
-            }
-        }
-        .padding(.vertical, 3)
-        .layoutPriority(isLead || member.isWaitingForUser ? 1 : 0)
+        // Icons only: the name is in the accessibility label (and on the session it opens).
+        let content = CrewNodeAvatar(
+            member: member,
+            size: isLead ? 18 : 15,
+            phase: phase,
+            reduceMotion: reduceMotion
+        )
+        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
         .contentShape(Rectangle())
 
         if member.isCurrent {

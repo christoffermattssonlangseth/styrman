@@ -66,6 +66,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         // Allowing needs the phone unlocked (Face ID); denying doesn't.
         let allow = UNNotificationAction(identifier: "ALLOW", title: "Allow once",
                                          options: [.authenticationRequired], icon: .init(systemImageName: "checkmark"))
+        let allowAlways = UNNotificationAction(identifier: "ALLOW", title: "Allow always",
+                                               options: [.authenticationRequired], icon: .init(systemImageName: "checkmark"))
         let deny = UNNotificationAction(identifier: "DENY", title: "Deny",
                                         options: [.destructive], icon: .init(systemImageName: "xmark"))
         // A finished turn the Mac could look up gets Reply: what you type goes to the
@@ -83,6 +85,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             UNNotificationCategory(identifier: "TURN_REPLY", actions: [reply], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Finished", options: []),
             UNNotificationCategory(identifier: "PERMISSION_ACT", actions: [allow, deny], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Needs your approval", options: []),
+            UNNotificationCategory(identifier: "PERMISSION_ACT_ALWAYS", actions: [allowAlways, deny], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Needs your approval", options: []),
             UNNotificationCategory(identifier: "PERMISSION", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "ADMIN_ACT", actions: [adminApprove, adminDeny], intentIdentifiers: [],
