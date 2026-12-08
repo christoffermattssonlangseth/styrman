@@ -2678,13 +2678,20 @@ impl Daemon {
         let query = query.trim();
         anyhow::ensure!(!query.is_empty(), "workspace name or id is required");
         let path = std::path::Path::new(query);
+        // Trailing slashes, `..`, symlinks, case and deleted folders all resolve.
         let canonical = path
             .is_absolute()
-            .then(|| path.canonicalize().ok())
+            .then(|| pipeline::folder(path).ok())
             .flatten();
+        let same = |w: &std::path::Path| {
+            canonical.as_deref().is_some_and(|c| {
+                crate::store::workspace_store::path_within(c, w)
+                    && c.components().count() == w.components().count()
+            })
+        };
         if let Some(workspace) = workspaces
             .iter()
-            .find(|w| w.id == query || w.path == path || canonical.as_ref() == Some(&w.path))
+            .find(|w| w.id == query || w.path == path || same(&w.path))
         {
             return Ok(workspace.id.clone());
         }

@@ -183,7 +183,7 @@ impl Store {
         Ok(self
             .workspaces()?
             .into_iter()
-            .filter(|workspace| path.starts_with(&workspace.path))
+            .filter(|workspace| path_within(path, &workspace.path))
             .max_by_key(|workspace| workspace.path.components().count()))
     }
 
@@ -390,4 +390,41 @@ mod tests {
                 .is_none()
         );
     }
+}
+
+/// Whether `path` is `base` or inside it, ignoring case on case-insensitive volumes.
+pub(crate) fn path_within(path: &Path, base: &Path) -> bool {
+    if path.starts_with(base) {
+        return true;
+    }
+    if !case_insensitive(base) {
+        return false;
+    }
+    let lower = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let (path, base) = (lower(path), lower(base));
+    path.len() >= base.len() && path[..base.len()] == base[..]
+}
+
+/// Whether the volume holding `path` (or its nearest existing ancestor) ignores case.
+#[cfg(target_os = "macos")]
+pub(crate) fn case_insensitive(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const PC_CASE_SENSITIVE: libc::c_int = 11;
+    let Some(existing) = path.ancestors().find(|a| a.exists()) else {
+        return true;
+    };
+    let Ok(c_path) = std::ffi::CString::new(existing.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: c_path is a valid NUL-terminated string for the call.
+    unsafe { libc::pathconf(c_path.as_ptr(), PC_CASE_SENSITIVE) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn case_insensitive(_path: &Path) -> bool {
+    false
 }

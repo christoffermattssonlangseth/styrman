@@ -2288,3 +2288,78 @@ mod admin_claim_tests {
         assert_eq!(d.list_claims(&f.ada_dev).unwrap().claims.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod path_tests {
+    use super::tests::fixture;
+    use super::*;
+
+    #[test]
+    fn workspace_paths_survive_symlinks_case_slashes_and_deletion() {
+        let f = fixture();
+        let store = &f.d.lock().store;
+        let raw = f.dir.path(); // not canonical on macOS (/var → /private/var)
+        let found = |path: &std::path::Path| {
+            Daemon::folder_workspace(store, path)
+                .unwrap()
+                .map(|w| w.name)
+        };
+        // A deleted child folder, reached through a symlinked ancestor.
+        assert_eq!(
+            found(&raw.join("harbor/gone/deeper")).as_deref(),
+            Some("harbor")
+        );
+        assert_eq!(
+            found(&raw.join("harbor/gone/../also-gone")).as_deref(),
+            Some("harbor")
+        );
+        assert_eq!(found(&raw.join("harbor/../elsewhere/gone")), None);
+        if crate::store::workspace_store::case_insensitive(raw) {
+            assert_eq!(found(&raw.join("HARBOR/Gone")).as_deref(), Some("harbor"));
+            assert_eq!(
+                Daemon::resolve_workspace_id(store, &raw.join("Harbor").to_string_lossy()).is_ok(),
+                true
+            );
+        }
+        for query in [
+            format!("{}/", f.ws.display()),
+            format!("{}/harbor/", raw.display()),
+            format!("{}/harbor/sub/..", raw.display()),
+        ] {
+            assert!(
+                Daemon::resolve_workspace_id(store, &query).is_ok(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_workspace_folder_still_resolves() {
+        let f = fixture();
+        let old = f.dir.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        f.d.apply_admin_direct(AdminChange::AddWorkspace {
+            path: old.canonicalize().unwrap(),
+            name: Some("old".into()),
+        })
+        .unwrap();
+        std::fs::remove_dir(&old).unwrap();
+        let store = &f.d.lock().store;
+        for query in [
+            format!("{}/", old.display()),
+            format!("{}/x/..", old.display()),
+        ] {
+            assert!(
+                Daemon::resolve_workspace_id(store, &query).is_ok(),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            Daemon::folder_workspace(store, &old.join("src"))
+                .unwrap()
+                .map(|w| w.name)
+                .as_deref(),
+            Some("old")
+        );
+    }
+}

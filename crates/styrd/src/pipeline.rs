@@ -39,6 +39,13 @@ pub(super) fn folder(path: &Path) -> Result<PathBuf> {
             _ => {}
         }
     }
+    // Resolve symlinks in the part that still exists (`/tmp` → `/private/tmp`).
+    for ancestor in normalized.ancestors().skip(1) {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let rest = normalized.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            return Ok(canonical.join(rest));
+        }
+    }
     Ok(normalized)
 }
 

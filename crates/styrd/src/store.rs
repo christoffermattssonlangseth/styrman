@@ -1690,7 +1690,7 @@ impl Store {
 mod team_store;
 
 #[path = "workspace_store.rs"]
-mod workspace_store;
+pub(crate) mod workspace_store;
 
 #[path = "results_store.rs"]
 pub(crate) mod results_store;
