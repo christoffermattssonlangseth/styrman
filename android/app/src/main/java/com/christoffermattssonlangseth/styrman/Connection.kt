@@ -28,7 +28,7 @@ import javax.net.ssl.X509TrustManager
 
 /** The connection to styrd's phone API, and everything it knows (Compose state). */
 /** One paired Mac: its connection and what it says. [Machines] holds one per Mac. */
-class DaemonConnection(context: Context, initial: Credentials?) {
+class DaemonConnection(context: Context, initial: Credentials?, demo: Boolean = false) {
     sealed interface State {
         data object Unpaired : State
         data object Connecting : State
@@ -45,9 +45,16 @@ class DaemonConnection(context: Context, initial: Credentials?) {
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
+    /** The Demo Mac: offline sample content, no network or push. */
+    val isDemo = demo
+    private val demoMac = if (demo) DemoMac(
+        deliver = { text -> main.post { handle(ServerMsg.parse(text)) } },
+        later = { ms, f -> main.postDelayed(f, ms) },
+    ) else null
+
     var credentials: Credentials? by mutableStateOf(initial)
         private set
-    var state: State by mutableStateOf(if (credentials == null) State.Unpaired else State.Connecting)
+    var state: State by mutableStateOf(if (credentials == null && !demo) State.Unpaired else State.Connecting)
         private set
     val sessions = mutableStateListOf<SessionSummary>()
     var host by mutableStateOf(credentials?.host ?: "")
@@ -167,6 +174,7 @@ class DaemonConnection(context: Context, initial: Credentials?) {
 
     /** [lanIndex] < 0: the Tailscale URL; otherwise that local-network fallback URL. */
     private fun connect(lanIndex: Int = -1) {
+        demoMac?.let { if (wanted) it.start(); return }
         val c = credentials ?: run { state = State.Unpaired; return }
         if (!wanted) return
         val gen = ++generation
@@ -244,7 +252,12 @@ class DaemonConnection(context: Context, initial: Credentials?) {
         credentials = updated
     }
 
-    private fun send(o: JsonObject): Boolean = ws?.send(o.toString()) == true
+    private fun send(o: JsonObject): Boolean {
+        demoMac?.let { mac ->
+            return mac.send(o).also { if (!it) lastError = "That isn't available in the demo. Pair your Mac to try it." }
+        }
+        return ws?.send(o.toString()) == true
+    }
 
     // ---- messages ----
 
@@ -315,6 +328,7 @@ class DaemonConnection(context: Context, initial: Credentials?) {
     /** Statuses are tracked always (so a change seen on screen isn't notified later);
      *  notified only from the background, with the setting on. */
     private fun noticeStatus(s: SessionSummary) {
+        if (isDemo) return
         val alert = alerts.check(s) ?: return
         if (!appVisible && Notifier.enabled(app)) Notifier.post(app, alert, credentials?.deviceId)
     }
@@ -504,6 +518,7 @@ class DaemonConnection(context: Context, initial: Credentials?) {
     }
 
     private fun registerPushIfReady() {
+        if (isDemo) return
         val token = pushToken?.takeIf { it.isNotBlank() } ?: return
         if (state == State.Connected) {
             send(ClientMsg.registerPush(token, platform = "fcm", env = "production"))

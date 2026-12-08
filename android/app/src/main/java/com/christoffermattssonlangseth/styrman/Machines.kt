@@ -15,20 +15,25 @@ class Machines private constructor(context: Context) {
     private val store = CredentialStore(app)
 
     /** Paired Macs, in the order they were paired. */
-    val all = mutableStateListOf<DaemonConnection>()
-    /** The Mac new things go to by default (new sessions, usage): the last one chosen. */
-    var current: DaemonConnection? by mutableStateOf(null)
+    private val list = mutableStateListOf<DaemonConnection>()
+    /** The Demo Mac while "Try a demo" is on: it stands in for the paired Macs. */
+    var demo: DaemonConnection? by mutableStateOf(null)
         private set
+    /** The Macs shown: the paired ones, or the Demo Mac. */
+    val all: List<DaemonConnection> get() = demo?.let { listOf(it) } ?: list
+    private var chosen: DaemonConnection? by mutableStateOf(null)
+    /** The Mac new things go to by default (new sessions, usage): the last one chosen. */
+    val current: DaemonConnection? get() = demo ?: chosen
     /** Who wants the connections open: the visible app, the background service. */
     private val holders = HashSet<String>()
     private var pushToken: String? = null
 
     init {
-        store.loadAll().forEach { all += DaemonConnection(app, it) }
-        current = all.firstOrNull { it.credentials?.deviceId == store.currentId() } ?: all.firstOrNull()
+        store.loadAll().forEach { list += DaemonConnection(app, it) }
+        chosen = list.firstOrNull { it.credentials?.deviceId == store.currentId() } ?: list.firstOrNull()
     }
 
-    val paired get() = all.isNotEmpty()
+    val paired get() = list.isNotEmpty()
     /** More than one Mac: sessions say which they're on. */
     val several get() = all.size > 1
     /** The visible app holds the connections. */
@@ -56,11 +61,11 @@ class Machines private constructor(context: Context) {
         if (several) all.firstOrNull { it.session(session) != null }?.host?.takeIf { it.isNotEmpty() } else null
 
     fun byDevice(deviceId: String?): DaemonConnection? =
-        deviceId?.takeIf { it.isNotEmpty() }?.let { id -> all.firstOrNull { it.credentials?.deviceId == id } }
+        deviceId?.takeIf { it.isNotEmpty() }?.let { id -> list.firstOrNull { it.credentials?.deviceId == id } }
 
     fun select(c: DaemonConnection) {
-        if (c !in all) return
-        current = c
+        if (c !in list) return
+        chosen = c
         c.credentials?.deviceId?.let(store::setCurrent)
     }
 
@@ -79,31 +84,47 @@ class Machines private constructor(context: Context) {
     fun updatePushToken(token: String?) {
         if (token.isNullOrBlank()) return
         pushToken = token
-        all.forEach { it.updatePushToken(token) }
+        list.forEach { it.updatePushToken(token) }
     }
 
     /** Just paired: the first Mac or one more. A Mac paired again replaces its old pairing. */
     fun pair(c: Credentials) {
-        val existing = all.firstOrNull {
+        endDemo()
+        val existing = list.firstOrNull {
             val o = it.credentials ?: return@firstOrNull false
             (c.deviceId.isNotEmpty() && o.deviceId == c.deviceId) || o.wsUrl == c.wsUrl
         }
-        val conn = existing ?: DaemonConnection(app, null).also { all += it }
+        val conn = existing ?: DaemonConnection(app, null).also { list += it }
         conn.adopt(c)
         holders.forEach(conn::hold)
         pushToken?.let(conn::updatePushToken)
         select(conn)
     }
 
-    /** Forget a Mac. */
+    /** Forget a Mac (the Demo Mac: leave the demo). */
     fun forget(c: DaemonConnection) {
+        if (c.isDemo) return endDemo()
         holders.forEach(c::release)
         c.forget()
-        all.remove(c)
-        if (current === c) {
-            current = all.firstOrNull()
-            current?.credentials?.deviceId?.let(store::setCurrent)
+        list.remove(c)
+        if (chosen === c) {
+            chosen = list.firstOrNull()
+            chosen?.credentials?.deviceId?.let(store::setCurrent)
         }
+    }
+
+    /** "Try a demo": sample sessions on a Demo Mac, offline. The paired Macs rest meanwhile. */
+    fun startDemo() {
+        if (demo != null) return
+        list.forEach { c -> holders.forEach(c::release) }
+        demo = DaemonConnection(app, null, demo = true).also { d -> holders.forEach(d::hold) }
+    }
+
+    fun endDemo() {
+        val d = demo ?: return
+        holders.forEach(d::release)
+        demo = null
+        list.forEach { c -> holders.forEach(c::hold) }
     }
 
     companion object {

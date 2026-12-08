@@ -33,7 +33,7 @@ import kotlinx.coroutines.launch
  * or paste the `styrman://pair?…` link.
  */
 @Composable
-fun PairScreen(machines: Machines, incoming: PairingLink?, adding: Boolean, onDone: () -> Unit) {
+fun PairScreen(machines: Machines, incoming: PairingLink?, adding: Boolean, onDemo: () -> Unit, onDone: () -> Unit) {
     var text by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -79,6 +79,7 @@ fun PairScreen(machines: Machines, incoming: PairingLink?, adding: Boolean, onDo
                 enabled = !busy && text.isNotBlank(),
             ) { Text("Pair") }
             if (adding) TextButton(onClick = onDone) { Text("Cancel") }
+            else TextButton(onClick = onDemo) { Text("Try a demo") }
             if (busy) CircularProgressIndicator()
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Text(

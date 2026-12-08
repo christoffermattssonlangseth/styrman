@@ -5,6 +5,30 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,10 +79,17 @@ fun StyrmanApp(machines: Machines, speaker: Speaker, incomingLink: PairingLink?,
             }
         }
     }
+    val demo = machines.demo != null
+    // A pairing link or "Pair your Mac" ends the demo.
+    LaunchedEffect(incomingLink, adding) { if (incomingLink != null || adding) machines.endDemo() }
+    Column(Modifier.fillMaxSize()) {
+    if (demo) DemoBanner(onPair = { stack = ""; if (paired) adding = true else machines.endDemo() })
+    Box(Modifier.weight(1f).let { if (demo) it.consumeWindowInsets(WindowInsets.statusBars) else it }) {
     when {
-        !paired || incomingLink != null || adding -> {
+        (!paired && !demo) || incomingLink != null || adding -> {
             if (adding) BackHandler { adding = false }
-            PairScreen(machines, incomingLink, adding = paired, onDone = { consumeLink(); adding = false })
+            PairScreen(machines, incomingLink, adding = paired, onDemo = { machines.startDemo() },
+                onDone = { consumeLink(); adding = false })
         }
         usage -> {
             BackHandler { usage = false }
@@ -79,7 +110,29 @@ fun StyrmanApp(machines: Machines, speaker: Speaker, incomingLink: PairingLink?,
             onUsage = { usage = true },
             onSettings = { settings = true },
             onNewSession = { newSession = true },
+            onDemo = { stack = ""; machines.startDemo() },
         )
     }
+    }
+    }
     if (newSession) NewSessionSheet(machines, onDismiss = { newSession = false })
+}
+
+/** On top while the demo is on: what this is, and the way out. */
+@Composable
+private fun DemoBanner(onPair: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
+        Row(
+            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.PlayCircle, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Demo", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.width(8.dp))
+            Text("Demo Mac", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onPair) { Text("Pair your Mac", fontWeight = FontWeight.SemiBold) }
+        }
+    }
 }

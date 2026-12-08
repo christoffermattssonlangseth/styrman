@@ -31,6 +31,14 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,7 +56,10 @@ fun SessionListScreen(
     onUsage: () -> Unit,
     onSettings: () -> Unit,
     onNewSession: () -> Unit,
+    onDemo: () -> Unit,
 ) {
+    var menu by remember { mutableStateOf(false) }
+    val demo = machines.demo != null
     val sessions = machines.sessions
     // Busy agents first, then the ones waiting for you.
     val groups = listOf(
@@ -63,9 +74,19 @@ fun SessionListScreen(
             TopAppBar(
                 title = { Text("Styrman") },
                 actions = {
-                    IconButton(onClick = onNewSession, enabled = connected) { Icon(Icons.Filled.Add, "New session") }
-                    IconButton(onClick = onUsage) { Icon(Icons.Filled.BarChart, "Usage") }
+                    IconButton(onClick = onNewSession, enabled = connected && !demo) { Icon(Icons.Filled.Add, "New session") }
+                    IconButton(onClick = onUsage, enabled = !demo) { Icon(Icons.Filled.BarChart, "Usage") }
                     IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Settings") }
+                    if (!demo) Box {
+                        IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Try a demo") },
+                                leadingIcon = { Icon(Icons.Filled.PlayCircle, null) },
+                                onClick = { menu = false; onDemo() },
+                            )
+                        }
+                    }
                 },
             )
         },

@@ -75,11 +75,12 @@ fun SettingsScreen(machines: Machines, speaker: Speaker, onAddMachine: () -> Uni
                     DaemonConnection.State.Unauthorized -> "Not authorized"
                     DaemonConnection.State.Unpaired -> "Not paired"
                 })
-                TextButton(onClick = { confirmForget = connection }) {
+                if (connection.isDemo) TextButton(onClick = { machines.endDemo(); onClose() }) { Text("Leave the demo") }
+                else TextButton(onClick = { confirmForget = connection }) {
                     Text(if (machines.several) "Forget ${connection.host}" else "Forget this Mac", color = MaterialTheme.colorScheme.error)
                 }
             }
-            TextButton(onClick = onAddMachine) { Text("Add a machine…") }
+            if (machines.demo == null) TextButton(onClick = onAddMachine) { Text("Add a machine…") }
             Text("To revoke this phone from the Mac side, run `styr devices revoke`.", style = MaterialTheme.typography.bodySmall)
             HorizontalDivider()
 
