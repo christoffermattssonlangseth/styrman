@@ -33,6 +33,10 @@ struct FamilyHost: View {
             }
             .clipped()
         }
+        // The clip keeps the glide inside the view, but it also cuts the
+        // conversation's background off at the safe area: with the keyboard down,
+        // the strip by the home indicator showed black. The page colour goes there.
+        .background(Theme.canvas.ignoresSafeArea())
         .environment(\.openInFamily) { go(to: $0, from: id, fromList: false) }
         // On the Mac a click in the sidebar changes `start`: glide when it's a
         // neighbour, just show it otherwise.
