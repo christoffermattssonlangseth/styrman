@@ -58,7 +58,7 @@ struct BudgetWindow: Decodable, Sendable {
     }
 }
 
-struct BudgetOut: Decodable, Sendable, Hashable {
+struct BudgetOut: Codable, Sendable, Hashable {
     let untilMs: Int64?
     let seenAtMs: Int64
     let message: String
@@ -150,5 +150,24 @@ struct BudgetCard: View {
             s = reset > now ? "resets in \(UsageText.compact(reset.timeIntervalSince(now))) · " : "reset since · "
         }
         return s + "\(BudgetText.source(w.source)), \(BudgetText.age(w.observedAtMs, now: now))"
+    }
+}
+
+// MARK: - Session banner
+
+/// Above a session whose agent hit its usage limit: until when, what it said.
+struct OutOfBudgetBanner: View {
+    let summary: SessionSummary
+    let out: BudgetOut
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Out of budget \(BudgetText.until(out))", systemImage: "exclamationmark.octagon.fill")
+                .font(.subheadline.weight(.semibold))
+            Text(out.message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Theme.Spacing.lg).padding(.vertical, 10)
+        .background(.thinMaterial)
     }
 }

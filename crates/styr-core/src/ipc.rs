@@ -727,6 +727,9 @@ pub struct SessionSummary {
     /// Its running terminal wrapper predates the current wrapper level.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub behind: bool,
+    /// The agent said it hit its usage limit: until when, and what it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_budget: Option<crate::budget::BudgetOut>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

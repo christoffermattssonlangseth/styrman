@@ -243,7 +243,8 @@ pub struct LimitHit {
     pub until_ms: Option<i64>,
 }
 
-const LIMIT_PHRASES: [&str; 9] = [
+const LIMIT_PHRASES: [&str; 10] = [
+    "quota reached",
     "usage limit reached",
     "hit your usage limit",
     "hit your limit",
@@ -254,6 +255,27 @@ const LIMIT_PHRASES: [&str; 9] = [
     "quota will reset",
     "resource_exhausted",
 ];
+
+/// The text in an event that could be an agent saying it ran out: errors, notices,
+/// its final replies, a failed turn's last message.
+pub fn limit_text(kind: &crate::event::EventKind) -> Option<&str> {
+    use crate::event::{EventKind, TextMode, TurnEndReason};
+    match kind {
+        EventKind::Error { message, .. } => Some(message),
+        EventKind::Notice { text, .. } => Some(text),
+        EventKind::AssistantMessage {
+            text,
+            mode: TextMode::Final,
+            ..
+        } => Some(text),
+        EventKind::TurnEnded {
+            reason: TurnEndReason::Failed,
+            last_message: Some(m),
+            ..
+        } => Some(m),
+        _ => None,
+    }
+}
 
 /// Whether `text` is an agent saying it ran out, and until when. `now_ms` and
 /// `offset_secs` (local time minus UTC) place clock times like "resets 3pm".

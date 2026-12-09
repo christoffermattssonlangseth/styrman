@@ -582,7 +582,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
         None => true,
         Some(
             "PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN" | "AGENT_UPDATE" | "DECK"
-            | "HANDOFF",
+            | "HANDOFF" | "BUDGET",
         ) => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
@@ -714,6 +714,30 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => return,
         };
+        // A session that just ran out of budget: one push, with who could go on.
+        if daemon.take_budget_push(&ev.session) && daemon.pusher().is_some() {
+            let d = daemon.clone();
+            let session = ev.session.clone();
+            tokio::spawn(async move {
+                let b = d.clone();
+                if let Ok(Some(n)) =
+                    tokio::task::spawn_blocking(move || b.budget_notification(&session)).await
+                {
+                    d.push_to_devices(&n, false).await;
+                }
+            });
+        }
+        // Its failed turn is that same news.
+        if matches!(
+            ev.kind,
+            EventKind::TurnEnded {
+                reason: TurnEndReason::Failed,
+                ..
+            }
+        ) && daemon.session_out(&ev.session).is_some()
+        {
+            continue;
+        }
         if matches!(ev.kind, EventKind::TurnStarted { .. }) {
             turn_started.insert(ev.session.clone(), Instant::now());
             continue;

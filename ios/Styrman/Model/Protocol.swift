@@ -95,6 +95,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var worker: Bool = false
     /// When the agent last answered or asked something (newer daemons).
     var spokeMs: Int64? = nil
+    /// The agent said it hit its usage limit (newer daemons).
+    var outOfBudget: BudgetOut? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -105,6 +107,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case askedBy = "asked_by"
         case name, worker
         case spokeMs = "spoke_ms"
+        case outOfBudget = "out_of_budget"
     }
 
     init(from decoder: Decoder) throws {
@@ -133,6 +136,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         worker = (try? c.decodeIfPresent(Bool.self, forKey: .worker)) ?? false
         spokeMs = (try? c.decodeIfPresent(Int64.self, forKey: .spokeMs)) ?? nil
+        outOfBudget = (try? c.decodeIfPresent(BudgetOut.self, forKey: .outOfBudget)) ?? nil
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).

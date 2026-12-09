@@ -58,6 +58,11 @@ impl Seen {
         fresh
     }
 
+    /// The agent worked again: the session's mark goes. True when there was one.
+    pub fn clear_session(&mut self, session: &str) -> bool {
+        self.sessions.remove(session).is_some()
+    }
+
     /// The session's mark, while it lasts.
     pub fn session_out(&self, session: &str, now: i64) -> Option<&BudgetOut> {
         self.sessions.get(session).filter(|o| o.active(now))
@@ -341,12 +346,166 @@ pub fn read(seen: &Seen, now: i64) -> Budget {
     )
 }
 
+/// In memory: the marks (loaded once) and sessions whose push is still due.
+#[derive(Default)]
+pub struct BudgetMem {
+    seen: Option<Seen>,
+    unpushed: std::collections::HashSet<styr_core::ids::SessionId>,
+}
+
+/// "15:00" today, else "Sat 09:00" (local time).
+pub fn clock(ms: i64, now: i64) -> String {
+    let t = (ms / 1000) as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    let mut out = [0u8; 32];
+    let fmt = if (ms - now).abs() < 20 * 3_600_000 {
+        c"%H:%M"
+    } else {
+        c"%a %H:%M"
+    };
+    // SAFETY: localtime_r fills tm on success; strftime writes into out.
+    let len = unsafe {
+        if libc::localtime_r(&t, tm.as_mut_ptr()).is_null() {
+            return "?".into();
+        }
+        libc::strftime(
+            out.as_mut_ptr().cast(),
+            out.len(),
+            fmt.as_ptr(),
+            tm.as_ptr(),
+        )
+    };
+    String::from_utf8_lossy(&out[..len]).into_owned()
+}
+
 impl crate::daemon::Daemon {
+    fn budget_mem(&self) -> std::sync::MutexGuard<'_, BudgetMem> {
+        let mut g = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        if g.seen.is_none() {
+            g.seen = Some(
+                self.data_dir_path()
+                    .map(|d| Seen::load(&d))
+                    .unwrap_or_default(),
+            );
+        }
+        g
+    }
+
     /// Limit messages seen in sessions (budget.json in the data folder).
     pub(crate) fn budget_seen(&self) -> Seen {
-        self.data_dir_path()
-            .map(|d| Seen::load(&d))
-            .unwrap_or_default()
+        let g = self.budget_mem();
+        let s = g.seen.as_ref().expect("loaded");
+        Seen {
+            agents: s.agents.clone(),
+            sessions: s.sessions.clone(),
+        }
+    }
+
+    /// The session is out of budget now: until when, from what message.
+    pub fn session_out(&self, session: &styr_core::ids::SessionId) -> Option<BudgetOut> {
+        let now = styr_core::event::now_ms();
+        self.budget_mem()
+            .seen
+            .as_ref()
+            .and_then(|s| s.session_out(session.as_str(), now).cloned())
+    }
+
+    /// An event of a shared session: if it is the agent saying it hit its limit,
+    /// mark the session (once per stretch, a push due); if it is a reply, the agent
+    /// works again and the mark goes. True when the mark changed.
+    pub(crate) fn budget_event(
+        &self,
+        session: &styr_core::ids::SessionId,
+        agent: styr_core::ids::AgentKind,
+        kind: &styr_core::event::EventKind,
+        at: i64,
+    ) -> bool {
+        let Some(text) = styr_core::budget::limit_text(kind) else {
+            return false;
+        };
+        let hit = limit_hit(text, at, local_offset(at));
+        let mut g = self.budget_mem();
+        let mem = &mut *g;
+        let seen = mem.seen.as_mut().expect("loaded");
+        let changed = match hit {
+            Some(hit) => {
+                let fresh = seen.mark(
+                    session.as_str(),
+                    agent_name(agent),
+                    BudgetOut {
+                        until_ms: hit.until_ms,
+                        seen_at_ms: at,
+                        message: one_line(text),
+                        source: "session".into(),
+                    },
+                );
+                if fresh {
+                    mem.unpushed.insert(session.clone());
+                }
+                fresh
+            }
+            None if matches!(kind, styr_core::event::EventKind::AssistantMessage { .. }) => {
+                seen.clear_session(session.as_str())
+            }
+            None => false,
+        };
+        if changed
+            && let Some(dir) = self.data_dir_path()
+            && let Err(error) = seen.save(&dir)
+        {
+            tracing::warn!(%error, "couldn't save budget.json");
+        }
+        changed
+    }
+
+    /// Whether the session just ran out and its push is due; true once.
+    pub(crate) fn take_budget_push(&self, session: &styr_core::ids::SessionId) -> bool {
+        self.budget_mem().unpushed.remove(session)
+    }
+
+    /// The push for a session that ran out: "Out of budget until 15:00. Continue
+    /// with Codex?" (reads the budget: blocking).
+    pub(crate) fn budget_notification(
+        &self,
+        session: &styr_core::ids::SessionId,
+    ) -> Option<crate::push::Notification> {
+        let out = self.session_out(session)?;
+        let s = self.summary(session).ok().flatten()?;
+        let now = styr_core::event::now_ms();
+        let me = agent_name(s.agent);
+        let repo = s
+            .cwd
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "session".into());
+        let until = match out.until_ms {
+            Some(t) => format!("Out of budget until {}.", clock(t, now)),
+            None => "Out of budget (it didn't say until when).".into(),
+        };
+        let others = self.handoff_candidates(Some(me));
+        let others: Vec<&str> = others.iter().map(String::as_str).collect();
+        let next = styr_core::budget::pick(&self.budget(), &others, now)
+            .map(|(a, _)| format!(" Continue with {}?", display_name(&a)))
+            .unwrap_or_default();
+        Some(crate::push::Notification {
+            title: format!("{} · {repo}", display_name(me)),
+            body: format!("{until}{next}"),
+            session: Some(session.clone()),
+            category: Some("BUDGET"),
+            collapse_id: Some(format!("budget-{session}")),
+            request: None,
+        })
+    }
+
+    /// Agents a handoff can go to: installed and verified, other than `except`.
+    pub fn handoff_candidates(&self, except: Option<&str>) -> Vec<String> {
+        self.agent_versions()
+            .into_iter()
+            .filter(|v| v.verified && v.agent != styr_core::ids::AgentKind::Pty)
+            .map(|v| agent_name(v.agent).to_owned())
+            .filter(|a| Some(a.as_str()) != except)
+            .collect()
     }
 
     /// Each agent's budget now, with whether it's installed and verified.
@@ -361,6 +520,15 @@ impl crate::daemon::Daemon {
             }
         }
         b
+    }
+}
+
+/// "Claude", "Codex", "agy".
+pub fn display_name(agent: &str) -> &str {
+    match agent {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        other => other,
     }
 }
 
@@ -467,5 +635,56 @@ mod tests {
                 .session_out("S1", now + 7_200_000)
                 .is_none()
         );
+    }
+
+    /// A shared session's agent hits its limit: the session is marked out until
+    /// the time it gave, the push is due once, and a reply after clears it.
+    #[test]
+    fn a_limit_message_marks_the_session_once() {
+        use crate::daemon::Daemon;
+        use crate::store::Store;
+        use styr_core::event::{EventKind, EventSource, TextMode};
+        use styr_core::ids::MessageId;
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Codex, "n1");
+        let update = SessionUpdate::for_native(native.clone());
+        d.ingest(&update, EventSource::Daemon, vec![]).unwrap();
+        let id = d.set_sharing(&native, true).unwrap();
+        let say = |text: &str| {
+            d.ingest(
+                &update,
+                EventSource::Hook,
+                vec![EventKind::Error {
+                    message: text.into(),
+                    fatal: false,
+                }],
+            )
+            .unwrap();
+        };
+        say("You've hit your usage limit. Try again in 2 hours.");
+        let out = d.summary(&id).unwrap().unwrap().out_of_budget.unwrap();
+        assert!(out.until_ms.unwrap() > styr_core::event::now_ms() + 7_000_000);
+        assert_eq!(out.source, "session");
+        assert!(d.take_budget_push(&id));
+        assert!(!d.take_budget_push(&id), "once");
+        say("You've hit your usage limit. Try again in 2 hours.");
+        assert!(!d.take_budget_push(&id), "still the same stretch");
+        assert_eq!(
+            d.budget().agents[1].room(styr_core::event::now_ms()),
+            Some(0.0)
+        );
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::AssistantMessage {
+                message: MessageId("m".into()),
+                text: "Done.".into(),
+                mode: TextMode::Final,
+            }],
+        )
+        .unwrap();
+        assert!(d.summary(&id).unwrap().unwrap().out_of_budget.is_none());
     }
 }
