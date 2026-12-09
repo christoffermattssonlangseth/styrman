@@ -154,11 +154,13 @@ final class BoatGameModel {
     var miles: Double { travelled / 900 }
     var boatY: Double { size.height * 0.78 }
     /// Points a second the water moves: picks up over a minute or so.
-    /// How far into the run's difficulty: 0 at the start, rising quickly at
-    /// first then slowly (half way after about a minute and three quarters,
-    /// 0.9 after six minutes), never quite 1.
-    var difficulty: Double { 1 - exp(-elapsed / 150) }
-    var speed: Double { 150 + 160 * difficulty }
+    /// How far into the run's difficulty: 0 at the start and creeping up
+    /// (a fifth after a minute, half after three and a half, 0.8 after eight),
+    /// never quite 1.
+    var difficulty: Double { 1 - exp(-elapsed / 300) }
+    /// A little faster over time: 150 at the start, about 170 after a minute,
+    /// 215 after five, never more than 280.
+    var speed: Double { 150 + 130 * difficulty }
     /// The clear way through the last row, which the next row's gap is always within reach of.
     @ObservationIgnored private(set) var gapX: Double = 195
 
