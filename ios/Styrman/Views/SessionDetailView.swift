@@ -289,7 +289,7 @@ struct SessionDetailView: View {
                 if !timeline.loaded {
                     // First load: a calm placeholder, not a black screen and a jumping list.
                     VStack(spacing: 10) {
-                        ProgressView()
+                        SailingBoat(width: 90)
                         Text(connection.state == .connected ? "Loading conversation…" : "Waiting for your Mac…")
                             .font(.footnote).foregroundStyle(.secondary)
                     }

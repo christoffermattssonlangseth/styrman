@@ -1025,7 +1025,7 @@ private struct CatalystSessionDetail: View {
                     .environment(\.openInFamily) { navigation.path = HelperNavigation.go(to: $0, in: navigation.path) }
             } else {
                 ContentUnavailableView {
-                    Label { Text("No session open") } icon: { WheelMark(size: 48) }
+                    Label { Text("No session open") } icon: { SailingBoat(width: 130) }
                 } description: {
                     Text("Choose one on the left.")
                 }

@@ -423,11 +423,12 @@ struct InboxView: View {
     }
 
     private var emptyState: some View {
-        ContentUnavailableView(
-            "Nothing needs you",
-            systemImage: "checkmark.circle",
-            description: Text("Open approvals, questions, and answers waiting for a reply appear here.")
-        )
+        // Calm seas: a boat riding the swell.
+        ContentUnavailableView {
+            Label { Text("Nothing needs you") } icon: { SailingBoat(width: 110) }
+        } description: {
+            Text("Open approvals, questions, and answers waiting for a reply appear here.")
+        }
     }
 }
 
