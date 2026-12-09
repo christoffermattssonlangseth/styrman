@@ -255,7 +255,7 @@ struct CrewStripView: View {
         // agent's colour. The others are icons, a little faded (one waiting for
         // you keeps its full amber).
         let color = Theme.color(for: member.session.agent)
-        let content = HStack(spacing: 5) {
+        let content = HStack(spacing: 4) {
             CrewNodeAvatar(
                 member: member,
                 size: isLead ? 18 : 15,
@@ -263,20 +263,21 @@ struct CrewStripView: View {
                 reduceMotion: reduceMotion
             )
             if member.isCurrent {
-                Text(subtitle)
-                    .font(.caption.weight(.semibold))
+                // Short, so the pill hugs it: a long session name is cut.
+                Text(subtitle.count > 16 ? subtitle.prefix(15) + "…" : subtitle)
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-                    .truncationMode(.middle)
-                    .layoutPriority(1)
+                    .fixedSize()
             }
         }
-        .padding(.vertical, member.isCurrent ? 3 : 2)
-        .padding(.horizontal, member.isCurrent ? 8 : 4)
+        .padding(.vertical, member.isCurrent ? 1 : 2)
+        .padding(.leading, member.isCurrent ? 3 : 4)
+        .padding(.trailing, member.isCurrent ? 7 : 4)
         .background {
             if member.isCurrent {
-                Capsule().fill(color.opacity(0.16))
-                    .overlay(Capsule().strokeBorder(color.opacity(0.55), lineWidth: 1))
+                Capsule().fill(color.opacity(0.12))
+                    .overlay(Capsule().strokeBorder(color.opacity(0.4), lineWidth: 0.75))
                     .matchedGeometryEffect(id: "here", in: here)
             }
         }
