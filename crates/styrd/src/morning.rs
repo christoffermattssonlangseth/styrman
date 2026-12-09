@@ -466,6 +466,7 @@ mod tests {
             effort: None,
             outdated: false,
             behind: false,
+            out_of_budget: None,
         }
     }
 

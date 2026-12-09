@@ -164,6 +164,18 @@ impl Daemon {
         session: &SessionId,
         path: &str,
     ) -> Result<(Vec<u8>, &'static str, String)> {
+        self.mentioned_file_for(session, path, None)
+    }
+
+    /// As `mentioned_file`; with `browser` (the asking person, as the file browser
+    /// knows them), a full or `~/` path outside the sessions' folders is opened
+    /// when the file browser would open it (home or workspaces, never secrets).
+    pub fn mentioned_file_for(
+        &self,
+        session: &SessionId,
+        path: &str,
+        browser: Option<Option<&crate::policy::Person>>,
+    ) -> Result<(Vec<u8>, &'static str, String)> {
         let s = self
             .summary(session)?
             .filter(|s| s.shared)
@@ -179,10 +191,19 @@ impl Daemon {
                 roots.push(c);
             }
         }
-        let found = roots
+        let in_roots = roots
             .iter()
             .filter_map(|r| r.canonicalize().ok())
-            .find_map(|root| find_in(&root, path))
+            .find_map(|root| find_in(&root, path));
+        let found = in_roots
+            .or_else(|| {
+                let person = browser?;
+                if !(path.starts_with('/') || path.starts_with("~/")) {
+                    return None;
+                }
+                let scope = self.file_scope(person).ok()?;
+                crate::files::resolve(&scope, path).ok()
+            })
             .with_context(|| {
                 let here = own
                     .file_name()

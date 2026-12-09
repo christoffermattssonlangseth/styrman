@@ -166,6 +166,9 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(FileMention.paths(in: "and `VILMAS_SKRIVBOK.pdf` (92 pages) is rebuilt") == ["VILMAS_SKRIVBOK.pdf"])
         #expect(FileMention.paths(in: "Saved figs/umap.PNG and ./out/a.jpeg, see ~/x/b.svg.") == ["figs/umap.PNG", "./out/a.jpeg", "~/x/b.svg"])
         #expect(FileMention.paths(in: "https://example.com/paper.pdf and main.rs and a.pdfx").isEmpty)
+        // A backticked path with spaces is one file, not its last word.
+        #expect(FileMention.paths(in: "It's in `~/Downloads/An AI-native HAGA.pdf`, and see out/a.png") == ["~/Downloads/An AI-native HAGA.pdf", "out/a.png"])
+        #expect(FileMention.paths(in: "`AI-native HAGA proposal.pdf` and `report.pdf`") == ["AI-native HAGA proposal.pdf", "report.pdf"])
         let a = ReplyText.inline("Open `BOOK.pdf` or [the site](https://x.org/a.pdf)")
         let links = a.runs.compactMap(\.link)
         #expect(links.count == 2)

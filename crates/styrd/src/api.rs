@@ -1075,11 +1075,15 @@ async fn mentioned_file(
     axum::extract::Query(q): axum::extract::Query<MentionedQuery>,
 ) -> Response {
     let session = SessionId::from(session.as_str());
-    if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
-        return r;
-    }
+    let person = match authed(&st, &headers, Need::Read, Some(&session)) {
+        Ok((_, person)) => person,
+        Err(r) => return r,
+    };
     let daemon = st.daemon.clone();
-    let found = tokio::task::spawn_blocking(move || daemon.mentioned_file(&session, &q.path)).await;
+    let found = tokio::task::spawn_blocking(move || {
+        daemon.mentioned_file_for(&session, &q.path, Some(person.as_ref()))
+    })
+    .await;
     match found {
         Ok(Ok((bytes, mime, name))) => (
             [

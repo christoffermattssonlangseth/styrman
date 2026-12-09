@@ -266,7 +266,23 @@ enum FileMention {
 
     /// The paths `text` names, in order.
     static func paths(in text: String) -> [String] {
-        text.matches(of: pattern).map { String($0.output.1) }
+        // A `code span` that is a path is taken whole, spaces and all
+        // (`~/Downloads/An AI-native HAGA.pdf`, not "HAGA.pdf").
+        let spans = text.matches(of: codeSpan)
+        let inSpan = { (i: String.Index) in spans.contains { $0.range.contains(i) } }
+        var found: [(String.Index, String)] = spans.map { ($0.range.lowerBound, String($0.output.1)) }
+        for m in text.matches(of: pattern) where !inSpan(m.output.1.startIndex) {
+            found.append((m.output.1.startIndex, String(m.output.1)))
+        }
+        return found.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    /// A path in backticks that holds a space: one file, not its last word.
+    private nonisolated(unsafe) static let codeSpan = #/`((?:~/|\.{0,2}/)?[^`\n]* [^`\n]*\.(?i:pdf|png|jpe?g|gif|webp|heic|svg|tiff?|txt|log|md|markdown|csv|tsv|json|html?|rtf|docx?|xlsx?|pptx?|key|pages|numbers|epub|mp4|mov|mp3|m4a|wav))`/#
+
+    /// Whether `text` (a whole inline-code run) is a path with spaces.
+    static func spacedPath(_ text: String) -> Bool {
+        text.contains(" ") && ("`" + text + "`").wholeMatch(of: codeSpan) != nil
     }
 
     /// `a` with each file it names made a link (leaving links it already has).
@@ -274,13 +290,23 @@ enum FileMention {
         var out = a
         let plain = String(a.characters)
         guard plain.contains(".") else { return out }
+        // Inline code that is a path with spaces: link it whole.
+        var whole: [Range<AttributedString.Index>] = []
+        for run in a.runs where run.inlinePresentationIntent?.contains(.code) == true && run.link == nil {
+            let text = String(a[run.range].characters)
+            if spacedPath(text), let url = url(path: text) {
+                out[run.range].link = url
+                whole.append(run.range)
+            }
+        }
         for m in plain.matches(of: pattern) {
             let r = m.output.1.startIndex..<m.output.1.endIndex
             let start = plain.distance(from: plain.startIndex, to: r.lowerBound)
             let length = plain.distance(from: r.lowerBound, to: r.upperBound)
             let lo = out.characters.index(out.startIndex, offsetBy: start)
             let hi = out.characters.index(lo, offsetBy: length)
-            guard out[lo..<hi].runs.allSatisfy({ $0.link == nil }),
+            guard !whole.contains(where: { $0.contains(lo) }),
+                  out[lo..<hi].runs.allSatisfy({ $0.link == nil }),
                   let url = url(path: String(plain[r])) else { continue }
             out[lo..<hi].link = url
         }
