@@ -789,7 +789,6 @@ impl Daemon {
                 }
             }
             let _ = std::fs::remove_dir_all(scratch.parent().unwrap_or(&scratch));
-            let _ = git(folder, &["worktree", "prune"]);
         }
         check.problems = problems;
         check.notes = notes;
@@ -958,6 +957,7 @@ impl Daemon {
 
     /// Pick up started nights after a restart.
     pub fn resume_nights(self: &Arc<Self>) {
+        self.sweep_builds(explore::BUILDS_KEPT);
         let nights = match self.lock().store.unfinished_nights() {
             Ok(n) => n,
             Err(e) => {
@@ -1042,7 +1042,6 @@ impl Daemon {
                 let _ = std::fs::remove_dir_all(&dir);
             }
             std::fs::create_dir_all(dir.parent().context("no folder")?)?;
-            let _ = git(folder, &["worktree", "prune"]);
             git(
                 folder,
                 &[
@@ -1072,7 +1071,6 @@ impl Daemon {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
-        let _ = git(folder, &["worktree", "prune"]);
         Ok(())
     }
 

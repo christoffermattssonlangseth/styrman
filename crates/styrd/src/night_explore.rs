@@ -555,11 +555,59 @@ pub(crate) fn verify_night_tree(repo: &Path, tree: &Path) -> Result<()> {
     Ok(())
 }
 
-/// One change to repositories' alternates (and one import) at a time in styrd.
+/// One import of a store at a time (imports of different stores side by side:
+/// objects they share are added without replacing, see `import_store`).
+struct Importing(PathBuf);
+
+static IMPORTING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Importing {
+    fn of(store: &Path) -> Self {
+        loop {
+            {
+                let mut v = IMPORTING.lock().unwrap_or_else(|p| p.into_inner());
+                if !v.iter().any(|s| s == store) {
+                    v.push(store.to_owned());
+                    return Importing(store.to_owned());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Importing {
+    fn drop(&mut self) {
+        IMPORTING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|s| s != &self.0);
+    }
+}
+
+/// One change to repositories' alternates files at a time in styrd.
 static ALTERNATES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn alternates_lock() -> std::sync::MutexGuard<'static, ()> {
     ALTERNATES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The repository's entry (`<common>/worktrees/<id>`) for the worktree at
+/// `tree`: the one whose `gitdir` file names `tree/.git`.
+pub(crate) fn worktree_entry(common: &Path, tree: &Path) -> Option<PathBuf> {
+    let want = tree.join(".git");
+    let want_c = want.canonicalize().ok();
+    std::fs::read_dir(common.join("worktrees"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|e| {
+            let Ok(text) = std::fs::read_to_string(e.join("gitdir")) else {
+                return false;
+            };
+            let p = Path::new(text.trim());
+            p == want || (want_c.is_some() && p.canonicalize().ok() == want_c)
+        })
 }
 
 fn alternates_file(common: &Path) -> PathBuf {
@@ -569,6 +617,10 @@ fn alternates_file(common: &Path) -> PathBuf {
 /// List `store` in the repository's alternates (other lines kept as they are).
 pub(crate) fn add_alternate(common: &Path, store: &Path) -> Result<()> {
     let _one = alternates_lock();
+    add_alternate_locked(common, store)
+}
+
+fn add_alternate_locked(common: &Path, store: &Path) -> Result<()> {
     let f = alternates_file(common);
     let text = std::fs::read_to_string(&f).unwrap_or_default();
     let line = store.to_string_lossy();
@@ -625,13 +677,56 @@ fn hex(s: &str, n: usize) -> bool {
 /// one and checks its format, and only objects the repository doesn't have yet
 /// are added (never replacing one). Then the store leaves the alternates and is
 /// deleted. Err: nothing added, the store and alternates as they were.
-pub(crate) fn import_store(common: &Path, store: &Path, staging_in: &Path) -> Result<usize> {
+/// Build folders older than this go, whatever their night.
+pub(crate) const BUILDS_KEPT: Duration = Duration::from_secs(3 * 24 * 3600);
+
+/// How long an ended attempt's agent gets to be gone before its objects are
+/// imported (an import while it still writes keeps the store for later).
+const AGENT_GONE: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+thread_local! {
+    /// Run once in `import_store` after its copy (a late commit, in tests).
+    pub(crate) static AFTER_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What became of an attempt's store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Imported {
+    /// Its objects are the repository's own; the store is gone.
+    Done(usize),
+    /// A commit came in while it was imported: the store stays (and stays in
+    /// the alternates) for the next import.
+    Kept,
+}
+
+/// Whether `refs/heads/<branch>` (if there is one) is readable in `repo`.
+fn branch_readable(repo: &Path, branch: &str) -> bool {
+    let r = format!("refs/heads/{branch}");
+    git(repo, &["rev-parse", "--verify", "--quiet", &r]).is_err()
+        || git(repo, &["rev-list", "--objects", "--quiet", &r]).is_ok()
+}
+
+pub(crate) fn import_store(
+    common: &Path,
+    store: &Path,
+    staging_in: &Path,
+    repo: &Path,
+    branch: &str,
+) -> Result<Imported> {
     use std::os::unix::fs::PermissionsExt;
-    let _one = alternates_lock();
+    let _one = Importing::of(store);
     if std::fs::symlink_metadata(store).is_err() {
-        remove_alternate_locked(common, store)?;
-        return Ok(0);
+        remove_alternate(common, store)?;
+        return Ok(Imported::Done(0));
     }
+    // With the store still seen: a branch pointing at something that isn't
+    // anywhere is the attempt's doing, not a late commit.
+    ensure!(
+        branch_readable(repo, branch),
+        "its branch points at objects that don't exist"
+    );
     let meta = std::fs::symlink_metadata(store)?;
     ensure!(meta.is_dir(), "its object store was replaced");
     std::fs::create_dir_all(staging_in)?;
@@ -716,9 +811,26 @@ pub(crate) fn import_store(common: &Path, store: &Path, staging_in: &Path) -> Re
             }
         }
     }
-    remove_alternate_locked(common, store)?;
-    let _ = std::fs::remove_dir_all(store);
-    Ok(found.len())
+    #[cfg(test)]
+    AFTER_COPY.with(|h| {
+        if let Some(f) = h.borrow_mut().take() {
+            f()
+        }
+    });
+    // Out of the alternates, and out of the way: a git commit still writing to
+    // it fails from here on instead of landing somewhere about to go.
+    remove_alternate(common, store)?;
+    let parked = store.with_extension("importing");
+    let _ = std::fs::remove_dir_all(&parked);
+    std::fs::rename(store, &parked)?;
+    if !branch_readable(repo, branch) {
+        // A commit landed after the copy: everything back as it was.
+        std::fs::rename(&parked, store)?;
+        add_alternate(common, store)?;
+        return Ok(Imported::Kept);
+    }
+    let _ = std::fs::remove_dir_all(&parked);
+    Ok(Imported::Done(found.len()))
 }
 
 
@@ -2224,6 +2336,17 @@ impl Daemon {
         }
     }
 
+    /// Wait (at most `limit`) until an attempt's agent is really gone, so no git
+    /// command of its is still writing when its objects are imported.
+    fn wait_gone(&self, sessions: &[SessionId], limit: Duration) {
+        let until = std::time::Instant::now() + limit;
+        while sessions.iter().any(|s| self.attempt_alive(s))
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// An attempt's own object store (see `AttemptGit::objects`).
     pub(crate) fn night_store(&self, tree: &Path) -> Result<PathBuf> {
         // Resolved, so it's written to the alternates and taken out the same way.
@@ -2240,6 +2363,25 @@ impl Daemon {
         std::fs::create_dir_all(g.objects())?;
         add_alternate(&g.common, &g.objects())?;
         Ok(g)
+    }
+
+    /// Build folders of any night not touched for `older`: removed.
+    pub(crate) fn sweep_builds(&self, older: Duration) {
+        let Ok(d) = self.nights_dir() else { return };
+        let Ok(entries) = std::fs::read_dir(d.join("targets")) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > older);
+            if old {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
     }
 
     /// Its build folder, once its branch is applied or discarded.
@@ -2268,15 +2410,12 @@ impl Daemon {
         };
         let store = self.night_store(tree).ok()?;
         let staging = self.nights_dir().ok()?.join("staging");
-        let failed = match import_store(&common, &store, &staging) {
-            Ok(_) => {
-                let r = format!("refs/heads/{branch}");
-                let exists = git(repo, &["rev-parse", "--verify", "--quiet", &r]).is_ok();
-                if exists && git(repo, &["rev-list", "--objects", "--quiet", &r]).is_err() {
-                    Some("its branch points at objects the repository doesn't have".to_owned())
-                } else {
-                    None
-                }
+        let failed = match import_store(&common, &store, &staging, repo, branch) {
+            Ok(Imported::Done(_)) => None,
+            Ok(Imported::Kept) => {
+                // Consistent as it is; the next import (Apply, a stop) takes it.
+                tracing::info!(?tree, "a late commit: the attempt's store stays for now");
+                None
             }
             Err(e) => Some(format!("{e:#}")),
         }?;
@@ -2284,13 +2423,20 @@ impl Daemon {
         let kept = self.nights_dir().ok()?.join("kept");
         let _ = std::fs::create_dir_all(&kept);
         let _ = git(repo, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
+        // Only this attempt's own worktree is unregistered (never a prune of the
+        // repository, which would drop any of yours whose folder is away).
+        let entry = worktree_entry(&common, tree);
         if tree.exists() {
             let to = kept.join(tree.file_name().unwrap_or_default());
             if std::fs::rename(tree, &to).is_err() {
                 let _ = git(repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
             }
         }
-        let _ = git(repo, &["worktree", "prune"]);
+        if let Some(e) = entry
+            && !tree.exists()
+        {
+            let _ = std::fs::remove_dir_all(e);
+        }
         let _ = remove_alternate(&common, &store);
         Some(format!(
             "{failed}; its branch was removed, its files and objects kept in {}",
@@ -2330,7 +2476,9 @@ impl Daemon {
         for s in &sessions {
             self.halt_attempt(s, true);
         }
-        // Their objects into the repository, so nothing there depends on a store.
+        // Their objects into the repository, so nothing there depends on a store
+        // (once their agents are really gone).
+        self.wait_gone(&sessions, AGENT_GONE);
         if let Ok(n) = self.night_row(id) {
             for a in &row.attempts {
                 if let (Some(t), Some(b)) = (&a.worktree, &a.a.branch)
@@ -2511,6 +2659,9 @@ impl Daemon {
             let repo = Path::new(&n.folder);
             // Before any git command there: its links are git's own, and its
             // commits are in the repository's store.
+            if let Some(s) = &session {
+                self.wait_gone(std::slice::from_ref(s), AGENT_GONE);
+            }
             let tampered = match self.import_attempt(repo, &tree, &branch) {
                 Some(why) => Some(why),
                 None if tree.exists() => {
@@ -2925,7 +3076,6 @@ impl Daemon {
             return (Err("no folder for the eval".into()), Some(what));
         };
         let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&dir));
-        let _ = git(folder, &["worktree", "prune"]);
         let res = (|| -> std::result::Result<BTreeMap<String, f64>, String> {
             git(
                 folder,
@@ -2943,7 +3093,6 @@ impl Daemon {
         })();
         let _ = git(folder, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = git(folder, &["worktree", "prune"]);
         (res, Some(what))
     }
 
@@ -2957,7 +3106,6 @@ impl Daemon {
         };
         let folder = Path::new(&n.folder);
         let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&dir));
-        let _ = git(folder, &["worktree", "prune"]);
         if git(
             folder,
             &[
@@ -2979,7 +3127,6 @@ impl Daemon {
             &["worktree", "remove", "--force", &dir.to_string_lossy()],
         );
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = git(folder, &["worktree", "prune"]);
         m
     }
 
@@ -3009,6 +3156,16 @@ impl Daemon {
             }
             let answers = d.lock().store.unattended(&row.id)?;
             let nb = build_notebook(&row.name, &e.attempts, &e.base_eval, &answers);
+            // Build folders are big: once an attempt's checks are recorded, Apply
+            // goes by them (and builds afresh only if the branch moves).
+            for a in &e.attempts {
+                if a.checks_state.is_some()
+                    && let Some(t) = &a.worktree
+                {
+                    d.forget_build(Path::new(t));
+                }
+            }
+            d.sweep_builds(BUILDS_KEPT);
             let names: HashMap<String, String> = {
                 let g = d.lock();
                 nb.leads

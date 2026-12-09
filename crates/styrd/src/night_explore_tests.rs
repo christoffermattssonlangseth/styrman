@@ -203,6 +203,48 @@ fn an_attempts_commits_stay_visible_and_are_imported_checked() {
 }
 
 #[test]
+fn a_commit_landing_during_the_import_keeps_the_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (r, tree) = attempt_repo(tmp.path());
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| None));
+    let g = d.prepare_store(&tree).unwrap();
+    STORES.lock().unwrap().insert(tree.clone(), g.env());
+    commit_in(&tree, "a.txt", "two\n");
+    // The agent's last commit lands after the copy, before the store goes.
+    let late = tree.clone();
+    AFTER_COPY.with(|h| *h.borrow_mut() = Some(Box::new(move || commit_in(&late, "a.txt", "three\n"))));
+    assert_eq!(d.import_attempt(&r, &tree, "night/t/1-claude"), None);
+    // Kept, still seen by the repository: nothing dangles.
+    assert!(g.store.exists());
+    let alt = std::fs::read_to_string(g.common.join("objects/info/alternates")).unwrap();
+    assert!(alt.contains(&*g.store.to_string_lossy()), "{alt}");
+    healthy(&r);
+    // The next import takes it all.
+    assert_eq!(d.import_attempt(&r, &tree, "night/t/1-claude"), None);
+    assert!(!g.store.exists());
+    assert_eq!(sh(&r, &["show", "night/t/1-claude:a.txt"]).trim(), "three");
+    healthy(&r);
+}
+
+#[test]
+fn a_branch_at_a_missing_object_is_refused_before_anything_is_imported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (r, tree) = attempt_repo(tmp.path());
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| None));
+    let _g = d.prepare_store(&tree).unwrap();
+    let ref_file = r.join(".git/refs/heads/night/t/1-claude");
+    std::fs::create_dir_all(ref_file.parent().unwrap()).unwrap();
+    std::fs::write(&ref_file, format!("{}\n", "ab".repeat(20))).unwrap();
+    let why = d.import_attempt(&r, &tree, "night/t/1-claude").unwrap();
+    assert!(why.contains("don't exist"), "{why}");
+    healthy(&r);
+}
+
+#[test]
 fn a_tampered_store_is_refused_and_the_repository_left_as_it_was() {
     let tmp = tempfile::tempdir().unwrap();
     let (r, tree) = attempt_repo(tmp.path());
@@ -215,6 +257,10 @@ fn a_tampered_store_is_refused_and_the_repository_left_as_it_was() {
     let alternates = r.join(".git/objects/info/alternates");
     std::fs::create_dir_all(alternates.parent().unwrap()).unwrap();
     std::fs::write(&alternates, format!("{}\n", mine.display())).unwrap();
+    // A worktree of yours on a disk that isn't there just now.
+    let away = tmp.path().join("away");
+    sh(&r, &["worktree", "add", "-q", "-b", "mine", &away.to_string_lossy()]);
+    std::fs::rename(&away, tmp.path().join("unmounted")).unwrap();
     let g = d.prepare_store(&tree).unwrap();
     STORES.lock().unwrap().insert(tree.clone(), g.env());
     commit_in(&tree, "a.txt", "two\n");
@@ -241,6 +287,11 @@ fn a_tampered_store_is_refused_and_the_repository_left_as_it_was() {
         format!("{}\n", mine.display())
     );
     assert!(g.store.exists(), "its objects are kept");
+    // Only the attempt's own worktree went; yours is still registered.
+    let list = sh(&r, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains("away"), "{list}");
+    assert!(!list.contains(&*tree.to_string_lossy()), "{list}");
+    std::fs::rename(tmp.path().join("unmounted"), &away).unwrap();
     healthy(&r);
 
     // A pack in the store: refused the same way.
@@ -1343,7 +1394,10 @@ async fn stopping_halts_every_attempt_before_the_slow_finishing() {
             None
         }),
     );
-    d.explore.use_alive(Arc::new(|_| true));
+    // The agents run until they're stopped, then go.
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let r2 = running.clone();
+    d.explore.use_alive(Arc::new(move |_| r2.load(std::sync::atomic::Ordering::SeqCst)));
     write_plan(
         &r,
         "long",
@@ -1368,6 +1422,7 @@ async fn stopping_halts_every_attempt_before_the_slow_finishing() {
     }
     assert_eq!(sessions.len(), 3);
     let t0 = std::time::Instant::now();
+    running.store(false, std::sync::atomic::Ordering::SeqCst);
     let stop = {
         let d = d.clone();
         let id = id.clone();
@@ -1504,6 +1559,13 @@ async fn applying_a_lead_never_runs_the_attempts_own_checks() {
         Some(sh(&r, &["rev-parse", &branch]).trim())
     );
     assert!(!marker.exists());
+    // Its checks recorded: its build folder is gone with the notebook.
+    let targets = data.join("nights/targets");
+    assert!(
+        std::fs::read_dir(&targets).map_or(true, |mut e| e.next().is_none()),
+        "{:?}",
+        std::fs::read_dir(&targets).map(|e| e.flatten().map(|e| e.path()).collect::<Vec<_>>())
+    );
     // Moved since: checked again, the same way.
     commit_in(&row.tree, "b.txt", "more\n");
     let res = d
@@ -1571,4 +1633,25 @@ async fn the_night_keeps_watching_while_an_attempt_finishes() {
     stop.await.unwrap().unwrap();
     let n = settle(&d, &id).await;
     assert_eq!(n.summary.state, NightState::Stopped);
+}
+
+#[test]
+fn build_folders_older_than_three_days_are_swept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| None));
+    let targets = d.nights_dir().unwrap().join("targets");
+    for n in ["old", "new"] {
+        std::fs::create_dir_all(targets.join(n).join("debug")).unwrap();
+    }
+    let st = std::process::Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(targets.join("old"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    d.sweep_builds(BUILDS_KEPT);
+    assert!(!targets.join("old").exists());
+    assert!(targets.join("new").exists());
 }
