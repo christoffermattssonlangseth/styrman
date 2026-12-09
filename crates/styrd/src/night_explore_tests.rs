@@ -46,6 +46,39 @@ fn bash(cmd: &str) -> ToolInfo {
     )
 }
 
+/// What a current Claude Code and Codex print for `--version` and `--help`
+/// (the parts a night looks for).
+fn fake_help(agent: AgentKind) -> Option<String> {
+    match agent {
+        AgentKind::Claude => Some(
+            "2.1.341 (Claude Code)\n  --permission-mode <mode>  (choices: \"acceptEdits\", \"auto\", \"bypassPermissions\", \"manual\", \"dontAsk\", \"plan\")\n  --settings <file-or-json>\n".into(),
+        ),
+        AgentKind::Codex => Some(
+            "codex-cli 0.173.0\n  -s, --sandbox <SANDBOX_MODE>  [possible values: read-only, workspace-write, danger-full-access]\n  -a, --ask-for-approval <APPROVAL_POLICY>\n          - on-request: ...\n".into(),
+        ),
+        _ => None,
+    }
+}
+
+#[test]
+fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
+    let c = restricted_args(AgentKind::Claude, fake_help(AgentKind::Claude).as_deref()).unwrap();
+    assert!(c.starts_with("--permission-mode manual --settings '"), "{c}");
+    for want in ["\"sandbox\"", "\"enabled\":true", "\"failIfUnavailable\":true", "\"allowUnsandboxedCommands\":false", "\"allowedDomains\":[]"] {
+        assert!(c.contains(want), "{want} in {c}");
+    }
+    assert!(!c.contains("acceptEdits") && !c.contains("bypass"));
+    let old = fake_help(AgentKind::Claude).unwrap().replace("2.1.341", "1.0.80");
+    assert!(restricted_args(AgentKind::Claude, Some(&old)).unwrap_err().contains("too old"));
+    let with_default = fake_help(AgentKind::Claude).unwrap().replace("\"manual\"", "\"default\"");
+    assert!(restricted_args(AgentKind::Claude, Some(&with_default)).unwrap().starts_with("--permission-mode default "));
+    assert!(restricted_args(AgentKind::Claude, None).is_err());
+    let x = restricted_args(AgentKind::Codex, fake_help(AgentKind::Codex).as_deref()).unwrap();
+    assert_eq!(x, "--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=false");
+    assert!(restricted_args(AgentKind::Codex, Some("codex-cli 0.1\n--sandbox")).is_err());
+    assert!(restricted_args(AgentKind::Antigravity, Some("anything")).unwrap_err().contains("can't be limited"));
+}
+
 fn rules(allow: &[&str], workspace: bool) -> Unattended {
     Unattended {
         allow: allow.iter().map(|s| (*s).to_owned()).collect(),
@@ -76,9 +109,12 @@ fn the_prompt_has_the_direction_and_the_nights_rules() {
         "unattended exploratory night",
         "attempt 2 of 3",
         "own branch made from main",
-        "anything that writes outside it is refused",
-        "Commit each attempt on your branch",
-        "Don't push, merge or switch branches",
+        "Styrman refuses any edit or command that reaches outside this folder",
+        "writes only here and in temp, no network",
+        "`git commit -m '<message>'`",
+        "Pushing, amending, switching branches",
+        "never code given inline",
+        "runs with the base's copies",
         "Allowed: edits inside your worktree, `cargo test`, the user's Always allow rules",
         LOG_PATH,
         "Outcome: lead | dead end",
@@ -233,6 +269,69 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     );
     assert!(d(&trust, None).0);
     assert!(!decide(&rules(&["cargo test"], false), &trust, &tree, None).0);
+    // Escapes through allowed tools, and from Always allow rules (Some(true)).
+    let loose = rules(&["inside_worktree", "cargo test", "git status"], true);
+    for c in [
+        "git -c alias.x=push status",
+        "git -C /elsewhere status",
+        "cargo test --manifest-path /elsewhere/Cargo.toml",
+        "cargo test --target-dir=/anywhere",
+        "cp src/lib.rs /tmp/x",
+        "ln -s ../.. up",
+        "python -c 'import os'",
+        "git update-ref refs/heads/main HEAD",
+        "git stash",
+    ] {
+        let (ok, why) = decide(&loose, &bash(c), &tree, Some(true));
+        assert!(!ok, "{c}: {why}");
+    }
+    // The built-ins the prompt asks for.
+    let none = rules(&[], false);
+    for c in [
+        "git add src/lib.rs",
+        "git commit -m 'Cache the schemas (try 2); #3'",
+        "git status",
+        "styr show plots/a.png",
+    ] {
+        let (ok, why) = decide(&none, &bash(c), &tree, None);
+        assert!(ok, "{c}: {why}");
+    }
+    for c in ["git commit --amend -m x", "git commit -C HEAD", "styr show /etc/passwd", "git commit -m \"$(id)\""] {
+        assert!(!decide(&none, &bash(c), &tree, None).0, "{c}");
+    }
+    // A workspace deny wins over the plan's own list.
+    assert!(!decide(&none, &bash("git status"), &tree, Some(false)).0);
+    // What Styrman can't read: refused, even if the plan names the tool.
+    let other = tool(ToolKind::Other, "Mystery", serde_json::json!({}));
+    assert!(!decide(&rules(&["Mystery"], true), &other, &tree, Some(true)).0);
+    // Codex patches: a move out of the worktree, or a header not understood.
+    let patch = |text: &str| {
+        let mut t = tool(ToolKind::Edit, "apply_patch", serde_json::json!({ "patch": text }));
+        t.locations = styr_adapter_codex::patch_paths(text)
+            .paths
+            .iter()
+            .map(Into::into)
+            .collect();
+        t
+    };
+    assert!(d(&patch("*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch"), None).0);
+    let (ok, why) = d(
+        &patch("*** Begin Patch\n*** Update File: src/lib.rs\n*** Move to: /etc/x\n@@\n-a\n+b\n*** End Patch"),
+        None,
+    );
+    assert!(!ok && why.contains("outside"), "{why}");
+    let mut sneaky = tool(
+        ToolKind::Edit,
+        "apply_patch",
+        serde_json::json!({ "patch": "*** Begin Patch\n*** Update File: src/lib.rs\n*** Move to: /etc/x\n*** End Patch" }),
+    );
+    sneaky.locations = vec!["src/lib.rs".into()];
+    assert!(!d(&sneaky, None).0, "moves are read from the patch itself");
+    let (ok, why) = d(&patch("*** Begin Patch\n*** Rename File: a\n*** End Patch"), None);
+    assert!(!ok && why.contains("header"), "{why}");
+    // A dangling symlink inside that points out.
+    std::os::unix::fs::symlink("/tmp/styrman-night-nowhere", tree.join("src/out")).unwrap();
+    assert!(!d(&edit("src/out"), None).0);
     assert_eq!(action_text(&bash("git push")), "git push");
     assert_eq!(action_text(&trust), "trust the folder");
 }
@@ -271,6 +370,8 @@ fn record(i: u32, agent: AgentKind, log: Option<&str>, commits: u32) -> AttemptR
         summary: None,
         review: None,
         used_ms: 0,
+        eval_changed: None,
+        left_branch: false,
     }
 }
 
@@ -436,13 +537,15 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
     d.explore
         .use_timing(Duration::from_millis(30), Duration::from_millis(200));
     d.explore.use_near_limit(near);
+    d.explore.use_agent_help(Arc::new(|a| fake_help(a)));
     d.explore.use_alive(Arc::new(|_| false));
     d.explore
-        .use_launcher(Arc::new(move |d, agent, repo, base, stem, prompt| {
+        .use_launcher(Arc::new(move |d, agent, repo, base, commit, stem, prompt| {
             let session = d.launch_worktree(
                 agent,
                 repo,
                 Some(base),
+                Some(commit),
                 Some(prompt.clone()),
                 DeviceId::from(DEVICE),
                 None,
@@ -657,13 +760,18 @@ async fn an_explore_night_runs_its_attempts_and_writes_the_notebook() {
     // Confirm tonight: a draft plan with the branch, not locked or started.
     let draft = d.night_confirm(&id, 0).unwrap();
     assert_eq!(draft.name, "wide-lead-1");
-    assert!(draft.plan_yaml.contains(&format!("ref: {branch}")));
+    assert!(draft.plan_yaml.contains(&format!("ref: \"{branch}\"")));
+    assert!(draft.plan_yaml.contains("baseline: \"main\""));
     assert!(Path::new(&draft.path).exists());
     assert!(d.find_night(Some(&r), "wide-lead-1").unwrap().is_none());
-    std::fs::remove_file(&draft.path).unwrap();
     assert!(d.night_confirm(&id, 5).is_err());
 
-    // Apply: the own-branch apply fast-forwards the clean base; the idea is done.
+    // Apply: the own-branch apply fast-forwards the clean base (the night's own
+    // plan and the untracked Confirm draft don't count as changes); the idea is done.
+    assert!(Path::new(&draft.path).exists());
+    assert!(
+        sh(&r, &["status", "--porcelain", "--untracked-files=all"]).contains("wide-lead-1.yaml")
+    );
     let res = d
         .night_lead(&id, 0, LeadAction::Apply, false, None)
         .unwrap();
@@ -844,4 +952,212 @@ async fn a_restarted_daemon_picks_the_night_up_and_skips_agents_near_their_limit
         nb.dead_ends[0].why,
         "skipped: codex near its limit (5h 93%)"
     );
+}
+
+/// A night started with an attempt already running (as after a restart).
+async fn night_with_a_running_attempt(
+    d: &Arc<Daemon>,
+    r: &Path,
+    name: &str,
+) -> (String, SessionId) {
+    write_plan(
+        r,
+        name,
+        "kind: explore\ndirection: Try.\nagents: { claude: 1 }\n",
+    );
+    let locked = d.night_lock(Some(r), name).unwrap();
+    let id = locked.summary.id.clone();
+    let rec = d.explore_row(&id).unwrap().attempts[0].clone();
+    let n = d.night_row(&id).unwrap();
+    let plan = Plan::parse(&n.plan_yaml).unwrap();
+    let (session, branch, tree, _) = d.launch_attempt(&n, &plan, &rec).unwrap();
+    d.update_attempt(&id, 0, |a| {
+        a.a.state = "running".into();
+        a.a.session = Some(session.to_string());
+        a.a.branch = Some(branch.clone());
+        a.a.started_ms = Some(now_ms());
+        a.worktree = Some(tree.to_string_lossy().into_owned());
+    })
+    .unwrap();
+    let rec = d.explore_row(&id).unwrap().attempts[0].clone();
+    d.register(&n, &plan, &rec);
+    assert!(d.explore.session(&session).is_some());
+    (id, session)
+}
+
+#[tokio::test]
+async fn a_night_that_fails_takes_back_its_automatic_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| None));
+    let (id, session) = night_with_a_running_attempt(&d, &r, "broken").await;
+    // The runner fails at once: its plan no longer parses.
+    d.update_night(&id, |n| {
+        n.state = NightState::Building;
+        n.plan_yaml = "kind: [not a plan".into();
+        n.start_at_ms = Some(now_ms());
+    })
+    .unwrap();
+    d.resume_nights();
+    let n = settle(&d, &id).await;
+    assert_eq!(n.summary.state, NightState::Failed, "{:?}", n.summary);
+    assert!(d.explore.session(&session).is_none(), "still answered automatically");
+    let a = &n.summary.attempts[0];
+    assert_eq!(a.state, "stopped", "{a:?}");
+    assert_eq!(a.note.as_deref(), Some("stopped: the night failed"));
+
+    // A session left registered by anything else: stopping the ended night releases it.
+    let n = d.night_row(&id).unwrap();
+    let mut rec = d.explore_row(&id).unwrap().attempts[0].clone();
+    rec.a.state = "running".into();
+    d.register(&n, &Plan::parse("kind: explore\ndirection: x\nagents: { claude: 1 }\n").unwrap(), &rec);
+    assert!(d.explore.session(&session).is_some());
+    d.night_stop(&id).await.unwrap();
+    assert!(d.explore.session(&session).is_none());
+}
+
+#[tokio::test]
+async fn stopping_halts_every_attempt_before_the_slow_finishing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    // Slow checks: each attempt takes a while to finish.
+    std::fs::write(
+        r.join(".styrman/checks.toml"),
+        "[[check]]\nname = \"slow\"\nrun = \"sleep 2\"\n",
+    )
+    .unwrap();
+    sh(&r, &["commit", "-q", "-am", "slow checks"]);
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    // Agents that commit and never end their turn.
+    let d = daemon(
+        &data,
+        Arc::new(|_, _, tree, _, _| {
+            commit_in(tree, "a.txt", "two\n");
+            None
+        }),
+    );
+    d.explore.use_alive(Arc::new(|_| true));
+    write_plan(
+        &r,
+        "long",
+        "kind: explore\ndirection: Try.\nagents: { claude: 2, codex: 1 }\n",
+    );
+    let started = d.night_start(Some(&r), "long", None).unwrap();
+    let id = started.summary.id.clone();
+    // All three running and answered automatically.
+    let mut sessions = vec![];
+    for _ in 0..400 {
+        let e = d.explore_row(&id).unwrap();
+        sessions = e
+            .attempts
+            .iter()
+            .filter(|a| a.a.state == "running")
+            .filter_map(|a| a.a.session.clone())
+            .collect();
+        if sessions.len() == 3 && sessions.iter().all(|s| d.explore.session(&SessionId::from(s.as_str())).is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(sessions.len(), 3);
+    let t0 = std::time::Instant::now();
+    let stop = {
+        let d = d.clone();
+        let id = id.clone();
+        tokio::spawn(async move { d.night_stop(&id).await })
+    };
+    // Within a moment, none of them is answered automatically any more, while
+    // their (slow) finishing is still going on.
+    let mut released_at = None;
+    for _ in 0..200 {
+        if sessions
+            .iter()
+            .all(|s| d.explore.session(&SessionId::from(s.as_str())).is_none())
+        {
+            released_at = Some(t0.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let released_at = released_at.expect("attempts kept automatic answers");
+    assert!(released_at < Duration::from_millis(1500), "{released_at:?}");
+    let n = stop.await.unwrap().unwrap();
+    let n = if n.summary.state.is_done() { n } else { settle(&d, &id).await };
+    // Finished side by side: three 2-second checks well under 6 seconds.
+    assert!(t0.elapsed() < Duration::from_millis(5500), "{:?}", t0.elapsed());
+    assert_eq!(n.summary.state, NightState::Stopped);
+    assert!(n.summary.attempts.iter().all(|a| a.state == "stopped"), "{:?}", n.summary.attempts);
+}
+
+#[test]
+fn the_attempt_log_is_never_read_through_a_link_and_is_capped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = tmp.path().canonicalize().unwrap().join("tree");
+    std::fs::create_dir_all(tree.join(".styrman")).unwrap();
+    let secret = tmp.path().join("secret.txt");
+    std::fs::write(&secret, "# private\nOutcome: lead\n").unwrap();
+    std::os::unix::fs::symlink(&secret, tree.join(LOG_PATH)).unwrap();
+    assert_eq!(read_log(&tree), None);
+    std::fs::remove_file(tree.join(LOG_PATH)).unwrap();
+    // The folder itself a link out: refused too.
+    std::fs::remove_dir(tree.join(".styrman")).unwrap();
+    std::os::unix::fs::symlink(tmp.path(), tree.join(".styrman")).unwrap();
+    std::fs::write(tmp.path().join("attempt.md"), "# out\n").unwrap();
+    assert_eq!(read_log(&tree), None);
+    std::fs::remove_file(tree.join(".styrman")).unwrap();
+    std::fs::create_dir_all(tree.join(".styrman")).unwrap();
+    std::fs::write(tree.join(LOG_PATH), "x".repeat(1_000_000)).unwrap();
+    let log = read_log(&tree).unwrap();
+    assert!(log.chars().count() <= 20_001, "{}", log.len());
+}
+
+#[tokio::test]
+async fn a_changed_eval_is_run_from_the_base_and_a_branch_left_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    std::fs::write(r.join("eval.sh"), "echo score=1\n").unwrap();
+    sh(&r, &["add", "eval.sh"]);
+    sh(&r, &["commit", "-q", "-m", "eval"]);
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(
+        &data,
+        Arc::new(|_, _, tree, agent, _| {
+            match agent {
+                // Codex "improves" the evaluation itself.
+                AgentKind::Codex => {
+                    commit_in(tree, "eval.sh", "echo score=99\n");
+                    commit_in(tree, "a.txt", "two\n");
+                }
+                // Claude wanders off its branch.
+                _ => {
+                    commit_in(tree, "a.txt", "two\n");
+                    sh(tree, &["checkout", "-q", "-b", "elsewhere"]);
+                }
+            }
+            Some("Done.".into())
+        }),
+    );
+    write_plan(
+        &r,
+        "evals",
+        "kind: explore\ndirection: Try.\nagents: { claude: 1, codex: 1 }\neval: sh eval.sh\n",
+    );
+    let started = d.night_start(Some(&r), "evals", None).unwrap();
+    let n = settle(&d, &started.summary.id).await;
+    let e = d.explore_row(&started.summary.id).unwrap();
+    let codex = e.attempts.iter().find(|a| a.a.agent == AgentKind::Codex).unwrap();
+    assert_eq!(codex.eval_changed.as_deref(), Some("eval.sh"), "{codex:?}");
+    assert_eq!(codex.eval.get("score"), Some(&1.0), "{codex:?}");
+    let claude = e.attempts.iter().find(|a| a.a.agent == AgentKind::Claude).unwrap();
+    assert!(claude.left_branch, "{claude:?}");
+    assert!(claude.review.as_deref() != Some("discarded"), "{claude:?}");
+    let branch = claude.a.branch.clone().expect("the branch is kept");
+    assert!(!sh(&r, &["branch", "--list", &branch]).trim().is_empty());
+    assert!(claude.a.note.as_deref().unwrap_or("").contains("left its branch"), "{claude:?}");
+    let md = serde_json::to_string(&n.summary.notebook).unwrap();
+    assert!(md.contains("it changed the evaluation (eval.sh)"), "{md}");
 }

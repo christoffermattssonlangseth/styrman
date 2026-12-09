@@ -35,6 +35,10 @@ use styr_core::results::{CodeVersion, ResultInput, ResultVersion};
 
 #[path = "night_chart.rs"]
 mod chart;
+#[path = "night_guard.rs"]
+pub(crate) mod guard;
+#[path = "night_sandbox.rs"]
+pub(crate) mod sandbox;
 #[path = "night_explore.rs"]
 pub(crate) mod explore;
 #[path = "night_plan.rs"]
@@ -921,6 +925,10 @@ impl Daemon {
     pub async fn night_stop(&self, id: &str) -> Result<NightDetail> {
         let n = self.night_by_id(id)?;
         if n.state.is_done() {
+            // A night that ended (or failed) leaves nothing running behind.
+            if n.kind == NightKind::Explore {
+                self.release_night(&n.id, "stopped with the night");
+            }
             return Ok(self.full_detail(&n));
         }
         let id = n.id.clone();
@@ -976,8 +984,21 @@ impl Daemon {
         let d = self.clone();
         let id = id.to_owned();
         tokio::spawn(async move {
-            if let Err(e) = d.run_night(&id, &flag).await {
+            // Its own task, so a panic in it comes back here as an error.
+            let run = {
+                let (d, id, flag) = (d.clone(), id.clone(), flag.clone());
+                tokio::spawn(async move { d.run_night(&id, &flag).await }).await
+            };
+            let run = run.unwrap_or_else(|e| Err(anyhow::anyhow!("the night's runner stopped: {e}")));
+            let explore = d
+                .night_row(&id)
+                .is_ok_and(|n| n.kind == NightKind::Explore);
+            if let Err(e) = run {
                 tracing::warn!(night = %id, "night run failed: {e:#}");
+                // First: no session of it keeps automatic answers, its agents stop.
+                if explore {
+                    d.release_night(&id, "stopped: the night failed");
+                }
                 let _ = d.cleanup_checkouts(&id);
                 if let Ok(n) = d.update_night(&id, |n| {
                     n.state = NightState::Failed;
@@ -986,6 +1007,9 @@ impl Daemon {
                 }) {
                     d.notify_night(&n, format!("Night run {} failed: {e:#}", n.name));
                 }
+            }
+            if explore {
+                d.release_night(&id, "stopped with the night");
             }
             if let Some(m) = running().as_mut() {
                 m.remove(&id);

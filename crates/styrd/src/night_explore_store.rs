@@ -70,6 +70,13 @@ pub struct AttemptRecord {
     /// Agent-milliseconds it used.
     #[serde(default)]
     pub used_ms: i64,
+    /// The evaluation files it changed (its eval ran with the base's copies).
+    #[serde(default)]
+    pub eval_changed: Option<String>,
+    /// The agent switched its worktree off its branch: kept for a look, never
+    /// cleaned up on its own.
+    #[serde(default)]
+    pub left_branch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -277,6 +284,8 @@ mod tests {
             summary: None,
             review: None,
             used_ms: 0,
+            eval_changed: None,
+            left_branch: false,
         }
     }
 

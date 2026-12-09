@@ -434,6 +434,20 @@ async fn a_confirm_night_end_to_end() {
 /// lead actions refused until there's a notebook, then stopped before it ran.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_explore_night_is_checked_locked_listed_and_stopped() {
+    // What the agents' `--version`/`--help` say, so no real agent binary runs.
+    let help = tempfile::tempdir().unwrap();
+    std::fs::write(
+        help.path().join("claude.txt"),
+        "2.1.341 (Claude Code)\n  --permission-mode <mode> (choices: \"acceptEdits\", \"default\", \"plan\")\n  --settings <file-or-json>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        help.path().join("codex.txt"),
+        "codex-cli 0.173.0\n  --sandbox <SANDBOX_MODE> [possible values: read-only, workspace-write]\n  --ask-for-approval <APPROVAL_POLICY>\n    on-request\n",
+    )
+    .unwrap();
+    // SAFETY: only this test reads it, and only a night's agent check looks at it.
+    unsafe { std::env::set_var("STYRMAN_AGENT_HELP_DIR", help.path()) };
     let d = Daemon::start().await;
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path().join("repo");
@@ -448,7 +462,12 @@ async fn an_explore_night_is_checked_locked_listed_and_stopped() {
     .unwrap();
     std::fs::write(
         r.join(".styrman/nights/bad.yaml"),
-        "kind: explore\ndirection: x\nagents: { claude: 1 }\nunattended: { allow: [\"git push\"] }\n",
+        "kind: explore\ndirection: x\nagents: { claude: 1 }\nunattended: { allow: [\"git push\", git] }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r.join(".styrman/nights/agy.yaml"),
+        "kind: explore\ndirection: x\nagents: { agy: 1 }\n",
     )
     .unwrap();
 
@@ -514,6 +533,39 @@ async fn an_explore_night_is_checked_locked_listed_and_stopped() {
             .any(|p| p.contains("can't be allowed unattended")),
         "{:?}",
         bad.problems
+    );
+    let NightResponse::Check { check: agy } = night(
+        &d,
+        NightRequest::Check {
+            folder: folder.clone(),
+            name: "agy".into(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert!(
+        agy.problems.iter().any(|p| p.contains("agy can't run unattended")),
+        "{:?}",
+        agy.problems
+    );
+    for want in ["\"git\" alone allows every `git` command"] {
+        assert!(
+            bad.problems.iter().any(|p| p.contains(want)),
+            "{want}: {:?}",
+            bad.problems
+        );
+    }
+    assert!(
+        !check.problems.iter().any(|p| p.contains("can't run unattended")),
+        "{:?}",
+        check.problems
+    );
+    assert!(
+        check.notes.iter().any(|n| n.contains("the checks and `eval` run")),
+        "{:?}",
+        check.notes
     );
 
     let NightResponse::Detail { detail } = night(

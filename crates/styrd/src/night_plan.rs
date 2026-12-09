@@ -531,6 +531,10 @@ impl Plan {
                         p.push(format!(
                             "`unattended.allow`: {a:?} can't be allowed unattended (it can push, delete or run anything)"
                         ));
+                    } else if a != INSIDE_WORKTREE
+                        && let Some(why) = super::guard::allow_entry_problem(a)
+                    {
+                        p.push(format!("`unattended.allow`: {why}"));
                     }
                 }
                 for a in u.also_list() {
@@ -901,7 +905,7 @@ eval: " "
 stop_at: "07:00"
 budget: { stop_at: "08:00", per_agent_minutes: 0, total_minutes: 0, max_agent_usage: 150% }
 unattended:
-  allow: [inside_worktree, "git push", "rm -rf", ""]
+  allow: [inside_worktree, "git push", "rm -rf", "", git, "python -c x", "cargo test --target-dir /x"]
   also: [workspace_rules, everything]
   otherwise: wait
 "#,
@@ -923,6 +927,9 @@ unattended:
             "\"git push\" can't be allowed unattended",
             "\"rm -rf\" can't be allowed",
             "empty entry",
+            "\"git\" alone allows every `git` command",
+            "\"python -c x\" runs code given inline",
+            "outside the attempt's worktree",
             "\"everything\"; the only choice",
             "never waits for an answer",
         ] {

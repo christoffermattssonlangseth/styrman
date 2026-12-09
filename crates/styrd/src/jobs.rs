@@ -1528,7 +1528,7 @@ impl Daemon {
         self.end_job_session(&row);
         self.remove_worktree(&row);
         row.worktree = None;
-        let (review, message) = fast_forward(&repo, &base, &branch, &tip, row.run.commits, false)?;
+        let (review, message) = fast_forward(&repo, &base, &branch, &tip, row.run.commits, false, &[])?;
         if review == JobReview::Merged {
             let _ = delete_branch(&repo, &branch);
             // What the run changed: once merged, not new files for a watch job.

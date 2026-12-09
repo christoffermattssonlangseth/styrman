@@ -46,6 +46,7 @@ impl Daemon {
             agent,
             &repo,
             base,
+            None,
             prompt,
             device,
             workspace,
@@ -56,11 +57,13 @@ impl Daemon {
     }
 
     /// `stem`: the branch name to use (made unique); `styrman/<agent>-<time>` if None.
+    /// `base_commit`: start from this commit (on `base`) instead of `base`'s tip.
     pub(crate) fn launch_worktree<F>(
         self: &Arc<Self>,
         agent: AgentKind,
         repo: &Path,
         base: Option<&str>,
+        base_commit: Option<&str>,
         prompt: Option<String>,
         device: DeviceId,
         workspace: Option<&str>,
@@ -82,8 +85,19 @@ impl Daemon {
         };
         git(repo, &["check-ref-format", &format!("refs/heads/{base}")])
             .with_context(|| format!("invalid local branch name {base}"))?;
-        let base_commit =
-            branch_tip(repo, &base).with_context(|| format!("no local branch {base}"))?;
+        let tip = branch_tip(repo, &base).with_context(|| format!("no local branch {base}"))?;
+        let base_commit = match base_commit {
+            None => tip,
+            Some(c) => {
+                let c = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{commit}}")])
+                    .with_context(|| format!("no commit {c}"))?;
+                ensure!(
+                    c == tip || git(repo, &["merge-base", "--is-ancestor", &c, &tip]).is_ok(),
+                    "{c} isn't on {base}"
+                );
+                c
+            }
+        };
         let launch = crate::launcher::random_hex();
         let native = super::placeholder_native(agent, &launch);
         let (record, _) = self
@@ -249,6 +263,19 @@ impl Daemon {
         action: BranchAction,
         phone: Option<Option<&crate::policy::Person>>,
     ) -> Result<BranchResult> {
+        self.review_session_branch_ignoring(session, action, phone, &[])
+    }
+
+    /// As `review_session_branch`; `ignore_untracked`: untracked files of the
+    /// checkout (repo-relative) that don't make it dirty for an apply (a night's
+    /// own plan and its Confirm drafts).
+    pub(crate) fn review_session_branch_ignoring(
+        &self,
+        session: &SessionId,
+        action: BranchAction,
+        phone: Option<Option<&crate::policy::Person>>,
+        ignore_untracked: &[String],
+    ) -> Result<BranchResult> {
         let _operation = self
             .branch_operation
             .lock()
@@ -265,7 +292,7 @@ impl Daemon {
                 self.may_act_on_jobs(person, &row.info.repo)?;
             }
         }
-        let message = self.act_on_branch(&mut row, action)?;
+        let message = self.act_on_branch(&mut row, action, ignore_untracked)?;
         if action != BranchAction::Show {
             self.notify_session_changed(session);
         }
@@ -275,7 +302,12 @@ impl Daemon {
         })
     }
 
-    fn act_on_branch(&self, row: &mut BranchRecord, action: BranchAction) -> Result<String> {
+    fn act_on_branch(
+        &self,
+        row: &mut BranchRecord,
+        action: BranchAction,
+        ignore_untracked: &[String],
+    ) -> Result<String> {
         if action == BranchAction::Show {
             self.refresh_branch(row)?;
             return Ok(format!(
@@ -384,7 +416,15 @@ impl Daemon {
             ));
         }
         let (review, message) =
-            fast_forward(repo, &row.info.base, branch, &tip, row.info.commits, true)?;
+            fast_forward(
+                repo,
+                &row.info.base,
+                branch,
+                &tip,
+                row.info.commits,
+                true,
+                ignore_untracked,
+            )?;
         if row.tree.exists() {
             remove_clean(repo, &row.tree)?;
         }
@@ -429,6 +469,7 @@ mod tests {
             .launch_worktree(
                 AgentKind::Claude,
                 repo,
+                None,
                 None,
                 None,
                 "test".into(),

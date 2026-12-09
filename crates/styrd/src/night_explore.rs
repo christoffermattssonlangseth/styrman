@@ -52,10 +52,15 @@ const EVAL_TIMEOUT: Duration = Duration::from_secs(600);
 const LOG_LINES: usize = 40;
 
 /// Starts an attempt's agent in its own worktree: (agent, repo, base branch,
-/// branch stem, prompt) → its session.
+/// base commit, branch stem, prompt) → its session.
 pub(crate) type AttemptLaunch = Arc<
-    dyn Fn(&Arc<Daemon>, AgentKind, &Path, &str, String, String) -> Result<SessionId> + Send + Sync,
+    dyn Fn(&Arc<Daemon>, AgentKind, &Path, &str, &str, String, String) -> Result<SessionId>
+        + Send
+        + Sync,
 >;
+
+/// Tests: an agent's `--version` and `--help` text, without running it.
+pub(crate) type AgentHelp = Arc<dyn Fn(AgentKind) -> Option<String> + Send + Sync>;
 
 /// Tests: whether an agent is near its usage limit (and why).
 pub(crate) type NearLimit = Arc<dyn Fn(AgentKind) -> Option<String> + Send + Sync>;
@@ -88,6 +93,10 @@ pub struct Explore {
     /// Tests: how often to look, and how long a picked-up agent has to show up.
     poll: OnceLock<Duration>,
     pickup_grace: OnceLock<Duration>,
+    /// Tests: agents' help text.
+    agent_help: OnceLock<AgentHelp>,
+    /// Agents' help text, read at most every few minutes.
+    help_cache: Mutex<HashMap<AgentKind, (std::time::Instant, Option<String>)>>,
 }
 
 impl Explore {
@@ -112,6 +121,40 @@ impl Explore {
     #[cfg(test)]
     pub(crate) fn use_alive(&self, f: Alive) {
         let _ = self.alive.set(f);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_agent_help(&self, f: AgentHelp) {
+        let _ = self.agent_help.set(f);
+    }
+
+    /// `<agent> --version` and `--help`, as the user's login shell runs them
+    /// (`STYRMAN_AGENT_HELP_DIR/<agent>.txt` instead, for tests of a whole daemon).
+    pub(crate) fn help(&self, agent: AgentKind) -> Option<String> {
+        if let Some(f) = self.agent_help.get() {
+            return f(agent);
+        }
+        let name = crate::budget::agent_name(agent);
+        if let Some(dir) = std::env::var_os("STYRMAN_AGENT_HELP_DIR") {
+            return std::fs::read_to_string(Path::new(&dir).join(format!("{name}.txt"))).ok();
+        }
+        let mut cache = self.help_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, text)) = cache.get(&agent)
+            && at.elapsed() < Duration::from_secs(300)
+        {
+            return text.clone();
+        }
+        let mut cmd = std::process::Command::new(crate::launcher::login_shell());
+        cmd.arg("-l")
+            .arg("-c")
+            .arg(format!("{name} --version; {name} --help"))
+            .current_dir(std::env::temp_dir());
+        let text = super::sandbox::run_bounded(cmd, Duration::from_secs(30))
+            .ok()
+            .map(|(_, out, err)| format!("{out}\n{err}"))
+            .filter(|t| t.contains("--"));
+        cache.insert(agent, (std::time::Instant::now(), text.clone()));
+        text
     }
 
     #[cfg(test)]
@@ -173,6 +216,76 @@ pub(crate) fn agent_label(a: AgentKind) -> &'static str {
     }
 }
 
+/// The oldest Claude Code with the settings a night needs (`sandbox`).
+const CLAUDE_MIN: (u32, u32, u32) = (2, 1, 0);
+
+fn version_in(text: &str) -> Option<(u32, u32, u32)> {
+    text.split(|c: char| c.is_whitespace() || c == '(' || c == 'v')
+        .find_map(|w| {
+            let mut it = w.split('.').map(|p| p.parse::<u32>().ok());
+            Some((it.next()??, it.next()??, it.next()??))
+        })
+}
+
+/// How a night starts `agent`, restricted with its own flags (never by editing
+/// the user's config): the arguments to add, or why it can't be restricted.
+/// `help`: its `--version` and `--help` output.
+pub(crate) fn restricted_args(agent: AgentKind, help: Option<&str>) -> std::result::Result<String, String> {
+    let name = agent_label(agent);
+    match agent {
+        AgentKind::Claude => {
+            let help = help.ok_or("Claude Code's --help couldn't be read")?;
+            if !help.contains("--settings") || !help.contains("--permission-mode") {
+                return Err("this Claude Code has no --settings or --permission-mode".into());
+            }
+            match version_in(help) {
+                Some(v) if v >= CLAUDE_MIN => {}
+                Some((a, b, c)) => {
+                    return Err(format!(
+                        "Claude Code {a}.{b}.{c} is too old for its sandbox; 2.1 or later"
+                    ));
+                }
+                None => return Err("Claude Code's version couldn't be read".into()),
+            }
+            // The mode that asks before every edit and command ("default", now
+            // "manual"); never acceptEdits, auto or bypass.
+            let mode = if help.contains("\"default\"") {
+                "default"
+            } else if help.contains("\"manual\"") {
+                "manual"
+            } else {
+                return Err("this Claude Code has no mode that asks for every action".into());
+            };
+            let settings = serde_json::json!({
+                "sandbox": {
+                    "enabled": true,
+                    "failIfUnavailable": true,
+                    "allowUnsandboxedCommands": false,
+                    "autoAllowBashIfSandboxed": false,
+                    "network": { "allowedDomains": [] }
+                }
+            });
+            Ok(format!(
+                "--permission-mode {mode} --settings {}",
+                super::shell_quote(&settings.to_string())
+            ))
+        }
+        AgentKind::Codex => {
+            let help = help.ok_or("Codex's --help couldn't be read")?;
+            if !(help.contains("--sandbox") && help.contains("workspace-write")) {
+                return Err("this Codex has no --sandbox workspace-write".into());
+            }
+            if !(help.contains("--ask-for-approval") && help.contains("on-request")) {
+                return Err("this Codex has no --ask-for-approval on-request".into());
+            }
+            Ok("--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=false".into())
+        }
+        AgentKind::Antigravity | AgentKind::Pty => Err(format!(
+            "{name} can't be limited to its worktree with its own flags"
+        )),
+    }
+}
+
 /// What the attempt's agent is told.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attempt_prompt(
@@ -221,20 +334,21 @@ pub(crate) fn attempt_prompt(
         ));
     }
     p.push_str(&format!(
-        "- You're in your own git worktree, on your own branch made from {base}. Work only in this folder: anything that writes outside it is refused.\n\
-         - Try things. Commit each attempt on your branch with a clear message, including ones that didn't work out if they're worth seeing. Don't push, merge or switch branches.\n\
-         - Nobody can answer permission prompts: Styrman answers them from the night's plan. Allowed: {allowed}. Everything else is refused and logged; work around a refusal or note it.\n\
+        "- You're in your own git worktree, on your own branch made from {base}. Work only in this folder. You were started restricted: your commands run in your own sandbox (writes only here and in temp, no network), and Styrman refuses any edit or command that reaches outside this folder.\n\
+         - Try things. Commit each attempt on your branch: `git add <files>` then `git commit -m '<message>'` (a one-line message in single quotes), including ones that didn't work out if they're worth seeing. Pushing, amending, switching branches, stash, rebase, reset and git's -c/-C options are refused.\n\
+         - Nobody can answer permission prompts: Styrman answers them from the night's plan. Allowed: {allowed}; also always `git add`, `git commit -m`, `git status/diff/log/show` and `styr show <file>`. Everything else is refused and logged; work around a refusal or note it.\n\
+         - Commands may not name paths outside this folder (absolute paths elsewhere, `~`, `..` out of it); interpreters run scripts in this folder, never code given inline (`python -c`, `node -e`).\n\
          - Keep a short log in {LOG_PATH} (Styrman reads it for the morning notebook and keeps it out of the branch; don't commit it):\n\
          \x20 # <one line: what you tried>\n\
          \x20 Outcome: lead | dead end\n\
          \x20 Why: <one line: why it's worth confirming, or why it's a dead end>\n\
          \x20 ## Tried / ## What happened / ## Evidence (commands, numbers, files)\n\
-         - Show figures, plots or tables you make with `styr show <file>`, so they're kept as result packages.\n\
+         - Show figures, plots or tables you make with `styr show <file>` (a file in this folder), so they're kept as result packages.\n\
          - You have about {minutes} minutes.\n"
     ));
     if let Some(e) = eval {
         p.push_str(&format!(
-            "- At the end Styrman runs `{e}` in your worktree; its numbers are exploratory.\n"
+            "- At the end Styrman runs `{e}` in your worktree, sandboxed; its numbers are exploratory. If you change the files it names, it runs with the base's copies of them.\n"
         ));
     }
     p.push_str(
@@ -337,14 +451,16 @@ pub(crate) fn parse_eval(out: &str) -> BTreeMap<String, f64> {
 }
 
 /// How the night answers a request from one of its sessions: (allowed, why).
-/// `workspace`: what the workspace's (or the user's) Always allow rules say, if
-/// the plan takes them into account (Some(false) for a deny rule).
+/// `workspace`: what the rules say: Some(false) a workspace deny rule (always
+/// taken into account), Some(true) an Always allow rule (only with
+/// `also: workspace_rules`).
 pub(crate) fn decide(
     rules: &Unattended,
     tool: &ToolInfo,
     worktree: &Path,
     workspace: Option<bool>,
 ) -> (bool, String) {
+    use super::guard;
     use crate::daemon::learn::{inside, risky_command, tool_paths};
     let inside_ok = rules.allow.iter().any(|a| a == INSIDE_WORKTREE);
     if tool.name == crate::terminals::TRUST_FOLDER {
@@ -357,8 +473,36 @@ pub(crate) fn decide(
             )
         };
     }
+    if workspace == Some(false) {
+        return (false, "a workspace rule denies it".into());
+    }
+    if tool.kind == ToolKind::Other {
+        return (false, "a request Styrman can't read is refused at night".into());
+    }
     let all_inside = |paths: &[PathBuf]| paths.iter().all(|p| inside(worktree, p));
-    let paths = tool_paths(tool);
+    let mut paths = tool_paths(tool);
+    // Codex's patches: every file they name (moves too); headers not understood
+    // here make the whole patch unreadable.
+    if matches!(tool.name.as_str(), "apply_patch" | "ApplyPatch") {
+        let text = ["patch", "input", "command"]
+            .iter()
+            .find_map(|k| tool.input.get(*k).and_then(|v| v.as_str()))
+            .or(tool.input.as_str())
+            .unwrap_or("");
+        let parsed = styr_adapter_codex::patch_paths(text);
+        if !parsed.unknown_headers.is_empty() {
+            return (
+                false,
+                format!(
+                    "a patch with a header Styrman doesn't read ({}) is refused at night",
+                    one_line(&parsed.unknown_headers[0], 60)
+                ),
+            );
+        }
+        if let Some(p) = paths.as_mut() {
+            p.extend(parsed.paths.iter().map(PathBuf::from));
+        }
+    }
     let writes = matches!(
         tool.kind,
         ToolKind::Edit | ToolKind::Delete | ToolKind::Move
@@ -383,19 +527,22 @@ pub(crate) fn decide(
     let command = (tool.kind == ToolKind::Execute)
         .then(|| crate::policy::extract_command(tool))
         .flatten();
-    if let Some(c) = command
-        && risky_command(c)
-    {
-        return (
-            false,
-            "it could push, delete, switch branches or run anything; never at night".into(),
-        );
-    }
     if tool.kind == ToolKind::Execute && command.is_none() {
         return (false, "a command it can't read".into());
     }
-    if workspace == Some(false) {
-        return (false, "a workspace rule denies it".into());
+    if let Some(c) = command {
+        if risky_command(&guard::mask_single_quoted(c)) {
+            return (
+                false,
+                "it could push, delete, switch branches or run anything; never at night".into(),
+            );
+        }
+        if let Some(why) = guard::command_problem(c, worktree) {
+            return (false, why);
+        }
+        if let Some(b) = guard::builtin(c) {
+            return (true, format!("a night's built-in ({b})"));
+        }
     }
     for a in &rules.allow {
         let a = a.trim();
@@ -594,6 +741,11 @@ pub(crate) fn build_notebook(
             if let Some(e) = eval_words(&eval) {
                 ev.push(e);
             }
+            if let Some(c) = &a.eval_changed {
+                ev.push(format!(
+                    "it changed the evaluation ({c}); measured with the base's copy"
+                ));
+            }
             let evidence = if ev.is_empty() {
                 why.clone()
             } else {
@@ -724,6 +876,11 @@ pub(crate) fn notebook_markdown(
     if stopped && let Some(e) = &n.error {
         let _ = writeln!(s, "{e}\n");
     }
+    let _ = writeln!(
+        s,
+        "Agents ran restricted (Claude Code in its sandbox, asking for every action; Codex in its workspace-write sandbox); every request was answered by the plan's rules. The checks and `eval` ran {}.\n",
+        super::sandbox::Confinement::here().describe()
+    );
     let _ = writeln!(s, "## Leads\n");
     if nb.leads.is_empty() {
         let _ = writeln!(s, "None tonight.\n");
@@ -824,16 +981,16 @@ pub(crate) fn confirm_plan(
         })
         .unwrap_or_default();
     format!(
-        r#"# Draft confirm plan from explore night "{night}", lead {lead_no}: {title}
+        r#"# Draft confirm plan from explore night "{night_c}", lead {lead_no}: {title}
 # Not locked or started. Fill in the evaluation and metrics, then
 # `styr night check <this plan's name>`. Only a confirm night says whether it's better.
 kind: confirm
 title: {title_q}
 goal: {goal}
-baseline: {base}
+baseline: {base_q}
 variants:
   - name: lead
-    ref: {branch}
+    ref: {branch_q}
 evaluation:
 {explore_eval}  command: python eval/run.py --tasks {{tasks}} --out {{out}} --seed {{seed}}
   tasks: eval/tasks.jsonl
@@ -849,6 +1006,9 @@ budget:
   stop_at: "07:30"
 "#,
         title = one_line(&lead.title, 100),
+        night_c = one_line(night, 60),
+        base_q = yaml_str(base),
+        branch_q = yaml_str(branch),
         title_q = yaml_str(&format!("Confirm: {}", one_line(&lead.title, 90))),
         goal = yaml_str(&format!(
             "Measure whether \"{}\" holds up against {base}.",
@@ -857,49 +1017,70 @@ budget:
     )
 }
 
-/// Run `command` in `dir` (via sh), at most `timeout`; its stdout and stderr.
-fn run_shell(dir: &Path, command: &str, timeout: Duration) -> Result<(bool, String, String)> {
-    use std::io::Read;
-    let mut child = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(dir)
-        .env("STYRMAN_NIGHT", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("starting the eval command")?;
-    let mut out = child.stdout.take().context("no stdout")?;
-    let mut err = child.stderr.take().context("no stderr")?;
-    let t_out = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+/// The night's own untracked files in its folder (repo-relative): its plan, its
+/// Confirm drafts and notebook. An apply doesn't count them as uncommitted work.
+pub(crate) fn night_files(folder: &Path, name: &str) -> Vec<String> {
+    let dir = folder.join(".styrman/nights");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return vec![];
     };
-    let stdout = t_out.join().unwrap_or_default();
-    let stderr = t_err.join().unwrap_or_default();
-    match status {
-        None => bail!("timed out after {}s", timeout.as_secs()),
-        Some(st) => Ok((st.success(), stdout, stderr)),
+    let mut out: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|f| {
+            f == &format!("{name}.yaml")
+                || f == &format!("{name}.yml")
+                || f == &format!("{name}.notebook.md")
+                || (f.starts_with(&format!("{name}-lead-")) && f.ends_with(".yaml"))
+        })
+        .map(|f| format!(".styrman/nights/{f}"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The attempt log, read without following a link and at most 64 KiB: None when
+/// it isn't a plain file inside the worktree.
+pub(crate) fn read_log(tree: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = tree.join(LOG_PATH);
+    if !crate::daemon::learn::inside(tree, &path) {
+        return None;
     }
+    if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let mut buf = Vec::new();
+    f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).chars().take(20_000).collect())
+}
+
+/// The files an `eval` command names (relative paths that exist at `commit`):
+/// what an attempt mustn't change for its numbers to mean anything.
+pub(crate) fn eval_paths(repo: &Path, commit: &str, command: &str) -> Vec<String> {
+    let Some(ws) = super::guard::words(command) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for w in ws {
+        let w = w.trim_start_matches("./").trim_end_matches('/');
+        if w.is_empty()
+            || w.starts_with(['-', '/', '~', '{'])
+            || w.contains("..")
+            || w.contains(['{', '}', '='])
+        {
+            continue;
+        }
+        if git(repo, &["cat-file", "-e", &format!("{commit}:{w}")]).is_ok() && !out.contains(&w.to_owned()) {
+            out.push(w.to_owned());
+        }
+    }
+    out
 }
 
 /// The plan's `eval` in `dir`: its numbers, or why there are none.
@@ -907,16 +1088,18 @@ pub(crate) fn run_eval(
     dir: &Path,
     command: &str,
 ) -> std::result::Result<BTreeMap<String, f64>, String> {
-    let out_file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let jail = super::sandbox::Jail::new(dir).map_err(|e| format!("{e:#}"))?;
+    // The output file lives in the run's temp folder, which the jail may write.
+    let out_path = jail.tmp_path().join("eval-out.txt");
     let cmd = command.replace(
         "{out}",
-        &super::shell_quote(&out_file.path().to_string_lossy()),
+        &super::shell_quote(&out_path.to_string_lossy()),
     );
-    match run_shell(dir, &cmd, EVAL_TIMEOUT) {
+    match super::sandbox::run_shell(&jail, &cmd, EVAL_TIMEOUT) {
         Err(e) => Err(format!("{e:#}")),
         Ok((ok, stdout, stderr)) => {
             let text = if command.contains("{out}") {
-                std::fs::read_to_string(out_file.path()).unwrap_or_default()
+                std::fs::read_to_string(&out_path).unwrap_or_default()
             } else {
                 stdout
             };
@@ -1119,6 +1302,8 @@ impl Daemon {
             summary: None,
             review: None,
             used_ms: 0,
+            eval_changed: None,
+            left_branch: false,
         };
         let mut out = vec![];
         for (number, id, text) in ideas {
@@ -1191,6 +1376,40 @@ impl Daemon {
                 ));
             }
         }
+        // Every agent of the night must start restricted (its own flags), or the
+        // plan doesn't run.
+        let mut agents: Vec<AgentKind> = ideas
+            .iter()
+            .map(|(_, _, text)| {
+                idea_agent(text)
+                    .or_else(|| plan.agent_counts().ok()?.first().map(|(a, _)| *a))
+                    .unwrap_or(AgentKind::Claude)
+            })
+            .chain(plan.agent_counts().unwrap_or_default().into_iter().map(|(a, _)| a))
+            .collect();
+        agents.sort_by_key(|a| crate::budget::agent_name(*a));
+        agents.dedup();
+        for agent in agents {
+            let unrestrictable = matches!(agent, AgentKind::Antigravity | AgentKind::Pty);
+            if !unrestrictable && !launchable.contains(&agent) {
+                continue;
+            }
+            match restricted_args(agent, self.explore.help(agent).as_deref()) {
+                Ok(args) => check.notes.push(format!(
+                    "{} starts restricted: {}",
+                    agent_label(agent),
+                    one_line(&args, 200)
+                )),
+                Err(e) => check.problems.push(format!(
+                    "{} can't run unattended: {e}",
+                    agent_label(agent)
+                )),
+            }
+        }
+        check.notes.push(format!(
+            "the checks and `eval` run {}",
+            super::sandbox::Confinement::here().describe()
+        ));
         check.variants = lines.clone();
         let total: usize = ideas.len()
             + plan
@@ -1283,21 +1502,53 @@ impl Daemon {
         tool: &ToolInfo,
         options: &[PermissionOption],
     ) -> Result<Option<(PermissionOutcome, String, bool)>> {
+        let Some((s, allowed, why)) = self.night_verdict(store, session, tool)? else {
+            return Ok(None);
+        };
+        let action = action_text(tool);
+        self.log_night_answer(store, &s, session, &action, allowed, &why)?;
+        let text = if allowed {
+            format!("Night: allowed `{action}` ({why})")
+        } else {
+            format!("Night: refused `{action}` ({why})")
+        };
+        Ok(Some((outcome_for(options, allowed), text, !allowed)))
+    }
+
+    /// How a night answers a request of one of its sessions (None: not a night's).
+    fn night_verdict(
+        &self,
+        store: &crate::store::Store,
+        session: &SessionId,
+        tool: &ToolInfo,
+    ) -> Result<Option<(NightSession, bool, String)>> {
         let Some(s) = self.explore.session(session) else {
             return Ok(None);
         };
         let workspace = self.night_workspace_verdict(store, &s, session, tool)?;
         let (allowed, why) = decide(&s.rules, tool, &s.worktree, workspace);
-        let action = action_text(tool);
+        Ok(Some((s, allowed, why)))
+    }
+
+    /// Every answer goes to the notebook and the audit log.
+    fn log_night_answer(
+        &self,
+        store: &crate::store::Store,
+        s: &NightSession,
+        session: &SessionId,
+        action: &str,
+        allowed: bool,
+        why: &str,
+    ) -> Result<()> {
         store.add_unattended(
             &s.night,
             &UnattendedRow {
                 at_ms: now_ms(),
                 attempt: Some(s.attempt),
                 agent: Some(s.agent),
-                action: action.clone(),
+                action: action.to_owned(),
                 allowed,
-                why: why.clone(),
+                why: why.to_owned(),
             },
         )?;
         let _ = store.insert_audit(
@@ -1316,16 +1567,11 @@ impl Daemon {
             .session(session.as_str()),
         );
         tracing::info!(night = %s.night, %session, allowed, %action, "unattended answer: {why}");
-        let text = if allowed {
-            format!("Night: allowed `{action}` ({why})")
-        } else {
-            format!("Night: refused `{action}` ({why})")
-        };
-        Ok(Some((outcome_for(options, allowed), text, !allowed)))
+        Ok(())
     }
 
-    /// What the Always allow rules say (if the plan takes them): Some(false) a
-    /// workspace deny, Some(true) an allow.
+    /// What the rules say: Some(false) a workspace deny rule (always looked at),
+    /// Some(true) an Always allow rule (only if the plan takes them).
     fn night_workspace_verdict(
         &self,
         store: &crate::store::Store,
@@ -1334,9 +1580,6 @@ impl Daemon {
         tool: &ToolInfo,
     ) -> Result<Option<bool>> {
         use styr_core::team::ApprovalLevel;
-        if !s.rules.workspace_rules() {
-            return Ok(None);
-        }
         if store.team_mode()? == crate::policy::Mode::Team {
             let Some(w) = Self::folder_workspace(store, &s.folder)? else {
                 return Ok(None);
@@ -1344,10 +1587,13 @@ impl Daemon {
             return Ok(
                 match crate::policy::evaluate_workspace_rules(&w.rules, tool).map(|r| r.level) {
                     Some(ApprovalLevel::Deny) => Some(false),
-                    Some(ApprovalLevel::AutoAllow) => Some(true),
+                    Some(ApprovalLevel::AutoAllow) if s.rules.workspace_rules() => Some(true),
                     _ => None,
                 },
             );
+        }
+        if !s.rules.workspace_rules() {
+            return Ok(None);
         }
         if !crate::daemon::learn::enabled(store)? {
             return Ok(None);
@@ -1364,11 +1610,16 @@ impl Daemon {
     }
 
     /// Requests the agent shows in its terminal (not through a hook): answered
-    /// the same way. `seen`: the last event looked at.
-    fn answer_open_requests(&self, session: &SessionId, seen: &mut u64) {
+    /// the same way. `seen`: the last event looked at. Err: a request that
+    /// couldn't be answered (the attempt can't go on without someone there).
+    fn answer_open_requests(
+        &self,
+        session: &SessionId,
+        seen: &mut u64,
+    ) -> std::result::Result<(), String> {
         let events = match self.lock().store.events_since(session, *seen, 10_000) {
             Ok(e) => e,
-            Err(_) => return,
+            Err(_) => return Ok(()),
         };
         for ev in events {
             *seen = (*seen).max(ev.seq);
@@ -1384,17 +1635,35 @@ impl Daemon {
             if !self.request_open(session, request) {
                 continue;
             }
-            let decided = {
+            let verdict = {
                 let g = self.lock();
-                self.night_decision(&g.store, session, tool, options)
+                self.night_verdict(&g.store, session, tool)
             };
-            let Ok(Some((PermissionOutcome::Selected { option, .. }, _, _))) = decided else {
+            let Ok(Some((s, allowed, why))) = verdict else {
                 continue;
             };
-            if let Err(e) = self.answer_permission_only_for_night(session, request, &option) {
-                tracing::info!(%session, "couldn't answer a night request: {e}");
+            let action = action_text(tool);
+            let PermissionOutcome::Selected { option, .. } = outcome_for(options, allowed) else {
+                continue;
+            };
+            let answered = self.answer_permission_only_for_night(session, request, &option);
+            let g = self.lock();
+            match answered {
+                Ok(()) => {
+                    let _ = self.log_night_answer(&g.store, &s, session, &action, allowed, &why);
+                }
+                Err(e) => {
+                    let why = format!(
+                        "{} ({why}), but the answer didn't reach the agent: {}",
+                        if allowed { "allowed" } else { "refused" },
+                        one_line(&e, 120)
+                    );
+                    let _ = self.log_night_answer(&g.store, &s, session, &action, false, &why);
+                    return Err(format!("a request couldn't be answered: {}", one_line(&e, 120)));
+                }
             }
         }
+        Ok(())
     }
 
     fn answer_permission_only_for_night(
@@ -1456,6 +1725,74 @@ impl Daemon {
         }
     }
 
+    /// Stop an attempt's agent at once: no more automatic answers, its turn
+    /// interrupted, its session ended. The slow part (commit, checks, eval) comes
+    /// after, in `finish_attempt`.
+    fn halt_attempt(&self, session: &SessionId, interrupt: bool) {
+        self.explore.sessions().remove(session);
+        if interrupt {
+            self.stop_job_agent(session);
+        }
+        if self.terminals.is_live(session) {
+            let _ = self.end_session(session);
+        }
+    }
+
+    /// However a night's runner ends (done, failed, panicked, stopped): none of
+    /// its sessions keeps automatic answers, and agents still there are stopped.
+    /// Attempts still marked running or waiting are marked stopped with `why`.
+    pub(crate) fn release_night(&self, id: &str, why: &str) {
+        let mut sessions: Vec<SessionId> = {
+            let mut m = self.explore.sessions();
+            let mine: Vec<SessionId> = m
+                .iter()
+                .filter(|(_, s)| s.night == id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            m.retain(|_, s| s.night != id);
+            mine
+        };
+        let Ok(Some(row)) = self.lock().store.explore(id) else {
+            for s in &sessions {
+                self.halt_attempt(s, true);
+            }
+            return;
+        };
+        for a in &row.attempts {
+            if a.a.state == "running"
+                && let Some(s) = &a.a.session
+            {
+                sessions.push(SessionId::from(s.as_str()));
+            }
+        }
+        sessions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        sessions.dedup();
+        for s in &sessions {
+            self.halt_attempt(s, true);
+        }
+        if row
+            .attempts
+            .iter()
+            .any(|a| matches!(a.a.state.as_str(), "running" | "waiting"))
+        {
+            let at = now_ms();
+            let _ = self.update_explore(id, |e| {
+                for a in e.attempts.iter_mut() {
+                    if matches!(a.a.state.as_str(), "running" | "waiting") {
+                        a.a.state = if a.a.state == "running" { "stopped" } else { "skipped" }.into();
+                        a.a.note = Some(why.to_owned());
+                        a.a.outcome = Some("dead_end".into());
+                        a.a.progress = 1.0;
+                        a.a.finished_ms = Some(at);
+                    }
+                }
+            });
+        }
+        if !sessions.is_empty() {
+            tracing::info!(night = %id, sessions = sessions.len(), "night released: {why}");
+        }
+    }
+
     /// Start one attempt's agent in its own worktree (blocking: git).
     fn launch_attempt(
         self: &Arc<Self>,
@@ -1484,25 +1821,37 @@ impl Daemon {
         );
         let launcher = self.explore.launcher.get().cloned().unwrap_or_else(|| {
             Arc::new(
-                |d: &Arc<Daemon>, agent, repo: &Path, base: &str, stem, prompt| {
+                |d: &Arc<Daemon>, agent, repo: &Path, base: &str, commit: &str, stem, prompt| {
                     if !crate::launcher::launchable_agents().contains(&agent) {
                         bail!("{agent} isn't set up on the machine (run `styr setup`)");
                     }
+                    // Started restricted, with the agent's own flags, or not at all.
+                    let args = restricted_args(agent, d.explore.help(agent).as_deref())
+                        .map_err(|e| anyhow::anyhow!("not started unattended: {e}"))?;
                     d.launch_worktree(
                         agent,
                         repo,
                         Some(base),
+                        Some(commit),
                         Some(prompt),
                         DeviceId::from(DEVICE),
                         None,
                         None,
                         Some(stem),
-                        crate::launcher::open_terminal,
+                        move |title: &str, cwd: &Path, command: &str, launch: &str, ws: Option<&str>| {
+                            crate::launcher::open_terminal(
+                                title,
+                                cwd,
+                                &format!("{command} {args}"),
+                                launch,
+                                ws,
+                            )
+                        },
                     )
                 },
             )
         });
-        let session = launcher(self, a.a.agent, folder, &a.base, stem, prompt)?;
+        let session = launcher(self, a.a.agent, folder, &a.base, &a.base_commit, stem, prompt)?;
         let record = self
             .session_branch_record(&session)?
             .context("the attempt's session has no own branch")?;
@@ -1578,23 +1927,33 @@ impl Daemon {
             let repo = Path::new(&n.folder);
             if tree.exists() {
                 let base_commit = rec.base_commit.clone();
+                rec.left_branch = !on_branch(&tree, &branch);
                 if let Err(e) = self.tidy_attempt_tree(&tree, &branch, &base_commit, &mut rec) {
                     rec.a.note.get_or_insert_with(|| format!("{e:#}"));
                 }
+            }
+            if rec.left_branch {
+                rec.a.note = Some(format!(
+                    "it left its branch {branch}; kept as it is for a look"
+                ));
             }
             rec.commits =
                 commit_count(repo, &rec.base_commit, &format!("refs/heads/{branch}")).unwrap_or(0);
             if rec.commits > 0
                 && tree.exists()
-                && let Some(c) = self.worktree_checks(&tree)
+                && !rec.left_branch
+                && let Some(c) = self.night_checks(repo, &tree)
             {
                 rec.checks_state = Some(c.state.as_str().to_owned());
                 rec.checks = Some(c.summary);
             }
             if let Some(cmd) = plan.eval.as_deref()
                 && tree.exists()
+                && !rec.left_branch
             {
-                match run_eval(&tree, cmd) {
+                let (m, changed) = self.attempt_eval(n, index, cmd, &branch, &rec.base_commit, &tree);
+                rec.eval_changed = changed;
+                match m {
                     Ok(m) => rec.eval = m,
                     Err(e) => rec.eval_error = Some(e),
                 }
@@ -1605,9 +1964,11 @@ impl Daemon {
         if let Some(t) = rec.log.as_deref().and_then(|l| parse_log(l).title) {
             rec.a.title = t;
         }
-        // Nothing to look at: clean the worktree and branch up now.
+        // Nothing to look at: clean the worktree and branch up now (not when the
+        // agent switched its worktree elsewhere: that's kept for a look).
         if !lead
             && rec.commits == 0
+            && !rec.left_branch
             && let Some(s) = &session
             && self.session_branch_record(s)?.is_some()
         {
@@ -1633,15 +1994,20 @@ impl Daemon {
         rec: &mut AttemptRecord,
     ) -> Result<()> {
         let log_file = tree.join(LOG_PATH);
-        if let Ok(text) = std::fs::read_to_string(&log_file) {
-            rec.log = Some(text.chars().take(20_000).collect());
+        if let Some(text) = read_log(tree) {
+            rec.log = Some(text);
         }
         let in_base = git(
             tree,
             &["cat-file", "-e", &format!("{base_commit}:{LOG_PATH}")],
         )
         .is_ok();
-        if !in_base && log_file.exists() {
+        // Only the log itself (a file or a link), and only when its folder is
+        // really in the worktree.
+        let folder_inside = log_file
+            .parent()
+            .is_some_and(|p| crate::daemon::learn::inside(tree, p));
+        if !in_base && folder_inside && std::fs::symlink_metadata(&log_file).is_ok() {
             std::fs::remove_file(&log_file)?;
         }
         if !on_branch(tree, branch) {
@@ -1655,6 +2021,14 @@ impl Daemon {
 
     /// Run (or pick up) an explore night until its notebook is written.
     pub(super) async fn run_explore(self: &Arc<Self>, id: &str, flag: &AtomicBool) -> Result<()> {
+        // Whatever way this returns (an error, a panic): no automatic answers stay.
+        struct Unregister<'a>(&'a Daemon, &'a str);
+        impl Drop for Unregister<'_> {
+            fn drop(&mut self) {
+                self.0.explore.sessions().retain(|_, s| s.night != self.1);
+            }
+        }
+        let _unregister = Unregister(self, id);
         let n = self.night_row(id)?;
         let plan = Plan::parse(&n.plan_yaml)?;
         let poll = *self.explore.poll.get().unwrap_or(&POLL);
@@ -1718,6 +2092,8 @@ impl Daemon {
         let mut last_usage_ms = 0i64;
         let mut stopped = false;
         loop {
+            // Attempts that end this round: halted at once, finished together after.
+            let mut ending: Vec<(u32, End, Option<String>)> = vec![];
             let now = now_ms();
             let e = self.explore_row(id)?;
             let stop_now = should_stop();
@@ -1798,21 +2174,20 @@ impl Daemon {
                     }
                     "running" => {
                         let Some(session) = a.a.session.as_deref().map(SessionId::from) else {
-                            self.finish_blocking(
-                                &n,
-                                plan,
-                                index,
-                                End::NotStarted("no session".into()),
-                                None,
-                            )
-                            .await?;
+                            ending.push((index, End::NotStarted("no session".into()), None));
                             continue;
                         };
                         let since = a.a.started_ms.unwrap_or(now);
                         let cursor = seen.entry(index).or_insert(0);
-                        self.answer_open_requests(&session, cursor);
+                        let unanswered = self.answer_open_requests(&session, cursor).err();
                         let mut end = self.job_end_so_far(&session, since);
                         let mut note = None;
+                        if end.is_none()
+                            && let Some(m) = unanswered
+                        {
+                            end = Some(End::Budget);
+                            note = Some(format!("stopped: {m}"));
+                        }
                         if end.is_none() && grace_until.get(&index).is_some_and(|t| now >= *t) {
                             grace_until.remove(&index);
                             if !self.attempt_alive(&session) {
@@ -1839,11 +2214,15 @@ impl Daemon {
                             note = Some(format!("stopped: {w}"));
                         }
                         if let Some(end) = end {
-                            self.finish_blocking(&n, plan, index, end, note).await?;
+                            self.halt_attempt(&session, matches!(end, End::Budget));
+                            ending.push((index, end, note));
                         }
                     }
                     _ => {}
                 }
+            }
+            if !ending.is_empty() {
+                self.finish_many(&n, plan, ending).await;
             }
             let e = self.explore_row(id)?;
             if e.attempts.iter().all(|a| ended(&a.a.state)) {
@@ -1855,30 +2234,115 @@ impl Daemon {
         Ok(stopped)
     }
 
-    async fn finish_blocking(
-        self: &Arc<Self>,
-        n: &NightRow,
-        plan: &Plan,
-        index: u32,
-        end: End,
-        note: Option<String>,
-    ) -> Result<()> {
-        let (d, row, p) = (self.clone(), n.clone(), plan.clone());
-        let id = n.id.clone();
-        let res = tokio::task::spawn_blocking(move || d.finish_attempt(&row, &p, index, end, note))
-            .await?;
-        if let Err(e) = res {
-            tracing::warn!(night = %id, attempt = index, "finishing an attempt: {e:#}");
-            self.update_attempt(&id, index, |a| {
-                a.a.state = "failed".into();
-                a.a.note.get_or_insert_with(|| format!("{e:#}"));
-                a.a.outcome = Some("dead_end".into());
-                a.a.progress = 1.0;
-                a.a.finished_ms = Some(now_ms());
-            })?;
+    /// Finish attempts (commit, checks, eval: slow) side by side. An attempt
+    /// whose finishing fails or panics is marked failed.
+    async fn finish_many(self: &Arc<Self>, n: &NightRow, plan: &Plan, ending: Vec<(u32, End, Option<String>)>) {
+        let mut set = tokio::task::JoinSet::new();
+        let mut which = HashMap::new();
+        for (index, end, note) in ending {
+            let (d, row, p) = (self.clone(), n.clone(), plan.clone());
+            let h = set.spawn_blocking(move || d.finish_attempt(&row, &p, index, end, note));
+            which.insert(h.id(), index);
         }
-        tracing::info!(night = %id, attempt = index, "explore attempt ended");
-        Ok(())
+        while let Some(r) = set.join_next_with_id().await {
+            let (index, err) = match r {
+                Ok((tid, Ok(()))) => (which.get(&tid).copied(), None),
+                Ok((tid, Err(e))) => (which.get(&tid).copied(), Some(format!("{e:#}"))),
+                Err(e) => (which.get(&e.id()).copied(), Some(format!("finishing it stopped: {e}"))),
+            };
+            let Some(index) = index else { continue };
+            if let Some(e) = err {
+                tracing::warn!(night = %n.id, attempt = index, "finishing an attempt: {e}");
+                let _ = self.update_attempt(&n.id, index, |a| {
+                    a.a.state = "failed".into();
+                    a.a.note.get_or_insert(e);
+                    a.a.outcome = Some("dead_end".into());
+                    a.a.progress = 1.0;
+                    a.a.finished_ms = Some(now_ms());
+                });
+            }
+            tracing::info!(night = %n.id, attempt = index, "explore attempt ended");
+        }
+    }
+
+    /// The project's checks (as configured in the user's folder, not as the
+    /// attempt may have changed them) in the attempt's worktree, jailed.
+    fn night_checks(&self, folder: &Path, tree: &Path) -> Option<styr_core::jobs::JobChecks> {
+        let jail = match super::sandbox::Jail::new(tree) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!("night checks: no jail: {e:#}");
+                return None;
+            }
+        };
+        let inner = self.checks.shell();
+        let wrapper = jail.shell_wrapper(&inner.program, inner.login).ok()?;
+        let shell = super::super::checks::Shell {
+            program: wrapper.to_string_lossy().into_owned(),
+            login: false,
+            nice: inner.nice,
+        };
+        self.checks_in(tree, folder, &shell)
+    }
+
+    /// The plan's eval for an attempt, jailed. When the attempt changed a file the
+    /// command names, it runs in a scratch checkout of the attempt with the base's
+    /// copies of those files: (numbers, what it changed).
+    fn attempt_eval(
+        &self,
+        n: &NightRow,
+        index: u32,
+        cmd: &str,
+        branch: &str,
+        base_commit: &str,
+        tree: &Path,
+    ) -> (std::result::Result<BTreeMap<String, f64>, String>, Option<String>) {
+        let folder = Path::new(&n.folder);
+        let named = eval_paths(folder, base_commit, cmd);
+        let changed: Vec<String> = git(
+            folder,
+            &["diff", "--name-only", base_commit, &format!("refs/heads/{branch}")],
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter(|f| named.iter().any(|p| f == p || f.starts_with(&format!("{p}/"))))
+        .map(str::to_owned)
+        .collect();
+        if changed.is_empty() {
+            return (run_eval(tree, cmd), None);
+        }
+        let what = format!(
+            "{}{}",
+            changed.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+            if changed.len() > 3 { ", …" } else { "" }
+        );
+        let Ok(dir) = self
+            .nights_dir()
+            .map(|d| d.join(&n.id).join("checkouts").join(format!("eval-{}", index + 1)))
+        else {
+            return (Err("no folder for the eval".into()), Some(what));
+        };
+        let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&dir));
+        let _ = git(folder, &["worktree", "prune"]);
+        let res = (|| -> std::result::Result<BTreeMap<String, f64>, String> {
+            git(
+                folder,
+                &["worktree", "add", "--detach", "--force", &dir.to_string_lossy(), &format!("refs/heads/{branch}")],
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            for p in &named {
+                // The base's copy; files the attempt added under it go too.
+                let _ = git(&dir, &["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", p]);
+                let _ = std::fs::remove_dir_all(dir.join(p));
+                let _ = std::fs::remove_file(dir.join(p));
+                git(&dir, &["checkout", base_commit, "--", p]).map_err(|e| format!("{e:#}"))?;
+            }
+            run_eval(&dir, cmd)
+        })();
+        let _ = git(folder, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = git(folder, &["worktree", "prune"]);
+        (res, Some(what))
     }
 
     /// The plan's eval on the base, in a scratch checkout (blocking).
@@ -2132,13 +2596,14 @@ impl Daemon {
                 .as_deref()
                 .map(SessionId::from)
                 .context("that attempt never started")?;
-        let res = self.review_session_branch(
+        let res = self.review_session_branch_ignoring(
             &session,
             match action {
                 LeadAction::Apply => BranchAction::Apply,
                 LeadAction::Discard => BranchAction::Discard,
             },
             phone,
+            &night_files(Path::new(&n.folder), &n.name),
         )?;
         let review = review_word(res.branch.review);
         let idea = a.a.idea_id.clone();
