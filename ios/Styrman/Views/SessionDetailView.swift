@@ -2159,22 +2159,11 @@ struct Composer: View {
                 // always: switching layouts as you started typing made the box jump
                 // (and side by side the buttons squeezed the text into a column).
                 HStack(alignment: .bottom, spacing: 4) {
-                    TextField("Reply to \(agent)…", text: $text, axis: .vertical)
-                        .lineLimit(1...8)
-                        .focused($focused)
-                        .foregroundStyle(Theme.textPrimary)
+                    // The Mac: Return sends; Shift-Return (or Option-Return) starts a new line.
+                    MessageField(placeholder: "Reply to \(agent)…", text: $text, lines: 1...8,
+                                 focus: $focused, onReturn: { if canSend { send() } })
                         .padding(.vertical, 7)
                         .disabled(status == .done)
-                        #if targetEnvironment(macCatalyst)
-                        // The Mac: Return sends; Shift-Return (or Option-Return) starts a new
-                        // line. The text view takes the key itself, so it's caught here as
-                        // the one line break it typed.
-                        .onChange(of: text) { old, new in
-                            guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
-                            text = old
-                            if canSend { send() }
-                        }
-                        #endif
                         .onAppear {
                             if !connection.isDemo, text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
                             if let incoming = prefill {
@@ -3990,12 +3979,6 @@ enum MacImagePaste {
 
 /// Return in the Mac app's message box.
 enum ReturnKey {
-    /// The only change is one line break typed (not pasted text that has some).
-    static func typed(old: String, new: String) -> Bool {
-        new.count == old.count + 1
-            && new.filter { $0 == "\n" }.count == old.filter { $0 == "\n" }.count + 1
-    }
-
     /// Shift or Option held: Return starts a new line instead of sending. Read from
     /// AppKit's `NSEvent.modifierFlags`, the window server's live state: the game
     /// controller keyboard can miss a key's release (say, after ⌘⇧4 took the

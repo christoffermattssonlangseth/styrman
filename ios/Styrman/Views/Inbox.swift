@@ -670,11 +670,8 @@ private struct InboxCard: View {
                     .transition(.opacity)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Reply to \(session.agent.displayName)…", text: $reply, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1...5)
+                MessageField(placeholder: "Reply to \(session.agent.displayName)…", text: $reply,
+                             lines: 1...5, style: .callout, onReturn: send)
                     .padding(.horizontal, Theme.Spacing.md)
                     .padding(.vertical, 10)
                     .frame(minHeight: 44)
@@ -682,13 +679,6 @@ private struct InboxCard: View {
                     .onChange(of: reply) { _, new in
                         if !new.isEmpty, sent { sent = false }
                     }
-                    #if targetEnvironment(macCatalyst)
-                    .onChange(of: reply) { old, new in
-                        guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
-                        reply = old
-                        send()
-                    }
-                    #endif
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.subheadline.weight(.semibold))

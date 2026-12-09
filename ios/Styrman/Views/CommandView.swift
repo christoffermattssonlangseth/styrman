@@ -150,20 +150,9 @@ struct CommandView: View {
         let tints = targets.map { Theme.color(for: $0.agent) }
         let border = tints.count == 1 ? tints[0].opacity(0.65) : Theme.hairline
         return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            TextField(placeholder, text: $text, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.body)
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(2...10)
-                .focused($focused)
-                #if targetEnvironment(macCatalyst)
-                // Return sends; Shift-Return starts a new line (as in the chats).
-                .onChange(of: text) { old, new in
-                    guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
-                    text = old
-                    send()
-                }
-                #endif
+            // The Mac: Return sends; Shift-Return starts a new line (as in the chats).
+            MessageField(placeholder: placeholder, text: $text, lines: 2...10, focus: $focused,
+                         onReturn: { send() })
             HStack(spacing: Theme.Spacing.sm) {
                 IdeasButton(folder: pickedSession?.cwd,
                             machine: pickedSession.flatMap { machines.connection(for: $0.id).credentials?.deviceId }) { idea in

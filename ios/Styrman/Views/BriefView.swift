@@ -716,24 +716,14 @@ private struct BriefMemberRow: View {
                     .transition(.opacity)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Reply to \(member.agent.displayName)…", text: $reply, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1...5)
+                MessageField(placeholder: "Reply to \(member.agent.displayName)…", text: $reply,
+                             lines: 1...5, style: .callout, onReturn: send)
                     .padding(.horizontal, Theme.Spacing.md)
                     .padding(.vertical, 9)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
                     .onChange(of: reply) { _, new in
                         if !new.isEmpty, sent { sent = false }
                     }
-                    #if targetEnvironment(macCatalyst)
-                    .onChange(of: reply) { old, new in
-                        guard ReturnKey.typed(old: old, new: new), !ReturnKey.newLineHeld else { return }
-                        reply = old
-                        send()
-                    }
-                    #endif
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.footnote.weight(.bold))
