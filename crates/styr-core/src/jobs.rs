@@ -46,6 +46,48 @@ pub struct JobInfo {
     pub last_outcome: Option<JobOutcome>,
     #[serde(default)]
     pub last_run_ms: Option<i64>,
+    /// Its repository's jobs file is new or changed and nothing in it runs
+    /// until someone accepts it (see `JobsFilePending`).
+    #[serde(default)]
+    pub waiting_acceptance: bool,
+}
+
+/// A jobs file nobody has accepted yet (new, or changed since it was accepted,
+/// e.g. by a `git pull`): nothing in it runs until it's accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobsFilePending {
+    pub repo: String,
+    pub repo_name: String,
+    /// The file's SHA-256: accepting names it, so a file that changed again
+    /// since it was shown isn't accepted by mistake.
+    pub sha256: String,
+    /// No version of the file was ever accepted.
+    pub first: bool,
+    /// What changed since the accepted version (every job, when `first`).
+    #[serde(default)]
+    pub changes: Vec<JobFileChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobFileChange {
+    pub job: String,
+    pub kind: JobChangeKind,
+    /// One line per setting that differs, in words: "agent: claude → codex",
+    /// "schedule: daily 03:00", "budget: 60 → 120 min".
+    #[serde(default)]
+    pub details: Vec<String>,
+    /// The prompt's lines, each starting with "  " (same), "- " (gone) or "+ " (new);
+    /// None when the prompt didn't change.
+    #[serde(default)]
+    pub prompt_diff: Option<String>,
 }
 
 /// Why a run started.
@@ -260,6 +302,17 @@ pub enum JobsRequest {
     Discard {
         run: String,
     },
+    /// Accept the repository's jobs file as it is now (`sha256`: only if it's
+    /// still the file that was shown).
+    Accept {
+        repo: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Measure a run's branch again and rerun the checks (after it moved).
+    Recheck {
+        run: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -270,6 +323,8 @@ pub enum JobsResponse {
         runs: Vec<JobRun>,
         #[serde(default)]
         errors: Vec<JobsFileError>,
+        #[serde(default)]
+        pending: Vec<JobsFilePending>,
     },
     Check {
         jobs: Vec<JobCheck>,
@@ -282,6 +337,10 @@ pub enum JobsResponse {
         /// `git diff --stat` of the branch against its base, if it still exists.
         #[serde(default)]
         stat: Option<String>,
+    },
+    /// A jobs file accepted, in words.
+    Accepted {
+        message: String,
     },
     Reviewed {
         run: Box<JobRun>,

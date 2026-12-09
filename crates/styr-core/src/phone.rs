@@ -288,6 +288,17 @@ pub enum ClientMsg {
     GetJobRunDiff {
         run: String,
     },
+    /// Accept a repository's new or changed jobs file, the version with
+    /// `sha256` (answered with `Jobs`).
+    AcceptJobsFile {
+        repo: String,
+        sha256: String,
+    },
+    /// Measure a run's branch again and rerun its checks, e.g. after it moved
+    /// (answered with `JobRunRechecked`).
+    RecheckJobRun {
+        run: String,
+    },
     GetIdeas,
     SaveIdea {
         idea: Idea,
@@ -629,6 +640,14 @@ pub enum ServerMsg {
         runs: Vec<crate::jobs::JobRun>,
         #[serde(default)]
         errors: Vec<crate::jobs::JobsFileError>,
+        /// Jobs files waiting for someone to accept them: nothing in them runs.
+        #[serde(default)]
+        pending: Vec<crate::jobs::JobsFilePending>,
+    },
+    /// A run measured and checked again, and what came of it in words.
+    JobRunRechecked {
+        run: Box<crate::jobs::JobRun>,
+        message: String,
     },
     /// An approved or discarded run, and what happened in words.
     JobRunReviewed {
