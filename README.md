@@ -48,6 +48,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 - **🎯 Goals, tasks and rules.** Give several agents one goal and see their answers side by side, or run the same task on two agents. Queue tasks per folder for worker sessions, set standing rules per folder, and jot down ideas offline.
 - **👥 Team mode.** Share a Mac or server with colleagues: people with roles (owner, approver, member, viewer), workspaces with per-command/tool approval levels (auto-allow, member, approver-only, deny) and "Always allow in this workspace", **claim and hand off** on Inbox items with teammate notes and Mine/Unclaimed/All filtering, approvals routed to the right people, and an audit log of who did what (`styr team on`, see the [guide](docs/guide.md#team-mode)).
 - **💻 Also on your Mac.** The same app builds for the Mac (Mac Catalyst), with the session list on the left and the open session on the right. Return sends, Shift-Return adds a new line, `⌘N` starts a session and `⌘,` opens settings.
+- **🛟 Agent updates, checked.** When Claude Code, Codex or agy updates, Styrman checks the new version on its own, approval menus included, and tells you before a changed screen leaves you stuck (`styr agents`).
 - **📊 Check your headroom.** With Karv on your Mac, see how much of each plan is left and when it resets.
 
 ## Nothing changes at your desk
