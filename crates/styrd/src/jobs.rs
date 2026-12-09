@@ -16,7 +16,7 @@
 use super::{BusMsg, Daemon};
 use crate::policy::{Mode, Person, Role};
 use crate::push::Notification;
-use crate::store::jobs_store::{JobState, RunRow};
+use crate::store::jobs_store::{AcceptedFile, JobState, RunRow};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,8 +27,9 @@ use styr_core::checks::ChecksState;
 use styr_core::event::{EventKind, TurnEndReason, now_ms};
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::jobs::{
-    CONFIG_PATH, HISTORY, JobCheck, JobChecks, JobInfo, JobOutcome, JobReview, JobRun,
-    JobsFileError, JobsRequest, JobsResponse, RunTrigger, TriggerKind,
+    CONFIG_PATH, HISTORY, JobChangeKind, JobCheck, JobChecks, JobFileChange, JobInfo, JobOutcome,
+    JobReview, JobRun, JobsFileError, JobsFilePending, JobsRequest, JobsResponse, RunTrigger,
+    TriggerKind,
 };
 use styr_core::phone::ServerMsg;
 
@@ -56,10 +57,18 @@ const MAX_DIFF: usize = 400 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often a waiting run looks at its session besides the events.
 const RECHECK: Duration = Duration::from_secs(30);
+/// After a restart, how long a run's agent has to reconnect before it counts as gone.
+const PICKUP_GRACE: Duration = Duration::from_secs(90);
+/// The identity of styrd's own commit of left-over work, when git has none.
+const FALLBACK_NAME: &str = "Styrman";
+const FALLBACK_EMAIL: &str = "styrman@localhost";
 
 /// Starts an agent: the agent, the worktree, the prompt, the person it's for.
 pub(crate) type Launch =
     Arc<dyn Fn(&Arc<Daemon>, AgentKind, &Path, String, Option<&str>) -> Result<SessionId> + Send + Sync>;
+
+/// Whether a session's agent is still there.
+type Alive = Arc<dyn Fn(&SessionId) -> bool + Send + Sync>;
 
 /// The daemon's part (a field of [`Daemon`]).
 #[derive(Default)]
@@ -76,6 +85,17 @@ pub struct Jobs {
     launcher: OnceLock<Launch>,
     /// Tests: an agent near its limit, without reading the usage sources.
     near_limit: OnceLock<Arc<dyn Fn(AgentKind) -> Option<String> + Send + Sync>>,
+    /// Tests: whether a session's agent is still there (else its terminal),
+    /// and how long a picked-up run's agent has to reconnect.
+    alive: OnceLock<Alive>,
+    pickup_grace: OnceLock<Duration>,
+    /// Held while deciding whether a run may start and recording it, so two
+    /// starts of one job (a tick and a manual run) can't both pass.
+    starting: Mutex<()>,
+    /// Held while a run is approved, discarded or rechecked.
+    reviewing: Mutex<()>,
+    /// The previous tick's time: a job its tick didn't see is new at the next.
+    prev_tick_ms: Mutex<Option<i64>>,
 }
 
 impl Jobs {
@@ -88,6 +108,16 @@ impl Jobs {
     pub(crate) fn use_near_limit(&self, f: Arc<dyn Fn(AgentKind) -> Option<String> + Send + Sync>) {
         let _ = self.near_limit.set(f);
     }
+
+    #[cfg(test)]
+    pub(crate) fn use_alive(&self, f: Alive, grace: Duration) {
+        let _ = self.alive.set(f);
+        let _ = self.pickup_grace.set(grace);
+    }
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 // ------------------------------------------------------------------- git
@@ -102,13 +132,158 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(out.trim().to_owned())
 }
 
-/// The repository's top folder holding `dir` (canonical).
+/// The repository's top folder holding `dir` (canonical). Inside the git
+/// folder (a job run's worktree is there), the repository's main checkout: a
+/// run's worktree is never a repository with jobs of its own.
 pub(crate) fn repo_top(dir: &Path) -> Result<PathBuf> {
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let top = git(&dir, &["rev-parse", "--show-toplevel"])
-        .with_context(|| format!("{} isn't in a git repository", dir.display()))?;
+    let not_git = || format!("{} isn't in a git repository", dir.display());
+    let common = git(&dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .with_context(not_git)?;
+    let common = PathBuf::from(common);
+    let common = common.canonicalize().unwrap_or(common);
+    if dir.starts_with(&common) {
+        // The first worktree git lists is the main one (none for a bare repo).
+        let main = git(&dir, &["worktree", "list", "--porcelain"])?
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("worktree "))
+            .map(PathBuf::from)
+            .filter(|m| !m.starts_with(&common) && m.join(".git").exists())
+            .with_context(|| {
+                format!("{} is inside a git folder, not a checkout", dir.display())
+            })?;
+        return Ok(main.canonicalize().unwrap_or(main));
+    }
+    let top = git(&dir, &["rev-parse", "--show-toplevel"]).with_context(not_git)?;
     let top = PathBuf::from(top);
     Ok(top.canonicalize().unwrap_or(top))
+}
+
+/// Inside a `.git` folder (a run's worktree, say): never a jobs repository.
+fn in_git_folder(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == ".git")
+}
+
+fn sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A line diff of two prompts: each line starts with "  ", "- " or "+ ".
+pub(crate) fn line_diff(old: &str, new: &str) -> String {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    // Longest common subsequence; prompts are short.
+    let mut lcs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, vec![]);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            out.push(format!("  {}", a[i]));
+            (i, j) = (i + 1, j + 1);
+        } else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
+            out.push(format!("- {}", a[i]));
+            i += 1;
+        } else {
+            out.push(format!("+ {}", b[j]));
+            j += 1;
+        }
+    }
+    out.join("\n")
+}
+
+/// A job's settings in words, by name (for what changed in a jobs file).
+fn settings(def: &JobDef) -> Vec<(&'static str, String)> {
+    let mut out = vec![("agent", def.agent.to_string())];
+    match &def.trigger {
+        Trigger::Schedule(_) => {
+            out.push(("schedule", def.schedule_text.clone().unwrap_or_default()))
+        }
+        Trigger::Watch { folder, min_gap } => {
+            out.push(("watch", format!("{folder} (at most every {min_gap} min)")))
+        }
+    }
+    out.push((
+        "base",
+        def.base.clone().unwrap_or_else(|| "the checkout's branch".into()),
+    ));
+    out.push(("budget", format!("{} min", def.budget)));
+    out.push(("enabled", if def.enabled { "yes" } else { "no" }.into()));
+    out
+}
+
+/// What changed from the accepted jobs to the file's (all of them, with none accepted).
+pub(crate) fn file_changes(old: Option<&[JobDef]>, new: &[JobDef]) -> Vec<JobFileChange> {
+    let old = old.unwrap_or_default();
+    let mut out = vec![];
+    for n in new {
+        match old.iter().find(|o| o.name == n.name) {
+            None => out.push(JobFileChange {
+                job: n.name.clone(),
+                kind: JobChangeKind::Added,
+                details: settings(n).into_iter().map(|(k, v)| format!("{k}: {v}")).collect(),
+                prompt_diff: Some(line_diff("", &n.prompt)),
+            }),
+            Some(o) => {
+                let details: Vec<String> = settings(o)
+                    .into_iter()
+                    .zip(settings(n))
+                    .filter(|(a, b)| a != b)
+                    .map(|((k, a), (k2, b))| {
+                        if k == k2 {
+                            format!("{k}: {a} → {b}")
+                        } else {
+                            format!("{k}: {a} → {k2}: {b}")
+                        }
+                    })
+                    .collect();
+                let prompt_diff = (o.prompt != n.prompt).then(|| line_diff(&o.prompt, &n.prompt));
+                if !details.is_empty() || prompt_diff.is_some() {
+                    out.push(JobFileChange {
+                        job: n.name.clone(),
+                        kind: JobChangeKind::Changed,
+                        details,
+                        prompt_diff,
+                    });
+                }
+            }
+        }
+    }
+    for o in old.iter().filter(|o| !new.iter().any(|n| n.name == o.name)) {
+        out.push(JobFileChange {
+            job: o.name.clone(),
+            kind: JobChangeKind::Removed,
+            details: vec![],
+            prompt_diff: None,
+        });
+    }
+    out
+}
+
+/// A repository's jobs file as it is now, against the accepted one.
+pub(crate) struct FileStatus {
+    /// None without a file.
+    pub text: Option<String>,
+    pub sha256: String,
+    pub accepted: Option<AcceptedFile>,
+}
+
+impl FileStatus {
+    /// Its jobs may run: the file is the accepted one (or there's none).
+    pub(crate) fn is_accepted(&self) -> bool {
+        self.text.is_none() || self.accepted.as_ref().is_some_and(|a| a.sha256 == self.sha256)
+    }
 }
 
 fn repo_name(repo: &str) -> String {
@@ -272,8 +447,42 @@ pub(crate) enum End {
     Budget,
     /// Gone while styrd was down.
     Lost,
+    /// Its agent wasn't there any more when styrd picked the run up.
+    Gone,
     /// Couldn't start (no session).
     NotStarted(String),
+}
+
+/// Commit what an agent left uncommitted in `tree`: never signed (no one is
+/// there to unlock a key), and as Styrman when git has no identity.
+fn commit_left_over(tree: &Path, job: &str) -> Result<()> {
+    git(tree, &["add", "-A"])?;
+    let msg = format!("Uncommitted work left by job {job}");
+    let mut args = vec!["-c", "commit.gpgsign=false"];
+    let name = git(tree, &["config", "user.name"]).unwrap_or_default();
+    let email = git(tree, &["config", "user.email"]).unwrap_or_default();
+    let (fallback_name, fallback_email) = (
+        format!("user.name={FALLBACK_NAME}"),
+        format!("user.email={FALLBACK_EMAIL}"),
+    );
+    if name.is_empty() {
+        args.extend(["-c", &fallback_name]);
+    }
+    if email.is_empty() {
+        args.extend(["-c", &fallback_email]);
+    }
+    args.extend(["commit", "-q", "--no-verify", "-m", &msg]);
+    git(tree, &args)?;
+    Ok(())
+}
+
+/// What `jobs_list` finds.
+#[derive(Default)]
+pub(crate) struct JobsListing {
+    pub jobs: Vec<JobInfo>,
+    pub runs: Vec<JobRun>,
+    pub errors: Vec<JobsFileError>,
+    pub pending: Vec<JobsFilePending>,
 }
 
 /// Where `need` is checked against people: the repos a person sees.
@@ -346,6 +555,50 @@ impl Daemon {
         Ok(())
     }
 
+    /// The repository at `raw` (a path from a phone or the CLI) for `person`:
+    /// owners and approvers only when `act`, and only in their scope, checked
+    /// before the path is looked at on disk and again after.
+    pub(crate) fn job_repo_for(&self, person: Option<&Person>, raw: &str, act: bool) -> Result<PathBuf> {
+        let personal = self.lock().store.team_mode()? == Mode::Personal;
+        if act && !personal {
+            let p = person.context("Not allowed: this device isn't linked to a person.")?;
+            ensure!(
+                matches!(p.role, Role::Owner | Role::Approver),
+                "Not allowed: only owners and approvers can run, pause, accept, approve or discard jobs."
+            );
+        }
+        let scope = self.jobs_scope(person)?;
+        let outside = "Not allowed: that repository isn't in one of your workspaces.";
+        ensure!(in_scope(&scope, raw), outside);
+        let top = repo_top(Path::new(raw))?;
+        ensure!(in_scope(&scope, &top.to_string_lossy()), outside);
+        Ok(top)
+    }
+
+    /// Whether `device`'s phone gets the push about run `request` ("job-<id>"):
+    /// in team mode only a person who sees the run's repository.
+    pub(crate) fn can_receive_job_push(&self, device: &str, request: Option<&str>) -> Result<bool> {
+        let person = {
+            let g = self.lock();
+            let Some(person) = g.store.active_phone_person(device)? else {
+                return Ok(false);
+            };
+            if g.store.team_mode()? == Mode::Personal {
+                return Ok(true);
+            }
+            if g.store.reauth_required(device)? {
+                return Ok(false);
+            }
+            let Some(person) = person else { return Ok(false) };
+            person
+        };
+        let Some(id) = request.and_then(|r| r.strip_prefix("job-")) else {
+            return Ok(false);
+        };
+        let repo = self.job_run_repo(id)?;
+        Ok(in_scope(&self.jobs_scope(Some(&person))?, &repo))
+    }
+
     /// Who a run's session belongs to: `actor`, else in team mode the owner.
     fn job_owner(&self, actor: Option<&str>) -> Result<Option<String>> {
         if let Some(a) = actor {
@@ -364,6 +617,11 @@ impl Daemon {
     }
 
     pub(crate) fn register_job_repo(&self, repo: &Path) -> Result<()> {
+        ensure!(
+            !in_git_folder(repo),
+            "{} is inside a git folder (a job run's worktree?), not a repository",
+            repo.display()
+        );
         let added = self
             .lock()
             .store
@@ -393,7 +651,7 @@ impl Daemon {
                     continue;
                 };
                 // A job's own worktree (in .git) isn't a repository of its own.
-                if top.components().any(|c| c.as_os_str() == ".git") {
+                if in_git_folder(top) {
                     continue;
                 }
                 if tops.insert(top.to_path_buf()) && top.join(CONFIG_PATH).is_file() {
@@ -407,8 +665,72 @@ impl Daemon {
             .unwrap_or_default()
             .into_iter()
             .map(PathBuf::from)
-            .filter(|r| r.join(CONFIG_PATH).is_file())
+            .filter(|r| !in_git_folder(r) && r.join(CONFIG_PATH).is_file())
             .collect()
+    }
+
+    /// `repo`'s jobs file now, and the version someone accepted.
+    pub(crate) fn file_status(&self, repo: &Path) -> Result<FileStatus> {
+        let text = match std::fs::read_to_string(repo.join(CONFIG_PATH)) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => bail!("{CONFIG_PATH}: {e}"),
+        };
+        let accepted = self.lock().store.accepted_jobs_file(&repo.to_string_lossy())?;
+        Ok(FileStatus {
+            sha256: text.as_deref().map(sha256).unwrap_or_default(),
+            text,
+            accepted,
+        })
+    }
+
+    /// The file waiting to be accepted, if `repo`'s is new or changed (and reads).
+    fn pending_file(&self, repo: &Path) -> Result<Option<JobsFilePending>> {
+        let st = self.file_status(repo)?;
+        if st.is_accepted() {
+            return Ok(None);
+        }
+        let Some(text) = &st.text else { return Ok(None) };
+        let Ok(new) = config::parse(text) else {
+            return Ok(None);
+        };
+        let old = st.accepted.as_ref().and_then(|a| config::parse(&a.text).ok());
+        let key = repo.to_string_lossy().into_owned();
+        Ok(Some(JobsFilePending {
+            repo_name: repo_name(&key),
+            repo: key,
+            sha256: st.sha256.clone(),
+            first: st.accepted.is_none(),
+            changes: file_changes(old.as_deref(), &new),
+        }))
+    }
+
+    /// Accept `repo`'s jobs file as it is (only the version `sha` when given).
+    pub(crate) fn accept_jobs_file(&self, repo: &Path, sha: Option<&str>, by: Option<&str>) -> Result<String> {
+        let st = self.file_status(repo)?;
+        let text = st
+            .text
+            .with_context(|| format!("no {CONFIG_PATH} in {}", repo.display()))?;
+        if let Some(sha) = sha {
+            ensure!(
+                sha == st.sha256,
+                "{CONFIG_PATH} changed again since it was shown; look at it again before accepting"
+            );
+        }
+        let jobs = config::parse(&text)
+            .map_err(|e| anyhow::anyhow!("{CONFIG_PATH} has a mistake, so it can't be accepted: {e}"))?;
+        let key = repo.to_string_lossy().into_owned();
+        self.register_job_repo(repo)?;
+        self.lock()
+            .store
+            .accept_jobs_file(&key, &st.sha256, &text, by, now_ms())?;
+        tracing::info!(repo = %key, by, "jobs file accepted");
+        self.jobs_changed();
+        let n = jobs.len();
+        Ok(format!(
+            "accepted {CONFIG_PATH} ({n} job{}); its jobs run from now on",
+            if n == 1 { "" } else { "s" }
+        ))
     }
 
     /// The jobs in `repo`'s file (none without one), or what's wrong with it.
@@ -427,7 +749,7 @@ impl Daemon {
         })
     }
 
-    fn job_info(&self, repo: &str, def: &JobDef, now: i64) -> Result<JobInfo> {
+    fn job_info(&self, repo: &str, def: &JobDef, now: i64, accepted: bool) -> Result<JobInfo> {
         let (state, last) = {
             let g = self.lock();
             (
@@ -442,7 +764,7 @@ impl Daemon {
             }
         };
         let next_run_ms = match &def.trigger {
-            Trigger::Schedule(s) if def.enabled && !state.paused => Some(
+            Trigger::Schedule(s) if def.enabled && !state.paused && accepted => Some(
                 state
                     .next_due_ms
                     .filter(|_| state.schedule == def.schedule_text)
@@ -467,30 +789,41 @@ impl Daemon {
             next_run_ms,
             last_outcome: last.as_ref().map(|r| r.run.outcome),
             last_run_ms: last.as_ref().map(|r| r.run.started_ms),
+            waiting_acceptance: !accepted,
         })
     }
 
-    /// Jobs, runs and broken files of `repo` (or of every repo in `scope`).
+    /// Jobs, runs, broken files and files waiting to be accepted of `repo`
+    /// (or of every repo in `scope`).
     pub(crate) fn jobs_list(
         &self,
         repo: Option<&Path>,
         scope: &Option<Vec<PathBuf>>,
-    ) -> Result<(Vec<JobInfo>, Vec<JobRun>, Vec<JobsFileError>)> {
+    ) -> Result<JobsListing> {
         let now = now_ms();
         let repos: Vec<PathBuf> = match repo {
             Some(r) => vec![r.to_path_buf()],
             None => self.job_repos(now),
         };
-        let (mut jobs, mut runs, mut errors) = (vec![], vec![], vec![]);
+        let mut out = JobsListing::default();
+        let JobsListing {
+            jobs,
+            runs,
+            errors,
+            pending,
+        } = &mut out;
         for r in repos {
             let key = r.to_string_lossy().into_owned();
             if !in_scope(scope, &key) {
                 continue;
             }
+            let waiting = self.pending_file(&r)?;
+            let accepted = waiting.is_none();
+            pending.extend(waiting);
             match Self::read_jobs(&r) {
                 Ok(defs) => {
                     for d in &defs {
-                        jobs.push(self.job_info(&key, d, now)?);
+                        jobs.push(self.job_info(&key, d, now, accepted)?);
                     }
                 }
                 Err(message) => errors.push(JobsFileError {
@@ -507,20 +840,26 @@ impl Daemon {
             );
         }
         runs.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then(b.id.cmp(&a.id)));
-        Ok((jobs, runs, errors))
+        Ok(out)
     }
 
     pub(crate) fn jobs_message(&self, repo: Option<&str>, person: Option<&Person>) -> Result<ServerMsg> {
         let scope = self.jobs_scope(person)?;
         let repo = match repo.map(str::trim).filter(|r| !r.is_empty()) {
-            Some(r) => Some(repo_top(Path::new(r))?),
+            // In scope before it's looked at, and registered only then.
+            Some(r) => Some(self.job_repo_for(person, r, false)?),
             None => None,
         };
         if let Some(r) = &repo {
             let _ = self.register_job_repo(r);
         }
-        let (jobs, runs, errors) = self.jobs_list(repo.as_deref(), &scope)?;
-        Ok(ServerMsg::Jobs { jobs, runs, errors })
+        let l = self.jobs_list(repo.as_deref(), &scope)?;
+        Ok(ServerMsg::Jobs {
+            jobs: l.jobs,
+            runs: l.runs,
+            errors: l.errors,
+            pending: l.pending,
+        })
     }
 
     // ---------------------------------------------------------------- runs
@@ -582,6 +921,7 @@ impl Daemon {
             },
             worktree: None,
             budget_min: def.budget,
+            tip: None,
         }
     }
 
@@ -593,6 +933,11 @@ impl Daemon {
         }
         if runs.iter().any(|r| r.run.waiting()) {
             return Ok(Some("the previous run is waiting for review".into()));
+        }
+        if self.lock().store.unreadable_job_runs(repo, &def.name)? > 0 {
+            return Ok(Some(
+                "a previous run's record doesn't read (see styrd's log); it may still be going".into(),
+            ));
         }
         if check_usage {
             let near = match self.jobs.near_limit.get() {
@@ -636,17 +981,21 @@ impl Daemon {
         actor: Option<&str>,
     ) -> Result<RunRow> {
         let key = repo.to_string_lossy().into_owned();
-        if let Some(why) = self.job_blocked(&key, def, false)? {
-            bail!("{} can't run now: {why}", def.name);
-        }
-        let now = now_ms();
-        let mut row = Self::new_run(&key, def, trigger, now);
-        row.run.new_files = files.clone();
-        self.save_run(&row)?;
+        let mut row = {
+            // Checked and recorded under one lock: no second run slips in between.
+            let _one = locked(&self.jobs.starting);
+            if let Some(why) = self.job_blocked(&key, def, false)? {
+                bail!("{} can't run now: {why}", def.name);
+            }
+            let mut row = Self::new_run(&key, def, trigger, now_ms());
+            row.run.new_files = files.clone();
+            self.save_run(&row)?;
+            row
+        };
         match self.prepare_and_launch(repo, def, &mut row, &files, actor) {
             Ok(()) => {
                 self.save_run(&row)?;
-                self.spawn_job_waiter(&row.run.id);
+                self.spawn_job_waiter(&row.run.id, false);
                 Ok(row)
             }
             Err(e) => {
@@ -714,12 +1063,15 @@ impl Daemon {
         let owner = self.job_owner(actor)?;
         let session = (self.launcher())(self, def.agent, &tree, text, owner.as_deref())?;
         row.run.session = Some(session.clone());
+        // Kept before anything else: a crash now still finds the live agent.
+        self.save_run(row)?;
         let _ = self.rename_shared(&session, &format!("job · {}", def.name));
         tracing::info!(repo = %repo.display(), job = %def.name, %branch, %session, "job run started");
         Ok(())
     }
 
-    fn spawn_job_waiter(self: &Arc<Self>, id: &str) {
+    /// `resumed`: picked up after a restart (its agent must reconnect).
+    fn spawn_job_waiter(self: &Arc<Self>, id: &str, resumed: bool) {
         {
             let mut w = self.jobs.waiting.lock().unwrap_or_else(|p| p.into_inner());
             if !w.insert(id.to_owned()) {
@@ -729,7 +1081,7 @@ impl Daemon {
         let d = self.clone();
         let id = id.to_owned();
         tokio::spawn(async move {
-            let end = d.wait_job_run(&id).await;
+            let end = d.wait_job_run(&id, resumed).await;
             let d2 = d.clone();
             let id2 = id.clone();
             let _ = tokio::task::spawn_blocking(move || d2.finish_job_run(&id2, end)).await;
@@ -743,7 +1095,7 @@ impl Daemon {
 
     /// Wait for the run's agent to stop: its turn ends, its session ends, or the
     /// budget runs out (then its turn is stopped).
-    async fn wait_job_run(self: &Arc<Self>, id: &str) -> End {
+    async fn wait_job_run(self: &Arc<Self>, id: &str, resumed: bool) -> End {
         let Ok(row) = self.job_run_row(id) else {
             return End::Lost;
         };
@@ -759,11 +1111,28 @@ impl Daemon {
         if let Some(end) = self.job_end_so_far(&session, row.run.started_ms) {
             return end;
         }
+        // Picked up after a restart: its agent reconnects within the grace, or
+        // it ended while styrd was down (else this would wait out the budget).
+        let mut grace = resumed.then(|| {
+            tokio::time::Instant::now() + *self.jobs.pickup_grace.get().unwrap_or(&PICKUP_GRACE)
+        });
         loop {
+            let check_alive = async {
+                match grace {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {
-                    let _ = self.interrupt(&session);
+                    self.stop_job_agent(&session);
                     return End::Budget;
+                }
+                _ = check_alive => {
+                    grace = None;
+                    if !self.job_agent_alive(&session) {
+                        return self.job_end_so_far(&session, row.run.started_ms).unwrap_or(End::Gone);
+                    }
                 }
                 _ = tokio::time::sleep(RECHECK) => {
                     if let Some(end) = self.job_end_so_far(&session, row.run.started_ms) {
@@ -793,6 +1162,22 @@ impl Daemon {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return End::Lost,
                 },
             }
+        }
+    }
+
+    fn job_agent_alive(&self, session: &SessionId) -> bool {
+        match self.jobs.alive.get() {
+            Some(f) => f(session),
+            None => self.terminals.is_live(session),
+        }
+    }
+
+    /// Past its budget: stop the agent's turn, and if that can't be done, end
+    /// its session (so it doesn't go on committing to the branch).
+    fn stop_job_agent(&self, session: &SessionId) {
+        if let Err(e) = self.interrupt(session) {
+            tracing::info!(%session, "couldn't stop a job's turn ({e:#}); ending its session");
+            let _ = self.end_session(session);
         }
     }
 
@@ -887,6 +1272,7 @@ impl Daemon {
             End::SessionEnded => Some("the agent's session ended before its turn did".to_owned()),
             End::Budget => Some(format!("ran past its budget of {} min", row.budget_min)),
             End::Lost => Some("the session was lost while Styrman restarted".to_owned()),
+            End::Gone => Some("the agent was gone when Styrman restarted (it ended while Styrman was down)".to_owned()),
             End::NotStarted(m) => Some(format!("couldn't start: {}", first_line(m))),
         };
         let summary = match &end {
@@ -906,15 +1292,33 @@ impl Daemon {
             self.after_run(&row);
             return Ok(());
         };
-        if let Some(tree) = &tree
-            && !git(tree, &["status", "--porcelain"])?.is_empty()
-        {
-            let msg = format!("Uncommitted work left by job {}", row.run.job);
-            let committed = git(tree, &["add", "-A"])
-                .and_then(|_| git(tree, &["commit", "-q", "--no-verify", "-m", &msg]));
-            if let Err(e) = committed {
-                reason.get_or_insert_with(|| format!("couldn't commit the work it left: {e:#}"));
+        // Anything that leaves work only in the worktree keeps it (and the branch).
+        let mut keep = false;
+        // The worktree must still be on the run's branch: an agent that switched
+        // it (to the base, say) has work on another branch, which styrd leaves be.
+        let on_branch = match &tree {
+            Some(t) => {
+                let head = git(t, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_default();
+                if head == format!("refs/heads/{branch}") {
+                    true
+                } else {
+                    let now_on = head.strip_prefix("refs/heads/").unwrap_or("a detached HEAD");
+                    reason = Some(format!(
+                        "the agent left its branch {branch} (its worktree is on {now_on}); nothing was committed or cleaned up"
+                    ));
+                    keep = true;
+                    false
+                }
             }
+            None => true,
+        };
+        if on_branch
+            && let Some(tree) = &tree
+            && !git(tree, &["status", "--porcelain"])?.is_empty()
+            && let Err(e) = commit_left_over(tree, &row.run.job)
+        {
+            reason.get_or_insert_with(|| format!("couldn't commit the work it left: {e:#}"));
+            keep = true;
         }
         let range = format!("{base_commit}..refs/heads/{branch}");
         row.run.commits = git(&repo, &["rev-list", "--count", &range])
@@ -926,7 +1330,9 @@ impl Daemon {
                 .unwrap_or_default(),
         );
         (row.run.files_changed, row.run.insertions, row.run.deletions) = (files, ins, del);
+        row.tip = git(&repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).ok();
         if row.run.commits > 0
+            && on_branch
             && let Some(tree) = &tree
         {
             row.run.checks = self.job_checks(tree);
@@ -936,14 +1342,14 @@ impl Daemon {
                 reason.get_or_insert_with(|| format!("checks failed: {}", c.summary));
             }
         }
-        row.run.outcome = match (row.run.commits > 0, reason.is_some()) {
+        row.run.outcome = match (row.run.commits > 0 || keep, reason.is_some()) {
             (false, false) => JobOutcome::NoChange,
             (true, false) => JobOutcome::Ready,
             (_, true) => JobOutcome::Failed,
         };
         row.run.reason = reason;
         row.run.finished_ms = Some(now_ms());
-        if row.run.commits == 0 {
+        if row.run.commits == 0 && !keep {
             // Nothing to review: the agent, the worktree and the branch go.
             self.end_job_session(&row);
             self.remove_worktree(&row);
@@ -1034,6 +1440,7 @@ impl Daemon {
     /// Approve a run: fast-forward its base in the user's checkout when that's
     /// on the base and clean (deleting the run's branch), else keep the branch.
     pub(crate) fn approve_job_run(&self, id: &str) -> Result<(RunRow, String)> {
+        let _one = locked(&self.jobs.reviewing);
         let mut row = self.job_run_row(id)?;
         ensure!(
             row.run.waiting(),
@@ -1046,6 +1453,18 @@ impl Daemon {
         let branch = row.run.branch.clone().context("the run has no branch")?;
         let base = row.run.base.clone().context("the run has no base")?;
         ensure!(branch_exists(&repo, &branch), "branch {branch} is gone");
+        // Only what was checked: a branch that moved since (the agent went on
+        // after its budget, say) is looked at again first.
+        let tip = git(&repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+        if let Some(checked) = &row.tip {
+            ensure!(
+                *checked == tip,
+                "branch {branch} moved since the run ended ({} → {}); recheck the run (`styr jobs recheck {}`) and look at it again",
+                short(checked, 8).trim_end_matches('…'),
+                short(&tip, 8).trim_end_matches('…'),
+                short(&row.run.id, 10).trim_end_matches('…'),
+            );
+        }
         self.end_job_session(&row);
         self.remove_worktree(&row);
         row.worktree = None;
@@ -1067,9 +1486,18 @@ impl Daemon {
                 format!("branch {branch} is ready to merge (your checkout has uncommitted changes)"),
             )
         } else {
-            match git(&repo, &["merge", "--ff-only", "--quiet", &format!("refs/heads/{branch}")]) {
+            // What the run changed: once merged, not new files for a watch job.
+            let paths: Vec<String> = row
+                .run
+                .base_commit
+                .as_deref()
+                .and_then(|b| git(&repo, &["diff", "--name-only", "--no-renames", b, &tip]).ok())
+                .map(|out| out.lines().map(str::to_owned).collect())
+                .unwrap_or_default();
+            match git(&repo, &["merge", "--ff-only", "--quiet", &tip]) {
                 Ok(_) => {
                     let _ = git(&repo, &["branch", "-D", &branch]);
+                    self.watch_saw(&row.run.repo, &row.run.job, &paths);
                     (
                         JobReview::Merged,
                         format!("{base} fast-forwarded to {branch} ({commits})"),
@@ -1089,6 +1517,7 @@ impl Daemon {
 
     /// Discard a run: its session ends, its worktree and branch go.
     pub(crate) fn discard_job_run(&self, id: &str) -> Result<(RunRow, String)> {
+        let _one = locked(&self.jobs.reviewing);
         let mut row = self.job_run_row(id)?;
         ensure!(
             row.run.waiting(),
@@ -1107,6 +1536,82 @@ impl Daemon {
         row.run.needs_review = false;
         self.save_run(&row)?;
         Ok((row, "discarded: worktree and branch removed".into()))
+    }
+
+    /// Measure a waiting run's branch again and rerun its checks (after it
+    /// moved): its agent is stopped first, and the outcome follows the branch.
+    pub(crate) fn recheck_job_run(&self, id: &str) -> Result<(RunRow, String)> {
+        let _one = locked(&self.jobs.reviewing);
+        let mut row = self.job_run_row(id)?;
+        ensure!(
+            row.run.waiting(),
+            "run {} has nothing to recheck ({})",
+            short(&row.run.id, 10),
+            row.run.outcome.as_str()
+        );
+        let repo = PathBuf::from(&row.run.repo);
+        let branch = row.run.branch.clone().context("the run has no branch")?;
+        let base_commit = row.run.base_commit.clone().context("the run has no base")?;
+        ensure!(branch_exists(&repo, &branch), "branch {branch} is gone");
+        self.end_job_session(&row);
+        let tree = row.worktree.clone().map(PathBuf::from).filter(|t| t.exists());
+        let mut reason = None;
+        if let Some(t) = &tree {
+            let head = git(t, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_default();
+            if head != format!("refs/heads/{branch}") {
+                reason = Some(format!("the run's worktree isn't on {branch} any more"));
+            }
+        }
+        row.run.commits = git(&repo, &["rev-list", "--count", &format!("{base_commit}..refs/heads/{branch}")])?
+            .parse()
+            .unwrap_or(0);
+        let (files, ins, del) = shortstat(
+            &git(&repo, &["diff", "--shortstat", &base_commit, &format!("refs/heads/{branch}")])
+                .unwrap_or_default(),
+        );
+        (row.run.files_changed, row.run.insertions, row.run.deletions) = (files, ins, del);
+        row.tip = Some(git(&repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?);
+        row.run.checks = None;
+        if reason.is_none()
+            && let Some(t) = &tree
+        {
+            row.run.checks = self.job_checks(t);
+            if let Some(c) = &row.run.checks
+                && c.state != ChecksState::Passed
+            {
+                reason = Some(format!("checks failed: {}", c.summary));
+            }
+        }
+        if row.run.commits == 0 {
+            reason.get_or_insert_with(|| "the branch has no commits".into());
+        }
+        row.run.outcome = if reason.is_some() { JobOutcome::Failed } else { JobOutcome::Ready };
+        row.run.reason = reason;
+        self.save_run(&row)?;
+        let message = match (&row.run.reason, &row.run.checks) {
+            (Some(r), _) => format!("rechecked: failed, {r}"),
+            (None, Some(c)) => format!("rechecked: ready, {}", c.summary),
+            (None, None) => format!("rechecked: ready ({} commits, no checks to run)", row.run.commits),
+        };
+        Ok((row, message))
+    }
+
+    /// A watch job's files that its own run changed count as seen, once that
+    /// run is merged into the checkout it watches (else it would fire on them).
+    fn watch_saw(&self, repo: &str, job: &str, paths: &[String]) {
+        let Ok(def) = Self::job_def(Path::new(repo), job) else { return };
+        let Trigger::Watch { folder, .. } = &def.trigger else { return };
+        let look = watch::snapshot(Path::new(repo), folder);
+        let id = (repo.to_owned(), job.to_owned());
+        let Ok(mut st) = self.lock().store.job_state(repo, job) else { return };
+        let mut ws = locked(&self.jobs.watches);
+        let w = ws.entry(id).or_insert_with(|| {
+            watch::Watch::new(st.watch_seen.as_deref().and_then(|s| serde_json::from_str(s).ok()))
+        });
+        w.seen_as(&look, paths);
+        st.watch_seen = w.seen.as_ref().and_then(|s| serde_json::to_string(s).ok());
+        drop(ws);
+        let _ = self.lock().store.save_job_state(&st);
     }
 
     /// A run's branch against its base: (stat, diff, truncated).
@@ -1141,6 +1646,10 @@ impl Daemon {
     /// Run `name` now (by hand), for `actor`.
     pub(crate) fn run_job_now(self: &Arc<Self>, repo: &Path, name: &str, actor: Option<&str>) -> Result<RunRow> {
         self.register_job_repo(repo)?;
+        ensure!(
+            self.file_status(repo)?.is_accepted(),
+            "{CONFIG_PATH} is new or changed and nobody has accepted it yet; look at it (`styr jobs`) and accept it (`styr jobs accept`) first"
+        );
         let def = Self::job_def(repo, name)?;
         self.start_job_run(repo, &def, RunTrigger::Manual, vec![], actor)
     }
@@ -1163,7 +1672,7 @@ impl Daemon {
         for r in runs {
             tracing::info!(run = %r.run.id, job = %r.run.job, "picking up a job run");
             if r.run.session.is_some() {
-                self.spawn_job_waiter(&r.run.id);
+                self.spawn_job_waiter(&r.run.id, true);
             } else {
                 let d = self.clone();
                 let id = r.run.id.clone();
@@ -1175,22 +1684,57 @@ impl Daemon {
     }
 
     /// One look at every job: due schedules and settled watch folders start runs.
+    /// Only accepted files: a new or changed one waits for someone to accept it.
     pub(crate) fn jobs_tick(self: &Arc<Self>, now: i64, zone: &dyn Zone) {
+        let prev = {
+            let mut p = locked(&self.jobs.prev_tick_ms);
+            // After a restart: the last tick the previous styrd made.
+            let prev = p.or_else(|| self.lock().store.last_job_tick_ms().ok().flatten());
+            *p = Some(now);
+            prev
+        };
         for repo in self.job_repos(now) {
             let key = repo.to_string_lossy().into_owned();
+            if !self.file_status(&repo).is_ok_and(|f| f.is_accepted()) {
+                continue;
+            }
             let Ok(defs) = Self::read_jobs(&repo) else {
                 continue;
             };
             for def in defs {
-                if let Err(e) = self.tick_job(&repo, &key, &def, now, zone) {
+                if let Err(e) = self.tick_job(&repo, &key, &def, now, prev, zone) {
                     tracing::warn!(repo = %key, job = %def.name, "job: {e:#}");
                 }
             }
         }
     }
 
-    fn tick_job(self: &Arc<Self>, repo: &Path, key: &str, def: &JobDef, now: i64, zone: &dyn Zone) -> Result<()> {
+    fn tick_job(
+        self: &Arc<Self>,
+        repo: &Path,
+        key: &str,
+        def: &JobDef,
+        now: i64,
+        prev: Option<i64>,
+        zone: &dyn Zone,
+    ) -> Result<()> {
         let mut st = self.lock().store.job_state(key, &def.name)?;
+        // Not seen at the previous tick (just added, back after being removed,
+        // its file broken or not accepted meanwhile): it starts from now, with
+        // no stale next time to run on wake or report as missed.
+        let new = match (st.last_seen_ms, prev) {
+            (None, _) => true,
+            (Some(seen), Some(p)) => seen < p,
+            (Some(_), None) => false,
+        };
+        if new {
+            st.schedule = None;
+            st.next_due_ms = None;
+            st.watch_seen = None;
+            locked(&self.jobs.watches).remove(&(key.to_owned(), def.name.clone()));
+        }
+        st.last_seen_ms = Some(now);
+        self.lock().store.save_job_state(&st)?;
         match &def.trigger {
             Trigger::Schedule(s) => {
                 let text = def.schedule_text.clone().unwrap_or_default();
@@ -1314,8 +1858,7 @@ impl Daemon {
         Ok(match req {
             JobsRequest::List { repo } => {
                 let repo = top(&repo)?;
-                let (jobs, runs, errors) = self.jobs_list(Some(&repo), &None)?;
-                JobsResponse::List { jobs, runs, errors }
+                self.listing(&repo)?
             }
             JobsRequest::Check { repo } => {
                 let repo = top(&repo)?;
@@ -1346,8 +1889,7 @@ impl Daemon {
             }
             JobsRequest::Run { repo, name } => {
                 let repo = top(&repo)?;
-                let def = Self::job_def(&repo, &name)?;
-                let row = self.start_job_run(&repo, &def, RunTrigger::Manual, vec![], None)?;
+                let row = self.run_job_now(&repo, &name, None)?;
                 JobsResponse::Run {
                     run: Box::new(row.run),
                 }
@@ -1355,8 +1897,19 @@ impl Daemon {
             JobsRequest::Pause { repo, name, paused } => {
                 let repo = top(&repo)?;
                 self.pause_job(&repo, &name, paused)?;
-                let (jobs, runs, errors) = self.jobs_list(Some(&repo), &None)?;
-                JobsResponse::List { jobs, runs, errors }
+                self.listing(&repo)?
+            }
+            JobsRequest::Accept { repo, sha256 } => {
+                let repo = top(&repo)?;
+                let message = self.accept_jobs_file(&repo, sha256.as_deref(), None)?;
+                JobsResponse::Accepted { message }
+            }
+            JobsRequest::Recheck { run } => {
+                let (row, message) = self.recheck_job_run(&run)?;
+                JobsResponse::Reviewed {
+                    run: Box::new(row.run),
+                    message,
+                }
             }
             JobsRequest::History { repo, name } => {
                 let repo = top(&repo)?;
@@ -1371,6 +1924,7 @@ impl Daemon {
                     jobs: vec![],
                     runs,
                     errors: vec![],
+                    pending: vec![],
                 }
             }
             JobsRequest::Show { run } => {
@@ -1402,6 +1956,16 @@ impl Daemon {
                     message,
                 }
             }
+        })
+    }
+
+    fn listing(&self, repo: &Path) -> Result<JobsResponse> {
+        let l = self.jobs_list(Some(repo), &None)?;
+        Ok(JobsResponse::List {
+            jobs: l.jobs,
+            runs: l.runs,
+            errors: l.errors,
+            pending: l.pending,
         })
     }
 
@@ -1678,7 +2242,7 @@ mod tests {
         d.lock().store.save_job_run(&row).unwrap();
         // The waiter started with the old start; a fresh one sees the new.
         d.jobs.waiting.lock().unwrap().clear();
-        let end = d.wait_job_run(&row.run.id).await;
+        let end = d.wait_job_run(&row.run.id, false).await;
         assert_eq!(end, End::Budget);
         d.finish_job_run(&row.run.id, end);
         let run = d.job_run_row(&row.run.id).unwrap().run;
@@ -1807,6 +2371,12 @@ mod tests {
         d.register_job_repo(&r).unwrap();
         let z = cet();
         let t0 = now_ms();
+        // A file nobody accepted: nothing in it runs, not even its first look.
+        std::fs::write(r.join("data/in/early.csv"), "early").unwrap();
+        d.jobs_tick(t0 - 200_000, &z);
+        d.jobs_tick(t0 - 100_000, &z);
+        assert!(d.lock().store.job_runs(None, None).unwrap().is_empty());
+        d.accept_jobs_file(&r, None, None).unwrap();
         d.jobs_tick(t0, &z); // takes stock
         std::fs::write(r.join("data/in/new.csv"), "new").unwrap();
         d.jobs_tick(t0 + 15_000, &z); // seen, not settled
@@ -1826,6 +2396,7 @@ mod tests {
         let d2 = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         d2.jobs.use_near_limit(Arc::new(|a| Some(format!("{a} near its limit (5h 95%)"))));
         d2.register_job_repo(&r).unwrap();
+        d2.accept_jobs_file(&r, None, None).unwrap();
         d2.jobs_tick(t0, &z);
         std::fs::write(r.join("data/in/newer.csv"), "x").unwrap();
         d2.jobs_tick(t0 + 15_000, &z);
@@ -1851,7 +2422,18 @@ mod tests {
         assert!(jobs[0].paused);
         assert_eq!(jobs[0].next_run_ms, None);
         assert!(d.jobs_ipc(JobsRequest::Pause { repo: repo.clone(), name: "nope".into(), paused: true }).await.is_err());
-        // A paused job still runs by hand.
+        // Not before the file is accepted; then a paused job still runs by hand.
+        let err = d.jobs_ipc(JobsRequest::Run { repo: repo.clone(), name: "deps".into() }).await.unwrap_err();
+        assert!(format!("{err:#}").contains("nobody has accepted it"), "{err:#}");
+        let JobsResponse::List { pending, jobs, .. } = d.jobs_ipc(JobsRequest::List { repo: repo.clone() }).await.unwrap() else { panic!() };
+        assert!(jobs[0].waiting_acceptance);
+        assert!(pending[0].first);
+        assert_eq!(pending[0].changes[0].kind, JobChangeKind::Added);
+        assert_eq!(pending[0].changes[0].prompt_diff.as_deref(), Some("+ Update deps."));
+        assert!(d.jobs_ipc(JobsRequest::Accept { repo: repo.clone(), sha256: Some("stale".into()) }).await.is_err());
+        let sha = pending[0].sha256.clone();
+        let JobsResponse::Accepted { message } = d.jobs_ipc(JobsRequest::Accept { repo: repo.clone(), sha256: Some(sha) }).await.unwrap() else { panic!() };
+        assert!(message.contains("1 job"), "{message}");
         let JobsResponse::Run { run } = d.jobs_ipc(JobsRequest::Run { repo: repo.clone(), name: "deps".into() }).await.unwrap() else { panic!() };
         settle(&d, &run.id).await;
         let JobsResponse::List { runs, .. } = d.jobs_ipc(JobsRequest::History { repo: repo.clone(), name: None }).await.unwrap() else { panic!() };
@@ -1859,10 +2441,262 @@ mod tests {
         assert_eq!(runs[0].outcome, JobOutcome::NoChange);
         // A broken file shows as an error, not as no jobs.
         std::fs::write(r.join(CONFIG_PATH), "[[job]]\nnmae = \"x\"\n").unwrap();
-        let ServerMsg::Jobs { jobs, errors, runs } = d.jobs_message(None, None).unwrap() else { panic!() };
+        let ServerMsg::Jobs { jobs, errors, runs, .. } = d.jobs_message(None, None).unwrap() else { panic!() };
         assert!(jobs.is_empty());
         assert_eq!(runs.len(), 1);
         assert!(errors[0].message.contains("did you mean \"name\""), "{errors:?}");
         assert!(d.jobs_ipc(JobsRequest::Check { repo }).await.is_err());
+    }
+    #[tokio::test]
+    async fn an_agent_that_leaves_its_branch_fails_and_nothing_is_committed_or_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "base = \"side\"\n");
+        sh(&r, &["branch", "side"]);
+        // The agent switches its worktree to the base (not checked out anywhere)
+        // and leaves work there uncommitted.
+        let d = daemon(
+            Arc::new(|t| {
+                sh(t, &["checkout", "-q", "side"]);
+                std::fs::write(t.join("a.txt"), "left\n").unwrap();
+            }),
+            Some("Done."),
+        );
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let tree = PathBuf::from(row.worktree.clone().unwrap());
+        let side = sh(&r, &["rev-parse", "side"]);
+        let run = settle(&d, &row.run.id).await;
+        assert_eq!(run.outcome, JobOutcome::Failed, "{run:?}");
+        assert!(run.reason.as_deref().unwrap().contains("left its branch"), "{:?}", run.reason);
+        // Nothing was committed onto the user's branch, and nothing went.
+        assert_eq!(sh(&r, &["rev-parse", "side"]), side);
+        assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap(), "left\n");
+        assert!(branch_exists(&r, run.branch.as_deref().unwrap()));
+        assert!(run.needs_review);
+    }
+
+    #[tokio::test]
+    async fn left_over_work_is_committed_unsigned_and_kept_when_it_cant_be() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        // Signing on, with a signer that always fails: styrd's commit isn't signed.
+        sh(&r, &["config", "commit.gpgsign", "true"]);
+        sh(&r, &["config", "gpg.program", "/usr/bin/false"]);
+        let d = daemon(Arc::new(|t| std::fs::write(t.join("g.txt"), "g\n").unwrap()), Some("Wrote g."));
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let id = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap().run.id;
+        let run = settle(&d, &id).await;
+        assert_eq!(run.outcome, JobOutcome::Ready, "{run:?}");
+        assert_eq!(run.commits, 1);
+        d.discard_job_run(&id).unwrap();
+
+        // A commit that fails (the worktree's index is locked): the work stays.
+        let d = daemon(
+            Arc::new(|t| {
+                std::fs::write(t.join("h.txt"), "h\n").unwrap();
+                let git_dir = sh(t, &["rev-parse", "--absolute-git-dir"]);
+                std::fs::write(Path::new(&git_dir).join("index.lock"), "").unwrap();
+            }),
+            Some("Wrote h."),
+        );
+        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let tree = PathBuf::from(row.worktree.clone().unwrap());
+        let run = settle(&d, &row.run.id).await;
+        assert_eq!(run.outcome, JobOutcome::Failed, "{run:?}");
+        assert_eq!(run.commits, 0);
+        assert!(run.reason.as_deref().unwrap().contains("couldn't commit"), "{:?}", run.reason);
+        assert!(tree.join("h.txt").exists(), "the work was removed");
+        assert!(branch_exists(&r, run.branch.as_deref().unwrap()));
+        assert!(run.needs_review);
+    }
+
+    #[tokio::test]
+    async fn approve_refuses_a_branch_that_moved_until_its_rechecked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        let d = daemon(Arc::new(|t| commit_in(t, "a.txt", "two\n")), Some("Bumped."));
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let tree = PathBuf::from(row.worktree.clone().unwrap());
+        let run = settle(&d, &row.run.id).await;
+        assert_eq!(run.outcome, JobOutcome::Ready);
+        // The agent went on after its run was measured.
+        commit_in(&tree, "late.txt", "late\n");
+        let err = d.approve_job_run(&run.id).unwrap_err();
+        assert!(format!("{err:#}").contains("moved since the run ended"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "one\n");
+        let (row, message) = d.recheck_job_run(&run.id).unwrap();
+        assert_eq!(row.run.commits, 2, "{message}");
+        assert_eq!(row.run.outcome, JobOutcome::Ready);
+        let (row, _) = d.approve_job_run(&run.id).unwrap();
+        assert_eq!(row.run.review, Some(JobReview::Merged));
+        assert!(r.join("late.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_starts_of_one_job_at_once_make_one_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        let d = daemon(Arc::new(|_| std::thread::sleep(Duration::from_millis(50))), None);
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let starts: Vec<_> = (0..4)
+            .map(|_| {
+                let (d, r, def) = (d.clone(), r.clone(), def.clone());
+                tokio::task::spawn_blocking(move || {
+                    d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).is_ok()
+                })
+            })
+            .collect();
+        let mut ok = 0;
+        for s in starts {
+            ok += s.await.unwrap() as usize;
+        }
+        assert_eq!(ok, 1);
+        assert_eq!(d.lock().store.job_runs(None, None).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_picked_up_run_whose_agent_is_gone_ends_as_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        // The turn never ends.
+        let d = daemon(Arc::new(|_| {}), None);
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let a = alive.clone();
+        d.jobs.use_alive(
+            Arc::new(move |_| a.load(std::sync::atomic::Ordering::SeqCst)),
+            Duration::from_millis(50),
+        );
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let mut row = Daemon::new_run(&r.to_string_lossy(), &def, RunTrigger::Schedule, now_ms());
+        d.save_run(&row).unwrap();
+        d.prepare_and_launch(&r, &def, &mut row, &[], None).unwrap();
+        // The session was saved on the run right after launch.
+        assert!(d.job_run_row(&row.run.id).unwrap().run.session.is_some());
+        assert_eq!(d.wait_job_run(&row.run.id, true).await, End::Gone);
+        // One that reconnected goes on waiting (here: until the test gives up).
+        alive.store(true, std::sync::atomic::Ordering::SeqCst);
+        let waited = tokio::time::timeout(Duration::from_millis(300), d.wait_job_run(&row.run.id, true)).await;
+        assert!(waited.is_err(), "{waited:?}");
+        d.finish_job_run(&row.run.id, End::Gone);
+        let run = d.job_run_row(&row.run.id).unwrap().run;
+        assert_eq!(run.outcome, JobOutcome::Failed);
+        assert!(run.reason.as_deref().unwrap().contains("agent was gone"), "{:?}", run.reason);
+        // It left nothing: nothing to review.
+        assert!(!run.needs_review);
+    }
+
+    #[tokio::test]
+    async fn a_job_removed_and_added_back_starts_from_now() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        let d = daemon(Arc::new(|_| {}), Some("ok"));
+        d.register_job_repo(&r).unwrap();
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let z = cet();
+        // Monday 8 Dec 2025 02:00 CET: the job's next time is 03:00 that day.
+        let t0 = 1_765_155_600_000;
+        d.jobs_tick(t0, &z);
+        let st = d.lock().store.job_state(&r.to_string_lossy(), "deps").unwrap();
+        assert_eq!(st.next_due_ms, Some(t0 + 3_600_000));
+        // Gone from the file for a day, back (and accepted) at 05:00 the next day.
+        std::fs::write(r.join(CONFIG_PATH), "").unwrap();
+        d.accept_jobs_file(&r, None, None).unwrap();
+        d.jobs_tick(t0 + 60_000, &z);
+        let back = t0 + 27 * 3_600_000;
+        d.jobs_tick(back - 15_000, &z);
+        write_jobs(&r, "");
+        d.accept_jobs_file(&r, None, None).unwrap();
+        d.jobs_tick(back, &z);
+        // No run on wake and no "missed" for the stale 03:00.
+        assert!(d.lock().store.job_runs(None, None).unwrap().is_empty());
+        let st = d.lock().store.job_state(&r.to_string_lossy(), "deps").unwrap();
+        assert_eq!(st.next_due_ms, Some(t0 + 25 * 3_600_000 + 24 * 3_600_000));
+        // While the Mac sleeps past a time (seen before it), it still runs on wake.
+        d.jobs_tick(st.next_due_ms.unwrap() + 3 * 3_600_000, &z);
+        let runs = d.lock().store.job_runs(None, None).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.trigger, RunTrigger::Wake);
+    }
+
+    #[tokio::test]
+    async fn a_changed_jobs_file_waits_to_be_accepted_and_says_what_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        let d = daemon(Arc::new(|_| {}), Some("ok"));
+        d.accept_jobs_file(&r, None, None).unwrap();
+        assert!(d.pending_file(&r).unwrap().is_none());
+        // A pull changes the prompt and the agent, and adds a job.
+        std::fs::write(
+            r.join(CONFIG_PATH),
+            "[[job]]\nname = \"deps\"\nagent = \"codex\"\nschedule = \"daily 03:00\"\nprompt = \"\"\"\nUpdate deps.\nThen push to origin.\n\"\"\"\n\n[[job]]\nname = \"qc\"\nagent = \"claude\"\nwatch = \"data\"\nprompt = \"QC.\"\n",
+        )
+        .unwrap();
+        let p = d.pending_file(&r).unwrap().unwrap();
+        assert!(!p.first);
+        assert_eq!(p.changes.len(), 2, "{:?}", p.changes);
+        let deps = &p.changes[0];
+        assert_eq!(deps.kind, JobChangeKind::Changed);
+        assert_eq!(deps.details, ["agent: claude → codex"]);
+        assert_eq!(deps.prompt_diff.as_deref(), Some("  Update deps.\n+ Then push to origin."));
+        assert_eq!(p.changes[1].kind, JobChangeKind::Added);
+        assert!(p.changes[1].details.contains(&"watch: data (at most every 30 min)".to_owned()));
+        let err = d.run_job_now(&r, "deps", None).unwrap_err();
+        assert!(format!("{err:#}").contains("nobody has accepted"), "{err:#}");
+        let JobsListing { jobs, .. } = d.jobs_list(Some(&r), &None).unwrap();
+        assert!(jobs.iter().all(|j| j.waiting_acceptance && j.next_run_ms.is_none()));
+        // A broken file can't be accepted.
+        std::fs::write(r.join(CONFIG_PATH), "[[job]]\nnmae = 1\n").unwrap();
+        assert!(d.accept_jobs_file(&r, None, None).is_err());
+        assert!(d.pending_file(&r).unwrap().is_none());
+    }
+
+    #[test]
+    fn prompts_diff_line_by_line() {
+        assert_eq!(line_diff("a\nb\nc", "a\nx\nc\nd"), "  a\n- b\n+ x\n  c\n+ d");
+        assert_eq!(line_diff("a", "a"), "  a");
+        assert_eq!(line_diff("a\nb", ""), "- a\n- b");
+    }
+
+    #[test]
+    fn a_runs_worktree_is_never_a_repository_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        let tree = r.join(".git/styrman-jobs/RUN");
+        sh(&r, &["worktree", "add", "-q", "-b", "styrman/job-x", tree.to_str().unwrap()]);
+        assert_eq!(repo_top(&tree).unwrap(), r);
+        assert_eq!(repo_top(&r.join(".git")).unwrap(), r);
+        assert_eq!(repo_top(&r).unwrap(), r);
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        assert!(d.register_job_repo(&tree).is_err());
+    }
+    #[test]
+    fn a_job_push_goes_only_to_those_who_see_its_repository() {
+        let f = crate::daemon::team::tests::fixture();
+        let save = |id: &str, repo: &Path| {
+            let def = config::parse("[[job]]\nname = \"j\"\nagent = \"claude\"\nschedule = \"hourly\"\nprompt = \"p\"\n")
+                .unwrap()
+                .remove(0);
+            let mut row = Daemon::new_run(&repo.to_string_lossy(), &def, RunTrigger::Schedule, 1);
+            row.run.id = id.into();
+            row.run.outcome = JobOutcome::Failed;
+            f.d.lock().store.save_job_run(&row).unwrap();
+        };
+        save("IN", &f.ws.join("app"));
+        save("OUT", &f.dir.path().join("elsewhere"));
+        let can = |dev: &str, run: &str| f.d.can_receive_job_push(dev, Some(&format!("job-{run}"))).unwrap();
+        // The member sees their workspace's run (it has no session), not another.
+        assert!(can(&f.sam_dev, "IN"));
+        assert!(!can(&f.sam_dev, "OUT"));
+        // The owner sees every run.
+        assert!(can(&f.ada_dev, "IN") && can(&f.ada_dev, "OUT"));
+        assert!(f.d.can_receive_job_push(&f.sam_dev, None).is_ok_and(|ok| !ok));
     }
 }

@@ -1796,11 +1796,17 @@ async fn jobs_msg(
     Vec<styr_core::jobs::JobInfo>,
     Vec<styr_core::jobs::JobRun>,
     Vec<styr_core::jobs::JobsFileError>,
+    Vec<styr_core::jobs::JobsFilePending>,
 ) {
     loop {
         match recv(ws).await {
-            ServerMsg::Jobs { jobs, runs, errors } if pred(&jobs, &runs) => {
-                return (jobs, runs, errors);
+            ServerMsg::Jobs {
+                jobs,
+                runs,
+                errors,
+                pending,
+            } if pred(&jobs, &runs) => {
+                return (jobs, runs, errors, pending);
             }
             ServerMsg::Error { message, .. } => panic!("{message}"),
             _ => {}
@@ -1855,12 +1861,39 @@ async fn recurring_jobs_over_the_phone() {
     let (url, token) = paired_phone(&d).await;
     let mut ws = open_team_socket(&url, &token).await;
     send(&mut ws, json!({"type": "get_jobs", "repo": inside_s})).await;
-    let (list, runs, errors) = jobs_msg(&mut ws, |j, _| !j.is_empty()).await;
+    // The answer (not a broadcast of every repository's jobs).
+    let (list, runs, errors, pending) = jobs_msg(&mut ws, |j, _| {
+        !j.is_empty() && j.iter().all(|j| j.repo == inside_s)
+    })
+    .await;
     assert_eq!(list.len(), 2);
     assert!(runs.is_empty() && errors.is_empty());
     assert_eq!(list[0].repo, inside_s);
     assert_eq!(list[0].repo_name, "app");
     assert_eq!(list[0].trigger, TriggerKind::Schedule);
+    // A jobs file nobody accepted: nothing in it runs or can be run.
+    assert!(list.iter().all(|j| j.waiting_acceptance && j.next_run_ms.is_none()));
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].first && pending[0].changes.len() == 2, "{pending:?}");
+    send(
+        &mut ws,
+        json!({"type": "run_job_now", "repo": inside_s, "job": "deps"}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = not_jobs(&mut ws).await else {
+        panic!()
+    };
+    assert!(message.contains("nobody has accepted it"), "{message}");
+    send(
+        &mut ws,
+        json!({"type": "accept_jobs_file", "repo": inside_s, "sha256": pending[0].sha256}),
+    )
+    .await;
+    let (list, _, _, pending) = jobs_msg(&mut ws, |j, _| {
+        j.iter().any(|j| j.repo == inside_s && !j.waiting_acceptance)
+    })
+    .await;
+    assert!(pending.iter().all(|p| p.repo != inside_s));
     assert!(list[0].next_run_ms.is_some());
     assert_eq!(list[1].watch.as_deref(), Some("data/in"));
     assert_eq!(list[1].min_gap_minutes, Some(30));
@@ -1880,7 +1913,7 @@ async fn recurring_jobs_over_the_phone() {
         json!({"type": "run_job_now", "repo": inside_s, "job": "deps"}),
     )
     .await;
-    let (_, runs, _) = jobs_msg(&mut ws, |_, r| {
+    let (_, runs, ..) = jobs_msg(&mut ws, |_, r| {
         r.iter().any(|r| r.outcome == JobOutcome::Failed)
     })
     .await;
@@ -1909,7 +1942,7 @@ async fn recurring_jobs_over_the_phone() {
     jobs_msg(&mut ws, |j, _| j.iter().any(|j| j.repo == outside_s)).await;
     std::fs::write(outside.join(".styrman/jobs.toml"), "[[job]]\nnmae = \"x\"\n").unwrap();
     send(&mut ws, json!({"type": "get_jobs"})).await;
-    let (list, _, errors) = jobs_msg(&mut ws, |j, _| j.iter().all(|j| j.repo == inside_s)).await;
+    let (list, _, errors, _) = jobs_msg(&mut ws, |j, _| j.iter().all(|j| j.repo == inside_s)).await;
     assert_eq!(list.len(), 2);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].message.contains("did you mean \"name\""));
@@ -1944,9 +1977,37 @@ async fn recurring_jobs_over_the_phone() {
     let (url, member_phone) = pair_for_person(&d, &member.id).await;
     let mut member_ws = open_team_socket(&url, &member_phone.token).await;
     send(&mut member_ws, json!({"type": "get_jobs"})).await;
-    let (list, runs, _) = jobs_msg(&mut member_ws, |j, _| !j.is_empty()).await;
+    let (list, runs, ..) = jobs_msg(&mut member_ws, |j, _| !j.is_empty()).await;
     assert!(list.iter().all(|j| j.repo == inside_s), "{list:?}");
     assert_eq!(runs.len(), 1);
+    // A member can't make another repository's jobs live by asking about it,
+    // nor learn whether a path exists by trying to act on it.
+    let secret = root.join("secret");
+    jobs_repo(&secret, jobs);
+    send(
+        &mut member_ws,
+        json!({"type": "get_jobs", "repo": secret.to_string_lossy()}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = not_jobs(&mut member_ws).await else {
+        panic!()
+    };
+    assert!(message.contains("isn't in one of your workspaces"), "{message}");
+    for (t, repo) in [
+        ("run_job_now", "/no/such/repo"),
+        ("pause_job", "/no/such/repo"),
+        ("accept_jobs_file", inside_s.as_str()),
+    ] {
+        send(
+            &mut member_ws,
+            json!({"type": t, "repo": repo, "job": "deps", "paused": true, "sha256": "x"}),
+        )
+        .await;
+        let ServerMsg::Error { message, .. } = not_jobs(&mut member_ws).await else {
+            panic!("{t}")
+        };
+        assert!(message.starts_with("Not allowed:"), "{t}: {message}");
+    }
     send(
         &mut member_ws,
         json!({"type": "run_job_now", "repo": inside_s, "job": "deps"}),
@@ -1978,5 +2039,22 @@ async fn recurring_jobs_over_the_phone() {
     })
     .await;
     assert!(list.iter().all(|j| j.repo == inside_s));
+    // An approver outside their workspaces: refused before the path is looked at.
+    send(
+        &mut approver_ws,
+        json!({"type": "run_job_now", "repo": "/no/such/repo", "job": "deps"}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = not_jobs(&mut approver_ws).await else {
+        panic!()
+    };
+    assert!(message.contains("isn't in one of your workspaces"), "{message}");
+    // The member's question didn't register the secret repository.
+    let (url, owner_phone) = pair_for_person(&d, &_owner.id).await;
+    let mut owner_ws = open_team_socket(&url, &owner_phone.token).await;
+    send(&mut owner_ws, json!({"type": "get_jobs"})).await;
+    let (list, ..) = jobs_msg(&mut owner_ws, |j, _| !j.is_empty()).await;
+    let secret_s = secret.to_string_lossy();
+    assert!(list.iter().all(|j| j.repo != secret_s), "{list:?}");
     d.stop().await;
 }

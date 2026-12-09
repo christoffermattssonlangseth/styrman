@@ -433,6 +433,7 @@ impl Store {
         conn.execute_batch(sail_store::SCHEMA)?;
         // Recurring jobs (jobs_store.rs): new tables, created if missing.
         conn.execute_batch(jobs_store::SCHEMA)?;
+        jobs_store::upgrade(&conn)?;
 
         let mut store = Self { conn };
         store.migrate_rules_to_notes()?;

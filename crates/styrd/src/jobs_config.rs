@@ -449,7 +449,7 @@ fn minutes(v: &Value) -> Option<u32> {
             } else {
                 (s, 1)
             };
-            num.trim().parse::<u32>().ok().map(|n| n * mult)
+            num.trim().parse::<u32>().ok().and_then(|n| n.checked_mul(mult))
         }
         Value::Bool(_) => None,
     }
@@ -757,6 +757,15 @@ prompt = '''raw \n text'''
         assert!(!jobs[1].enabled);
         assert_eq!(parse("").unwrap(), vec![]);
         assert_eq!(parse("# nothing yet\n").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_huge_budget_is_rejected_not_wrapped() {
+        // 4294967295h overflows u32 minutes: an error, not a small budget.
+        let text = "[[job]]\nname = \"x\"\nagent = \"claude\"\nschedule = \"hourly\"\nbudget = \"71582789h\"\nprompt = \"p\"\n";
+        assert!(parse(text).unwrap_err().contains("budget should be minutes"));
+        assert_eq!(minutes(&Value::Str("71582789h".into())), None);
+        assert_eq!(minutes(&Value::Str("2h".into())), Some(120));
     }
 
     #[test]

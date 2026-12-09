@@ -2,6 +2,7 @@
 //! what broke. [`compute`] is pure over the store plus what the daemon knows in
 //! memory ([`Extras`]); `Daemon::morning_brief` gathers that.
 
+use styr_core::jobs::JobOutcome;
 use super::Daemon;
 use crate::store::Store;
 use anyhow::Result;
@@ -305,7 +306,10 @@ pub fn push_due((hh, mm): (u32, u32), handled_ms: Option<i64>, now_ms: i64) -> O
 
 /// Whether a brief is worth a push: anything but standing warnings.
 pub fn worth_pushing(b: &MorningBrief) -> bool {
-    !b.jobs.is_empty()
+    // A job run that changed nothing isn't news; one to review or that failed is.
+    b.jobs
+        .iter()
+        .any(|r| matches!(r.outcome, JobOutcome::Ready | JobOutcome::Failed))
         || !b.worked.is_empty()
         || !b.waiting.is_empty()
         || b.broke.iter().any(|x| x.kind != BrokeKind::Warning)
@@ -862,6 +866,23 @@ mod tests {
             ("Morning brief", "1 broke")
         );
         assert_eq!(n.category, Some("BRIEF"));
+    }
+
+    #[test]
+    fn a_job_run_that_changed_nothing_is_not_worth_a_push() {
+        let run = |outcome| styr_core::jobs::JobRun {
+            outcome,
+            ..serde_json::from_value(serde_json::json!({
+                "id": "r", "repo": "/r", "repo_name": "r", "job": "j", "agent": "claude",
+                "trigger": "schedule", "outcome": "no_change", "started_ms": 0
+            }))
+            .unwrap()
+        };
+        let mut b = MorningBrief::default();
+        b.jobs.push(run(JobOutcome::NoChange));
+        assert!(!worth_pushing(&b));
+        b.jobs.push(run(JobOutcome::Failed));
+        assert!(worth_pushing(&b));
     }
 
     #[test]

@@ -1474,7 +1474,6 @@ impl Connection {
         }
     }
 
-    /// Run `job` on a blocking thread; its messages go out when it's done.
     /// Approve or discard a recurring job's run (answered with `JobRunReviewed`).
     fn review_job_run(&self, run: String, approve: bool, actor: Option<&Person>) {
         let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
@@ -1502,6 +1501,7 @@ impl Connection {
         });
     }
 
+    /// Run `job` on a blocking thread; its messages go out when it's done.
     fn spawn_job(&self, job: impl FnOnce() -> Vec<ServerMsg> + Send + 'static) {
         let jobs = self.jobs.clone();
         tokio::spawn(async move {
@@ -1862,8 +1862,8 @@ impl Connection {
                 let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
                 self.spawn_job(move || {
                     vec![or_error((|| {
-                        let top = crate::daemon::jobs::repo_top(std::path::Path::new(&repo))?;
-                        d.may_act_on_jobs(p.as_ref(), &top.to_string_lossy())?;
+                        // Who may act, checked before the path is looked at.
+                        let top = d.job_repo_for(p.as_ref(), &repo, true)?;
                         let row = d.run_job_now(&top, &job, p.as_ref().map(|p| p.id.as_str()))?;
                         audit_as(
                             &d,
@@ -1883,10 +1883,44 @@ impl Connection {
                 let (d, p) = (self.daemon.clone(), actor.cloned());
                 self.spawn_job(move || {
                     vec![or_error((|| {
-                        let top = crate::daemon::jobs::repo_top(std::path::Path::new(&repo))?;
-                        d.may_act_on_jobs(p.as_ref(), &top.to_string_lossy())?;
+                        let top = d.job_repo_for(p.as_ref(), &repo, true)?;
                         d.pause_job(&top, &job, paused)?;
                         d.jobs_message(None, p.as_ref())
+                    })())]
+                });
+                Ok(())
+            }
+            ClientMsg::AcceptJobsFile { repo, sha256 } => {
+                let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
+                self.spawn_job(move || {
+                    vec![or_error((|| {
+                        let top = d.job_repo_for(p.as_ref(), &repo, true)?;
+                        let message =
+                            d.accept_jobs_file(&top, Some(&sha256), p.as_ref().map(|p| p.id.as_str()))?;
+                        audit_as(
+                            &d,
+                            &device,
+                            p.as_ref(),
+                            AuditEntry::new(
+                                AuditKind::Approve,
+                                format!("accepted the jobs file of {}: {message}", top.display()),
+                            ),
+                        );
+                        d.jobs_message(None, p.as_ref())
+                    })())]
+                });
+                Ok(())
+            }
+            ClientMsg::RecheckJobRun { run } => {
+                let (d, p) = (self.daemon.clone(), actor.cloned());
+                self.spawn_job(move || {
+                    vec![or_error((|| {
+                        d.may_act_on_jobs(p.as_ref(), &d.job_run_repo(&run)?)?;
+                        let (row, message) = d.recheck_job_run(&run)?;
+                        Ok(ServerMsg::JobRunRechecked {
+                            run: Box::new(row.run),
+                            message,
+                        })
                     })())]
                 });
                 Ok(())
@@ -2742,7 +2776,9 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::RunJobNow { .. }
         | ClientMsg::PauseJob { .. }
         | ClientMsg::ApproveJobRun { .. }
-        | ClientMsg::DiscardJobRun { .. } => (Need::Approve, None, ""),
+        | ClientMsg::DiscardJobRun { .. }
+        | ClientMsg::AcceptJobsFile { .. }
+        | ClientMsg::RecheckJobRun { .. } => (Need::Approve, None, ""),
         ClientMsg::Subscribe { session, .. }
         | ClientMsg::Unsubscribe { session }
         | ClientMsg::GetChanges { session }

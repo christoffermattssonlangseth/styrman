@@ -118,6 +118,25 @@ impl Watch {
         Some(files)
     }
 
+    /// `paths` (a run's own changes, merged into the watched checkout) count
+    /// as seen as they are in `look`; other new files still fire.
+    pub fn seen_as(&mut self, look: &Snapshot, paths: &[String]) {
+        let Some(seen) = &mut self.seen else {
+            self.seen = Some(look.clone());
+            return;
+        };
+        for p in paths {
+            match look.get(p) {
+                Some(v) => {
+                    seen.insert(p.clone(), *v);
+                }
+                None => {
+                    seen.remove(p);
+                }
+            }
+        }
+    }
+
     /// The files [`Watch::observe`] gave were acted on: they count as seen.
     pub fn consumed(&mut self) {
         if let Some(last) = &self.last {
@@ -180,6 +199,15 @@ mod tests {
             w.observe(s3, fired + GAP, Some(fired), GAP),
             Some(vec!["in/b".into(), "in/c".into()])
         );
+    }
+
+    #[test]
+    fn a_runs_own_merged_files_dont_fire_but_others_do() {
+        let mut w = Watch::new(Some(snap(&[("in/a", 1, 1)])));
+        let look = snap(&[("in/a", 2, 5), ("in/b", 1, 5), ("in/c", 1, 5)]);
+        w.seen_as(&look, &["in/a".into(), "in/b".into(), "other/x".into()]);
+        assert_eq!(w.observe(look.clone(), 0, None, 0), None);
+        assert_eq!(w.observe(look, 100_000, None, 0), Some(vec!["in/c".to_owned()]));
     }
 
     #[test]

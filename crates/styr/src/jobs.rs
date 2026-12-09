@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use styr_core::event::now_ms;
 use styr_core::ipc::{Request, Response};
 use styr_core::jobs::{
-    CONFIG_PATH, JobInfo, JobOutcome, JobRun, JobsRequest, JobsResponse, TEMPLATE, TriggerKind,
+    CONFIG_PATH, JobChangeKind, JobInfo, JobOutcome, JobRun, JobsFilePending, JobsRequest,
+    JobsResponse, TEMPLATE, TriggerKind,
 };
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -32,6 +33,10 @@ pub(crate) enum JobsCmd {
     Approve { run: String },
     /// Remove a run's worktree and branch.
     Discard { run: String },
+    /// Accept this repo's new or changed .styrman/jobs.toml (shows what changed first).
+    Accept,
+    /// Measure a run's branch again and rerun the checks (after it moved).
+    Recheck { run: String },
 }
 
 fn call(req: JobsRequest) -> Result<JobsResponse> {
@@ -99,7 +104,9 @@ pub(crate) fn job_line(j: &JobInfo, now: i64) -> String {
             j.min_gap_minutes.unwrap_or(30)
         ),
     };
-    let state = if !j.enabled {
+    let state = if j.waiting_acceptance {
+        "waiting for you to accept the file".to_owned()
+    } else if !j.enabled {
         "disabled".to_owned()
     } else if j.paused {
         "paused".to_owned()
@@ -148,12 +155,21 @@ pub(crate) fn run(cmd: Option<JobsCmd>) -> Result<()> {
     let now = now_ms();
     match cmd {
         None => {
-            let JobsResponse::List { jobs, runs, errors } = call(JobsRequest::List { repo: here()? })?
+            let JobsResponse::List {
+                jobs,
+                runs,
+                errors,
+                pending,
+            } = call(JobsRequest::List { repo: here()? })?
             else {
                 bail!("unexpected response");
             };
             for e in &errors {
                 println!("✗ {}", e.message);
+            }
+            for p in &pending {
+                print!("{}", pending_text(p));
+                println!("Nothing in it runs until it's accepted: `styr jobs accept`.\n");
             }
             if jobs.is_empty() && errors.is_empty() {
                 println!("No jobs here. `styr jobs new` writes an example {CONFIG_PATH}.");
@@ -178,6 +194,13 @@ pub(crate) fn run(cmd: Option<JobsCmd>) -> Result<()> {
             std::fs::create_dir_all(path.parent().expect("has a folder"))?;
             std::fs::write(&path, TEMPLATE)?;
             println!("Wrote {}", path.display());
+            // Written here, by you: accepted as it is.
+            if let Err(e) = call(JobsRequest::Accept {
+                repo: here()?,
+                sha256: None,
+            }) {
+                println!("(Couldn't mark it accepted: {e:#}. Run `styr jobs accept` once styrd is up.)");
+            }
             println!("Edit it (the example job is disabled), then `styr jobs check`.");
         }
         Some(JobsCmd::Check) => {
@@ -230,6 +253,32 @@ pub(crate) fn run(cmd: Option<JobsCmd>) -> Result<()> {
         }
         Some(JobsCmd::Approve { run }) => review(JobsRequest::Approve { run })?,
         Some(JobsCmd::Discard { run }) => review(JobsRequest::Discard { run })?,
+        Some(JobsCmd::Recheck { run }) => review(JobsRequest::Recheck { run })?,
+        Some(JobsCmd::Accept) => {
+            let repo = here()?;
+            let JobsResponse::List { pending, errors, .. } =
+                call(JobsRequest::List { repo: repo.clone() })?
+            else {
+                bail!("unexpected response");
+            };
+            if let Some(e) = errors.first() {
+                bail!("{}", e.message);
+            }
+            let Some(p) = pending.into_iter().next() else {
+                println!("Nothing to accept: {CONFIG_PATH} is accepted as it is (or there's none).");
+                return Ok(());
+            };
+            print!("{}", pending_text(&p));
+            // Exactly the version just shown.
+            let JobsResponse::Accepted { message } = call(JobsRequest::Accept {
+                repo,
+                sha256: Some(p.sha256),
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            println!("{message}");
+        }
     }
     Ok(())
 }
@@ -250,6 +299,39 @@ fn review(req: JobsRequest) -> Result<()> {
     };
     println!("{message}");
     Ok(())
+}
+
+/// A jobs file waiting to be accepted: what's in it or what changed.
+pub(crate) fn pending_text(p: &JobsFilePending) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "! {CONFIG_PATH} in {} is {}:",
+        p.repo_name,
+        if p.first { "new" } else { "changed since it was accepted" }
+    );
+    for c in &p.changes {
+        let kind = match c.kind {
+            JobChangeKind::Added => "new job",
+            JobChangeKind::Removed => "removed",
+            JobChangeKind::Changed => "changed",
+        };
+        let _ = writeln!(out, "  {} ({kind})", c.job);
+        for d in &c.details {
+            let _ = writeln!(out, "      {d}");
+        }
+        if let Some(diff) = &c.prompt_diff {
+            let _ = writeln!(out, "      prompt:");
+            for l in diff.lines() {
+                let _ = writeln!(out, "        {l}");
+            }
+        }
+    }
+    if p.changes.is_empty() {
+        let _ = writeln!(out, "  (no job changed; only comments or layout)");
+    }
+    out
 }
 
 pub(crate) fn show_text(r: &JobRun, stat: Option<&str>, now: i64) -> String {
