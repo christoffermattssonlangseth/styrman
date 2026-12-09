@@ -139,7 +139,7 @@ final class BoatGameModel {
     /// The wheel's angle in radians (+ is to starboard, right), within ±`maxWheel`.
     @ObservationIgnored private(set) var wheel: Double = 0
     @ObservationIgnored var holding = false
-    static let maxWheel = 1.5 * Double.pi
+    static let maxWheel = Double.pi
     @ObservationIgnored private(set) var things: [Thing] = []
     @ObservationIgnored private(set) var wake: [CGPoint] = []
     @ObservationIgnored private(set) var travelled: Double = 0
@@ -195,12 +195,15 @@ final class BoatGameModel {
         // The helm: the wheel sets the rudder, the boat comes round to it and
         // crabs across the channel the way it points. Let go and the wheel
         // eases back towards midships.
-        if !holding { wheel -= wheel * min(1, dt * 1.6) }
-        let rudder = wheel / Self.maxWheel
-        heading += (rudder * 0.75 - heading) * min(1, dt * 3.5)
+        if !holding { wheel -= wheel * min(1, dt * 2.5) }
+        // Half a turn either way is hard over. Small turns already bite (the
+        // curve is steeper near midships) and the boat answers quickly.
+        let r = wheel / Self.maxWheel
+        let rudder = (r < 0 ? -1 : 1) * pow(abs(r), 0.7)
+        heading += (rudder * 0.9 - heading) * min(1, dt * 7)
         // Across the channel at a pace of its own, not the water's: at full
         // speed it used to fly sideways.
-        boatX += sin(heading) * 240 * dt
+        boatX += sin(heading) * 300 * dt
         if boatX < 16 || boatX > size.width - 16 {
             boatX = min(max(boatX, 16), size.width - 16)
             heading *= 0.5
