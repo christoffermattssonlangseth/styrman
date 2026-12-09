@@ -1143,6 +1143,11 @@ impl Daemon {
     }
 
     pub fn reap_dead_sessions(&self) -> Result<usize> {
+        self.reap_dead_sessions_after(WRAPPER_GONE_AFTER)
+    }
+
+    /// `gone_after`: how long a wrapper with no agent pid must be away.
+    pub(crate) fn reap_dead_sessions_after(&self, gone_after: std::time::Duration) -> Result<usize> {
         let candidates: Vec<SessionRecord> = {
             let g = self.lock();
             g.store
@@ -1150,7 +1155,7 @@ impl Daemon {
                 .into_iter()
                 .filter(|r| {
                     r.agent_pid.is_some()
-                        || self.terminals.wrapper_gone_for(&r.id, WRAPPER_GONE_AFTER)
+                        || self.terminals.wrapper_gone_for(&r.id, gone_after)
                 })
                 .filter(|r| !g.reopening.contains(&r.id))
                 .filter(|r| {
@@ -3551,6 +3556,75 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent that quits at its folder-trust question ("No, exit") before any
+    /// hook ran: no pid, only its wrapper. Once the wrapper's request is gone the
+    /// session ends instead of needing you forever.
+    #[tokio::test]
+    async fn an_agent_that_quits_at_the_trust_question_ends_its_session() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let r = d
+            .handle(Request::ShareLaunch {
+                launch_id: "L".into(),
+                shared: true,
+                agent: Some(AgentKind::Claude),
+                cwd: Some(dir.path().to_path_buf()),
+                agent_pid: None,
+            })
+            .await;
+        assert!(!matches!(r, Response::Error { .. }), "{r:?}");
+        // The wrapper: attached again as soon as it's handed something.
+        let attach = {
+            let d = d.clone();
+            tokio::spawn(async move {
+                loop {
+                    d.handle(Request::AttachTerminal {
+                        launch_id: "L".into(),
+                        agent: Some(AgentKind::Claude),
+                        cwd: None,
+                        level: styr_core::ipc::WRAPPER_LEVEL,
+                    })
+                    .await;
+                }
+            })
+        };
+        let session = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(s) = d.terminals.sessions_of("L").pop()
+                    && d.terminals.is_live(&s)
+                {
+                    return s;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        d.handle(Request::TerminalPrompt {
+            launch_id: "L".into(),
+            prompt: Some(styr_core::ipc::TerminalPrompt {
+                title: "Do you trust this folder?".into(),
+                detail: dir.path().display().to_string(),
+                options: vec!["No, exit".into(), "Yes, I trust this folder".into()],
+                selected: 0,
+                keys: vec![],
+            }),
+        })
+        .await;
+        let status = || d.summary(&session).unwrap().unwrap().status;
+        assert_eq!(status(), styr_core::SessionStatus::NeedsApproval);
+        // Still attached: not reaped.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(d.reap_dead_sessions_after(Duration::ZERO).unwrap(), 0);
+        // "No, exit": Claude quits, the wrapper exits and its request is dropped.
+        attach.abort();
+        let _ = attach.await;
+        assert_eq!(d.reap_dead_sessions_after(Duration::ZERO).unwrap(), 1);
+        assert_eq!(status(), styr_core::SessionStatus::Done);
+    }
 
     #[test]
     fn team_workspace_routes_notifications_and_rejects_unknown_permission() {
