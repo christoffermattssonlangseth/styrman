@@ -1029,9 +1029,12 @@ private struct CatalystSessionDetail: View {
                 // The crew swaps in place, sliding the way the strip reads; anyone
                 // else opens on top as before.
                 let elsewhere = { (to: String) in navigation.path = HelperNavigation.go(to: to, in: navigation.path) }
+                // Kept across a change of selection within one machine's folder, so
+                // going to another agent there glides instead of rebuilding.
+                let conn = machines.connection(for: id)
                 FamilyHost(start: id, elsewhere: elsewhere)
-                    .id(id)
-                    .environment(machines.connection(for: id))
+                    .id("\(ObjectIdentifier(conn).hashValue)|\(conn.sessions.first { $0.id == id }?.cwd ?? id)")
+                    .environment(conn)
                     .navigationDestination(for: String.self) { id in
                         FamilyHost(start: id, elsewhere: elsewhere).environment(machines.connection(for: id))
                     }

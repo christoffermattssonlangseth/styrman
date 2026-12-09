@@ -6,6 +6,9 @@ struct SessionDetailView: View {
     @Environment(DaemonConnection.self) private var connection
     @Environment(Machines.self) private var machines
     let sessionId: String
+    /// The boat and crew strip over the conversation: off when a FamilyHost draws
+    /// them itself (so they stay still while the conversation changes).
+    var familyHeader = true
     @State private var speaker = Speaker.shared
     /// Hands-free replies and dictation for this session (off until switched on here).
     @State private var walk: WalkMode?
@@ -360,7 +363,7 @@ struct SessionDetailView: View {
                 if let summary, let out = summary.outOfBudget {
                     OutOfBudgetBanner(summary: summary, out: out)
                 }
-                if let summary {
+                if familyHeader, let summary {
                     let crew = CrewGraph.build(
                         for: summary.id,
                         in: connection.sessions,
