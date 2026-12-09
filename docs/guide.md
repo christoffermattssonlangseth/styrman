@@ -206,6 +206,8 @@ base = "main"                 # the branch to start from and approve onto (defau
 prompt = "Run QC on the new files with scripts/qc.py and write a short report to reports/."
 ```
 
+**Accepting the file.** A jobs file starts agents with nobody watching, so nothing in it runs until you accept it. `styr jobs new` accepts the file it writes. A jobs file that arrives or changes some other way (a `git pull`, a merge, an edit) waits: `styr jobs` shows what changed (jobs added, removed or changed, and a line diff of each prompt), `styr jobs accept` accepts that version, and the app shows a banner with an **Accept** button and an Inbox item.
+
 The file is read strictly: a typo is an error naming its line (`styr jobs check` validates it and prints the next three times each job fires). The agent is told it's unattended, to commit its work on its branch, to say clearly at the end what it did, and to change nothing if nothing needs doing; a watch job is also told which files are new.
 
 **How a run ends.** When the agent's turn ends (or its budget runs out, and Styrman stops it), Styrman commits anything it left uncommitted and, if the branch has commits, runs the project's checks in the worktree ([Done, checked](#done-checked)). Then:
@@ -214,11 +216,11 @@ The file is read strictly: a typo is an error naming its line (`styr jobs check`
 - **Ready**: commits, checks pass. One push ("Job ready: deps"), and it waits in the Inbox.
 - **Failed**: the agent failed, ran past its budget, or the checks failed. One push; still reviewable when it left commits.
 
-**Review.** `styr jobs show <run>` (or the app) shows the summary, the diff stat and the checks; the app shows the diff. **Approve** fast-forwards the base branch in your checkout when it's checked out with no uncommitted changes; otherwise the run's branch is kept and Styrman says it's ready to merge. **Discard** removes its worktree and branch.
+**Review.** `styr jobs show <run>` (or the app) shows the summary, the diff stat and the checks; the app shows the diff. **Approve** fast-forwards the base branch in your checkout when it's checked out with no uncommitted changes; otherwise the run's branch is kept and Styrman says it's ready to merge. **Discard** removes its worktree and branch. Approving takes only what was checked: if the branch moved after the run ended, Styrman asks you to recheck it first (`styr jobs recheck <run>`, or in the app), which reruns the checks. A run whose agent switched its worktree to another branch, or whose work couldn't be committed, ends `failed` with everything left in place for you to look at.
 
-**When it doesn't run.** A run is skipped, and the history says why, when the job's agent is near its limit (its 5-hour or weekly window over 90% used; it never switches agents), when the previous run is still going or still waiting for review, or when the Mac slept through the time by more than six hours (within six hours, it runs once on wake). `styr jobs pause <name>` stops a job until `styr jobs resume <name>`; `styr jobs run <name>` runs one now, paused or not. Styrman finds jobs in repositories where you ran `styr jobs` and in your shared sessions' repositories; the last 30 runs per job are kept (`styr jobs history`).
+**When it doesn't run.** A run is skipped, and the history says why, when the job's agent is near its limit (its 5-hour or weekly window over 90% used; it never switches agents), when the previous run is still going or still waiting for review, or when the Mac slept through the time by more than six hours (within six hours, it runs once on wake). `styr jobs pause <name>` stops a job until `styr jobs resume <name>`; `styr jobs run <name>` runs one now, paused or not, without the usage check (you asked for it). Styrman finds jobs in repositories where you ran `styr jobs` and in your shared sessions' repositories; the last 30 runs per job are kept (`styr jobs history`).
 
-**Team mode.** A job's session follows its workspace's approval rules like any other. Everyone who sees the workspace sees its jobs and runs; only owners and the workspace's approvers run, pause, approve or discard them.
+**Team mode.** A job's session follows its workspace's approval rules like any other. Everyone who sees the workspace sees its jobs and runs; only owners and the workspace's approvers run, pause, accept, approve or discard them. The push about a run goes only to those who see its repository; on the phone it's its own kind of notification, on with notifications, whatever "when a turn finishes" says.
 
 ## Using it
 
