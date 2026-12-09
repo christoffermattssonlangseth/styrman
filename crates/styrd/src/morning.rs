@@ -489,6 +489,7 @@ mod tests {
             out_of_budget: None,
             checks: None,
             own_branch: None,
+            own_branch_repo: None,
         }
     }
 

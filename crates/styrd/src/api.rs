@@ -1701,14 +1701,22 @@ impl Connection {
     }
 
     async fn send_sessions(&mut self, tx: &mut Tx) -> anyhow::Result<()> {
-        let sessions = self.daemon.summaries(false)?;
+        let mut sessions = self.daemon.summaries(false)?;
+        let scope = self.daemon.jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
+        for summary in &mut sessions {
+            hide_out_of_scope_branch(summary, &scope);
+        }
         self.known = sessions.iter().map(|s| s.id.clone()).collect();
         send(tx, &ServerMsg::Sessions { sessions }).await
     }
 
     async fn on_session_changed(&mut self, tx: &mut Tx, id: SessionId) -> anyhow::Result<()> {
         match self.daemon.summary(&id)? {
-            Some(s) if s.shared => {
+            Some(mut s) if s.shared => {
+                if s.own_branch.is_some() {
+                    let scope = self.daemon.jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
+                    hide_out_of_scope_branch(&mut s, &scope);
+                }
                 self.known.insert(id);
                 send(tx, &ServerMsg::SessionUpdated { session: s }).await
             }
@@ -1781,7 +1789,13 @@ impl Connection {
             Ok(identity) => identity,
             Err((need, session, denied)) => {
                 audit_denial(&self.daemon, &device, need, session, &denied);
-                return send(tx, &denial_message(&denied)).await;
+                let mut reply = denial_message(&denied);
+                if let ClientMsg::ReviewSessionBranch { session, .. } = &msg
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(format!("branch-{session}"));
+                }
+                return send(tx, &reply).await;
             }
         };
         if let Some(entry) = audit_entry(&msg) {
@@ -1860,9 +1874,28 @@ impl Connection {
                 Ok(())
             }
             ClientMsg::ReviewSessionBranch { session, action } => {
-                let (d, p) = (self.daemon.clone(), actor.cloned());
-                self.spawn_job(move || vec![or_error(d.review_session_branch(&session, action, Some(p.as_ref()))
-                    .map(|result| ServerMsg::SessionBranchReviewed { result }))]);
+                use styr_core::branches::BranchAction;
+                let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
+                self.spawn_job(move || {
+                    let message = match d.review_session_branch(&session, action, Some(p.as_ref())) {
+                        Ok(result) => {
+                            let kind = match action {
+                                BranchAction::Apply => Some(AuditKind::Approve),
+                                BranchAction::Discard => Some(AuditKind::Deny),
+                                _ => None,
+                            };
+                            if let Some(kind) = kind {
+                                audit_as(&d, &device, p.as_ref(), AuditEntry::new(kind, &result.message).session(session.to_string()));
+                            }
+                            ServerMsg::SessionBranchReviewed { result }
+                        }
+                        Err(e) => ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: Some(format!("branch-{session}")),
+                        },
+                    };
+                    vec![message]
+                });
                 Ok(())
             }
             ClientMsg::GetJobs { repo } => {
@@ -2720,6 +2753,18 @@ impl Connection {
                 .await
             }
         }
+    }
+}
+
+fn hide_out_of_scope_branch(
+    summary: &mut styr_core::ipc::SessionSummary,
+    scope: &Option<Vec<std::path::PathBuf>>,
+) {
+    if summary.own_branch_repo.as_ref().is_some_and(|repo| {
+        !crate::daemon::jobs::in_scope(scope, repo)
+    }) {
+        summary.own_branch = None;
+        summary.own_branch_repo = None;
     }
 }
 

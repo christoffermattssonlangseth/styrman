@@ -426,7 +426,7 @@ pub(crate) struct JobsListing {
 }
 
 /// Where `need` is checked against people: the repos a person sees.
-pub(super) fn in_scope(scope: &Option<Vec<PathBuf>>, repo: &str) -> bool {
+pub(crate) fn in_scope(scope: &Option<Vec<PathBuf>>, repo: &str) -> bool {
     match scope {
         None => true,
         Some(roots) => roots.iter().any(|r| Path::new(repo).starts_with(r)),

@@ -971,6 +971,8 @@ impl Daemon {
             .map(|t| t.status())
             .unwrap_or(styr_core::SessionStatus::Waiting);
         let activity = tracker.and_then(|t| t.activity());
+        let own_branch = inner.store.session_branch(&rec.id).ok().flatten()
+            .filter(|b| b.info.review.is_none());
         SessionSummary {
             id: rec.id.clone(),
             agent: rec.native.agent,
@@ -998,8 +1000,8 @@ impl Daemon {
             behind: false,
             out_of_budget: None,
             checks: None,
-            own_branch: inner.store.session_branch(&rec.id).ok().flatten()
-                .filter(|b| b.info.review.is_none()).map(|b| b.info.branch),
+            own_branch: own_branch.as_ref().map(|b| b.info.branch.clone()),
+            own_branch_repo: own_branch.map(|b| b.info.repo),
         }
     }
 

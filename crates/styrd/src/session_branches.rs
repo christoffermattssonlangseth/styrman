@@ -109,6 +109,7 @@ impl Daemon {
                     base,
                     commits: 0,
                     ready: false,
+                    checked: false,
                     checks: None,
                     review: None,
                 },
@@ -200,12 +201,9 @@ impl Daemon {
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let pid = self
-                .lock()
-                .store
-                .session(session)?
-                .and_then(|record| record.agent_pid);
-            let process_alive = pid.is_some_and(|pid| {
+            let record = self.lock().store.session(session)?;
+            let Some(record) = record else { break };
+            let process_alive = record.agent_pid.is_some_and(|pid| {
                 // Signal zero checks whether the process exists.
                 (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
                     || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -213,12 +211,22 @@ impl Daemon {
             let done = self
                 .summary(session)?
                 .is_none_or(|s| s.status == SessionStatus::Done);
-            if !process_alive
-                && (done
-                    || self
-                        .terminals
-                        .wrapper_gone_for(session, crate::launcher::START_GRACE))
-            {
+            let gone = if record.agent_pid.is_some() {
+                !self.terminals.is_live(session)
+            } else {
+                self.terminals
+                    .wrapper_gone_for(session, crate::launcher::START_GRACE)
+            };
+            if !process_alive && (done || gone) {
+                if !done {
+                    self.ingest(
+                        &SessionUpdate::for_native(record.native),
+                        styr_core::event::EventSource::Daemon,
+                        vec![styr_core::event::EventKind::SessionEnded {
+                            reason: Some("the agent stopped for branch review".into()),
+                        }],
+                    )?;
+                }
                 break;
             }
             ensure!(
@@ -274,10 +282,10 @@ impl Daemon {
             row.info.review.is_none(),
             "this session's branch has already been reviewed"
         );
-        self.stop_branch_session(&row.info.session)?;
         let repo = Path::new(&row.info.repo);
         let branch = &row.info.branch;
         if action == BranchAction::Discard {
+            self.stop_branch_session(&row.info.session)?;
             if row.tree.exists() {
                 remove(repo, &row.tree)?;
             }
@@ -290,6 +298,7 @@ impl Daemon {
             return Ok("discarded: worktree and branch removed".into());
         }
 
+        self.stop_branch_session(&row.info.session)?;
         let mut tip = branch_tip(repo, branch)?;
         if action == BranchAction::Apply
             && let Some(checked) = &row.checked_tip
@@ -317,6 +326,7 @@ impl Daemon {
                 );
                 row.info.checks = self.worktree_checks(&row.tree);
                 row.checked_tip = Some(tip.clone());
+                row.info.checked = true;
                 self.lock().store.save_session_branch(row)?;
             }
             ensure!(
@@ -357,7 +367,10 @@ impl Daemon {
         if review == JobReview::Merged
             && branch_tip(repo, branch).is_ok_and(|current| current == tip)
         {
-            delete_branch(repo, branch)?;
+            if let Err(error) = delete_branch(repo, branch) {
+                tracing::warn!(%branch, %error, "couldn't delete the applied session branch");
+                return Ok(format!("{verdict}\n{message}; branch kept"));
+            }
         }
         Ok(format!("{verdict}\n{message}"))
     }
@@ -375,6 +388,12 @@ mod tests {
         git(path, &["config", "user.name", "Test User"]).unwrap();
         git(path, &["config", "user.email", "test@example.com"]).unwrap();
         std::fs::write(path.join("tracked"), "base\n").unwrap();
+        std::fs::create_dir(path.join(".styrman")).unwrap();
+        std::fs::write(
+            path.join(".styrman/checks.toml"),
+            "[[check]]\nname = \"verify\"\nrun = \"grep -q agent tracked\"\n",
+        )
+        .unwrap();
         commit_left_over(path, "Initial").unwrap();
     }
 
@@ -435,6 +454,10 @@ mod tests {
             .unwrap();
         assert_eq!(result.branch.review, Some(JobReview::Merged));
         assert_eq!(result.branch.commits, 2);
+        assert_eq!(
+            result.branch.checks.unwrap().state,
+            styr_core::checks::ChecksState::Passed
+        );
         assert!(!row.tree.exists());
         assert!(!branch_exists(&path, &row.info.branch));
         assert_eq!(

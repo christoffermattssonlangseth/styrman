@@ -22,6 +22,8 @@ pub struct SessionBranch {
     pub base: String,
     pub commits: u32,
     pub ready: bool,
+    #[serde(default)]
+    pub checked: bool,
     pub checks: Option<JobChecks>,
     pub review: Option<JobReview>,
 }

@@ -845,6 +845,8 @@ pub struct SessionSummary {
     pub checks: Option<crate::checks::ChecksBrief>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_branch_repo: Option<String>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.
