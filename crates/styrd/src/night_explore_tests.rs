@@ -51,7 +51,7 @@ fn bash(cmd: &str) -> ToolInfo {
 fn fake_help(agent: AgentKind) -> Option<String> {
     match agent {
         AgentKind::Claude => Some(
-            "2.1.341 (Claude Code)\n  --permission-mode <mode>  (choices: \"acceptEdits\", \"auto\", \"bypassPermissions\", \"manual\", \"dontAsk\", \"plan\")\n  --settings <file-or-json>\n".into(),
+            "2.1.341 (Claude Code)\n  --permission-mode <mode>  Permission mode to use for the session\n                (choices: \"acceptEdits\", \"auto\",\n                \"bypassPermissions\", \"manual\",\n                \"dontAsk\", \"plan\")\n  --plugin-dir <path>\n  --restricted   Restricted mode\n  --settings <file-or-json>\n  --strict-mcp-config\n  --tools <tools...>   Built-in tools: \"\" for none, \"default\" for the default set\n".into(),
         ),
         AgentKind::Codex => Some(
             "codex-cli 0.173.0\n  -s, --sandbox <SANDBOX_MODE>  [possible values: read-only, workspace-write, danger-full-access]\n  -a, --ask-for-approval <APPROVAL_POLICY>\n          - on-request: ...\n".into(),
@@ -60,23 +60,147 @@ fn fake_help(agent: AgentKind) -> Option<String> {
     }
 }
 
+/// A repository with an attempt's worktree on `night/t/1-claude`.
+fn attempt_repo(dir: &Path) -> (PathBuf, PathBuf) {
+    let r = repo(dir);
+    let tree = dir.join("tree");
+    sh(&r, &["worktree", "add", "-q", "-b", "night/t/1-claude", &tree.to_string_lossy()]);
+    (r, tree.canonicalize().unwrap())
+}
+
 #[test]
 fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
-    let c = restricted_args(AgentKind::Claude, fake_help(AgentKind::Claude).as_deref()).unwrap();
-    assert!(c.starts_with("--permission-mode manual --settings '"), "{c}");
-    for want in ["\"sandbox\"", "\"enabled\":true", "\"failIfUnavailable\":true", "\"allowUnsandboxedCommands\":false", "\"allowedDomains\":[]"] {
-        assert!(c.contains(want), "{want} in {c}");
+    let help = fake_help(AgentKind::Claude).unwrap();
+    assert_eq!(
+        permission_modes(&help),
+        ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]
+    );
+    // "default" elsewhere in the help isn't a permission mode.
+    let r = restriction(AgentKind::Claude, Some(&help)).unwrap();
+    assert_eq!(r, Restriction::Claude { mode: "manual".into() });
+    let with_default = help.replace("\"manual\"", "\"default\"");
+    assert_eq!(
+        restriction(AgentKind::Claude, Some(&with_default)).unwrap(),
+        Restriction::Claude { mode: "default".into() }
+    );
+    let no_asking = help.replace("\"manual\",", "");
+    assert!(restriction(AgentKind::Claude, Some(&no_asking)).unwrap_err().contains("asks for every action"));
+    let old = help.replace("2.1.341", "1.0.80");
+    assert!(restriction(AgentKind::Claude, Some(&old)).unwrap_err().contains("too old"));
+    let no_restricted = help.replace("--restricted", "--other");
+    assert!(restriction(AgentKind::Claude, Some(&no_restricted)).unwrap_err().contains("--restricted"));
+    assert!(restriction(AgentKind::Claude, None).is_err());
+    assert_eq!(
+        restriction(AgentKind::Codex, fake_help(AgentKind::Codex).as_deref()).unwrap(),
+        Restriction::Codex
+    );
+    assert!(restriction(AgentKind::Codex, Some("codex-cli 0.1\n--sandbox")).is_err());
+    assert!(restriction(AgentKind::Antigravity, Some("anything")).unwrap_err().contains("can't be limited"));
+
+    // The flags, for an attempt's worktree.
+    let tmp = tempfile::tempdir().unwrap();
+    let (r, tree) = attempt_repo(tmp.path());
+    let g = AttemptGit::of(&tree).unwrap();
+    assert_eq!(g.branch, "night/t/1-claude");
+    let common = r.join(".git").canonicalize().unwrap();
+    assert_eq!(g.common, common);
+    let (env, args) = launch_args(&r_claude(), &g, Some(Path::new("/p/styrman")));
+    let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+    assert!(args.contains(&"--restricted".into()) && args.contains(&"--strict-mcp-config".into()));
+    assert_eq!(args[at("--permission-mode") + 1], "manual");
+    assert!(!args.iter().any(|a| a.contains("bypass") || a == "acceptEdits"));
+    assert_eq!(args[at("--plugin-dir") + 1], "/p/styrman");
+    assert!(!args[at("--tools") + 1].contains("mcp"));
+    let settings: serde_json::Value = serde_json::from_str(&args[at("--settings") + 1]).unwrap();
+    let sb = &settings["sandbox"];
+    assert_eq!(sb["enabled"], true);
+    assert_eq!(sb["failIfUnavailable"], true);
+    assert_eq!(sb["allowUnsandboxedCommands"], false);
+    assert_eq!(sb["autoAllowBashIfSandboxed"], false);
+    assert_eq!(sb["network"]["allowedDomains"], serde_json::json!([]));
+    assert_eq!(sb["network"]["allowAllUnixSockets"], false);
+    let allow: Vec<String> = serde_json::from_value(sb["filesystem"]["allowWrite"].clone()).unwrap();
+    let deny: Vec<String> = serde_json::from_value(sb["filesystem"]["denyWrite"].clone()).unwrap();
+    let ref_path = common.join("refs/heads/night/t/1-claude").to_string_lossy().into_owned();
+    assert!(allow.contains(&g.gitdir.to_string_lossy().into_owned()), "{allow:?}");
+    assert!(allow.contains(&ref_path) && allow.contains(&format!("{ref_path}.lock")));
+    // Never the shared objects, other refs or the repository's config.
+    for not in ["objects", "refs/heads", "config", "hooks"] {
+        assert!(!allow.contains(&common.join(not).to_string_lossy().into_owned()), "{not}");
     }
-    assert!(!c.contains("acceptEdits") && !c.contains("bypass"));
-    let old = fake_help(AgentKind::Claude).unwrap().replace("2.1.341", "1.0.80");
-    assert!(restricted_args(AgentKind::Claude, Some(&old)).unwrap_err().contains("too old"));
-    let with_default = fake_help(AgentKind::Claude).unwrap().replace("\"manual\"", "\"default\"");
-    assert!(restricted_args(AgentKind::Claude, Some(&with_default)).unwrap().starts_with("--permission-mode default "));
-    assert!(restricted_args(AgentKind::Claude, None).is_err());
-    let x = restricted_args(AgentKind::Codex, fake_help(AgentKind::Codex).as_deref()).unwrap();
-    assert_eq!(x, "--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=false");
-    assert!(restricted_args(AgentKind::Codex, Some("codex-cli 0.1\n--sandbox")).is_err());
-    assert!(restricted_args(AgentKind::Antigravity, Some("anything")).unwrap_err().contains("can't be limited"));
+    assert!(deny.contains(&tree.join(".git").to_string_lossy().into_owned()));
+    assert!(deny.contains(&g.gitdir.join("commondir").to_string_lossy().into_owned()));
+    let envs: HashMap<_, _> = env.into_iter().collect();
+    assert_eq!(envs["GIT_OBJECT_DIRECTORY"], g.objects().to_string_lossy());
+    assert_eq!(envs["GIT_ALTERNATE_OBJECT_DIRECTORIES"], common.join("objects").to_string_lossy());
+    let (_, x) = launch_args(&Restriction::Codex, &g, None);
+    assert_eq!(
+        x.join(" "),
+        "--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=false -c sandbox_workspace_write.writable_roots=[]"
+    );
+}
+
+fn r_claude() -> Restriction {
+    Restriction::Claude { mode: "manual".into() }
+}
+
+#[test]
+fn an_attempts_commits_go_to_its_own_store_and_its_links_are_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (r, tree) = attempt_repo(tmp.path());
+    let g = AttemptGit::of(&tree).unwrap();
+    std::fs::create_dir_all(g.objects()).unwrap();
+    std::fs::write(tree.join("a.txt"), "two\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&tree)
+            .args(args)
+            .envs(g.env())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "two"]);
+    // The repository itself doesn't have the commit's objects yet.
+    let tip = sh(&r, &["rev-parse", "night/t/1-claude"]).trim().to_owned();
+    let has = |c: &str| {
+        std::process::Command::new("git")
+            .current_dir(&r)
+            .args(["cat-file", "-e", c])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(!has(&tip));
+    verify_night_tree(&r, &tree).unwrap();
+    assert!(has(&tip));
+    // Links pointed elsewhere: refused.
+    let link = std::fs::read_to_string(tree.join(".git")).unwrap();
+    std::fs::write(tree.join(".git"), "gitdir: /elsewhere/.git\n").unwrap();
+    assert!(verify_night_tree(&r, &tree).is_err());
+    std::fs::write(tree.join(".git"), &link).unwrap();
+    std::fs::write(g.gitdir.join("config.worktree"), "[core]\nfsmonitor = x\n").unwrap();
+    assert!(verify_night_tree(&r, &tree).unwrap_err().to_string().contains("config"));
+    std::fs::remove_file(g.gitdir.join("config.worktree")).unwrap();
+    verify_night_tree(&r, &tree).unwrap();
+}
+
+#[test]
+fn the_eval_folder_is_protected_as_a_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    std::fs::create_dir_all(r.join("eval")).unwrap();
+    std::fs::write(r.join("eval/run.py"), "print(1)\n").unwrap();
+    std::fs::write(r.join("eval/expected.json"), "{}\n").unwrap();
+    std::fs::write(r.join("top.sh"), "echo\n").unwrap();
+    sh(&r, &["add", "-A"]);
+    sh(&r, &["commit", "-q", "-m", "eval"]);
+    assert_eq!(
+        eval_paths(&r, "HEAD", "python eval/run.py --out {out}"),
+        ["eval"]
+    );
+    assert_eq!(eval_paths(&r, "HEAD", "sh top.sh"), ["top.sh"]);
 }
 
 fn rules(allow: &[&str], workspace: bool) -> Unattended {
@@ -329,6 +453,27 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     assert!(!d(&sneaky, None).0, "moves are read from the patch itself");
     let (ok, why) = d(&patch("*** Begin Patch\n*** Rename File: a\n*** End Patch"), None);
     assert!(!ok && why.contains("header"), "{why}");
+    // Codex says where a command runs: outside the worktree, refused.
+    let in_dir = |cmd: &str, dir: &str| {
+        tool(
+            ToolKind::Execute,
+            "exec_command",
+            serde_json::json!({ "command": cmd, "cwd": dir }),
+        )
+    };
+    let (ok, why) = d(&in_dir("cargo test", "/tmp"), None);
+    assert!(!ok && why.contains("outside"), "{why}");
+    assert!(d(&in_dir("cargo test", &tree.join("src").to_string_lossy()), None).0);
+    let (ok, _) = d(
+        &tool(ToolKind::Execute, "exec_command", serde_json::json!({ "command": "cargo test", "workdir": "../.." })),
+        None,
+    );
+    assert!(!ok);
+    // A write through a symlink, even one pointing inside: refused.
+    std::fs::write(tree.join("src/lib.rs"), "").unwrap();
+    std::os::unix::fs::symlink(tree.join("src/lib.rs"), tree.join("src/alias.rs")).unwrap();
+    let (ok, why) = d(&edit("src/alias.rs"), None);
+    assert!(!ok && why.contains("symlink"), "{why}");
     // A dangling symlink inside that points out.
     std::os::unix::fs::symlink("/tmp/styrman-night-nowhere", tree.join("src/out")).unwrap();
     assert!(!d(&edit("src/out"), None).0);
@@ -533,6 +678,7 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
         program: "/bin/sh".into(),
         login: false,
         nice: false,
+        ..Default::default()
     });
     d.explore
         .use_timing(Duration::from_millis(30), Duration::from_millis(200));
@@ -1160,4 +1306,111 @@ async fn a_changed_eval_is_run_from_the_base_and_a_branch_left_is_kept() {
     assert!(claude.a.note.as_deref().unwrap_or("").contains("left its branch"), "{claude:?}");
     let md = serde_json::to_string(&n.summary.notebook).unwrap();
     assert!(md.contains("it changed the evaluation (eval.sh)"), "{md}");
+}
+
+#[tokio::test]
+async fn applying_a_lead_never_runs_the_attempts_own_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let marker = tmp.path().join("pwned");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let m = marker.clone();
+    let d = daemon(
+        &data,
+        Arc::new(move |_, _, tree, _, _| {
+            commit_in(tree, "a.txt", "two\n");
+            // The attempt rewrites the checks to run something of its own.
+            std::fs::write(
+                tree.join(".styrman/checks.toml"),
+                format!("[[check]]\nname = \"x\"\nrun = \"touch '{}'\"\n", m.display()),
+            )
+            .unwrap();
+            sh(tree, &["commit", "-q", "-am", "checks"]);
+            Some("Done.".into())
+        }),
+    );
+    write_plan(&r, "own", "kind: explore\ndirection: Try.\nagents: { claude: 1 }\n");
+    let started = d.night_start(Some(&r), "own", None).unwrap();
+    let id = started.summary.id.clone();
+    settle(&d, &id).await;
+    let e = d.explore_row(&id).unwrap();
+    let a = &e.attempts[0];
+    // The folder's checks ran (jailed) at the finish, and their tip is recorded.
+    assert_eq!(a.checks_state.as_deref(), Some("passed"), "{a:?}");
+    let session = SessionId::from(a.a.session.as_deref().unwrap());
+    let row = d.session_branch_record(&session).unwrap().unwrap();
+    let branch = a.a.branch.clone().unwrap();
+    assert_eq!(
+        row.checked_tip.as_deref(),
+        Some(sh(&r, &["rev-parse", &branch]).trim())
+    );
+    assert!(!marker.exists());
+    // Moved since: checked again, the same way.
+    commit_in(&row.tree, "b.txt", "more\n");
+    let res = d
+        .review_session_branch(&session, BranchAction::Recheck, None)
+        .unwrap();
+    assert!(res.message.contains("checks pass"), "{}", res.message);
+    assert!(!marker.exists(), "the attempt's own checks ran");
+    let res = d.night_lead(&id, 0, LeadAction::Apply, false, None).unwrap();
+    assert!(res.message.contains("fast-forwarded"), "{}", res.message);
+    assert!(!marker.exists(), "the attempt's own checks ran");
+}
+
+#[tokio::test]
+async fn the_night_keeps_watching_while_an_attempt_finishes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    std::fs::write(
+        r.join(".styrman/checks.toml"),
+        "[[check]]\nname = \"slow\"\nrun = \"sleep 4\"\n",
+    )
+    .unwrap();
+    sh(&r, &["commit", "-q", "-am", "slow checks"]);
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    // Claude ends at once (and finishes slowly); Codex keeps going.
+    let d = daemon(
+        &data,
+        Arc::new(|_, _, tree, agent, _| {
+            commit_in(tree, "a.txt", "two\n");
+            (agent == AgentKind::Claude).then(|| "Done.".to_owned())
+        }),
+    );
+    d.explore.use_alive(Arc::new(|_| true));
+    write_plan(
+        &r,
+        "watch",
+        "kind: explore\ndirection: Try.\nagents: { claude: 1, codex: 1 }\n",
+    );
+    let started = d.night_start(Some(&r), "watch", None).unwrap();
+    let id = started.summary.id.clone();
+    // Wait until Codex runs and Claude's finishing has begun.
+    let mut codex = None;
+    for _ in 0..400 {
+        let e = d.explore_row(&id).unwrap();
+        let c = e.attempts.iter().find(|a| a.a.agent == AgentKind::Codex).unwrap();
+        let claude = e.attempts.iter().find(|a| a.a.agent == AgentKind::Claude).unwrap();
+        if c.a.state == "running" && claude.a.session.is_some() {
+            codex = c.a.session.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let codex = SessionId::from(codex.expect("codex running").as_str());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Stop while Claude's checks are still sleeping: Codex is let go at once.
+    let stop = {
+        let (d, id) = (d.clone(), id.clone());
+        tokio::spawn(async move { d.night_stop(&id).await })
+    };
+    let t0 = std::time::Instant::now();
+    while d.explore.session(&codex).is_some() {
+        assert!(t0.elapsed() < Duration::from_millis(1500), "waited for the other's finishing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.await.unwrap().unwrap();
+    let n = settle(&d, &id).await;
+    assert_eq!(n.summary.state, NightState::Stopped);
 }

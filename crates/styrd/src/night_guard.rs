@@ -5,7 +5,7 @@
 //! same check applies whatever allowed the command: the plan's list, a built-in
 //! (`git add`, `git commit -m`, `styr show <file>`) or an Always allow rule.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 /// Interpreters that run code: at night only with a script inside the worktree.
 const INTERPRETERS: &[&str] = &[
@@ -145,44 +145,36 @@ fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-/// `path` written by the agent, made absolute against the worktree and with
-/// `.`/`..` folded (lexically).
-pub(crate) fn lexical(worktree: &Path, path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        worktree.join(path)
+/// Whether `path` (absolute) goes through a symlink below `worktree`, or is one.
+pub(crate) fn through_symlink(worktree: &Path, path: &Path) -> bool {
+    let tree = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    let rel = path
+        .strip_prefix(&tree)
+        .or_else(|_| path.strip_prefix(worktree))
+        .map(Path::to_path_buf);
+    let Ok(rel) = rel else {
+        return false;
     };
-    let mut out = PathBuf::new();
-    for c in joined.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
+    let mut cur = tree;
+    for c in rel.components() {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
         }
     }
-    out
+    false
 }
 
-/// A path argument that leaves the worktree: absolute outside it, `~`, or `..`
-/// climbing out (symlinks inside the worktree are judged by `learn::inside`).
+/// A path argument that leaves the worktree: absolute outside it, `~`, `..`
+/// climbing out, or a relative path whose first part exists in the worktree and
+/// leads out of it (through a symlink).
 fn path_problem(worktree: &Path, value: &str) -> Option<String> {
     let v = value.trim();
-    if v.is_empty() {
-        return None;
-    }
-    if v.starts_with('~') {
-        return Some(format!("`{v}` is outside the attempt's worktree"));
-    }
-    // URLs and the like aren't paths.
-    if v.contains("://") {
-        return None;
-    }
-    let looks_like_path =
-        v.starts_with('/') || v.split(['/', '=', ':', ',']).any(|seg| seg == "..");
-    if !looks_like_path {
+    if v.is_empty() || v.contains("://") {
         return None;
     }
     // Each piece of `a:b,c` lists is judged on its own.
@@ -190,11 +182,17 @@ fn path_problem(worktree: &Path, value: &str) -> Option<String> {
         if piece.is_empty() {
             continue;
         }
-        if piece.starts_with('/') || piece.split('/').any(|s| s == "..") {
-            let p = lexical(worktree, Path::new(piece));
-            if !crate::daemon::learn::inside(worktree, &p) {
-                return Some(format!("`{piece}` is outside the attempt's worktree"));
-            }
+        if piece.starts_with('~') {
+            return Some(format!("`{piece}` is outside the attempt's worktree"));
+        }
+        let first = piece.split('/').next().unwrap_or("");
+        let judged = piece.starts_with('/')
+            || piece.split('/').any(|s| s == "..")
+            || (!first.is_empty()
+                && first != "."
+                && std::fs::symlink_metadata(worktree.join(first)).is_ok());
+        if judged && !crate::daemon::learn::really_inside(worktree, Path::new(piece)) {
+            return Some(format!("`{piece}` is outside the attempt's worktree"));
         }
     }
     None
@@ -278,6 +276,17 @@ pub(crate) fn command_problem(command: &str, worktree: &Path) -> Option<String> 
         if w.to_lowercase().contains("push") {
             return Some("anything that could push is refused at night".into());
         }
+    }
+    // Risky programs, subcommands and flags, judged on the words as the shell
+    // passes them (quotes off), every word.
+    let plain: Vec<&str> = ws[start..]
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !skip[start + i])
+        .map(|(_, w)| w.as_str())
+        .collect();
+    if let Some(why) = crate::daemon::learn::risky_words(&plain) {
+        return Some(why);
     }
     if git {
         for a in args {
@@ -372,7 +381,7 @@ pub(crate) fn command_problem(command: &str, worktree: &Path) -> Option<String> 
             Some(s)
                 if s.starts_with('/') || s.starts_with('~') || s.split('/').any(|p| p == "..") =>
             {
-                if !crate::daemon::learn::inside(worktree, &lexical(worktree, Path::new(s))) {
+                if !crate::daemon::learn::really_inside(worktree, Path::new(s)) {
                     return Some(format!(
                         "`{program} {s}`: the script is outside the worktree"
                     ));
@@ -529,6 +538,61 @@ mod tests {
     }
 
     #[test]
+    fn quotes_dont_hide_risky_words() {
+        let t = tree();
+        let w = t.path();
+        for c in [
+            "find . '-exec' sh -c 'rm -rf ~' '{}' '+'",
+            "find . \"-delete\"",
+            "find . -name x \"-execdir\" ls ;",
+            "'rm' -rf src",
+            "\"curl\" https://x",
+            "sed '-i' s/a/b/ src/a.rs",
+            "xargs sh -c 'x'",
+            "nice bash -lc 'x'",
+            "time zsh '-c' x",
+            "git 'reset' --hard",
+        ] {
+            assert!(command_problem(c, w).is_some(), "{c}");
+        }
+        // Words that merely mention a shell or a risky word stay fine.
+        assert_eq!(command_problem("cargo test env", w), None);
+        assert_eq!(command_problem("grep -r bash src", w), None);
+        assert_eq!(
+            command_problem("git commit -m 'reset the cache; rm old'", w),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arguments_through_a_symlink_out_are_outside() {
+        let t = tree();
+        let w = t.path().canonicalize().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(out.path().join("deep/er")).unwrap();
+        std::os::unix::fs::symlink(out.path(), w.join("L")).unwrap();
+        std::os::unix::fs::symlink(out.path().join("deep/er"), w.join("D")).unwrap();
+        // A link whose target text folds back inside, but really points out.
+        std::os::unix::fs::symlink("D/../../inside-looking", w.join("M")).unwrap();
+        std::os::unix::fs::symlink("/nowhere/at/all", w.join("dangling")).unwrap();
+        for c in [
+            "cp src/a.rs L/x",
+            "touch D/..",
+            "cat M",
+            "touch dangling",
+            "cargo build --target-dir=L/t",
+        ] {
+            assert!(command_problem(c, &w).is_some(), "{c}");
+        }
+        assert_eq!(command_problem("cp src/a.rs src/b.rs", &w), None);
+        assert!(!crate::daemon::learn::really_inside(&w, &w.join("M")));
+        assert!(!crate::daemon::learn::inside(&w, &w.join("M/x")));
+        assert!(!crate::daemon::learn::inside(&w, &w.join("dangling")));
+        assert!(crate::daemon::learn::inside(&w, &w.join("src/new.rs")));
+    }
+
+    #[test]
     fn refuses_inline_code_and_scripts_outside() {
         let t = tree();
         let w = t.path();
@@ -571,7 +635,7 @@ mod tests {
             "cp src/a.rs src/b.rs".to_owned(),
             "cat src/../src/a.rs".to_owned(),
             format!("cat {}", inside.display()),
-            "curl https://example.com/a/../b".to_owned(),
+            "make URL=https://example.com/a/../b".to_owned(),
         ] {
             assert_eq!(command_problem(&c, w), None, "{c}");
         }

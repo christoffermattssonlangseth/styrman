@@ -209,6 +209,46 @@ pub(crate) fn risky_command(command: &str) -> bool {
         .any(|(cmd, subs)| first == *cmd && rest.iter().any(|w| subs.contains(w)))
 }
 
+/// Shells, which run whatever `-c` gives them.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh"];
+
+/// The same judgement on a command already split into (unquoted) words, looking
+/// at every word, not only the first: a risky program, a risky subcommand or
+/// flag anywhere after it (`find . '-exec' …`), `sed` in place, a shell given
+/// `-c` anywhere (`xargs sh -c`).
+pub(crate) fn risky_words(words: &[&str]) -> Option<String> {
+    let first = base_name(words.first()?);
+    if RISKY_COMMANDS
+        .iter()
+        .any(|risky| first == *risky || first.starts_with(&format!("{risky}.")))
+    {
+        return Some(format!("`{first}` is never allowed unattended"));
+    }
+    let rest = &words[1..];
+    for (cmd, subs) in RISKY_SUBCOMMANDS {
+        if first == *cmd
+            && let Some(w) = rest.iter().find(|w| subs.contains(w))
+        {
+            return Some(format!("`{first} {w}` is never allowed unattended"));
+        }
+    }
+    if first == "sed" && rest.iter().any(|w| sed_in_place(w)) {
+        return Some("`sed` editing files in place".into());
+    }
+    for (i, w) in words.iter().enumerate() {
+        let b = base_name(w);
+        if SHELLS.contains(&b)
+            && words[i + 1..].iter().any(|f| {
+                f.strip_prefix('-')
+                    .is_some_and(|fl| !fl.starts_with('-') && fl.contains('c'))
+            })
+        {
+            return Some(format!("`{b} -c` runs code given inline; refused at night"));
+        }
+    }
+    None
+}
+
 /// `sed` editing files in place: `-i`, `-i.bak`, `-i''`, `--in-place[=…]`, or
 /// `-i` among combined short flags (`-Ei`, `-ni`).
 fn sed_in_place(word: &str) -> bool {
@@ -298,14 +338,6 @@ pub(crate) fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
 /// `path` (relative to `repo`) is inside `repo`, following symlinks: every
 /// symlink on the way (dangling or not) must point inside `repo` too.
 pub(crate) fn inside(repo: &Path, path: &Path) -> bool {
-    let repo_c = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    inside_depth(&repo_c, repo, path, 0)
-}
-
-fn inside_depth(repo_c: &Path, repo: &Path, path: &Path, depth: u32) -> bool {
-    if depth > 16 {
-        return false;
-    }
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -314,75 +346,86 @@ fn inside_depth(repo_c: &Path, repo: &Path, path: &Path, depth: u32) -> bool {
     if path.components().any(|c| c == Component::ParentDir) {
         return false;
     }
-    // Where it is under the (resolved) repo: as written, or with the deepest part
-    // that exists resolved (the repo's own path may go through symlinks, like
-    // macOS's /var → /private/var).
-    let rel: PathBuf = if let Ok(r) = path.strip_prefix(repo_c) {
-        r.to_path_buf()
-    } else if let Ok(r) = path.strip_prefix(repo) {
-        r.to_path_buf()
-    } else {
-        let mut existing = path.as_path();
-        let mut rest = Vec::new();
-        while std::fs::symlink_metadata(existing).is_err() {
-            let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
-                return false;
-            };
-            rest.push(name.to_owned());
-            existing = parent;
-        }
-        let Ok(mut resolved) = existing.canonicalize() else {
-            return false;
-        };
-        resolved.extend(rest.iter().rev());
-        match resolved.strip_prefix(repo_c) {
-            Ok(r) => r.to_path_buf(),
-            Err(_) => return false,
-        }
+    let (Some(repo_r), Some(at)) = (resolve(repo), resolve(&path)) else {
+        return false;
     };
-    // Each step below the repo: a symlink must lead inside it as well.
-    let mut cur = repo_c.to_path_buf();
-    for c in rel.components() {
-        let Component::Normal(name) = c else {
-            return false;
-        };
-        cur.push(name);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() => {
-                let Ok(target) = std::fs::read_link(&cur) else {
-                    return false;
-                };
-                let base = cur.parent().unwrap_or(repo_c);
-                let target = fold(&if target.is_absolute() {
-                    target
-                } else {
-                    base.join(target)
-                });
-                if !inside_depth(repo_c, repo_c, &target, depth + 1) {
-                    return false;
-                }
-            }
-            Ok(_) => {}
-            // Not there (yet): nothing further down exists either.
-            Err(_) => break,
-        }
-    }
-    true
+    at.starts_with(&repo_r)
 }
 
-/// `.` and `..` folded away (lexically).
-fn fold(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
+/// As `inside`, for a path that may have `..` in it: resolved as the system
+/// would (each `..` from where the path really is at that point).
+pub(crate) fn really_inside(repo: &Path, path: &Path) -> bool {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        repo.join(path)
+    };
+    let (Some(repo_r), Some(at)) = (resolve(repo), resolve(&path)) else {
+        return false;
+    };
+    at.starts_with(&repo_r)
+}
+
+/// Where `path` really is: every symlink on the way followed where it points
+/// (its target read component by component, `..` taken from where the link
+/// really is, never folded as text), dangling ones too; the part that doesn't
+/// exist yet appended as written. None: a loop, or too many links.
+pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut todo: VecDeque<std::ffi::OsString> = VecDeque::new();
+    let push_front = |todo: &mut VecDeque<std::ffi::OsString>, p: &Path| {
+        for c in p.components().rev() {
+            match c {
+                Component::RootDir => todo.push_front("/".into()),
+                Component::CurDir => {}
+                Component::ParentDir => todo.push_front("..".into()),
+                Component::Normal(n) => todo.push_front(n.to_owned()),
+                Component::Prefix(_) => {}
             }
-            Component::CurDir => {}
-            other => out.push(other),
+        }
+    };
+    push_front(&mut todo, path);
+    let mut cur = PathBuf::from("/");
+    let mut links = 0;
+    let mut missing = false;
+    while let Some(c) = todo.pop_front() {
+        if c == "/" {
+            cur = PathBuf::from("/");
+            missing = false;
+            continue;
+        }
+        if c == ".." {
+            // `cur` is resolved, so its parent is the real one.
+            cur.pop();
+            missing = std::fs::symlink_metadata(&cur).is_err();
+            continue;
+        }
+        let next = cur.join(&c);
+        if missing {
+            cur = next;
+            continue;
+        }
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > 40 {
+                    return None;
+                }
+                let target = std::fs::read_link(&next).ok()?;
+                // Relative targets start from the link's folder (`cur`, resolved).
+                push_front(&mut todo, &target);
+            }
+            Ok(_) => cur = next,
+            Err(_) => {
+                missing = true;
+                cur = next;
+            }
         }
     }
-    out
+    Some(cur)
 }
 
 /// Tools whose first word alone covers too much to be a rule or an allow entry.

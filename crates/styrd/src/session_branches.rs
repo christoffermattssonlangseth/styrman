@@ -20,6 +20,11 @@ pub(crate) struct BranchRecord {
     pub checked_tip: Option<String>,
 }
 
+/// A night attempt's branch (`night/<name>/<n>-<agent>`).
+pub(crate) fn is_night_branch(branch: &str) -> bool {
+    branch.starts_with("night/")
+}
+
 impl Daemon {
     pub(crate) fn start_worktree_session(
         self: &Arc<Self>,
@@ -351,6 +356,9 @@ impl Daemon {
                 on_branch(&row.tree, branch),
                 "the worktree is no longer on {branch}"
             );
+            if is_night_branch(branch) {
+                super::night::explore::verify_night_tree(repo, &row.tree)?;
+            }
             let dirty = !git(&row.tree, &["status", "--porcelain"])?.is_empty();
             let checking = dirty || row.checked_tip.is_none() || action == BranchAction::Recheck;
             checked_now = checking;
@@ -364,7 +372,13 @@ impl Daemon {
                     row.info.commits > 0,
                     "the branch has no commits; discard it to clean up"
                 );
-                row.info.checks = self.worktree_checks(&row.tree);
+                // A night's attempt: jailed, with the checks as your folder has
+                // them (never the attempt's own), as at the night's finish.
+                row.info.checks = if is_night_branch(branch) {
+                    self.night_checks(repo, &row.tree)
+                } else {
+                    self.worktree_checks(&row.tree)
+                };
                 row.checked_tip = Some(tip.clone());
                 row.info.checked = true;
                 self.lock().store.save_session_branch(row)?;

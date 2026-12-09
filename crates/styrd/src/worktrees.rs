@@ -227,6 +227,16 @@ impl Daemon {
         config_from: &Path,
         shell: &super::checks::Shell,
     ) -> Option<JobChecks> {
+        self.checks_in_with_tail(tree, config_from, shell).map(|(c, _)| c)
+    }
+
+    /// As `checks_in`, with the output's tail.
+    pub(super) fn checks_in_with_tail(
+        &self,
+        tree: &Path,
+        config_from: &Path,
+        shell: &super::checks::Shell,
+    ) -> Option<(JobChecks, String)> {
         let plan = super::checks::plan_for(config_from);
         if plan.config_off || plan.commands.is_empty() {
             return None;
@@ -246,9 +256,12 @@ impl Daemon {
             plan.timeout_secs,
         );
         summary.push_str(&format!(" · {} s", out.duration.as_secs()));
-        Some(JobChecks {
-            state: out.state,
-            summary,
-        })
+        Some((
+            JobChecks {
+                state: out.state,
+                summary,
+            },
+            out.tail.text(),
+        ))
     }
 }

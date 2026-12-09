@@ -2137,6 +2137,7 @@ mod tests {
             program: "/bin/sh".into(),
             login: false,
             nice: false,
+            ..Default::default()
         });
         let prompts: Arc<Mutex<Vec<String>>> = Default::default();
         d.jobs

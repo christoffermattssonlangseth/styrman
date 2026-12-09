@@ -438,7 +438,7 @@ async fn an_explore_night_is_checked_locked_listed_and_stopped() {
     let help = tempfile::tempdir().unwrap();
     std::fs::write(
         help.path().join("claude.txt"),
-        "2.1.341 (Claude Code)\n  --permission-mode <mode> (choices: \"acceptEdits\", \"default\", \"plan\")\n  --settings <file-or-json>\n",
+        "2.1.341 (Claude Code)\n  --permission-mode <mode> (choices: \"acceptEdits\", \"default\", \"plan\")\n  --plugin-dir <path>\n  --restricted\n  --settings <file-or-json>\n  --strict-mcp-config\n  --tools <tools...>\n",
     )
     .unwrap();
     std::fs::write(

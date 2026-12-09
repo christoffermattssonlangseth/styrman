@@ -22,7 +22,7 @@ use super::{detail, file_safe, sha256_hex, stage};
 use crate::push::Notification;
 use crate::store::night_explore_store::{AttemptRecord, ExploreRow, UnattendedRow};
 use crate::store::night_store::NightRow;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -230,13 +230,62 @@ fn version_in(text: &str) -> Option<(u32, u32, u32)> {
 /// How a night starts `agent`, restricted with its own flags (never by editing
 /// the user's config): the arguments to add, or why it can't be restricted.
 /// `help`: its `--version` and `--help` output.
-pub(crate) fn restricted_args(agent: AgentKind, help: Option<&str>) -> std::result::Result<String, String> {
+/// The choices `--permission-mode` lists in an agent's `--help`.
+pub(crate) fn permission_modes(help: &str) -> Vec<String> {
+    let Some(at) = help.find("--permission-mode") else {
+        return vec![];
+    };
+    let rest = &help[at..];
+    let Some(open) = rest.find("(choices:") else {
+        return vec![];
+    };
+    let rest = &rest[open + "(choices:".len()..];
+    let list = &rest[..rest.find(')').unwrap_or(rest.len())];
+    list.split(',')
+        .map(|c| c.trim().trim_matches('"').to_owned())
+        .filter(|c| !c.is_empty() && !c.contains(char::is_whitespace))
+        .collect()
+}
+
+/// How an agent can be started restricted, judged from its `--help`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Restriction {
+    /// Claude Code: `--restricted`, its sandbox, and this permission mode.
+    Claude { mode: String },
+    Codex,
+}
+
+impl Restriction {
+    /// For the plan check's notes.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Claude { mode } => format!(
+                "--restricted (no user, project or local settings, no MCP servers), --permission-mode {mode}, its sandbox on (writes only in the worktree and its own git files, no network, no sockets)"
+            ),
+            Self::Codex => "--sandbox workspace-write (no network, no extra writable folders), --ask-for-approval on-request".into(),
+        }
+    }
+}
+
+pub(crate) fn restriction(
+    agent: AgentKind,
+    help: Option<&str>,
+) -> std::result::Result<Restriction, String> {
     let name = agent_label(agent);
     match agent {
         AgentKind::Claude => {
             let help = help.ok_or("Claude Code's --help couldn't be read")?;
-            if !help.contains("--settings") || !help.contains("--permission-mode") {
-                return Err("this Claude Code has no --settings or --permission-mode".into());
+            for flag in [
+                "--settings",
+                "--permission-mode",
+                "--restricted",
+                "--tools",
+                "--plugin-dir",
+                "--strict-mcp-config",
+            ] {
+                if !help.contains(flag) {
+                    return Err(format!("this Claude Code has no {flag}"));
+                }
             }
             match version_in(help) {
                 Some(v) if v >= CLAUDE_MIN => {}
@@ -248,27 +297,13 @@ pub(crate) fn restricted_args(agent: AgentKind, help: Option<&str>) -> std::resu
                 None => return Err("Claude Code's version couldn't be read".into()),
             }
             // The mode that asks before every edit and command ("default", now
-            // "manual"); never acceptEdits, auto or bypass.
-            let mode = if help.contains("\"default\"") {
-                "default"
-            } else if help.contains("\"manual\"") {
-                "manual"
-            } else {
-                return Err("this Claude Code has no mode that asks for every action".into());
-            };
-            let settings = serde_json::json!({
-                "sandbox": {
-                    "enabled": true,
-                    "failIfUnavailable": true,
-                    "allowUnsandboxedCommands": false,
-                    "autoAllowBashIfSandboxed": false,
-                    "network": { "allowedDomains": [] }
-                }
-            });
-            Ok(format!(
-                "--permission-mode {mode} --settings {}",
-                super::shell_quote(&settings.to_string())
-            ))
+            // "manual"); never acceptEdits, auto, dontAsk or bypass.
+            let modes = permission_modes(help);
+            let mode = ["default", "manual"]
+                .into_iter()
+                .find(|m| modes.iter().any(|c| c == m))
+                .ok_or("this Claude Code has no mode that asks for every action")?;
+            Ok(Restriction::Claude { mode: mode.into() })
         }
         AgentKind::Codex => {
             let help = help.ok_or("Codex's --help couldn't be read")?;
@@ -278,12 +313,268 @@ pub(crate) fn restricted_args(agent: AgentKind, help: Option<&str>) -> std::resu
             if !(help.contains("--ask-for-approval") && help.contains("on-request")) {
                 return Err("this Codex has no --ask-for-approval on-request".into());
             }
-            Ok("--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=false".into())
+            Ok(Restriction::Codex)
         }
         AgentKind::Antigravity | AgentKind::Pty => Err(format!(
             "{name} can't be limited to its worktree with its own flags"
         )),
     }
+}
+
+/// An attempt's git files: its worktree, the worktree's own git folder, the
+/// repository's shared one, and its branch.
+#[derive(Debug, Clone)]
+pub(crate) struct AttemptGit {
+    pub tree: PathBuf,
+    pub gitdir: PathBuf,
+    pub common: PathBuf,
+    pub branch: String,
+}
+
+impl AttemptGit {
+    pub(crate) fn of(tree: &Path) -> Result<Self> {
+        let tree = tree.canonicalize()?;
+        let abs = |p: String| -> PathBuf {
+            let p = PathBuf::from(p.trim());
+            let p = if p.is_absolute() { p } else { tree.join(p) };
+            p.canonicalize().unwrap_or(p)
+        };
+        let gitdir = abs(git(&tree, &["rev-parse", "--absolute-git-dir"])?);
+        let common = abs(git(&tree, &["rev-parse", "--git-common-dir"])?);
+        let branch = git(&tree, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
+            .trim()
+            .to_owned();
+        ensure!(gitdir != common, "the attempt isn't in a worktree of its own");
+        Ok(Self {
+            tree,
+            gitdir,
+            common,
+            branch,
+        })
+    }
+
+    /// Where the attempt's own commits go: a store of its own, with the
+    /// repository's objects read-only beside it (styrd moves them over when the
+    /// attempt ends), so the agent never writes the shared object store.
+    pub(crate) fn objects(&self) -> PathBuf {
+        self.gitdir.join("night-objects")
+    }
+
+    /// The environment the agent (and so git in its commands) runs with.
+    pub(crate) fn env(&self) -> Vec<(String, String)> {
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        vec![
+            ("GIT_OBJECT_DIRECTORY".into(), s(&self.objects())),
+            (
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+                s(&self.common.join("objects")),
+            ),
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "gc.auto".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "0".into()),
+        ]
+    }
+
+    /// The files a commit on its branch writes outside the worktree.
+    fn writable(&self) -> Vec<PathBuf> {
+        let r = self.common.join("refs/heads").join(&self.branch);
+        vec![
+            self.gitdir.clone(),
+            r.clone(),
+            PathBuf::from(format!("{}.lock", r.display())),
+            self.common.join("logs/refs/heads").join(&self.branch),
+        ]
+    }
+
+    /// The files that tie the worktree to its repository: never written by it.
+    fn links(&self) -> Vec<PathBuf> {
+        vec![
+            self.tree.join(".git"),
+            self.gitdir.join("commondir"),
+            self.gitdir.join("gitdir"),
+            self.gitdir.join("config.worktree"),
+        ]
+    }
+}
+
+/// Claude Code's tools at night: the usual ones, nothing that reaches an MCP server.
+const CLAUDE_TOOLS: &str =
+    "Bash,Edit,Write,MultiEdit,Read,Glob,Grep,NotebookEdit,TodoWrite,WebSearch,WebFetch,Task";
+
+/// What starts an attempt's agent restricted: (environment, arguments).
+pub(crate) fn launch_args(
+    r: &Restriction,
+    g: &AttemptGit,
+    plugin: Option<&Path>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let args = match r {
+        Restriction::Claude { mode } => {
+            let settings = serde_json::json!({
+                "sandbox": {
+                    "enabled": true,
+                    "failIfUnavailable": true,
+                    "allowUnsandboxedCommands": false,
+                    "autoAllowBashIfSandboxed": false,
+                    "allowAppleEvents": false,
+                    "network": {
+                        "allowedDomains": [],
+                        "allowAllUnixSockets": false,
+                        "allowLocalBinding": false
+                    },
+                    "filesystem": {
+                        "allowWrite": g.writable().iter().map(|p| s(p)).collect::<Vec<_>>(),
+                        "denyWrite": g.links().iter().map(|p| s(p)).collect::<Vec<_>>()
+                    }
+                }
+            });
+            let mut a: Vec<String> = vec![
+                "--restricted".into(),
+                "--strict-mcp-config".into(),
+                "--tools".into(),
+                CLAUDE_TOOLS.into(),
+                "--permission-mode".into(),
+                mode.clone(),
+                "--settings".into(),
+                settings.to_string(),
+            ];
+            if let Some(p) = plugin {
+                a.extend(["--plugin-dir".into(), s(p)]);
+            }
+            a
+        }
+        Restriction::Codex => vec![
+            "--sandbox".into(),
+            "workspace-write".into(),
+            "--ask-for-approval".into(),
+            "on-request".into(),
+            "-c".into(),
+            "sandbox_workspace_write.network_access=false".into(),
+            "-c".into(),
+            "sandbox_workspace_write.writable_roots=[]".into(),
+        ],
+    };
+    (g.env(), args)
+}
+
+/// Styrman's own Claude Code plugin (its hooks), for a night's `--restricted`
+/// sessions, which don't load the user's plugins: written where styrd keeps
+/// night files, fresh at every launch.
+const NIGHT_PLUGIN: &[(&str, &str, bool)] = &[
+    (
+        ".claude-plugin/plugin.json",
+        include_str!("../../../plugins/claude/styrman/.claude-plugin/plugin.json"),
+        false,
+    ),
+    (
+        "hooks/hooks.json",
+        include_str!("../../../plugins/claude/styrman/hooks/hooks.json"),
+        false,
+    ),
+    (
+        "bin/styr-hook",
+        include_str!("../../../plugins/claude/styrman/bin/styr-hook"),
+        true,
+    ),
+    (
+        "skills/show/SKILL.md",
+        include_str!("../../../plugins/claude/styrman/skills/show/SKILL.md"),
+        false,
+    ),
+];
+
+pub(crate) fn write_night_plugin(dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = dir.join("styrman");
+    for (rel, body, exec) in NIGHT_PLUGIN {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap_or(&root))?;
+        std::fs::write(&p, body)?;
+        std::fs::set_permissions(
+            &p,
+            std::fs::Permissions::from_mode(if *exec { 0o755 } else { 0o644 }),
+        )?;
+    }
+    Ok(root)
+}
+
+/// Before styrd runs git in an attempt's worktree: its `.git` link and its git
+/// folder's links are still the ones git made (an agent that pointed them at a
+/// repository of its own could have git run its code), and the attempt's own
+/// objects are in the shared store.
+pub(crate) fn verify_night_tree(repo: &Path, tree: &Path) -> Result<()> {
+    let link = tree.join(".git");
+    let meta = std::fs::symlink_metadata(&link).context("the worktree's .git")?;
+    ensure!(meta.file_type().is_file(), "its .git link was replaced");
+    let text = std::fs::read_to_string(&link)?;
+    let gitdir = PathBuf::from(
+        text.trim()
+            .strip_prefix("gitdir: ")
+            .context("its .git link was changed")?,
+    );
+    let common = repo.join(".git").canonicalize()?;
+    let gd = gitdir.canonicalize().context("its git folder is gone")?;
+    ensure!(
+        gd.parent() == Some(common.join("worktrees").as_path()),
+        "its .git link points somewhere else"
+    );
+    let back = std::fs::read_to_string(gd.join("gitdir")).unwrap_or_default();
+    ensure!(
+        Path::new(back.trim()).canonicalize().ok() == link.canonicalize().ok(),
+        "its git folder points somewhere else"
+    );
+    let commondir = std::fs::read_to_string(gd.join("commondir")).unwrap_or_default();
+    ensure!(
+        gd.join(commondir.trim()).canonicalize().ok() == Some(common.clone()),
+        "its git folder's repository was changed"
+    );
+    ensure!(
+        !gd.join("config.worktree").exists(),
+        "its git folder has a config of its own"
+    );
+    import_objects(&gd.join("night-objects"), &common.join("objects"))?;
+    Ok(())
+}
+
+/// Move the attempt's own objects into the repository's store: only ones it
+/// doesn't have (never replacing one), loose objects and packs.
+pub(crate) fn import_objects(from: &Path, to: &Path) -> Result<()> {
+    let Ok(dirs) = std::fs::read_dir(from) else {
+        return Ok(());
+    };
+    for d in dirs.flatten() {
+        let name = d.file_name().to_string_lossy().into_owned();
+        let meta = std::fs::symlink_metadata(d.path())?;
+        if !meta.is_dir() {
+            continue;
+        }
+        let ok_dir = (name.len() == 2 && name.chars().all(|c| c.is_ascii_hexdigit())) || name == "pack";
+        if !ok_dir {
+            continue;
+        }
+        let target = to.join(&name);
+        std::fs::create_dir_all(&target)?;
+        for f in std::fs::read_dir(d.path())?.flatten() {
+            let fname = f.file_name().to_string_lossy().into_owned();
+            let fm = std::fs::symlink_metadata(f.path())?;
+            if !fm.is_file() || fname.starts_with("tmp") {
+                continue;
+            }
+            let ok = if name == "pack" {
+                fname.starts_with("pack-")
+                    && [".pack", ".idx", ".rev"].iter().any(|e| fname.ends_with(e))
+            } else {
+                fname.len() == 38 && fname.chars().all(|c| c.is_ascii_hexdigit())
+            };
+            let dest = target.join(&fname);
+            if ok && !dest.exists() {
+                std::fs::copy(f.path(), &dest)?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o444));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the attempt's agent is told.
@@ -461,7 +752,7 @@ pub(crate) fn decide(
     workspace: Option<bool>,
 ) -> (bool, String) {
     use super::guard;
-    use crate::daemon::learn::{inside, risky_command, tool_paths};
+    use crate::daemon::learn::{risky_command, tool_paths};
     let inside_ok = rules.allow.iter().any(|a| a == INSIDE_WORKTREE);
     if tool.name == crate::terminals::TRUST_FOLDER {
         return if inside_ok {
@@ -479,7 +770,26 @@ pub(crate) fn decide(
     if tool.kind == ToolKind::Other {
         return (false, "a request Styrman can't read is refused at night".into());
     }
-    let all_inside = |paths: &[PathBuf]| paths.iter().all(|p| inside(worktree, p));
+    // Where it runs (Codex says, as `cwd`/`workdir`): the worktree or below.
+    let mut base = worktree.to_path_buf();
+    for k in ["cwd", "workdir", "working_directory", "dir"] {
+        if let Some(d) = tool.input.get(k).and_then(|v| v.as_str()) {
+            let d = worktree.join(d);
+            if !crate::daemon::learn::really_inside(worktree, &d) {
+                return (
+                    false,
+                    format!("it runs in {}, outside the attempt's worktree", d.display()),
+                );
+            }
+            base = d;
+        }
+    }
+    let worktree_base = base.clone();
+    let all_inside = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .all(|p| crate::daemon::learn::really_inside(worktree, &worktree_base.join(p)))
+    };
     let mut paths = tool_paths(tool);
     // Codex's patches: every file they name (moves too); headers not understood
     // here make the whole patch unreadable.
@@ -509,6 +819,23 @@ pub(crate) fn decide(
     );
     if writes {
         match &paths {
+            Some(p)
+                if p
+                    .iter()
+                    .any(|p| p.components().any(|c| c == std::path::Component::ParentDir)) =>
+            {
+                return (
+                    false,
+                    "writes outside the attempt's own worktree are always refused (`..`)".into(),
+                );
+            }
+            Some(p) if p.iter().any(|p| guard::through_symlink(worktree, &base.join(p))) =>
+            {
+                return (
+                    false,
+                    "a write through a symlink is refused at night".into(),
+                );
+            }
             Some(p) if !p.is_empty() && all_inside(p) => {}
             Some(p) if p.is_empty() => {
                 return (
@@ -537,7 +864,7 @@ pub(crate) fn decide(
                 "it could push, delete, switch branches or run anything; never at night".into(),
             );
         }
-        if let Some(why) = guard::command_problem(c, worktree) {
+        if let Some(why) = guard::command_problem(c, &base) {
             return (false, why);
         }
         if let Some(b) = guard::builtin(c) {
@@ -1076,10 +1403,23 @@ pub(crate) fn eval_paths(repo: &Path, commit: &str, command: &str) -> Vec<String
         {
             continue;
         }
-        if git(repo, &["cat-file", "-e", &format!("{commit}:{w}")]).is_ok() && !out.contains(&w.to_owned()) {
-            out.push(w.to_owned());
+        if git(repo, &["cat-file", "-e", &format!("{commit}:{w}")]).is_ok() {
+            // The script's whole folder (its helpers, data, expected answers),
+            // unless it sits at the top of the repository.
+            if let Some(dir) = Path::new(w).parent().filter(|d| !d.as_os_str().is_empty()) {
+                let dir = dir.to_string_lossy().into_owned();
+                if !out.contains(&dir) {
+                    out.push(dir);
+                }
+            }
+            if !out.contains(&w.to_owned()) {
+                out.push(w.to_owned());
+            }
         }
     }
+    // A file inside a protected folder is covered by the folder.
+    let dirs: Vec<String> = out.clone();
+    out.retain(|p| !dirs.iter().any(|d| p != d && p.starts_with(&format!("{d}/"))));
     out
 }
 
@@ -1394,11 +1734,11 @@ impl Daemon {
             if !unrestrictable && !launchable.contains(&agent) {
                 continue;
             }
-            match restricted_args(agent, self.explore.help(agent).as_deref()) {
-                Ok(args) => check.notes.push(format!(
+            match restriction(agent, self.explore.help(agent).as_deref()) {
+                Ok(r) => check.notes.push(format!(
                     "{} starts restricted: {}",
                     agent_label(agent),
-                    one_line(&args, 200)
+                    r.describe()
                 )),
                 Err(e) => check.problems.push(format!(
                     "{} can't run unattended: {e}",
@@ -1826,8 +2166,12 @@ impl Daemon {
                         bail!("{agent} isn't set up on the machine (run `styr setup`)");
                     }
                     // Started restricted, with the agent's own flags, or not at all.
-                    let args = restricted_args(agent, d.explore.help(agent).as_deref())
+                    let r = restriction(agent, d.explore.help(agent).as_deref())
                         .map_err(|e| anyhow::anyhow!("not started unattended: {e}"))?;
+                    let plugin = match agent {
+                        AgentKind::Claude => Some(write_night_plugin(&d.nights_dir()?.join("plugin"))?),
+                        _ => None,
+                    };
                     d.launch_worktree(
                         agent,
                         repo,
@@ -1839,10 +2183,17 @@ impl Daemon {
                         None,
                         Some(stem),
                         move |title: &str, cwd: &Path, command: &str, launch: &str, ws: Option<&str>| {
+                            let g = AttemptGit::of(cwd)?;
+                            std::fs::create_dir_all(g.objects())?;
+                            let (env, args) = launch_args(&r, &g, plugin.as_deref());
+                            let q = super::shell_quote;
+                            let env: Vec<String> =
+                                env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect();
+                            let args: Vec<String> = args.iter().map(|a| q(a)).collect();
                             crate::launcher::open_terminal(
                                 title,
                                 cwd,
-                                &format!("{command} {args}"),
+                                &format!("{} {command} {}", env.join(" "), args.join(" ")),
                                 launch,
                                 ws,
                             )
@@ -1925,14 +2276,32 @@ impl Daemon {
         if let (Some(tree), Some(branch)) = (rec.worktree.clone(), rec.a.branch.clone()) {
             let tree = PathBuf::from(tree);
             let repo = Path::new(&n.folder);
-            if tree.exists() {
+            // Before any git command there: its links are git's own, and its
+            // commits are in the repository's store.
+            let tampered = if tree.exists() {
+                verify_night_tree(repo, &tree).err().map(|e| format!("{e:#}"))
+            } else {
+                import_objects(
+                    &repo.join(".git/worktrees")
+                        .join(tree.file_name().unwrap_or_default())
+                        .join("night-objects"),
+                    &repo.join(".git/objects"),
+                )
+                .err()
+                .map(|e| format!("{e:#}"))
+            };
+            if let Some(t) = &tampered {
+                rec.left_branch = true;
+                rec.a.note = Some(format!("not touched: {t}; kept as it is for a look"));
+            }
+            if tree.exists() && tampered.is_none() {
                 let base_commit = rec.base_commit.clone();
                 rec.left_branch = !on_branch(&tree, &branch);
                 if let Err(e) = self.tidy_attempt_tree(&tree, &branch, &base_commit, &mut rec) {
                     rec.a.note.get_or_insert_with(|| format!("{e:#}"));
                 }
             }
-            if rec.left_branch {
+            if rec.left_branch && tampered.is_none() {
                 rec.a.note = Some(format!(
                     "it left its branch {branch}; kept as it is for a look"
                 ));
@@ -1945,7 +2314,18 @@ impl Daemon {
                 && let Some(c) = self.night_checks(repo, &tree)
             {
                 rec.checks_state = Some(c.state.as_str().to_owned());
-                rec.checks = Some(c.summary);
+                rec.checks = Some(c.summary.clone());
+                // Apply goes by this verdict unless the branch moves.
+                if let Some(s) = &session
+                    && let Ok(tip) = branch_tip(repo, &branch)
+                    && let Ok(Some(mut row)) = self.session_branch_record(s)
+                {
+                    row.info.checks = Some(c);
+                    row.info.checked = true;
+                    row.info.commits = rec.commits;
+                    row.checked_tip = Some(tip);
+                    let _ = self.lock().store.save_session_branch(&row);
+                }
             }
             if let Some(cmd) = plan.eval.as_deref()
                 && tree.exists()
@@ -2091,7 +2471,11 @@ impl Daemon {
         let mut seen: HashMap<u32, u64> = HashMap::new();
         let mut last_usage_ms = 0i64;
         let mut stopped = false;
+        // Attempts being finished (commit, checks, eval: slow), in the background
+        // while this loop keeps watching the others.
+        let mut finishing = Finishing::default();
         loop {
+            finishing.collect(self, id);
             // Attempts that end this round: halted at once, finished together after.
             let mut ending: Vec<(u32, End, Option<String>)> = vec![];
             let now = now_ms();
@@ -2172,6 +2556,7 @@ impl Daemon {
                             }
                         }
                     }
+                    "running" if finishing.has(index) => {}
                     "running" => {
                         let Some(session) = a.a.session.as_deref().map(SessionId::from) else {
                             ending.push((index, End::NotStarted("no session".into()), None));
@@ -2221,11 +2606,11 @@ impl Daemon {
                     _ => {}
                 }
             }
-            if !ending.is_empty() {
-                self.finish_many(&n, plan, ending).await;
+            for (index, end, note) in ending {
+                finishing.start(self, &n, plan, index, end, note);
             }
             let e = self.explore_row(id)?;
-            if e.attempts.iter().all(|a| ended(&a.a.state)) {
+            if finishing.is_empty() && e.attempts.iter().all(|a| ended(&a.a.state)) {
                 break;
             }
             tokio::time::sleep(poll).await;
@@ -2234,55 +2619,40 @@ impl Daemon {
         Ok(stopped)
     }
 
-    /// Finish attempts (commit, checks, eval: slow) side by side. An attempt
-    /// whose finishing fails or panics is marked failed.
-    async fn finish_many(self: &Arc<Self>, n: &NightRow, plan: &Plan, ending: Vec<(u32, End, Option<String>)>) {
-        let mut set = tokio::task::JoinSet::new();
-        let mut which = HashMap::new();
-        for (index, end, note) in ending {
-            let (d, row, p) = (self.clone(), n.clone(), plan.clone());
-            let h = set.spawn_blocking(move || d.finish_attempt(&row, &p, index, end, note));
-            which.insert(h.id(), index);
-        }
-        while let Some(r) = set.join_next_with_id().await {
-            let (index, err) = match r {
-                Ok((tid, Ok(()))) => (which.get(&tid).copied(), None),
-                Ok((tid, Err(e))) => (which.get(&tid).copied(), Some(format!("{e:#}"))),
-                Err(e) => (which.get(&e.id()).copied(), Some(format!("finishing it stopped: {e}"))),
-            };
-            let Some(index) = index else { continue };
-            if let Some(e) = err {
-                tracing::warn!(night = %n.id, attempt = index, "finishing an attempt: {e}");
-                let _ = self.update_attempt(&n.id, index, |a| {
-                    a.a.state = "failed".into();
-                    a.a.note.get_or_insert(e);
-                    a.a.outcome = Some("dead_end".into());
-                    a.a.progress = 1.0;
-                    a.a.finished_ms = Some(now_ms());
-                });
-            }
-            tracing::info!(night = %n.id, attempt = index, "explore attempt ended");
-        }
-    }
-
     /// The project's checks (as configured in the user's folder, not as the
     /// attempt may have changed them) in the attempt's worktree, jailed.
-    fn night_checks(&self, folder: &Path, tree: &Path) -> Option<styr_core::jobs::JobChecks> {
+    pub(crate) fn night_checks(
+        &self,
+        folder: &Path,
+        tree: &Path,
+    ) -> Option<styr_core::jobs::JobChecks> {
+        use styr_core::checks::ChecksState;
         let jail = match super::sandbox::Jail::new(tree) {
             Ok(j) => j,
             Err(e) => {
-                tracing::warn!("night checks: no jail: {e:#}");
-                return None;
+                return Some(styr_core::jobs::JobChecks {
+                    state: ChecksState::Error,
+                    summary: format!("couldn't run confined: {e:#}"),
+                });
             }
         };
+        let w = jail.wrap();
         let inner = self.checks.shell();
-        let wrapper = jail.shell_wrapper(&inner.program, inner.login).ok()?;
         let shell = super::super::checks::Shell {
-            program: wrapper.to_string_lossy().into_owned(),
-            login: false,
-            nice: inner.nice,
+            prefix: w.prefix,
+            env: w.env,
+            preamble: w.preamble,
+            ..inner
         };
-        self.checks_in(tree, folder, &shell)
+        let (mut c, tail) = self.checks_in_with_tail(tree, folder, &shell)?;
+        // A failure the jail caused isn't the attempt's.
+        if matches!(c.state, ChecksState::Failed | ChecksState::Error)
+            && let Some(line) = super::sandbox::blocked_by_jail(&tail)
+        {
+            c.state = ChecksState::Error;
+            c.summary = format!("couldn't run confined (the sandbox refused: {line}); {}", c.summary);
+        }
+        Some(c)
     }
 
     /// The plan's eval for an attempt, jailed. When the attempt changed a file the
@@ -2691,3 +3061,68 @@ impl Daemon {
 #[cfg(test)]
 #[path = "night_explore_tests.rs"]
 mod tests;
+
+/// Attempts being finished in the background (each its own blocking task). An
+/// attempt whose finishing fails or panics is marked failed.
+#[derive(Default)]
+struct Finishing {
+    set: tokio::task::JoinSet<(u32, Result<()>)>,
+    which: HashMap<tokio::task::Id, u32>,
+}
+
+impl Finishing {
+    fn has(&self, index: u32) -> bool {
+        self.which.values().any(|i| *i == index)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.which.is_empty()
+    }
+
+    fn start(
+        &mut self,
+        d: &Arc<Daemon>,
+        n: &NightRow,
+        plan: &Plan,
+        index: u32,
+        end: End,
+        note: Option<String>,
+    ) {
+        if self.has(index) {
+            return;
+        }
+        let (d, row, p) = (d.clone(), n.clone(), plan.clone());
+        let h = self
+            .set
+            .spawn_blocking(move || (index, d.finish_attempt(&row, &p, index, end, note)));
+        self.which.insert(h.id(), index);
+    }
+
+    /// Note the ones that are done.
+    fn collect(&mut self, d: &Daemon, night: &str) {
+        while let Some(r) = self.set.try_join_next_with_id() {
+            let (index, err) = match r {
+                Ok((tid, (i, res))) => {
+                    self.which.remove(&tid);
+                    (Some(i), res.err().map(|e| format!("{e:#}")))
+                }
+                Err(e) => (
+                    self.which.remove(&e.id()),
+                    Some(format!("finishing it stopped: {e}")),
+                ),
+            };
+            let Some(index) = index else { continue };
+            if let Some(e) = err {
+                tracing::warn!(night = %night, attempt = index, "finishing an attempt: {e}");
+                let _ = d.update_attempt(night, index, |a| {
+                    a.a.state = "failed".into();
+                    a.a.note.get_or_insert(e);
+                    a.a.outcome = Some("dead_end".into());
+                    a.a.progress = 1.0;
+                    a.a.finished_ms = Some(now_ms());
+                });
+            }
+            tracing::info!(night = %night, attempt = index, "explore attempt ended");
+        }
+    }
+}

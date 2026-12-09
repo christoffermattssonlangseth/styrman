@@ -13,6 +13,9 @@ use tokio::net::{UnixListener, UnixStream};
 /// macOS limits `sun_path` to 104 bytes including the NUL.
 const MAX_SOCKET_PATH: usize = 103;
 
+/// styrd's socket, once bound (a night's jail keeps agent-written code off it).
+pub(crate) static SOCKET: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
 pub fn bind(socket: &Path) -> Result<UnixListener> {
     if socket.as_os_str().len() > MAX_SOCKET_PATH {
         bail!(
@@ -34,6 +37,7 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
     let listener =
         UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    let _ = SOCKET.set(socket.canonicalize().unwrap_or_else(|_| socket.to_path_buf()));
     Ok(listener)
 }
 
