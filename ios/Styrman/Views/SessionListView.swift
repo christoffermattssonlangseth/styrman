@@ -161,8 +161,8 @@ struct SessionListView: View {
             sessions
                 // Each session talks to its own machine.
                 .navigationDestination(for: String.self) { id in
-                    SessionDetailView(sessionId: id).environment(owner(id))
-                        .environment(\.openInFamily) { path = HelperNavigation.go(to: $0, in: path) }
+                    FamilyHost(start: id) { path = HelperNavigation.go(to: $0, in: path) }
+                        .environment(owner(id))
                 }
         }
         #endif
@@ -1018,11 +1018,15 @@ private struct CatalystSessionDetail: View {
         NavigationStack(path: Binding(get: { Array(navigation.path.dropFirst()) },
                                       set: { navigation.path = Array(navigation.path.prefix(1)) + $0 })) {
             if let id = navigation.selected {
-                SessionDetailView(sessionId: id).environment(machines.connection(for: id))
+                // The crew swaps in place, sliding the way the strip reads; anyone
+                // else opens on top as before.
+                let elsewhere = { (to: String) in navigation.path = HelperNavigation.go(to: to, in: navigation.path) }
+                FamilyHost(start: id, elsewhere: elsewhere)
+                    .id(id)
+                    .environment(machines.connection(for: id))
                     .navigationDestination(for: String.self) { id in
-                        SessionDetailView(sessionId: id).environment(machines.connection(for: id))
+                        FamilyHost(start: id, elsewhere: elsewhere).environment(machines.connection(for: id))
                     }
-                    .environment(\.openInFamily) { navigation.path = HelperNavigation.go(to: $0, in: navigation.path) }
             } else {
                 ContentUnavailableView {
                     Label { Text("No session open") } icon: { SailingBoat(width: 130) }

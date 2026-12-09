@@ -80,6 +80,13 @@ struct CrewGraph: Equatable {
         return Array(shown.dropFirst(shown.count / 2))
     }
 
+    /// Where a member sits in the strip, left to right: the asker, the left helpers,
+    /// the lead, the right helpers. Nil for one not drawn (past the "+n").
+    func position(of id: String) -> Int? {
+        let row = (askedBy.map { [$0] } ?? []) + leftHelpers + [lead] + rightHelpers
+        return row.firstIndex { $0.id == id }
+    }
+
     /// True when the session belongs to a crew (has helpers or an `askedBy` peer).
     var shouldShowStrip: Bool {
         !helpers.isEmpty || askedBy != nil
