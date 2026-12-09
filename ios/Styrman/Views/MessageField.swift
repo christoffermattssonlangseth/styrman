@@ -91,15 +91,14 @@ private struct MacMessageText: UIViewRepresentable {
         view.isSelectable = context.environment.isEnabled
         // Never inside SwiftUI's update: see MessageField.
         if view.text != text { coordinator.later { $0.apply(to: view) } }
-        if let focus {
-            let wanted = focus.wrappedValue
-            if wanted != view.isFirstResponder {
-                coordinator.later { c in
-                    guard c.parent.focus?.wrappedValue == wanted, wanted != view.isFirstResponder else { return }
-                    if wanted { view.becomeFirstResponder() } else { view.resignFirstResponder() }
-                }
-            }
+        // The app asking for focus (a tap on the box, a prefill) puts the cursor here.
+        // Only a change to true counts: SwiftUI resets a FocusState no SwiftUI field is
+        // bound to, and following it back to false took the keyboard away as you typed.
+        let wanted = focus?.wrappedValue ?? false
+        if wanted, !coordinator.wantedFocus, !view.isFirstResponder {
+            coordinator.later { _ in view.becomeFirstResponder() }
         }
+        coordinator.wantedFocus = wanted
     }
 
     /// As tall as its text, between the line limits; it scrolls past the top one.
@@ -120,6 +119,7 @@ private struct MacMessageText: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: MacMessageText
+        var wantedFocus = false
         init(_ parent: MacMessageText) { self.parent = parent }
 
         func later(_ work: @escaping (Coordinator) -> Void) {
@@ -144,14 +144,6 @@ private struct MacMessageText: UIViewRepresentable {
             guard typed == "\n", let onReturn = parent.onReturn, !ReturnKey.newLineHeld else { return true }
             onReturn()
             return false
-        }
-
-        func textViewDidBeginEditing(_ view: UITextView) {
-            if let focus = parent.focus, !focus.wrappedValue { focus.wrappedValue = true }
-        }
-
-        func textViewDidEndEditing(_ view: UITextView) {
-            if let focus = parent.focus, focus.wrappedValue { focus.wrappedValue = false }
         }
     }
 }
