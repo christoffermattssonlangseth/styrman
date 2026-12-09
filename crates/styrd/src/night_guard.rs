@@ -239,6 +239,12 @@ pub(crate) fn command_problem(command: &str, worktree: &Path) -> Option<String> 
             })
         })
         .unwrap_or(ws.len());
+    let cmd_start = start;
+    // Wrappers (`nice`, `timeout 60`, …) run what follows: that's the program.
+    let start = {
+        let rest: Vec<&str> = ws[start..].iter().map(String::as_str).collect();
+        start + crate::daemon::learn::skip_wrappers(&rest)
+    };
     let Some(first) = ws.get(start) else {
         return Some("an empty command".into());
     };
@@ -279,10 +285,10 @@ pub(crate) fn command_problem(command: &str, worktree: &Path) -> Option<String> 
     }
     // Risky programs, subcommands and flags, judged on the words as the shell
     // passes them (quotes off), every word.
-    let plain: Vec<&str> = ws[start..]
+    let plain: Vec<&str> = ws[cmd_start..]
         .iter()
         .enumerate()
-        .filter(|(i, _)| !skip[start + i])
+        .filter(|(i, _)| !skip[cmd_start + i])
         .map(|(_, w)| w.as_str())
         .collect();
     if let Some(why) = crate::daemon::learn::risky_words(&plain) {
@@ -555,6 +561,26 @@ mod tests {
         ] {
             assert!(command_problem(c, w).is_some(), "{c}");
         }
+        // Wrappers are looked through.
+        for c in [
+            "nice find . -delete",
+            "nice -n 5 git update-ref refs/heads/main HEAD",
+            "timeout 60 find . -exec ls ;",
+            "timeout -s KILL 60 git checkout main",
+            "time git stash",
+            "caffeinate -i git switch main",
+            "stdbuf -o L find . '-delete'",
+            "command git rebase main",
+            "nice timeout 5 git -C /x status",
+            "FOO=1 nice python -c x",
+            "env git push",
+            "nohup cargo test",
+            "exec git status",
+        ] {
+            assert!(command_problem(c, w).is_some(), "{c}");
+        }
+        assert_eq!(command_problem("nice -n 10 cargo test -q", w), None);
+        assert_eq!(command_problem("timeout 600 cargo test", w), None);
         // Words that merely mention a shell or a risky word stay fine.
         assert_eq!(command_problem("cargo test env", w), None);
         assert_eq!(command_problem("grep -r bash src", w), None);

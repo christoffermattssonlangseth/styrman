@@ -357,6 +357,9 @@ impl Daemon {
                 "the worktree is no longer on {branch}"
             );
             if is_night_branch(branch) {
+                if let Some(why) = self.import_attempt(repo, &row.tree, branch) {
+                    anyhow::bail!("{why}");
+                }
                 super::night::explore::verify_night_tree(repo, &row.tree)?;
             }
             let dirty = !git(&row.tree, &["status", "--porcelain"])?.is_empty();

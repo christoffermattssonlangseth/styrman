@@ -47,6 +47,7 @@ pub(crate) const PROFILE: &str = r#"(version 1)
 (allow file-write*
   (subpath (param "TREE"))
   (subpath (param "TMP"))
+  (subpath (param "TARGET"))
   (regex (string-append "^" (regex-quote (param "UTMP")) "/TemporaryDirectory[.][A-Za-z0-9]+(/|$)"))
   (regex (string-append "^" (regex-quote (param "CARGO")) "/[.](package-cache|package-cache-mutate|global-cache)(-journal|-wal|-shm)?$"))
   (literal "/dev/null")
@@ -57,11 +58,10 @@ pub(crate) const PROFILE: &str = r#"(version 1)
 (deny file-write* (literal (param "GITLINK")))
 "#;
 
-/// Written by the script before the command: build output goes to the run's
-/// temp folder (not a shared target folder the user's shell may name), and
-/// nothing is fetched.
-const PREAMBLE: &str =
-    "export CARGO_TARGET_DIR=\"$STYRMAN_JAIL_TMP/cargo-target\" CARGO_NET_OFFLINE=true; ";
+/// Written by the script before the command: build output goes to the jail's
+/// build folder (the attempt's own, kept across its checks; never a target
+/// folder the user's shell may name), and nothing is fetched.
+const PREAMBLE: &str = "export CARGO_TARGET_DIR=\"$STYRMAN_JAIL_TARGET\" CARGO_NET_OFFLINE=true; ";
 
 /// How a jailed command is confined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,11 +151,19 @@ pub(crate) struct Wrap {
 pub(crate) struct Jail {
     pub tree: PathBuf,
     pub tmp: tempfile::TempDir,
+    /// Build output (writable): the attempt's own folder, else in `tmp`.
+    pub target: Option<PathBuf>,
     pub how: Confinement,
 }
 
 impl Jail {
+    #[cfg(test)]
     pub(crate) fn new(tree: &Path) -> Result<Self> {
+        Self::with_target(tree, None)
+    }
+
+    /// With a build folder kept across runs (outside the worktree's files).
+    pub(crate) fn with_target(tree: &Path, target: Option<&Path>) -> Result<Self> {
         let tree = tree.canonicalize().context("the worktree")?;
         let tmp = tempfile::Builder::new()
             .prefix("styrman-night-")
@@ -164,8 +172,15 @@ impl Jail {
         Ok(Self {
             tree,
             tmp,
+            target: target.map(canonical),
             how: Confinement::here(),
         })
+    }
+
+    pub(crate) fn target_path(&self) -> PathBuf {
+        self.target
+            .clone()
+            .unwrap_or_else(|| self.tmp_path().join("cargo-target"))
     }
 
     pub(crate) fn tmp_path(&self) -> PathBuf {
@@ -189,6 +204,7 @@ impl Jail {
                 for (k, val) in [
                     ("TREE", s(&self.tree)),
                     ("TMP", s(&tmp)),
+                    ("TARGET", s(&self.target_path())),
                     ("GITLINK", s(&self.tree.join(".git"))),
                     ("SOCK", s(&sock)),
                     ("UTMP", s(&user_temp())),
@@ -214,8 +230,10 @@ impl Jail {
                 ]
                 .map(str::to_owned)
                 .to_vec();
-                for d in [&self.tree, &tmp] {
-                    v.extend(["--bind".into(), s(d), s(d)]);
+                for d in [&self.tree, &tmp, &self.target_path()] {
+                    if d.exists() {
+                        v.extend(["--bind".into(), s(d), s(d)]);
+                    }
                 }
                 // The worktree's `.git` link stays as it is.
                 let link = self.tree.join(".git");
@@ -243,6 +261,7 @@ impl Jail {
                 ("TMP".into(), t.clone()),
                 ("TEMP".into(), t.clone()),
                 ("STYRMAN_JAIL_TMP".into(), t),
+                ("STYRMAN_JAIL_TARGET".into(), s(&self.target_path())),
                 ("STYRMAN_NIGHT".into(), "1".into()),
             ],
             preamble: PREAMBLE.into(),
@@ -508,6 +527,29 @@ mod tests {
         assert!(err.contains("not permitted"), "{err}");
         let (ok, _, err) = run_shell(&jail, &connect(&inside), Duration::from_secs(20)).unwrap();
         assert!(ok, "{err}");
+    }
+
+    #[test]
+    fn builds_go_to_the_attempts_own_folder_across_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let tree = t.path().join("tree");
+        let target = t.path().join("targets/attempt");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let target = target.canonicalize().unwrap();
+        for n in 1..=2 {
+            let jail = Jail::with_target(&tree, Some(&target)).unwrap();
+            let (ok, out, err) = run_shell(
+                &jail,
+                &format!("echo $CARGO_TARGET_DIR; touch \"$CARGO_TARGET_DIR/run{n}\""),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            assert!(ok, "{err}");
+            assert_eq!(out.trim(), target.to_string_lossy());
+        }
+        assert!(target.join("run1").exists() && target.join("run2").exists());
+        assert!(std::fs::read_dir(&tree).unwrap().next().is_none());
     }
 
     #[test]

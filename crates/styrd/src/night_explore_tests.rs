@@ -100,7 +100,7 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
     // The flags, for an attempt's worktree.
     let tmp = tempfile::tempdir().unwrap();
     let (r, tree) = attempt_repo(tmp.path());
-    let g = AttemptGit::of(&tree).unwrap();
+    let g = AttemptGit::of(&tree, &tmp.path().join("store")).unwrap();
     assert_eq!(g.branch, "night/t/1-claude");
     let common = r.join(".git").canonicalize().unwrap();
     assert_eq!(g.common, common);
@@ -123,6 +123,10 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
     let deny: Vec<String> = serde_json::from_value(sb["filesystem"]["denyWrite"].clone()).unwrap();
     let ref_path = common.join("refs/heads/night/t/1-claude").to_string_lossy().into_owned();
     assert!(allow.contains(&g.gitdir.to_string_lossy().into_owned()), "{allow:?}");
+    assert!(allow.contains(&g.store.to_string_lossy().into_owned()), "{allow:?}");
+    // Its store takes loose objects only.
+    assert!(deny.contains(&g.store.join("pack").to_string_lossy().into_owned()));
+    assert!(deny.contains(&g.store.join("info").to_string_lossy().into_owned()));
     assert!(allow.contains(&ref_path) && allow.contains(&format!("{ref_path}.lock")));
     // Never the shared objects, other refs or the repository's config.
     for not in ["objects", "refs/heads", "config", "hooks"] {
@@ -144,38 +148,50 @@ fn r_claude() -> Restriction {
     Restriction::Claude { mode: "manual".into() }
 }
 
+fn git_ok(dir: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
 #[test]
-fn an_attempts_commits_go_to_its_own_store_and_its_links_are_checked() {
+fn an_attempts_commits_stay_visible_and_are_imported_checked() {
     let tmp = tempfile::tempdir().unwrap();
     let (r, tree) = attempt_repo(tmp.path());
-    let g = AttemptGit::of(&tree).unwrap();
-    std::fs::create_dir_all(g.objects()).unwrap();
-    std::fs::write(tree.join("a.txt"), "two\n").unwrap();
-    let run = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .current_dir(&tree)
-            .args(args)
-            .envs(g.env())
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    };
-    run(&["add", "a.txt"]);
-    run(&["commit", "-q", "-m", "two"]);
-    // The repository itself doesn't have the commit's objects yet.
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| None));
+    let g = d.prepare_store(&tree).unwrap();
+    STORES.lock().unwrap().insert(tree.clone(), g.env());
+    commit_in(&tree, "a.txt", "two\n");
+    std::fs::write(tree.join("b.txt"), "staged\n").unwrap();
+    let out = std::process::Command::new("git")
+        .current_dir(&tree)
+        .args(["add", "b.txt"])
+        .envs(g.env())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // While it runs: the commit is only in its store, and the repository is fine.
     let tip = sh(&r, &["rev-parse", "night/t/1-claude"]).trim().to_owned();
-    let has = |c: &str| {
-        std::process::Command::new("git")
-            .current_dir(&r)
-            .args(["cat-file", "-e", c])
-            .status()
-            .unwrap()
-            .success()
-    };
-    assert!(!has(&tip));
+    assert!(g.store.join(&tip[..2]).join(&tip[2..]).exists());
+    healthy(&r);
+    // Imported: in the repository's own store, the alternate gone, still fine.
+    assert_eq!(d.import_attempt(&r, &tree, "night/t/1-claude"), None);
+    assert!(!g.store.exists());
+    let alt = std::fs::read_to_string(g.common.join("objects/info/alternates")).unwrap_or_default();
+    assert!(!alt.contains(&*g.store.to_string_lossy()), "{alt}");
+    assert!(git_ok(&r, &["cat-file", "-e", &tip]));
+    healthy(&r);
+    // Again: nothing to do.
+    assert_eq!(d.import_attempt(&r, &tree, "night/t/1-claude"), None);
+
+    // Links pointed elsewhere: refused before styrd runs git there.
     verify_night_tree(&r, &tree).unwrap();
-    assert!(has(&tip));
-    // Links pointed elsewhere: refused.
     let link = std::fs::read_to_string(tree.join(".git")).unwrap();
     std::fs::write(tree.join(".git"), "gitdir: /elsewhere/.git\n").unwrap();
     assert!(verify_night_tree(&r, &tree).is_err());
@@ -184,6 +200,84 @@ fn an_attempts_commits_go_to_its_own_store_and_its_links_are_checked() {
     assert!(verify_night_tree(&r, &tree).unwrap_err().to_string().contains("config"));
     std::fs::remove_file(g.gitdir.join("config.worktree")).unwrap();
     verify_night_tree(&r, &tree).unwrap();
+}
+
+#[test]
+fn a_tampered_store_is_refused_and_the_repository_left_as_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (r, tree) = attempt_repo(tmp.path());
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| None));
+    // An alternate of the user's own stays as it is.
+    let mine = tmp.path().join("mine-objects");
+    std::fs::create_dir_all(&mine).unwrap();
+    let alternates = r.join(".git/objects/info/alternates");
+    std::fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+    std::fs::write(&alternates, format!("{}\n", mine.display())).unwrap();
+    let g = d.prepare_store(&tree).unwrap();
+    STORES.lock().unwrap().insert(tree.clone(), g.env());
+    commit_in(&tree, "a.txt", "two\n");
+    // A loose object named as one the repository has (a.txt's "one"), with other
+    // content; and a pack whose index could claim anything.
+    let existing = sh(&r, &["rev-parse", "main:a.txt"]).trim().to_owned();
+    let before = sh(&r, &["cat-file", "-p", &existing]);
+    let other = sh(&r, &["rev-parse", "night/t/1-claude:a.txt"]).trim().to_owned();
+    let dir = g.store.join(&existing[..2]);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        g.store.join(&other[..2]).join(&other[2..]),
+        dir.join(&existing[2..]),
+    )
+    .unwrap();
+    let why = d.import_attempt(&r, &tree, "night/t/1-claude").unwrap();
+    assert!(why.contains("didn't check out"), "{why}");
+    assert_eq!(sh(&r, &["cat-file", "-p", &existing]), before);
+    // Set aside: no branch pointing into the store, no worktree, no alternate.
+    assert!(sh(&r, &["branch", "--list", "night/t/1-claude"]).trim().is_empty());
+    assert!(!tree.exists());
+    assert_eq!(
+        std::fs::read_to_string(&alternates).unwrap(),
+        format!("{}\n", mine.display())
+    );
+    assert!(g.store.exists(), "its objects are kept");
+    healthy(&r);
+
+    // A pack in the store: refused the same way.
+    let (r2, tree2) = attempt_repo(&tmp.path().join("two"));
+    let g2 = d.prepare_store(&tree2).unwrap();
+    std::fs::create_dir_all(g2.store.join("pack")).unwrap();
+    std::fs::write(g2.store.join("pack/pack-1.idx"), "x").unwrap();
+    let why = d.import_attempt(&r2, &tree2, "night/t/1-claude").unwrap();
+    assert!(why.contains("more than loose objects"), "{why}");
+    healthy(&r2);
+}
+
+#[test]
+fn a_night_in_a_linked_worktree_finds_its_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = repo(tmp.path());
+    let linked = tmp.path().join("linked");
+    sh(&main, &["worktree", "add", "-q", "-b", "side", &linked.to_string_lossy()]);
+    let linked = linked.canonicalize().unwrap();
+    assert!(linked.join(".git").is_file());
+    assert_eq!(
+        common_dir(&linked).unwrap(),
+        main.join(".git").canonicalize().unwrap()
+    );
+    let tree = tmp.path().join("attempt");
+    sh(&linked, &["worktree", "add", "-q", "-b", "night/t/1-claude", &tree.to_string_lossy()]);
+    let tree = tree.canonicalize().unwrap();
+    verify_night_tree(&linked, &tree).unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| None));
+    let g = d.prepare_store(&tree).unwrap();
+    STORES.lock().unwrap().insert(tree.clone(), g.env());
+    commit_in(&tree, "a.txt", "two\n");
+    healthy(&linked);
+    assert_eq!(d.import_attempt(&linked, &tree, "night/t/1-claude"), None);
+    healthy(&main);
 }
 
 #[test]
@@ -700,6 +794,12 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
                 |_, _, _, _, _| Ok("fake"),
             )?;
             let tree = d.session_branch_record(&session)?.unwrap().tree;
+            // As the real launcher: the attempt's commits go to its own store.
+            let g = d.prepare_store(&tree)?;
+            STORES
+                .lock()
+                .unwrap()
+                .insert(tree.canonicalize()?, g.env());
             let s = d.summary(&session)?.unwrap();
             let update = SessionUpdate::for_native(NativeSessionRef::new(s.agent, s.native_id));
             if let Some(reply) = work(d, &session, &tree, agent, &prompt) {
@@ -738,11 +838,61 @@ async fn settle(d: &Arc<Daemon>, id: &str) -> NightDetail {
     panic!("the night never ended: {:?}", d.night_detail(id).unwrap());
 }
 
+/// Each fake attempt's git environment (its own object store), by worktree.
+static STORES: std::sync::Mutex<
+    std::sync::LazyLock<HashMap<PathBuf, Vec<(String, String)>>>,
+> = std::sync::Mutex::new(std::sync::LazyLock::new(HashMap::new));
+
+/// A commit as the attempt's agent makes it (into its own store, when it has one).
 fn commit_in(tree: &Path, file: &str, text: &str) {
     std::fs::write(tree.join(file), text).unwrap();
-    sh(tree, &["add", "-A"]);
-    sh(tree, &["commit", "-q", "-m", &format!("change {file}")]);
+    let env = STORES
+        .lock()
+        .unwrap()
+        .get(&tree.canonicalize().unwrap())
+        .cloned()
+        .unwrap_or_default();
+    // After the night (the store imported): plain git, as the user would.
+    let env: Vec<(String, String)> = if env
+        .iter()
+        .any(|(k, v)| k == "GIT_OBJECT_DIRECTORY" && Path::new(v).exists())
+    {
+        env
+    } else {
+        vec![]
+    };
+    for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", &format!("change {file}")]] {
+        let out = std::process::Command::new("git")
+            .current_dir(tree)
+            .args(&args)
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 }
+
+/// `git log --all`, `git fsck` and `git gc` work in the user's repository.
+fn healthy(repo: &Path) {
+    for args in [
+        vec!["log", "--all", "--oneline"],
+        vec!["fsck", "--no-progress"],
+        vec!["gc", "-q"],
+        vec!["fsck", "--no-progress"],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("error"),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 
 fn show(d: &Arc<Daemon>, session: &SessionId, folder: &Path, file: &str) {
     d.record_made_result(
@@ -1125,6 +1275,9 @@ async fn night_with_a_running_attempt(
         a.worktree = Some(tree.to_string_lossy().into_owned());
     })
     .unwrap();
+    // The agent committed into its own store; the repository is fine meanwhile.
+    commit_in(&tree, "a.txt", "two\n");
+    healthy(r);
     let rec = d.explore_row(&id).unwrap().attempts[0].clone();
     d.register(&n, &plan, &rec);
     assert!(d.explore.session(&session).is_some());
@@ -1153,6 +1306,11 @@ async fn a_night_that_fails_takes_back_its_automatic_answers() {
     let a = &n.summary.attempts[0];
     assert_eq!(a.state, "stopped", "{a:?}");
     assert_eq!(a.note.as_deref(), Some("stopped: the night failed"));
+    // Its commit is in the repository's own store now, no alternate left.
+    healthy(&r);
+    assert!(!r.join(".git/objects/info/alternates").exists());
+    let tip = sh(&r, &["rev-parse", &format!("night/broken/1-claude")]).trim().to_owned();
+    assert!(git_ok(&r, &["cat-file", "-e", &tip]));
 
     // A session left registered by anything else: stopping the ended night releases it.
     let n = d.night_row(&id).unwrap();
@@ -1171,7 +1329,7 @@ async fn stopping_halts_every_attempt_before_the_slow_finishing() {
     // Slow checks: each attempt takes a while to finish.
     std::fs::write(
         r.join(".styrman/checks.toml"),
-        "[[check]]\nname = \"slow\"\nrun = \"sleep 2\"\n",
+        "[[check]]\nname = \"slow\"\nrun = \"sleep 3\"\n",
     )
     .unwrap();
     sh(&r, &["commit", "-q", "-am", "slow checks"]);
@@ -1232,8 +1390,8 @@ async fn stopping_halts_every_attempt_before_the_slow_finishing() {
     assert!(released_at < Duration::from_millis(1500), "{released_at:?}");
     let n = stop.await.unwrap().unwrap();
     let n = if n.summary.state.is_done() { n } else { settle(&d, &id).await };
-    // Finished side by side: three 2-second checks well under 6 seconds.
-    assert!(t0.elapsed() < Duration::from_millis(5500), "{:?}", t0.elapsed());
+    // Finished side by side: three 3-second checks, one after another 9 s.
+    assert!(t0.elapsed() < Duration::from_millis(7000), "{:?}", t0.elapsed());
     assert_eq!(n.summary.state, NightState::Stopped);
     assert!(n.summary.attempts.iter().all(|a| a.state == "stopped"), "{:?}", n.summary.attempts);
 }

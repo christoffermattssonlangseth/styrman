@@ -329,10 +329,12 @@ pub(crate) struct AttemptGit {
     pub gitdir: PathBuf,
     pub common: PathBuf,
     pub branch: String,
+    /// Where its commits' objects go (see `objects`).
+    pub store: PathBuf,
 }
 
 impl AttemptGit {
-    pub(crate) fn of(tree: &Path) -> Result<Self> {
+    pub(crate) fn of(tree: &Path, store: &Path) -> Result<Self> {
         let tree = tree.canonicalize()?;
         let abs = |p: String| -> PathBuf {
             let p = PathBuf::from(p.trim());
@@ -350,14 +352,18 @@ impl AttemptGit {
             gitdir,
             common,
             branch,
+            store: store.to_path_buf(),
         })
     }
 
-    /// Where the attempt's own commits go: a store of its own, with the
-    /// repository's objects read-only beside it (styrd moves them over when the
-    /// attempt ends), so the agent never writes the shared object store.
+    /// Where the attempt's own commits go: a store of its own in styrd's night
+    /// folder (never the shared object store, never somewhere `git worktree
+    /// prune` removes), loose objects only. While the attempt runs, styrd lists
+    /// it in the repository's `objects/info/alternates`, so the repository sees
+    /// every commit on the branch; when the attempt ends, styrd checks each
+    /// object and adds it to the repository (`import_store`).
     pub(crate) fn objects(&self) -> PathBuf {
-        self.gitdir.join("night-objects")
+        self.store.clone()
     }
 
     /// The environment the agent (and so git in its commands) runs with.
@@ -380,6 +386,7 @@ impl AttemptGit {
         let r = self.common.join("refs/heads").join(&self.branch);
         vec![
             self.gitdir.clone(),
+            self.store.clone(),
             r.clone(),
             PathBuf::from(format!("{}.lock", r.display())),
             self.common.join("logs/refs/heads").join(&self.branch),
@@ -393,6 +400,10 @@ impl AttemptGit {
             self.gitdir.join("commondir"),
             self.gitdir.join("gitdir"),
             self.gitdir.join("config.worktree"),
+            // Loose objects only: no packs (whose index could claim objects the
+            // repository has), no alternates of its own.
+            self.store.join("pack"),
+            self.store.join("info"),
         ]
     }
 }
@@ -498,10 +509,19 @@ pub(crate) fn write_night_plugin(dir: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// The repository's shared git folder, as git says (a linked worktree's too).
+pub(crate) fn common_dir(repo: &Path) -> Result<PathBuf> {
+    let c = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let c = PathBuf::from(c.trim());
+    Ok(c.canonicalize().unwrap_or(c))
+}
+
 /// Before styrd runs git in an attempt's worktree: its `.git` link and its git
 /// folder's links are still the ones git made (an agent that pointed them at a
-/// repository of its own could have git run its code), and the attempt's own
-/// objects are in the shared store.
+/// repository of its own could have git run its code).
 pub(crate) fn verify_night_tree(repo: &Path, tree: &Path) -> Result<()> {
     let link = tree.join(".git");
     let meta = std::fs::symlink_metadata(&link).context("the worktree's .git")?;
@@ -512,7 +532,7 @@ pub(crate) fn verify_night_tree(repo: &Path, tree: &Path) -> Result<()> {
             .strip_prefix("gitdir: ")
             .context("its .git link was changed")?,
     );
-    let common = repo.join(".git").canonicalize()?;
+    let common = common_dir(repo)?;
     let gd = gitdir.canonicalize().context("its git folder is gone")?;
     ensure!(
         gd.parent() == Some(common.join("worktrees").as_path()),
@@ -532,50 +552,175 @@ pub(crate) fn verify_night_tree(repo: &Path, tree: &Path) -> Result<()> {
         !gd.join("config.worktree").exists(),
         "its git folder has a config of its own"
     );
-    import_objects(&gd.join("night-objects"), &common.join("objects"))?;
     Ok(())
 }
 
-/// Move the attempt's own objects into the repository's store: only ones it
-/// doesn't have (never replacing one), loose objects and packs.
-pub(crate) fn import_objects(from: &Path, to: &Path) -> Result<()> {
-    let Ok(dirs) = std::fs::read_dir(from) else {
+/// One change to repositories' alternates (and one import) at a time in styrd.
+static ALTERNATES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alternates_lock() -> std::sync::MutexGuard<'static, ()> {
+    ALTERNATES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn alternates_file(common: &Path) -> PathBuf {
+    common.join("objects/info/alternates")
+}
+
+/// List `store` in the repository's alternates (other lines kept as they are).
+pub(crate) fn add_alternate(common: &Path, store: &Path) -> Result<()> {
+    let _one = alternates_lock();
+    let f = alternates_file(common);
+    let text = std::fs::read_to_string(&f).unwrap_or_default();
+    let line = store.to_string_lossy();
+    if text.lines().any(|l| l.trim() == line) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(f.parent().unwrap_or(common))?;
+    let mut text = text;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&line);
+    text.push('\n');
+    write_atomically(&f, &text)
+}
+
+/// Take `store` out of the repository's alternates (only that line).
+pub(crate) fn remove_alternate(common: &Path, store: &Path) -> Result<()> {
+    let _one = alternates_lock();
+    remove_alternate_locked(common, store)
+}
+
+fn remove_alternate_locked(common: &Path, store: &Path) -> Result<()> {
+    let f = alternates_file(common);
+    let Ok(text) = std::fs::read_to_string(&f) else {
         return Ok(());
     };
-    for d in dirs.flatten() {
+    let line = store.to_string_lossy();
+    if !text.lines().any(|l| l.trim() == line) {
+        return Ok(());
+    }
+    let kept: Vec<&str> = text.lines().filter(|l| l.trim() != line).collect();
+    if kept.iter().all(|l| l.trim().is_empty()) {
+        std::fs::remove_file(&f)?;
+        return Ok(());
+    }
+    write_atomically(&f, &format!("{}\n", kept.join("\n")))
+}
+
+fn write_atomically(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension(format!("styrman-{}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Add an attempt's objects to the repository, checked by git: the store must
+/// hold loose objects only; they're copied to a private staging folder (so
+/// nothing changes them after the check), `git fsck --strict` re-hashes each
+/// one and checks its format, and only objects the repository doesn't have yet
+/// are added (never replacing one). Then the store leaves the alternates and is
+/// deleted. Err: nothing added, the store and alternates as they were.
+pub(crate) fn import_store(common: &Path, store: &Path, staging_in: &Path) -> Result<usize> {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = alternates_lock();
+    if std::fs::symlink_metadata(store).is_err() {
+        remove_alternate_locked(common, store)?;
+        return Ok(0);
+    }
+    let meta = std::fs::symlink_metadata(store)?;
+    ensure!(meta.is_dir(), "its object store was replaced");
+    std::fs::create_dir_all(staging_in)?;
+    let staging = tempfile::Builder::new()
+        .prefix("import-")
+        .tempdir_in(staging_in)?;
+    let objects = staging.path().join("objects");
+    let mut found: Vec<(String, String)> = vec![];
+    for d in std::fs::read_dir(store)?.flatten() {
         let name = d.file_name().to_string_lossy().into_owned();
-        let meta = std::fs::symlink_metadata(d.path())?;
-        if !meta.is_dir() {
-            continue;
-        }
-        let ok_dir = (name.len() == 2 && name.chars().all(|c| c.is_ascii_hexdigit())) || name == "pack";
-        if !ok_dir {
-            continue;
-        }
-        let target = to.join(&name);
-        std::fs::create_dir_all(&target)?;
+        let m = std::fs::symlink_metadata(d.path())?;
+        ensure!(
+            m.is_dir() && hex(&name, 2),
+            "its object store holds more than loose objects ({name})"
+        );
         for f in std::fs::read_dir(d.path())?.flatten() {
             let fname = f.file_name().to_string_lossy().into_owned();
             let fm = std::fs::symlink_metadata(f.path())?;
-            if !fm.is_file() || fname.starts_with("tmp") {
+            if fname.starts_with("tmp_obj_") && fm.is_file() {
+                continue; // a write git didn't finish
+            }
+            ensure!(
+                fm.is_file() && (hex(&fname, 38) || hex(&fname, 62)),
+                "its object store holds something that isn't an object ({name}/{fname})"
+            );
+            let dir = objects.join(&name);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::copy(f.path(), dir.join(&fname))?;
+            found.push((name.clone(), fname));
+        }
+    }
+    if !found.is_empty() {
+        let check = staging.path().join("check.git");
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&check)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .output()?;
+        ensure!(out.status.success(), "git init: {}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&check)
+            .args(["fsck", "--strict", "--no-full", "--no-dangling", "--no-progress"])
+            // Each object on its own: no other store needed (nor followed).
+            .env("GIT_OBJECT_DIRECTORY", &objects)
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_DIR")
+            .output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        let bad = err.lines().find(|l| {
+            ["mismatch", "corrupt", "bad object", "invalid", "broken"]
+                .iter()
+                .any(|w| l.contains(w))
+        });
+        ensure!(
+            out.status.success() && bad.is_none(),
+            "its objects didn't check out: {}",
+            one_line(bad.or_else(|| err.lines().find(|l| l.contains("error"))).unwrap_or(&err), 160)
+        );
+        let into = common.join("objects");
+        for (d, f) in &found {
+            let dest_dir = into.join(d);
+            let dest = dest_dir.join(f);
+            if std::fs::symlink_metadata(&dest).is_ok() {
                 continue;
             }
-            let ok = if name == "pack" {
-                fname.starts_with("pack-")
-                    && [".pack", ".idx", ".rev"].iter().any(|e| fname.ends_with(e))
-            } else {
-                fname.len() == 38 && fname.chars().all(|c| c.is_ascii_hexdigit())
-            };
-            let dest = target.join(&fname);
-            if ok && !dest.exists() {
-                std::fs::copy(f.path(), &dest)?;
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o444));
+            std::fs::create_dir_all(&dest_dir)?;
+            // A file of its own (another import may be adding the same object),
+            // linked in only if nothing is there yet.
+            let mut tmp = tempfile::Builder::new()
+                .prefix("tmp_obj_styrman_")
+                .tempfile_in(&dest_dir)?;
+            std::io::copy(&mut std::fs::File::open(objects.join(d).join(f))?, tmp.as_file_mut())?;
+            tmp.as_file().sync_all()?;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o444))?;
+            match tmp.persist_noclobber(&dest) {
+                Ok(_) => {}
+                Err(e) if dest.exists() => drop(e),
+                Err(e) => return Err(e.error.into()),
             }
         }
     }
-    Ok(())
+    remove_alternate_locked(common, store)?;
+    let _ = std::fs::remove_dir_all(store);
+    Ok(found.len())
 }
+
 
 /// What the attempt's agent is told.
 #[allow(clippy::too_many_arguments)]
@@ -1427,8 +1572,9 @@ pub(crate) fn eval_paths(repo: &Path, commit: &str, command: &str) -> Vec<String
 pub(crate) fn run_eval(
     dir: &Path,
     command: &str,
+    target: Option<&Path>,
 ) -> std::result::Result<BTreeMap<String, f64>, String> {
-    let jail = super::sandbox::Jail::new(dir).map_err(|e| format!("{e:#}"))?;
+    let jail = super::sandbox::Jail::with_target(dir, target).map_err(|e| format!("{e:#}"))?;
     // The output file lives in the run's temp folder, which the jail may write.
     let out_path = jail.tmp_path().join("eval-out.txt");
     let cmd = command.replace(
@@ -2078,6 +2224,80 @@ impl Daemon {
         }
     }
 
+    /// An attempt's own object store (see `AttemptGit::objects`).
+    pub(crate) fn night_store(&self, tree: &Path) -> Result<PathBuf> {
+        // Resolved, so it's written to the alternates and taken out the same way.
+        let d = self.nights_dir()?.join("stores");
+        std::fs::create_dir_all(&d)?;
+        Ok(d.canonicalize()?
+            .join(tree.file_name().context("a worktree without a name")?))
+    }
+
+    /// Before an attempt's agent starts: its object store, listed in the
+    /// repository's alternates so the repository sees every commit it makes.
+    pub(crate) fn prepare_store(&self, tree: &Path) -> Result<AttemptGit> {
+        let g = AttemptGit::of(tree, &self.night_store(tree)?)?;
+        std::fs::create_dir_all(g.objects())?;
+        add_alternate(&g.common, &g.objects())?;
+        Ok(g)
+    }
+
+    /// Its build folder, once its branch is applied or discarded.
+    fn forget_build(&self, tree: &Path) {
+        if let (Ok(d), Some(name)) = (self.nights_dir(), tree.file_name()) {
+            let _ = std::fs::remove_dir_all(d.join("targets").join(name));
+        }
+    }
+
+    /// Its build output, kept across its checks (the night's and Apply's).
+    pub(crate) fn night_target(&self, tree: &Path) -> Option<PathBuf> {
+        let t = self.nights_dir().ok()?.join("targets").join(tree.file_name()?);
+        std::fs::create_dir_all(&t).ok()?;
+        t.canonicalize().ok()
+    }
+
+    /// Bring an attempt's objects into the repository (checked) and take its
+    /// store out of the alternates. When they don't check out, or its branch
+    /// points at something the repository can't read, the branch and the
+    /// worktree's registration go (the repository stays consistent), and its
+    /// files and objects are kept in the night folder: Some(why).
+    pub(crate) fn import_attempt(&self, repo: &Path, tree: &Path, branch: &str) -> Option<String> {
+        let common = match common_dir(repo) {
+            Ok(c) => c,
+            Err(e) => return Some(format!("its repository can't be read: {e:#}")),
+        };
+        let store = self.night_store(tree).ok()?;
+        let staging = self.nights_dir().ok()?.join("staging");
+        let failed = match import_store(&common, &store, &staging) {
+            Ok(_) => {
+                let r = format!("refs/heads/{branch}");
+                let exists = git(repo, &["rev-parse", "--verify", "--quiet", &r]).is_ok();
+                if exists && git(repo, &["rev-list", "--objects", "--quiet", &r]).is_err() {
+                    Some("its branch points at objects the repository doesn't have".to_owned())
+                } else {
+                    None
+                }
+            }
+            Err(e) => Some(format!("{e:#}")),
+        }?;
+        tracing::warn!(?tree, "night attempt set aside: {failed}");
+        let kept = self.nights_dir().ok()?.join("kept");
+        let _ = std::fs::create_dir_all(&kept);
+        let _ = git(repo, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
+        if tree.exists() {
+            let to = kept.join(tree.file_name().unwrap_or_default());
+            if std::fs::rename(tree, &to).is_err() {
+                let _ = git(repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+            }
+        }
+        let _ = git(repo, &["worktree", "prune"]);
+        let _ = remove_alternate(&common, &store);
+        Some(format!(
+            "{failed}; its branch was removed, its files and objects kept in {}",
+            kept.display()
+        ))
+    }
+
     /// However a night's runner ends (done, failed, panicked, stopped): none of
     /// its sessions keeps automatic answers, and agents still there are stopped.
     /// Attempts still marked running or waiting are marked stopped with `why`.
@@ -2109,6 +2329,20 @@ impl Daemon {
         sessions.dedup();
         for s in &sessions {
             self.halt_attempt(s, true);
+        }
+        // Their objects into the repository, so nothing there depends on a store.
+        if let Ok(n) = self.night_row(id) {
+            for a in &row.attempts {
+                if let (Some(t), Some(b)) = (&a.worktree, &a.a.branch)
+                    && let Some(why) = self.import_attempt(Path::new(&n.folder), Path::new(t), b)
+                {
+                    let note = format!("set aside: {why}");
+                    let _ = self.update_attempt(id, a.a.index, |a| {
+                        a.a.note = Some(note);
+                        a.left_branch = true;
+                    });
+                }
+            }
         }
         if row
             .attempts
@@ -2183,8 +2417,7 @@ impl Daemon {
                         None,
                         Some(stem),
                         move |title: &str, cwd: &Path, command: &str, launch: &str, ws: Option<&str>| {
-                            let g = AttemptGit::of(cwd)?;
-                            std::fs::create_dir_all(g.objects())?;
+                            let g = d.prepare_store(cwd)?;
                             let (env, args) = launch_args(&r, &g, plugin.as_deref());
                             let q = super::shell_quote;
                             let env: Vec<String> =
@@ -2278,17 +2511,12 @@ impl Daemon {
             let repo = Path::new(&n.folder);
             // Before any git command there: its links are git's own, and its
             // commits are in the repository's store.
-            let tampered = if tree.exists() {
-                verify_night_tree(repo, &tree).err().map(|e| format!("{e:#}"))
-            } else {
-                import_objects(
-                    &repo.join(".git/worktrees")
-                        .join(tree.file_name().unwrap_or_default())
-                        .join("night-objects"),
-                    &repo.join(".git/objects"),
-                )
-                .err()
-                .map(|e| format!("{e:#}"))
+            let tampered = match self.import_attempt(repo, &tree, &branch) {
+                Some(why) => Some(why),
+                None if tree.exists() => {
+                    verify_night_tree(repo, &tree).err().map(|e| format!("{e:#}"))
+                }
+                None => None,
             };
             if let Some(t) = &tampered {
                 rec.left_branch = true;
@@ -2352,6 +2580,9 @@ impl Daemon {
             && let Some(s) = &session
             && self.session_branch_record(s)?.is_some()
         {
+            if let Some(t) = &rec.worktree {
+                self.forget_build(Path::new(t));
+            }
             match self.review_session_branch(s, BranchAction::Discard, None) {
                 Ok(_) => {
                     rec.a.branch = None;
@@ -2627,7 +2858,8 @@ impl Daemon {
         tree: &Path,
     ) -> Option<styr_core::jobs::JobChecks> {
         use styr_core::checks::ChecksState;
-        let jail = match super::sandbox::Jail::new(tree) {
+        let target = self.night_target(tree);
+        let jail = match super::sandbox::Jail::with_target(tree, target.as_deref()) {
             Ok(j) => j,
             Err(e) => {
                 return Some(styr_core::jobs::JobChecks {
@@ -2679,7 +2911,7 @@ impl Daemon {
         .map(str::to_owned)
         .collect();
         if changed.is_empty() {
-            return (run_eval(tree, cmd), None);
+            return (run_eval(tree, cmd, self.night_target(tree).as_deref()), None);
         }
         let what = format!(
             "{}{}",
@@ -2707,7 +2939,7 @@ impl Daemon {
                 let _ = std::fs::remove_file(dir.join(p));
                 git(&dir, &["checkout", base_commit, "--", p]).map_err(|e| format!("{e:#}"))?;
             }
-            run_eval(&dir, cmd)
+            run_eval(&dir, cmd, None)
         })();
         let _ = git(folder, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2741,7 +2973,7 @@ impl Daemon {
         {
             return BTreeMap::new();
         }
-        let m = run_eval(&dir, cmd).unwrap_or_default();
+        let m = run_eval(&dir, cmd, None).unwrap_or_default();
         let _ = git(
             folder,
             &["worktree", "remove", "--force", &dir.to_string_lossy()],
@@ -2975,6 +3207,11 @@ impl Daemon {
             phone,
             &night_files(Path::new(&n.folder), &n.name),
         )?;
+        if res.branch.review.is_some()
+            && let Some(t) = &a.worktree
+        {
+            self.forget_build(Path::new(t));
+        }
         let review = review_word(res.branch.review);
         let idea = a.a.idea_id.clone();
         self.update_explore(&n.id, |e| {

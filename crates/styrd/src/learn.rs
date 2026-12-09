@@ -216,7 +216,80 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tc
 /// at every word, not only the first: a risky program, a risky subcommand or
 /// flag anywhere after it (`find . '-exec' …`), `sed` in place, a shell given
 /// `-c` anywhere (`xargs sh -c`).
+/// Programs that run the command after them (`nice cargo test`): what they
+/// run is what's judged. Each with its options that take a separate value.
+const WRAPPERS: &[(&str, &[&str])] = &[
+    ("nice", &["-n"]),
+    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
+    ("time", &[]),
+    ("caffeinate", &["-t", "-w"]),
+    ("stdbuf", &["-i", "-o", "-e"]),
+    ("env", &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+    ("command", &[]),
+    ("exec", &["-a"]),
+    ("nohup", &[]),
+    ("ionice", &["-c", "-n"]),
+    ("chrt", &[]),
+    ("taskpolicy", &["-c", "-d", "-g", "-t", "-l"]),
+];
+
+/// How many leading words are wrappers (and their options, `NAME=value`
+/// assignments, `timeout`'s duration) before the program they run.
+pub(crate) fn skip_wrappers(words: &[&str]) -> usize {
+    let mut i = 0;
+    loop {
+        let Some(w) = words.get(i) else { return i };
+        // `NAME=value` before a command.
+        if w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && !k.starts_with('-') && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }) {
+            i += 1;
+            continue;
+        }
+        let b = base_name(w);
+        let Some((name, valued)) = WRAPPERS.iter().find(|(n, _)| *n == b) else {
+            return i;
+        };
+        i += 1;
+        while let Some(o) = words.get(i) {
+            if o.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && !k.starts_with('-') && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+            }) {
+                i += 1;
+                continue;
+            }
+            if !o.starts_with('-') || *o == "-" || *o == "--" {
+                if *o == "--" {
+                    i += 1;
+                }
+                break;
+            }
+            let flag = o.split_once('=').map_or(*o, |(f, _)| f);
+            i += if valued.contains(&flag) && !o.contains('=') { 2 } else { 1 };
+        }
+        // `timeout 60 cargo test`, `chrt 10 make`: a number before the command.
+        if matches!(*name, "timeout" | "chrt")
+            && words.get(i).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            i += 1;
+        }
+    }
+}
+
 pub(crate) fn risky_words(words: &[&str]) -> Option<String> {
+    // Risky wrappers themselves (`env`, `exec`, `nohup`) are refused below as the
+    // first word; the others are looked through.
+    if let Some(why) = risky_words_at(words) {
+        return Some(why);
+    }
+    let start = skip_wrappers(words);
+    if start > 0 && start < words.len() {
+        return risky_words_at(&words[start..]);
+    }
+    None
+}
+
+fn risky_words_at(words: &[&str]) -> Option<String> {
     let first = base_name(words.first()?);
     if RISKY_COMMANDS
         .iter()
