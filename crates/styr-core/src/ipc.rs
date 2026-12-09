@@ -352,6 +352,18 @@ pub enum Request {
     PushRelay {
         url: String,
     },
+    Branch {
+        session: SessionId,
+        action: crate::branches::BranchAction,
+    },
+    StartWorktreeSession {
+        agent: AgentKind,
+        cwd: std::path::PathBuf,
+        prompt: Option<String>,
+        base: Option<String>,
+        cmux_workspace: Option<String>,
+        launch_id: Option<String>,
+    },
     /// Start `agent` in `cwd` in a new cmux tab, shared with the phone (`styr new`).
     StartSession {
         agent: AgentKind,
@@ -482,6 +494,7 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
+    Branch { review: crate::branches::BranchResult },
     Checks {
         report: crate::checks::ChecksReport,
     },
@@ -830,6 +843,8 @@ pub struct SessionSummary {
     /// The project's checks after its latest turn that changed the repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<crate::checks::ChecksBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_branch: Option<String>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

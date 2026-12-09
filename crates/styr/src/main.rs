@@ -41,6 +41,14 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(clap::Subcommand)]
+enum BranchCommand {
+    Show { session: String },
+    Recheck { session: String },
+    Apply { session: String },
+    Discard { session: String },
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Export the work in a session as a portable checkpoint.
@@ -259,6 +267,11 @@ enum Cmd {
     /// Start an agent in a folder in a new cmux tab (in this workspace when run inside cmux), shared with the phone
     /// (what the phone's New session does).
     New {
+        #[arg(long)]
+        worktree: bool,
+        /// Local base branch (defaults to the current branch).
+        #[arg(long, requires = "worktree")]
+        base: Option<String>,
         /// claude, codex, agy, or auto (the installed, verified agent with most room).
         agent: String,
         /// The folder (inside your home directory). Default: the current one.
@@ -266,6 +279,11 @@ enum Cmd {
         dir: Option<std::path::PathBuf>,
         /// An optional first message, typed in once the agent is ready.
         prompt: Vec<String>,
+    },
+    /// Review the branch of an isolated session.
+    Branch {
+        #[command(subcommand)]
+        action: BranchCommand,
     },
     /// Continue a session's work with another agent in the same folder: a new
     /// session gets the goal, what was done and what's left; the original stays.
@@ -1359,7 +1377,30 @@ fn main() -> Result<()> {
             cmux_access::store_password(&password)?;
             println!("saved; sessions started from your phone can now open cmux tabs");
         }
-        Cmd::New { agent, dir, prompt } => {
+        Cmd::Branch { action } => {
+            use styr_core::branches::BranchAction;
+            let (session, action) = match action {
+                BranchCommand::Show { session } => (session, BranchAction::Show),
+                BranchCommand::Recheck { session } => (session, BranchAction::Recheck),
+                BranchCommand::Apply { session } => (session, BranchAction::Apply),
+                BranchCommand::Discard { session } => (session, BranchAction::Discard),
+            };
+            let session = resolve_session(&session)?;
+            let Response::Branch { review: result } = client().with_timeout(None)
+                .call(&Request::Branch { session, action })? else {
+                bail!("unexpected response");
+            };
+            println!("{}", result.message);
+            if action == BranchAction::Show {
+                if let Some(checks) = result.branch.checks {
+                    println!("{}", checks.summary);
+                }
+                if let Some(review) = result.branch.review {
+                    println!("{}", review.as_str());
+                }
+            }
+        }
+        Cmd::New { agent, dir, prompt, worktree, base } => {
             let agent = if agent == "auto" {
                 let Response::Picked { agent, why } = call(Request::PickAgent)? else {
                     bail!("unexpected reply from styrd (is it older than this styr?)");
@@ -1375,17 +1416,15 @@ fn main() -> Result<()> {
             let here = cmux_workspace.is_some();
             // Opening the tab can take longer than the usual 5 s (no cmux: tmux or
             // Terminal instead); timing out here said "failed" for a session that started.
+            let launch_id = std::env::var("STYR_LAUNCH_ID").ok().filter(|s| !s.is_empty());
+            let request = if worktree {
+                Request::StartWorktreeSession { agent, cwd, prompt, base, cmux_workspace, launch_id }
+            } else {
+                Request::StartSession { agent, cwd, prompt, cmux_workspace, launch_id }
+            };
             let started = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
                 .with_timeout(Some(std::time::Duration::from_secs(60)))
-                .call(&Request::StartSession {
-                    agent,
-                    cwd,
-                    prompt,
-                    cmux_workspace,
-                    launch_id: std::env::var("STYR_LAUNCH_ID")
-                        .ok()
-                        .filter(|s| !s.is_empty()),
-                })
+                .call(&request)
                 .map_err(|e| {
                     if e.is_not_running() {
                         anyhow::anyhow!(
@@ -1771,7 +1810,10 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
             SessionStatus::Error => "error",
             SessionStatus::Done => "done",
         };
-        let cwd = s.cwd.as_ref().map(|p| shorten_home(p)).unwrap_or_default();
+        let mut cwd = s.cwd.as_ref().map(|p| shorten_home(p)).unwrap_or_default();
+        if s.own_branch.is_some() {
+            cwd.push_str(" [own branch]");
+        }
         println!(
             "{:<10} {:<12} {:<15} {:<7} {:>8}  {}",
             &s.id.as_str()[s.id.as_str().len().saturating_sub(8)..],

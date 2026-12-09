@@ -96,6 +96,8 @@ pub(crate) mod night;
 pub(crate) mod jobs;
 #[path = "worktrees.rs"]
 mod worktrees;
+#[path = "session_branches.rs"]
+pub(crate) mod session_branches;
 #[path = "results.rs"]
 pub(crate) mod results;
 
@@ -135,6 +137,7 @@ pub struct Daemon {
     pub(crate) checks: checks::Checks,
     /// Recurring jobs' runs and watch folders (`daemon/jobs.rs`).
     pub(crate) jobs: jobs::Jobs,
+    branch_operation: Mutex<()>,
 }
 
 struct Inner {
@@ -292,6 +295,7 @@ impl Daemon {
             budget: Default::default(),
             checks: Default::default(),
             jobs: Default::default(),
+            branch_operation: Mutex::new(()),
         });
         daemon.checks_attach();
         for (session, launch) in relink {
@@ -968,7 +972,7 @@ impl Daemon {
             .unwrap_or(styr_core::SessionStatus::Waiting);
         let activity = tracker.and_then(|t| t.activity());
         SessionSummary {
-            id: rec.id,
+            id: rec.id.clone(),
             agent: rec.native.agent,
             native_id: rec.native.native_id,
             cwd: rec.cwd,
@@ -994,6 +998,8 @@ impl Daemon {
             behind: false,
             out_of_budget: None,
             checks: None,
+            own_branch: inner.store.session_branch(&rec.id).ok().flatten()
+                .filter(|b| b.info.review.is_none()).map(|b| b.info.branch),
         }
     }
 
@@ -1086,6 +1092,10 @@ impl Daemon {
     /// Delete a session and its history; phones drop it from their list.
     pub fn forget_session(&self, id: &SessionId) -> Result<bool> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(
+            self.session_branch_record(id)?.is_none_or(|row| row.info.review.is_some()),
+            "Apply or discard this session's own branch before forgetting it."
+        );
         let assignment = self.lock().store.assigned_task(id)?;
         if let Some(assignment) = assignment {
             self.lock().store.finish_task(
@@ -1547,7 +1557,9 @@ impl Daemon {
             self.terminals.end(&launch);
             tracing::info!(%session, "ending the session from the phone");
         }
-        self.set_sharing(&native, false)?;
+        if self.session_branch_record(session)?.is_none_or(|row| row.info.review.is_some()) {
+            self.set_sharing(&native, false)?;
+        }
         Ok(())
     }
 
@@ -3153,6 +3165,14 @@ impl Daemon {
                 provider,
                 subject,
             } => self.set_person_identity(&person, &provider, &subject),
+            Request::StartWorktreeSession {
+                agent, cwd, prompt, base, cmux_workspace, launch_id,
+            } => self
+                .start_from_cli(
+                    agent, &cwd.to_string_lossy(), prompt, launch_id.as_deref(),
+                    cmux_workspace.as_deref(), Some(base.as_deref()),
+                )
+                .map(|session| Response::SessionStarting { session }),
             Request::StartSession {
                 agent,
                 cwd,
@@ -3166,6 +3186,7 @@ impl Daemon {
                     prompt,
                     launch_id.as_deref(),
                     cmux_workspace.as_deref(),
+                    None,
                 )
                 .map(|session| Response::SessionStarting { session }),
             Request::ShareLaunch {
@@ -3292,6 +3313,14 @@ impl Daemon {
                 .night_ipc(night)
                 .await
                 .map(|night| Response::Night { night }),
+            Request::Branch { session, action } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.review_session_branch(&session, action, None))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .map(|result| Response::Branch { review: result })
+            }
             Request::Jobs { jobs } => self
                 .jobs_ipc(jobs)
                 .await

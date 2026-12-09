@@ -493,6 +493,8 @@ pub enum ClientMsg {
     },
     /// Start `agent` in `cwd` in a new cmux tab on the Mac, shared with the phone.
     StartSession {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        worktree: bool,
         agent: AgentKind,
         cwd: String,
         #[serde(default)]
@@ -504,6 +506,11 @@ pub enum ClientMsg {
         /// Make the first message the new session's goal brief.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         goal: bool,
+    },
+    GetSessionBranches,
+    ReviewSessionBranch {
+        session: SessionId,
+        action: crate::branches::BranchAction,
     },
     /// List per-turn git checkpoints recorded for `session`.
     GetCheckpoints {
@@ -612,6 +619,8 @@ pub struct UsagePace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    SessionBranches { branches: Vec<crate::branches::SessionBranch> },
+    SessionBranchReviewed { result: crate::branches::BranchResult },
     Rules {
         rules: Vec<Rule>,
     },

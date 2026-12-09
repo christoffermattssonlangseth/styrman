@@ -28,7 +28,7 @@ use styr_core::checks::ChecksState;
 use styr_core::event::{EventKind, TurnEndReason, now_ms};
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::jobs::{
-    CONFIG_PATH, HISTORY, JobChangeKind, JobCheck, JobChecks, JobFileChange, JobInfo, JobOutcome,
+    CONFIG_PATH, HISTORY, JobChangeKind, JobCheck, JobFileChange, JobInfo, JobOutcome,
     JobReview, JobRun, JobsFileError, JobsFilePending, JobsRequest, JobsResponse, RunTrigger,
     TriggerKind,
 };
@@ -426,7 +426,7 @@ pub(crate) struct JobsListing {
 }
 
 /// Where `need` is checked against people: the repos a person sees.
-fn in_scope(scope: &Option<Vec<PathBuf>>, repo: &str) -> bool {
+pub(super) fn in_scope(scope: &Option<Vec<PathBuf>>, repo: &str) -> bool {
     match scope {
         None => true,
         Some(roots) => roots.iter().any(|r| Path::new(repo).starts_with(r)),
@@ -540,7 +540,7 @@ impl Daemon {
     }
 
     /// Who a run's session belongs to: `actor`, else in team mode the owner.
-    fn job_owner(&self, actor: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn job_owner(&self, actor: Option<&str>) -> Result<Option<String>> {
         if let Some(a) = actor {
             return Ok(Some(a.to_owned()));
         }

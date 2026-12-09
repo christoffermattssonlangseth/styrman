@@ -1853,6 +1853,18 @@ impl Connection {
                 self.orchestration_reply(tx, board).await
             }
             // Recurring jobs (docs/jobs.md): git work, so off the connection's task.
+            ClientMsg::GetSessionBranches => {
+                let (d, p) = (self.daemon.clone(), actor.cloned());
+                self.spawn_job(move || vec![or_error(d.session_branches(p.as_ref())
+                    .map(|branches| ServerMsg::SessionBranches { branches }))]);
+                Ok(())
+            }
+            ClientMsg::ReviewSessionBranch { session, action } => {
+                let (d, p) = (self.daemon.clone(), actor.cloned());
+                self.spawn_job(move || vec![or_error(d.review_session_branch(&session, action, Some(p.as_ref()))
+                    .map(|result| ServerMsg::SessionBranchReviewed { result }))]);
+                Ok(())
+            }
             ClientMsg::GetJobs { repo } => {
                 let (d, p) = (self.daemon.clone(), actor.cloned());
                 self.spawn_job(move || vec![or_error(d.jobs_message(repo.as_deref(), p.as_ref()))]);
@@ -2233,19 +2245,23 @@ impl Connection {
                 prompt,
                 compare,
                 goal,
+                worktree,
             } => {
                 let first = prompt
                     .as_deref()
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
                     .map(str::to_owned);
-                match self.daemon.start_session(
-                    agent,
-                    &cwd,
-                    prompt.clone(),
-                    self.device.as_str().into(),
-                    person.as_deref(),
-                ) {
+                let start = |agent, prompt| {
+                    let device = self.device.as_str().into();
+                    if worktree {
+                        let repo = self.daemon.job_repo_for(actor, &cwd, false)?;
+                        self.daemon.start_worktree_session(agent, &repo.to_string_lossy(), None, prompt, device, None, person.as_deref())
+                    } else {
+                        self.daemon.start_session(agent, &cwd, prompt, device, person.as_deref())
+                    }
+                };
+                match start(agent, prompt.clone()) {
                     Ok(session) => {
                         send(
                             tx,
@@ -2257,13 +2273,7 @@ impl Connection {
                         let mut members = vec![session.clone()];
                         let mut problem = None;
                         if let Some(other) = compare.filter(|_| first.is_some()) {
-                            match self.daemon.start_session(
-                                other,
-                                &cwd,
-                                first.clone(),
-                                self.device.as_str().into(),
-                                person.as_deref(),
-                            ) {
+                            match start(other, first.clone()) {
                                 Ok(s) => members.push(s),
                                 Err(e) => {
                                     problem = Some(format!("{other} couldn't be started: {e:#}"))
@@ -2770,8 +2780,14 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::RegisterActivityToken { .. }
         | ClientMsg::ListFolders { .. }
         // Which repos a person sees is narrowed in the handler.
+        | ClientMsg::GetSessionBranches
         | ClientMsg::GetJobs { .. }
         | ClientMsg::GetJobRunDiff { .. } => (Need::Read, None, ""),
+        ClientMsg::ReviewSessionBranch { action, .. } => (
+            if *action == styr_core::branches::BranchAction::Show { Need::Read } else { Need::Approve },
+            None,
+            "",
+        ),
         // Owners and approvers (of the repo's workspace, checked in the handler).
         ClientMsg::RunJobNow { .. }
         | ClientMsg::PauseJob { .. }

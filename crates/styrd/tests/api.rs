@@ -2058,3 +2058,67 @@ async fn recurring_jobs_over_the_phone() {
     assert!(list.iter().all(|j| j.repo != secret_s), "{list:?}");
     d.stop().await;
 }
+
+#[tokio::test]
+async fn phone_reviews_a_saved_session_branch_without_launching_an_agent() {
+    let d = Daemon::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&repo)
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                "-c", "user.name=Test User", "-c", "user.email=test@example.com"])
+            .args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-qm", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    let sid = SessionId::generate();
+    let branch = "styrman/claude-test";
+    let tree = repo.join(".git/styrman-worktrees").join(sid.as_str());
+    git(&["worktree", "add", "-qb", branch, tree.to_str().unwrap()]);
+    std::fs::write(tree.join("change"), "agent").unwrap();
+    let tree_out = std::process::Command::new("git").arg("-C").arg(&tree)
+        .args(["add", "change"]).status().unwrap();
+    assert!(tree_out.success());
+    git(&["-C", tree.to_str().unwrap(), "commit", "-qm", "change"]);
+    let row = json!({
+        "info": {"session": sid, "agent": "claude", "repo": repo, "branch": branch,
+                 "base": "main", "commits": 0, "ready": false, "checks": null, "review": null},
+        "tree": tree, "base_commit": base, "checked_tip": null
+    });
+    rusqlite::Connection::open(&d.paths.db).unwrap().execute(
+        "INSERT INTO session_branches VALUES (?1, ?2, 0)",
+        [sid.as_str(), &row.to_string()],
+    ).unwrap();
+
+    let owner = add_team_person(&d, "Branch owner", "owner").await;
+    let member = add_team_person(&d, "Branch member", "member").await;
+    assert_eq!(d.call(Request::AddWorkspace { path: repo.clone(), name: Some("Branch repo".into()) }).await, Response::Ok);
+    assert_eq!(d.call(Request::SetWorkspacePerson {
+        workspace: "Branch repo".into(), person: member.id.clone(), approver: false, remove: false,
+    }).await, Response::Ok);
+    enable_team_mode(&d).await;
+
+    let (url, phone) = pair_for_person(&d, &member.id).await;
+    let mut ws = open_team_socket(&url, &phone.token).await;
+    send(&mut ws, json!({"type": "get_session_branches"})).await;
+    let ServerMsg::SessionBranches { branches } = not_jobs(&mut ws).await else { panic!() };
+    assert_eq!(branches.len(), 1);
+    assert!(branches[0].ready);
+    assert_eq!(branches[0].commits, 1);
+    send(&mut ws, json!({"type": "review_session_branch", "session": sid, "action": "discard"})).await;
+    assert!(matches!(not_jobs(&mut ws).await, ServerMsg::Error { .. }));
+    assert!(tree.is_dir());
+
+    let (url, phone) = pair_for_person(&d, &owner.id).await;
+    let mut ws = open_team_socket(&url, &phone.token).await;
+    send(&mut ws, json!({"type": "review_session_branch", "session": sid, "action": "apply"})).await;
+    let ServerMsg::SessionBranchReviewed { result } = not_jobs(&mut ws).await else { panic!() };
+    assert_eq!(result.branch.review, Some(styr_core::jobs::JobReview::Merged));
+    assert!(!tree.exists());
+    assert_eq!(std::fs::read_to_string(repo.join("change")).unwrap(), "agent");
+    d.stop().await;
+}

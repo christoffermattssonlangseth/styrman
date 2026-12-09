@@ -150,6 +150,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(SCHEMA_V2)?;
         conn.execute_batch(SCHEMA_AUDIT)?;
+        conn.execute_batch(branch_store::SCHEMA)?;
         // v3: APNs device tokens.
         let has_push: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'push_token'")?
@@ -1659,6 +1660,12 @@ impl Store {
                 folders.push(folder);
             }
         }
+        if let Some(branch) = self.session_branch(session)? {
+            let repo = PathBuf::from(branch.info.repo);
+            if !folders.contains(&repo) {
+                folders.push(repo);
+            }
+        }
         Ok(folders)
     }
 
@@ -1701,6 +1708,9 @@ pub(crate) mod notes_store;
 
 #[path = "sail_store.rs"]
 pub(crate) mod sail_store;
+
+#[path = "branch_store.rs"]
+mod branch_store;
 
 #[path = "jobs_store.rs"]
 pub(crate) mod jobs_store;

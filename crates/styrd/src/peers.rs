@@ -353,13 +353,19 @@ impl Daemon {
         prompt: Option<String>,
         launch: Option<&str>,
         workspace: Option<&str>,
+        worktree: Option<Option<&str>>,
     ) -> Result<SessionId> {
         let from = launch.and_then(|l| self.session_of_launch(l));
         let device = match &from {
             Some(f) => DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", f.id).as_str()),
             None => "cli".into(),
         };
-        let id = self.start_session_in(agent, cwd, prompt, device, workspace)?;
+        let id = if let Some(base) = worktree {
+            let owner = self.job_owner(None)?;
+            self.start_worktree_session(agent, cwd, base, prompt, device, workspace, owner.as_deref())?
+        } else {
+            self.start_session_in(agent, cwd, prompt, device, workspace)?
+        };
         if let Some(f) = &from {
             self.remember_helper(&f.id, agent, &id);
         }

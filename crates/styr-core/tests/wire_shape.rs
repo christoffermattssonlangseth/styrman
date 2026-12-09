@@ -242,6 +242,7 @@ fn new_session_shapes() {
             prompt: Some("hi".into()),
             compare: None,
             goal: false,
+            worktree: false,
         }
     );
     let m: ClientMsg = serde_json::from_value(json!({"type": "start_session", "agent": "claude",

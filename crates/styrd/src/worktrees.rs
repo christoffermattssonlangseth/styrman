@@ -126,6 +126,11 @@ pub(super) fn remove(repo: &Path, tree: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn remove_clean(repo: &Path, tree: &Path) -> Result<()> {
+    git(repo, &["worktree", "remove", &tree.to_string_lossy()])?;
+    Ok(())
+}
+
 pub(super) fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
     git(repo, &["branch", "-D", branch])?;
     Ok(())

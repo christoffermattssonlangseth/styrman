@@ -180,6 +180,35 @@ The commands run in order and stop at the first that fails. Without the file, St
 - `styr checks off` / `styr checks on`: stop or resume running them after turns in this repository.
 - `styr checks send-back on`: when checks fail, send the summary and the end of the output back to the agent as a message (at most twice in a row per session, so it can't loop). Off by default; `send-back off` turns it off.
 
+## Agents in their own worktrees
+
+In **New session**, choose a folder in a Git repository and turn on **Work in its own branch**.
+On the Mac, use:
+
+```sh
+styr new claude --worktree -C ~/work/harbor --base main "Update the API docs"
+styr branch show <session>
+styr branch recheck <session>
+styr branch apply <session>
+styr branch discard <session>
+```
+
+Omit `--base` to start from the repository's checked-out branch. Styrman creates a
+`styrman/<agent>-<date>-<time>` branch and a checkout under the Git common directory's
+`styrman-worktrees` folder. The session runs there and has an **own branch** marker.
+An idle or ended session with commits appears in the Inbox until you review the branch.
+
+Open **Changes** to check, apply or discard the branch. Checking stops the agent, commits
+leftover changes on its branch, and runs the project's configured checks. Use **Check branch**
+or `styr branch recheck` to see the verdict before applying. Apply also checks any work that
+hasn't been checked yet. If the branch tip moved after a check, check it again before applying.
+
+Apply fast-forwards the base only if it's checked out, clean, and can fast-forward.
+Otherwise Styrman keeps the branch and reports that it's ready to merge. Discard removes
+the branch and worktree. Ending the session keeps the branch available for review. Styrman
+never pushes it. In team mode, owners and approvers can review branches within the same
+repository scope as recurring jobs.
+
 ## Recurring jobs
 
 A job is a standing order for an agent, kept in the repository: *every night, update the dependencies, run the tests and fix what broke*, or *when new files land in `data/incoming`, run QC on them*. Styrman starts each run itself, in a git worktree and branch of its own (inside the repository's `.git` folder, so your checkout is never touched), as a normal shared session called `job · <name>`: it shows in the app, its approvals come to you as usual, and you can open it and talk to it. A run ends as a change you approve or discard; nothing is ever pushed or merged by itself. The full contract, with every key and message, is in [jobs.md](jobs.md).

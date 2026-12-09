@@ -488,6 +488,7 @@ mod tests {
             behind: false,
             out_of_budget: None,
             checks: None,
+            own_branch: None,
         }
     }
 
