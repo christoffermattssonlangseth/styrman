@@ -9,9 +9,10 @@ import UIKit
 /// amber for attention, red for errors/destructive, green for live.
 enum Theme {
     /// The conversation's and the message box's width: a comfortable line on the
-    /// phone and iPad, wider in the Mac's window (720 left large margins there).
+    /// phone and iPad, wider in the Mac's window (720, then 940, left large margins
+    /// in a big window).
     #if targetEnvironment(macCatalyst) || os(macOS)
-    static let readingWidth: CGFloat = 940
+    static let readingWidth: CGFloat = 1280
     #else
     static let readingWidth: CGFloat = 720
     #endif
