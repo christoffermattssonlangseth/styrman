@@ -56,4 +56,34 @@ import Testing
         for i in 1...300 { g.step(to: t0.addingTimeInterval(Double(i) / 30)) }
         #expect(g.boatX <= 400 - 16)
     }
+
+    @Test func everyRowLeavesAWayThroughWithinReach() {
+        let g = BoatGameModel()
+        g.size = CGSize(width: 390, height: 700)
+        g.start()
+        var lastGap = g.gapX
+        for minute in [0.0, 1, 3, 10] {
+            for _ in 0..<200 {
+                g.setElapsedForTesting(minute * 60)
+                g.clearThingsForTesting()
+                g.spawnRow()
+                let clear = (g.gapX - g.gapWidth / 2)...(g.gapX + g.gapWidth / 2)
+                #expect(g.gapWidth >= 70)
+                #expect(abs(g.gapX - lastGap) < 180)   // the boat crosses ~235 pt a second
+                for t in g.things where t.kind != .coin {
+                    #expect(!clear.overlaps((t.x - t.r)...(t.x + t.r)))
+                }
+                lastGap = g.gapX
+            }
+        }
+    }
+
+    @Test func itGetsHarderButLevelsOff() {
+        let g = BoatGameModel()
+        g.setElapsedForTesting(0); let s0 = g.speed
+        g.setElapsedForTesting(120); let s2 = g.speed
+        g.setElapsedForTesting(3600); let sEnd = g.speed
+        #expect(s0 < s2 && s2 < sEnd)
+        #expect(sEnd <= 310)
+    }
 }

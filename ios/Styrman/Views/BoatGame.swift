@@ -154,14 +154,20 @@ final class BoatGameModel {
     var miles: Double { travelled / 900 }
     var boatY: Double { size.height * 0.78 }
     /// Points a second the water moves: picks up over a minute or so.
-    var speed: Double { min(150 + elapsed * 5, 430) }
+    /// How far into the run's difficulty: 0 at the start, rising quickly at
+    /// first then slowly (half way after about a minute and three quarters,
+    /// 0.9 after six minutes), never quite 1.
+    var difficulty: Double { 1 - exp(-elapsed / 150) }
+    var speed: Double { 150 + 160 * difficulty }
+    /// The clear way through the last row, which the next row's gap is always within reach of.
+    @ObservationIgnored private(set) var gapX: Double = 195
 
     static func format(_ miles: Double) -> String { String(format: "%.1f nm", miles) }
 
     func start() {
         things = []; wake = []; travelled = 0; elapsed = 0; coins = 0
         boatX = size.width / 2; heading = 0; wheel = 0
-        nextSpawn = 60; last = nil
+        nextSpawn = 60; last = nil; gapX = size.width / 2
         phase = .sailing
         loop.run(true)
     }
@@ -231,38 +237,46 @@ final class BoatGameModel {
         if aground { phase = .aground }
     }
 
-    /// A row of obstacles across the channel with always a way through, now and then a coin.
-    private func spawnRow() {
+    /// The widest clear way a row can leave; it narrows as the run goes on.
+    var gapWidth: Double { 120 - 45 * difficulty }
+
+    /// A row of obstacles across the channel. Each row leaves a clear way
+    /// through that the boat can reach from the last one in the time between
+    /// rows, so it gets harder (faster, closer, narrower) but never impossible.
+    func spawnRow() {
         let w = size.width
-        let density = min(elapsed / 60, 1)            // 0 at the start, 1 after a minute
-        nextSpawn = Double.random(in: 150...230) * (1 - 0.35 * density)
-        let count = Double.random(in: 0...1) < 0.35 + 0.4 * density ? 2 : 1
-        var placed: [ClosedRange<Double>] = []
+        let d = difficulty
+        let seconds = (1.2 - 0.5 * d) * Double.random(in: 0.9...1.15)   // until the next row
+        nextSpawn = seconds * speed
+        // How far across the boat can surely get in that time (well under its best).
+        let reach = 300 * sin(0.9) * seconds * 0.55
+        let gap = gapWidth
+        gapX = min(max(gapX + Double.random(in: -reach...reach), gap / 2 + 8), w - gap / 2 - 8)
+        let clear = (gapX - gap / 2)...(gapX + gap / 2)
+
+        let count = Double.random(in: 0...1) < 0.3 + 0.5 * d ? 2 : 1
+        var placed: [ClosedRange<Double>] = [clear]
         for _ in 0..<count {
             let kind: Kind = [.rock, .rock, .buoy, .log].randomElement()!
             let r: Double = switch kind {
-            case .rock: Double.random(in: 13...26)
+            case .rock: Double.random(in: 13...24)
             case .buoy: 9
-            case .log: Double.random(in: 26...40)
+            case .log: Double.random(in: 24...36)
             case .coin: 8
             }
-            // Leave a gap a boat can get through (60 points) somewhere in the row.
-            for _ in 0..<8 {
+            for _ in 0..<10 {
                 let x = Double.random(in: r...(w - r))
-                let span = (x - r - 34)...(x + r + 34)
+                let span = (x - r - 6)...(x + r + 6)
                 guard !placed.contains(where: { $0.overlaps(span) }) else { continue }
-                let covered = placed.reduce(span.upperBound - span.lowerBound) { $0 + ($1.upperBound - $1.lowerBound) }
-                guard covered < w - 60 else { continue }
                 placed.append(span)
                 add(kind, x: x, r: r)
                 break
             }
         }
+        // Now and then a coin, often on the clear way, sometimes a little off it.
         if Double.random(in: 0...1) < 0.3 {
-            for _ in 0..<6 {
-                let x = Double.random(in: 24...(w - 24))
-                if !placed.contains(where: { $0.contains(x) }) { add(.coin, x: x, r: 8); break }
-            }
+            let x = Double.random(in: 0...1) < 0.7 ? gapX : Double.random(in: 24...(w - 24))
+            if !placed.dropFirst().contains(where: { $0.contains(x) }) { add(.coin, x: x, r: 8) }
         }
     }
 
@@ -486,3 +500,10 @@ final class GameLoop: NSObject {
 }
 
 #Preview { BoatGame() }
+
+#if DEBUG
+extension BoatGameModel {
+    func setElapsedForTesting(_ seconds: Double) { elapsed = seconds }
+    func clearThingsForTesting() { things = [] }
+}
+#endif
