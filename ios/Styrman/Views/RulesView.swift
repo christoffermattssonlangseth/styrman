@@ -12,6 +12,7 @@ struct RulesView: View {
     @State private var addingFolder = false
     @State private var noteEditing: NoteEditing?
     @State private var addingRepoNote = false
+    @State private var showJobs = false
 
     private var connection: DaemonConnection { machine ?? machines.current }
 
@@ -56,6 +57,10 @@ struct RulesView: View {
                     legacyRuleSections
                 }
 
+                Section {
+                    Button("Jobs", systemImage: "clock.arrow.circlepath") { showJobs = true }
+                }
+
                 // Personal mode: always-allow rules learned from your approvals.
                 if !connection.teamModeSupported {
                     AllowRulesSection(connection: connection)
@@ -81,6 +86,13 @@ struct RulesView: View {
             .onAppear {
                 connection.getNotes()
                 if !connection.notesSupported { connection.getRules() }
+            }
+            .sheet(isPresented: $showJobs) {
+                JobsView { id, connection in
+                    showJobs = false
+                    dismiss()
+                    machines.request(id, on: connection)
+                }
             }
             .sheet(item: $editing) { item in
                 RuleEditorSheet(connection: connection, scope: item.scope, initialText: item.text)

@@ -84,6 +84,7 @@ struct StyrmanMacApp: App {
                 Button("Inbox") { machines.perform(.showInbox) }
                     .keyboardShortcut("i", modifiers: .command)
                     .disabled(!machines.paired)
+                Button("Jobs") { machines.perform(.showJobs) }
                 Button("Usage") { machines.perform(.showUsage) }
                     .disabled(!machines.paired)
                 Divider()

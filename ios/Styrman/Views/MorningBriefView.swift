@@ -52,9 +52,24 @@ struct MorningBriefView: View {
     private func content(_ brief: MorningBrief, on c: DaemonConnection) -> some View {
         Section {
             VStack(alignment: .leading, spacing: 4) {
-                Text(brief.headline)
-                    .font(.headline)
-                    .foregroundStyle(Theme.textPrimary)
+                if brief.jobsHeadline != nil {
+                    NavigationLink {
+                        List(brief.jobs) { run in
+                            NavigationLink {
+                                JobRunView(connection: c, runId: run.id, initialRun: run, openSession: open)
+                            } label: {
+                                JobRunRow(run: run)
+                            }
+                        }
+                        .scrollContentBackground(.hidden)
+                        .background(Theme.canvas)
+                        .navigationTitle("Job runs")
+                    } label: {
+                        Text(brief.headline).font(.headline).foregroundStyle(Theme.textPrimary)
+                    }
+                } else {
+                    Text(brief.headline).font(.headline).foregroundStyle(Theme.textPrimary)
+                }
                 Text(several ? "\(c.host), \(MorningBrief.span(ms: brief.untilMs - brief.sinceMs))"
                              : MorningBrief.span(ms: brief.untilMs - brief.sinceMs).capitalizedFirst)
                     .font(.subheadline)

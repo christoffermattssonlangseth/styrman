@@ -119,6 +119,7 @@ enum InboxFilter {
 struct InboxView: View {
     @Environment(Machines.self) private var machines
     let open: (String) -> Void
+    var openJobSession: ((String, DaemonConnection) -> Void)? = nil
     var openDeck: ((DeckSummary, DaemonConnection) -> Void)? = nil
     var initialClaimFilter: InboxClaimFilter = .all
 
@@ -129,6 +130,8 @@ struct InboxView: View {
     @State private var showHiddenDecks = false
     @State private var claimFilter: InboxClaimFilter = .all
     @State private var activeClaimTarget: ClaimTarget?
+    @State private var selectedJob: JobRun?
+    @State private var selectedJobConnection: DaemonConnection?
 
     private var anyTeamMode: Bool {
         machines.all.contains { $0.state == .connected && $0.teamModeSupported }
@@ -223,7 +226,7 @@ struct InboxView: View {
 
     var body: some View {
         Group {
-            if !anyTeamMode && items.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && machines.jobInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty {
                 emptyState
             } else {
@@ -245,7 +248,7 @@ struct InboxView: View {
                             NoteProposalCard(connection: entry.connection, note: entry.note,
                                              machine: machines.several ? entry.connection.host : nil)
                         }
-                        if items.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        if items.isEmpty && machines.jobInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"
@@ -255,6 +258,17 @@ struct InboxView: View {
                                 description: Text("Switch filter to see other team items.")
                             )
                             .padding(.top, 48)
+                        }
+                        ForEach(machines.jobInbox, id: \.key) { entry in
+                            Button {
+                                selectedJobConnection = entry.connection
+                                selectedJob = entry.run
+                            } label: {
+                                JobRunRow(run: entry.run, machine: machines.several ? entry.connection.host : nil)
+                                    .padding(Theme.Spacing.lg)
+                                    .styrmanCard(accentBar: entry.run.outcome == .failed ? Theme.error : Theme.attention)
+                            }
+                            .buttonStyle(.plain)
                         }
                         ForEach(openDeckEntries, id: \.deck.id) { entry in
                             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
@@ -383,6 +397,14 @@ struct InboxView: View {
         }
         .background(Theme.canvas)
         .navigationTitle("Inbox")
+        .sheet(item: $selectedJob) { run in
+            if let connection = selectedJobConnection {
+                JobRunSheet(connection: connection, runId: run.id, initialRun: run) { id, connection in
+                    selectedJob = nil
+                    if let openJobSession { openJobSession(id, connection) } else { open(id) }
+                }
+            }
+        }
         .onAppear {
             if !machines.isDemo { cleared = InboxCleared.load() }
             claimFilter = initialClaimFilter

@@ -7,7 +7,7 @@ import SwiftUI
 
 struct ChecksRow: View {
     let brief: ChecksBrief
-    let sessionId: String
+    let sessionId: String?
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
     @State private var showing = false
@@ -66,7 +66,7 @@ struct ChecksRow: View {
 /// A run's commands and the end of their output, monospaced.
 struct ChecksSheet: View {
     let brief: ChecksBrief
-    let sessionId: String
+    let sessionId: String?
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.dismiss) private var dismiss
     @State private var run: ChecksRun?
@@ -83,7 +83,7 @@ struct ChecksSheet: View {
                             output(run)
                         } else if let failed {
                             Text(failed).font(.footnote).foregroundStyle(Theme.textSecondary)
-                        } else {
+                        } else if sessionId != nil {
                             ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
                         }
                         Color.clear.frame(height: 1).id("end")
@@ -106,9 +106,11 @@ struct ChecksSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Run again", action: runAgain)
-                        .disabled(rerun == "started")
+                if let sessionId {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Run again") { runAgain(sessionId: sessionId) }
+                            .disabled(rerun == "started")
+                    }
                 }
             }
         }
@@ -165,6 +167,7 @@ struct ChecksSheet: View {
     }
 
     private func load() async {
+        guard let sessionId else { return }
         do {
             run = try await connection.checksRun(session: sessionId, run: brief.run)
         } catch {
@@ -172,7 +175,7 @@ struct ChecksSheet: View {
         }
     }
 
-    private func runAgain() {
+    private func runAgain(sessionId: String) {
         rerun = "started"
         Task {
             do {
