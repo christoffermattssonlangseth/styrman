@@ -11,6 +11,8 @@ use styr_core::ids::AgentKind;
 use styr_core::ipc::{Client, Request, Response};
 use styr_core::paths::Paths;
 
+use crate::fixes;
+
 /// The Claude Code plugin, built into the binary so installs don't need a checkout.
 const PLUGIN_FILES: &[(&str, &str, bool)] = &[
     (
@@ -187,6 +189,23 @@ fn plugin_state() -> PluginState {
     }
 }
 
+/// Install (or update) the plugin from the copy built into this `styr`; whether it
+/// ended up installed and current.
+fn install_claude_plugin() -> Result<bool> {
+    let embedded_dir = Paths::resolve().data_dir.join("claude-plugin");
+    write_embedded_plugin(&embedded_dir)?;
+    let dir = embedded_dir.display().to_string();
+    let _ = Command::new("claude")
+        .args(["plugin", "marketplace", "add", &dir])
+        .output();
+    let ok = Command::new("claude")
+        .args(["plugin", "install", "styrman@styrman"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let st = plugin_state();
+    Ok(ok && st.installed && st.current)
+}
+
 fn write_embedded_plugin(dir: &Path) -> Result<()> {
     for (rel, body, exec) in PLUGIN_FILES {
         let p = dir.join(rel);
@@ -311,6 +330,20 @@ fn rc_file() -> Option<(PathBuf, &'static str)> {
 const SHIM_PATH_MARK: &str =
     "# Styrman: route claude/agy through Styrman (phone approvals and prompts)";
 
+/// Append Styrman's PATH line to the shell rc `rc`.
+fn add_path_line(rc: &Path) -> Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(rc)?;
+    writeln!(f, "\n{SHIM_PATH_MARK}\n{}", shim_path_line(rc))?;
+    Ok(())
+}
+
+fn rc_has_path_line(rc: &Path) -> bool {
+    std::fs::read_to_string(rc).is_ok_and(|t| t.contains(SHIM_PATH_MARK))
+}
+
 fn shim_path_line(rc: &Path) -> &'static str {
     if rc.extension().is_some_and(|e| e == "fish") {
         "fish_add_path --prepend --move $HOME/.styrman/bin"
@@ -338,13 +371,7 @@ fn install_shims(agents: &[&str]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Routing {
-    /// Shims installed and first on PATH in a new interactive shell.
-    Active,
-    NotInPath,
-    Missing,
-}
+use crate::fixes::Routing;
 
 /// What a new interactive shell would run for each agent.
 fn routing_state(agents: &[&str]) -> Routing {
@@ -463,17 +490,8 @@ pub fn setup(yes: bool) -> Result<()> {
                 "styrman installed (hooks + /styr)",
             );
         } else {
-            write_embedded_plugin(&embedded_dir)?;
+            let good = install_claude_plugin()?;
             let dir = embedded_dir.display().to_string();
-            let _ = Command::new("claude")
-                .args(["plugin", "marketplace", "add", &dir])
-                .output();
-            let ok = Command::new("claude")
-                .args(["plugin", "install", "styrman@styrman"])
-                .output()
-                .is_ok_and(|o| o.status.success());
-            let st = plugin_state();
-            let good = ok && st.installed && st.current;
             line(
                 if good { Mark::Ok } else { Mark::Fail },
                 "Claude plugin",
@@ -519,6 +537,12 @@ pub fn setup(yes: bool) -> Result<()> {
         let v = codex_version(&codex)
             .map(|v| format!("version {v}, "))
             .unwrap_or_default();
+        if !crate::codex_hooks::installed()
+            && let Some(hooks) = crate::codex_hooks::codex_home().map(|h| h.join("hooks.json"))
+            && let Some(b) = fixes::backup(&hooks)?
+        {
+            println!("  backed up {} to {}", hooks.display(), b.display());
+        }
         match crate::codex_hooks::install() {
             Ok(false) if crate::codex_hooks::trusted() => {
                 line(Mark::Ok, "Codex hooks", format!("{v}installed and trusted"))
@@ -632,11 +656,10 @@ pub fn setup(yes: bool) -> Result<()> {
                     ),
                     yes,
                 ) {
-                    let mut f = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&rc)?;
-                    writeln!(f, "\n{SHIM_PATH_MARK}\n{}", shim_path_line(&rc))?;
+                    if let Some(b) = fixes::backup(&rc)? {
+                        println!("  backed up {} to {}", rc.display(), b.display());
+                    }
+                    add_path_line(&rc)?;
                     line(
                         Mark::Ok,
                         "routing",
@@ -657,15 +680,40 @@ pub fn setup(yes: bool) -> Result<()> {
     // 4. Tailscale, 5. phone, 6. notifications.
     let diag = diagnostics();
     report_network_phone_push(diag.as_ref());
-    if let Some(Response::Diagnostics { devices, .. }) = &diag
-        && !devices.iter().any(|d| !d.revoked)
-        && ask("Pair your iPhone now?", yes)
-    {
+    // 7. Pairing, straight away when no phone is paired yet (`styr pair` still works
+    //    on its own, for a second phone or when the code ran out).
+    let paired = match &diag {
+        Some(Response::Diagnostics { devices, .. }) => Some(devices.iter().any(|d| !d.revoked)),
+        _ => None,
+    };
+    let show_qr = match paired {
+        Some(false) => true,
+        Some(true) => !yes && ask_no("Pair another phone?", false),
+        None => false,
+    };
+    if show_qr {
         println!();
-        crate::pair(None, false)?;
+        if let Err(e) = crate::pair(None, false) {
+            line(Mark::Fail, "pairing", format!("{e:#}; try `styr pair`"));
+        }
     }
-    println!("\nDone. In Claude Code, type /styr to share a session with your phone.");
+    print!("{}", what_next(paired.is_some()));
     Ok(())
+}
+
+/// The end of `styr setup`.
+fn what_next(daemon_up: bool) -> String {
+    if !daemon_up {
+        return "\nAlmost: styrd isn't answering yet. Run `styr doctor --fix`, then `styr pair`.\n"
+            .into();
+    }
+    "\nWhat next:
+  1. Open the Styrman app and scan the QR code (or `styr pair` later).
+  2. Start an agent in a new terminal tab: `claude`, `codex` or `agy`.
+  3. In Claude Code, type /styr to share the session; ask it to edit a file and
+     approve the request from your phone.
+  `styr doctor` checks everything; `styr doctor --fix` repairs what it finds.\n"
+        .into()
 }
 
 fn report_network_phone_push(diag: Option<&Response>) {
@@ -722,8 +770,22 @@ fn report_network_phone_push(diag: Option<&Response>) {
 
 // ---------------------------------------------------------------- doctor
 
-pub fn doctor(live: bool) -> Result<bool> {
+/// Options for `styr doctor`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DoctorOpts {
+    pub live: bool,
+    /// Apply the fixes (`--fix`).
+    pub fix: bool,
+    /// With `fix`: answer yes to the questions too.
+    pub yes: bool,
+}
+
+pub fn doctor(opts: DoctorOpts) -> Result<bool> {
     let mut healthy = true;
+    let mut d = fixes::Diagnosis {
+        cli_version: styr_core::VERSION.to_owned(),
+        ..Default::default()
+    };
     let diag = diagnostics();
     match &diag {
         Some(Response::Diagnostics {
@@ -731,6 +793,9 @@ pub fn doctor(live: bool) -> Result<bool> {
             pid,
             ..
         }) => {
+            d.daemon = fixes::Daemon::Running {
+                version: daemon_version.clone(),
+            };
             if daemon_version == styr_core::VERSION {
                 line(
                     Mark::Ok,
@@ -742,23 +807,17 @@ pub fn doctor(live: bool) -> Result<bool> {
                 line(
                     Mark::Warn,
                     "styrd",
-                    format!(
-                        "is {daemon_version} but styr is {}: run `styr service restart`",
-                        styr_core::VERSION
-                    ),
+                    format!("is {daemon_version} but styr is {}", styr_core::VERSION),
                 );
             }
         }
         _ => {
             healthy = false;
-            line(
-                Mark::Fail,
-                "styrd",
-                "not answering: `styr service restart` (or `styr setup`)",
-            );
+            line(Mark::Fail, "styrd", "not answering");
         }
     }
     if cfg!(target_os = "linux") && crate::service::systemd::lingering() == Some(false) {
+        d.linger_off = true;
         line(
             Mark::Warn,
             "keeps running",
@@ -766,59 +825,50 @@ pub fn doctor(live: bool) -> Result<bool> {
         );
     }
     if cfg!(any(target_os = "macos", target_os = "linux")) {
-        if crate::service::is_loaded() {
+        let loaded = crate::service::is_loaded();
+        d.service_loaded = Some(loaded);
+        if loaded {
             line(Mark::Ok, "background service", "loaded");
         } else {
-            line(
-                Mark::Warn,
-                "background service",
-                "not installed: `styr service install`",
-            );
+            line(Mark::Warn, "background service", "not installed");
         }
     }
-    match claude_bin() {
-        Some(_) => line(
+    d.claude_found = claude_bin().is_some();
+    if d.claude_found {
+        line(
             Mark::Ok,
             "Claude Code",
             claude_version()
                 .map(|v| format!("version {v}"))
                 .unwrap_or_else(|| "found".into()),
-        ),
-        None => {
-            healthy = false;
-            line(Mark::Fail, "Claude Code", "not found on PATH");
+        );
+        let st = plugin_state();
+        d.claude_plugin = match (st.installed, st.enabled, st.current) {
+            (true, true, true) => fixes::Plugin::Ok,
+            (true, false, _) => fixes::Plugin::Disabled,
+            (true, true, false) => fixes::Plugin::Outdated,
+            _ => fixes::Plugin::Missing,
+        };
+        match d.claude_plugin {
+            fixes::Plugin::Ok => line(Mark::Ok, "Claude plugin", "styrman, enabled, up to date"),
+            fixes::Plugin::Disabled => line(Mark::Fail, "Claude plugin", "installed but disabled"),
+            fixes::Plugin::Outdated => line(Mark::Warn, "Claude plugin", "outdated"),
+            fixes::Plugin::Missing => line(Mark::Fail, "Claude plugin", "not installed"),
         }
-    }
-    let st = plugin_state();
-    match (st.installed, st.enabled, st.current) {
-        (true, true, true) => line(Mark::Ok, "Claude plugin", "styrman, enabled, up to date"),
-        (true, false, _) => {
-            healthy = false;
-            line(
-                Mark::Fail,
-                "Claude plugin",
-                "installed but disabled: `claude plugin enable styrman@styrman`",
-            )
-        }
-        (true, true, false) => {
-            healthy = false;
-            line(Mark::Warn, "Claude plugin", "outdated: run `styr setup`")
-        }
-        _ => {
-            healthy = false;
-            line(
-                Mark::Fail,
-                "Claude plugin",
-                "not installed: run `styr setup`",
-            )
-        }
+        healthy &= d.claude_plugin == fixes::Plugin::Ok;
+    } else {
+        healthy = false;
+        line(Mark::Fail, "Claude Code", "not found on PATH");
     }
     if let Some(codex) = codex_bin() {
         let v = codex_version(&codex).unwrap_or_else(|| "?".into());
-        match (
-            crate::codex_hooks::installed(),
-            crate::codex_hooks::trusted(),
-        ) {
+        let c = fixes::Codex {
+            hooks_installed: crate::codex_hooks::installed(),
+            trusted: crate::codex_hooks::trusted(),
+            peers_allowed: crate::codex_hooks::peers_allowed(),
+        };
+        d.codex = Some(c);
+        match (c.hooks_installed, c.trusted) {
             (true, true) => line(
                 Mark::Ok,
                 "Codex",
@@ -827,73 +877,109 @@ pub fn doctor(live: bool) -> Result<bool> {
             (true, false) => line(
                 Mark::Warn,
                 "Codex",
-                format!(
-                    "version {v}: start Codex and choose \"Trust all and continue\" for Styrman's hooks"
-                ),
+                format!("version {v}, hooks installed but not trusted yet"),
             ),
             (false, _) => {
                 healthy = false;
                 line(
                     Mark::Warn,
                     "Codex",
-                    format!("version {v}: hooks missing or outdated, run `styr setup`"),
+                    format!("version {v}, hooks missing or outdated"),
                 )
             }
         }
         for w in crate::codex_hooks::current_config_warnings() {
             line(Mark::Warn, "Codex settings", w);
         }
-        if !crate::codex_hooks::peers_allowed() {
+        if !c.peers_allowed {
             line(
                 Mark::Warn,
                 "Codex asks",
-                "Codex's sandbox blocks `styr ask` and `styr show`: run `styr setup` to allow them",
+                "Codex's sandbox blocks `styr ask` and `styr show`",
             );
         }
     }
     match crate::cmux_access::state() {
         crate::cmux_access::State::NoCmux => {}
         crate::cmux_access::State::Ready => line(Mark::Ok, "cmux", "Styrman can open tabs"),
-        crate::cmux_access::State::Locked => line(
+        crate::cmux_access::State::Locked => {
+            d.cmux_locked = true;
+            line(
+                Mark::Warn,
+                "cmux",
+                "New session on the phone can't open tabs",
+            )
+        }
+        crate::cmux_access::State::Other(why) => line(
             Mark::Warn,
             "cmux",
-            "New session on the phone can't open tabs: run `styr setup` to allow it",
+            format!(
+                "{why}: to start sessions from the phone, use password mode and run `styr cmux-password <password>`"
+            ),
         ),
-        crate::cmux_access::State::Other(why) => line(Mark::Warn, "cmux", why),
     }
     let agents = routed_agents();
-    match routing_state(&agents) {
+    d.routing = routing_state(&agents);
+    d.rc = rc_file().map(|(rc, _)| rc);
+    d.rc_has_path_line = d.rc.as_deref().is_some_and(rc_has_path_line);
+    match d.routing {
         Routing::Active => line(Mark::Ok, "routing", format!("{} → styr", agents.join(", "))),
         Routing::NotInPath => line(
             Mark::Warn,
             "routing",
-            "~/.styrman/bin isn't first on PATH in new shells: run `styr setup`",
+            "~/.styrman/bin isn't first on PATH in new shells",
         ),
         Routing::Missing => line(
             Mark::Warn,
             "routing",
-            "not set up: sessions are read-only on the phone; run `styr setup`",
+            "not set up: sessions are read-only on the phone",
         ),
     }
     if agy_bin().is_some() {
         let v = agy_version().unwrap_or_else(|| "?".into());
-        if agy_plugin_current() {
+        let current = agy_plugin_current();
+        d.agy_plugin_current = Some(current);
+        if current {
             line(Mark::Ok, "agy", format!("version {v}, plugin up to date"));
         } else {
             healthy = false;
             line(
                 Mark::Warn,
                 "agy",
-                format!("version {v}: plugin missing or outdated, run `styr setup`"),
+                format!("version {v}, plugin missing or outdated"),
             );
         }
     }
     report_network_phone_push(diag.as_ref());
+    d.unread_menus = crate::unread_menus::list().len();
+    if d.unread_menus > 0 {
+        line(
+            Mark::Warn,
+            "unread menus",
+            format!("{} saved: see `styr agents`", d.unread_menus),
+        );
+    }
+    d.tailscale = fixes::Tailscale::Unknown;
     if let Some(Response::Diagnostics {
-        agents, warnings, ..
+        api_urls,
+        devices,
+        agents,
+        warnings,
+        ..
     }) = &diag
     {
+        d.tailscale = if api_urls.iter().any(|u| u.contains(".ts.net")) {
+            fixes::Tailscale::Ok
+        } else if api_urls.iter().any(|u| !u.contains("127.0.0.1")) {
+            fixes::Tailscale::NoMagicDns
+        } else {
+            fixes::Tailscale::Missing
+        };
+        d.phone_paired = Some(devices.iter().any(|d| !d.revoked));
         for a in agents {
+            if !a.verified {
+                d.unverified.push((a.agent, a.version.clone()));
+            }
             line(
                 if a.verified { Mark::Ok } else { Mark::Warn },
                 "agent version",
@@ -913,15 +999,186 @@ pub fn doctor(live: bool) -> Result<bool> {
             println!("  note: {w}");
         }
     }
-    if live {
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let plan = fixes::plan(&d, &home);
+    if opts.fix {
+        println!();
+        healthy = apply_fixes(&plan, opts.yes)?;
+    } else if !plan.is_empty() {
+        println!();
+        for f in plan.iter().filter(|f| !f.fixable()) {
+            if let fixes::Kind::User(todo) = &f.kind {
+                println!("→ {}: {todo}", f.what);
+            }
+        }
+        if let Some(s) = fixes::summary(&plan) {
+            println!("{s}");
+        }
+    }
+    if opts.live {
         println!();
         healthy &= live_check()?;
-    } else {
+    } else if !opts.fix {
         println!(
             "\nRun `styr doctor --live` for an end-to-end check with your Claude Code (one small Haiku call)."
         );
     }
     Ok(healthy)
+}
+
+/// Ask (y/N): no unless the user types yes (or `yes` is set).
+fn ask_no(question: &str, yes: bool) -> bool {
+    if yes {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    print!("  {question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut s = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut s);
+    matches!(s.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// Apply `plan`, one line per fix. Whether everything ended up fixed.
+fn apply_fixes(plan: &[fixes::Fix], yes: bool) -> Result<bool> {
+    use fixes::Kind;
+    if plan.is_empty() {
+        line(Mark::Ok, "nothing to fix", "");
+        return Ok(true);
+    }
+    let mut all = true;
+    for f in plan {
+        match &f.kind {
+            Kind::User(todo) => {
+                all = false;
+                line(Mark::Warn, f.what, format!("yours to do: {todo}"));
+            }
+            Kind::Auto(a) => {
+                all &= run_fix(f.what, a);
+            }
+            Kind::Confirm {
+                action,
+                question,
+                backup,
+            } => {
+                if !ask_no(question, yes) {
+                    all = false;
+                    line(Mark::Warn, f.what, "skipped");
+                    continue;
+                }
+                if let Some(path) = backup {
+                    match fixes::backup(path) {
+                        Ok(Some(to)) => {
+                            println!("  backed up {} to {}", path.display(), to.display())
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            all = false;
+                            line(
+                                Mark::Fail,
+                                f.what,
+                                format!("couldn't back up {}, left as is: {e:#}", path.display()),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                all &= run_fix(f.what, action);
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Do one fix and say what happened.
+fn run_fix(what: &str, action: &fixes::Action) -> bool {
+    use fixes::Action;
+    let r: Result<String> = (|| {
+        Ok(match action {
+            Action::StartService => {
+                crate::service::install_quiet()?;
+                if !wait_for_daemon() {
+                    anyhow::bail!("installed, but styrd isn't answering (see its log)");
+                }
+                "installed and started; styrd runs at login".into()
+            }
+            Action::RestartService => {
+                crate::service::restart()?;
+                if !wait_for_daemon() {
+                    anyhow::bail!("restarted, but styrd isn't answering (see its log)");
+                }
+                format!("restarted styrd on {}", styr_core::VERSION)
+            }
+            Action::InstallShims => {
+                install_shims(&routed_agents())?;
+                "wrote the launchers in ~/.styrman/bin".into()
+            }
+            Action::AddPathLine(rc) => {
+                add_path_line(rc)?;
+                format!(
+                    "added ~/.styrman/bin to PATH in {}; open a new terminal tab",
+                    rc.display()
+                )
+            }
+            Action::ClaudePlugin(fixes::Plugin::Disabled) => {
+                let ok = Command::new("claude")
+                    .args(["plugin", "enable", "styrman@styrman"])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !ok {
+                    anyhow::bail!("`claude plugin enable styrman@styrman` failed");
+                }
+                "enabled; start a new Claude session to load it".into()
+            }
+            Action::ClaudePlugin(_) => {
+                if !install_claude_plugin()? {
+                    anyhow::bail!("couldn't install; see `claude plugin list`");
+                }
+                "installed; start a new Claude session to load it".into()
+            }
+            Action::CodexHooks => {
+                crate::codex_hooks::install()?;
+                "hooks added; the next time Codex starts, choose \"Trust all and continue\"".into()
+            }
+            Action::CodexPeers => {
+                crate::codex_hooks::allow_peers()?;
+                "allowed; new Codex sessions can use `styr ask` and `styr show`".into()
+            }
+            Action::AgyPlugin => {
+                if !install_agy_plugin()? {
+                    anyhow::bail!("couldn't install; see `agy plugin list`");
+                }
+                "installed; start a new agy session to load it".into()
+            }
+            Action::Cmux => {
+                crate::cmux_access::enable()?;
+                "password mode on (cmux.json backed up next to it); Styrman can open tabs".into()
+            }
+            Action::Pair => {
+                crate::pair(None, false)?;
+                "pairing code shown".into()
+            }
+            Action::LiveCheck(agent) => {
+                if !live_agent(*agent, false)? {
+                    anyhow::bail!("the check didn't pass (see above)");
+                }
+                format!("{} checked", fixes::cli_name(*agent))
+            }
+        })
+    })();
+    match r {
+        Ok(done) => {
+            line(Mark::Ok, what, done);
+            true
+        }
+        Err(e) => {
+            line(Mark::Fail, what, format!("{e:#}"));
+            false
+        }
+    }
 }
 
 pub(crate) fn uuid_v4() -> Result<String> {

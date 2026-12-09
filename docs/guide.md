@@ -21,11 +21,22 @@ From source (needs a Rust toolchain; Xcode with XcodeGen for the iPhone app, and
 git clone https://github.com/christoffermattssonlangseth/styrman && cd styrman
 packaging/install-local.sh   # build, install into ~/.cargo/bin, sign, restart styrd
 
-styr setup          # guided and safe to re-run: background service, Claude/agy/Codex hooks, routing, pairing
-styr doctor         # checks every part; `styr doctor --live` also runs an end-to-end check with Claude Code
+styr setup          # one step, safe to re-run: service, Claude/agy/Codex hooks, routing, then the pairing QR
+styr doctor         # checks every part and says what it can fix
+styr doctor --fix   # repairs it, one line per fix
 ```
 
-`styr setup` installs the Claude Code plugin from a copy built into `styr`, so you don't need to keep the checkout around. It asks before touching your shell config.
+`styr setup` is the whole install: it starts the background service, installs hooks for the agents it finds (Claude Code, agy, Codex), routes them through Styrman, checks Tailscale, and then shows the pairing QR right away if no phone is paired yet. Scan it, and it ends with what to try next (start an agent, approve something from the phone). It installs the Claude Code plugin from a copy built into `styr`, so you don't need to keep the checkout around. It asks before touching your shell config and backs that file up first. `styr setup --yes` answers yes to everything, for scripts. `styr pair` still shows a fresh QR code on its own (a second phone, or after the five minutes ran out).
+
+### `styr doctor` and `--fix`
+
+`styr doctor` checks every part and ends with what's wrong and who can fix it, for example "3 things can be fixed: run `styr doctor --fix`". `styr doctor --fix` then works through the list, one line per fix:
+
+- **Done without asking** (only Styrman's own things): installing or starting the background service (launchd on the Mac, systemd on Linux), restarting an older styrd so it matches `styr`, writing the launchers in `~/.styrman/bin`.
+- **Asked first, y/N** (your own files, or a call to an agent): the Claude plugin (Claude records it in `~/.claude/settings.json`), Codex's hooks (`~/.codex/hooks.json`) and sandbox rules (`~/.codex/rules/default.rules`), the agy plugin, cmux's socket access, the PATH line in your shell config, showing a pairing QR when no phone is paired, and a live check of an agent version that isn't verified yet (`styr doctor --live --agent <agent>`). Before it changes a file it copies it next to itself as `<file>.<timestamp>.styrman-bak` and prints that path.
+- **Left to you**, with what to do: choosing **Trust all and continue** in Codex (Styrman never trusts hooks for you), signing in to Tailscale (`tailscale up`) or turning on MagicDNS, installing Claude Code, an older `styr` first on PATH than the running styrd (`which -a styr`), menus Styrman couldn't read (`styr agents`), and keeping styrd running after logout on Linux (`loginctl enable-linger`).
+
+Without a terminal to answer in, `--fix` skips the questions; `styr doctor --fix --yes` answers yes to them.
 
 The iPhone and Mac apps: `cd ios && xcodegen && open Styrman.xcodeproj`, then Run on your iPhone, or choose scheme **Styrman** and destination **My Mac (Mac Catalyst)** to run the Mac app (session list on the left, open session on the right; Return sends, Shift-Return starts a new line, `⌘N` new session, `⌘,` settings). To build under your own Apple developer account, put your team and bundle id in `ios/Signing.local.xcconfig` (see `ios/Signing.xcconfig`). Releasing to TestFlight: [`docs/testflight.md`](testflight.md).
 

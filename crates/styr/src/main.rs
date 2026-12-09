@@ -5,6 +5,7 @@ mod audit;
 mod cmux_access;
 mod codex_hooks;
 mod deck;
+mod fixes;
 pub(crate) mod hook;
 pub(crate) mod launch;
 mod menu_probe;
@@ -55,17 +56,25 @@ enum Cmd {
         agent: Option<String>,
     },
 
-    /// Guided install: background service, Claude plugin, shell alias, pairing.
+    /// One-step install: background service, agent hooks, routing, then the pairing QR.
     Setup {
         /// Answer yes to every question.
         #[arg(short, long)]
         yes: bool,
     },
-    /// Check every part of the setup; `--live` runs an end-to-end check with Claude Code
-    /// (and agy and Codex when installed); `--agent codex` checks only that agent.
+    /// Check every part of the setup; `--fix` repairs what it can (asking before it
+    /// changes an agent's config or your shell config); `--live` runs an end-to-end
+    /// check with Claude Code (and agy and Codex when installed); `--agent codex`
+    /// checks only that agent.
     Doctor {
         #[arg(long)]
         live: bool,
+        /// Repair what can be repaired, one line per fix.
+        #[arg(long)]
+        fix: bool,
+        /// With --fix: answer yes to every question.
+        #[arg(short, long, requires = "fix")]
+        yes: bool,
         /// With --live: check only this agent (claude, codex, agy).
         #[arg(long, requires = "live")]
         agent: Option<styr_core::ids::AgentKind>,
@@ -966,13 +975,14 @@ fn main() -> Result<()> {
             live: true,
             agent: Some(agent),
             auto,
+            ..
         } => {
             if !setup::live_agent(agent, auto)? {
                 std::process::exit(1);
             }
         }
-        Cmd::Doctor { live, .. } => {
-            if !setup::doctor(live)? {
+        Cmd::Doctor { live, fix, yes, .. } => {
+            if !setup::doctor(setup::DoctorOpts { live, fix, yes })? {
                 std::process::exit(1);
             }
         }

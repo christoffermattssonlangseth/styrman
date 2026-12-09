@@ -79,8 +79,8 @@ You need an Apple Silicon Mac, and Tailscale on the Mac and the phone.
 brew tap christoffermattssonlangseth/styrman
 brew trust christoffermattssonlangseth/styrman
 brew install styrman
-styr setup      # guided, asks before changing anything, safe to re-run
-styr pair       # scan the QR code with your phone, or click the link for the Mac app
+styr setup      # one step: hooks, service, routing, then scan the QR code with your phone
+styr doctor     # checks everything; `styr doctor --fix` repairs what it finds
 ```
 
 Then type `/styr` in a session and pick up your phone.
