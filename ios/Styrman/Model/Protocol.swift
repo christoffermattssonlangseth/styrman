@@ -99,6 +99,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var outOfBudget: BudgetOut? = nil
     /// The project's checks after its latest turn that changed the repository.
     var checks: ChecksBrief? = nil
+    var ownBranch: String? = nil
+    var ownBranchRepo: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -111,6 +113,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case spokeMs = "spoke_ms"
         case outOfBudget = "out_of_budget"
         case checks
+        case ownBranch = "own_branch"
+        case ownBranchRepo = "own_branch_repo"
     }
 
     init(from decoder: Decoder) throws {
@@ -141,6 +145,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         spokeMs = (try? c.decodeIfPresent(Int64.self, forKey: .spokeMs)) ?? nil
         outOfBudget = (try? c.decodeIfPresent(BudgetOut.self, forKey: .outOfBudget)) ?? nil
         checks = (try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)) ?? nil
+        ownBranch = try c.decodeIfPresent(String.self, forKey: .ownBranch)
+        ownBranchRepo = try c.decodeIfPresent(String.self, forKey: .ownBranchRepo)
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).
@@ -151,7 +157,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
 
     /// Repository / folder name for the list.
     var repoName: String {
-        guard let cwd, !cwd.isEmpty else { return title ?? "Session" }
+        guard let cwd = ownBranchRepo ?? cwd, !cwd.isEmpty else { return title ?? "Session" }
         return URL(fileURLWithPath: cwd).lastPathComponent
     }
 
@@ -484,6 +490,31 @@ struct Lossy<T: Decodable>: Decodable {
     private struct Skip: Decodable {}
 }
 
+enum SessionBranchAction: String, Encodable, Sendable {
+    case show, recheck, apply, discard
+}
+
+struct SessionBranch: Decodable, Equatable, Sendable, Identifiable {
+    let session: String
+    let agent: AgentKind
+    let repo: String
+    let branch: String
+    let base: String
+    let commits: Int
+    let ready: Bool
+    let checked: Bool?
+    let checks: JobRun.Checks?
+    let review: JobRun.Review?
+
+    var id: String { session }
+    var repoName: String { URL(fileURLWithPath: repo).lastPathComponent }
+}
+
+struct SessionBranchResult: Decodable, Sendable {
+    let branch: SessionBranch
+    let message: String
+}
+
 // MARK: - Server → phone
 
 enum ServerMsg: Decodable, Sendable {
@@ -531,6 +562,8 @@ enum ServerMsg: Decodable, Sendable {
     case jobRunReviewed(run: JobRun, message: String)
     case jobRunRechecked(run: JobRun, message: String)
     case jobRunDiff(JobRunDiff)
+    case sessionBranches([SessionBranch])
+    case sessionBranchReviewed(SessionBranchResult)
     case sailBoard(SailBoard)
     /// Your always-allow rules on this machine, and whether they're on.
     case allowRules([AllowRule], enabled: Bool)
@@ -561,7 +594,7 @@ enum ServerMsg: Decodable, Sendable {
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs, brief, notes
-        case workspace, entries, place, run
+        case workspace, entries, place, run, branches, result
         case enabled, request, suggestion
         case sinceMs = "since_ms", items
         case data, full, rows
@@ -642,6 +675,10 @@ enum ServerMsg: Decodable, Sendable {
         case "job_run_rechecked":
             self = .jobRunRechecked(run: try c.decode(JobRun.self, forKey: .run),
                                     message: try c.decode(String.self, forKey: .message))
+        case "session_branches":
+            self = .sessionBranches(try c.decode([SessionBranch].self, forKey: .branches))
+        case "session_branch_reviewed":
+            self = .sessionBranchReviewed(try c.decode(SessionBranchResult.self, forKey: .result))
         case "job_run_diff": self = .jobRunDiff(try JobRunDiff(from: decoder))
         case "notes": self = .notes(try c.decode(Lossy<Note>.self, forKey: .notes).values)
         case "sail_board":
@@ -695,7 +732,9 @@ enum ClientMsg: Encodable, Sendable {
     case listFolders(path: String?)
     /// `compare`: also start that agent with the same first message, both in one goal
     /// brief. `goal`: the first message becomes the new session's goal brief.
-    case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false)
+    case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false)
+    case getSessionBranches
+    case reviewSessionBranch(session: String, action: SessionBranchAction)
     case createFolder(parent: String, name: String)
     case registerActivityToken(kind: String, token: String?)
     case setMode(session: String, mode: String)
@@ -788,7 +827,7 @@ enum ClientMsg: Encodable, Sendable {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
-        case repo, key, pinned, job, run, sha256
+        case repo, key, pinned, job, run, sha256, worktree, action
         case miles, coins
     }
 
@@ -894,13 +933,20 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("list_folders", forKey: .type); try c.encodeIfPresent(path, forKey: .path)
         case .createFolder(let parent, let name):
             try c.encode("create_folder", forKey: .type); try c.encode(parent, forKey: .parent); try c.encode(name, forKey: .name)
-        case .startSession(let agent, let cwd, let prompt, let compare, let goal):
+        case .getSessionBranches:
+            try c.encode("get_session_branches", forKey: .type)
+        case .reviewSessionBranch(let session, let action):
+            try c.encode("review_session_branch", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(action, forKey: .action)
+        case .startSession(let agent, let cwd, let prompt, let compare, let goal, let worktree):
             try c.encode("start_session", forKey: .type)
             try c.encode(agent.rawValue, forKey: .agent)
             try c.encode(cwd, forKey: .cwd)
             try c.encodeIfPresent(prompt, forKey: .prompt)
             try c.encodeIfPresent(compare?.rawValue, forKey: .compare)
             if goal { try c.encode(true, forKey: .goal) }
+            if worktree { try c.encode(true, forKey: .worktree) }
         case .registerActivityToken(let kind, let token):
             try c.encode("register_activity_token", forKey: .type); try c.encode(kind, forKey: .kind)
             try c.encodeIfPresent(token, forKey: .token)

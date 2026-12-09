@@ -11,6 +11,7 @@ struct NewSessionView: View {
     @State private var firstMessage = ""
     @State private var compare: AgentKind?
     @State private var makeGoal = false
+    @State private var worktree = false
     @State private var browsing: String?
     @State private var newFolderName = ""
     @State private var askNewFolder = false
@@ -88,6 +89,10 @@ struct NewSessionView: View {
                 }
 
                 Section("Folder") {
+                    if connection.sessionBranchesSupported {
+                        Toggle("Work in its own branch", isOn: $worktree)
+                    }
+
                     if let folder, let listing {
                         Label(listing.display(folder), systemImage: "folder.fill")
                             .foregroundStyle(agent.map { Theme.color(for: $0) } ?? Theme.textPrimary)
@@ -177,7 +182,7 @@ struct NewSessionView: View {
                     }
                 } footer: {
                     if let other = effectiveCompare {
-                        Text("Both \(agent?.displayName ?? "agents") and \(other.displayName) get the same message in this folder. The Goal brief (⋯ → Goal brief) shows their answers side by side.")
+                        Text("Both \(agent?.displayName ?? "agents") and \(other.displayName) get the same message \(worktree ? "in separate worktrees" : "in this folder"). The Goal brief (⋯ → Goal brief) shows their answers side by side.")
                     } else if effectiveGoal {
                         Text("Saves this message as the Goal brief (⋯ → Goal brief) and opens a new terminal on \(machines.several ? connection.host : "your Mac") running \(agent?.displayName ?? "the agent") in this folder.")
                     } else {
@@ -202,7 +207,8 @@ struct NewSessionView: View {
                                cwd: folder,
                                prompt: firstMessage,
                                compare: effectiveCompare,
-                               goal: effectiveGoal
+                               goal: effectiveGoal,
+                               worktree: worktree
                            ) {
                             dismiss()
                         }
@@ -259,6 +265,7 @@ struct NewSessionView: View {
         agent = picked.folders?.agents.first
         compare = nil
         makeGoal = false
+        worktree = false
         browsing = nil
         showFiles = false
         selectNext = false

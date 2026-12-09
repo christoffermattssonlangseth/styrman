@@ -659,7 +659,14 @@ struct SessionDetailView: View {
                 HStack(spacing: Theme.Spacing.sm) {
                     AgentSquareAvatar(agent: summary.agent, size: 28, radius: 8)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(summary.name ?? summary.repoName)
+                        HStack(spacing: 5) {
+                            Text(summary.name ?? summary.repoName)
+                            if summary.ownBranch != nil {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .accessibilityLabel("Own branch")
+                            }
+                        }
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)

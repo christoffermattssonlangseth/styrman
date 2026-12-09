@@ -775,3 +775,39 @@ struct UsagePaceTests {
         #expect(UsageText.percent(0.925) == "93%")
     }
 }
+
+@Suite struct SessionBranchProtocolTests {
+    @Test func startAndReviewEncode() throws {
+        let start = ClientMsg.startSession(agent: .claude, cwd: "/work/harbor", prompt: "Update docs", worktree: true)
+        let startObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(start)) as! [String: Any]
+        #expect(startObject["worktree"] as? Bool == true)
+        let apply = ClientMsg.reviewSessionBranch(session: "S", action: .apply)
+        let applyObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(apply)) as! [String: Any]
+        #expect(applyObject["type"] as? String == "review_session_branch")
+        #expect(applyObject["session"] as? String == "S")
+        #expect(applyObject["action"] as? String == "apply")
+    }
+
+    @Test func summaryAndBranchReviewDecode() throws {
+        let summary = """
+        {"id":"S","agent":"claude","native_id":"n","shared":true,"status":"done",
+         "created_ms":1,"updated_ms":2,"last_seq":3,"cwd":"/work/harbor/.git/styrman-worktrees/S",
+         "own_branch":"styrman/claude-test","own_branch_repo":"/work/harbor"}
+        """
+        let session = try decode(SessionSummary.self, summary)
+        #expect(session.ownBranch == "styrman/claude-test")
+        #expect(session.repoName == "harbor")
+        let branch = """
+        {"session":"S","agent":"claude","repo":"/work/harbor","branch":"styrman/claude-test",
+         "base":"main","commits":2,"ready":true,"checked":true,"checks":{"state":"passed","summary":"2 tests pass"}}
+        """
+        let snapshot = try decode(ServerMsg.self, #"{"type":"session_branches","branches":[\#(branch)]}"#)
+        guard case .sessionBranches(let branches) = snapshot else { Issue.record("Expected session branches"); return }
+        #expect(branches.first?.ready == true)
+        #expect(branches.first?.checks?.summary == "2 tests pass")
+        let reply = try decode(ServerMsg.self, #"{"type":"session_branch_reviewed","result":{"branch":\#(branch),"message":"Checked"}}"#)
+        guard case .sessionBranchReviewed(let result) = reply else { Issue.record("Expected review result"); return }
+        #expect(result.branch.base == "main")
+        #expect(result.message == "Checked")
+    }
+}

@@ -49,6 +49,14 @@ final class Machines {
             ?? (all.count == 1 ? all.first : nil)
     }
 
+    var branchInbox: [(key: String, branch: SessionBranch, connection: DaemonConnection)] {
+        all.filter { $0.state == .connected }.flatMap { connection in
+            connection.sessionBranches.filter(\.ready).map { branch in
+                ("\(ObjectIdentifier(connection))-\(branch.session)", branch, connection)
+            }
+        }
+    }
+
     var jobInbox: [(key: String, run: JobRun, connection: DaemonConnection)] {
         all.filter { $0.state == .connected }
             .flatMap { connection in

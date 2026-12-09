@@ -484,7 +484,7 @@ struct SessionListView: View {
         InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
                             cleared: InboxCleared.load()).count
             + machines.digestItems.count
-            + machines.jobInbox.count + machines.jobFileInbox.count
+            + machines.branchInbox.count + machines.jobInbox.count + machines.jobFileInbox.count
             + machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }.count
     }
 
@@ -1776,10 +1776,18 @@ struct SessionCard: View {
     }
 
     private var title: some View {
-        Text(heading)
-            .font(.headline.weight(.semibold))
-            .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
-            .lineLimit(1)
+        HStack(spacing: 5) {
+            Text(heading)
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
+                .lineLimit(1)
+            if session.ownBranch != nil {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .accessibilityLabel("Own branch")
+            }
+        }
     }
 
     private func machineTag(_ machine: String) -> some View {

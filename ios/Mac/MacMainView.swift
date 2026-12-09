@@ -23,7 +23,7 @@ struct MacMainView: View {
     private var waitingCount: Int {
         machines.sessions.filter { $0.status == .needsApproval || $0.status == .waiting }.count
             + machines.digestItems.count
-            + machines.jobInbox.count
+            + machines.branchInbox.count + machines.jobInbox.count
     }
 
     private var windowTitle: String {
@@ -263,6 +263,12 @@ struct MacMainView: View {
                         .font(isHelper ? .callout : .body.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if s.ownBranch != nil {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Own branch")
+                    }
                     Spacer(minLength: 4)
                     TimelineView(.periodic(from: s.updated, by: 60)) { ctx in
                         Text(MacHelpers.relativeAge(s.updated, now: ctx.date))

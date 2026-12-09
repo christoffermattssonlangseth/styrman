@@ -470,3 +470,66 @@ private extension View {
         #endif
     }
 }
+
+
+struct SessionBranchBar: View {
+    @Environment(DaemonConnection.self) private var connection
+    let sessionId: String
+    @State private var confirmDiscard = false
+
+    private var result: SessionBranchResult? { connection.branchResults[sessionId] }
+    private var branch: SessionBranch? {
+        if result?.branch.review != nil { return result?.branch }
+        return connection.sessionBranches.first { $0.session == sessionId }
+    }
+
+    var body: some View {
+        if let branch {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Own branch \(branch.branch)", systemImage: "arrow.triangle.branch")
+                    .font(.subheadline.weight(.semibold))
+                    .textSelection(.enabled)
+                if let result {
+                    Text(result.message).font(.footnote).foregroundStyle(.secondary)
+                } else if let checks = branch.checks {
+                    Text(checks.summary).font(.footnote).foregroundStyle(.secondary)
+                } else if branch.checked == true {
+                    Text("No checks to run").font(.footnote).foregroundStyle(.secondary)
+                }
+                if let error = connection.branchErrors[sessionId] {
+                    Text(error).font(.footnote).foregroundStyle(Theme.error)
+                }
+                if branch.review == nil, connection.canManageJobs(in: branch.repo) {
+                    if connection.pendingBranchActions.contains(sessionId) {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        HStack {
+                            Button("Apply to \(branch.base)") {
+                                connection.reviewSessionBranch(branch, action: branch.checked == true ? .apply : .recheck)
+                            }
+                            Button("Check branch") {
+                                connection.reviewSessionBranch(branch, action: .recheck)
+                            }
+                            Button("Discard", role: .destructive) { confirmDiscard = true }
+                        }
+                        .buttonStyle(.bordered)
+                        if branch.checked != true {
+                            Text("Applying first ends the session and checks its branch.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Theme.surface)
+            .confirmationDialog("Discard \(branch.branch)?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("Discard branch", role: .destructive) {
+                    connection.reviewSessionBranch(branch, action: .discard)
+                }
+            } message: {
+                Text("This ends the agent and removes the worktree and branch.")
+            }
+        }
+    }
+}

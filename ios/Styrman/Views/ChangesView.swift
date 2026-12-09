@@ -26,7 +26,9 @@ struct ChangesSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let c = connection.changes[sessionId] {
+                if connection.branchResults[sessionId]?.branch.review != nil {
+                    ContentUnavailableView("Branch reviewed", systemImage: "checkmark.circle")
+                } else if let c = connection.changes[sessionId] {
                     if c.files.isEmpty && checkpoints.isEmpty && connection.lastRevertUndo[sessionId]?.undoSeq == nil {
                         ContentUnavailableView("No changes", systemImage: "checkmark.circle",
                                                description: Text(connection.commitResult[sessionId] ?? "Nothing uncommitted in this folder."))
@@ -147,6 +149,9 @@ struct ChangesSheet: View {
                         .accessibilityLabel("Refresh")
                 }
             }
+            .safeAreaInset(edge: .top) {
+                SessionBranchBar(sessionId: sessionId)
+            }
             .safeAreaInset(edge: .bottom) { bottomBar }
             .sheet(isPresented: $showCommit) {
                 CommitSheet(branch: connection.changes[sessionId]?.branch, agent: agent) { message, push in
@@ -165,6 +170,7 @@ struct ChangesSheet: View {
             }
             connection.getChanges(sessionId)
             connection.getCheckpoints(sessionId)
+            if connection.session(sessionId)?.ownBranch != nil { connection.getSessionBranches() }
         }
         .onChange(of: review) { _, r in
             if loaded { r.save(session: sessionId) }

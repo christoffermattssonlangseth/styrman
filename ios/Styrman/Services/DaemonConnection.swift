@@ -146,6 +146,12 @@ final class DaemonConnection {
     private(set) var rules: [Rule] = []
     private(set) var rulesLoaded = false
     private(set) var jobs: JobsSnapshot?
+    private(set) var sessionBranches: [SessionBranch] = []
+    private(set) var sessionBranchesSupported = false
+    private var sessionBranchesUnavailable = false
+    private(set) var branchResults: [String: SessionBranchResult] = [:]
+    private(set) var pendingBranchActions: Set<String> = []
+    private(set) var branchErrors: [String: String] = [:]
     private(set) var jobsSupported = true
     private(set) var jobRunDiff: JobRunDiff?
     private(set) var jobReviews: [String: (run: JobRun, message: String)] = [:]
@@ -580,6 +586,13 @@ final class DaemonConnection {
             send(.getNotes)
             jobsSupported = true
             getJobs()
+            sessionBranchesUnavailable = false
+            sessionBranchesSupported = false
+            pendingBranchActions.removeAll()
+            branchResults.removeAll()
+            branchErrors.removeAll()
+            sessionBranches.removeAll()
+            getSessionBranches()
             sailBoardSupported = true
             briefsSupported = true
             send(.getBriefs)
@@ -626,6 +639,11 @@ final class DaemonConnection {
                 for id in watched.union(preloaded).union(recent) where ids.contains(id) { subscribe(id) }
             }
         case .sessionUpdated(let s):
+            let before = sessions.first { $0.id == s.id }
+            if sessionBranchesSupported,
+               s.ownBranch != before?.ownBranch || (s.ownBranch != nil && s.status != before?.status) {
+                getSessionBranches()
+            }
             var next = sessions
             next.removeAll { $0.id == s.id }
             next.append(s)
@@ -633,6 +651,7 @@ final class DaemonConnection {
             if next != sessions { sessions = next }
             if wantsSubscription(s.id), timelines[s.id]?.isLive != true { subscribe(s.id) }
         case .sessionRemoved(let id):
+            if sessions.first(where: { $0.id == id })?.ownBranch != nil { getSessionBranches() }
             sessions.removeAll { $0.id == id }
             watched.remove(id)
             preloaded.remove(id)
@@ -700,6 +719,20 @@ final class DaemonConnection {
         case .rules(let list):
             rules = list
             rulesLoaded = true
+        case .sessionBranches(let branches):
+            sessionBranches = branches.filter { branchResults[$0.session]?.branch.review == nil }
+            sessionBranchesSupported = true
+        case .sessionBranchReviewed(let result):
+            let session = result.branch.session
+            pendingBranchActions.remove(session)
+            branchResults[session] = result
+            sessionBranches.removeAll { $0.session == session }
+            if result.branch.review == nil {
+                sessionBranches.append(result.branch)
+                if self.session(session) != nil { getChanges(session) }
+            } else {
+                changes.removeValue(forKey: session)
+            }
         case .jobs(let snapshot):
             jobs = snapshot
             jobsSupported = true
@@ -780,6 +813,18 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            if message.contains("unknown variant `get_session_branches`") {
+                sessionBranchesUnavailable = true
+                sessionBranchesSupported = false
+                break
+            }
+            if let id, id.hasPrefix("branch-") {
+                let session = String(id.dropFirst("branch-".count))
+                pendingBranchActions.remove(session)
+                branchErrors[session] = message
+                if TeamAPIError.isReauthMessage(message) { needsReauth = true }
+                break
+            }
             if openingShell {
                 // The answer to `openShell` (refused, or the folder is gone).
                 openingShell = false
@@ -910,6 +955,21 @@ final class DaemonConnection {
                                       "discard_job_run", "get_job_run_diff"]
     /// Newer than the first jobs messages: a Mac without them still has jobs.
     private static let newerJobMessages = ["accept_jobs_file", "recheck_job_run"]
+
+    func getSessionBranches() {
+        guard state == .connected, !sessionBranchesUnavailable else { return }
+        send(.getSessionBranches)
+    }
+
+    func reviewSessionBranch(_ branch: SessionBranch, action: SessionBranchAction) {
+        guard state == .connected, canManageJobs(in: branch.repo),
+              pendingBranchActions.insert(branch.session).inserted else { return }
+        branchErrors.removeValue(forKey: branch.session)
+        send(.reviewSessionBranch(session: branch.session, action: action)) { [weak self] in
+            self?.pendingBranchActions.remove(branch.session)
+            self?.branchErrors[branch.session] = "The branch request didn't reach the Mac. Try again."
+        }
+    }
 
     func getJobs() {
         #if DEBUG
@@ -1520,13 +1580,13 @@ final class DaemonConnection {
     /// one goal brief. `goal`: make the first message the new session's goal brief.
     /// Both need a first message (a daemon from before them starts just the one).
     func startSession(agent: AgentKind, cwd: String, prompt: String?,
-                      compare: AgentKind? = nil, goal: Bool = false) -> Bool {
-        guard state == .connected else { return false }
+                      compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false) -> Bool {
+        guard state == .connected, !worktree || sessionBranchesSupported else { return false }
         let p = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
         startPrompt = (p?.isEmpty ?? true) ? nil : p
         send(.startSession(agent: agent, cwd: cwd, prompt: startPrompt,
                            compare: startPrompt == nil ? nil : compare,
-                           goal: startPrompt != nil && goal))
+                           goal: startPrompt != nil && goal, worktree: worktree))
         return true
     }
 

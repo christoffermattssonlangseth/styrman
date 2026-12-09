@@ -25,6 +25,13 @@ struct MacInboxView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                ForEach(machines.branchInbox, id: \.key) { entry in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(entry.branch.agent.displayName) in \(entry.branch.repoName): its branch is ready")
+                            .font(.headline)
+                        SessionBranchBar(sessionId: entry.branch.session).environment(entry.connection)
+                    }
+                }
                 ForEach(machines.jobInbox, id: \.key) { entry in
                     Button {
                         selectedJobConnection = entry.connection
@@ -36,7 +43,7 @@ struct MacInboxView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if waiting.isEmpty && machines.jobInbox.isEmpty {
+                if waiting.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty {
                     ContentUnavailableView(
                         "All Caught Up",
                         systemImage: "checkmark.circle",
@@ -242,6 +249,7 @@ struct MacNewSessionSheet: View {
     @State private var agent: AgentKind?
     @State private var folder: String?
     @State private var prompt = ""
+    @State private var worktree = false
 
     private var conn: DaemonConnection { selectedMachine ?? machines.current }
 
@@ -273,6 +281,9 @@ struct MacNewSessionSheet: View {
                     }
                 }
 
+                if conn.sessionBranchesSupported {
+                    Toggle("Work in its own branch", isOn: $worktree)
+                }
                 TextField("First message (optional)", text: $prompt, axis: .vertical)
                     .lineLimit(2...4)
             }
@@ -284,7 +295,7 @@ struct MacNewSessionSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Start") {
                     if let agent, let folder,
-                       conn.startSession(agent: agent, cwd: folder, prompt: prompt, compare: nil, goal: false) {
+                       conn.startSession(agent: agent, cwd: folder, prompt: prompt, worktree: worktree) {
                         dismiss()
                     }
                 }
@@ -386,6 +397,7 @@ struct MacChangesSheet: View {
             }
             .padding()
             Divider()
+            SessionBranchBar(sessionId: sessionId)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let files = change?.files, !files.isEmpty {
@@ -418,7 +430,10 @@ struct MacChangesSheet: View {
             }
         }
         .frame(minWidth: 580, idealWidth: 680, minHeight: 440, idealHeight: 540)
-        .onAppear { connection.getChanges(sessionId) }
+        .onAppear {
+            connection.getChanges(sessionId)
+            if connection.session(sessionId)?.ownBranch != nil { connection.getSessionBranches() }
+        }
     }
 }
 

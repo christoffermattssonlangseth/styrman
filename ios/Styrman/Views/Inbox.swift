@@ -131,6 +131,8 @@ struct InboxView: View {
     @State private var claimFilter: InboxClaimFilter = .all
     @State private var activeClaimTarget: ClaimTarget?
     @State private var selectedJob: JobRun?
+    @State private var selectedBranch: SessionBranch?
+    @State private var selectedBranchConnection: DaemonConnection?
     @State private var selectedJobConnection: DaemonConnection?
 
     private var anyTeamMode: Bool {
@@ -226,7 +228,7 @@ struct InboxView: View {
 
     var body: some View {
         Group {
-            if !anyTeamMode && items.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty {
                 emptyState
             } else {
@@ -248,7 +250,7 @@ struct InboxView: View {
                             NoteProposalCard(connection: entry.connection, note: entry.note,
                                              machine: machines.several ? entry.connection.host : nil)
                         }
-                        if items.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        if items.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"
@@ -264,6 +266,19 @@ struct InboxView: View {
                                            machine: machines.several ? entry.connection.host : nil)
                                 .padding(Theme.Spacing.lg)
                                 .styrmanCard(accentBar: Theme.attention)
+                        }
+                        ForEach(machines.branchInbox, id: \.key) { entry in
+                            Button {
+                                selectedBranchConnection = entry.connection
+                                selectedBranch = entry.branch
+                            } label: {
+                                Label("\(entry.branch.agent.displayName) in \(entry.branch.repoName): its branch is ready",
+                                      systemImage: "arrow.triangle.branch")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(Theme.Spacing.lg)
+                                    .styrmanCard(accentBar: Theme.attention)
+                            }
+                            .buttonStyle(.plain)
                         }
                         ForEach(machines.jobInbox, id: \.key) { entry in
                             Button {
@@ -403,6 +418,31 @@ struct InboxView: View {
         }
         .background(Theme.canvas)
         .navigationTitle("Inbox")
+        .sheet(item: $selectedBranch) { branch in
+            if let connection = selectedBranchConnection {
+                NavigationStack {
+                    VStack(alignment: .leading) {
+                        SessionBranchBar(sessionId: branch.session)
+                        if connection.session(branch.session) != nil {
+                            Button("Open session") {
+                                selectedBranch = nil
+                                if let openJobSession { openJobSession(branch.session, connection) }
+                                else { open(branch.session) }
+                            }
+                            .padding(.horizontal)
+                        }
+                        Spacer()
+                    }
+                    .navigationTitle("Own branch")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { selectedBranch = nil }
+                        }
+                    }
+                }
+                .environment(connection)
+            }
+        }
         .sheet(item: $selectedJob) { run in
             if let connection = selectedJobConnection {
                 JobRunSheet(connection: connection, runId: run.id, initialRun: run) { id, connection in
@@ -412,6 +452,7 @@ struct InboxView: View {
             }
         }
         .onAppear {
+            for connection in machines.all { connection.getSessionBranches() }
             if !machines.isDemo { cleared = InboxCleared.load() }
             claimFilter = initialClaimFilter
         }
