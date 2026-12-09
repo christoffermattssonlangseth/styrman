@@ -80,7 +80,7 @@ fun UsageScreen(connection: DaemonConnection, onClose: () -> Unit) {
             } else if (connected) {
                 item {
                     when {
-                        !connection.usageSupported -> Notice("Update Styrman on your Mac to view usage.")
+                        !connection.usageSupported -> Notice("Usage isn't available from this machine: it comes from Karv, a Mac app, so a Linux server has none. On a Mac, update Styrman to see it.")
                         providers == null -> Notice("Loading usage…")
                         else -> Notice("No usage available. Open Karv on your Mac and sync it.")
                     }

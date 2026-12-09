@@ -37,7 +37,7 @@ pub fn status(diag: Option<&Response>) {
     }
     let (ts, lan) = reachable(diag);
     if ts.is_empty() {
-        println!("Over Tailscale none: the phone can't reach this Mac over Tailscale");
+        println!("Over Tailscale none: the phone can't reach this machine over Tailscale");
         println!("               (`styr net restart` restarts Tailscale)");
     } else {
         println!("Over Tailscale {}", ts.join("\n               "));
@@ -60,7 +60,7 @@ pub fn restart(diag: impl Fn() -> Option<Response>) -> Result<()> {
     while Instant::now() < until {
         let (ts, _) = reachable(diag().as_ref());
         if !ts.is_empty() {
-            println!("Back: the phone can reach this Mac at {}", ts[0]);
+            println!("Back: the phone can reach this machine at {}", ts[0]);
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(2));

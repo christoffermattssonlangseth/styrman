@@ -1210,7 +1210,7 @@ impl Daemon {
                         format!("{name} {} installed — checking it now.", a.version)
                     }
                     _ => format!(
-                        "{name} {} hasn't been checked with Styrman yet. Run `styr doctor --live --agent {}` on the Mac.",
+                        "{name} {} hasn't been checked with Styrman yet. Run `styr doctor --live --agent {}` on the machine.",
                         a.version,
                         a.agent.as_str()
                     ),
@@ -1479,7 +1479,7 @@ impl Daemon {
                 .launch_of(session)
                 .filter(|_| self.terminals.is_live(session))
                 .context(
-                    "This session isn't running in `styr` on the Mac, so it can't be ended from here. Quit it in its terminal.",
+                    "This session isn't running in `styr` on the machine, so it can't be ended from here. Quit it in its terminal.",
                 )?;
             self.terminals.end(&launch);
             tracing::info!(%session, "ending the session from the phone");

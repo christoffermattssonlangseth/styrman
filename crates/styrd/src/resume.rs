@@ -697,7 +697,7 @@ impl Daemon {
             }
         } else {
             warnings.push(
-                "No matching repository was found. Enter the path to its clone on the target Mac."
+                "No matching repository was found. Enter the path to its clone on the target machine."
                     .into(),
             );
         }

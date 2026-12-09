@@ -65,7 +65,7 @@ pub struct ApiConfig {
     /// Also serve TLS on the local network (`lan_port`), for when Tailscale is down.
     pub lan: bool,
     pub lan_port: u16,
-    /// Restart Tailscale when it claims to run but this Mac has no Tailscale address.
+    /// Restart Tailscale when it claims to run but this machine has no Tailscale address.
     pub heal_tailscale: bool,
     pub rescan: Duration,
 }
@@ -291,7 +291,9 @@ fn heal_tailscale() {
         Some(st) if st.backend == "Running" => {}
         _ => return,
     }
-    tracing::warn!("Tailscale says Running but this Mac has no Tailscale address; restarting it");
+    tracing::warn!(
+        "Tailscale says Running but this machine has no Tailscale address; restarting it"
+    );
     match tailscale::restart(&cli) {
         Ok(()) => tracing::info!("Tailscale restarted"),
         Err(e) => tracing::warn!("could not restart Tailscale: {e}"),
@@ -1509,7 +1511,9 @@ impl Connection {
                 // (`styr status`, `styr doctor`), where they can be acted on; on
                 // the phone they only crowded the session list.
                 warnings: vec![],
-                usage_supported: true,
+                // Usage comes from Karv, a Mac app (crate::usage): elsewhere there's
+                // none, so say so and the app explains rather than showing nothing.
+                usage_supported: cfg!(target_os = "macos"),
                 lan_urls,
                 lan_cert,
                 resume_supported: true,
