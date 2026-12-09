@@ -1475,6 +1475,33 @@ impl Connection {
     }
 
     /// Run `job` on a blocking thread; its messages go out when it's done.
+    /// Approve or discard a recurring job's run (answered with `JobRunReviewed`).
+    fn review_job_run(&self, run: String, approve: bool, actor: Option<&Person>) {
+        let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
+        self.spawn_job(move || {
+            vec![or_error((|| {
+                d.may_act_on_jobs(p.as_ref(), &d.job_run_repo(&run)?)?;
+                let (row, message) = if approve {
+                    d.approve_job_run(&run)?
+                } else {
+                    d.discard_job_run(&run)?
+                };
+                let mut entry = AuditEntry::new(
+                    if approve { AuditKind::Approve } else { AuditKind::Deny },
+                    format!("job {} run {}: {message}", row.run.job, row.run.id),
+                );
+                if let Some(s) = &row.run.session {
+                    entry = entry.session(s.to_string());
+                }
+                audit_as(&d, &device, p.as_ref(), entry);
+                Ok(ServerMsg::JobRunReviewed {
+                    run: Box::new(row.run),
+                    message,
+                })
+            })())]
+        });
+    }
+
     fn spawn_job(&self, job: impl FnOnce() -> Vec<ServerMsg> + Send + 'static) {
         let jobs = self.jobs.clone();
         tokio::spawn(async move {
@@ -1596,6 +1623,13 @@ impl Connection {
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
                     Ok(BusMsg::NotesChanged) => send(tx, &self.daemon.notes_message()?).await?,
+                    Ok(BusMsg::JobsChanged) => {
+                        let (d, device) = (self.daemon.clone(), self.device.as_str().to_owned());
+                        self.spawn_job(move || match d.check(&device, Need::Read, None) {
+                            Ok(person) => d.jobs_message(None, person.as_ref()).into_iter().collect(),
+                            Err(_) => vec![],
+                        });
+                    }
                     Ok(BusMsg::BriefsChanged) => send(tx, &self.daemon.briefs_message()?).await?,
                     Ok(BusMsg::Screen(session, text, cols)) => {
                         if self.subs.contains_key(&session) {
@@ -1817,6 +1851,76 @@ impl Connection {
             } => {
                 let board = self.daemon.post_sail_run(&session, actor, miles, coins);
                 self.orchestration_reply(tx, board).await
+            }
+            // Recurring jobs (docs/jobs.md): git work, so off the connection's task.
+            ClientMsg::GetJobs { repo } => {
+                let (d, p) = (self.daemon.clone(), actor.cloned());
+                self.spawn_job(move || vec![or_error(d.jobs_message(repo.as_deref(), p.as_ref()))]);
+                Ok(())
+            }
+            ClientMsg::RunJobNow { repo, job } => {
+                let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
+                self.spawn_job(move || {
+                    vec![or_error((|| {
+                        let top = crate::daemon::jobs::repo_top(std::path::Path::new(&repo))?;
+                        d.may_act_on_jobs(p.as_ref(), &top.to_string_lossy())?;
+                        let row = d.run_job_now(&top, &job, p.as_ref().map(|p| p.id.as_str()))?;
+                        audit_as(
+                            &d,
+                            &device,
+                            p.as_ref(),
+                            AuditEntry::new(
+                                AuditKind::StartSession,
+                                format!("ran job {job} in {}", row.run.repo_name),
+                            ),
+                        );
+                        d.jobs_message(None, p.as_ref())
+                    })())]
+                });
+                Ok(())
+            }
+            ClientMsg::PauseJob { repo, job, paused } => {
+                let (d, p) = (self.daemon.clone(), actor.cloned());
+                self.spawn_job(move || {
+                    vec![or_error((|| {
+                        let top = crate::daemon::jobs::repo_top(std::path::Path::new(&repo))?;
+                        d.may_act_on_jobs(p.as_ref(), &top.to_string_lossy())?;
+                        d.pause_job(&top, &job, paused)?;
+                        d.jobs_message(None, p.as_ref())
+                    })())]
+                });
+                Ok(())
+            }
+            ClientMsg::ApproveJobRun { run } => {
+                self.review_job_run(run, true, actor);
+                Ok(())
+            }
+            ClientMsg::DiscardJobRun { run } => {
+                self.review_job_run(run, false, actor);
+                Ok(())
+            }
+            ClientMsg::GetJobRunDiff { run } => {
+                let (d, p) = (self.daemon.clone(), actor.cloned());
+                self.spawn_job(move || {
+                    vec![or_error((|| {
+                        let repo = d.job_run_repo(&run)?;
+                        anyhow::ensure!(
+                            d.jobs_scope(p.as_ref())?
+                                .is_none_or(|roots| roots.iter().any(|r| std::path::Path::new(&repo).starts_with(r))),
+                            "Not allowed: that repository isn't in one of your workspaces."
+                        );
+                        let (row, stat, diff, truncated) = d.job_run_diff(&run)?;
+                        Ok(ServerMsg::JobRunDiff {
+                            run: row.run.id,
+                            branch: row.run.branch.unwrap_or_default(),
+                            base: row.run.base.unwrap_or_default(),
+                            stat,
+                            diff,
+                            truncated,
+                        })
+                    })())]
+                });
+                Ok(())
             }
             ClientMsg::GetIdeas => {
                 self.orchestration_reply(tx, self.daemon.ideas_message())
@@ -2575,6 +2679,14 @@ impl Connection {
     }
 }
 
+/// The message, or an `error` with what went wrong.
+fn or_error(r: anyhow::Result<ServerMsg>) -> ServerMsg {
+    r.unwrap_or_else(|e| ServerMsg::Error {
+        message: format!("{e:#}"),
+        id: None,
+    })
+}
+
 fn changes_msg(session: SessionId, c: crate::changes::Changes) -> ServerMsg {
     ServerMsg::Changes {
         session,
@@ -2622,7 +2734,15 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetNotifications { .. }
         | ClientMsg::RegisterActivityToken { .. }
-        | ClientMsg::ListFolders { .. } => (Need::Read, None, ""),
+        | ClientMsg::ListFolders { .. }
+        // Which repos a person sees is narrowed in the handler.
+        | ClientMsg::GetJobs { .. }
+        | ClientMsg::GetJobRunDiff { .. } => (Need::Read, None, ""),
+        // Owners and approvers (of the repo's workspace, checked in the handler).
+        ClientMsg::RunJobNow { .. }
+        | ClientMsg::PauseJob { .. }
+        | ClientMsg::ApproveJobRun { .. }
+        | ClientMsg::DiscardJobRun { .. } => (Need::Approve, None, ""),
         ClientMsg::Subscribe { session, .. }
         | ClientMsg::Unsubscribe { session }
         | ClientMsg::GetChanges { session }

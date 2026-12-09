@@ -157,6 +157,7 @@ pub fn compute(store: &Store, since_ms: i64, now_ms: i64, x: &Extras) -> Result<
         worked,
         waiting,
         broke,
+        jobs: store.job_runs_since(since_ms)?,
     })
 }
 
@@ -304,7 +305,8 @@ pub fn push_due((hh, mm): (u32, u32), handled_ms: Option<i64>, now_ms: i64) -> O
 
 /// Whether a brief is worth a push: anything but standing warnings.
 pub fn worth_pushing(b: &MorningBrief) -> bool {
-    !b.worked.is_empty()
+    !b.jobs.is_empty()
+        || !b.worked.is_empty()
         || !b.waiting.is_empty()
         || b.broke.iter().any(|x| x.kind != BrokeKind::Warning)
 }

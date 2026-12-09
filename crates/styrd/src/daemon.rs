@@ -25,6 +25,8 @@ pub enum BusMsg {
     TasksChanged,
     IdeasChanged,
     NotesChanged,
+    /// A recurring job or one of its runs changed (docs/jobs.md).
+    JobsChanged,
     BriefsChanged,
     PipelineWake,
     /// A persisted event of a shared session.
@@ -90,6 +92,8 @@ pub(crate) mod checks;
 pub(crate) mod deck;
 #[path = "night.rs"]
 pub(crate) mod night;
+#[path = "jobs.rs"]
+pub(crate) mod jobs;
 #[path = "results.rs"]
 pub(crate) mod results;
 
@@ -127,6 +131,8 @@ pub struct Daemon {
     pub(crate) budget: Mutex<crate::budget::BudgetMem>,
     /// The project's checks after turns that changed it (`daemon/checks.rs`).
     pub(crate) checks: checks::Checks,
+    /// Recurring jobs' runs and watch folders (`daemon/jobs.rs`).
+    pub(crate) jobs: jobs::Jobs,
 }
 
 struct Inner {
@@ -283,6 +289,7 @@ impl Daemon {
             agent_watch: Default::default(),
             budget: Default::default(),
             checks: Default::default(),
+            jobs: Default::default(),
         });
         daemon.checks_attach();
         for (session, launch) in relink {
@@ -3278,6 +3285,10 @@ impl Daemon {
                 .night_ipc(night)
                 .await
                 .map(|night| Response::Night { night }),
+            Request::Jobs { jobs } => self
+                .jobs_ipc(jobs)
+                .await
+                .map(|jobs| Response::Jobs { jobs }),
             Request::DeckCreate { folder, labels } => {
                 self.create_deck(&folder, labels).map(|deck| {
                     // Only "<source> · <n> to review": no title, folder or names leave the
