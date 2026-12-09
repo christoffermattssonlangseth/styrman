@@ -1204,7 +1204,7 @@ impl Daemon {
                     AgentKind::Codex => "Codex",
                     AgentKind::Pty => "agent",
                 };
-                format!("{name} {} hasn't been checked with Styrman yet. Run `styr doctor --live` on the Mac.", a.version)
+                format!("{name} {} hasn't been checked with Styrman yet. Run `styr doctor --live` on the machine.", a.version)
             })
             .chain(crate::gatekeeper::codex_warning())
             .collect()
@@ -1470,7 +1470,7 @@ impl Daemon {
                 .launch_of(session)
                 .filter(|_| self.terminals.is_live(session))
                 .context(
-                    "This session isn't running in `styr` on the Mac, so it can't be ended from here. Quit it in its terminal.",
+                    "This session isn't running in `styr` on the machine, so it can't be ended from here. Quit it in its terminal.",
                 )?;
             self.terminals.end(&launch);
             tracing::info!(%session, "ending the session from the phone");

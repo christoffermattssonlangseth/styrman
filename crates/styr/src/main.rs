@@ -44,7 +44,7 @@ enum Cmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
-    /// Continue a portable checkpoint in a fresh worktree on this Mac.
+    /// Continue a portable checkpoint in a fresh worktree on this machine.
     Resume {
         file: std::path::PathBuf,
         #[arg(long)]
@@ -66,7 +66,7 @@ enum Cmd {
     },
     /// Check that styrd is running.
     Ping,
-    /// How the phone reaches this Mac (Tailscale, local network); `restart` restarts Tailscale.
+    /// How the phone reaches this machine (Tailscale, local network); `restart` restarts Tailscale.
     Net {
         #[command(subcommand)]
         action: Option<NetAction>,
@@ -178,7 +178,7 @@ enum Cmd {
         #[arg(required = true)]
         ids: Vec<String>,
     },
-    /// Delete sessions and their history (from this Mac and every phone).
+    /// Delete sessions and their history (from this machine and every phone).
     Forget {
         /// Session ids (the ID column of `styr status --all`).
         ids: Vec<String>,
@@ -1647,6 +1647,14 @@ fn pair_for(url_override: Option<String>, json: bool, person: Option<String>) ->
     Ok(())
 }
 
+/// The line before the `styrman://pair` link: the Mac app pairs from it on the same
+/// machine; elsewhere (a server) it's for pasting into the app.
+const PAIR_LINK_LINE: &str = if cfg!(target_os = "macos") {
+    "  On this Mac: open the link below (or Cmd-click it) to pair the Styrman app here:"
+} else {
+    "  Or paste this link into the app:"
+};
+
 fn format_pair_output(host: &str, url: &str, code: &str, link: &str, art: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1659,16 +1667,13 @@ fn format_pair_output(host: &str, url: &str, code: &str, link: &str, art: &str) 
     let _ = writeln!(out, "  address  {url}");
     let _ = writeln!(out, "  code     {}-{}", &code[..5], &code[5..]);
     let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "  On this Mac: open the link below (or Cmd-click it) to pair the Styrman app here:"
-    );
+    let _ = writeln!(out, "{PAIR_LINK_LINE}");
     let _ = writeln!(out, "  {link}");
     let _ = writeln!(out, "\nThe code works once and expires in 5 minutes.");
     if url.contains("127.0.0.1") {
         let _ = writeln!(
             out,
-            "Note: Tailscale was not detected, so this address only works on this Mac (e.g. the iOS Simulator)."
+            "Note: Tailscale was not detected, so this address only works on this machine (e.g. the iOS Simulator)."
         );
     }
     out
@@ -1899,7 +1904,7 @@ mod tests {
              \x20\x20address  {url}\n\
              \x20\x20code     ABCDE-12345\n\
              \n\
-             \x20\x20On this Mac: open the link below (or Cmd-click it) to pair the Styrman app here:\n\
+             {PAIR_LINK_LINE}\n\
              \x20\x20{link}\n\
              \n\
              The code works once and expires in 5 minutes.\n"

@@ -83,7 +83,7 @@ fn who(s: &SessionSummary) -> String {
 
 /// What the receiving agent reads.
 pub fn labelled(from: Option<&SessionSummary>, text: &str) -> String {
-    let sender = from.map_or_else(|| "the user's Mac".to_owned(), who);
+    let sender = from.map_or_else(|| "the user's machine".to_owned(), who);
     let back = from.map_or("the user", |s| agent_label(s.agent));
     format!(
         "Message from {sender}, sent through Styrman:\n\n{}\n\n(Reply as you normally would; your reply goes back to {back}.)",
@@ -781,7 +781,7 @@ mod tests {
     #[test]
     fn messages_say_who_they_are_from() {
         let m = labelled(None, " hi ");
-        assert!(m.starts_with("Message from the user's Mac, sent through Styrman:\n\nhi"));
+        assert!(m.starts_with("Message from the user's machine, sent through Styrman:\n\nhi"));
         assert!(m.contains("your reply goes back to the user"));
     }
 }

@@ -221,7 +221,7 @@ impl Daemon {
         self.audit(
             AuditEntry::new(
                 AuditKind::PeopleChange,
-                "sign-in identity prebound from the Mac",
+                "sign-in identity prebound from this machine",
             )
             .person(person.id),
         );
@@ -580,7 +580,7 @@ impl Daemon {
         Self::prepare_admin(&g.store, &mut change)?;
         let response = g.store.atomic_team(|store| {
             let response = apply_admin(store, &change, Some("CLI"))?;
-            store.insert_audit(&admin_audit(&change, "applied from the Mac"))?;
+            store.insert_audit(&admin_audit(&change, "applied from this machine"))?;
             clear_team_leftovers(store)?;
             Ok(response)
         })?;

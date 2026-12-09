@@ -231,7 +231,7 @@ impl Daemon {
         started_by: Option<&str>,
     ) -> Result<SessionId> {
         if !launchable_agents().contains(&agent) {
-            bail!("{} isn't set up on the Mac (run `styr setup`)", agent);
+            bail!("{} isn't set up on the machine (run `styr setup`)", agent);
         }
         self.start_session_with(agent, cwd, prompt, device, None, started_by, open_terminal)
     }
@@ -247,7 +247,7 @@ impl Daemon {
         workspace: Option<&str>,
     ) -> Result<SessionId> {
         if !launchable_agents().contains(&agent) {
-            bail!("{} isn't set up on the Mac (run `styr setup`)", agent);
+            bail!("{} isn't set up on the machine (run `styr setup`)", agent);
         }
         self.start_session_with(agent, cwd, prompt, device, workspace, None, open_terminal)
     }
@@ -481,7 +481,10 @@ pub(crate) fn open_terminal(
         "Terminal: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     ));
-    bail!("Couldn't open a terminal on the Mac ({})", why.join("; "))
+    bail!(
+        "Couldn't open a terminal on the machine ({})",
+        why.join("; ")
+    )
 }
 
 /// A cmux workspace id or ref as cmux gives them (UUID, `workspace:3`): nothing else
