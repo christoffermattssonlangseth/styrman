@@ -145,6 +145,11 @@ final class DaemonConnection {
     /// Standing rules on this machine (global + per-folder).
     private(set) var rules: [Rule] = []
     private(set) var rulesLoaded = false
+    /// Shared notes and pending proposals on this machine (what rules became).
+    private(set) var notes: [Note] = []
+    private(set) var notesLoaded = false
+    /// False for a Mac whose Styrman predates notes: Rules shows its old rules.
+    private(set) var notesSupported = true
     /// Your always-allow rules on this machine (approvals that learn).
     private(set) var allowRules: [AllowRule] = []
     private(set) var allowRulesLoaded = false
@@ -322,6 +327,8 @@ final class DaemonConnection {
         usageSupported = false
         rules = []
         rulesLoaded = false
+        notes = []
+        notesLoaded = false
         allowRules = []
         allowRulesLoaded = false
         allowSuggestions = []
@@ -352,6 +359,8 @@ final class DaemonConnection {
         usageSupported = false
         rules = []
         rulesLoaded = false
+        notes = []
+        notesLoaded = false
         allowRules = []
         allowRulesLoaded = false
         allowSuggestions = []
@@ -548,6 +557,9 @@ final class DaemonConnection {
             for (kind, token) in activityTokens { send(.registerActivityToken(kind: kind, token: token ?? nil)) }
             ideasSupported = true
             send(.getIdeas)
+            // Notes (and agents' proposals, for the Inbox).
+            notesSupported = true
+            send(.getNotes)
             briefsSupported = true
             send(.getBriefs)
             digestSupported = true
@@ -667,6 +679,10 @@ final class DaemonConnection {
         case .rules(let list):
             rules = list
             rulesLoaded = true
+        case .notes(let list):
+            notes = list
+            notesLoaded = true
+            notesSupported = true
         case .allowRules(let list, let enabled):
             allowRules = list
             allowRulesLoaded = true
@@ -740,6 +756,13 @@ final class DaemonConnection {
             if Self.allowRuleMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
                 allowRulesSupported = false
                 allowRulesLoaded = true
+                break
+            }
+            // A Mac whose Styrman predates notes: Rules shows its rules, no alert.
+            if Self.noteMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
+                notesSupported = false
+                notesLoaded = true
+                getRules()
                 break
             }
             // A Mac whose Styrman predates ideas: keep them on the phone, no alert.
@@ -831,6 +854,8 @@ final class DaemonConnection {
     }
 
     private static let ideaMessages = ["get_ideas", "save_idea", "delete_idea"]
+    private static let noteMessages = ["get_notes", "add_note", "edit_note", "delete_note",
+                                       "accept_note", "dismiss_note", "propose_note"]
     private static let allowRuleMessages = ["get_allow_rules", "add_allow_rule", "delete_allow_rule",
                                             "snooze_allow_suggestion", "set_learn_approvals"]
 
@@ -875,6 +900,78 @@ final class DaemonConnection {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
         learnApprovals = on
         send(.setLearnApprovals(on: on))
+    }
+
+    // MARK: Notes
+
+    func getNotes() {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard state == .connected else { return }
+        send(.getNotes)
+    }
+
+    /// Agents' (and team members') proposals waiting for a decision, newest first.
+    var noteProposals: [Note] { NoteBook.proposals(notes) }
+
+    /// Whether this phone may add, edit and decide notes here (team members only propose).
+    var canDecideNotes: Bool {
+        let me = credentials.flatMap { creds in
+            teamPeople.first { p in p.devices.contains { $0.id == creds.deviceId } }
+        }
+        return NoteBook.canDecide(teamMode: teamModeSupported, isOwner: isTeamOwner, role: me?.role)
+    }
+
+    private func sendNote(_ msg: ClientMsg) -> Bool {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return false }
+        send(msg)
+        return true
+    }
+
+    /// Add a note (`scope` empty: everywhere); team members propose it instead.
+    func addNote(scope: String, text: String, pinned: Bool = false) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        _ = sendNote(canDecideNotes ? .addNote(scope: scope, text: text, pinned: pinned)
+                                    : .proposeNote(scope: scope, text: text))
+    }
+
+    func editNote(_ note: Note, text: String? = nil, pinned: Bool? = nil) {
+        let text = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let text, text.isEmpty { return deleteNote(note) }
+        guard sendNote(.editNote(id: note.id, text: text, pinned: pinned)) else { return }
+        replaceNote(note.id) { old in
+            Note(id: old.id, scope: old.scope, text: text ?? old.text, by: old.by, agent: old.agent,
+                 session: old.session, createdMs: old.createdMs, updatedMs: old.updatedMs,
+                 pinned: pinned ?? old.pinned, proposed: old.proposed)
+        }
+    }
+
+    func deleteNote(_ note: Note) {
+        guard sendNote(.deleteNote(id: note.id)) else { return }
+        notes.removeAll { $0.id == note.id }
+    }
+
+    /// Add a proposal, as it is or with the user's `text`.
+    func acceptNote(_ note: Note, text: String? = nil) {
+        let text = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard sendNote(.acceptNote(id: note.id, text: text == note.text ? nil : text)) else { return }
+        replaceNote(note.id) { old in
+            Note(id: old.id, scope: old.scope, text: text ?? old.text, by: old.by, agent: old.agent,
+                 session: old.session, createdMs: old.createdMs, updatedMs: old.updatedMs,
+                 pinned: old.pinned, proposed: false)
+        }
+    }
+
+    func dismissNote(_ note: Note) {
+        guard sendNote(.dismissNote(id: note.id)) else { return }
+        notes.removeAll { $0.id == note.id }
+    }
+
+    /// Optimistic local change; the Mac's `notes` message follows.
+    private func replaceNote(_ id: Int64, _ change: (Note) -> Note) {
+        if let i = notes.firstIndex(where: { $0.id == id }) { notes[i] = change(notes[i]) }
     }
 
     func getRules() {
@@ -1806,6 +1903,7 @@ final class DaemonConnection {
         revertPreview: [String: RevertPreviewInfo] = [:],
         usage: [UsageProvider]? = nil,
         rules: [Rule] = [],
+        notes: [Note] = [],
         tasks: [PipelineTask] = [],
         teamModeSupported: Bool = false,
         isTeamOwner: Bool = false,
@@ -1828,6 +1926,8 @@ final class DaemonConnection {
         self.usageSupported = usage != nil
         self.rules = rules
         self.rulesLoaded = true
+        self.notes = notes
+        self.notesLoaded = true
         self.tasks = tasks
         self.tasksLoaded = true
         self.teamModeSupported = teamModeSupported
