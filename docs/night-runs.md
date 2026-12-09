@@ -140,8 +140,9 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
     auto, dontAsk or bypass), and `--settings` turning on its sandbox with `failIfUnavailable`,
     no unsandboxed commands, no auto-allowed Bash, no network domains, no unix sockets, no local
     binding, no Apple Events, writes allowed in the worktree plus exactly the git files a commit
-    on its branch needs (its worktree's git folder, its branch's ref and reflog), and its `.git`
-    link and the git folder's links denied. These setting names were checked against the
+    on its branch needs (its worktree's git folder, its branch's ref and reflog, its own object
+    store), and its `.git` link, the git folder's links and its store's `pack` and `info`
+    folders denied. These setting names were checked against the
     installed 2.1.341. In `--restricted` mode its file tools are also confined to the working
     directory.
   - Codex: `--sandbox workspace-write --ask-for-approval on-request -c
@@ -149,11 +150,26 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
     (with the network off, Codex's own sandbox opens no unix sockets). A `git commit` that
     needs to write outside the worktree comes to styrd as a request to run outside the sandbox,
     and is allowed only as a built-in (below).
-  - Both run with `GIT_OBJECT_DIRECTORY` set to a store of the attempt's own (in its worktree's
-    git folder) and the repository's objects as a read-only alternate: an attempt's commits never
-    write the shared object store. styrd moves the new objects over (adding, never replacing)
-    when the attempt ends, after checking the worktree's `.git` link and its git folder's links
-    are still git's own (an attempt that changed them is kept as it is and not touched).
+  - Both run with `GIT_OBJECT_DIRECTORY` set to an object store of the attempt's own, in styrd's
+    night folder (not in the repository, so `git worktree prune` can't remove it), with the
+    repository's objects as a read-only alternate: an attempt's commits never write the shared
+    object store, and the store takes loose objects only. Before the agent starts, styrd adds the
+    store to the repository's `objects/info/alternates` (your own lines there are kept), so the
+    repository always sees every commit on the attempt's branch: `git log --all`, `git fsck` and
+    `git gc` keep working while it runs.
+  - When the attempt ends, and on every other way out (`styr night stop`, a failed or panicked
+    night, Apply), styrd imports the store, checked by git: only loose objects are accepted (a
+    pack or anything else refuses the import); they're copied to a private folder, `git fsck
+    --strict` re-hashes each one and checks its format, and only objects the repository doesn't
+    have yet are added, never replacing one. The branch must then be readable from the
+    repository's own objects. Only after that does the store leave the alternates and get
+    deleted. If the check fails, the attempt is set aside: its branch is removed, its worktree
+    moved to the night folder and unregistered, the alternate taken out, and its objects kept;
+    the repository is consistent either way. This works the same for a night in a linked
+    worktree (the repository's git folder is the one git names, not `<folder>/.git`).
+  - Before styrd runs git in an attempt's worktree it checks the worktree's `.git` link and its
+    git folder's links are still git's own; an attempt that changed them is kept as it is and
+    not touched.
   - agy (and any other agent): it can't be limited to its worktree by its own flags, so it isn't
     started for a night; `styr night check` says so. The same goes for a Claude or Codex whose
     `--help` doesn't show these flags.
@@ -192,7 +208,10 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
   Foundation's own `TemporaryDirectory.*` folders and cargo's lock files), no network, no unix
   sockets outside those two folders (so never styrd's own socket, which is also denied by
   name), no `open`, `launchctl`, `osascript` or the pasteboard, and no LaunchServices or Apple
-  Events. Builds go to the run's temp folder (`CARGO_TARGET_DIR`), offline. Shared caches
+  Events. Builds go to the attempt's own build folder in the night folder (`CARGO_TARGET_DIR`,
+  never yours), kept across that attempt's checks, `eval` and Apply's recheck so they don't
+  rebuild from scratch, and removed when its branch is applied or discarded; nothing is
+  fetched. Shared caches
   (Xcode's DerivedData, SwiftPM's caches, a `CARGO_TARGET_DIR` of your own, the registry) aren't
   writable: a check that needs them, a download or a local port fails, and the notebook says
   "couldn't run confined (the sandbox refused: …)" rather than calling it a failure. On Linux:
@@ -253,7 +272,9 @@ untouched. In order:
    `node -e`) or a script outside the worktree; a shell given `-c` anywhere in the command
    (`xargs sh -c`, `nice bash -lc`); risky programs, subcommands and flags anywhere after the
    program, judged on the words as the shell passes them, so quotes don't hide them
-   (`find . '-exec' …`, `find . "-delete"`, `sed '-i'`); and any argument that is a path outside
+   (`find . '-exec' …`, `find . "-delete"`, `sed '-i'`), and looked for after wrappers
+   (`nice`, `timeout 60`, `time`, `caffeinate`, `stdbuf`, `env`, `command`, `exec`, `nohup`:
+   `nice git update-ref …` is `git update-ref`); and any argument that is a path outside
    the worktree (absolute elsewhere, `~`, `..` out of it, or a relative path that exists and
    leads out through a symlink; also as `--flag=value`). So
    `cargo test --target-dir /anywhere` or `cp x /tmp/y` is refused even if `cargo test` or `cp` is
@@ -278,9 +299,10 @@ What this does and doesn't promise:
 - Claude Code's edits, writes and other tools aren't in that sandbox; they go through its
   permission check, with only `--settings` and Styrman's hooks configured (`--restricted`), so
   every one comes to styrd, which refuses anything outside the worktree.
-- Codex reads your `~/.codex` config, but the flags above override its sandbox, approval and
-  writable-folder settings. Not covered: rules in `~/.codex/rules` that allow commands without
-  asking (they still run in Codex's sandbox) and MCP servers in your Codex config.
+- Codex reads your `~/.codex` config; the flags above override its sandbox, approval and
+  writable-folder settings, nothing else. **Not covered:** command rules in `~/.codex/rules`
+  (a command they allow runs without asking styrd) and MCP servers in your Codex config (their
+  tools aren't asked about either). Styrman doesn't check what those do.
 - Checks and `eval` run under `sandbox-exec`/`bwrap`; on Linux without `bwrap` they run
   unconfined (the plan check says so).
 - Not confined: reading. An attempt can read files outside its worktree (your home folder
