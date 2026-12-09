@@ -124,6 +124,9 @@ struct InboxView: View {
 
     @State private var cleared = InboxCleared()
     @State private var presentedDeck: (deck: DeckSummary, connection: DaemonConnection)?
+    @AppStorage(HiddenDecks.key) private var hiddenDeckIds = ""
+    @State private var showReviewedDecks = false
+    @State private var showHiddenDecks = false
     @State private var claimFilter: InboxClaimFilter = .all
     @State private var activeClaimTarget: ClaimTarget?
 
@@ -187,11 +190,17 @@ struct InboxView: View {
 
     private var openDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
         machines.openDecks.filter { entry in
-            !anyTeamMode || claimFilter.matches(
+            !HiddenDecks.ids(hiddenDeckIds).contains(entry.deck.id)
+            && (!anyTeamMode || claimFilter.matches(
                 claim: entry.connection.claim(for: .deck, itemId: entry.deck.id),
                 myPersonId: entry.connection.currentTeamPerson?.id
-            )
+            ))
         }
+    }
+
+    /// Open decks put away with Hide.
+    private var hiddenDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
+        machines.openDecks.filter { HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
     }
 
     private var doneDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
@@ -201,7 +210,7 @@ struct InboxView: View {
     var body: some View {
         Group {
             if !anyTeamMode && items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
-                && doneDeckEntries.isEmpty {
+                && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty {
                 emptyState
             } else {
                 ScrollView {
@@ -255,19 +264,50 @@ struct InboxView: View {
                                 }
                             }
                         }
-                        // Finished decks stay reachable for a few days, to change an answer.
-                        ForEach(doneDeckEntries, id: \.deck.id) { entry in
-                            DeckSummaryRow(
-                                deck: entry.deck,
-                                machine: machines.several ? entry.connection.host : nil
-                            ) {
-                                if let openDeck {
-                                    openDeck(entry.deck, entry.connection)
-                                } else {
-                                    presentedDeck = entry
+                        // Reviewed decks stay reachable for a few days, to change an answer,
+                        // folded away; so do hidden ones.
+                        if !doneDeckEntries.isEmpty {
+                            DeckFold(title: "Reviewed", count: doneDeckEntries.count, open: $showReviewedDecks)
+                            if showReviewedDecks {
+                                ForEach(doneDeckEntries, id: \.deck.id) { entry in
+                                    DeckSummaryRow(
+                                        deck: entry.deck,
+                                        machine: machines.several ? entry.connection.host : nil
+                                    ) {
+                                        if let openDeck {
+                                            openDeck(entry.deck, entry.connection)
+                                        } else {
+                                            presentedDeck = entry
+                                        }
+                                    }
+                                    .opacity(0.8)
                                 }
                             }
-                            .opacity(0.8)
+                        }
+                        if !hiddenDeckEntries.isEmpty {
+                            DeckFold(title: "Hidden", count: hiddenDeckEntries.count, open: $showHiddenDecks)
+                            if showHiddenDecks {
+                                ForEach(hiddenDeckEntries, id: \.deck.id) { entry in
+                                    DeckSummaryRow(
+                                        deck: entry.deck,
+                                        machine: machines.several ? entry.connection.host : nil
+                                    ) {
+                                        if let openDeck {
+                                            openDeck(entry.deck, entry.connection)
+                                        } else {
+                                            presentedDeck = entry
+                                        }
+                                    }
+                                    .opacity(0.8)
+                                    .contextMenu {
+                                        Button("Show again", systemImage: "eye") {
+                                            withAnimation {
+                                                hiddenDeckIds = HiddenDecks.removing(entry.deck.id, from: hiddenDeckIds)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         ForEach(pendingAdminEntries, id: \.request.id) { entry in
                             AdminApprovalCard(
@@ -393,6 +433,36 @@ struct InboxView: View {
 
 /// One session's card in the Inbox: header, open permission or latest answer, and
 /// an inline reply box.
+/// A folded group of decks in the Inbox: "Reviewed · 3", tap to open.
+private struct DeckFold: View {
+    let title: String
+    let count: Int
+    @Binding var open: Bool
+
+    var body: some View {
+        Button {
+            withAnimation(.snappy) { open.toggle() }
+        } label: {
+            HStack {
+                Text("\(title) · \(count)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title) decks, \(count)")
+        .accessibilityHint(open ? "Hides them" : "Shows them")
+    }
+}
+
 private struct InboxCard: View {
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize

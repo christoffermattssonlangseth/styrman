@@ -1011,6 +1011,40 @@ private struct DeckActionButton: View {
 
 // MARK: - Inbox & Session List Summary Row
 
+/// Several open decks, folded into one row: "3 decks · 84 cards to go".
+struct DeckGroupHeader: View {
+    let count: Int
+    let remaining: Int
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: Theme.Spacing.md) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.title3)
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text("\(count) decks · \(remaining) \(remaining == 1 ? "card" : "cards") to go")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+            }
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .styrmanCard(accentBar: Theme.accent)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(count) decks, \(remaining) cards to go")
+        .accessibilityHint(expanded ? "Collapses the decks" : "Shows the decks")
+    }
+}
+
 struct DeckSummaryRow: View {
     let deck: DeckSummary
     let machine: String?

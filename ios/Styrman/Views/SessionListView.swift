@@ -40,6 +40,8 @@ struct SessionListView: View {
         let connection: DaemonConnection
     }
     @State private var activeDeck: ActiveDeck?
+    @AppStorage(HiddenDecks.key) private var hiddenDeckIds = ""
+    @AppStorage("decksExpanded") private var decksExpanded = false
     @State private var showNights = false
     @State private var showMorningBrief = false
     @State private var showTerminals = false
@@ -252,6 +254,12 @@ struct SessionListView: View {
                 .refreshable {
                     machines.retryAll()
                     await machines.refreshDecks()
+                    // Forget hidden decks the machines no longer have (only when every
+                    // machine answered, so an offline one doesn't unhide its decks).
+                    if machines.all.allSatisfy({ $0.state == .connected }) {
+                        let known = Set(machines.all.flatMap { $0.decks.map(\.id) })
+                        hiddenDeckIds = HiddenDecks.pruned(hiddenDeckIds, known: known)
+                    }
                 }
                 .onChange(of: machines.requestedSession, initial: true) { _, id in open(id) }
                 .onChange(of: machines.requestedInbox) { _, openInbox in
@@ -353,14 +361,38 @@ struct SessionListView: View {
             #endif
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
-            ForEach(machines.openDecks, id: \.deck.id) { entry in
-                DeckSummaryRow(
-                    deck: entry.deck,
-                    machine: machines.several ? entry.connection.host : nil
+            let shownDecks = machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
+            if shownDecks.count > 1 {
+                DeckGroupHeader(
+                    count: shownDecks.count,
+                    remaining: shownDecks.reduce(0) { $0 + $1.deck.remaining },
+                    expanded: decksExpanded
                 ) {
-                    activeDeck = ActiveDeck(id: entry.deck.id, titleHint: entry.deck.title, connection: entry.connection)
+                    withAnimation(.snappy) { decksExpanded.toggle() }
                 }
                 .plainRow(top: 4, bottom: 4)
+            }
+            if shownDecks.count <= 1 || decksExpanded {
+                ForEach(shownDecks, id: \.deck.id) { entry in
+                    DeckSummaryRow(
+                        deck: entry.deck,
+                        machine: machines.several ? entry.connection.host : nil
+                    ) {
+                        activeDeck = ActiveDeck(id: entry.deck.id, titleHint: entry.deck.title, connection: entry.connection)
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button("Hide", systemImage: "eye.slash") {
+                            withAnimation { hiddenDeckIds = HiddenDecks.adding(entry.deck.id, to: hiddenDeckIds) }
+                        }
+                        .tint(.gray)
+                    }
+                    .contextMenu {
+                        Button("Hide", systemImage: "eye.slash") {
+                            withAnimation { hiddenDeckIds = HiddenDecks.adding(entry.deck.id, to: hiddenDeckIds) }
+                        }
+                    }
+                    .plainRow(top: 4, bottom: 4)
+                }
             }
             ForEach(machines.all, id: \.credentials?.deviceId) { c in
                 if c.state == .unauthorized {
@@ -420,7 +452,7 @@ struct SessionListView: View {
         InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
                             cleared: InboxCleared.load()).count
             + machines.digestItems.count
-            + machines.openDecks.count
+            + machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }.count
     }
 
     private var inboxIcon: some View {
