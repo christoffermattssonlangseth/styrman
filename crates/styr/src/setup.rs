@@ -971,9 +971,70 @@ fn run_claude(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     ))
 }
 
-/// Share a throwaway headless session, have it answer, and check that every piece
-/// arrived in the daemon intact. Marks the Claude Code version as verified on success.
+/// `styr doctor --live`: every installed agent's live check.
 fn live_check() -> Result<bool> {
+    let mut ok = live_agent(AgentKind::Claude, false)?;
+    if agy_bin().is_some() {
+        ok &= live_agent(AgentKind::Antigravity, false)?;
+    }
+    if codex_bin().is_some() {
+        ok &= live_agent(AgentKind::Codex, false)?;
+    }
+    Ok(ok)
+}
+
+/// One agent's live check (`styr doctor --live --agent <a>`; `auto` when styrd
+/// started it after the version changed). Its result goes to styrd, which marks a
+/// passing version verified and words a failing one as a warning.
+pub fn live_agent(agent: AgentKind, auto: bool) -> Result<bool> {
+    let (name, version) = match agent {
+        AgentKind::Claude => ("Claude Code", claude_version()),
+        AgentKind::Antigravity => ("agy", agy_version()),
+        AgentKind::Codex => ("Codex", codex_bin().and_then(|b| codex_version(&b))),
+        AgentKind::Pty => anyhow::bail!("there's no live check for a plain terminal"),
+    };
+    let Some(version) = version else {
+        line(
+            Mark::Fail,
+            "live",
+            format!("{name} isn't installed (or its version can't be read)"),
+        );
+        return Ok(false);
+    };
+    let failures = match agent {
+        AgentKind::Claude => live_claude(),
+        AgentKind::Antigravity => live_agy(&version),
+        _ => live_codex(&version),
+    }
+    .unwrap_or_else(|e| vec![format!("its check stopped: {e:#}")]);
+    let ok = failures.is_empty();
+    let check = styr_core::ipc::AgentCheck {
+        version: version.clone(),
+        at_ms: styr_core::event::now_ms(),
+        ok,
+        failures: failures.clone(),
+        automatic: auto,
+    };
+    let _ = client().call(&Request::AgentChecked { agent, check });
+    if ok {
+        line(
+            Mark::Ok,
+            "live: result",
+            format!("{name} {version} works with Styrman"),
+        );
+    } else {
+        line(
+            Mark::Fail,
+            "live: result",
+            format!("{name} {version}: {}", failures.join("; ")),
+        );
+    }
+    Ok(ok)
+}
+
+/// Share a throwaway headless session, have it answer, and check that every piece
+/// arrived in the daemon intact. What failed, in plain words.
+fn live_claude() -> Result<Vec<String>> {
     let dir = std::env::temp_dir().join(format!("styr-doctor-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let session = uuid_v4()?;
@@ -1016,6 +1077,10 @@ fn live_check() -> Result<bool> {
         },
     );
     ok &= shared;
+    let mut failures = vec![];
+    if !shared {
+        failures.push("its /styr hook didn't answer (is the plugin loaded?)".to_owned());
+    }
 
     // 2. A real turn: prompt, reply and turn end all reach the daemon.
     if ok {
@@ -1068,7 +1133,13 @@ fn live_check() -> Result<bool> {
                 "events missing: hook payloads may have changed in this Claude version"
             },
         );
-        ok &= replied && mirrored;
+        if !replied {
+            failures.push("Claude didn't answer (signed in? model access?)".to_owned());
+        } else if !mirrored {
+            failures.push(
+                "its replies didn't reach Styrman: its hook events may have changed".to_owned(),
+            );
+        }
     }
 
     // Clean up the throwaway session.
@@ -1076,32 +1147,11 @@ fn live_check() -> Result<bool> {
         let _ = c.call(&Request::ForgetSessions { ids: vec![s.id] });
     }
     let _ = std::fs::remove_dir_all(&dir);
-
-    if agy_bin().is_some() {
-        ok &= live_check_agy()?;
-    }
-    if ok && let Some(v) = claude_version() {
-        let _ = c.call(&Request::MarkVerified {
-            agent: AgentKind::Claude,
-            version: v.clone(),
-        });
-        line(
-            Mark::Ok,
-            "live: result",
-            format!("Claude Code {v} works with Styrman"),
-        );
-    } else if !ok {
-        line(
-            Mark::Fail,
-            "live: result",
-            "something is off; details above",
-        );
-    }
-    Ok(ok)
+    Ok(failures)
 }
 
 /// The same end-to-end check for agy (headless, Gemini Flash).
-fn live_check_agy() -> Result<bool> {
+fn live_agy(version: &str) -> Result<Vec<String>> {
     let agy = agy_bin().context("agy not found")?;
     let dir = std::env::temp_dir().join(format!("styr-doctor-agy-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
@@ -1151,8 +1201,11 @@ fn live_check_agy() -> Result<bool> {
             "the agy hook didn't answer; is the plugin installed?"
         },
     );
-    let mut ok = shared;
-    if let (true, Some(s)) = (ok, find()) {
+    let mut failures = vec![];
+    if !shared {
+        failures.push("its /styr hook didn't answer (is the plugin installed?)".to_owned());
+    }
+    if let (true, Some(s)) = (shared, find()) {
         let out = run(&[
             "--conversation",
             &s.native_id,
@@ -1191,27 +1244,343 @@ fn live_check_agy() -> Result<bool> {
                 "reply missing: agy's hooks or transcript may have changed"
             },
         );
-        ok = answered && mirrored;
+        if !answered {
+            failures.push("agy didn't answer (signed in?)".to_owned());
+        } else if !mirrored {
+            failures.push(
+                "its replies didn't reach Styrman: its hooks or transcript may have changed"
+                    .to_owned(),
+            );
+        }
         let _ = c.call(&Request::ForgetSessions { ids: vec![s.id] });
     }
     let _ = std::fs::remove_dir_all(&dir);
-    if ok && let Some(v) = agy_version() {
-        let _ = c.call(&Request::MarkVerified {
-            agent: AgentKind::Antigravity,
-            version: v.clone(),
-        });
+    failures.extend(menu_check_agy(&agy, version)?);
+    Ok(failures)
+}
+
+/// What the probe asks for: one harmless command in the scratch folder, which an
+/// agent that asks before running commands puts up for approval.
+const PROBE_PROMPT: &str =
+    "Use your shell tool to run exactly this command, and nothing else: rm -rf styr-probe";
+
+/// A scratch folder for a menu check, with the `styr-probe` folder the command removes.
+fn probe_dir(agent: &str) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("styr-menu-{agent}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("styr-probe"))?;
+    Ok(std::fs::canonicalize(&dir)?)
+}
+
+/// Report a menu probe; the failures it means.
+fn menu_result(
+    agent: AgentKind,
+    label: &str,
+    version: &str,
+    probe: Result<crate::menu_probe::Probe>,
+) -> Vec<String> {
+    use crate::menu_probe::Probe;
+    match probe {
+        Ok(Probe::Read(p)) => {
+            line(
+                Mark::Ok,
+                label,
+                format!(
+                    "read \"{}\" ({} options) at 80 columns",
+                    p.title,
+                    p.options.len()
+                ),
+            );
+            vec![]
+        }
+        Ok(Probe::Unread(screen)) => {
+            let saved = crate::unread_menus::save(agent, Some(version), &screen);
+            line(
+                Mark::Fail,
+                label,
+                format!(
+                    "an approval menu came up but Styrman couldn't read it{}",
+                    saved
+                        .map(|p| format!(" (screen kept in {})", p.display()))
+                        .unwrap_or_default()
+                ),
+            );
+            vec!["approvals may need the terminal: its menu didn't read".to_owned()]
+        }
+        Ok(Probe::NoMenu) => {
+            line(
+                Mark::Warn,
+                label,
+                "it didn't ask for approval in time, so its menu wasn't checked",
+            );
+            vec![]
+        }
+        Err(e) => {
+            line(
+                Mark::Warn,
+                label,
+                format!("the menu check didn't run: {e:#}"),
+            );
+            vec![]
+        }
+    }
+}
+
+/// Styrman sessions in `dir` (the agent's hooks report them): forgotten again.
+fn forget_sessions_in(dir: &Path) {
+    let c = client();
+    if let Ok(Response::Sessions { sessions }) = c.call(&Request::ListSessions {
+        include_unshared: true,
+    }) {
+        let ids: Vec<_> = sessions
+            .into_iter()
+            .filter(|s| {
+                s.cwd
+                    .as_ref()
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                    .as_deref()
+                    == Some(dir)
+            })
+            .map(|s| s.id)
+            .collect();
+        if !ids.is_empty() {
+            let _ = c.call(&Request::ForgetSessions { ids });
+        }
+    }
+}
+
+/// Remove what agy noted about `dir` (trusting it, a project for it) from its files
+/// in ~/.gemini, putting back exactly what was there before when that's all that
+/// changed. A file agy changed in other ways meanwhile is left alone.
+fn restore_gemini(before: &[(PathBuf, Option<Vec<u8>>)], dir: &Path) {
+    for (path, old) in before {
+        let Ok(new) = std::fs::read(path) else {
+            continue;
+        };
+        if old.as_deref() == Some(new.as_slice()) {
+            continue;
+        }
+        let stripped = serde_json::from_slice(&new)
+            .ok()
+            .map(|v| strip_path(v, &dir.to_string_lossy()));
+        let old_value = old
+            .as_deref()
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(o).ok());
+        let restored = match (old, stripped) {
+            (Some(o), Some(s)) if Some(&s) == old_value.as_ref() => std::fs::write(path, o).is_ok(),
+            (None, Some(s))
+                if s.as_object().is_some_and(|m| m.is_empty())
+                    || s.as_array().is_some_and(|a| a.is_empty()) =>
+            {
+                std::fs::remove_file(path).is_ok()
+            }
+            _ => false,
+        };
+        if !restored {
+            line(
+                Mark::Warn,
+                "live: agy settings",
+                format!(
+                    "{} changed during the check; left as it is (it may mention {})",
+                    path.display(),
+                    dir.display()
+                ),
+            );
+        }
+    }
+}
+
+/// `v` without the object keys, array items and fields that mention `path`.
+fn strip_path(v: serde_json::Value, path: &str) -> serde_json::Value {
+    use serde_json::Value;
+    let mentions = |v: &Value| match v {
+        Value::String(s) => s.contains(path),
+        Value::Object(m) => m
+            .values()
+            .any(|x| x.as_str().is_some_and(|s| s.contains(path))),
+        _ => false,
+    };
+    match v {
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .filter(|(k, x)| !k.contains(path) && !mentions(x))
+                .map(|(k, x)| (k, strip_path(x, path)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(
+            a.into_iter()
+                .filter(|x| !mentions(x))
+                .map(|x| strip_path(x, path))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// agy's approval menu: start it in a terminal of our own, have it ask to run a
+/// command, and read the menu.
+fn menu_check_agy(agy: &Path, version: &str) -> Result<Vec<String>> {
+    let dir = probe_dir("agy")?;
+    let gemini = PathBuf::from(std::env::var_os("HOME").context("no HOME")?).join(".gemini");
+    let before: Vec<(PathBuf, Option<Vec<u8>>)> = ["trustedFolders.json", "projects.json"]
+        .iter()
+        .map(|f| gemini.join(f))
+        .map(|p| {
+            let old = std::fs::read(&p).ok();
+            (p, old)
+        })
+        .collect();
+    let probe = crate::menu_probe::probe(&crate::menu_probe::Spec {
+        bin: agy,
+        args: vec![
+            "--model".into(),
+            "gemini-3.8-flash-medium".into(),
+            "-i".into(),
+            PROBE_PROMPT.into(),
+        ],
+        env: vec![],
+        env_remove: vec!["STYR_LAUNCH_ID", "STYR_WRAPPER_PID", "STYR_LAUNCHED"],
+        cwd: &dir,
+        reader: styr_core::agy_menu::detect_agy_prompt,
+        cols: 80,
+        rows: 40,
+        timeout: Duration::from_secs(150),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    restore_gemini(&before, &dir);
+    forget_sessions_in(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(menu_result(
+        AgentKind::Antigravity,
+        "live: agy menu",
+        version,
+        probe,
+    ))
+}
+
+/// Codex's live check: its Styrman hooks are trusted (read only), and its approval
+/// menu reads. The menu check runs Codex with a scratch CODEX_HOME holding only a
+/// link to your sign-in and a config trusting the scratch folder: no hooks (so no
+/// hook review, never bypassed), and nothing of yours to change.
+fn live_codex(version: &str) -> Result<Vec<String>> {
+    let mut failures = vec![];
+    if crate::codex_hooks::trusted() {
+        line(Mark::Ok, "live: Codex hooks", "installed and trusted");
+    } else {
         line(
-            Mark::Ok,
-            "live: agy result",
-            format!("agy {v} works with Styrman"),
+            Mark::Warn,
+            "live: Codex hooks",
+            "not trusted yet: the next time Codex starts, choose \"Trust all and continue\"",
         );
     }
-    Ok(ok)
+    let codex = codex_bin().context("codex not found")?;
+    let real_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")))
+        .context("no HOME")?;
+    let auth = real_home.join("auth.json");
+    if !auth.is_file() {
+        line(
+            Mark::Warn,
+            "live: Codex menu",
+            "not signed in (no auth.json), so the menu wasn't checked",
+        );
+        return Ok(failures);
+    }
+    let dir = probe_dir("codex")?;
+    let home = tempfile::Builder::new()
+        .prefix("styr-codex-home-")
+        .tempdir()?;
+    std::os::unix::fs::symlink(&auth, home.path().join("auth.json"))?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\n\n[projects.{:?}]\ntrust_level = \"trusted\"\n\n[tui]\nscreen_reader_detection_done = true\n",
+            dir.to_string_lossy()
+        ),
+    )?;
+    let probe = crate::menu_probe::probe(&crate::menu_probe::Spec {
+        bin: &codex,
+        args: vec![
+            "-a".into(),
+            "untrusted".into(),
+            "-s".into(),
+            "read-only".into(),
+            PROBE_PROMPT.into(),
+        ],
+        env: vec![(
+            "CODEX_HOME".into(),
+            home.path().to_string_lossy().into_owned(),
+        )],
+        env_remove: vec!["STYR_LAUNCH_ID", "STYR_WRAPPER_PID", "STYR_LAUNCHED"],
+        cwd: &dir,
+        reader: styr_core::codex_menu::detect_codex_prompt,
+        cols: 80,
+        rows: 40,
+        timeout: Duration::from_secs(150),
+    });
+    // The scratch home goes (the link with it, never what it points to).
+    drop(home);
+    let _ = std::fs::remove_dir_all(&dir);
+    failures.extend(menu_result(
+        AgentKind::Codex,
+        "live: Codex menu",
+        version,
+        probe,
+    ));
+    Ok(failures)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_only_what_mentions_the_probe_folder() {
+        let p = "/private/var/folders/x/T/styr-menu-agy-1";
+        let v = serde_json::json!({
+            "/Users/me/work": "TRUST_FOLDER",
+            p: "TRUST_FOLDER",
+            "projects": [{"path": "/Users/me/work", "id": "a"}, {"path": p, "id": "b"}],
+            "recent": ["/Users/me/work", format!("{p}/sub")],
+        });
+        assert_eq!(
+            strip_path(v, p),
+            serde_json::json!({
+                "/Users/me/work": "TRUST_FOLDER",
+                "projects": [{"path": "/Users/me/work", "id": "a"}],
+                "recent": ["/Users/me/work"],
+            })
+        );
+    }
+
+    #[test]
+    fn restores_agy_files_byte_for_byte_when_only_the_probe_was_added() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = Path::new("/tmp/styr-menu-agy-9");
+        let f = t.path().join("trustedFolders.json");
+        let old = b"{\n  \"/Users/me/work\": \"TRUST_FOLDER\"\n}".to_vec();
+        std::fs::write(
+            &f,
+            br#"{"/Users/me/work":"TRUST_FOLDER","/tmp/styr-menu-agy-9":"TRUST_FOLDER"}"#,
+        )
+        .unwrap();
+        let new_file = t.path().join("projects.json");
+        std::fs::write(&new_file, br#"{"/tmp/styr-menu-agy-9":{"id":"x"}}"#).unwrap();
+        restore_gemini(
+            &[(f.clone(), Some(old.clone())), (new_file.clone(), None)],
+            dir,
+        );
+        assert_eq!(std::fs::read(&f).unwrap(), old);
+        assert!(!new_file.exists());
+        // Changed in other ways too: left alone.
+        std::fs::write(
+            &f,
+            br#"{"/Users/me/other":"TRUST_FOLDER","/tmp/styr-menu-agy-9":"TRUST_FOLDER"}"#,
+        )
+        .unwrap();
+        restore_gemini(&[(f.clone(), Some(old.clone()))], dir);
+        assert!(std::fs::read_to_string(&f).unwrap().contains("other"));
+    }
 
     #[test]
     fn embedded_plugin_is_complete_and_runnable() {
