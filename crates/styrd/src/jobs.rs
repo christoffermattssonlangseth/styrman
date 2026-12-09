@@ -1521,9 +1521,23 @@ impl Daemon {
     fn remove_worktree(&self, row: &RunRow) {
         let Some(tree) = &row.worktree else { return };
         let repo = Path::new(&row.run.repo);
+        // The worktree's own entry in the repo's git folder, read before it goes:
+        // if `git worktree remove` fails, that entry (only) is removed by hand.
+        // Never `git worktree prune`: it would drop the user's other worktrees
+        // whose folders are missing (e.g. on an unplugged disk).
+        let admin = std::fs::read_to_string(Path::new(tree).join(".git"))
+            .ok()
+            .and_then(|s| s.strip_prefix("gitdir:").map(|p| PathBuf::from(p.trim())));
         let _ = remove(repo, Path::new(tree));
         let _ = std::fs::remove_dir_all(tree);
-        let _ = git(repo, &["worktree", "prune"]);
+        if let Some(admin) = admin
+            && admin.exists()
+            && admin.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("worktrees"))
+            && std::fs::read_to_string(admin.join("gitdir"))
+                .is_ok_and(|g| Path::new(g.trim()).parent() == Some(Path::new(tree)))
+        {
+            let _ = std::fs::remove_dir_all(&admin);
+        }
     }
 
     /// Approve a run: fast-forward its base in the user's checkout when that's
