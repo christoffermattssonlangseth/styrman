@@ -164,14 +164,17 @@ struct ResultThumbnail: View {
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.codeFill)
-            if let image {
-                Image(uiImage: image).resizable().scaledToFill()
-            } else {
-                Image(systemName: ResultFileKind.symbol(version.mime)).font(.title3).foregroundStyle(.secondary)
+        // The tile sets the size and the picture fills it from an overlay: as the
+        // ZStack's child a wide picture made the stack as wide as itself, and the
+        // clip and frame went around that (plots spilled out past the tile).
+        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.codeFill)
+            .overlay {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: ResultFileKind.symbol(version.mime)).font(.title3).foregroundStyle(.secondary)
+                }
             }
-        }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline))
         .task(id: "\(id)/\(version.version)") {
