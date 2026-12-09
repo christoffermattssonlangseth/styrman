@@ -272,6 +272,67 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(list["path"] == nil)
     }
 
+    @Test func startSessionCarriesItsSize() throws {
+        let data = try JSONEncoder().encode(ClientMsg.startSession(agent: .claude, cwd: "/x", prompt: nil, size: .small))
+        let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        #expect(obj["size"] as? String == "small")
+        let plain = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.startSession(agent: .claude, cwd: "/x", prompt: nil))) as! [String: Any]
+        #expect(plain["size"] == nil, "no size: the agent's default, and older daemons see nothing new")
+    }
+
+    @Test func sizeTableMessagesMatchRust() throws {
+        let set = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.setSize(agent: .claude, size: .small, model: "sonnet", effort: "low"))) as! [String: Any]
+        #expect(set["type"] as? String == "set_size")
+        #expect(set["agent"] as? String == "claude")
+        #expect(set["size"] as? String == "small")
+        #expect(set["model"] as? String == "sonnet")
+        #expect(set["effort"] as? String == "low")
+        let reset = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.resetSizes(agent: nil))) as! [String: Any]
+        #expect(reset["type"] as? String == "reset_sizes")
+        #expect(reset["agent"] == nil)
+        let get = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.getSizes)) as! [String: Any]
+        #expect(get["type"] as? String == "get_sizes")
+
+        // The shape `ServerMsg::Sizes` has in wire_shape.rs.
+        let json = """
+        {"type": "sizes", "table": {"agents": [
+          {"agent": "claude", "small": {"model": "haiku", "effort": "low"},
+           "medium": {"model": "sonnet", "effort": "medium"}, "large": {"model": "opus", "effort": "high"}},
+          {"agent": "codex", "small": {"effort": "low"}, "medium": {"effort": "medium"}, "large": {"effort": "high"}},
+          {"agent": "somethingnew", "small": {}, "medium": {}, "large": {}}]}}
+        """
+        guard case .sizes(let t) = try decode(ServerMsg.self, json) else { Issue.record("not sizes"); return }
+        #expect(t.agents.map(\.agent) == [.claude, .codex], "an unknown agent is left out")
+        #expect(t.agents[0].entry(.small).label == "haiku, low effort")
+        #expect(t.agents[1].entry(.large).label == "default model, high effort")
+        #expect(NewSessionView.sizeFooter(table: t, agent: .claude, size: .large)
+                == "Claude starts on opus, high effort (Settings › Model by task size).")
+    }
+
+    @Test func aSizedSessionSaysWhatItGotAndWhy() throws {
+        let json = """
+        {"id": "S", "agent": "claude", "native_id": "n", "cwd": "/r", "title": null, "model": "haiku",
+         "shared": true, "status": "waiting", "created_ms": 1, "updated_ms": 2, "last_seq": 3,
+         "size": {"size": "small", "inferred": true, "model": "haiku", "effort": "low",
+                  "why": "guessed small task (4 words) → haiku (low effort)"}}
+        """
+        let s = try decode(SessionSummary.self, json)
+        #expect(s.size?.size == .small)
+        #expect(s.size?.inferred == true)
+        #expect(s.size?.why == "guessed small task (4 words) → haiku (low effort)")
+        #expect(s.size?.short == "Small · haiku · low")
+        // Only a model asked for: no size. A shape this app doesn't know doesn't break the session.
+        let named = try decode(SessionSummary.self, json.replacingOccurrences(
+            of: #""size": "small", "inferred": true, "#, with: ""))
+        #expect(named.size?.size == nil)
+        #expect(named.size?.model == "haiku")
+        let odd = try decode(SessionSummary.self, json.replacingOccurrences(of: #""size": {"#, with: #""size": [1], "x": {"#))
+        #expect(odd.size == nil)
+        #expect(odd.id == "S")
+    }
+
     @Test func foldersDecode() throws {
         let json = """
         {"type": "folders", "listing": {"path": "/Users/me/work", "parent": "/Users/me", "home": "/Users/me",

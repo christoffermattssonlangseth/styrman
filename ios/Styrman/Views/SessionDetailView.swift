@@ -638,6 +638,7 @@ struct SessionDetailView: View {
         if !connection.host.isEmpty { parts.append(connection.host) }
         parts.append(Theme.label(for: s.status))
         if let mode = s.mode.flatMap(PermissionMode.init), mode != .manual { parts.append(mode.short) }
+        if let size = s.size?.size { parts.append("\(size.label) task") }
         return parts.joined(separator: " · ")
     }
 
@@ -690,6 +691,13 @@ struct SessionDetailView: View {
                                     .fixedSize()
                                     .foregroundStyle(mode == .bypassPermissions ? AnyShapeStyle(Theme.error) : AnyShapeStyle(Theme.textSecondary))
                                     .accessibilityLabel("\(mode.label) mode")
+                            }
+                            if let size = summary.size?.size {
+                                Text("·").foregroundStyle(.tertiary)
+                                Text(size.label)
+                                    .fixedSize()
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .accessibilityLabel("\(size.label) task")
                             }
                         }
                         .font(.caption2.weight(.medium))
@@ -772,6 +780,12 @@ struct SessionDetailView: View {
                     if summary.hasLiveControls, summary.status != .done {
                         Button { showModel = true } label: {
                             Label("Model: \(ModelText.current(summary, in: connection.models[sessionId] ?? []))", systemImage: "cpu")
+                        }
+                    }
+                    if let why = summary.size?.why, !why.isEmpty {
+                        // Why it got that model: "small task → haiku (low effort)".
+                        Section("Started as") {
+                            Label(why, systemImage: "ruler")
                         }
                     }
                     Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }

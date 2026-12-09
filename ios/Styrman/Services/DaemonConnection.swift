@@ -145,6 +145,8 @@ final class DaemonConnection {
     /// Standing rules on this machine (global + per-folder).
     private(set) var rules: [Rule] = []
     private(set) var rulesLoaded = false
+    /// The size → model table, once asked for (nil: not yet, or a daemon from before sizes).
+    private(set) var sizeTable: SizeTable?
     private(set) var jobs: JobsSnapshot?
     private(set) var sessionBranches: [SessionBranch] = []
     private(set) var sessionBranchesSupported = false
@@ -719,6 +721,8 @@ final class DaemonConnection {
         case .rules(let list):
             rules = list
             rulesLoaded = true
+        case .sizes(let table):
+            sizeTable = table
         case .sessionBranches(let branches):
             sessionBranches = branches.filter { branchResults[$0.session]?.branch.review == nil }
             sessionBranchesSupported = true
@@ -813,6 +817,8 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            // A daemon from before sizes: no Size picker, no Settings editor.
+            if message.contains("unknown variant `get_sizes`") { break }
             if message.contains("unknown variant `get_session_branches`") {
                 sessionBranchesUnavailable = true
                 sessionBranchesSupported = false
@@ -1142,6 +1148,22 @@ final class DaemonConnection {
     }
 
     /// Empty `text` deletes the rule for `scope`.
+    /// The size → model table (answered with `sizes`).
+    func getSizes() {
+        guard state == .connected else { return }
+        send(.getSizes)
+    }
+
+    func setSize(agent: AgentKind, size: TaskSize, model: String, effort: String?) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        send(.setSize(agent: agent, size: size, model: model, effort: effort))
+    }
+
+    func resetSizes(agent: AgentKind? = nil) {
+        guard state == .connected else { return }
+        send(.resetSizes(agent: agent))
+    }
+
     func setRule(scope: String, text: String) {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
         send(.setRule(scope: scope, text: text))
@@ -1580,13 +1602,14 @@ final class DaemonConnection {
     /// one goal brief. `goal`: make the first message the new session's goal brief.
     /// Both need a first message (a daemon from before them starts just the one).
     func startSession(agent: AgentKind, cwd: String, prompt: String?,
-                      compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false) -> Bool {
+                      compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false,
+                      size: TaskSize? = nil) -> Bool {
         guard state == .connected, !worktree || sessionBranchesSupported else { return false }
         let p = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
         startPrompt = (p?.isEmpty ?? true) ? nil : p
         send(.startSession(agent: agent, cwd: cwd, prompt: startPrompt,
                            compare: startPrompt == nil ? nil : compare,
-                           goal: startPrompt != nil && goal, worktree: worktree))
+                           goal: startPrompt != nil && goal, worktree: worktree, size: size))
         return true
     }
 

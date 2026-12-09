@@ -101,6 +101,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var checks: ChecksBrief? = nil
     var ownBranch: String? = nil
     var ownBranchRepo: String? = nil
+    /// The task size it was started with, the model and effort that gave, and why.
+    var size: SizeChoice? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -115,6 +117,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case checks
         case ownBranch = "own_branch"
         case ownBranchRepo = "own_branch_repo"
+        case size
     }
 
     init(from decoder: Decoder) throws {
@@ -147,6 +150,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         checks = (try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)) ?? nil
         ownBranch = try c.decodeIfPresent(String.self, forKey: .ownBranch)
         ownBranchRepo = try c.decodeIfPresent(String.self, forKey: .ownBranchRepo)
+        size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).
@@ -555,6 +559,8 @@ enum ServerMsg: Decodable, Sendable {
     case committed(session: String, commit: String?, pushed: Bool)
     /// Standing instructions for this machine (global + per-folder).
     case rules([Rule])
+    /// The size → model table (Settings › Model by task size).
+    case sizes(SizeTable)
     /// Every shared note and pending proposal on this machine (sent whenever they change).
     case notes([Note])
     /// The sailing game's board for a session's workspace (answers the asking phone only).
@@ -593,7 +599,7 @@ enum ServerMsg: Decodable, Sendable {
         case shell, shells, code
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case rules, tasks, paused, ideas, briefs, brief, notes
+        case rules, tasks, paused, ideas, briefs, brief, notes, table
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion
         case sinceMs = "since_ms", items
@@ -668,6 +674,7 @@ enum ServerMsg: Decodable, Sendable {
                                         text: try c.decodeIfPresent(String.self, forKey: .text),
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
+        case "sizes": self = .sizes(try c.decode(SizeTable.self, forKey: .table))
         case "jobs": self = .jobs(try JobsSnapshot(from: decoder))
         case "job_run_reviewed":
             self = .jobRunReviewed(run: try c.decode(JobRun.self, forKey: .run),
@@ -732,7 +739,8 @@ enum ClientMsg: Encodable, Sendable {
     case listFolders(path: String?)
     /// `compare`: also start that agent with the same first message, both in one goal
     /// brief. `goal`: the first message becomes the new session's goal brief.
-    case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false)
+    /// `size`: the task's size, picking the agent's model and effort (nil: its default).
+    case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false, size: TaskSize? = nil)
     case getSessionBranches
     case reviewSessionBranch(session: String, action: SessionBranchAction)
     case createFolder(parent: String, name: String)
@@ -752,6 +760,11 @@ enum ClientMsg: Encodable, Sendable {
     case setNotifications(on: Bool, finished: Bool)
     case getRules
     case setRule(scope: String, text: String)
+    case getSizes
+    /// One cell of the size table; `model` "default": the agent's own.
+    case setSize(agent: AgentKind, size: TaskSize, model: String, effort: String?)
+    /// Back to the defaults: one agent's sizes, or (nil) every agent's.
+    case resetSizes(agent: AgentKind?)
     case getNotes
     /// `scope` empty: everywhere; a folder stands for its repo.
     case addNote(scope: String, text: String, pinned: Bool)
@@ -828,7 +841,7 @@ enum ClientMsg: Encodable, Sendable {
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
         case repo, key, pinned, job, run, sha256, worktree, action
-        case miles, coins
+        case miles, coins, size
     }
 
     func encode(to encoder: Encoder) throws {
@@ -939,7 +952,7 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("review_session_branch", forKey: .type)
             try c.encode(session, forKey: .session)
             try c.encode(action, forKey: .action)
-        case .startSession(let agent, let cwd, let prompt, let compare, let goal, let worktree):
+        case .startSession(let agent, let cwd, let prompt, let compare, let goal, let worktree, let size):
             try c.encode("start_session", forKey: .type)
             try c.encode(agent.rawValue, forKey: .agent)
             try c.encode(cwd, forKey: .cwd)
@@ -947,6 +960,7 @@ enum ClientMsg: Encodable, Sendable {
             try c.encodeIfPresent(compare?.rawValue, forKey: .compare)
             if goal { try c.encode(true, forKey: .goal) }
             if worktree { try c.encode(true, forKey: .worktree) }
+            try c.encodeIfPresent(size?.rawValue, forKey: .size)
         case .registerActivityToken(let kind, let token):
             try c.encode("register_activity_token", forKey: .type); try c.encode(kind, forKey: .kind)
             try c.encodeIfPresent(token, forKey: .token)
@@ -960,6 +974,17 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encodeIfPresent(id, forKey: .id)
         case .getRules:
             try c.encode("get_rules", forKey: .type)
+        case .getSizes:
+            try c.encode("get_sizes", forKey: .type)
+        case .setSize(let agent, let size, let model, let effort):
+            try c.encode("set_size", forKey: .type)
+            try c.encode(agent.rawValue, forKey: .agent)
+            try c.encode(size.rawValue, forKey: .size)
+            try c.encode(model, forKey: .model)
+            try c.encodeIfPresent(effort, forKey: .effort)
+        case .resetSizes(let agent):
+            try c.encode("reset_sizes", forKey: .type)
+            try c.encodeIfPresent(agent?.rawValue, forKey: .agent)
         case .getNotes:
             try c.encode("get_notes", forKey: .type)
         case .addNote(let scope, let text, let pinned):
@@ -1534,4 +1559,96 @@ struct ShellInfo: Decodable, Hashable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, cwd, name, openedMs = "opened_ms"
     }
+}
+
+// MARK: - Model by task size
+
+/// How big a piece of work is: picks the agent's model and effort.
+enum TaskSize: String, Codable, Sendable, CaseIterable, Identifiable {
+    case small, medium, large
+    var id: String { rawValue }
+    var label: String { rawValue.capitalized }
+}
+
+/// What a sized session was started with, and why ("small task → haiku (low effort)").
+struct SizeChoice: Codable, Hashable, Sendable {
+    var size: TaskSize?
+    /// Guessed from the prompt (`auto`), not said by whoever handed out the work.
+    var inferred: Bool = false
+    var model: String?
+    var effort: String?
+    var why: String
+
+    private enum K: String, CodingKey { case size, inferred, model, effort, why }
+
+    init(size: TaskSize?, inferred: Bool = false, model: String?, effort: String?, why: String) {
+        self.size = size; self.inferred = inferred; self.model = model; self.effort = effort; self.why = why
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: K.self)
+        size = (try? c.decodeIfPresent(TaskSize.self, forKey: .size)) ?? nil
+        inferred = (try? c.decodeIfPresent(Bool.self, forKey: .inferred)) ?? false
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        why = (try? c.decodeIfPresent(String.self, forKey: .why)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encodeIfPresent(size, forKey: .size)
+        if inferred { try c.encode(true, forKey: .inferred) }
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
+        try c.encode(why, forKey: .why)
+    }
+
+    /// "Small · haiku · low", for a header chip.
+    var short: String {
+        [size?.label, model, effort].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// One size for one agent; nil: the agent's own default.
+struct SizeEntry: Codable, Hashable, Sendable {
+    var model: String?
+    var effort: String?
+
+    /// "haiku, low effort", "default model, medium effort".
+    var label: String {
+        let m = model ?? "default model"
+        guard let effort else { return m }
+        return "\(m), \(effort) effort"
+    }
+}
+
+struct AgentSizes: Codable, Equatable, Sendable, Identifiable {
+    let agent: AgentKind
+    var small: SizeEntry
+    var medium: SizeEntry
+    var large: SizeEntry
+    var id: String { agent.rawValue }
+
+    func entry(_ size: TaskSize) -> SizeEntry {
+        switch size {
+        case .small: small
+        case .medium: medium
+        case .large: large
+        }
+    }
+}
+
+/// The size → model table, per agent.
+struct SizeTable: Codable, Equatable, Sendable {
+    var agents: [AgentSizes]
+
+    init(agents: [AgentSizes]) { self.agents = agents }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: K.self)
+        // An agent this app doesn't know is left out, not a failure.
+        agents = try c.decode(Lossy<AgentSizes>.self, forKey: .agents).values.filter { $0.agent != .unknown }
+    }
+
+    private enum K: String, CodingKey { case agents }
 }

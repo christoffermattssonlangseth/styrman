@@ -250,6 +250,7 @@ struct MacNewSessionSheet: View {
     @State private var folder: String?
     @State private var prompt = ""
     @State private var worktree = false
+    @State private var size: TaskSize?
 
     private var conn: DaemonConnection { selectedMachine ?? machines.current }
 
@@ -284,6 +285,13 @@ struct MacNewSessionSheet: View {
                 if conn.sessionBranchesSupported {
                     Toggle("Work in its own branch", isOn: $worktree)
                 }
+                if conn.sizeTable != nil {
+                    Picker("Size", selection: $size) {
+                        Text("Default").tag(TaskSize?.none)
+                        ForEach(TaskSize.allCases) { s in Text(s.label).tag(Optional(s)) }
+                    }
+                    .help("Picks the agent's model and effort (Settings › Model by task size on the phone; styr config sizes on the Mac)")
+                }
                 TextField("First message (optional)", text: $prompt, axis: .vertical)
                     .lineLimit(2...4)
             }
@@ -295,7 +303,7 @@ struct MacNewSessionSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Start") {
                     if let agent, let folder,
-                       conn.startSession(agent: agent, cwd: folder, prompt: prompt, worktree: worktree) {
+                       conn.startSession(agent: agent, cwd: folder, prompt: prompt, worktree: worktree, size: size) {
                         dismiss()
                     }
                 }
@@ -305,9 +313,10 @@ struct MacNewSessionSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 460, height: 320)
+        .frame(width: 460, height: 360)
         .onAppear {
             conn.listFolders(nil)
+            conn.getSizes()
             if agent == nil { agent = conn.folders?.agents.first }
             if folder == nil { folder = conn.folders?.recent.first }
         }

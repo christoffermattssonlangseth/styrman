@@ -12,6 +12,8 @@ struct NewSessionView: View {
     @State private var compare: AgentKind?
     @State private var makeGoal = false
     @State private var worktree = false
+    /// The task's size (nil: the agent's default model).
+    @State private var size: TaskSize?
     @State private var browsing: String?
     @State private var newFolderName = ""
     @State private var askNewFolder = false
@@ -20,6 +22,17 @@ struct NewSessionView: View {
     @State private var selectNext = false
 
     private var connection: DaemonConnection { machine ?? machines.current }
+
+    /// What the chosen size means for the chosen agent ("Claude starts on haiku, low effort").
+    nonisolated static func sizeFooter(table: SizeTable, agent: AgentKind?, size: TaskSize?) -> String {
+        guard let size else {
+            return "Small: a lookup, a rename, a one-file fix. Medium: a feature in a few files. Large: design, a tricky bug, a wide refactor. Default: the agent's own model."
+        }
+        guard let agent, let sizes = table.agents.first(where: { $0.agent == agent }) else {
+            return "The agent starts with the model and effort set for a \(size.rawValue) task (Settings › Model by task size)."
+        }
+        return "\(agent.displayName) starts on \(sizes.entry(size).label) (Settings › Model by task size)."
+    }
 
     private var hasFirstMessage: Bool {
         !firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -85,6 +98,22 @@ struct NewSessionView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     } else {
                         ProgressView()
+                    }
+                }
+
+                // Only once the Mac has said it knows sizes (a daemon from before ignores it).
+                if let table = connection.sizeTable {
+                    Section {
+                        Picker("Size", selection: $size) {
+                            Text("Default").tag(TaskSize?.none)
+                            ForEach(TaskSize.allCases) { s in Text(s.label).tag(Optional(s)) }
+                        }
+                        .pickerStyle(.segmented)
+                        .listRowBackground(Color.clear)
+                    } header: {
+                        Text("Size")
+                    } footer: {
+                        Text(NewSessionView.sizeFooter(table: table, agent: agent, size: size))
                     }
                 }
 
@@ -208,7 +237,8 @@ struct NewSessionView: View {
                                prompt: firstMessage,
                                compare: effectiveCompare,
                                goal: effectiveGoal,
-                               worktree: worktree
+                               worktree: worktree,
+                               size: size
                            ) {
                             dismiss()
                         }
@@ -217,7 +247,10 @@ struct NewSessionView: View {
                     .keyboardShortcut(.defaultAction)
                 }
             }
-            .onAppear { connection.listFolders(nil) }
+            .onAppear {
+                connection.listFolders(nil)
+                connection.getSizes()
+            }
             // A machine still connecting drops the request: ask again once it's there.
             .onChange(of: connection.state) { _, state in
                 if state == .connected, connection.folders == nil { connection.listFolders(browsing) }

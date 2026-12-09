@@ -147,6 +147,7 @@ private struct MachineSettings: View {
     @State private var confirmForget = false
     @State private var notify = true
     @State private var notifyFinished = true
+    @State private var showSizes = false
 
     var body: some View {
         Section {
@@ -185,6 +186,28 @@ private struct MachineSettings: View {
                     }
                 }
             }
+            // Once the Mac has said it knows sizes.
+            if connection.sizeTable != nil {
+                Button {
+                    showSizes = true
+                } label: {
+                    HStack {
+                        Label("Model by task size", systemImage: "ruler")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .sheet(isPresented: $showSizes) {
+                    #if targetEnvironment(macCatalyst)
+                    SizeTableView(connection: connection).macSheet(width: 520, height: 600)
+                    #else
+                    SizeTableView(connection: connection)
+                    #endif
+                }
+            }
             Toggle("Notifications", isOn: $notify)
                 .onChange(of: notify) { _, on in connection.notify = on }
             Toggle("When a turn finishes", isOn: $notifyFinished)
@@ -214,6 +237,7 @@ private struct MachineSettings: View {
         .onAppear {
             notify = connection.notify
             notifyFinished = connection.notifyFinished
+            connection.getSizes()
         }
     }
 
