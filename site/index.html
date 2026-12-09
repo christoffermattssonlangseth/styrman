@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Styrman — Steer your coding agents from anywhere</title>
-<meta name="description" content="Follow Claude Code, Codex and Antigravity from your phone. Approve commands, send the next prompt, listen to replies, and let your agents ask each other. Free and open source.">
+<meta name="description" content="Follow Claude Code, Codex and Antigravity from your phone. Approve commands, review changes, see whether the tests really pass, and start the day with a brief of what your agents did overnight. Free and open source.">
 <meta name="theme-color" content="#0c1a22">
 <link rel="canonical" href="https://getstyrman.app/">
 <link rel="icon" href="assets/helm.svg" type="image/svg+xml">
@@ -12,7 +12,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Styrman">
 <meta property="og:title" content="Styrman — Leave your desk. Stay at the helm.">
-<meta property="og:description" content="Follow Claude Code, Codex and Antigravity from your phone: approve commands, send the next prompt, listen to replies. Free, open source, and runs on your own Mac.">
+<meta property="og:description" content="Follow Claude Code, Codex and Antigravity from your phone: approve commands, send the next prompt, review changes, and see whether the tests pass. Free, open source, and runs on your own machines.">
 <meta property="og:url" content="https://getstyrman.app/">
 <meta property="og:image" content="https://getstyrman.app/images/og.png">
 <meta property="og:image:width" content="1200">
@@ -166,6 +166,8 @@
           <code>cargo test -p upload</code>
           <div class="mc-btns"><span class="mc-allow">✓ Allow once</span><span>Always allow</span><span>Deny</span></div>
         </div>
+        <p class="learn"><span class="learn-ic" aria-hidden="true">✓</span><span>Allowed 5 times in harbor. <b>Always allow it here?</b></span></p>
+        <p class="fine">It learns what you always allow, and offers a rule. Never for deletes, <code>git push</code> or <code>curl</code>.</p>
       </article>
 
       <article class="cell c-status reveal">
@@ -179,6 +181,93 @@
         </ul>
       </article>
 
+      <article class="cell dark c-brief reveal">
+        <p class="cell-kicker">Morning brief</p>
+        <h3>What happened while you slept</h3>
+        <p>One card on what every agent did overnight, what waits for you and what broke. Each row is a tap from its session. Pushed at a time you pick, if you like.</p>
+        <ul class="brief">
+          <li><span class="av av-claude">✳</span><b>harbor</b><span>Retry with backoff, 4 files</span><em class="ok">✓ Tests pass</em></li>
+          <li><span class="av av-codex">&lt;/&gt;</span><b>lighthouse</b><span>Waiting for your answer</span><em class="wait">Needs you</em></li>
+          <li><span class="av av-agy">⚛</span><b>beacon</b><span>Docs for --offline</span><em class="bad">✗ 2 failing</em></li>
+        </ul>
+      </article>
+
+      <article class="cell c-checked reveal">
+        <p class="cell-kicker">Done, checked</p>
+        <h3>Know if “done” is done</h3>
+        <p>When a turn changed code, Styrman runs the project's own tests and puts the verdict under the reply.</p>
+        <p class="verdict ok">✓ Checked: 214 tests pass · 38s</p>
+        <p class="verdict bad">✗ Claims done, tests fail: 3 failing</p>
+      </article>
+
+      <article class="cell c-review reveal">
+        <p class="cell-kicker">Review</p>
+        <h3>Review a change from your phone</h3>
+        <p>Tap a line of the diff and leave a comment. Send them all to the agent as one review, like a pull request.</p>
+        <div class="diff" aria-hidden="true">
+          <p class="d-del">− let delay = 500;</p>
+          <p class="d-add on">+ let delay = base * 2u64.pow(n);</p>
+          <p class="d-note">Cap this at 30 s?</p>
+          <p class="d-add">+ sleep(delay).await;</p>
+        </div>
+        <p class="send-review"><span>2 comments</span><b>Send review</b></p>
+      </article>
+
+      <article class="cell c-undo reveal">
+        <p class="cell-kicker">Undo</p>
+        <h3>Undo a turn</h3>
+        <p>Before each turn Styrman quietly saves the folder, without touching your git history. Revert a turn after seeing what would change.</p>
+        <ul class="turns" aria-hidden="true">
+          <li><span>Turn 3</span>Rename the config keys</li>
+          <li class="sel"><span>Turn 4</span>Switch to async uploads<b>Revert this turn</b></li>
+        </ul>
+      </article>
+
+      <article class="cell c-notes reveal">
+        <p class="cell-kicker">Shared notes</p>
+        <h3>One notebook for every agent</h3>
+        <p>Decisions, gotchas, commands that must not be run. Every agent reads them when it starts, and can suggest new ones for you to add.</p>
+        <ul class="notes" aria-hidden="true">
+          <li class="pin">Never run <code>db reset</code> on staging</li>
+          <li>Tests need <code>TZ=UTC</code></li>
+          <li class="sugg"><span>Claude suggests</span>Use the v2 upload API<b>Add</b></li>
+        </ul>
+      </article>
+
+      <article class="cell c-crew reveal">
+        <p class="cell-kicker">The crew</p>
+        <h3>See the crew</h3>
+        <p>When agents ask each other for help, a strip shows the lead and its helpers as they talk. Tap one to switch.</p>
+        <div class="crew" aria-hidden="true">
+          <span class="av av-claude">✳</span><i class="line"><i class="dot"></i></i><span class="av av-codex">&lt;/&gt;</span><i class="line"></i><span class="av av-agy">⚛</span>
+        </div>
+        <p class="crew-cap"><b>harbor</b> lead · 2 helpers</p>
+      </article>
+
+      <article class="cell c-shell reveal">
+        <p class="cell-kicker">Your machine</p>
+        <h3>Your own terminal, and your files</h3>
+        <p>Open a shell from the app, yours alone. Browse folders read-only, with git badges and code in colour. Secrets are never shown.</p>
+        <div class="files" aria-hidden="true">
+          <p><span class="f-ic">▸</span>src</p>
+          <p><span class="f-ic">·</span>upload.rs<em class="m">M</em></p>
+          <p><span class="f-ic">·</span>retry.rs<em class="a">A</em></p>
+          <p class="f-sh"><span class="t-ok">$</span> git log --oneline -3</p>
+        </div>
+      </article>
+
+      <article class="cell c-new reveal">
+        <p class="cell-kicker">Any machine</p>
+        <h3>Start anywhere, keep going</h3>
+        <p>Start a session on any paired machine. Run Styrman on a Linux server so work goes on with the laptop closed, or continue a session on your other Mac.</p>
+        <div class="picker">
+          <div class="seg"><span>MacBook</span><span class="on">Server</span><span>Mac mini</span></div>
+          <p class="pk-row"><span class="pk-ic">▣</span>harbor <em>⎇ main</em></p>
+          <p class="pk-row sel"><span class="pk-ic">✓</span>lighthouse <em>⎇ fix-tz</em></p>
+          <p class="pk-row new"><span class="pk-ic">→</span>Continue on Mac mini</p>
+        </div>
+      </article>
+
       <article class="cell c-voice reveal">
         <p class="cell-kicker">Voice</p>
         <h3>Talk or listen</h3>
@@ -188,18 +277,6 @@
           <div class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
         </div>
         <p class="quote">“Looks good. Backoff is capped at 30 seconds and jittered.”</p>
-      </article>
-
-      <article class="cell c-new reveal">
-        <p class="cell-kicker">Start anywhere</p>
-        <h3>Start a session from your phone</h3>
-        <p>Pick an agent and a folder on your Mac, or make a new one. It opens in a new cmux tab, already shared with you.</p>
-        <div class="picker">
-          <div class="seg"><span class="on">Claude</span><span>Codex</span><span>agy</span></div>
-          <p class="pk-row"><span class="pk-ic">▣</span>harbor <em>⎇ main</em></p>
-          <p class="pk-row sel"><span class="pk-ic">✓</span>lighthouse <em>⎇ fix-tz</em></p>
-          <p class="pk-row new"><span class="pk-ic">+</span>New folder…</p>
-        </div>
       </article>
 
       <article class="cell c-ask reveal">
@@ -233,14 +310,35 @@
 
       <article class="cell c-usage reveal">
         <p class="cell-kicker">Usage</p>
-        <h3>Check your headroom</h3>
-        <p>With Karv on your Mac, see how much of each plan's window is left and when it resets.</p>
+        <h3>Route work by budget</h3>
+        <p>See how much room each agent has left. When one runs out mid-session, one tap hands the work to another.</p>
         <div class="rings">
           <div class="ring" style="--c:var(--claude)"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="16"/><circle class="arc" cx="20" cy="20" r="16" data-arc="42"/></svg><b data-count-to="42" data-count-suffix="%">42%</b><span>Claude</span></div>
           <div class="ring" style="--c:var(--codex)"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="16"/><circle class="arc" cx="20" cy="20" r="16" data-arc="63"/></svg><b data-count-to="63" data-count-suffix="%">63%</b><span>Codex</span></div>
           <div class="ring" style="--c:var(--agy)"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="16"/><circle class="arc" cx="20" cy="20" r="16" data-arc="18"/></svg><b data-count-to="18" data-count-suffix="%">18%</b><span>Gemini</span></div>
         </div>
+        <p class="send-review route"><span>Claude is out until 14:00</span><b>Continue with Codex</b></p>
       </article>
+      <article class="cell c-jobs reveal">
+        <p class="cell-kicker">Recurring jobs</p>
+        <h3>Standing orders</h3>
+        <p>Give an agent a job to run on a schedule, or when files land in a folder. Each run works in its own branch and waits for your approval. Nothing is pushed.</p>
+        <pre class="toml" aria-hidden="true"><span class="t-dim"># .styrman/jobs.toml</span>
+[[job]]
+name  = <span class="t-str">"deps"</span>
+agent = <span class="t-str">"codex"</span>
+schedule = <span class="t-str">"weekdays 07:00"</span></pre>
+      </article>
+    </div>
+
+    <div class="teams reveal">
+      <h3>For labs and teams</h3>
+      <ul>
+        <li><b>Team mode.</b> Share a Mac or server with roles, workspaces and approvals routed to the right people, with an audit log.</li>
+        <li><b>Night runs.</b> Lock a plan for an experiment and wake up to a verdict and a chart.</li>
+        <li><b>Results.</b> Every figure an agent shows is kept with the code, command and inputs that made it.</li>
+        <li><b>Card decks.</b> Label images from your phone with a swipe, for the agent that asked.</li>
+      </ul>
     </div>
   </div>
 </section>
