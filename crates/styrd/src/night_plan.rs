@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::time::Duration;
+use styr_core::ids::AgentKind;
 use styr_core::night::NightKind;
 
 use super::stats::MetricDef;
@@ -36,8 +37,74 @@ pub struct Plan {
     // Explore.
     #[serde(default)]
     pub direction: Option<String>,
+    /// `{claude: 2, codex: 1}`: how many attempts each agent makes at the direction.
     #[serde(default)]
     pub agents: Option<serde_yaml::Value>,
+    /// Numbers in the folder's ideas list; each becomes an attempt of its own.
+    #[serde(default)]
+    pub ideas: Vec<u32>,
+    /// A command styrd runs in each attempt's worktree (and the base) at the end;
+    /// the numbers it prints are reported, always as exploratory.
+    #[serde(default)]
+    pub eval: Option<String>,
+    /// Same as `budget.stop_at` (one or the other).
+    #[serde(default)]
+    pub stop_at: Option<String>,
+    #[serde(default)]
+    pub unattended: Option<Unattended>,
+}
+
+/// What a night's agents may do while nobody is there to answer.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Unattended {
+    /// `inside_worktree`, command prefixes (`cargo test`, `python eval/`) or
+    /// tool names (`WebSearch`).
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// `workspace_rules`: the workspace's (or your own) Always allow rules too.
+    #[serde(default)]
+    pub also: Option<serde_yaml::Value>,
+    /// `deny_and_log`, the only choice: a night never waits for an answer.
+    #[serde(default)]
+    pub otherwise: Option<String>,
+}
+
+/// The allow-list word for edits, reads and searches inside the attempt's worktree.
+pub const INSIDE_WORKTREE: &str = "inside_worktree";
+pub const WORKSPACE_RULES: &str = "workspace_rules";
+pub const DENY_AND_LOG: &str = "deny_and_log";
+/// Minutes an explore attempt gets when the plan doesn't say.
+pub const DEFAULT_ATTEMPT_MINUTES: u32 = 60;
+/// The most attempts one explore night makes.
+pub const MAX_ATTEMPTS: usize = 12;
+
+impl Unattended {
+    /// The `also` entries, as written.
+    pub fn also_list(&self) -> Vec<String> {
+        match &self.also {
+            None => vec![],
+            Some(serde_yaml::Value::String(s)) => vec![s.clone()],
+            Some(serde_yaml::Value::Sequence(v)) => v
+                .iter()
+                .map(|x| x.as_str().map(str::to_owned).unwrap_or_else(|| format!("{x:?}")))
+                .collect(),
+            Some(other) => vec![format!("{other:?}")],
+        }
+    }
+
+    pub fn workspace_rules(&self) -> bool {
+        self.also_list().iter().any(|a| a == WORKSPACE_RULES)
+    }
+
+    /// Without an `unattended` section: edits inside the worktree, nothing else.
+    pub fn default_rules() -> Unattended {
+        Unattended {
+            allow: vec![INSIDE_WORKTREE.into()],
+            also: None,
+            otherwise: Some(DENY_AND_LOG.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -120,6 +187,31 @@ pub struct Budget {
     pub stop_at: Option<String>,
     #[serde(default)]
     pub max_agent_usage: Option<serde_yaml::Value>,
+    /// Explore: minutes each attempt may work.
+    #[serde(default)]
+    pub per_agent_minutes: Option<u32>,
+    /// Explore: agent-minutes across all attempts (3 agents for an hour = 180).
+    #[serde(default)]
+    pub total_minutes: Option<u32>,
+}
+
+/// `60%` or `0.6` → 0.6.
+pub fn fraction(v: &serde_yaml::Value) -> Result<f64> {
+    let f = match v {
+        serde_yaml::Value::Number(n) => n.as_f64().context("not a number")?,
+        serde_yaml::Value::String(s) => {
+            let s = s.trim();
+            match s.strip_suffix('%') {
+                Some(p) => p.trim().parse::<f64>().map(|p| p / 100.0)?,
+                None => s.parse::<f64>()?,
+            }
+        }
+        _ => bail!("expected a share like 60%"),
+    };
+    if !(f > 0.0 && f <= 1.0) {
+        bail!("expected a share above 0% and at most 100%");
+    }
+    Ok(f)
 }
 
 /// Data-analysis checks (step 4 runs them; parsed and shown now).
@@ -255,19 +347,203 @@ impl Plan {
             })
     }
 
+    /// `agents: {claude: 2, codex: 1}` as (agent, attempts), in the plan's order.
+    pub fn agent_counts(&self) -> std::result::Result<Vec<(AgentKind, u32)>, String> {
+        let Some(v) = &self.agents else {
+            return Ok(vec![]);
+        };
+        let serde_yaml::Value::Mapping(m) = v else {
+            return Err("`agents` should say how many of each, like {claude: 2, codex: 1}".into());
+        };
+        let mut out: Vec<(AgentKind, u32)> = vec![];
+        for (k, count) in m {
+            let name = k.as_str().unwrap_or_default();
+            let agent: AgentKind = match name.parse() {
+                Ok(AgentKind::Pty) | Err(_) => {
+                    return Err(format!(
+                        "`agents`: {name:?} isn't an agent (claude, codex or agy)"
+                    ));
+                }
+                Ok(a) => a,
+            };
+            let Some(count) = count.as_u64().filter(|c| (1..=6).contains(c)) else {
+                return Err(format!("`agents.{name}`: say how many, 1 to 6"));
+            };
+            if out.iter().any(|(a, _)| *a == agent) {
+                return Err(format!("`agents`: {name} is listed twice"));
+            }
+            out.push((agent, count as u32));
+        }
+        Ok(out)
+    }
+
+    /// The stop time, wherever the plan put it.
+    pub fn stop_at_clock(&self) -> Option<&str> {
+        self.stop_at
+            .as_deref()
+            .or_else(|| self.budget.as_ref().and_then(|b| b.stop_at.as_deref()))
+    }
+
+    /// Minutes each explore attempt may work.
+    pub fn attempt_minutes(&self) -> u32 {
+        self.budget
+            .as_ref()
+            .and_then(|b| b.per_agent_minutes)
+            .unwrap_or(DEFAULT_ATTEMPT_MINUTES)
+    }
+
+    /// Agent-minutes for the whole night, if capped.
+    pub fn total_minutes(&self) -> Option<u32> {
+        self.budget.as_ref().and_then(|b| b.total_minutes)
+    }
+
+    /// How much of an agent's usage window it may have used before the night
+    /// leaves it out (or stops it): `max_agent_usage`, else 90%.
+    pub fn usage_share(&self) -> f64 {
+        self.budget
+            .as_ref()
+            .and_then(|b| b.max_agent_usage.as_ref())
+            .and_then(|v| fraction(v).ok())
+            .unwrap_or(0.9)
+    }
+
+    /// What its agents may do unattended.
+    pub fn unattended_rules(&self) -> Unattended {
+        self.unattended
+            .clone()
+            .unwrap_or_else(Unattended::default_rules)
+    }
+
+    fn validate_explore(&self, p: &mut Vec<String>, n: &mut Vec<String>) {
+        let direction = self
+            .direction
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty());
+        let agents = match self.agent_counts() {
+            Ok(a) => a,
+            Err(e) => {
+                p.push(e);
+                vec![]
+            }
+        };
+        if !direction && self.ideas.is_empty() {
+            p.push("an explore plan needs a `direction` (or `ideas: [n, …]` from the folder's ideas)".into());
+        }
+        if direction && self.agents.is_none() {
+            p.push("say which `agents` try the direction, like {claude: 2, codex: 1}".into());
+        }
+        if !direction && self.agents.is_some() {
+            p.push("`agents` work on the `direction`; give one".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for i in &self.ideas {
+            if *i == 0 {
+                p.push("`ideas` are numbered from 1, as `styr ideas` lists them".into());
+            } else if !seen.insert(*i) {
+                p.push(format!("idea {i} is listed twice"));
+            }
+        }
+        let attempts =
+            self.ideas.len() + agents.iter().map(|(_, c)| *c as usize).sum::<usize>();
+        if attempts > MAX_ATTEMPTS {
+            p.push(format!(
+                "{attempts} attempts is too many for one night (at most {MAX_ATTEMPTS})"
+            ));
+        }
+        for (key, value) in [
+            ("variants", !self.variants.is_empty()),
+            ("evaluation", self.evaluation.is_some()),
+            ("metrics", self.metrics.is_some()),
+            ("checks", !self.checks.is_empty()),
+            ("alpha", self.alpha.is_some()),
+        ] {
+            if value {
+                p.push(format!(
+                    "`{key}` is for confirm plans; an explore night has no verdict (use `eval` for exploratory numbers)"
+                ));
+            }
+        }
+        if let Some(b) = &self.budget {
+            if b.per_agent_minutes.is_some_and(|m| m == 0 || m > 720) {
+                p.push("`budget.per_agent_minutes` should be 1 to 720".into());
+            }
+            if b.total_minutes == Some(0) {
+                p.push("`budget.total_minutes` must be at least 1".into());
+            }
+            if let Some(v) = &b.max_agent_usage
+                && let Err(e) = fraction(v)
+            {
+                p.push(format!("`budget.max_agent_usage`: {e}"));
+            }
+        }
+        if self.budget.as_ref().is_none_or(|b| b.per_agent_minutes.is_none()) {
+            n.push(format!(
+                "no `budget.per_agent_minutes`: each attempt gets {DEFAULT_ATTEMPT_MINUTES} minutes"
+            ));
+        }
+        if self.stop_at.is_some() && self.budget.as_ref().is_some_and(|b| b.stop_at.is_some()) {
+            p.push("give `stop_at` once (top level or under `budget`)".into());
+        }
+        for (key, t) in [
+            ("stop_at", self.stop_at.as_ref()),
+            ("budget.stop_at", self.budget.as_ref().and_then(|b| b.stop_at.as_ref())),
+            ("start_at", self.start_at.as_ref()),
+        ] {
+            if let Some(t) = t
+                && let Err(e) = clock(t)
+            {
+                p.push(format!("`{key}`: {e}"));
+            }
+        }
+        match &self.eval {
+            Some(e) if e.trim().is_empty() => p.push("`eval` is empty".into()),
+            Some(_) => n.push(
+                "`eval` runs in each attempt's worktree and on the base; its numbers are exploratory, never a verdict"
+                    .into(),
+            ),
+            None => {}
+        }
+        match &self.unattended {
+            None => n.push(
+                "no `unattended`: agents may edit inside their worktree; everything else is refused and logged"
+                    .into(),
+            ),
+            Some(u) => {
+                for a in &u.allow {
+                    let a = a.trim();
+                    if a.is_empty() {
+                        p.push("`unattended.allow` has an empty entry".into());
+                    } else if a != INSIDE_WORKTREE && crate::daemon::learn::risky_command(a)
+                    {
+                        p.push(format!(
+                            "`unattended.allow`: {a:?} can't be allowed unattended (it can push, delete or run anything)"
+                        ));
+                    }
+                }
+                for a in u.also_list() {
+                    if a != WORKSPACE_RULES {
+                        p.push(format!(
+                            "`unattended.also`: {a:?}; the only choice is {WORKSPACE_RULES}"
+                        ));
+                    }
+                }
+                if let Some(o) = &u.otherwise
+                    && o != DENY_AND_LOG
+                {
+                    p.push(format!(
+                        "`unattended.otherwise`: {o:?}; a night never waits for an answer, so it's {DENY_AND_LOG}"
+                    ));
+                }
+            }
+        }
+    }
+
     /// Problems that stop this plan from running now, and notes that don't.
     pub fn validate(&self) -> (Vec<String>, Vec<String>) {
         let mut p = vec![];
         let mut n = vec![];
         if self.kind == NightKind::Explore {
-            if self
-                .direction
-                .as_deref()
-                .is_none_or(|d| d.trim().is_empty())
-            {
-                p.push("an explore plan needs a `direction`".into());
-            }
-            p.push("explore nights aren't built yet; only confirm nights run for now".into());
+            self.validate_explore(&mut p, &mut n);
             return (p, n);
         }
         if self.direction.is_some() || self.agents.is_some() {
@@ -275,6 +551,15 @@ impl Plan {
                 "`direction` and `agents` are for explore plans; a confirm night ignores them"
                     .into(),
             );
+        }
+        if !self.ideas.is_empty() || self.eval.is_some() || self.unattended.is_some() {
+            n.push(
+                "`ideas`, `eval` and `unattended` are for explore plans; a confirm night ignores them"
+                    .into(),
+            );
+        }
+        if self.stop_at.is_some() {
+            p.push("put `stop_at` under `budget` in a confirm plan".into());
         }
         if self.baseline.as_deref().is_none_or(|b| b.trim().is_empty()) {
             p.push("`baseline` is missing (a branch or commit)".into());
@@ -540,11 +825,111 @@ budget: { stop_at: "25:00" }
     }
 
     #[test]
-    fn explore_plans_parse_but_dont_run_yet() {
+    fn the_explore_template_parses_and_is_runnable() {
         let p = Plan::parse(&styr_core::night::plan_template(NightKind::Explore, "wide")).unwrap();
         assert_eq!(p.kind, NightKind::Explore);
-        let (problems, _) = p.validate();
-        assert!(problems.iter().any(|p| p.contains("aren't built yet")));
+        let (problems, notes) = p.validate();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            p.agent_counts().unwrap(),
+            [(AgentKind::Claude, 2), (AgentKind::Codex, 1)]
+        );
+        assert_eq!(p.attempt_minutes(), 60);
+        assert_eq!(p.total_minutes(), Some(240));
+        assert_eq!(p.stop_at_clock(), Some("07:30"));
+        assert!((p.usage_share() - 0.8).abs() < 1e-9);
+        let u = p.unattended_rules();
+        assert!(u.workspace_rules());
+        assert_eq!(u.allow, ["inside_worktree", "cargo test", "cargo build"]);
+    }
+
+    #[test]
+    fn an_explore_plan_from_ideas_needs_no_direction() {
+        let p = Plan::parse("kind: explore\nideas: [3, 7]\neval: python eval/quick.py\nstop_at: \"06:00\"\n")
+            .unwrap();
+        let (problems, notes) = p.validate();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(notes.iter().any(|n| n.contains("exploratory")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("no `unattended`")), "{notes:?}");
+        assert_eq!(p.ideas, [3, 7]);
+        assert_eq!(p.stop_at_clock(), Some("06:00"));
+        assert_eq!(p.unattended_rules().allow, [INSIDE_WORKTREE]);
+        assert!(!p.unattended_rules().workspace_rules());
+    }
+
+    #[test]
+    fn explore_mistakes_are_named() {
+        assert!(
+            Plan::parse("kind: explore\nunattended: { allow: [x], otherwse: deny_and_log }\n")
+                .unwrap_err()
+                .to_string()
+                .contains("otherwse")
+        );
+        assert!(
+            Plan::parse("kind: explore\nbudget: { per_agent_minute: 5 }\n")
+                .unwrap_err()
+                .to_string()
+                .contains("per_agent_minute")
+        );
+        let p = Plan::parse(
+            r#"
+kind: explore
+agents: { claude: 2, gpt: 1 }
+ideas: [0, 2, 2]
+variants: [{ name: A, ref: x }]
+metrics: { primary: { name: s, better: lower } }
+eval: " "
+stop_at: "07:00"
+budget: { stop_at: "08:00", per_agent_minutes: 0, total_minutes: 0, max_agent_usage: 150% }
+unattended:
+  allow: [inside_worktree, "git push", "rm -rf", ""]
+  also: [workspace_rules, everything]
+  otherwise: wait
+"#,
+        )
+        .unwrap();
+        let all = p.validate().0.join("\n");
+        for want in [
+            "\"gpt\" isn't an agent",
+            "work on the `direction`",
+            "numbered from 1",
+            "idea 2 is listed twice",
+            "`variants` is for confirm plans",
+            "`metrics` is for confirm plans",
+            "`eval` is empty",
+            "give `stop_at` once",
+            "per_agent_minutes",
+            "total_minutes",
+            "max_agent_usage",
+            "\"git push\" can't be allowed unattended",
+            "\"rm -rf\" can't be allowed",
+            "empty entry",
+            "\"everything\"; the only choice",
+            "never waits for an answer",
+        ] {
+            assert!(all.contains(want), "missing {want:?} in:\n{all}");
+        }
+        let p = Plan::parse("kind: explore\ndirection: go\n").unwrap();
+        assert!(p.validate().0.iter().any(|e| e.contains("which `agents`")));
+        let p = Plan::parse("kind: explore\ndirection: go\nagents: { codex: 9 }\n").unwrap();
+        assert!(p.validate().0.iter().any(|e| e.contains("1 to 6")));
+        let p = Plan::parse("kind: explore\ndirection: go\nagents: { claude: 6, codex: 6, agy: 1 }\n").unwrap();
+        assert!(p.validate().0.iter().any(|e| e.contains("too many")));
+        let p = Plan::parse("kind: explore\ndirection: go\nagents: [claude]\n").unwrap();
+        assert!(p.validate().0.iter().any(|e| e.contains("how many of each")));
+    }
+
+    #[test]
+    fn confirm_plans_say_explore_keys_are_ignored() {
+        let mut text = DOC_PLAN.replace("kind: confirm            # or explore", "kind: confirm");
+        text.push_str("ideas: [1]\nstop_at: \"07:00\"\n");
+        let (problems, notes) = Plan::parse(&text).unwrap().validate();
+        assert!(notes.iter().any(|n| n.contains("`ideas`, `eval`")), "{notes:?}");
+        assert!(problems.iter().any(|p| p.contains("under `budget`")), "{problems:?}");
+        assert_eq!(fraction(&serde_yaml::from_str("60%").unwrap()).unwrap(), 0.6);
+        assert_eq!(fraction(&serde_yaml::from_str("0.5").unwrap()).unwrap(), 0.5);
+        assert!(fraction(&serde_yaml::from_str("0").unwrap()).is_err());
     }
 
     #[test]

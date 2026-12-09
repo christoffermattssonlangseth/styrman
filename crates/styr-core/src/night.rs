@@ -382,15 +382,29 @@ budget:
 "#
         ),
         NightKind::Explore => format!(
-            r#"# Night run "{name}": an explore night. Not built yet: Styrman can check this
-# plan but won't run it. Explore results are leads, never wins.
+            r#"# Night run "{name}": an explore night. Agents try things in parallel, each in
+# its own worktree and branch; in the morning you get a lab notebook of leads
+# (with evidence) and dead ends. Everything is exploratory: a lead is worth
+# confirming, never a win. Check it with `styr night check {name}`, start it with
+# `styr night start {name}`.
 kind: explore
 title: {name}
-direction: Say what to try.
-agents: {{ claude: 1, codex: 1 }}
+direction: Say what to try, and what a good lead would show.
+agents: {{ claude: 2, codex: 1 }}   # how many attempts each agent makes
+# ideas: [3, 7]                    # also try these ideas from `styr ideas` (one attempt each,
+#                                  # by the agent the idea names)
+# baseline: main                   # the branch attempts start from (default: the checked-out one)
+# eval: python eval/quick.py       # run in each worktree at the end; numbers are exploratory
 budget:
-  stop_at: "07:30"
-  max_agent_usage: 60%
+  per_agent_minutes: 60            # each attempt stops after this
+  total_minutes: 240               # agent-minutes for the whole night
+  max_agent_usage: 80%             # leave out (or stop) an agent past this much of its window
+  stop_at: "07:30"                 # everything stops here; the notebook is written
+unattended:                        # nobody is awake to press Allow
+  allow: [inside_worktree, "cargo test", "cargo build"]
+  also: workspace_rules            # your Always allow rules too
+  otherwise: deny_and_log          # never wait; the notebook lists what was refused
+# Writes outside an attempt's own worktree are always refused.
 "#
         ),
     }
