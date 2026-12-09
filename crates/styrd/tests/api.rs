@@ -600,6 +600,12 @@ async fn rules_and_pipeline_phone_protocol() {
         panic!("expected rules")
     };
     assert_eq!(rules[0].text, "Use local fixtures");
+    // Rules are notes now: every phone hears the change as notes.
+    for socket in [&mut ws, &mut observer] {
+        assert!(
+            matches!(recv(socket).await, ServerMsg::Notes { notes } if notes[0].text == "Use local fixtures")
+        );
+    }
 
     send(&mut ws, json!({"type":"list_tasks"})).await;
     assert!(
@@ -679,6 +685,139 @@ async fn ideas_sync_phone_and_cli_changes_to_all_connections() {
     d.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notes_sync_to_every_phone_and_proposals_wait() {
+    let d = Daemon::start().await;
+    let (url, token) = paired_phone(&d).await;
+    let mut phone = connect(&url, &token).await.unwrap();
+    let mut observer = connect(&url, &token).await.unwrap();
+    for ws in [&mut phone, &mut observer] {
+        assert!(matches!(recv(ws).await, ServerMsg::Hello { .. }));
+        assert!(matches!(recv(ws).await, ServerMsg::Sessions { .. }));
+    }
+    send(&mut phone, json!({"type": "get_notes"})).await;
+    assert!(matches!(recv(&mut phone).await, ServerMsg::Notes { notes } if notes.is_empty()));
+
+    send(
+        &mut phone,
+        json!({"type": "add_note", "scope": "", "text": "Use local fixtures", "pinned": true}),
+    )
+    .await;
+    let mut id = 0;
+    for ws in [&mut phone, &mut observer] {
+        let ServerMsg::Notes { notes } = recv(ws).await else {
+            panic!("expected notes")
+        };
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].pinned && !notes[0].proposed);
+        assert_eq!(notes[0].by, "you");
+        id = notes[0].id;
+    }
+    send(
+        &mut phone,
+        json!({"type": "edit_note", "id": id, "pinned": false}),
+    )
+    .await;
+    assert!(matches!(recv(&mut phone).await, ServerMsg::Notes { notes } if !notes[0].pinned));
+    let _ = recv(&mut observer).await;
+
+    // A proposal (as a team member would send it) waits; dismissing it removes it.
+    send(
+        &mut phone,
+        json!({"type": "propose_note", "scope": "", "text": "Never force-push"}),
+    )
+    .await;
+    let ServerMsg::Notes { notes } = recv(&mut phone).await else {
+        panic!("expected notes")
+    };
+    let proposal = notes.iter().find(|n| n.proposed).unwrap().id;
+    let Response::Rules { text } = d
+        .call(Request::RulesFor {
+            cwd: "/fixture".into(),
+        })
+        .await
+    else {
+        panic!("expected rules")
+    };
+    assert!(
+        !text.unwrap().contains("force-push"),
+        "a proposal reaches no agent"
+    );
+    send(&mut phone, json!({"type": "dismiss_note", "id": proposal})).await;
+    assert!(matches!(recv(&mut phone).await, ServerMsg::Notes { notes } if notes.len() == 1));
+    // Deciding twice is an error, not a crash.
+    send(&mut phone, json!({"type": "accept_note", "id": proposal})).await;
+    assert!(matches!(recv(&mut phone).await, ServerMsg::Error { .. }));
+    send(&mut phone, json!({"type": "delete_note", "id": id})).await;
+    assert!(matches!(recv(&mut phone).await, ServerMsg::Notes { notes } if notes.is_empty()));
+    d.stop().await;
+}
+
+/// Team mode: owners and approvers add and decide notes; members only propose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_members_propose_notes_and_approvers_decide() {
+    let d = Daemon::start().await;
+    let owner = add_team_person(&d, "Ana", "owner").await;
+    let member = add_team_person(&d, "Mia", "member").await;
+    let viewer = add_team_person(&d, "Vik", "viewer").await;
+    enable_team_mode(&d).await;
+
+    let (url, member_phone) = pair_for_person(&d, &member.id).await;
+    let mut member_ws = open_team_socket(&url, &member_phone.token).await;
+    for refused in [
+        json!({"type": "add_note", "scope": "", "text": "x"}),
+        json!({"type": "set_rule", "scope": "", "text": "x"}),
+        json!({"type": "accept_note", "id": 1}),
+        json!({"type": "dismiss_note", "id": 1}),
+        json!({"type": "edit_note", "id": 1, "text": "y"}),
+        json!({"type": "delete_note", "id": 1}),
+    ] {
+        send(&mut member_ws, refused).await;
+        expect_team_denial(&mut member_ws).await;
+    }
+    send(
+        &mut member_ws,
+        json!({"type": "propose_note", "scope": "", "text": "Ask Ana before deploys"}),
+    )
+    .await;
+    let ServerMsg::Notes { notes } = recv(&mut member_ws).await else {
+        panic!("expected notes")
+    };
+    assert!(notes[0].proposed);
+    assert_eq!(notes[0].by, "Mia");
+
+    let (url, viewer_phone) = pair_for_person(&d, &viewer.id).await;
+    let mut viewer_ws = open_team_socket(&url, &viewer_phone.token).await;
+    send(
+        &mut viewer_ws,
+        json!({"type": "propose_note", "scope": "", "text": "x"}),
+    )
+    .await;
+    expect_team_denial(&mut viewer_ws).await;
+    send(&mut viewer_ws, json!({"type": "get_notes"})).await;
+    assert!(matches!(recv(&mut viewer_ws).await, ServerMsg::Notes { notes } if notes.len() == 1));
+
+    let (url, owner_phone) = pair_for_person(&d, &owner.id).await;
+    let mut owner_ws = open_team_socket(&url, &owner_phone.token).await;
+    send(
+        &mut owner_ws,
+        json!({"type": "accept_note", "id": notes[0].id}),
+    )
+    .await;
+    assert!(
+        matches!(recv(&mut owner_ws).await, ServerMsg::Notes { notes } if !notes[0].proposed && notes[0].by == "Mia")
+    );
+    send(
+        &mut owner_ws,
+        json!({"type": "add_note", "scope": "", "text": "Owner's note"}),
+    )
+    .await;
+    assert!(
+        matches!(recv(&mut owner_ws).await, ServerMsg::Notes { notes } if notes.iter().any(|n| n.by == "Ana"))
+    );
+    d.stop().await;
+}
+
 /// Team mode checks both the initial snapshot and subsequent messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn team_mode_checks_the_person_behind_each_phone() {
@@ -693,6 +832,10 @@ async fn team_mode_checks_the_person_behind_each_phone() {
     assert!(matches!(
         recv(&mut personal_socket).await,
         ServerMsg::Rules { .. }
+    ));
+    assert!(matches!(
+        recv(&mut personal_socket).await,
+        ServerMsg::Notes { .. }
     ));
 
     enable_team_mode(&d).await;

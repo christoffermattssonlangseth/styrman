@@ -426,8 +426,13 @@ impl Store {
         // Checks runs ("Done, checked"), see checks_store.rs. Created if missing
         // rather than as a numbered version: a new table needs no data migration.
         conn.execute_batch(checks_store::SCHEMA)?;
+        // Shared notes (what rules became), see notes_store.rs: created if missing,
+        // and each scope's rule copied into one note once.
+        conn.execute_batch(notes_store::SCHEMA)?;
 
-        Ok(Self { conn })
+        let mut store = Self { conn };
+        store.migrate_rules_to_notes()?;
+        Ok(store)
     }
 
     pub fn ideas(&self) -> Result<Vec<styr_core::phone::Idea>> {
@@ -546,35 +551,6 @@ impl Store {
 
     pub fn delete_idea(&mut self, id: &str) -> Result<bool> {
         Ok(self.conn.execute("DELETE FROM ideas WHERE id = ?1", [id])? != 0)
-    }
-
-    pub fn rules(&self) -> Result<Vec<styr_core::phone::Rule>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT scope, text, updated_ms FROM rules ORDER BY scope")?;
-        Ok(stmt
-            .query_map([], |row| {
-                Ok(styr_core::phone::Rule {
-                    scope: row.get(0)?,
-                    text: row.get(1)?,
-                    updated_ms: row.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn set_rule(&mut self, scope: &str, text: &str, now: i64) -> Result<()> {
-        if text.trim().is_empty() {
-            self.conn
-                .execute("DELETE FROM rules WHERE scope = ?1", [scope])?;
-        } else {
-            self.conn.execute(
-                "INSERT INTO rules(scope,text,updated_ms) VALUES (?1,?2,?3)
-                 ON CONFLICT(scope) DO UPDATE SET text=excluded.text, updated_ms=excluded.updated_ms",
-                params![scope, text, now],
-            )?;
-        }
-        Ok(())
     }
 
     pub fn set_worker(&mut self, session: &SessionId, on: bool) -> Result<bool> {
@@ -1714,6 +1690,9 @@ pub(crate) mod claim_store;
 
 #[path = "learn_store.rs"]
 pub(crate) mod learn_store;
+
+#[path = "notes_store.rs"]
+pub(crate) mod notes_store;
 
 #[cfg(test)]
 mod tests {

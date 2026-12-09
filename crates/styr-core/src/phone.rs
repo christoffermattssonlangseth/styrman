@@ -40,6 +40,33 @@ pub struct Rule {
     pub updated_ms: i64,
 }
 
+/// A shared note (what rules became): background every agent working in its
+/// scope is given at its start. Agents propose notes; the user adds them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: i64,
+    /// Empty: everywhere. Otherwise an absolute folder (a repo's root).
+    pub scope: String,
+    pub text: String,
+    /// Who added (or proposed) it, in words: "you", a person in team mode, or an
+    /// agent ("Claude", "Codex", "agy").
+    pub by: String,
+    /// The agent that proposed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
+    /// The session that proposed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    /// Pinned notes come first.
+    #[serde(default)]
+    pub pinned: bool,
+    /// An agent's proposal waiting for the user: given to no agent yet.
+    #[serde(default)]
+    pub proposed: bool,
+}
+
 /// A personal "always allow" rule (Approvals that learn): permission requests of
 /// `kind` whose key is `key`, made in the git repo at `repo`, are answered "allow
 /// once" by styrd. Only the user makes one (from a suggestion), and can remove it.
@@ -164,6 +191,39 @@ pub enum ClientMsg {
     GetUsage,
     GetRules,
     SetRule {
+        scope: String,
+        text: String,
+    },
+    /// Every note and pending proposal (answered with `Notes`).
+    GetNotes,
+    /// A note in `scope` (empty: everywhere; a folder stands for its repo).
+    AddNote {
+        scope: String,
+        text: String,
+        #[serde(default)]
+        pinned: bool,
+    },
+    EditNote {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+    },
+    DeleteNote {
+        id: i64,
+    },
+    /// Add an agent's proposal, as it is or with `text` instead.
+    AcceptNote {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    DismissNote {
+        id: i64,
+    },
+    /// Suggest a note (team members, who can't add one): an owner or approver decides.
+    ProposeNote {
         scope: String,
         text: String,
     },
@@ -482,6 +542,10 @@ pub struct UsagePace {
 pub enum ServerMsg {
     Rules {
         rules: Vec<Rule>,
+    },
+    /// Every note and pending proposal, sent on `GetNotes` and whenever they change.
+    Notes {
+        notes: Vec<Note>,
     },
     AllowRules {
         rules: Vec<AllowRule>,

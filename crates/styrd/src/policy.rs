@@ -95,10 +95,20 @@ pub struct Person {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action<'a> {
     Read,
-    StartSession { cwd: &'a str },
-    SendPrompt { session_owner: Option<&'a str> },
-    Answer { session_owner: Option<&'a str> },
-    Approve { session_owner: Option<&'a str> },
+    StartSession {
+        cwd: &'a str,
+    },
+    SendPrompt {
+        session_owner: Option<&'a str>,
+    },
+    Answer {
+        session_owner: Option<&'a str>,
+    },
+    Approve {
+        session_owner: Option<&'a str>,
+    },
+    /// Suggest a shared note for an owner or approver to add.
+    ProposeNote,
     Manage,
 }
 
@@ -145,7 +155,7 @@ pub fn authorize(mode: Mode, person: Option<&Person>, action: &Action<'_>) -> Re
             _ => Ok(()),
         },
         Role::Member => match action {
-            Action::Read | Action::StartSession { .. } => Ok(()),
+            Action::Read | Action::StartSession { .. } | Action::ProposeNote => Ok(()),
             Action::SendPrompt { session_owner } => {
                 if *session_owner == Some(person.id.as_str()) {
                     Ok(())
@@ -580,6 +590,35 @@ mod tests {
             let err = authorize(Mode::Team, None, &action).unwrap_err();
             assert_eq!(err.reason, "this device isn't linked to a person");
         }
+    }
+
+    #[test]
+    fn notes_are_added_by_approvers_and_proposed_by_members() {
+        // Adding, editing, deleting and accepting a note is an `Approve` with no
+        // session owner, as setting a rule was; proposing is `ProposeNote`.
+        let decide = Action::Approve {
+            session_owner: None,
+        };
+        let owner = person("o", Role::Owner);
+        let approver = person("a", Role::Approver);
+        let member = person("m", Role::Member);
+        let viewer = person("v", Role::Viewer);
+        for p in [&owner, &approver] {
+            assert_eq!(authorize(Mode::Team, Some(p), &decide), Ok(()));
+            assert_eq!(authorize(Mode::Team, Some(p), &Action::ProposeNote), Ok(()));
+        }
+        assert!(authorize(Mode::Team, Some(&member), &decide).is_err());
+        assert_eq!(
+            authorize(Mode::Team, Some(&member), &Action::ProposeNote),
+            Ok(())
+        );
+        assert!(authorize(Mode::Team, Some(&viewer), &decide).is_err());
+        assert!(authorize(Mode::Team, Some(&viewer), &Action::ProposeNote).is_err());
+        assert!(authorize(Mode::Team, None, &Action::ProposeNote).is_err());
+        assert_eq!(
+            authorize(Mode::Personal, None, &Action::ProposeNote),
+            Ok(())
+        );
     }
 
     #[test]

@@ -8,9 +8,8 @@ use styr_core::SessionStatus;
 use styr_core::event::{EventKind, EventSource, Level, TextMode, TurnEndReason, now_ms};
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::ipc::SessionUpdate;
-use styr_core::phone::{Rule, ServerMsg, Task, TaskState, UsageProvider, UsageWindow};
+use styr_core::phone::{ServerMsg, Task, TaskState, UsageProvider, UsageWindow};
 
-const RULE_HEADING: &str = "Rules from Styrman (the user's standing instructions):";
 /// Told to every session the phone shows: the phone turns these lines into buttons.
 pub(crate) const NEXT_STEPS: &str = "Styrman (the user's phone app): when you finish a turn and there is a real choice of what to do next, end your answer with a line `Next:` followed by 1 to 3 short bullets, each an instruction the user could give you (for example `- Have Codex review the change`). The phone shows them as buttons. Leave it out when there's no real choice; never invent options.";
 const PAUSED: &str = "pipeline_paused";
@@ -96,43 +95,8 @@ fn check_task_actor(
 }
 
 impl Daemon {
-    pub(crate) fn rules(&self) -> Result<Vec<Rule>> {
-        self.lock().store.rules()
-    }
-
-    pub(crate) fn set_rule(&self, scope: &str, text: &str) -> Result<()> {
-        ensure!(
-            text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS,
-            "rule text is too long"
-        );
-        let scope = if scope.is_empty() {
-            String::new()
-        } else {
-            folder(Path::new(scope))?.to_string_lossy().into_owned()
-        };
-        self.lock().store.set_rule(&scope, text, now_ms())
-    }
-
-    fn applicable_rules(&self, cwd: Option<&Path>) -> Result<Option<String>> {
-        let cwd = cwd.map(folder).transpose()?;
-        let mut rules = self.rules()?;
-        rules.retain(|rule| {
-            rule.scope.is_empty() || cwd.as_ref().is_some_and(|p| p.starts_with(&rule.scope))
-        });
-        rules.sort_by_key(|r| Path::new(&r.scope).components().count());
-        if rules.is_empty() {
-            return Ok(None);
-        }
-        let text = rules
-            .iter()
-            .map(|r| r.text.trim())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        Ok(Some(format!("{RULE_HEADING}\n\n{text}")))
-    }
-
     pub(super) fn applicable_context(&self, cwd: Option<&Path>) -> Result<Option<String>> {
-        let rules = self.applicable_rules(cwd)?;
+        let rules = self.notes_context(cwd)?;
         let ideas = cwd
             .map(|path| self.idea_context(path))
             .transpose()?
@@ -584,6 +548,7 @@ mod tests {
 
     #[test]
     fn rules_are_global_then_ancestors_and_empty_deletes() {
+        use super::super::notes::HEADING;
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         d.set_rule("/test-rules/repo", "inner").unwrap();
         d.set_rule("/test-rules/repo2", "unrelated").unwrap();
@@ -591,13 +556,13 @@ mod tests {
         d.set_rule("/test-rules", "outer").unwrap();
         let cwd = Path::new("/test-rules/repo/src");
         assert_eq!(
-            d.applicable_rules(Some(cwd)).unwrap().unwrap(),
-            format!("{RULE_HEADING}\n\nglobal\n\nouter\n\ninner")
+            d.notes_context(Some(cwd)).unwrap().unwrap(),
+            format!("{HEADING}\n\n- global\n- outer\n- inner")
         );
         d.set_rule("/test-rules/repo", "  ").unwrap();
         assert_eq!(
-            d.applicable_rules(Some(cwd)).unwrap().unwrap(),
-            format!("{RULE_HEADING}\n\nglobal\n\nouter")
+            d.notes_context(Some(cwd)).unwrap().unwrap(),
+            format!("{HEADING}\n\n- global\n- outer")
         );
         assert!(d.set_rule("relative", "invalid").is_err());
     }
@@ -618,7 +583,10 @@ mod tests {
             let text = if with_rules {
                 d.set_rule("", "global").unwrap();
                 d.set_rule("/test-rules/repo", "folder").unwrap();
-                format!("{RULE_HEADING}\n\nglobal\n\nfolder\n\n{ideas}")
+                format!(
+                    "{}\n\n- global\n- folder\n\n{ideas}",
+                    super::super::notes::HEADING
+                )
             } else {
                 ideas.clone()
             };
