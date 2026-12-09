@@ -97,6 +97,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var spokeMs: Int64? = nil
     /// The agent said it hit its usage limit (newer daemons).
     var outOfBudget: BudgetOut? = nil
+    /// The project's checks after its latest turn that changed the repository.
+    var checks: ChecksBrief? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -108,6 +110,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case name, worker
         case spokeMs = "spoke_ms"
         case outOfBudget = "out_of_budget"
+        case checks
     }
 
     init(from decoder: Decoder) throws {
@@ -137,6 +140,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         worker = (try? c.decodeIfPresent(Bool.self, forKey: .worker)) ?? false
         spokeMs = (try? c.decodeIfPresent(Int64.self, forKey: .spokeMs)) ?? nil
         outOfBudget = (try? c.decodeIfPresent(BudgetOut.self, forKey: .outOfBudget)) ?? nil
+        checks = (try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)) ?? nil
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).
@@ -235,6 +239,75 @@ enum PermissionOutcome: Hashable, Sendable {
     case selected(option: String, kind: OptionKind), cancelled, timedOut
 }
 
+/// "Done, checked": the project's checks styrd ran after a turn that changed the
+/// repository. A run shows up twice (running, then its result); the latest wins.
+/// Its output comes from `GET /v1/checks/{session}/{run}`.
+struct ChecksBrief: Codable, Hashable, Sendable {
+    let run: String
+    /// running, passed, failed, timed_out, error
+    let state: String
+    /// "214 tests pass", "3 failing", "build failed (exit 101)" …
+    let summary: String
+    var passed: Int?
+    var failed: Int?
+    let startedMs: Int64
+    var durationMs: Int64?
+    /// The commands were guessed from the project's files, not configured.
+    var inferred: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case run, state, summary, passed, failed, inferred
+        case startedMs = "started_ms", durationMs = "duration_ms"
+    }
+
+    var isRunning: Bool { state == "running" }
+    var isPassed: Bool { state == "passed" }
+    /// Failed, ran out of time or couldn't run.
+    var isBad: Bool { !isRunning && !isPassed }
+
+    /// The row's text: "Checked: 214 tests pass", "Claims done, tests fail: 3 failing".
+    var headline: String {
+        switch state {
+        case "running": "Checking…"
+        case "passed": "Checked: \(summary)"
+        case "timed_out": "Checks didn't finish: \(summary)"
+        case "error": "Couldn't check: \(summary)"
+        default: "Claims done, tests fail: \(summary)"
+        }
+    }
+
+    /// "38s", "2m 05s".
+    var took: String? {
+        guard let ms = durationMs else { return nil }
+        let s = Int((Double(ms) / 1000).rounded())
+        return s < 60 ? "\(s)s" : String(format: "%dm %02ds", s / 60, s % 60)
+    }
+}
+
+/// A run with its output (the sheet behind the row).
+struct ChecksRun: Decodable, Sendable {
+    struct Command: Decodable, Hashable, Sendable {
+        let name: String
+        let run: String
+    }
+    let brief: ChecksBrief
+    let root: String
+    let commands: [Command]
+    let output: String
+    let truncated: Bool
+
+    enum CodingKeys: String, CodingKey { case root, commands, output, truncated }
+
+    init(from decoder: Decoder) throws {
+        brief = try ChecksBrief(from: decoder)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        root = (try? c.decode(String.self, forKey: .root)) ?? ""
+        commands = (try? c.decode([Command].self, forKey: .commands)) ?? []
+        output = (try? c.decode(String.self, forKey: .output)) ?? ""
+        truncated = (try? c.decode(Bool.self, forKey: .truncated)) ?? false
+    }
+}
+
 /// A file an agent showed (`styr show`); its bytes come from `GET /v1/file/{session}/{file}`.
 struct SharedFile: Sendable, Hashable {
     let file: String
@@ -265,6 +338,8 @@ enum EventKind: Sendable, Hashable {
     case taskEnded(call: String, status: String, summary: String?)
     /// The agent showed you a file (`styr show`).
     case fileShared(SharedFile)
+    /// styrd ran the project's checks after the turn ("Done, checked").
+    case checks(ChecksBrief)
     case error(message: String, fatal: Bool)
     case unknown(type: String)
 }
@@ -345,6 +420,8 @@ extension EventKind: Decodable {
                                           name: s(.name) ?? "file", mime: s(.mime) ?? "",
                                           bytes: (try? c.decode(Int64.self, forKey: .bytes)) ?? 0,
                                           caption: s(.caption)))
+        case "checks":
+            self = .checks(try ChecksBrief(from: decoder))
         case "error":
             self = .error(message: try c.decode(String.self, forKey: .message), fatal: (try? c.decode(Bool.self, forKey: .fatal)) ?? false)
         default:

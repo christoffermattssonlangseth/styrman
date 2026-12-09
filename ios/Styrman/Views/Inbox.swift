@@ -493,6 +493,14 @@ private struct InboxCard: View {
         return nil
     }
 
+    /// The project's checks after this reply: a failure until they pass again;
+    /// a pass or a run going on only when it's about the latest reply.
+    private var inboxChecks: ChecksBrief? {
+        guard let checks = session.checks else { return nil }
+        if checks.isBad { return checks }
+        return checks.startedMs + 2_000 >= (session.spokeMs ?? 0) ? checks : nil
+    }
+
     private var updatedDate: Date {
         Date(timeIntervalSince1970: Double(session.updatedMs) / 1000)
     }
@@ -640,6 +648,9 @@ private struct InboxCard: View {
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
                     .buttonStyle(.plain)
+                }
+                if let checks = inboxChecks {
+                    ChecksRow(brief: checks, sessionId: session.id)
                 }
                 if showSteps {
                     NextStepsBar(steps: parsed.steps, agent: session.agent) { step in

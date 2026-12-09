@@ -131,13 +131,53 @@ To turn one into a regression test:
 One card a day: what every agent did since you last looked, what waits for you, and what broke. Open it from the session list's **More** menu (on the Mac, the sidebar or the toolbar), or tap its push.
 
 - **Waiting for you:** open approvals and questions, and card decks still to review, oldest first.
-- **Broke:** failed turns, sessions that died in the middle of a turn or on a fatal error, agent update checks that failed, and the daemon's standing warnings.
+- **Broke:** failed turns, sessions that died in the middle of a turn or on a fatal error, sessions whose latest checks fail ("Claims done, tests fail", see [Done, checked](#done-checked)), agent update checks that failed, and the daemon's standing warnings.
 - **Worked:** each shared session that finished turns: agent, folder, title, turns, its last line, the files it edited, and whether it's still running.
 
 Every row opens its session (where the approval or question is) or deck. It covers the time since this phone last opened the brief (closing it marks it seen), or the last 16 hours, never more than three days.
 
 - **On the Mac:** `styr brief` prints it (`--hours 8` for another span, `--json` for scripts).
 - **The push:** `styr config brief-time 08:00` sends "Morning brief: 4 sessions worked, 2 waiting for you, 1 broke" once a day at that time; `off` (the default) turns it off. It's sent only when there's more than standing warnings in it, follows the phone's notification setting, goes to the owner's phones, and is skipped if the Mac slept through the time by three hours.
+
+## Done, checked
+
+When an agent ends a turn and its repository changed during that turn (an edit, a new file, a commit), Styrman runs the project's own checks and shows the result as a row under the reply: **Checking…**, then **✓ Checked: 214 tests pass · 38s** or **✗ Claims done, tests fail: 3 failing**. Tap the row for the commands and the last 200 lines of their output (monospaced), and **Run again** to run them once more. The latest failing result also shows on the session's Inbox card, and in the morning brief under **Broke**.
+
+**What runs.** `.styrman/checks.toml` in the repository's root, if there is one:
+
+```toml
+enabled = true      # false: never run checks in this repository
+timeout = "10m"     # for all of them together (600, "90s" and "1h" work too); default 10 minutes
+
+[[check]]
+name = "build"
+run = "cargo build --workspace"
+
+[[check]]
+name = "tests"
+run = "cargo test -q --workspace"
+```
+
+The commands run in order and stop at the first that fails. Without the file, Styrman guesses, conservatively, and the row says the checks were guessed:
+
+| The repository has | Styrman runs |
+|---|---|
+| a Makefile with a `test:` target | `make test` (and nothing else) |
+| `Cargo.toml` | `cargo test -q` (`--workspace` for a workspace) |
+| `package.json` with a real `test` script and `node_modules` installed | `npm test --silent` (`pnpm`/`yarn` when their lock file is there) |
+| pytest set up (`pyproject.toml` naming pytest, `pytest.ini`, `conftest.py`, …) | `pytest -q` |
+| `go.mod` | `go test ./...` |
+
+**When.** Only for sessions shared with Styrman, only after a turn that ends normally (not one you interrupted), and only when the working tree differs from when the turn began. One run per repository at a time: turns that end while it runs make it run once more afterwards. Checks don't run in team mode yet.
+
+**How.** In the repository's root, in your login shell (your PATH, as in a terminal), at low priority (`nice`), with `CI=true` and colour off, in a process group of its own that is stopped at the time limit. Styrman's own environment variables are left out. Test counts are read from cargo, pytest, jest/vitest and go output; for anything else the row just says pass or fail.
+
+**From the terminal.**
+
+- `styr checks`: what would run in this folder's repository, whether it's on, and the last run.
+- `styr checks run`: run them now and print the output (exit status 1 when they fail). From inside a `styr` terminal the result also shows in that session.
+- `styr checks off` / `styr checks on`: stop or resume running them after turns in this repository.
+- `styr checks send-back on`: when checks fail, send the summary and the end of the output back to the agent as a message (at most twice in a row per session, so it can't loop). Off by default; `send-back off` turns it off.
 
 ## Using it
 

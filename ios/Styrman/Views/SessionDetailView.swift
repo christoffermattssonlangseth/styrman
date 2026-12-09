@@ -1116,6 +1116,8 @@ struct TimelineRow: View {
             PeerCard(note: PeerNote(text)!, asker: agent, sessionId: sessionId, waiting: openAsks.contains(id))
         case .file(_, let f):
             SharedFileRow(file: f, sessionId: sessionId)
+        case .checks(_, let brief):
+            ChecksRow(brief: brief, sessionId: sessionId)
         case .notice(_, let text, _, _) where ContinuationLink(text) != nil:
             if let link = ContinuationLink(text) {
                 Button { machines?.open(session: link.session) } label: {

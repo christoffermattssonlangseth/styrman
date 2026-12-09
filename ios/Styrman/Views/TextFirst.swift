@@ -161,7 +161,7 @@ enum TextRow: Identifiable {
         case .assistant(_, _, let at), .user(_, _, _, let at), .divider(_, _, let at),
              .notice(_, _, _, let at):
             return at > .distantPast ? at : nil
-        case .tool, .permission, .plan, .file:
+        case .tool, .permission, .plan, .file, .checks:
             return nil
         }
     }
