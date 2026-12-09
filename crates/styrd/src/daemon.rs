@@ -2774,6 +2774,24 @@ impl Daemon {
             .events_since(session, since_seq, limit.min(5000))
     }
 
+    /// What `person` (from the phone's token) may browse in the file browser.
+    pub fn file_scope(&self, person: Option<&policy::Person>) -> Result<crate::files::Scope> {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let g = self.lock();
+        let mode = g.store.team_mode()?;
+        let workspaces = if mode == policy::Mode::Team {
+            g.store.workspaces()?
+        } else {
+            vec![]
+        };
+        Ok(crate::files::Scope::for_person(
+            mode,
+            person,
+            &workspaces,
+            std::path::Path::new(&home),
+        ))
+    }
+
     pub fn audit(&self, entry: audit::AuditEntry) {
         if let Err(error) = self.lock().store.insert_audit(&entry) {
             tracing::warn!(%error, "could not write audit entry");

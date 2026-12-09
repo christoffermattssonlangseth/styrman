@@ -403,6 +403,8 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
         )
         .route("/v1/file/{session}/{file}", get(shown_file))
         .route("/v1/mentioned/{session}", get(mentioned_file))
+        .route("/v1/files", get(files_list))
+        .route("/v1/files/read", get(files_read))
         .route("/v1/results", get(results_api::list))
         .route("/v1/results/{id}", get(results_api::detail))
         .route(
@@ -1091,6 +1093,110 @@ async fn mentioned_file(
         Ok(Err(e)) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read it"),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct FilesQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    offset: u64,
+    limit: Option<u64>,
+}
+
+fn file_error(e: crate::files::FileError) -> Response {
+    let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
+    error(status, &e.message)
+}
+
+/// A page of a folder for the file browser (home, or the person's workspaces).
+async fn files_list(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FilesQuery>,
+) -> Response {
+    let (_, person) = match authed(&st, &headers, Need::Read, None) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let daemon = st.daemon.clone();
+    let listed = tokio::task::spawn_blocking(move || {
+        let scope = daemon.file_scope(person.as_ref())?;
+        let opts = crate::files::ListOptions {
+            hidden: q.hidden,
+            offset: q.offset as usize,
+            limit: q.limit.map_or(crate::files::PAGE, |l| l as usize),
+        };
+        Ok::<_, anyhow::Error>(crate::files::list(&scope, &q.path, &opts))
+    })
+    .await;
+    match listed {
+        Ok(Ok(Ok(listing))) => Json(listing).into_response(),
+        Ok(Ok(Err(e))) => file_error(e),
+        _ => error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't list it"),
+    }
+}
+
+/// A file for the file browser: text a chunk at a time (`offset`, `limit`), other
+/// kinds whole. `X-Styr-Size` is the whole file's size, `X-Styr-Partial` says
+/// more of it wasn't sent. Audited as opened.
+async fn files_read(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FilesQuery>,
+) -> Response {
+    let (device, person) = match authed(&st, &headers, Need::Read, None) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let daemon = st.daemon.clone();
+    let who = person.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let scope = daemon.file_scope(who.as_ref())?;
+        Ok::<_, anyhow::Error>(crate::files::read(&scope, &q.path, q.offset, q.limit))
+    })
+    .await;
+    let file = match read {
+        Ok(Ok(Ok(file))) => file,
+        Ok(Ok(Err(e))) => return file_error(e),
+        _ => return error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read it"),
+    };
+    if file.offset == 0 {
+        let detail = format!("opened {}", file.path.display());
+        audit_as(
+            &st.daemon,
+            &device,
+            person.as_ref(),
+            AuditEntry::new(AuditKind::FileOpen, detail),
+        );
+    }
+    let ascii: String = file
+        .name
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .filter(|c| *c != '"')
+        .collect();
+    let mut response = file.bytes.into_response();
+    let h = response.headers_mut();
+    let mut set = |k: &'static str, v: String| {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&v) {
+            h.insert(k, v);
+        }
+    };
+    set("content-type", file.mime.to_owned());
+    set(
+        "content-disposition",
+        format!("inline; filename=\"{ascii}\""),
+    );
+    set("x-styr-size", file.size.to_string());
+    set("x-styr-offset", file.offset.to_string());
+    set(
+        "x-styr-partial",
+        if file.partial { "1" } else { "0" }.to_owned(),
+    );
+    response
 }
 
 /// Whether this Mac reads aloud, and with which voices. Asking also starts the
