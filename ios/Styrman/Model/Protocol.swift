@@ -408,7 +408,7 @@ struct Lossy<T: Decodable>: Decodable {
 enum ServerMsg: Decodable, Sendable {
     case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false)
     case sessions([SessionSummary])
-    case usage([UsageProvider])
+    case usage([UsageProvider], Budget?)
     case sessionUpdated(SessionSummary)
     case sessionRemoved(id: String)
     case events(session: String, events: [Event])
@@ -463,7 +463,7 @@ enum ServerMsg: Decodable, Sendable {
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
-        case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
+        case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs
         case sinceMs = "since_ms", items
@@ -487,7 +487,7 @@ enum ServerMsg: Decodable, Sendable {
                               cert: try? c.decodeIfPresent(String.self, forKey: .lanCert)),
                 resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false,
                 shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false)
-        case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers))
+        case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
         case "session_updated": self = .sessionUpdated(try c.decode(SessionSummary.self, forKey: .session))
         case "session_removed": self = .sessionRemoved(id: try c.decode(String.self, forKey: .id))

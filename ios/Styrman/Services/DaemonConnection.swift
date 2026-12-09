@@ -105,6 +105,8 @@ final class DaemonConnection {
     /// Digest requested before the connection finished reconnecting (sent on `.hello`).
     @ObservationIgnored private var pendingDigestSinceMs: Int64?
     private(set) var usage: [UsageProvider]?
+    /// Every source per agent (newer Macs); nil from older ones.
+    private(set) var budget: Budget?
     /// Card decks on this Mac (open ones first).
     var decks: [DeckSummary] = []
     var openDecks: [DeckSummary] { decks.filter { $0.state == .open } }
@@ -630,8 +632,9 @@ final class DaemonConnection {
         case .promptDelivered(let sid, let text, let id):
             timelines[sid]?.markDelivered(text, id: id)
             saveOutbox()
-        case .usage(let providers):
+        case .usage(let providers, let budget):
             usage = providers
+            self.budget = budget
         case .folders(let listing):
             folders = listing
         case .changes(let sid, let branch, let diff, let truncated, let ahead):

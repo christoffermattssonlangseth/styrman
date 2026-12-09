@@ -3356,6 +3356,9 @@ impl Daemon {
             Request::AgentChecked { agent, check } => {
                 self.record_check(agent, &check).map(|()| Response::Ok)
             }
+            Request::Budget => Ok(Response::Budget {
+                budget: self.budget(),
+            }),
             Request::Agents => Ok(Response::Agents {
                 agents: self.agent_versions(),
                 updates: self.agent_updates(),

@@ -16,6 +16,14 @@ struct UsageView: View {
                                 description: Text("Reconnect to view usage headroom.")
                             )
                             .padding(.top, 40)
+                        } else if let budget = connection.budget {
+                            BudgetCard(budget: budget, now: context.date)
+                            if let providers = connection.usage, !providers.isEmpty {
+                                HeadroomCard(providers: providers, now: context.date)
+                                ForEach(providers) { ProviderCard(provider: $0, now: context.date) }
+                            }
+                            Text("From Karv, Codex's logs and the limit messages agents show, on your Mac.")
+                                .font(.caption).foregroundStyle(.tertiary)
                         } else if let providers = connection.usage, !providers.isEmpty {
                             HeadroomCard(providers: providers, now: context.date)
                             ForEach(providers) { ProviderCard(provider: $0, now: context.date) }

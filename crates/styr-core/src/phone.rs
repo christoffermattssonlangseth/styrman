@@ -498,6 +498,9 @@ pub enum ServerMsg {
     },
     Usage {
         providers: Vec<UsageProvider>,
+        /// Every source per agent (Karv, Codex's logs, limit messages); newer daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<crate::budget::Budget>,
     },
     Folders {
         listing: FolderListing,

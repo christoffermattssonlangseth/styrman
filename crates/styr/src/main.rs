@@ -82,6 +82,12 @@ enum Cmd {
         #[arg(long, hide = true)]
         auto: bool,
     },
+    /// Each agent's budget: % used and reset time per window (5-hour, weekly), from
+    /// Karv's export, Codex's logs and the limit messages agents show; source and age of each.
+    Usage {
+        #[arg(long)]
+        json: bool,
+    },
     /// Agent versions, whether Styrman has checked them, and menus it couldn't read.
     Agents {
         #[arg(long)]
@@ -967,6 +973,7 @@ fn main() -> Result<()> {
                 println!("{:>5}  {}", e.seq, serde_json::to_string(&e.kind)?);
             }
         }
+        Cmd::Usage { json } => usage(json)?,
         Cmd::Agents { json } => agents(json)?,
         Cmd::Config { key, value } => config(&key, value.as_deref())?,
         Cmd::Pair { url, json, person } => pair_for(url, json, person)?,
@@ -1879,6 +1886,39 @@ fn push(action: PushCmd) -> Result<()> {
 }
 
 /// `styr agents`: versions, checks, recent updates and unread-menu captures.
+fn budget() -> Result<styr_core::budget::Budget> {
+    match call(Request::Budget)? {
+        Response::Budget { budget } => Ok(budget),
+        _ => bail!("unexpected reply from styrd (is it older than this styr?)"),
+    }
+}
+
+/// `styr usage`: one line per agent.
+fn usage(json: bool) -> Result<()> {
+    let b = budget()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&b)?);
+        return Ok(());
+    }
+    for a in &b.agents {
+        let tag = match (a.installed, a.verified) {
+            (false, _) => " (not seen)",
+            (true, false) => " (not verified)",
+            _ => "",
+        };
+        println!("{:<7}{}{tag}", a.agent, a.line(b.at_ms, audit::local_time));
+        if let Some(o) = a.out.as_ref() {
+            println!(
+                "       said: {} [{}, {}]",
+                o.message,
+                o.source,
+                styr_core::budget::age(b.at_ms - o.seen_at_ms)
+            );
+        }
+    }
+    Ok(())
+}
+
 fn agents(json: bool) -> Result<()> {
     let Response::Agents {
         agents,

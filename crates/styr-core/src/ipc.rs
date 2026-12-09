@@ -173,6 +173,8 @@ pub enum Request {
     },
     /// Versions, checks and recent updates of every agent (`styr agents`).
     Agents,
+    /// Each agent's budget: usage windows and limit messages (`styr usage`).
+    Budget,
     /// Turn the automatic check of new agent versions on, off or loud.
     SetAgentWatch {
         mode: AgentWatchMode,
@@ -498,6 +500,9 @@ pub enum Response {
         devices: Vec<DeviceInfo>,
         agents: Vec<AgentVersionInfo>,
         warnings: Vec<String>,
+    },
+    Budget {
+        budget: crate::budget::Budget,
     },
     Agents {
         agents: Vec<AgentVersionInfo>,

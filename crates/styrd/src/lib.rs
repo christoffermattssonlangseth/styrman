@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+mod budget;
 pub mod changes;
 pub mod checkpoints;
 pub mod daemon;

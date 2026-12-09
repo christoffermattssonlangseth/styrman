@@ -1841,9 +1841,11 @@ impl Connection {
                 Ok(())
             }
             ClientMsg::GetUsage => {
-                self.spawn_job(|| {
+                let daemon = self.daemon.clone();
+                self.spawn_job(move || {
                     vec![ServerMsg::Usage {
                         providers: crate::usage::read(),
+                        budget: Some(daemon.budget()),
                     }]
                 });
                 Ok(())
