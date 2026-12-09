@@ -350,6 +350,7 @@ impl Daemon {
     /// `styr new`. Run by an agent (`launch` is its terminal), the new session is
     /// that agent's helper, as if it had asked it: its first prompt comes from the
     /// agent and phones show it under the agent's session.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_from_cli(
         self: &Arc<Self>,
         agent: AgentKind,
