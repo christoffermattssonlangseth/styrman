@@ -8,6 +8,8 @@ struct MacMainView: View {
     @State private var expandedLeads: Set<String> = []
     @State private var showDone = false
     @State private var showMorningBrief = false
+    @State private var showJobs = false
+    @State private var pushedJob: Machines.RequestedJob?
     @State private var renameText = ""
 
     private var activeSessionId: String? { appState.selection?.sessionId }
@@ -21,6 +23,7 @@ struct MacMainView: View {
     private var waitingCount: Int {
         machines.sessions.filter { $0.status == .needsApproval || $0.status == .waiting }.count
             + machines.digestItems.count
+            + machines.jobInbox.count
     }
 
     private var windowTitle: String {
@@ -89,11 +92,28 @@ struct MacMainView: View {
             machines.requestedMorningBrief = false
             showMorningBrief = true
         }
+        .onChange(of: machines.requestedJob, initial: true) { _, request in
+            guard let request else { return }
+            machines.requestedJob = nil
+            pushedJob = request
+        }
+        .sheet(isPresented: $showJobs) {
+            JobsView { id, connection in
+                showJobs = false
+                machines.request(id, on: connection)
+            }
+        }
+        .sheet(item: $pushedJob) { request in
+            PushedJobSheet(request: request) { id, connection in
+                pushedJob = nil
+                machines.request(id, on: connection)
+            }
+        }
         .sheet(isPresented: $showMorningBrief) {
             NavigationStack {
-                MorningBriefView(open: { id, _ in
+                MorningBriefView(open: { id, connection in
                     showMorningBrief = false
-                    appState.selection = .session(id)
+                    machines.request(id, on: connection)
                 })
             }
             .frame(minWidth: 460, idealWidth: 560, minHeight: 420, idealHeight: 620)
@@ -322,6 +342,9 @@ struct MacMainView: View {
     @ToolbarContentBuilder
     private var mainToolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
+            Button("Jobs", systemImage: "clock.arrow.circlepath") { showJobs = true }
+        }
+        ToolbarItem(placement: .navigation) {
             Button {
                 showMorningBrief = true
             } label: {
@@ -425,6 +448,7 @@ struct MacMainView: View {
             }
         case .showInbox:
             appState.selection = .inbox
+        case .showJobs: showJobs = true
         case .showUsage:
             appState.showUsage = true
         case .open(let n):
