@@ -1405,7 +1405,9 @@ impl Connection {
                 // (`styr status`, `styr doctor`), where they can be acted on; on
                 // the phone they only crowded the session list.
                 warnings: vec![],
-                usage_supported: true,
+                // Usage comes from Karv, a Mac app (crate::usage): elsewhere there's
+                // none, so say so and the app explains rather than showing nothing.
+                usage_supported: cfg!(target_os = "macos"),
                 lan_urls,
                 lan_cert,
                 resume_supported: true,

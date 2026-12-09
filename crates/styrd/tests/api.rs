@@ -91,7 +91,8 @@ async fn phone_api_end_to_end() {
     assert_eq!(sessions.len(), 1, "unshared sessions are invisible");
     let sid = sessions[0].id.clone();
 
-    assert!(usage_supported);
+    // Usage monitoring reads a Mac app's snapshot: only a Mac offers it.
+    assert_eq!(usage_supported, cfg!(target_os = "macos"));
     send(&mut ws, json!({"type": "get_usage"})).await;
     assert!(matches!(recv(&mut ws).await, ServerMsg::Usage { .. }));
 
