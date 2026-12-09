@@ -263,11 +263,13 @@ pub fn limit_text(kind: &crate::event::EventKind) -> Option<&str> {
     match kind {
         EventKind::Error { message, .. } => Some(message),
         EventKind::Notice { text, .. } => Some(text),
+        // Replies only when short: an agent's own limit notice is one line ("You've hit
+        // your limit · resets 3pm"); a longer reply is the agent talking *about* limits.
         EventKind::AssistantMessage {
             text,
             mode: TextMode::Final,
             ..
-        } => Some(text),
+        } if text.len() <= 200 && leads_with_limit(text) => Some(text),
         EventKind::TurnEnded {
             reason: TurnEndReason::Failed,
             last_message: Some(m),
@@ -275,6 +277,16 @@ pub fn limit_text(kind: &crate::event::EventKind) -> Option<&str> {
         } => Some(m),
         _ => None,
     }
+}
+
+/// A reply that opens with a limit phrase, as agents' own notices do ("You've hit
+/// your limit · resets 3pm", "Claude AI usage limit reached|…").
+fn leads_with_limit(text: &str) -> bool {
+    let low = text.to_lowercase();
+    LIMIT_PHRASES
+        .iter()
+        .filter_map(|p| low.find(p))
+        .any(|at| at < 40)
 }
 
 /// Whether `text` is an agent saying it ran out, and until when. `now_ms` and
@@ -549,6 +561,20 @@ pub fn parse_rfc3339_utc(s: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reply_about_limits_is_not_a_limit_hit() {
+        use crate::event::{EventKind, TextMode};
+        let reply = |text: &str| EventKind::AssistantMessage {
+            message: crate::ids::MessageId::from("m1"),
+            text: text.to_owned(),
+            mode: TextMode::Final,
+        };
+        let talk = reply("I stopped there: Gemini's limit reached for this week, so agy can't continue. The tests pass and the branch is committed; resume after Saturday evening when the quota resets, and I'll pick it up.");
+        assert_eq!(limit_text(&talk), None);
+        let notice = reply("You've hit your limit · resets 3pm");
+        assert_eq!(limit_text(&notice), Some("You've hit your limit · resets 3pm"));
+    }
+
     use super::*;
 
     /// 2026-12-09 10:00 local in UTC+1 (09:00 UTC), a Wednesday.
