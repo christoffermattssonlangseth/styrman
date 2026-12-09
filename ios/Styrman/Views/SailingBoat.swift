@@ -112,28 +112,31 @@ struct SailingBoat: View {
 
 /// A strip of water over the message box, with the boat on it. While the agent
 /// works the boat sails across (and comes round again from the left); between
-/// turns it rides at anchor where it stopped, so the strip is always there and the
-/// conversation doesn't jump as turns start and end. At anchor it still rocks on the
-/// swell, drawn less often (15 a second, against 30 under way) to spare the battery;
-/// with Reduce Motion it stays put.
+/// turns it drifts on slowly (a sixth of the speed), rocking on the swell, drawn less
+/// often (15 a second, against 30 under way) to spare the battery. The strip is
+/// always there, so the conversation doesn't jump as turns start and end. With
+/// Reduce Motion it stays put.
 struct SailingStrip: View {
     let working: Bool
     var height: CGFloat = 26
     /// One crossing, in seconds of work.
     var crossing: Double = 45
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Between turns it drifts at this share of its working speed.
+    static let drift = 1.0 / 6
     @State private var sailed: Double = 0.12 * 45 // starts a little way in
-    @State private var under: Date?
+    @State private var since = Date.now
 
     var body: some View {
         TimelineView(.animation(minimumInterval: working ? 1 / 30 : 1 / 15, paused: reduceMotion)) { ctx in
             let now = ctx.date
             let t = reduceMotion ? 0 : now.timeIntervalSinceReferenceDate
-            let run = sailed + (under.map { now.timeIntervalSince($0) } ?? 0)
+            let run = reduceMotion ? sailed
+                : sailed + max(0, now.timeIntervalSince(since)) * (working ? 1 : Self.drift)
             Canvas { g, size in
                 let w = size.width, h = size.height
                 let sea = h - 6
-                let amp = 1.6
+                let amp = 2.4
                 // Swell of a fixed length in points, however wide the strip.
                 func swell(_ x: Double) -> Double { SailingBoat.swell(x / 320, t) }
                 var water = Path()
@@ -162,19 +165,18 @@ struct SailingStrip: View {
                 var boat = g
                 boat.opacity = min(1, edge / 0.04)
                 SailingBoat.drawBoat(in: boat, at: CGPoint(x: x, y: sea + amp * swell(x) - 2 * unit),
-                                     tilt: atan(slope * amp) * 0.9, unit: unit,
+                                     // Its own roll on top of the water's slope (the
+                                     // swell is long next to the boat): a few degrees.
+                                     tilt: atan(slope * amp) * 0.9 + 0.07 * sin(t * 1.4) + 0.03 * sin(t * 2.3 + 1),
+                                     unit: unit,
                                      flutter: reduceMotion ? 0 : sin(t * 7) * 1.2)
             }
         }
         .frame(height: height)
-        .onAppear { if working { under = .now } }
-        .onChange(of: working) { _, on in
-            if on {
-                under = .now
-            } else if let start = under {
-                sailed += Date.now.timeIntervalSince(start)
-                under = nil
-            }
+        // The distance so far is banked at the old speed whenever the speed changes.
+        .onChange(of: working) { was, _ in
+            sailed += max(0, Date.now.timeIntervalSince(since)) * (was ? 1 : Self.drift)
+            since = .now
         }
         .accessibilityHidden(true)
     }
