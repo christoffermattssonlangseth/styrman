@@ -1,0 +1,174 @@
+//! The morning brief: one card on what the agents did since you last looked, what
+//! waits for you and what broke (`styr brief`, the app's Morning brief screen, the
+//! daily push at `styr config brief-time`).
+
+use crate::ids::{AgentKind, SessionId};
+use serde::{Deserialize, Serialize};
+
+/// When nothing says otherwise, a brief covers this much time.
+pub const DEFAULT_SPAN_MS: i64 = 16 * 3600 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MorningBrief {
+    pub since_ms: i64,
+    pub until_ms: i64,
+    /// Sessions that did work in the span, most recent first.
+    #[serde(default)]
+    pub worked: Vec<BriefWork>,
+    /// What waits for an answer from you, oldest first.
+    #[serde(default)]
+    pub waiting: Vec<BriefWaiting>,
+    /// What went wrong in the span (failed turns, sessions that died, agent
+    /// checks that failed, daemon warnings), most recent first.
+    #[serde(default)]
+    pub broke: Vec<BriefBroke>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefWork {
+    pub session: SessionId,
+    pub agent: AgentKind,
+    /// The project folder's last component (`styrman`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub turns: u32,
+    /// The last thing the agent said, one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// Files it edited, relative to its folder where they're inside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Still running (not ended).
+    pub running: bool,
+    pub last_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingKind {
+    Approval,
+    Question,
+    Deck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefWaiting {
+    pub kind: WaitingKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub since_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokeKind {
+    FailedTurn,
+    SessionDied,
+    AgentCheck,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefBroke {
+    pub kind: BrokeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// When it happened; 0 for a standing warning.
+    pub at_ms: i64,
+}
+
+impl MorningBrief {
+    pub fn is_empty(&self) -> bool {
+        self.worked.is_empty() && self.waiting.is_empty() && self.broke.is_empty()
+    }
+
+    /// "4 sessions worked, 2 waiting for you, 1 broke" (only the parts that aren't zero).
+    pub fn headline(&self) -> String {
+        let mut parts = vec![];
+        match self.worked.len() {
+            0 => {}
+            1 => parts.push("1 session worked".to_owned()),
+            n => parts.push(format!("{n} sessions worked")),
+        }
+        if !self.waiting.is_empty() {
+            parts.push(format!("{} waiting for you", self.waiting.len()));
+        }
+        if !self.broke.is_empty() {
+            parts.push(format!("{} broke", self.broke.len()));
+        }
+        if parts.is_empty() {
+            "All quiet".to_owned()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work() -> BriefWork {
+        BriefWork {
+            session: SessionId::from("s"),
+            agent: AgentKind::Claude,
+            folder: None,
+            title: None,
+            turns: 1,
+            outcome: None,
+            files: vec![],
+            running: false,
+            last_ms: 0,
+        }
+    }
+
+    #[test]
+    fn headline_counts_only_what_is_there() {
+        let mut b = MorningBrief::default();
+        assert_eq!(b.headline(), "All quiet");
+        assert!(b.is_empty());
+        b.worked = vec![work(), work(), work(), work()];
+        assert_eq!(b.headline(), "4 sessions worked");
+        b.broke.push(BriefBroke {
+            kind: BrokeKind::Warning,
+            session: None,
+            title: "x".into(),
+            detail: None,
+            at_ms: 0,
+        });
+        assert_eq!(b.headline(), "4 sessions worked, 1 broke");
+        b.worked.truncate(1);
+        b.waiting.push(BriefWaiting {
+            kind: WaitingKind::Deck,
+            session: None,
+            deck: Some("d".into()),
+            title: "x".into(),
+            detail: None,
+            since_ms: 0,
+        });
+        assert_eq!(b.headline(), "1 session worked, 1 waiting for you, 1 broke");
+    }
+
+    #[test]
+    fn round_trips_as_json() {
+        let mut b = MorningBrief {
+            since_ms: 1,
+            until_ms: 2,
+            ..Default::default()
+        };
+        b.worked.push(work());
+        let s = serde_json::to_string(&b).unwrap();
+        assert!(s.contains("\"agent\":\"claude\""), "{s}");
+        assert_eq!(serde_json::from_str::<MorningBrief>(&s).unwrap(), b);
+    }
+}

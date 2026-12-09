@@ -177,6 +177,12 @@ pub enum Request {
     SetAgentWatch {
         mode: AgentWatchMode,
     },
+    /// The morning brief since `since_ms` (default: since a phone last opened it,
+    /// or 16 hours) (`styr brief`).
+    MorningBrief {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<i64>,
+    },
     /// Delete sessions and their history.
     ForgetSessions {
         ids: Vec<SessionId>,
@@ -498,6 +504,9 @@ pub enum Response {
         devices: Vec<DeviceInfo>,
         agents: Vec<AgentVersionInfo>,
         warnings: Vec<String>,
+    },
+    MorningBrief {
+        brief: crate::morning::MorningBrief,
     },
     Agents {
         agents: Vec<AgentVersionInfo>,

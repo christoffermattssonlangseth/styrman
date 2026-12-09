@@ -57,6 +57,8 @@ mod briefs;
 pub(crate) mod digest;
 #[path = "ideas.rs"]
 mod ideas;
+#[path = "morning.rs"]
+pub(crate) mod morning;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;
 pub use crate::policy;
@@ -3365,6 +3367,9 @@ impl Daemon {
             Request::SetAgentWatch { mode } => {
                 self.set_agent_watch_mode(mode).map(|()| Response::Ok)
             }
+            Request::MorningBrief { since_ms } => self
+                .morning_brief(since_ms, None)
+                .map(|brief| Response::MorningBrief { brief }),
             Request::ForgetSessions { ids } => ids
                 .iter()
                 .try_for_each(|id| self.forget_session(id).map(|_| ()))

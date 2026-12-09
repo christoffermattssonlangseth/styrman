@@ -1751,6 +1751,16 @@ impl Connection {
                 self.orchestration_reply(tx, self.daemon.digest_message(since_ms))
                     .await
             }
+            ClientMsg::GetMorningBrief { since_ms } => {
+                let brief = self
+                    .daemon
+                    .morning_brief(since_ms, Some(self.device.as_str()))
+                    .map(|brief| ServerMsg::MorningBrief { brief });
+                self.orchestration_reply(tx, brief).await
+            }
+            ClientMsg::MarkBriefSeen => {
+                action_reply(tx, self.daemon.mark_brief_seen(Some(self.device.as_str()))).await
+            }
             ClientMsg::SetBrief {
                 session,
                 text,
@@ -2463,6 +2473,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::GetIdeas
         | ClientMsg::GetBriefs
         | ClientMsg::GetDigest { .. }
+        | ClientMsg::GetMorningBrief { .. }
+        | ClientMsg::MarkBriefSeen
         | ClientMsg::ListTasks
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetNotifications { .. }

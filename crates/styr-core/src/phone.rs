@@ -155,6 +155,14 @@ pub enum ClientMsg {
     GetDigest {
         since_ms: i64,
     },
+    /// The morning brief (answered with `MorningBrief`); without `since_ms`, since
+    /// this phone last marked it seen, or 16 hours.
+    GetMorningBrief {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<i64>,
+    },
+    /// This phone has read the morning brief: the next one starts from now.
+    MarkBriefSeen,
     ListTasks,
     AddTask {
         folder: String,
@@ -425,6 +433,9 @@ pub enum ServerMsg {
     Digest {
         since_ms: i64,
         items: Vec<DigestItem>,
+    },
+    MorningBrief {
+        brief: crate::morning::MorningBrief,
     },
     Tasks {
         tasks: Vec<Task>,

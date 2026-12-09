@@ -82,6 +82,15 @@ enum Cmd {
         #[arg(long, hide = true)]
         auto: bool,
     },
+    /// Morning brief: what the agents did since you last looked (default: since the
+    /// phone last opened it, or 16 hours), what waits for you, what broke.
+    Brief {
+        /// Cover the last N hours instead.
+        #[arg(long)]
+        hours: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Agent versions, whether Styrman has checked them, and menus it couldn't read.
     Agents {
         #[arg(long)]
@@ -968,6 +977,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Agents { json } => agents(json)?,
+        Cmd::Brief { hours, json } => brief(hours, json)?,
         Cmd::Config { key, value } => config(&key, value.as_deref())?,
         Cmd::Pair { url, json, person } => pair_for(url, json, person)?,
         Cmd::Setup { yes } => setup::setup(yes)?,
@@ -1878,6 +1888,87 @@ fn push(action: PushCmd) -> Result<()> {
     Ok(())
 }
 
+/// `styr brief`: the morning brief.
+fn brief(hours: Option<u32>, json: bool) -> Result<()> {
+    let since_ms = hours.map(|h| styr_core::event::now_ms() - i64::from(h) * 3600 * 1000);
+    let Response::MorningBrief { brief } = call(Request::MorningBrief { since_ms })? else {
+        anyhow::bail!("unexpected reply from styrd");
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&brief)?);
+    } else {
+        print!("{}", brief_text(&brief, styr_core::event::now_ms()));
+    }
+    Ok(())
+}
+
+fn brief_text(b: &styr_core::morning::MorningBrief, now_ms: i64) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Morning brief, the last {}: {}",
+        ago(now_ms - b.since_ms),
+        b.headline()
+    );
+    if !b.worked.is_empty() {
+        let _ = writeln!(out, "\nWorked");
+        for w in &b.worked {
+            let place = [w.folder.as_deref(), w.title.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let state = if w.running { "running" } else { "ended" };
+            let turns = if w.turns == 1 {
+                "1 turn".to_owned()
+            } else {
+                format!("{} turns", w.turns)
+            };
+            let _ = writeln!(out, "  {} {place} ({turns}, {state})", w.agent.as_str());
+            if let Some(o) = &w.outcome {
+                let _ = writeln!(out, "    {o}");
+            }
+            if !w.files.is_empty() {
+                let _ = writeln!(out, "    files: {}", w.files.join(", "));
+            }
+        }
+    }
+    if !b.waiting.is_empty() {
+        let _ = writeln!(out, "\nWaiting for you");
+        for w in &b.waiting {
+            let kind = match w.kind {
+                styr_core::morning::WaitingKind::Approval => "approval",
+                styr_core::morning::WaitingKind::Question => "question",
+                styr_core::morning::WaitingKind::Deck => "deck",
+            };
+            let detail = w
+                .detail
+                .as_deref()
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {kind:<9} {}{detail} ({} ago)",
+                w.title,
+                ago(now_ms - w.since_ms)
+            );
+        }
+    }
+    if !b.broke.is_empty() {
+        let _ = writeln!(out, "\nBroke");
+        for x in &b.broke {
+            let detail = x
+                .detail
+                .as_deref()
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default();
+            let _ = writeln!(out, "  {}{detail}", x.title);
+        }
+    }
+    out
+}
+
 /// `styr agents`: versions, checks, recent updates and unread-menu captures.
 fn agents(json: bool) -> Result<()> {
     let Response::Agents {
@@ -1993,6 +2084,47 @@ fn config(key: &str, value: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brief_prints_three_sections() {
+        use styr_core::morning::*;
+        let now = 100 * 3600 * 1000;
+        let b = MorningBrief {
+            since_ms: now - 16 * 3600 * 1000,
+            until_ms: now,
+            worked: vec![BriefWork {
+                session: "s".into(),
+                agent: styr_core::ids::AgentKind::Codex,
+                folder: Some("styrman".into()),
+                title: Some("Fix push".into()),
+                turns: 3,
+                outcome: Some("All tests pass.".into()),
+                files: vec!["src/push.rs".into()],
+                running: false,
+                last_ms: now,
+            }],
+            waiting: vec![BriefWaiting {
+                kind: WaitingKind::Approval,
+                session: Some("s".into()),
+                deck: None,
+                title: "styrman · Fix push".into(),
+                detail: Some("Run `cargo test`".into()),
+                since_ms: now - 2 * 3600 * 1000,
+            }],
+            broke: vec![],
+        };
+        let text = brief_text(&b, now);
+        assert!(
+            text.starts_with("Morning brief, the last 16h: 1 session worked, 1 waiting for you\n"),
+            "{text}"
+        );
+        assert!(text.contains("  codex styrman · Fix push (3 turns, ended)\n    All tests pass.\n    files: src/push.rs\n"), "{text}");
+        assert!(
+            text.contains("  approval  styrman · Fix push: Run `cargo test` (2h ago)"),
+            "{text}"
+        );
+        assert!(!text.contains("Broke"));
+    }
 
     #[test]
     fn team_lists_print_json() {
