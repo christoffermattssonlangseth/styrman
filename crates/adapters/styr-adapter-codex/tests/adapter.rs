@@ -136,3 +136,17 @@ fn apply_patch_is_an_edit() {
         (ToolKind::Edit, "Edit src/main.rs")
     );
 }
+
+#[test]
+fn a_patch_names_where_it_moves_files_and_headers_it_doesnt_know() {
+    let p = styr_adapter_codex::patch_paths(
+        "*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: /etc/a.rs\n@@\n-a\n+b\n*** Frobnicate: x\n*** End Patch",
+    );
+    assert_eq!(p.paths, ["src/a.rs", "/etc/a.rs"]);
+    assert_eq!(p.unknown_headers, ["*** Frobnicate: x"]);
+    let ok = styr_adapter_codex::patch_paths(
+        "*** Begin Patch\n*** Add File: b.rs\n+x\n*** End of File\n*** End Patch",
+    );
+    assert_eq!(ok.paths, ["b.rs"]);
+    assert!(ok.unknown_headers.is_empty());
+}

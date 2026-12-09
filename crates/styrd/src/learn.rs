@@ -295,9 +295,17 @@ pub(crate) fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
     (!paths.iter().any(unjudgeable)).then_some(paths)
 }
 
-/// `path` (relative to `repo`) is inside `repo`, following symlinks as far as
-/// the path exists.
+/// `path` (relative to `repo`) is inside `repo`, following symlinks: every
+/// symlink on the way (dangling or not) must point inside `repo` too.
 pub(crate) fn inside(repo: &Path, path: &Path) -> bool {
+    let repo_c = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    inside_depth(&repo_c, repo, path, 0)
+}
+
+fn inside_depth(repo_c: &Path, repo: &Path, path: &Path, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -306,22 +314,80 @@ pub(crate) fn inside(repo: &Path, path: &Path) -> bool {
     if path.components().any(|c| c == Component::ParentDir) {
         return false;
     }
-    // The deepest part that exists, resolved, then the rest (not there yet).
-    let mut existing = path.as_path();
-    let mut rest = Vec::new();
-    while !existing.exists() {
-        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+    // Where it is under the (resolved) repo: as written, or with the deepest part
+    // that exists resolved (the repo's own path may go through symlinks, like
+    // macOS's /var → /private/var).
+    let rel: PathBuf = if let Ok(r) = path.strip_prefix(repo_c) {
+        r.to_path_buf()
+    } else if let Ok(r) = path.strip_prefix(repo) {
+        r.to_path_buf()
+    } else {
+        let mut existing = path.as_path();
+        let mut rest = Vec::new();
+        while std::fs::symlink_metadata(existing).is_err() {
+            let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                return false;
+            };
+            rest.push(name.to_owned());
+            existing = parent;
+        }
+        let Ok(mut resolved) = existing.canonicalize() else {
             return false;
         };
-        rest.push(name.to_owned());
-        existing = parent;
-    }
-    let Ok(mut resolved) = existing.canonicalize() else {
-        return false;
+        resolved.extend(rest.iter().rev());
+        match resolved.strip_prefix(repo_c) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => return false,
+        }
     };
-    resolved.extend(rest.iter().rev());
-    let repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    resolved.starts_with(&repo)
+    // Each step below the repo: a symlink must lead inside it as well.
+    let mut cur = repo_c.to_path_buf();
+    for c in rel.components() {
+        let Component::Normal(name) = c else {
+            return false;
+        };
+        cur.push(name);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let Ok(target) = std::fs::read_link(&cur) else {
+                    return false;
+                };
+                let base = cur.parent().unwrap_or(repo_c);
+                let target = fold(&if target.is_absolute() {
+                    target
+                } else {
+                    base.join(target)
+                });
+                if !inside_depth(repo_c, repo_c, &target, depth + 1) {
+                    return false;
+                }
+            }
+            Ok(_) => {}
+            // Not there (yet): nothing further down exists either.
+            Err(_) => break,
+        }
+    }
+    true
+}
+
+/// `.` and `..` folded away (lexically).
+fn fold(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Tools whose first word alone covers too much to be a rule or an allow entry.
+pub(crate) fn needs_subcommand(word: &str) -> bool {
+    NEEDS_SUBCOMMAND.contains(&base_name(word))
 }
 
 /// The (kind, key) a request is counted under in `repo`; None if it isn't learned.
@@ -673,6 +739,32 @@ mod tests {
             input: json!({}),
             locations: vec![],
         }
+    }
+
+    #[test]
+    fn symlinks_on_the_way_must_stay_inside_even_dangling() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let out = t.path().join("out");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&out, repo.join("to-out")).unwrap();
+        std::os::unix::fs::symlink(out.join("not-yet"), repo.join("dangling")).unwrap();
+        std::os::unix::fs::symlink("src", repo.join("to-src")).unwrap();
+        std::os::unix::fs::symlink("src/missing", repo.join("dangling-in")).unwrap();
+        std::os::unix::fs::symlink("../out", repo.join("rel-out")).unwrap();
+        assert!(inside(&repo, Path::new("src/a.rs")));
+        assert!(inside(&repo, Path::new("new/deep/file")));
+        assert!(inside(&repo, Path::new("to-src/a.rs")));
+        assert!(inside(&repo, Path::new("dangling-in")));
+        assert!(!inside(&repo, Path::new("to-out/x")));
+        assert!(!inside(&repo, Path::new("dangling")));
+        assert!(!inside(&repo, Path::new("dangling/x")));
+        assert!(!inside(&repo, Path::new("rel-out")));
+        assert!(!inside(&repo, &out.join("x")));
+        assert!(!inside(&repo, Path::new("../out/x")));
+        // Absolute paths through the repo's own resolved form.
+        assert!(inside(&repo, &repo.canonicalize().unwrap().join("src/a.rs")));
     }
 
     #[test]
