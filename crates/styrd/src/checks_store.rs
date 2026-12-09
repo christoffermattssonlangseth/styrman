@@ -1,0 +1,223 @@
+//! Checks runs ("Done, checked"): one row per run of a repository's checks, with
+//! the tail of its output. See `daemon/checks.rs`.
+
+use super::*;
+use styr_core::checks::{CheckCommand, ChecksBrief, ChecksRun, ChecksState};
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS checks_runs (
+    id          TEXT PRIMARY KEY NOT NULL,
+    session_id  TEXT,
+    root        TEXT NOT NULL,
+    turn_seq    INTEGER,
+    state       TEXT NOT NULL,
+    summary     TEXT NOT NULL,
+    passed      INTEGER,
+    failed      INTEGER,
+    started_ms  INTEGER NOT NULL,
+    duration_ms INTEGER,
+    inferred    INTEGER NOT NULL DEFAULT 0,
+    commands    TEXT NOT NULL DEFAULT '[]',
+    output      TEXT NOT NULL DEFAULT '',
+    truncated   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS checks_runs_session ON checks_runs(session_id, started_ms);
+CREATE INDEX IF NOT EXISTS checks_runs_root ON checks_runs(root, started_ms);
+";
+
+/// Runs kept per repository; older ones (and their output) are dropped.
+const KEEP_PER_ROOT: i64 = 50;
+
+const COLS: &str = "id, session_id, root, state, summary, passed, failed, started_ms, \
+     duration_ms, inferred, commands, output, truncated";
+
+fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
+    let session: Option<String> = r.get(1)?;
+    let root: String = r.get(2)?;
+    let state: String = r.get(3)?;
+    let commands: String = r.get(10)?;
+    Ok(ChecksRun {
+        brief: ChecksBrief {
+            run: r.get(0)?,
+            state: ChecksState::parse(&state),
+            summary: r.get(4)?,
+            passed: r.get::<_, Option<i64>>(5)?.map(|n| n as u32),
+            failed: r.get::<_, Option<i64>>(6)?.map(|n| n as u32),
+            started_ms: r.get(7)?,
+            duration_ms: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
+            inferred: r.get(9)?,
+        },
+        session: session.map(|s| SessionId::from(s.as_str())),
+        root: PathBuf::from(root),
+        commands: serde_json::from_str::<Vec<CheckCommand>>(&commands).unwrap_or_default(),
+        output: r.get(11)?,
+        truncated: r.get(12)?,
+    })
+}
+
+impl Store {
+    /// Insert or replace a run (a running one first, then its result).
+    pub fn save_checks_run(&mut self, run: &ChecksRun, turn_seq: Option<u64>) -> Result<()> {
+        let b = &run.brief;
+        self.conn.execute(
+            "INSERT INTO checks_runs (id, session_id, root, turn_seq, state, summary, passed,
+                 failed, started_ms, duration_ms, inferred, commands, output, truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET state = ?5, summary = ?6, passed = ?7, failed = ?8,
+                 duration_ms = ?10, output = ?13, truncated = ?14",
+            params![
+                b.run,
+                run.session.as_ref().map(|s| s.as_str()),
+                run.root.to_string_lossy(),
+                turn_seq.map(|s| s as i64),
+                b.state.as_str(),
+                b.summary,
+                b.passed.map(i64::from),
+                b.failed.map(i64::from),
+                b.started_ms,
+                b.duration_ms.map(|d| d as i64),
+                b.inferred,
+                serde_json::to_string(&run.commands)?,
+                run.output,
+                run.truncated,
+            ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM checks_runs WHERE root = ?1 AND id NOT IN
+                 (SELECT id FROM checks_runs WHERE root = ?1 ORDER BY started_ms DESC LIMIT ?2)",
+            params![run.root.to_string_lossy(), KEEP_PER_ROOT],
+        )?;
+        Ok(())
+    }
+
+    pub fn checks_run(&self, id: &str) -> Result<Option<ChecksRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {COLS} FROM checks_runs WHERE id = ?1"),
+                [id],
+                run_row,
+            )
+            .optional()?)
+    }
+
+    /// A session's latest run.
+    pub fn latest_checks_of_session(&self, session: &SessionId) -> Result<Option<ChecksBrief>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {COLS} FROM checks_runs WHERE session_id = ?1
+                     ORDER BY started_ms DESC, rowid DESC LIMIT 1"
+                ),
+                [session.as_str()],
+                run_row,
+            )
+            .optional()?
+            .map(|r| r.brief))
+    }
+
+    /// A repository's latest run.
+    pub fn latest_checks_of_root(&self, root: &Path) -> Result<Option<ChecksRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {COLS} FROM checks_runs WHERE root = ?1
+                     ORDER BY started_ms DESC, rowid DESC LIMIT 1"
+                ),
+                [root.to_string_lossy()],
+                run_row,
+            )
+            .optional()?)
+    }
+
+    /// Runs left `running` (styrd stopped during them).
+    pub fn running_checks(&self) -> Result<Vec<ChecksRun>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM checks_runs WHERE state = 'running'"
+        ))?;
+        Ok(stmt
+            .query_map([], run_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(id: &str, root: &str, at: i64, state: ChecksState) -> ChecksRun {
+        ChecksRun {
+            brief: ChecksBrief {
+                run: id.into(),
+                state,
+                summary: "s".into(),
+                passed: Some(3),
+                failed: None,
+                started_ms: at,
+                duration_ms: None,
+                inferred: true,
+            },
+            session: Some(SessionId::from("s1")),
+            root: root.into(),
+            commands: vec![CheckCommand {
+                name: "tests".into(),
+                run: "cargo test".into(),
+            }],
+            output: "ok".into(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn saves_updates_and_finds_latest() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.save_checks_run(&run("a", "/r", 1, ChecksState::Running), Some(4))
+            .unwrap();
+        let mut done = run("a", "/r", 1, ChecksState::Failed);
+        done.brief.failed = Some(2);
+        done.output = "boom".into();
+        s.save_checks_run(&done, Some(4)).unwrap();
+        let got = s.checks_run("a").unwrap().unwrap();
+        assert_eq!(got, done);
+        s.save_checks_run(&run("b", "/r", 2, ChecksState::Running), None)
+            .unwrap();
+        assert_eq!(
+            s.latest_checks_of_session(&SessionId::from("s1"))
+                .unwrap()
+                .unwrap()
+                .run,
+            "b"
+        );
+        assert_eq!(
+            s.latest_checks_of_root(Path::new("/r"))
+                .unwrap()
+                .unwrap()
+                .brief
+                .run,
+            "b"
+        );
+        assert_eq!(s.running_checks().unwrap().len(), 1);
+        assert!(
+            s.latest_checks_of_root(Path::new("/other"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn keeps_the_newest_runs_per_root() {
+        let mut s = Store::open_in_memory().unwrap();
+        for i in 0..(KEEP_PER_ROOT + 5) {
+            s.save_checks_run(&run(&format!("r{i}"), "/r", i, ChecksState::Passed), None)
+                .unwrap();
+        }
+        assert!(s.checks_run("r0").unwrap().is_none());
+        assert!(
+            s.checks_run(&format!("r{}", KEEP_PER_ROOT + 4))
+                .unwrap()
+                .is_some()
+        );
+    }
+}

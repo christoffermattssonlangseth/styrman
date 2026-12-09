@@ -404,6 +404,8 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             )),
         )
         .route("/v1/file/{session}/{file}", get(shown_file))
+        .route("/v1/checks/{session}/run", post(checks_rerun))
+        .route("/v1/checks/{session}/{run}", get(checks_output))
         .route("/v1/mentioned/{session}", get(mentioned_file))
         .route("/v1/files", get(files_list))
         .route("/v1/files/read", get(files_read))
@@ -1059,6 +1061,41 @@ async fn shown_file(
         )
             .into_response(),
         Err(_) => error(StatusCode::NOT_FOUND, "no such file"),
+    }
+}
+
+/// A checks run with its output ("Done, checked"), for the sheet behind its row.
+async fn checks_output(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((session, run)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let session = SessionId::from(session.as_str());
+    if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
+        return r;
+    }
+    match st.daemon.checks_output(&session, &run) {
+        Ok(run) => Json(run).into_response(),
+        Err(_) => error(StatusCode::NOT_FOUND, "no such run"),
+    }
+}
+
+/// Run a session's checks again now ("Run again" on the sheet).
+async fn checks_rerun(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(session): axum::extract::Path<String>,
+) -> Response {
+    let session = SessionId::from(session.as_str());
+    if let Err(r) = authed(&st, &headers, Need::Prompt, Some(&session)) {
+        return r;
+    }
+    let daemon = st.daemon.clone();
+    let id = session.clone();
+    match tokio::task::spawn_blocking(move || daemon.checks_rerun(&id)).await {
+        Ok(Ok(())) => StatusCode::ACCEPTED.into_response(),
+        Ok(Err(e)) => error(StatusCode::CONFLICT, &format!("{e:#}")),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't run the checks"),
     }
 }
 

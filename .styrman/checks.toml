@@ -1,0 +1,11 @@
+# Styrman's own checks after an agent's turn ("Done, checked").
+# The styr crate's integration tests are left out: hook_e2e drives a real agent and hangs.
+timeout = "15m"
+
+[[check]]
+name = "tests"
+run = "cargo test -q --workspace --exclude styr"
+
+[[check]]
+name = "styr"
+run = "cargo test -q -p styr --bins"

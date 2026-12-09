@@ -139,6 +139,13 @@ pub enum EventKind {
         message: String,
         fatal: bool,
     },
+    /// styrd ran the project's checks after a turn that changed the repository
+    /// ("Done, checked"). Emitted when a run starts and when it ends; the latest
+    /// one per `run` wins. The output: `GET /v1/checks/{session}/{run}`.
+    Checks {
+        #[serde(flatten)]
+        brief: crate::checks::ChecksBrief,
+    },
 }
 
 impl EventKind {
@@ -161,6 +168,7 @@ impl EventKind {
             Self::FileShared { .. } => "file_shared",
             Self::TaskEnded { .. } => "task_ended",
             Self::Error { .. } => "error",
+            Self::Checks { .. } => "checks",
         }
     }
 }

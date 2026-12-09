@@ -79,6 +79,8 @@ pub(crate) mod team;
 #[path = "resume.rs"]
 pub(crate) mod resume;
 
+#[path = "checks.rs"]
+pub(crate) mod checks;
 #[path = "deck.rs"]
 pub(crate) mod deck;
 #[path = "night.rs"]
@@ -118,6 +120,8 @@ pub struct Daemon {
     pub(crate) agent_watch: agent_watch::AgentWatch,
     /// Sessions out of budget (budget.json) and their pushes.
     pub(crate) budget: Mutex<crate::budget::BudgetMem>,
+    /// The project's checks after turns that changed it (`daemon/checks.rs`).
+    pub(crate) checks: checks::Checks,
 }
 
 struct Inner {
@@ -273,7 +277,9 @@ impl Daemon {
             speech: Default::default(),
             agent_watch: Default::default(),
             budget: Default::default(),
+            checks: Default::default(),
         });
+        daemon.checks_attach();
         for (session, launch) in relink {
             daemon.terminals.link(&session, &launch);
         }
@@ -776,6 +782,8 @@ impl Daemon {
         let mut shared = rec.shared;
         let mut title: Option<String> = None;
         let mut checkpoint_turn: Option<(u64, String)> = None;
+        // Turns beginning (true) and ending normally (false, with the event's seq).
+        let mut checks_turns: Vec<(bool, u64)> = Vec::new();
         let mut discarded = Vec::new();
         let mut budget_events = Vec::new();
         let reopening = inner.reopening.contains(&rec.id);
@@ -833,6 +841,15 @@ impl Daemon {
                 }
                 if shared && let Some(label) = user_label {
                     checkpoint_turn = Some((ev.seq, label));
+                    checks_turns.push((true, ev.seq));
+                }
+                if shared
+                    && let EventKind::TurnEnded {
+                        reason: styr_core::event::TurnEndReason::EndTurn,
+                        ..
+                    } = &ev.kind
+                {
+                    checks_turns.push((false, ev.seq));
                 }
                 if let Some(prompt) =
                     pipeline::on_event(&mut inner.store, &rec.id, Some(ev.seq), &ev.kind)?
@@ -869,6 +886,13 @@ impl Daemon {
                     tracing::warn!(%error, %session_id, seq, "could not create turn checkpoint");
                 }
             });
+        }
+        for (start, seq) in checks_turns {
+            if start {
+                self.checks_turn_started(&rec);
+            } else {
+                self.checks_turn_ended(&rec, seq);
+            }
         }
         if wake_pipeline {
             self.wake_pipeline();
@@ -954,6 +978,7 @@ impl Daemon {
             outdated: false,
             behind: false,
             out_of_budget: None,
+            checks: None,
         }
     }
 
@@ -979,6 +1004,7 @@ impl Daemon {
         s.helper_of = self.helper_of(&s.id);
         s.asked_by = self.asked_from_elsewhere(&s.id);
         s.name = self.name_of(&s.id);
+        s.checks = self.checks_brief(&s.id);
         // Claude can also take prompts through its background Stop hook.
         s.accepts_prompts = s.in_terminal_wrapper || s.agent == AgentKind::Claude;
         s
@@ -3165,6 +3191,20 @@ impl Daemon {
                 .answer_permission(&session, &request, &option, "mac".into())
                 .map(|_| Response::Ok)
                 .map_err(|e| anyhow::anyhow!(e)),
+            Request::Checks {
+                folder,
+                action,
+                launch_id,
+            } => {
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    daemon.checks_command(&folder, action, launch_id.as_deref())
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .map(|report| Response::Checks { report })
+            }
             Request::ShowFile {
                 launch_id,
                 session,

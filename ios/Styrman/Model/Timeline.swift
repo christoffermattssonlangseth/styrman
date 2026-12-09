@@ -72,11 +72,14 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
     case plan(id: String, [PlanEntry])
     case notice(id: String, text: String, warning: Bool, at: Date = .distantPast)
     case file(id: String, SharedFile)
+    /// The project's checks after the turn; updated in place as the run ends.
+    case checks(id: String, ChecksBrief)
 
     var id: String {
         switch self {
         case .divider(let id, _, _), .user(let id, _, _, _), .assistant(let id, _, _), .tool(let id, _),
-             .permission(let id, _), .plan(let id, _), .notice(let id, _, _, _), .file(let id, _): id
+             .permission(let id, _), .plan(let id, _), .notice(let id, _, _, _), .file(let id, _),
+             .checks(let id, _): id
         }
     }
 }
@@ -680,6 +683,15 @@ final class SessionTimeline {
             return true
         case .fileShared(let f):
             append(.file(id: key, f), to: &items)
+            return true
+        case .checks(let brief):
+            // The run's result replaces its "Checking…" row.
+            if let i = items.lastIndex(where: { if case .checks(_, let b) = $0 { b.run == brief.run } else { false } }),
+               case .checks(let iid, _) = items[i] {
+                items[i] = .checks(id: iid, brief)
+            } else {
+                append(.checks(id: key, brief), to: &items)
+            }
             return true
         case .error(let message, _):
             append(.notice(id: key, text: message, warning: true), to: &items)

@@ -276,6 +276,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inputs: Vec<std::path::PathBuf>,
     },
+    /// The checks run after turns in the repository holding `folder` (`styr
+    /// checks`): show them, run them now, or turn them on/off there. A run from
+    /// a `styr` terminal (`launch_id`) shows in that session's conversation.
+    Checks {
+        folder: std::path::PathBuf,
+        action: crate::checks::ChecksAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     /// Results (files agents showed, with what made them), newest first, in a
     /// folder (or below it) and/or from a session (`styr results`).
     ListResults {
@@ -445,6 +454,9 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
+    Checks {
+        report: crate::checks::ChecksReport,
+    },
     Deck {
         deck: crate::deck::DeckSummary,
     },
@@ -781,6 +793,9 @@ pub struct SessionSummary {
     /// The agent said it hit its usage limit: until when, and what it said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_of_budget: Option<crate::budget::BudgetOut>,
+    /// The project's checks after its latest turn that changed the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<crate::checks::ChecksBrief>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

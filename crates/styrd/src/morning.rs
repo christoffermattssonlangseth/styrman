@@ -8,6 +8,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
 use styr_core::SessionStatus;
+use styr_core::checks::ChecksState;
 use styr_core::deck::{DeckState, DeckSummary};
 use styr_core::event::{EventKind, ToolInfo, TurnEndReason};
 use styr_core::ids::{AgentKind, SessionId};
@@ -170,6 +171,8 @@ fn failures(
     let mut failed: HashMap<SessionId, BriefBroke> = HashMap::new();
     let mut in_turn: HashMap<SessionId, bool> = HashMap::new();
     let mut fatal: HashMap<SessionId, String> = HashMap::new();
+    // Each session's latest finished checks run: a failing one is reported.
+    let mut checks: HashMap<SessionId, Option<BriefBroke>> = HashMap::new();
     for (id, at, kind) in store.shared_events_after(since_ms)? {
         match kind {
             EventKind::TurnStarted { .. } => {
@@ -199,6 +202,16 @@ fn failures(
                     );
                 }
             }
+            EventKind::Checks { brief } if brief.state != ChecksState::Running => {
+                let bad = brief.state.is_bad().then(|| BriefBroke {
+                    kind: BrokeKind::ChecksFail,
+                    title: label(&id),
+                    detail: Some(format!("Claims done, tests fail: {}", brief.summary)),
+                    session: Some(id.clone()),
+                    at_ms: at,
+                });
+                checks.insert(id, bad);
+            }
             EventKind::Error {
                 message,
                 fatal: true,
@@ -226,6 +239,7 @@ fn failures(
         }
     }
     out.extend(failed.into_values());
+    out.extend(checks.into_values().flatten());
     Ok(out)
 }
 
@@ -467,6 +481,7 @@ mod tests {
             outdated: false,
             behind: false,
             out_of_budget: None,
+            checks: None,
         }
     }
 
@@ -614,6 +629,57 @@ mod tests {
         assert_eq!(brief.waiting[1].deck.as_deref(), Some("open"));
         assert_eq!(brief.waiting[1].detail.as_deref(), Some("1 of 4 answered"));
         assert_eq!(brief.waiting[2].detail.as_deref(), Some("Run `cargo test`"));
+    }
+
+    fn checks(store: &mut Store, id: &SessionId, at: i64, state: ChecksState, summary: &str) {
+        add(
+            store,
+            id,
+            at,
+            EventKind::Checks {
+                brief: styr_core::checks::ChecksBrief {
+                    run: format!("r{at}"),
+                    state,
+                    summary: summary.into(),
+                    passed: None,
+                    failed: None,
+                    started_ms: at,
+                    duration_ms: None,
+                    inferred: false,
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn broke_has_sessions_whose_latest_checks_fail() {
+        let mut store = Store::open_in_memory().unwrap();
+        let a = session(&mut store, "a", "/w/a");
+        let b = session(&mut store, "b", "/w/b");
+        // a: fails, then still running a new run: the failure stands.
+        turn(&mut store, &a.id, 2000, TurnEndReason::EndTurn, "Done.");
+        checks(&mut store, &a.id, 2002, ChecksState::Running, "Checking…");
+        checks(&mut store, &a.id, 2003, ChecksState::Failed, "3 failing");
+        checks(&mut store, &a.id, 2004, ChecksState::Running, "Checking…");
+        // b: failed, then fixed.
+        checks(&mut store, &b.id, 2010, ChecksState::Failed, "2 failing");
+        checks(&mut store, &b.id, 2020, ChecksState::Passed, "9 tests pass");
+        let x = Extras {
+            sessions: vec![a.clone(), b],
+            ..Default::default()
+        };
+        let brief = compute(&store, 1000, 5000, &x).unwrap();
+        let fails: Vec<_> = brief
+            .broke
+            .iter()
+            .filter(|b| b.kind == BrokeKind::ChecksFail)
+            .collect();
+        assert_eq!(fails.len(), 1);
+        assert_eq!(fails[0].session.as_ref(), Some(&a.id));
+        assert_eq!(
+            fails[0].detail.as_deref(),
+            Some("Claims done, tests fail: 3 failing")
+        );
     }
 
     #[test]

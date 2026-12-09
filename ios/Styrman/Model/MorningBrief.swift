@@ -106,6 +106,7 @@ struct MorningBrief: Codable, Equatable, Sendable {
             switch kind {
             case "session_died": "bolt.slash"
             case "agent_check": "arrow.triangle.2.circlepath"
+            case "checks_fail": "checklist.unchecked"
             case "warning": "exclamationmark.triangle"
             default: "xmark.octagon"
             }
