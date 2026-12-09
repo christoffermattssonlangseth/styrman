@@ -332,6 +332,10 @@ pub enum Request {
     Night {
         night: crate::night::NightRequest,
     },
+    /// Recurring jobs (`styr jobs …`), see docs/jobs.md.
+    Jobs {
+        jobs: crate::jobs::JobsRequest,
+    },
     /// Open a card deck from a folder with `items.json` (`styr deck`).
     DeckCreate {
         folder: std::path::PathBuf,
@@ -505,6 +509,9 @@ pub enum Response {
     },
     Night {
         night: crate::night::NightResponse,
+    },
+    Jobs {
+        jobs: crate::jobs::JobsResponse,
     },
     Ideas {
         ideas: Vec<crate::phone::Idea>,

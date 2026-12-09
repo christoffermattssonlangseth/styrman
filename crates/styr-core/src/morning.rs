@@ -22,6 +22,10 @@ pub struct MorningBrief {
     /// checks that failed, daemon warnings), most recent first.
     #[serde(default)]
     pub broke: Vec<BriefBroke>,
+    /// Recurring jobs' runs that finished in the span (not skipped ones), newest
+    /// first. The `ready` and `failed` ones not reviewed yet wait for you.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<crate::jobs::JobRun>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +95,56 @@ pub struct BriefBroke {
 
 impl MorningBrief {
     pub fn is_empty(&self) -> bool {
-        self.worked.is_empty() && self.waiting.is_empty() && self.broke.is_empty()
+        self.worked.is_empty()
+            && self.waiting.is_empty()
+            && self.broke.is_empty()
+            && self.jobs.is_empty()
+    }
+
+    /// "3 jobs ran: 2 changes to review, 1 failed", or None without runs.
+    pub fn jobs_line(&self) -> Option<String> {
+        use crate::jobs::JobOutcome;
+        if self.jobs.is_empty() {
+            return None;
+        }
+        let n = self.jobs.len();
+        let mut line = if n == 1 {
+            "1 job ran".to_owned()
+        } else {
+            format!("{n} jobs ran")
+        };
+        let review = self
+            .jobs
+            .iter()
+            .filter(|r| r.outcome == JobOutcome::Ready && r.waiting())
+            .count();
+        let failed = self
+            .jobs
+            .iter()
+            .filter(|r| r.outcome == JobOutcome::Failed)
+            .count();
+        let running = self
+            .jobs
+            .iter()
+            .filter(|r| r.outcome == JobOutcome::Running)
+            .count();
+        let mut parts = vec![];
+        match review {
+            0 => {}
+            1 => parts.push("1 change to review".to_owned()),
+            k => parts.push(format!("{k} changes to review")),
+        }
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        if running > 0 {
+            parts.push(format!("{running} running"));
+        }
+        if !parts.is_empty() {
+            line.push_str(": ");
+            line.push_str(&parts.join(", "));
+        }
+        Some(line)
     }
 
     /// "4 sessions worked, 2 waiting for you, 1 broke" (only the parts that aren't zero).
@@ -107,6 +160,9 @@ impl MorningBrief {
         }
         if !self.broke.is_empty() {
             parts.push(format!("{} broke", self.broke.len()));
+        }
+        if let Some(jobs) = self.jobs_line() {
+            parts.push(jobs);
         }
         if parts.is_empty() {
             "All quiet".to_owned()
