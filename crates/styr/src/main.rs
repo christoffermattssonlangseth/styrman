@@ -1816,7 +1816,7 @@ fn notes(action: Option<NotesCmd>) -> Result<()> {
                 println!("   {}", about.join(" · "));
             }
             if notes.iter().any(|n| n.proposed) {
-                println!("\nProposals reach agents once you add them in the app (Rules & notes).");
+                println!("\nProposals reach agents once you add them in the app (Inbox, or Settings › Notes & rules).");
             }
         }
         Some(NotesCmd::Add {

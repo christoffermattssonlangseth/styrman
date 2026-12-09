@@ -98,7 +98,7 @@ impl Daemon {
         pinned: bool,
         person: Option<&Person>,
     ) -> Result<i64> {
-        let scope = scope_of(scope)?;
+        let scope = self.existing_scope(scope)?;
         let text = note_text(text, crate::prompts::MAX_PROMPT_CHARS)?;
         let by = person.map_or("you", |p| p.name.as_str());
         let author = Author { by, ..Author::YOU };
@@ -217,13 +217,23 @@ impl Daemon {
     }
 
     /// A team member's proposal from the phone (members can't add notes).
+    /// A scope that already has notes is kept as it is (a rule's folder need not
+    /// be a repo's root); any other stands for its repo.
+    fn existing_scope(&self, scope: &str) -> Result<String> {
+        let exact = scope.trim();
+        if self.lock().store.notes()?.iter().any(|n| n.scope == exact) {
+            return Ok(exact.to_owned());
+        }
+        scope_of(exact)
+    }
+
     pub(crate) fn propose_note_as(
         &self,
         scope: &str,
         text: &str,
         person: Option<&Person>,
     ) -> Result<()> {
-        let scope = scope_of(scope)?;
+        let scope = self.existing_scope(scope)?;
         let author = Author {
             by: person.map_or("you", |p| p.name.as_str()),
             ..Author::YOU
@@ -366,6 +376,23 @@ mod tests {
             Path::new(&note.scope),
             base.join("repo").canonicalize().unwrap()
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_rules_folder_keeps_its_notes_together() {
+        let base = std::env::temp_dir().join(format!("styr-notes-keep-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(base.join("repo/sub")).unwrap();
+        let sub = base.join("repo/sub").canonicalize().unwrap();
+        let sub = sub.to_string_lossy();
+        let d = daemon();
+        // A rule set on a subfolder (as before notes) keeps that folder...
+        d.set_rule(&sub, "from a rule").unwrap();
+        // ... and a note added there joins it, rather than going to the repo's root.
+        d.add_note(&sub, "added later", false, None).unwrap();
+        let notes = d.lock().store.notes().unwrap();
+        assert!(notes.iter().all(|n| n.scope == sub), "{notes:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
