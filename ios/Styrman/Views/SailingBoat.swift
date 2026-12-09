@@ -129,7 +129,7 @@ struct SailingStrip: View {
     @State private var playing = false
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: working ? 1 / 30 : 1 / 15, paused: reduceMotion)) { ctx in
+        TimelineView(.animation(minimumInterval: working ? 1 / 30 : 1 / 15, paused: reduceMotion || playing)) { ctx in
             let now = ctx.date
             let t = reduceMotion ? 0 : now.timeIntervalSinceReferenceDate
             let run = reduceMotion ? sailed

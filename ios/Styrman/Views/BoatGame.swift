@@ -17,23 +17,19 @@ struct BoatGame: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Only the water and the score redraw every frame (the cards, with
-                // their blur, did too, which made it lag).
-                TimelineView(.animation(paused: game.phase != .sailing)) { ctx in
-                    let _ = game.step(to: ctx.date)
-                    Canvas { g, size in
-                        game.size = size
-                        BoatGameDrawing.draw(game, in: &g, size: size)
-                    }
-                    .clipped()
-                    .overlay(alignment: .topLeading) { scoreBoard }
+                // The game runs on its own display link, outside SwiftUI's updates
+                // (stepping it from a view body changed state mid-update: that
+                // was the stutter and the odd jumps). Only the water, the score
+                // and the wheel read `tick`, so only they redraw each frame.
+                Canvas { g, size in
+                    _ = game.tick
+                    BoatGameDrawing.draw(game, in: &g, size: size)
                 }
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { game.size = $0 }
+                .clipped()
+                .overlay(alignment: .topLeading) { scoreBoard }
                 .overlay { card }
-                TimelineView(.animation(paused: game.phase != .sailing)) { _ in
-                    HelmWheel(angle: game.wheel,
-                              turn: { game.turn(by: $0) },
-                              hold: { game.holding = $0 })
-                }
+                HelmWheel(game: game)
                 .frame(height: 170)
                 .frame(maxWidth: .infinity)
                 .overlay(alignment: .top) { Divider() }
@@ -46,7 +42,10 @@ struct BoatGame: View {
             .onKeyPress(.rightArrow) { game.nudge(1); return .handled }
             .onKeyPress(.space) { startIfIdle(); return .handled }
             .onKeyPress(.return) { startIfIdle(); return .handled }
-            .onAppear { focused = true }
+            .onAppear { focused = true; game.loop.attach(game) }
+            .onDisappear { game.loop.stop() }
+            // Turning the wheel downwards must not pull the sheet away.
+            .interactiveDismissDisabled(game.phase == .sailing)
             .onChange(of: game.phase) { _, phase in
                 if phase == .aground { best = max(best, game.miles) }
             }
@@ -59,7 +58,8 @@ struct BoatGame: View {
     }
 
     private var scoreBoard: some View {
-        HStack(spacing: 10) {
+        let _ = game.tick
+        return HStack(spacing: 10) {
             Label(BoatGameModel.format(game.miles), systemImage: "sailboat")
             if game.coins > 0 { Label("\(game.coins)", systemImage: "circle.circle.fill").foregroundStyle(Theme.attention) }
         }
@@ -129,7 +129,10 @@ final class BoatGameModel {
         let spin: Double       // a rock's shape and a log's angle
     }
 
-    var phase: Phase = .ready
+    /// What SwiftUI watches: the phase, and a frame counter the drawing reads.
+    private(set) var phase: Phase = .ready
+    private(set) var tick = 0
+    @ObservationIgnored let loop = GameLoop()
     @ObservationIgnored var size: CGSize = CGSize(width: 390, height: 700)
     @ObservationIgnored private(set) var boatX: Double = 195
     @ObservationIgnored private(set) var heading: Double = 0
@@ -145,7 +148,7 @@ final class BoatGameModel {
     @ObservationIgnored private var nextSpawn: Double = 0
     @ObservationIgnored private var last: Date?
     @ObservationIgnored private var serial = 0
-    var coins = 0
+    @ObservationIgnored private(set) var coins = 0
 
     /// Distance in nautical miles, at a playful scale.
     var miles: Double { travelled / 900 }
@@ -160,6 +163,14 @@ final class BoatGameModel {
         boatX = size.width / 2; heading = 0; wheel = 0
         nextSpawn = 60; last = nil
         phase = .sailing
+        loop.run(true)
+    }
+
+    /// One frame of the display link: step, then let the drawing know.
+    func frame(_ now: Date) {
+        step(to: now)
+        tick &+= 1
+        if phase != .sailing { loop.run(false) }
     }
 
     func turn(by radians: Double) {
@@ -187,7 +198,9 @@ final class BoatGameModel {
         if !holding { wheel -= wheel * min(1, dt * 1.6) }
         let rudder = wheel / Self.maxWheel
         heading += (rudder * 0.75 - heading) * min(1, dt * 3.5)
-        boatX += sin(heading) * v * 1.1 * dt
+        // Across the channel at a pace of its own, not the water's: at full
+        // speed it used to fly sideways.
+        boatX += sin(heading) * 240 * dt
         if boatX < 16 || boatX > size.width - 16 {
             boatX = min(max(boatX, 16), size.width - 16)
             heading *= 0.5
@@ -380,10 +393,12 @@ enum BoatGameDrawing {
 /// The ship's wheel you steer with: drag round it to turn it (it turns with your
 /// finger, like the real thing), and it shows how far over the helm is.
 struct HelmWheel: View {
-    let angle: Double
-    let turn: (Double) -> Void
-    let hold: (Bool) -> Void
+    let game: BoatGameModel
     @State private var lastTouch: Double?
+
+    private var angle: Double { _ = game.tick; return game.wheel }
+    private func turn(_ d: Double) { game.turn(by: d) }
+    private func hold(_ on: Bool) { game.holding = on }
 
     var body: some View {
         GeometryReader { geo in
@@ -417,6 +432,8 @@ struct HelmWheel: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
+                    // Near the hub the angle jumps about: ignore it there.
+                    guard hypot(v.location.x - c.x, v.location.y - c.y) > r * 0.25 else { return }
                     let a = atan2(v.location.y - c.y, v.location.x - c.x)
                     if let last = lastTouch {
                         var d = a - last
@@ -434,6 +451,35 @@ struct HelmWheel: View {
             .accessibilityAdjustableAction { dir in turn(dir == .increment ? .pi / 4 : -.pi / 4) }
         }
     }
+}
+
+/// Drives the game once a screen refresh, from outside SwiftUI's view updates.
+final class GameLoop: NSObject {
+    private weak var game: BoatGameModel?
+    #if canImport(UIKit)
+    private var link: CADisplayLink?
+    #endif
+
+    func attach(_ game: BoatGameModel) { self.game = game; if game.phase == .sailing { run(true) } }
+
+    func run(_ on: Bool) {
+        #if canImport(UIKit)
+        if on, link == nil {
+            let l = CADisplayLink(target: self, selector: #selector(fire))
+            l.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            l.add(to: .main, forMode: .common)
+            link = l
+        } else if !on {
+            link?.invalidate(); link = nil
+        }
+        #endif
+    }
+
+    func stop() { run(false) }
+
+    #if canImport(UIKit)
+    @objc private func fire(_ l: CADisplayLink) { game?.frame(Date()) }
+    #endif
 }
 
 #Preview { BoatGame() }
