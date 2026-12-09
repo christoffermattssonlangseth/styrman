@@ -3367,6 +3367,10 @@ impl Daemon {
             Request::SetAgentWatch { mode } => {
                 self.set_agent_watch_mode(mode).map(|()| Response::Ok)
             }
+            Request::BriefTime { time } => time
+                .map_or(Ok(()), |t| self.set_brief_time(&t))
+                .and_then(|()| self.brief_time())
+                .map(|time| Response::BriefTime { time }),
             Request::MorningBrief { since_ms } => self
                 .morning_brief(since_ms, None)
                 .map(|brief| Response::MorningBrief { brief }),

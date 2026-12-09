@@ -22,6 +22,12 @@ const MAX_LINE: usize = 140;
 const MAX_FILES: usize = 8;
 /// The last time any phone (or the CLI) opened the brief.
 const SEEN_KEY: &str = "brief.seen";
+/// The daily push time, `HH:MM` local; absent: off.
+const TIME_KEY: &str = "brief.time";
+/// When the last daily push was due (and handled).
+const PUSHED_KEY: &str = "brief.pushed";
+/// A push that's this late (the Mac slept through it) is skipped.
+const LATE_MS: i64 = 3 * 3600 * 1000;
 
 /// What the daemon knows beside the store's events.
 #[derive(Default)]
@@ -274,7 +280,90 @@ fn seen_key(device: Option<&str>) -> String {
     }
 }
 
+/// Whether the daily push at `hh:mm` is due now: its latest slot has passed, less
+/// than [`LATE_MS`] ago, and wasn't handled yet. Returns that slot.
+pub fn push_due((hh, mm): (u32, u32), handled_ms: Option<i64>, now_ms: i64) -> Option<i64> {
+    let slot = crate::daemon::night::plan::next_local(hh, mm, now_ms - 24 * 3600 * 1000);
+    (slot <= now_ms && now_ms - slot < LATE_MS && handled_ms.is_none_or(|h| h < slot))
+        .then_some(slot)
+}
+
+/// Whether a brief is worth a push: anything but standing warnings.
+pub fn worth_pushing(b: &MorningBrief) -> bool {
+    !b.worked.is_empty()
+        || !b.waiting.is_empty()
+        || b.broke.iter().any(|x| x.kind != BrokeKind::Warning)
+}
+
+pub fn notification(b: &MorningBrief) -> crate::push::Notification {
+    crate::push::Notification {
+        title: "Morning brief".to_owned(),
+        body: b.headline(),
+        session: None,
+        category: Some("BRIEF"),
+        collapse_id: Some("morning-brief".to_owned()),
+        request: None,
+    }
+}
+
+/// Push the morning brief at `styr config brief-time`, once a day.
+pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if let Some(n) = daemon.brief_push_now(super::now_ms()) {
+            daemon.push_to_devices(&n, false).await;
+        }
+        tokio::select! {
+            _ = stop.wait_for(|v| *v) => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+        }
+    }
+}
+
 impl Daemon {
+    pub fn brief_time(&self) -> Result<Option<String>> {
+        self.lock().store.meta(TIME_KEY)
+    }
+
+    /// `"08:00"` turns the daily push on, `"off"` turns it off.
+    pub fn set_brief_time(&self, time: &str) -> Result<()> {
+        let mut g = self.lock();
+        if matches!(time.trim(), "off" | "") {
+            return g.store.delete_meta(TIME_KEY);
+        }
+        let (h, m) = crate::daemon::night::plan::clock(time)?;
+        g.store.set_meta(TIME_KEY, &format!("{h:02}:{m:02}"))?;
+        // From now on: a time that passed earlier today waits for tomorrow.
+        g.store.set_meta(PUSHED_KEY, &super::now_ms().to_string())
+    }
+
+    /// The notification to send if the daily push is due at `now_ms` and the brief
+    /// has something in it; marks the slot handled either way.
+    pub fn brief_push_now(&self, now_ms: i64) -> Option<crate::push::Notification> {
+        let (time, handled) = {
+            let g = self.lock();
+            let time = g.store.meta(TIME_KEY).ok().flatten()?;
+            let handled = g
+                .store
+                .meta(PUSHED_KEY)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok());
+            (crate::daemon::night::plan::clock(&time).ok()?, handled)
+        };
+        let slot = push_due(time, handled, now_ms)?;
+        if let Err(e) = self.lock().store.set_meta(PUSHED_KEY, &slot.to_string()) {
+            tracing::warn!("recording the morning brief push: {e:#}");
+        }
+        match self.morning_brief(None, None) {
+            Ok(b) if worth_pushing(&b) => Some(notification(&b)),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!("morning brief: {e:#}");
+                None
+            }
+        }
+    }
+
     /// The brief since `since_ms`, or since `device` last looked (see [`default_since`]).
     pub fn morning_brief(
         &self,
@@ -645,6 +734,65 @@ mod tests {
         assert_eq!(default_since(Some(now - 60), Some(now - 10), now), now - 60);
         assert_eq!(default_since(None, Some(now - 10), now), now - 10);
         assert_eq!(default_since(None, None, now), now - DEFAULT_SPAN_MS);
+    }
+
+    #[test]
+    fn push_is_due_once_after_its_time_and_not_when_late() {
+        let at = |h: u32, m: u32, day_ms: i64| crate::daemon::night::plan::next_local(h, m, day_ms);
+        let base = at(0, 0, 1_800_000_000_000); // a local midnight
+        let eight = base + 8 * 3600 * 1000;
+        assert_eq!(push_due((8, 0), None, eight - 60_000), None);
+        assert_eq!(push_due((8, 0), None, eight + 60_000), Some(eight));
+        assert_eq!(push_due((8, 0), Some(eight), eight + 120_000), None);
+        assert_eq!(
+            push_due((8, 0), Some(eight - 24 * 3600 * 1000), eight + 60_000),
+            Some(eight)
+        );
+        // The Mac slept through it: skip rather than push at noon.
+        assert_eq!(push_due((8, 0), None, eight + 4 * 3600 * 1000), None);
+    }
+
+    #[test]
+    fn brief_time_setting_and_push_only_with_something_in_it() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        assert_eq!(d.brief_time().unwrap(), None);
+        assert!(d.set_brief_time("25:00").is_err());
+        d.set_brief_time("7:05").unwrap();
+        assert_eq!(d.brief_time().unwrap().as_deref(), Some("07:05"));
+        // Set just now: today's slot, if passed, counts as handled.
+        let now = super::super::now_ms();
+        assert!(d.brief_push_now(now).is_none());
+        // Tomorrow at 07:06: due, but nothing happened (warnings aside), so no push;
+        // the slot is handled all the same.
+        let next = crate::daemon::night::plan::next_local(7, 5, now) + 60_000;
+        assert!(d.brief_push_now(next).is_none());
+        assert_eq!(
+            d.lock().store.meta(PUSHED_KEY).unwrap(),
+            Some((next - 60_000).to_string())
+        );
+        d.set_brief_time("off").unwrap();
+        assert_eq!(d.brief_time().unwrap(), None);
+    }
+
+    #[test]
+    fn standing_warnings_alone_are_not_worth_a_push() {
+        let mut b = MorningBrief::default();
+        b.broke.push(BriefBroke {
+            kind: BrokeKind::Warning,
+            session: None,
+            title: "Warning".into(),
+            detail: None,
+            at_ms: 0,
+        });
+        assert!(!worth_pushing(&b));
+        b.broke[0].kind = BrokeKind::FailedTurn;
+        assert!(worth_pushing(&b));
+        let n = notification(&b);
+        assert_eq!(
+            (n.title.as_str(), n.body.as_str()),
+            ("Morning brief", "1 broke")
+        );
+        assert_eq!(n.category, Some("BRIEF"));
     }
 
     #[test]

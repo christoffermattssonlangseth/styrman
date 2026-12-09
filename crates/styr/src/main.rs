@@ -97,7 +97,8 @@ enum Cmd {
         json: bool,
     },
     /// Settings: `styr config agent-watch on|all|off` (check new agent versions on
-    /// their own; `all` also pushes passing checks).
+    /// their own; `all` also pushes passing checks); `styr config brief-time 08:00|off`
+    /// (a daily morning-brief push).
     Config { key: String, value: Option<String> },
     /// Check that styrd is running.
     Ping,
@@ -2077,7 +2078,22 @@ fn config(key: &str, value: Option<&str>) -> Result<()> {
             );
             Ok(())
         }
-        other => anyhow::bail!("unknown setting '{other}' (known: agent-watch)"),
+        "brief-time" => {
+            let time = value.map(str::to_owned);
+            let Response::BriefTime { time } = call(Request::BriefTime { time })? else {
+                anyhow::bail!("unexpected reply from styrd");
+            };
+            match time {
+                Some(t) => println!(
+                    "brief-time: {t} (a morning brief is pushed then when there's something in it; styr config brief-time off)"
+                ),
+                None => println!(
+                    "brief-time: off (styr config brief-time 08:00 pushes a morning brief daily)"
+                ),
+            }
+            Ok(())
+        }
+        other => anyhow::bail!("unknown setting '{other}' (known: agent-watch, brief-time)"),
     }
 }
 

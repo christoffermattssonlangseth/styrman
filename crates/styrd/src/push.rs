@@ -582,7 +582,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
         None => true,
         Some(
             "PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN" | "AGENT_UPDATE" | "DECK"
-            | "HANDOFF",
+            | "HANDOFF" | "BRIEF",
         ) => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
@@ -625,7 +625,7 @@ impl Daemon {
                 continue;
             }
             // An agent update is about this Mac: for its owner's phones, like admin news.
-            let can_receive = if matches!(n.category, Some("ADMIN" | "AGENT_UPDATE")) {
+            let can_receive = if matches!(n.category, Some("ADMIN" | "AGENT_UPDATE" | "BRIEF")) {
                 self.can_receive_admin(&d.id)
             } else {
                 self.can_receive_notification(

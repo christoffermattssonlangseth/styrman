@@ -183,6 +183,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_ms: Option<i64>,
     },
+    /// The time of the daily morning-brief push: `Some("08:00")` or `Some("off")`
+    /// sets it, `None` only reads it (answered with `BriefTime`).
+    BriefTime {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<String>,
+    },
     /// Delete sessions and their history.
     ForgetSessions {
         ids: Vec<SessionId>,
@@ -507,6 +513,11 @@ pub enum Response {
     },
     MorningBrief {
         brief: crate::morning::MorningBrief,
+    },
+    /// The daily morning-brief push time (`"08:00"`), or `None`: off.
+    BriefTime {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<String>,
     },
     Agents {
         agents: Vec<AgentVersionInfo>,
