@@ -158,13 +158,16 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
     repository always sees every commit on the attempt's branch: `git log --all`, `git fsck` and
     `git gc` keep working while it runs.
   - When the attempt ends, and on every other way out (`styr night stop`, a failed or panicked
-    night, Apply), styrd imports the store, checked by git: only loose objects are accepted (a
+    night, Apply), styrd waits until the agent is really gone (up to 10 seconds), then imports
+    the store, checked by git: only loose objects are accepted (a
     pack or anything else refuses the import); they're copied to a private folder, `git fsck
     --strict` re-hashes each one and checks its format, and only objects the repository doesn't
     have yet are added, never replacing one. The branch must then be readable from the
     repository's own objects. Only after that does the store leave the alternates and get
-    deleted. If the check fails, the attempt is set aside: its branch is removed, its worktree
-    moved to the night folder and unregistered, the alternate taken out, and its objects kept;
+    deleted, and only if the branch is still readable without it: a commit that landed during
+    the import keeps the store (and its alternates line) for the next import. If the check fails, the attempt is set aside: its branch is removed, its worktree
+    moved to the night folder and only that worktree unregistered (styrd never runs `git
+    worktree prune`, which would drop any of your worktrees whose folder is away), the alternate taken out, and its objects kept;
     the repository is consistent either way. This works the same for a night in a linked
     worktree (the repository's git folder is the one git names, not `<folder>/.git`).
   - Before styrd runs git in an attempt's worktree it checks the worktree's `.git` link and its
@@ -210,8 +213,10 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
   name), no `open`, `launchctl`, `osascript` or the pasteboard, and no LaunchServices or Apple
   Events. Builds go to the attempt's own build folder in the night folder (`CARGO_TARGET_DIR`,
   never yours), kept across that attempt's checks, `eval` and Apply's recheck so they don't
-  rebuild from scratch, and removed when its branch is applied or discarded; nothing is
-  fetched. Shared caches
+  rebuild from scratch. Once the notebook is written, an attempt whose checks are recorded loses
+  its build folder (Apply goes by the recorded verdict and builds afresh only if the branch has
+  moved); the rest go when their branch is applied or discarded, and any build folder older than
+  3 days goes when styrd starts or a notebook is written. Nothing is fetched. Shared caches
   (Xcode's DerivedData, SwiftPM's caches, a `CARGO_TARGET_DIR` of your own, the registry) aren't
   writable: a check that needs them, a download or a local port fails, and the notebook says
   "couldn't run confined (the sandbox refused: …)" rather than calling it a failure. On Linux:
