@@ -408,6 +408,7 @@ mod tests {
                 summary: "12 tests pass · 4 s".into(),
             }),
             new_files: vec![],
+            waiting: None,
         }
     }
 

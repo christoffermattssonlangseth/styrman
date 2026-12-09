@@ -104,16 +104,22 @@ struct JobRun: Codable, Equatable, Sendable, Identifiable {
     let summary: String?
     let checks: Checks?
     let newFiles: [String]
+    /// While it runs: what its agent waits for in its terminal ("Claude asks to trust the folder").
+    let waiting: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, repo, job, agent, trigger, outcome, review, reason, session, branch, base
+        case id, repo, job, agent, trigger, outcome, review, reason, session, branch, base, waiting
         case commits, insertions, deletions, summary, checks
         case repoName = "repo_name", needsReview = "needs_review"
         case startedMs = "started_ms", finishedMs = "finished_ms", baseCommit = "base_commit"
         case filesChanged = "files_changed", newFiles = "new_files"
     }
 
+    /// In the Inbox: waiting for review, or its agent waiting for you while it runs.
+    var needsYou: Bool { needsReview || (outcome == .running && waiting != nil) }
+
     var rowTitle: String {
+        if outcome == .running, let waiting { return "Job \(job) is waiting: \(waiting)" }
         let status: String
         if let reviewLabel {
             status = reviewLabel

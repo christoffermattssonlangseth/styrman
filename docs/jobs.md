@@ -124,7 +124,11 @@ committed, so it isn't in the run's worktree): the prompt gives their full paths
      the work on this branch, say clearly at the end what you did, and if nothing needs doing
      say so and change nothing.
 2. **End.** The run ends when the agent's turn ends (it's idle), when its session ends, or at the
-   budget (styrd stops the turn; if it can't, it ends the session). Then:
+   budget (styrd stops the turn; if it can't, it ends the session). An agent that quits (its
+   process and terminal are gone, e.g. it was told "No, exit" at its folder-trust question)
+   ends its session within about a minute, and with it the run: `failed`, "the agent quit at
+   its folder-trust question …", "the agent exited before it started" or "… before its turn
+   ended". Then:
    - The worktree must still be on the run's branch. If the agent switched it to another branch,
      the run is `failed` ("the agent left its branch …"): styrd commits nothing and removes
      nothing, so you can look at what it did.
@@ -316,7 +320,8 @@ team-mode permissions as described above; a refusal is the usual `error`.
   "deletions": 87,
   "summary": "Updated serde, tokio and reqwest; fixed one breaking change in api.rs. All tests pass.",
   "checks": {"state": "passed", "summary": "214 tests pass · 38 s"},
-  "new_files": []
+  "new_files": [],
+  "waiting": null
 }
 ```
 
@@ -337,6 +342,10 @@ team-mode permissions as described above; a refusal is the usual `error`.
 - `checks`: `state` is `passed` | `failed` | `timed_out` | `error`, or `null` when nothing ran
   (no commits, or no checks to run).
 - `new_files`: watch runs: the new or changed files that fired it (repo-relative).
+- `waiting`: while it runs, what its agent waits for in its terminal, in words: `"Claude asks
+  to trust the folder"` (the agent's folder-trust question for the run's worktree). Absent
+  otherwise. A running run with `waiting` is an Inbox item too: *"Job deps is waiting: Claude
+  asks to trust the folder"*.
 
 ### Messages
 
@@ -451,7 +460,9 @@ failed"*. Older apps ignore the field.
 Push, once per run that ends `ready` or `failed`: title `Job ready: deps` / `Job failed: deps`,
 body `<repo> · ` and the summary's first line (for a failure, the reason), category `JOB`, the
 session as usual (none for a run that couldn't start), and `request` = `job-<run id>`, so a tap
-can open the run. `JOB` is its own kind of notification: on whenever notifications are on, like
+can open the run. While a run's agent waits at its folder-trust question, the session's usual
+approval push says so plainly: title `Job deps · harbor`, body `Job deps is waiting: Claude asks
+to trust the folder` (any push about a job's session is titled after the job). `JOB` is its own kind of notification: on whenever notifications are on, like
 approvals; the "when a turn finishes" setting doesn't turn it off. In team mode it goes only to
 phones of people who see the run's repository.
 

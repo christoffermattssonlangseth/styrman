@@ -116,6 +116,16 @@ impl Jobs {
     }
 }
 
+/// The agent's name as people read it.
+fn agent_label(a: AgentKind) -> &'static str {
+    match a {
+        AgentKind::Claude => "Claude",
+        AgentKind::Codex => "Codex",
+        AgentKind::Antigravity => "agy",
+        AgentKind::Pty => "The agent",
+    }
+}
+
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -918,6 +928,7 @@ impl Daemon {
                 summary: None,
                 checks: None,
                 new_files: vec![],
+                waiting: None,
             },
             worktree: None,
             budget_min: def.budget,
@@ -1151,6 +1162,16 @@ impl Daemon {
                             return End::TurnFailed("the turn was stopped".into());
                         }
                         EventKind::SessionEnded { .. } => return End::SessionEnded,
+                        EventKind::PermissionRequested { tool, .. }
+                            if tool.name == crate::terminals::TRUST_FOLDER =>
+                        {
+                            let agent = agent_label(row.run.agent);
+                            self.job_waiting(id, Some(format!("{agent} asks to trust the folder")));
+                        }
+                        EventKind::PermissionResolved { .. }
+                        | EventKind::TurnStarted { .. }
+                        | EventKind::AssistantMessage { .. }
+                        | EventKind::ToolCall { .. } => self.job_waiting(id, None),
                         _ => {}
                     },
                     Ok(_) => {}
@@ -1162,6 +1183,14 @@ impl Daemon {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return End::Lost,
                 },
             }
+        }
+    }
+
+    /// What a running run's agent waits for in its terminal (None: nothing).
+    fn job_waiting(&self, id: &str, what: Option<String>) {
+        let Ok(row) = self.job_run_row(id) else { return };
+        if row.run.waiting != what && row.run.outcome == JobOutcome::Running {
+            let _ = self.update_run(id, |r| r.run.waiting = what);
         }
     }
 
@@ -1179,6 +1208,28 @@ impl Daemon {
             tracing::info!(%session, "couldn't stop a job's turn ({e:#}); ending its session");
             let _ = self.end_session(session);
         }
+    }
+
+    /// Whether the run's agent asked to trust its folder, and whether it got as
+    /// far as working on its prompt.
+    fn job_agent_progress(&self, row: &RunRow) -> (bool, bool) {
+        let Some(session) = &row.run.session else { return (false, false) };
+        let events = self
+            .lock()
+            .store
+            .events_since(session, 0, 100_000)
+            .unwrap_or_default();
+        let asked = events.iter().any(|e| {
+            matches!(&e.kind, EventKind::PermissionRequested { tool, .. }
+                if tool.name == crate::terminals::TRUST_FOLDER)
+        });
+        let started = events.iter().any(|e| {
+            matches!(
+                e.kind,
+                EventKind::TurnStarted { .. } | EventKind::AssistantMessage { .. } | EventKind::ToolCall { .. }
+            )
+        });
+        (asked, started)
     }
 
     /// From the store: a turn of `session` that ended, or the session gone.
@@ -1269,7 +1320,14 @@ impl Daemon {
         let mut reason = match &end {
             End::Idle(_) => None,
             End::TurnFailed(m) => Some(format!("the agent's turn failed: {}", first_line(m))),
-            End::SessionEnded => Some("the agent's session ended before its turn did".to_owned()),
+            End::SessionEnded => Some(match self.job_agent_progress(&row) {
+                (_, true) => "the agent exited before its turn ended".to_owned(),
+                (true, false) => format!(
+                    "the agent quit at its folder-trust question ({} asked to trust the folder; was it told no?)",
+                    agent_label(row.run.agent)
+                ),
+                (false, false) => "the agent exited before it started".to_owned(),
+            }),
             End::Budget => Some(format!("ran past its budget of {} min", row.budget_min)),
             End::Lost => Some("the session was lost while Styrman restarted".to_owned()),
             End::Gone => Some("the agent was gone when Styrman restarted (it ended while Styrman was down)".to_owned()),
@@ -1280,6 +1338,7 @@ impl Daemon {
             _ => row.run.session.as_ref().and_then(|s| self.last_answer(s)),
         };
         row.run.summary = summary.map(|s| short(&s, SUMMARY_CHARS));
+        row.run.waiting = None;
         let tree = row.worktree.clone().map(PathBuf::from).filter(|t| t.exists());
         let (Some(branch), Some(base_commit)) = (row.run.branch.clone(), row.run.base_commit.clone())
         else {
@@ -1967,6 +2026,12 @@ impl Daemon {
             errors: l.errors,
             pending: l.pending,
         })
+    }
+
+    /// The job and repository name of a job run's session, for its pushes.
+    pub(crate) fn job_of_session(&self, session: &SessionId) -> Option<(String, String)> {
+        let row = self.lock().store.job_run_for_session(session.as_str()).ok()??;
+        Some((row.run.job, row.run.repo_name))
     }
 
     /// The repo of a run (for permission checks).
@@ -2698,5 +2763,65 @@ mod tests {
         // The owner sees every run.
         assert!(can(&f.ada_dev, "IN") && can(&f.ada_dev, "OUT"));
         assert!(f.d.can_receive_job_push(&f.sam_dev, None).is_ok_and(|ok| !ok));
+    }
+    #[tokio::test]
+    async fn an_agent_that_waits_to_trust_the_folder_then_quits_ends_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        // The agent starts and does nothing yet (it's at the trust question).
+        let d = daemon(Arc::new(|_| {}), None);
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let sid = row.run.session.clone().unwrap();
+        let summary = d.summary(&sid).unwrap().unwrap();
+        let update = SessionUpdate::for_native(NativeSessionRef::new(summary.agent, summary.native_id.clone()));
+        let p = styr_core::ipc::TerminalPrompt {
+            title: "Do you trust this folder?".into(),
+            detail: row.worktree.clone().unwrap(),
+            options: vec!["No, exit".into(), "Yes, I trust this folder".into()],
+            selected: 0,
+            keys: vec![],
+        };
+        let ask = |d: &Arc<Daemon>| {
+            d.ingest(
+                &update,
+                EventSource::Pty,
+                vec![EventKind::PermissionRequested {
+                    request: "trust".into(),
+                    call: None,
+                    tool: crate::terminals::menu_tool(&p),
+                    reason: Some(p.title.clone()),
+                    options: vec![],
+                    expires_at_ms: None,
+                }],
+            )
+            .unwrap();
+        };
+        // The waiter subscribes on its own task: ask until it has seen it.
+        let mut waiting = None;
+        for _ in 0..200 {
+            ask(&d);
+            waiting = d.job_run_row(&row.run.id).unwrap().run.waiting;
+            if waiting.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(waiting.as_deref(), Some("Claude asks to trust the folder"));
+        assert_eq!(d.job_of_session(&sid), Some(("deps".into(), "repo".into())));
+        // "No, exit": the agent quits and its session ends.
+        d.ingest(
+            &update,
+            EventSource::Daemon,
+            vec![EventKind::SessionEnded { reason: Some("the agent process exited".into()) }],
+        )
+        .unwrap();
+        let run = settle(&d, &row.run.id).await;
+        assert_eq!(run.outcome, JobOutcome::Failed, "{run:?}");
+        assert!(run.reason.as_deref().unwrap().contains("folder-trust question"), "{:?}", run.reason);
+        assert_eq!(run.waiting, None);
+        // Nothing to review: cleaned up, no Inbox item.
+        assert!(!run.needs_review);
     }
 }

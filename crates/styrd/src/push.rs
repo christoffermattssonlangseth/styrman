@@ -505,6 +505,19 @@ pub fn notification_for(
                 request: None,
             })
         }
+        // "Do you trust this folder?": said plainly (answering no quits the agent).
+        EventKind::PermissionRequested { tool, request, .. }
+            if tool.name == crate::terminals::TRUST_FOLDER =>
+        {
+            Some(Notification {
+                title,
+                body: format!("Is waiting: {agent} asks to trust the folder"),
+                session: Some(session.clone()),
+                category: Some("PERMISSION"),
+                collapse_id: Some(format!("perm-{session}")),
+                request: Some(request.to_string()),
+            })
+        }
         // Claude's multiple-choice question: no Allow / Deny on it; it opens the
         // session, where the question card is.
         EventKind::PermissionRequested { tool, request, .. } if tool.name == "AskUserQuestion" => {
@@ -813,6 +826,18 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
                 detailed
             },
         );
+        // A recurring job's session: named after the job, not its worktree folder.
+        let (mut n, mut detailed) = (n, detailed);
+        if let Some((job, repo_name)) = daemon.job_of_session(&ev.session) {
+            let trust = matches!(&ev.kind, EventKind::PermissionRequested { tool, .. }
+                if tool.name == crate::terminals::TRUST_FOLDER);
+            for n in std::iter::once(&mut n).chain(detailed.as_mut()) {
+                n.title = format!("Job {job} · {repo_name}");
+                if trust {
+                    n.body = format!("Job {job} is waiting: {agent} asks to trust the folder");
+                }
+            }
+        }
         let d = daemon.clone();
         if let EventKind::PermissionRequested { request, .. } = &ev.kind {
             let request = request.clone();
@@ -867,6 +892,40 @@ mod tests {
             reason,
             last_message: Some("Fixed the flaky test.\nDetails…".into()),
         }
+    }
+
+    #[test]
+    fn a_trust_question_says_so_plainly() {
+        let s = SessionId::from("S");
+        let p = styr_core::ipc::TerminalPrompt {
+            title: "Do you trust this folder?".into(),
+            detail: "/work/repo".into(),
+            options: vec!["No, exit".into(), "Yes, I trust this folder".into()],
+            selected: 0,
+            keys: vec![],
+        };
+        let mut t = crate::terminals::menu_tool(&p);
+        assert_eq!(t.name, crate::terminals::TRUST_FOLDER);
+        assert_eq!(t.title, "Trust the folder /work/repo");
+        t.locations = vec![];
+        let ev = EventKind::PermissionRequested {
+            request: "r".into(),
+            call: None,
+            tool: t,
+            reason: Some(p.title.clone()),
+            options: vec![],
+            expires_at_ms: None,
+        };
+        let n = notification_for(&ev, &s, "Claude", "repo", false, None).unwrap();
+        assert_eq!(n.body, "Is waiting: Claude asks to trust the folder");
+        assert_eq!(n.category, Some("PERMISSION"));
+        // Codex's hook review mentions trust but isn't about the folder.
+        let hooks = styr_core::ipc::TerminalPrompt {
+            title: "Hooks need review".into(),
+            options: vec!["Trust all and continue".into()],
+            ..p
+        };
+        assert_ne!(crate::terminals::menu_tool(&hooks).name, crate::terminals::TRUST_FOLDER);
     }
 
     #[test]

@@ -244,6 +244,7 @@ mod tests {
             summary: None,
             checks: None,
             new_files: vec![],
+            waiting: None,
         };
         let mut b = MorningBrief::default();
         assert_eq!(b.jobs_line(), None);
