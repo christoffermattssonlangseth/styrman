@@ -35,6 +35,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 
 - **🧭 Every agent, one list.** Claude Code, Codex and Antigravity side by side, across all your repos — and across several machines if you pair more than one, each session tagged with its machine. Where an agent last answered or asked you something goes on top, and each agent's helpers stay under it.
 - **✅ Approve the exact command.** The card shows what the agent will run, word for word. Allow once, always, or deny. The first answer wins, from the phone or the keyboard.
+- **🧠 Approvals that learn.** Allowed `cargo test` in a repo five times and never denied it? The app offers one tap: *Always allow it here?* Accept, and Styrman answers those requests "allow once" for you, with a line in the conversation saying so. Your rules are listed in Rules (swipe to remove) and in `styr allow`. Never offered for deletes, chained commands, or risky ones like `rm`, `git push` or `curl` ([guide](docs/guide.md#approvals-that-learn)).
 - **💬 Keep it moving.** Read the live conversation (replies in serif or sans, at your phone's text size) and every tool call, and send the next prompt. It's typed into the real terminal session. Drafts and unsent messages survive reconnects, and prompts queued for an agent survive a daemon restart.
 - **🖼️ See what they made.** Agents can show you a plot, a screenshot or a PDF right in the conversation (`styr show`), and any PDF or image named in a reply opens on tap. Zoom, share or save.
 - **🔔 Only the pings that matter.** A notification when an agent needs approval or finishes a long turn, with Allow and Deny — or a reply when a turn finishes — right on it. Long-press one on the iPhone to read the whole answer and tap a next step, see the full command before allowing it (or deny and say why), or pick an answer to a question; the card fetches it straight from your Mac, so the push itself carries only an id. A widget shows who's working (and a Live Activity, if you switch it on).
@@ -69,7 +70,7 @@ Keep using `claude`, `codex` and `agy` exactly as you do now. Sessions stay priv
 - **Your Mac, your tailnet.** The phone talks straight to your Mac over Tailscale. There's no Styrman server, no account and no cloud copy of your code.
 - **Only one third party.** Apple's push service sees "Claude · repo", and nothing more unless you turn details on.
 - **Fails open.** If Styrman is down, your agents behave exactly as they would without it.
-- **Nothing is approved for you.** Every permission waits for a real answer.
+- **Nothing is approved behind your back.** Every permission waits for a real answer, unless you made a rule for it yourself; each one is visible, removable, and noted in the conversation when it answers.
 
 The full list is in the [security section of the guide](docs/guide.md#security).
 

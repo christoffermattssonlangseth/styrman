@@ -118,6 +118,13 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<RulesCmd>,
     },
+    /// Your always-allow rules (approvals that learn): list them, `rm <n>` one,
+    /// or turn them `off` / `on` everywhere. The app offers new ones after you
+    /// allowed the same kind of request in a repo many times.
+    Allow {
+        #[command(subcommand)]
+        action: Option<AllowCmd>,
+    },
     /// List this folder's ideas, add one, or mark one done.
     Ideas {
         #[command(subcommand)]
@@ -413,6 +420,16 @@ enum WorkspaceRuleAction {
     Deny { target: String },
     /// Remove a workspace approval rule by ID.
     Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum AllowCmd {
+    /// Remove a rule by its number in `styr allow`.
+    Rm { number: usize },
+    /// Stop answering requests by your rules (and offering new ones).
+    Off,
+    /// Answer requests by your rules again.
+    On,
 }
 
 #[derive(Subcommand)]
@@ -834,6 +851,48 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Cmd::Allow { action } => {
+            let Response::AllowRules { rules, enabled } = call(Request::AllowRules)? else {
+                bail!("unexpected response from styrd");
+            };
+            match action {
+                None => {
+                    if !enabled {
+                        println!("Always-allow rules are off (`styr allow on` turns them on).");
+                    }
+                    if rules.is_empty() {
+                        println!(
+                            "No always-allow rules. The app offers one after you allow the same kind of request in a repo {} times.",
+                            5
+                        );
+                    }
+                    for (n, rule) in rules.iter().enumerate() {
+                        println!(
+                            "{:>3}. {} in {}  ({})",
+                            n + 1,
+                            rule.label,
+                            rule.repo_name,
+                            rule.repo
+                        );
+                    }
+                }
+                Some(AllowCmd::Rm { number }) => {
+                    let Some(rule) = number.checked_sub(1).and_then(|i| rules.get(i)) else {
+                        bail!("no rule {number} (see `styr allow`)");
+                    };
+                    expect_ok(call(Request::DeleteAllowRule { id: rule.id })?)?;
+                    println!("Removed: {} in {}", rule.label, rule.repo_name);
+                }
+                Some(AllowCmd::Off) => {
+                    expect_ok(call(Request::SetLearnApprovals { on: false })?)?;
+                    println!("Always-allow rules are off: every request asks you again.");
+                }
+                Some(AllowCmd::On) => {
+                    expect_ok(call(Request::SetLearnApprovals { on: true })?)?;
+                    println!("Always-allow rules are on.");
+                }
+            }
+        }
         Cmd::Ideas { action } => match action {
             None => {
                 let Response::Ideas { ideas } = call(Request::IdeasFor {

@@ -59,6 +59,8 @@ pub(crate) mod digest;
 pub(crate) mod handoff;
 #[path = "ideas.rs"]
 mod ideas;
+#[path = "learn.rs"]
+pub(crate) mod learn;
 #[path = "morning.rs"]
 pub(crate) mod morning;
 #[path = "pipeline.rs"]
@@ -2454,7 +2456,8 @@ impl Daemon {
 
         let g = self.lock();
         if g.store.team_mode()? != policy::Mode::Team {
-            return Ok(None);
+            // Personal mode: only the user's own always-allow rules.
+            return Self::learned_decision(&g.store, session, cwd, tool, options);
         }
         // The hook's folder and the session's own and current folders: any
         // deny denies; it auto-allows only if every workspace auto-allows.
@@ -2838,6 +2841,13 @@ impl Daemon {
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
             Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::AllowRules => self
+                .allow_rules()
+                .map(|(rules, enabled)| Response::AllowRules { rules, enabled }),
+            Request::DeleteAllowRule { id } => self.delete_allow_rule(id).map(|()| Response::Ok),
+            Request::SetLearnApprovals { on } => {
+                self.set_learn_approvals(on).map(|()| Response::Ok)
+            }
             Request::IdeasFor { cwd } => {
                 self.ideas_for(&cwd).map(|ideas| Response::Ideas { ideas })
             }

@@ -447,6 +447,10 @@ enum ServerMsg: Decodable, Sendable {
     case committed(session: String, commit: String?, pushed: Bool)
     /// Standing instructions for this machine (global + per-folder).
     case rules([Rule])
+    /// Your always-allow rules on this machine, and whether they're on.
+    case allowRules([AllowRule], enabled: Bool)
+    /// After you allowed `request`: the offer to always allow its kind.
+    case allowSuggestion(session: String, request: String, suggestion: AllowSuggestion)
     /// The task pipeline for this machine, and whether dispatch is paused.
     case tasks([PipelineTask], paused: Bool)
     /// The ideas kept on this machine, per folder.
@@ -472,6 +476,7 @@ enum ServerMsg: Decodable, Sendable {
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs, brief
+        case enabled, request, suggestion
         case sinceMs = "since_ms", items
         case data, full, rows
         case checkpoints, seq, undoSeq = "undo_seq"
@@ -544,6 +549,12 @@ enum ServerMsg: Decodable, Sendable {
                                         text: try c.decodeIfPresent(String.self, forKey: .text),
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
+        case "allow_rules": self = .allowRules(try c.decode(Lossy<AllowRule>.self, forKey: .rules).values,
+                                               enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true)
+        case "allow_suggestion":
+            self = .allowSuggestion(session: try c.decode(String.self, forKey: .session),
+                                    request: try c.decode(String.self, forKey: .request),
+                                    suggestion: try c.decode(AllowSuggestion.self, forKey: .suggestion))
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
         case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
         case "digest": self = .digest(sinceMs: try c.decode(Int64.self, forKey: .sinceMs),
@@ -601,6 +612,14 @@ enum ClientMsg: Encodable, Sendable {
     case setNotifications(on: Bool, finished: Bool)
     case getRules
     case setRule(scope: String, text: String)
+    case getAllowRules
+    /// Make a suggestion an always-allow rule.
+    case addAllowRule(repo: String, kind: String, key: String)
+    case deleteAllowRule(id: Int64)
+    /// "Not now": the Mac offers it again only after more approvals.
+    case snoozeAllowSuggestion(repo: String, kind: String, key: String)
+    /// Always-allow rules (and their offers) on or off on this machine.
+    case setLearnApprovals(on: Bool)
     case getIdeas
     case saveIdea(RemoteIdea)
     case deleteIdea(id: String)
@@ -644,6 +663,7 @@ enum ClientMsg: Encodable, Sendable {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
+        case repo, key
     }
 
     func encode(to encoder: Encoder) throws {
@@ -768,6 +788,20 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encodeIfPresent(id, forKey: .id)
         case .getRules:
             try c.encode("get_rules", forKey: .type)
+        case .getAllowRules:
+            try c.encode("get_allow_rules", forKey: .type)
+        case .addAllowRule(let repo, let kind, let key):
+            try c.encode("add_allow_rule", forKey: .type)
+            try c.encode(repo, forKey: .repo); try c.encode(kind, forKey: .kind); try c.encode(key, forKey: .key)
+        case .deleteAllowRule(let id):
+            try c.encode("delete_allow_rule", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .snoozeAllowSuggestion(let repo, let kind, let key):
+            try c.encode("snooze_allow_suggestion", forKey: .type)
+            try c.encode(repo, forKey: .repo); try c.encode(kind, forKey: .kind); try c.encode(key, forKey: .key)
+        case .setLearnApprovals(let on):
+            try c.encode("set_learn_approvals", forKey: .type)
+            try c.encode(on, forKey: .on)
         case .getIdeas:
             try c.encode("get_ideas", forKey: .type)
         case .saveIdea(let idea):

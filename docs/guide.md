@@ -152,7 +152,7 @@ On the phone:
 
 - **Sessions** are listed with the one that last answered or asked you something on top (a session with its helpers, as one card), finished ones under *Done*. Each row shows the repo and your first prompt. Swipe left to stop sharing a session or remove a finished one.
 - **The timeline** shows your prompts, Claude's replies, the plan, and every tool call. Tap a tool call to see its full output.
-- **Permission cards** offer *Allow once*, *Always allow* (Claude's own "don't ask again" rule) and *Deny*. Claude shows its own prompt in the terminal at the same time, and the first answer wins. Nothing is ever approved automatically. The phone can answer for 9 minutes (`STYR_PERMISSION_TIMEOUT` on `styrd`).
+- **Permission cards** offer *Allow once*, *Always allow* (Claude's own "don't ask again" rule) and *Deny*. Claude shows its own prompt in the terminal at the same time, and the first answer wins. Nothing is approved automatically unless you made a rule for it (see [Approvals that learn](#approvals-that-learn)). The phone can answer for 9 minutes (`STYR_PERMISSION_TIMEOUT` on `styrd`).
 - **The message box:** with the alias, your message is typed into the terminal and shows there as a normal prompt; Claude queues it if it's busy.
   - It's never typed while a permission prompt is open, or while you're halfway through a line in the terminal.
   - Without the alias, an idle Claude still wakes up and answers, and busy sessions get it as soon as they finish.
@@ -183,6 +183,24 @@ styr net [restart]            # how the phone reaches this Mac; restart Tailscal
 ```
 
 Sessions that are never shared stay invisible: only their start and end are recorded (for `styr status --all`). If an agent's process dies without saying goodbye (closed window, crash), its session is marked done within 30 s.
+
+### Approvals that learn
+
+Styrman counts how you answer approvals, per repo. When you've allowed the same kind of request in a repo five times and never denied it, the app offers it right under the card you just answered (and in the Inbox): *You've allowed `cargo test` 6 times in styrman. Always allow it here?*
+
+- **Always allow** makes a rule. From then on, a matching request in a shared session in that repo is answered with the agent's plain *Allow once* (never its "always" option), and the conversation says *Allowed by your rule: `cargo test` in styrman*. Each one is also in the audit log (`styr audit`).
+- **Not now** asks again only after ten more approvals. Removing a rule does the same.
+- **What counts as the same kind:** for a command, its first word, plus the second when it's a plain subcommand (`cargo test`, `git status`), so `cargo test -q --workspace` matches a `cargo test` rule. For edits, every edit inside the repo (`edits inside styrman`), never a file outside it, also through a symlink. Reads and searches by tool name (`Read`, `Grep`), and only when every path they name is inside the repo (a read must name one; a search without one searches where the agent works). Fetches, MCP tools and anything else are never learned. Paths with `~` or `$` are never counted as inside. The repo is the folder with `.git` at or above where the agent is working.
+- **Never offered, never answered by a rule:** deletes and moves, questions and plan approvals, commands chained or substituted (`a && b`, `|`, `;`, `$(…)`, backticks, redirection), interpreters that run any code (`perl`, `ruby`, `awk`, `php`, `lua`, `pwsh`, …) and macOS `open`, `find` with `-delete`, `-exec` and the like, `sed -i`, and risky commands: `rm`, `sudo`, `git push`, `git reset`, `git clean`, `git checkout`, `curl`, `wget`, `ssh`, `scp`, `chmod`, `chown`, `dd`, `mkfs`, `kill`, `killall`, `launchctl`, `brew`, `docker`, `npm publish`, `cargo publish` and a few more. A bare `git`, `npm` or `cargo` is never a rule on its own either.
+- **See and remove them** in Settings › Rules › *Always allow* (swipe a rule to remove it; the switch there turns them all off), or on the Mac:
+
+```sh
+styr allow            # your rules, numbered
+styr allow rm 2       # remove rule 2
+styr allow off        # every request asks you again (on: back)
+```
+
+Always-allow rules are for personal mode. In [team mode](#team-mode), workspace rules decide instead.
 
 ## Continue on another Mac
 

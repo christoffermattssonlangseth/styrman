@@ -40,6 +40,37 @@ pub struct Rule {
     pub updated_ms: i64,
 }
 
+/// A personal "always allow" rule (Approvals that learn): permission requests of
+/// `kind` whose key is `key`, made in the git repo at `repo`, are answered "allow
+/// once" by styrd. Only the user makes one (from a suggestion), and can remove it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowRule {
+    pub id: i64,
+    /// The repo's root folder.
+    pub repo: String,
+    pub repo_name: String,
+    /// The tool kind (`execute`, `edit`, …; see `ToolKind`).
+    pub kind: String,
+    /// A command prefix (`cargo test`), `edit-in-repo`, or a tool name.
+    pub key: String,
+    /// In words (Markdown): "`cargo test`", "edits inside styrman", "`WebFetch`".
+    pub label: String,
+    pub created_ms: i64,
+}
+
+/// The user allowed the same kind of request in a repo often and never denied
+/// it: offer to make it an `AllowRule`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowSuggestion {
+    pub repo: String,
+    pub repo_name: String,
+    pub kind: String,
+    pub key: String,
+    pub label: String,
+    /// How many times it was allowed.
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Idea {
     pub id: String,
@@ -163,6 +194,27 @@ pub enum ClientMsg {
     },
     /// This phone has read the morning brief: the next one starts from now.
     MarkBriefSeen,
+    /// The personal always-allow rules (answered with `AllowRules`).
+    GetAllowRules,
+    /// Make a suggestion an always-allow rule.
+    AddAllowRule {
+        repo: String,
+        kind: String,
+        key: String,
+    },
+    DeleteAllowRule {
+        id: i64,
+    },
+    /// "Not now": don't offer this one again for a while.
+    SnoozeAllowSuggestion {
+        repo: String,
+        kind: String,
+        key: String,
+    },
+    /// Turn always-allow rules (and suggestions) on or off everywhere.
+    SetLearnApprovals {
+        on: bool,
+    },
     ListTasks,
     AddTask {
         folder: String,
@@ -430,6 +482,17 @@ pub struct UsagePace {
 pub enum ServerMsg {
     Rules {
         rules: Vec<Rule>,
+    },
+    AllowRules {
+        rules: Vec<AllowRule>,
+        /// Whether rules answer requests and suggestions are offered.
+        enabled: bool,
+    },
+    /// After the phone allowed `request`: offer to always allow it.
+    AllowSuggestion {
+        session: SessionId,
+        request: crate::ids::RequestId,
+        suggestion: AllowSuggestion,
     },
     Ideas {
         ideas: Vec<Idea>,

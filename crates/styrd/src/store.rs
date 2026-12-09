@@ -419,6 +419,11 @@ impl Store {
             tx.commit()?;
         }
 
+        // Approvals that learn (decision counts per repo, always-allow rules): new
+        // tables only, created if missing on every open rather than behind a
+        // schema version, so this never competes with another change for a number.
+        conn.execute_batch(learn_store::SCHEMA_LEARN)?;
+
         Ok(Self { conn })
     }
 
@@ -1700,6 +1705,9 @@ pub(crate) mod night_store;
 
 #[path = "claim_store.rs"]
 pub(crate) mod claim_store;
+
+#[path = "learn_store.rs"]
+pub(crate) mod learn_store;
 
 #[cfg(test)]
 mod tests {
