@@ -126,6 +126,7 @@ struct SailingStrip: View {
     static let drift = 1.0 / 6
     @State private var sailed: Double = 0.12 * 45 // starts a little way in
     @State private var since = Date.now
+    @State private var playing = false
 
     var body: some View {
         TimelineView(.animation(minimumInterval: working ? 1 / 30 : 1 / 15, paused: reduceMotion)) { ctx in
@@ -178,7 +179,14 @@ struct SailingStrip: View {
             sailed += max(0, Date.now.timeIntervalSince(since)) * (was ? 1 : Self.drift)
             since = .now
         }
-        .accessibilityHidden(true)
+        // Tap the boat: a game of sailing it yourself.
+        .contentShape(Rectangle())
+        .onTapGesture { playing = true }
+        .sheet(isPresented: $playing) { BoatGame().macSheet(width: 460, height: 760) }
+        .accessibilityElement()
+        .accessibilityLabel("Boat")
+        .accessibilityHint("Opens a sailing game")
+        .accessibilityAddTraits(.isButton)
     }
 }
 

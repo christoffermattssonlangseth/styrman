@@ -1,0 +1,448 @@
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// A small game behind the boat at the top of a chat: you sail up a channel seen
+/// from above and steer around rocks, buoys and drifting logs, picking up coins.
+/// The water speeds up as you go; touching anything runs you aground. You steer
+/// with the helm: turn the wheel (drag round it; on the Mac also ← →) and the boat
+/// turns, harder the further the wheel is over. Let go and the wheel eases back.
+struct BoatGame: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("boatGameBest") private var best: Double = 0
+    @State private var game = BoatGameModel()
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            TimelineView(.animation(paused: game.phase != .sailing)) { ctx in
+                let _ = game.step(to: ctx.date)
+                VStack(spacing: 0) {
+                    Canvas { g, size in
+                        game.size = size
+                        BoatGameDrawing.draw(game, in: &g, size: size)
+                    }
+                    .clipped()
+                    .overlay(alignment: .topLeading) { scoreBoard }
+                    .overlay { card }
+                    HelmWheel(angle: game.wheel,
+                              turn: { game.turn(by: $0) },
+                              hold: { game.holding = $0 })
+                        .frame(height: 170)
+                        .frame(maxWidth: .infinity)
+                        .background(Theme.canvas)
+                        .overlay(alignment: .top) { Divider() }
+                }
+            }
+            .background(BoatGameDrawing.sea)
+            .focusable()
+            .focused($focused)
+            .focusEffectDisabled()
+            .onKeyPress(.leftArrow) { game.nudge(-1); return .handled }
+            .onKeyPress(.rightArrow) { game.nudge(1); return .handled }
+            .onKeyPress(.space) { startIfIdle(); return .handled }
+            .onKeyPress(.return) { startIfIdle(); return .handled }
+            .onAppear { focused = true }
+            .onChange(of: game.phase) { _, phase in
+                if phase == .aground { best = max(best, game.miles) }
+            }
+            .navigationTitle("Sail")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+
+    private var scoreBoard: some View {
+        HStack(spacing: 10) {
+            Label(BoatGameModel.format(game.miles), systemImage: "sailboat")
+            if game.coins > 0 { Label("\(game.coins)", systemImage: "circle.circle.fill").foregroundStyle(Theme.attention) }
+        }
+        .font(.callout.weight(.semibold).monospacedDigit())
+        .foregroundStyle(Theme.textPrimary)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.thinMaterial, in: Capsule())
+        .padding(12)
+        .opacity(game.phase == .ready ? 0 : 1)
+    }
+
+    @ViewBuilder
+    private var card: some View {
+        switch game.phase {
+        case .ready:
+            VStack(spacing: 10) {
+                Text("Set sail").font(.title2.weight(.bold))
+                Text(steerHint).font(.callout).foregroundStyle(Theme.textSecondary).multilineTextAlignment(.center)
+                if best > 0 { Text("Best: \(BoatGameModel.format(best))").font(.footnote).foregroundStyle(Theme.textSecondary) }
+                Button("Cast off") { game.start() }.buttonStyle(.borderedProminent).tint(Theme.solid).padding(.top, 4)
+            }
+            .padding(24)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(32)
+        case .aground:
+            VStack(spacing: 10) {
+                Text("Ran aground").font(.title2.weight(.bold))
+                Text("\(BoatGameModel.format(game.miles))\(game.coins > 0 ? " · \(game.coins) coins" : "")")
+                    .font(.title3.monospacedDigit())
+                Text(game.miles >= best ? "A new best!" : "Best: \(BoatGameModel.format(best))")
+                    .font(.footnote).foregroundStyle(game.miles >= best ? Theme.attention : Theme.textSecondary)
+                Button("Sail again") { game.start() }.buttonStyle(.borderedProminent).tint(Theme.solid).padding(.top, 4)
+            }
+            .padding(24)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(32)
+        case .sailing:
+            EmptyView()
+        }
+    }
+
+    private var steerHint: String {
+        #if targetEnvironment(macCatalyst)
+        "Turn the wheel to steer (drag round it, or ← →). Mind the rocks, buoys and logs; pick up the coins."
+        #else
+        "Turn the wheel to steer: drag round it. Mind the rocks, buoys and logs; pick up the coins."
+        #endif
+    }
+
+    private func startIfIdle() { if game.phase != .sailing { game.start() } }
+}
+
+/// The game's state and rules, stepped once a frame. A reference type the view
+/// doesn't observe for every move (the timeline redraws it); only `phase` changes
+/// go through SwiftUI.
+@Observable
+final class BoatGameModel {
+    enum Phase { case ready, sailing, aground }
+    enum Kind { case rock, buoy, log, coin }
+
+    struct Thing: Identifiable {
+        let id: Int
+        let kind: Kind
+        var x: Double
+        var y: Double
+        let r: Double          // radius; a log's half length
+        let spin: Double       // a rock's shape and a log's angle
+    }
+
+    var phase: Phase = .ready
+    @ObservationIgnored var size: CGSize = CGSize(width: 390, height: 700)
+    @ObservationIgnored private(set) var boatX: Double = 195
+    @ObservationIgnored private(set) var heading: Double = 0
+    /// The wheel's angle in radians (+ is to starboard, right), within ±`maxWheel`.
+    @ObservationIgnored private(set) var wheel: Double = 0
+    @ObservationIgnored var holding = false
+    static let maxWheel = 1.5 * Double.pi
+    @ObservationIgnored private(set) var things: [Thing] = []
+    @ObservationIgnored private(set) var wake: [CGPoint] = []
+    @ObservationIgnored private(set) var travelled: Double = 0
+    @ObservationIgnored private(set) var elapsed: Double = 0
+    @ObservationIgnored private(set) var waterPhase: Double = 0
+    @ObservationIgnored private var nextSpawn: Double = 0
+    @ObservationIgnored private var last: Date?
+    @ObservationIgnored private var serial = 0
+    var coins = 0
+
+    /// Distance in nautical miles, at a playful scale.
+    var miles: Double { travelled / 900 }
+    var boatY: Double { size.height * 0.78 }
+    /// Points a second the water moves: picks up over a minute or so.
+    var speed: Double { min(150 + elapsed * 5, 430) }
+
+    static func format(_ miles: Double) -> String { String(format: "%.1f nm", miles) }
+
+    func start() {
+        things = []; wake = []; travelled = 0; elapsed = 0; coins = 0
+        boatX = size.width / 2; heading = 0; wheel = 0
+        nextSpawn = 60; last = nil
+        phase = .sailing
+    }
+
+    func turn(by radians: Double) {
+        wheel = min(max(wheel + radians, -Self.maxWheel), Self.maxWheel)
+    }
+    /// A key press: a quarter turn of the wheel.
+    func nudge(_ dir: Double) {
+        if phase != .sailing { start(); return }
+        turn(by: dir * .pi / 4)
+    }
+
+    /// Moves the world on to `now`: called from the timeline, once a frame.
+    func step(to now: Date) {
+        defer { last = now }
+        guard phase == .sailing, let last else { return }
+        let dt = min(max(now.timeIntervalSince(last), 0), 1.0 / 20)
+        elapsed += dt
+        let v = speed
+        travelled += v * dt
+        waterPhase += v * dt
+
+        // The helm: the wheel sets the rudder, the boat comes round to it and
+        // crabs across the channel the way it points. Let go and the wheel
+        // eases back towards midships.
+        if !holding { wheel -= wheel * min(1, dt * 1.6) }
+        let rudder = wheel / Self.maxWheel
+        heading += (rudder * 0.75 - heading) * min(1, dt * 3.5)
+        boatX += sin(heading) * v * 1.1 * dt
+        if boatX < 16 || boatX > size.width - 16 {
+            boatX = min(max(boatX, 16), size.width - 16)
+            heading *= 0.5
+        }
+
+        for i in things.indices { things[i].y += v * dt }
+        things.removeAll { $0.y > size.height + 60 }
+
+        wake.append(CGPoint(x: boatX, y: boatY + 16))
+        wake = wake.map { CGPoint(x: $0.x, y: $0.y + v * dt) }.filter { $0.y < size.height + 10 }
+        if wake.count > 40 { wake.removeFirst(wake.count - 40) }
+
+        nextSpawn -= v * dt
+        if nextSpawn <= 0 { spawnRow() }
+
+        // Coins collected, anything else and you're aground.
+        let hitR = 11.0
+        var aground = false
+        things.removeAll { t in
+            guard Self.touches(t, x: boatX, y: boatY, r: hitR) else { return false }
+            if t.kind == .coin { coins += 1; travelled += 90; return true }
+            aground = true
+            return false
+        }
+        if aground { phase = .aground }
+    }
+
+    /// A row of obstacles across the channel with always a way through, now and then a coin.
+    private func spawnRow() {
+        let w = size.width
+        let density = min(elapsed / 60, 1)            // 0 at the start, 1 after a minute
+        nextSpawn = Double.random(in: 150...230) * (1 - 0.35 * density)
+        let count = Double.random(in: 0...1) < 0.35 + 0.4 * density ? 2 : 1
+        var placed: [ClosedRange<Double>] = []
+        for _ in 0..<count {
+            let kind: Kind = [.rock, .rock, .buoy, .log].randomElement()!
+            let r: Double = switch kind {
+            case .rock: Double.random(in: 13...26)
+            case .buoy: 9
+            case .log: Double.random(in: 26...40)
+            case .coin: 8
+            }
+            // Leave a gap a boat can get through (60 points) somewhere in the row.
+            for _ in 0..<8 {
+                let x = Double.random(in: r...(w - r))
+                let span = (x - r - 34)...(x + r + 34)
+                guard !placed.contains(where: { $0.overlaps(span) }) else { continue }
+                let covered = placed.reduce(span.upperBound - span.lowerBound) { $0 + ($1.upperBound - $1.lowerBound) }
+                guard covered < w - 60 else { continue }
+                placed.append(span)
+                add(kind, x: x, r: r)
+                break
+            }
+        }
+        if Double.random(in: 0...1) < 0.3 {
+            for _ in 0..<6 {
+                let x = Double.random(in: 24...(w - 24))
+                if !placed.contains(where: { $0.contains(x) }) { add(.coin, x: x, r: 8); break }
+            }
+        }
+    }
+
+    private func add(_ kind: Kind, x: Double, r: Double) {
+        serial += 1
+        things.append(Thing(id: serial, kind: kind, x: x, y: -40, r: r, spin: Double.random(in: -0.6...0.6)))
+    }
+
+    /// Whether a circle of radius `r` at (x, y) touches `t` (a log is a short thick line).
+    static func touches(_ t: Thing, x: Double, y: Double, r: Double) -> Bool {
+        if t.kind == .log {
+            let dx = cos(t.spin) * t.r, dy = sin(t.spin) * t.r
+            let ax = t.x - dx, ay = t.y - dy, bx = t.x + dx, by = t.y + dy
+            let len2 = (bx - ax) * (bx - ax) + (by - ay) * (by - ay)
+            let u = max(0, min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / len2))
+            let px = ax + u * (bx - ax), py = ay + u * (by - ay)
+            return hypot(x - px, y - py) < r + 6
+        }
+        // Rocks are drawn a little ragged: forgive their edge.
+        let reach = t.kind == .rock ? t.r * 0.85 : t.r
+        return hypot(t.x - x, t.y - y) < reach + r
+    }
+}
+
+enum BoatGameDrawing {
+    #if canImport(UIKit)
+    static let sea = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor(red: 0.07, green: 0.12, blue: 0.17, alpha: 1)
+        : UIColor(red: 0.85, green: 0.91, blue: 0.94, alpha: 1) })
+    static let foam = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor(white: 1, alpha: 0.14) : UIColor(white: 1, alpha: 0.75) })
+    static let wood = Color(red: 0.55, green: 0.38, blue: 0.22)
+    #else
+    static let sea = Color(red: 0.85, green: 0.91, blue: 0.94)
+    static let foam = Color.white.opacity(0.75)
+    static let wood = Color(red: 0.55, green: 0.38, blue: 0.22)
+    #endif
+
+    static func draw(_ game: BoatGameModel, in g: inout GraphicsContext, size: CGSize) {
+        // Ripples drifting down with the water.
+        let gap = 46.0
+        let offset = game.waterPhase.truncatingRemainder(dividingBy: gap)
+        var ripples = Path()
+        var row = 0
+        for y in stride(from: -gap + offset, through: size.height + gap, by: gap) {
+            let shift = Double(row % 3) * 37
+            for x in stride(from: -20 + shift, through: size.width + 40, by: 110) {
+                ripples.move(to: CGPoint(x: x, y: y))
+                ripples.addQuadCurve(to: CGPoint(x: x + 22, y: y), control: CGPoint(x: x + 11, y: y - 4))
+            }
+            row += 1
+        }
+        g.stroke(ripples, with: .color(foam), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+
+        // The wake: two lines spreading out behind the boat, fading.
+        let wake = game.wake
+        if wake.count > 2 {
+            for side in [-1.0, 1.0] {
+                var p = Path()
+                for (i, pt) in wake.reversed().enumerated() {
+                    let spread = 5 + Double(i) * 0.9
+                    let q = CGPoint(x: pt.x + side * spread, y: pt.y)
+                    i == 0 ? p.move(to: q) : p.addLine(to: q)
+                }
+                g.stroke(p, with: .color(foam), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            }
+        }
+
+        for t in game.things { drawThing(t, in: &g) }
+        drawBoat(at: CGPoint(x: game.boatX, y: game.boatY), heading: game.heading, in: &g)
+    }
+
+    private static func drawThing(_ t: BoatGameModel.Thing, in g: inout GraphicsContext) {
+        switch t.kind {
+        case .rock:
+            // A rounded, lumpy stone: points round a circle, joined by curves
+            // through their midpoints.
+            let n = 12
+            let pts = (0..<n).map { i -> CGPoint in
+                let a = Double(i) / Double(n) * 2 * .pi
+                let wobble = 0.9 + 0.1 * sin(a * 3 + t.spin * 9) + 0.04 * cos(a * 5 + t.spin * 4)
+                return CGPoint(x: t.x + cos(a) * t.r * wobble, y: t.y + sin(a) * t.r * wobble * 0.9)
+            }
+            func mid(_ a: CGPoint, _ b: CGPoint) -> CGPoint { CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2) }
+            var p = Path()
+            p.move(to: mid(pts[n - 1], pts[0]))
+            for i in 0..<n { p.addQuadCurve(to: mid(pts[i], pts[(i + 1) % n]), control: pts[i]) }
+            p.closeSubpath()
+            g.fill(p.offsetBy(dx: 0, dy: 3), with: .color(foam))
+            g.fill(p, with: .color(Theme.textSecondary))
+            g.stroke(p, with: .color(Theme.textPrimary.opacity(0.35)), lineWidth: 1)
+        case .buoy:
+            let c = CGRect(x: t.x - t.r, y: t.y - t.r, width: t.r * 2, height: t.r * 2)
+            g.fill(Path(ellipseIn: c.insetBy(dx: -4, dy: -4)), with: .color(foam))
+            g.fill(Path(ellipseIn: c), with: .color(Color(red: 0.85, green: 0.25, blue: 0.2)))
+            g.fill(Path(ellipseIn: c.insetBy(dx: t.r * 0.45, dy: t.r * 0.45)), with: .color(.white))
+        case .log:
+            var p = Path()
+            let dx = cos(t.spin) * t.r, dy = sin(t.spin) * t.r
+            p.move(to: CGPoint(x: t.x - dx, y: t.y - dy))
+            p.addLine(to: CGPoint(x: t.x + dx, y: t.y + dy))
+            g.stroke(p, with: .color(foam), style: StrokeStyle(lineWidth: 16, lineCap: .round))
+            g.stroke(p, with: .color(wood), style: StrokeStyle(lineWidth: 11, lineCap: .round))
+            g.stroke(p, with: .color(.black.opacity(0.18)), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [6, 5]))
+        case .coin:
+            let c = CGRect(x: t.x - t.r, y: t.y - t.r, width: t.r * 2, height: t.r * 2)
+            g.fill(Path(ellipseIn: c), with: .color(Theme.attention))
+            g.stroke(Path(ellipseIn: c.insetBy(dx: 2.5, dy: 2.5)), with: .color(.white.opacity(0.7)), lineWidth: 1.2)
+        }
+    }
+
+    /// The boat from above: a pointed hull, the mast, and the sail swung out on its boom.
+    private static func drawBoat(at p: CGPoint, heading: Double, in g: inout GraphicsContext) {
+        var b = g
+        b.translateBy(x: p.x, y: p.y)
+        b.rotate(by: .radians(heading))
+        b.scaleBy(x: 1.3, y: 1.3)
+        var hull = Path()
+        hull.move(to: CGPoint(x: 0, y: -24))
+        hull.addQuadCurve(to: CGPoint(x: 10, y: 12), control: CGPoint(x: 12, y: -8))
+        hull.addLine(to: CGPoint(x: 7, y: 18))
+        hull.addLine(to: CGPoint(x: -7, y: 18))
+        hull.addLine(to: CGPoint(x: -10, y: 12))
+        hull.addQuadCurve(to: CGPoint(x: 0, y: -24), control: CGPoint(x: -12, y: -8))
+        hull.closeSubpath()
+        b.fill(hull.offsetBy(dx: 2, dy: 3), with: .color(.black.opacity(0.12)))
+        b.fill(hull, with: .color(Theme.textPrimary))
+        b.fill(hull.applying(CGAffineTransform(scaleX: 0.7, y: 0.78)), with: .color(Theme.textPrimary.opacity(0.75)))
+        // Sail out to one side, filled by the wind, the boom under it.
+        let swing = -0.75 - heading * 0.6
+        var sail = Path()
+        sail.move(to: CGPoint(x: 0, y: -4))
+        let end = CGPoint(x: sin(swing) * 30, y: -4 + cos(swing) * 30)
+        sail.addQuadCurve(to: end, control: CGPoint(x: end.x * 0.5 + 14, y: (end.y - 4) * 0.5 - 4))
+        sail.closeSubpath()
+        b.fill(sail.offsetBy(dx: 1.5, dy: 2), with: .color(.black.opacity(0.15)))
+        b.fill(sail, with: .color(.white))
+        b.stroke(sail, with: .color(Theme.textPrimary.opacity(0.7)), lineWidth: 1.2)
+        b.fill(Path(ellipseIn: CGRect(x: -2.5, y: -6.5, width: 5, height: 5)), with: .color(Theme.attention))
+    }
+}
+
+/// The ship's wheel you steer with: drag round it to turn it (it turns with your
+/// finger, like the real thing), and it shows how far over the helm is.
+struct HelmWheel: View {
+    let angle: Double
+    let turn: (Double) -> Void
+    let hold: (Bool) -> Void
+    @State private var lastTouch: Double?
+
+    var body: some View {
+        GeometryReader { geo in
+            let c = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2 + 4)
+            let r = min(geo.size.height * 0.42, 70)
+            Canvas { g, _ in
+                var w = g
+                w.translateBy(x: c.x, y: c.y)
+                w.rotate(by: .radians(angle))
+                let ink = Theme.textPrimary
+                let wood = BoatGameDrawing.wood
+                func ring(_ rr: Double) -> Path { Path(ellipseIn: CGRect(x: -rr, y: -rr, width: rr * 2, height: rr * 2)) }
+                var spokes = Path(), handles = Path()
+                for k in 0..<8 {
+                    let a = Double(k) * .pi / 4
+                    spokes.move(to: CGPoint(x: cos(a) * r * 0.2, y: sin(a) * r * 0.2))
+                    spokes.addLine(to: CGPoint(x: cos(a) * r * 0.86, y: sin(a) * r * 0.86))
+                    handles.move(to: CGPoint(x: cos(a) * r * 0.9, y: sin(a) * r * 0.9))
+                    handles.addLine(to: CGPoint(x: cos(a) * r * 1.12, y: sin(a) * r * 1.12))
+                }
+                w.stroke(spokes, with: .color(wood), style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                w.stroke(handles, with: .color(wood), style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                w.stroke(ring(r * 0.8), with: .color(wood), lineWidth: 8)
+                w.stroke(ring(r * 0.8), with: .color(ink.opacity(0.25)), lineWidth: 1)
+                w.fill(ring(r * 0.2), with: .color(ink))
+                // The king spoke, marked: straight up is midships.
+                var king = Path()
+                king.move(to: CGPoint(x: 0, y: -r * 0.9)); king.addLine(to: CGPoint(x: 0, y: -r * 1.12))
+                w.stroke(king, with: .color(Theme.attention), style: StrokeStyle(lineWidth: 9, lineCap: .round))
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in
+                    let a = atan2(v.location.y - c.y, v.location.x - c.x)
+                    if let last = lastTouch {
+                        var d = a - last
+                        if d > .pi { d -= 2 * .pi } else if d < -.pi { d += 2 * .pi }
+                        turn(d)
+                    } else {
+                        hold(true)
+                    }
+                    lastTouch = a
+                }
+                .onEnded { _ in lastTouch = nil; hold(false) })
+            .accessibilityElement()
+            .accessibilityLabel("Ship's wheel")
+            .accessibilityValue(angle == 0 ? "Midships" : angle > 0 ? "To starboard" : "To port")
+            .accessibilityAdjustableAction { dir in turn(dir == .increment ? .pi / 4 : -.pi / 4) }
+        }
+    }
+}
+
+#Preview { BoatGame() }
