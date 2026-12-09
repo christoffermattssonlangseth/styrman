@@ -498,17 +498,26 @@ async fn screen_permission_reaches_a_watching_phone_live() {
         .unwrap()
         .unwrap();
     assert_eq!(r, Response::SelectOption { index: 1 });
-    let audit = d
-        .call(Request::Audit {
-            since_ms: 0,
-            limit: 1,
-            person: None,
-        })
-        .await;
-    let Response::Audit { entries } = audit else {
-        panic!("{audit:?}")
-    };
-    assert_eq!(entries[0].kind, styr_core::audit::AuditKind::Deny);
+    // The audit entry is written after the answer goes out: wait for it.
+    let mut entries = vec![];
+    for _ in 0..100 {
+        let audit = d
+            .call(Request::Audit {
+                since_ms: 0,
+                limit: 1,
+                person: None,
+            })
+            .await;
+        let Response::Audit { entries: e } = audit else {
+            panic!("{audit:?}")
+        };
+        if e.first().is_some_and(|e| e.kind == styr_core::audit::AuditKind::Deny) {
+            entries = e;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(entries.first().map(|e| e.kind), Some(styr_core::audit::AuditKind::Deny));
     assert_eq!(entries[0].session.as_deref(), Some(sid.as_str()));
     d.stop().await;
 }
