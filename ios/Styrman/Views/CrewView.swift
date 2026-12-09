@@ -159,6 +159,8 @@ struct CrewStripView: View {
     @Environment(\.openInFamily) private var openInFamily
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// The "you are here" pill glides from one agent to the next when you switch.
+    @Namespace private var here
 
     var body: some View {
         VStack(spacing: 0) {
@@ -249,15 +251,36 @@ struct CrewStripView: View {
 
     @ViewBuilder
     private func nodeButton(_ member: CrewMember, subtitle: String, isLead: Bool = false, phase: Double) -> some View {
-        // Icons only: the name is in the accessibility label (and on the session it opens).
-        let content = CrewNodeAvatar(
-            member: member,
-            size: isLead ? 18 : 15,
-            phase: phase,
-            reduceMotion: reduceMotion
-        )
-        .padding(.vertical, 2)
-        .padding(.horizontal, 4)
+        // The one you're in is plain to see: its name beside it, on a pill in its
+        // agent's colour. The others are icons, a little faded (one waiting for
+        // you keeps its full amber).
+        let color = Theme.color(for: member.session.agent)
+        let content = HStack(spacing: 5) {
+            CrewNodeAvatar(
+                member: member,
+                size: isLead ? 18 : 15,
+                phase: phase,
+                reduceMotion: reduceMotion
+            )
+            if member.isCurrent {
+                Text(subtitle)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+            }
+        }
+        .padding(.vertical, member.isCurrent ? 3 : 2)
+        .padding(.horizontal, member.isCurrent ? 8 : 4)
+        .background {
+            if member.isCurrent {
+                Capsule().fill(color.opacity(0.16))
+                    .overlay(Capsule().strokeBorder(color.opacity(0.55), lineWidth: 1))
+                    .matchedGeometryEffect(id: "here", in: here)
+            }
+        }
+        .opacity(member.isCurrent || member.isWaitingForUser ? 1 : 0.55)
         .contentShape(Rectangle())
 
         if member.isCurrent {

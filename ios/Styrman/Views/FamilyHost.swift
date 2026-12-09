@@ -10,6 +10,9 @@ import SwiftUI
 struct FamilyHost: View {
     let start: String
     let elsewhere: (String) -> Void
+    /// Told which session is showing after a swap from inside (the Mac's sidebar
+    /// highlights it).
+    var onShow: ((String) -> Void)? = nil
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var current: String?
@@ -85,6 +88,7 @@ struct FamilyHost: View {
         from = edge
         DispatchQueue.main.async {
             withAnimation(.smooth(duration: 0.3)) { current = target }
+            if !fromList { onShow?(target) }
         }
     }
 

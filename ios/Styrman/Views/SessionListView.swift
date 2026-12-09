@@ -1032,7 +1032,7 @@ private struct CatalystSessionDetail: View {
                 // Kept across a change of selection within one machine's folder, so
                 // going to another agent there glides instead of rebuilding.
                 let conn = machines.connection(for: id)
-                FamilyHost(start: id, elsewhere: elsewhere)
+                FamilyHost(start: id, elsewhere: elsewhere, onShow: { navigation.path = [$0] })
                     .id("\(ObjectIdentifier(conn).hashValue)|\(conn.sessions.first { $0.id == id }?.cwd ?? id)")
                     .environment(conn)
                     .navigationDestination(for: String.self) { id in
