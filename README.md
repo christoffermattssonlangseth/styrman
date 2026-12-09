@@ -53,6 +53,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 - **💻 Also on your Mac.** The same app builds for the Mac (Mac Catalyst), with the session list on the left and the open session on the right. Return sends, Shift-Return adds a new line, `⌘N` starts a session and `⌘,` opens settings.
 - **🛟 Agent updates, checked.** When Claude Code, Codex or agy updates, Styrman checks the new version on its own, approval menus included, and tells you before a changed screen leaves you stuck (`styr agents`).
 - **📊 Check your headroom.** With Karv on your Mac, see how much of each plan is left and when it resets.
+- **🔀 Route work by budget.** `styr usage` shows each agent's 5-hour and weekly room (from Karv, Codex's logs and limit messages). When an agent runs out mid-session you get one push and a **Continue with Codex** button; `styr handoff` and `styr new auto` hand work to whoever has room.
 
 ## Nothing changes at your desk
 

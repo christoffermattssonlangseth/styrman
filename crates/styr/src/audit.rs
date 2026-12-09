@@ -100,7 +100,7 @@ fn clip(value: &str, width: usize) -> String {
     unreachable!("the full text exceeds the requested width")
 }
 
-fn local_time(at_ms: i64) -> String {
+pub(crate) fn local_time(at_ms: i64) -> String {
     let seconds = at_ms.div_euclid(1_000) as libc::time_t;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     let mut out = [0; 32];

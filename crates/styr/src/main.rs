@@ -91,6 +91,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Each agent's budget: % used and reset time per window (5-hour, weekly), from
+    /// Karv's export, Codex's logs and the limit messages agents show; source and age of each.
+    Usage {
+        #[arg(long)]
+        json: bool,
+    },
     /// Agent versions, whether Styrman has checked them, and menus it couldn't read.
     Agents {
         #[arg(long)]
@@ -232,13 +238,21 @@ enum Cmd {
     /// Start an agent in a folder in a new cmux tab (in this workspace when run inside cmux), shared with the phone
     /// (what the phone's New session does).
     New {
-        /// claude, codex or agy.
+        /// claude, codex, agy, or auto (the installed, verified agent with most room).
         agent: String,
         /// The folder (inside your home directory). Default: the current one.
         #[arg(long, short = 'C')]
         dir: Option<std::path::PathBuf>,
         /// An optional first message, typed in once the agent is ready.
         prompt: Vec<String>,
+    },
+    /// Continue a session's work with another agent in the same folder: a new
+    /// session gets the goal, what was done and what's left; the original stays.
+    Handoff {
+        session: String,
+        /// claude, codex, agy, or auto (the installed, verified one with most room).
+        #[arg(long, default_value = "auto")]
+        to: String,
     },
     /// List the other shared sessions an agent can talk to.
     Peers {
@@ -977,6 +991,7 @@ fn main() -> Result<()> {
                 println!("{:>5}  {}", e.seq, serde_json::to_string(&e.kind)?);
             }
         }
+        Cmd::Usage { json } => usage(json)?,
         Cmd::Agents { json } => agents(json)?,
         Cmd::Brief { hours, json } => brief(hours, json)?,
         Cmd::Config { key, value } => config(&key, value.as_deref())?,
@@ -1227,9 +1242,14 @@ fn main() -> Result<()> {
             println!("saved; sessions started from your phone can now open cmux tabs");
         }
         Cmd::New { agent, dir, prompt } => {
-            let agent: AgentKind = match agent.as_str() {
-                "agy" => AgentKind::Antigravity,
-                other => other.parse().map_err(|e| anyhow::anyhow!("{e}"))?,
+            let agent = if agent == "auto" {
+                let Response::Picked { agent, why } = call(Request::PickAgent)? else {
+                    bail!("unexpected reply from styrd (is it older than this styr?)");
+                };
+                println!("picked {why}");
+                agent
+            } else {
+                parse_agent(&agent)?
             };
             let cwd = std::fs::canonicalize(dir.unwrap_or(std::env::current_dir()?))?;
             let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
@@ -1265,6 +1285,29 @@ fn main() -> Result<()> {
                 }
                 Response::SessionStarting { session } => {
                     println!("started {session} in a new cmux tab (shared with your phone)")
+                }
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Cmd::Handoff { session, to } => {
+            let id = resolve_session(&session)?;
+            let to = match to.as_str() {
+                "auto" => None,
+                other => Some(parse_agent(other)?),
+            };
+            let reply = styr_core::ipc::Client::new(Paths::resolve().socket)
+                .with_timeout(Some(std::time::Duration::from_secs(60)))
+                .call(&Request::Handoff { session: id, to })?;
+            match reply {
+                Response::HandedOff {
+                    session,
+                    agent,
+                    why,
+                } => {
+                    println!("handed off to {agent}: {session} (the original stays)");
+                    if to.is_none() {
+                        println!("picked {why}");
+                    }
                 }
                 other => bail!("unexpected response: {other:?}"),
             }
@@ -1971,6 +2014,47 @@ fn brief_text(b: &styr_core::morning::MorningBrief, now_ms: i64) -> String {
 }
 
 /// `styr agents`: versions, checks, recent updates and unread-menu captures.
+/// "claude", "codex", "agy" (or "antigravity").
+fn parse_agent(s: &str) -> Result<AgentKind> {
+    match s {
+        "agy" => Ok(AgentKind::Antigravity),
+        other => other.parse().map_err(|e| anyhow::anyhow!("{e}")),
+    }
+}
+
+fn budget() -> Result<styr_core::budget::Budget> {
+    match call(Request::Budget)? {
+        Response::Budget { budget } => Ok(budget),
+        _ => bail!("unexpected reply from styrd (is it older than this styr?)"),
+    }
+}
+
+/// `styr usage`: one line per agent.
+fn usage(json: bool) -> Result<()> {
+    let b = budget()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&b)?);
+        return Ok(());
+    }
+    for a in &b.agents {
+        let tag = match (a.installed, a.verified) {
+            (false, _) => " (not seen)",
+            (true, false) => " (not verified)",
+            _ => "",
+        };
+        println!("{:<7}{}{tag}", a.agent, a.line(b.at_ms, audit::local_time));
+        if let Some(o) = a.out.as_ref() {
+            println!(
+                "       said: {} [{}, {}]",
+                o.message,
+                o.source,
+                styr_core::budget::age(b.at_ms - o.seen_at_ms)
+            );
+        }
+    }
+    Ok(())
+}
+
 fn agents(json: bool) -> Result<()> {
     let Response::Agents {
         agents,

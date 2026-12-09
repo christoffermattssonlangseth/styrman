@@ -1,0 +1,717 @@
+//! Budget: how much room each agent (Claude Code, Codex, agy) has left in its
+//! usage windows, from whatever Styrman can read without new secrets, and the
+//! "usage limit reached … resets at" messages agents show when they run out.
+//! Pure: the readers live in styrd; this is the shape, the parsing and the choice.
+
+use serde::{Deserialize, Serialize};
+
+/// The agents budgets are kept for, as `styr` names them.
+pub const AGENTS: [&str; 3] = ["claude", "codex", "agy"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Budget {
+    pub at_ms: i64,
+    pub agents: Vec<AgentBudget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentBudget {
+    /// "claude", "codex" or "agy".
+    pub agent: String,
+    /// One per window ("5h", "weekly", or the title a source gave), freshest source each.
+    #[serde(default)]
+    pub windows: Vec<BudgetWindow>,
+    /// The agent said it hit its limit; this is when it said it resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out: Option<BudgetOut>,
+    /// Installed and checked by Styrman (`styr agents`).
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetWindow {
+    /// "5h", "weekly", or a source's own title.
+    pub kind: String,
+    pub used_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    /// "karv", "codex-log".
+    pub source: String,
+    pub observed_at_ms: i64,
+}
+
+/// An agent out of budget: from its own message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetOut {
+    /// None: the message didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    pub seen_at_ms: i64,
+    /// The message, one line, short.
+    pub message: String,
+    /// "session" (Styrman saw it), "claude-log".
+    pub source: String,
+}
+
+impl BudgetOut {
+    /// Still out at `now`: until a known reset, or for 5 hours when it didn't say.
+    pub fn active(&self, now: i64) -> bool {
+        match self.until_ms {
+            Some(t) => t > now,
+            None => now - self.seen_at_ms < 5 * 3_600_000,
+        }
+    }
+}
+
+/// A window's kind from its length.
+pub fn window_kind(seconds: Option<f64>, title: &str) -> String {
+    match seconds.map(|s| s.round() as i64) {
+        Some(18_000) => "5h".into(),
+        Some(604_800) => "weekly".into(),
+        _ => {
+            let t = title.to_ascii_lowercase();
+            if t.contains("5h")
+                || t.contains("5-hour")
+                || t.contains("5 hour")
+                || t.contains("session")
+            {
+                "5h".into()
+            } else if t.contains("week") {
+                "weekly".into()
+            } else {
+                title.to_owned()
+            }
+        }
+    }
+}
+
+impl AgentBudget {
+    pub fn new(agent: &str) -> Self {
+        Self {
+            agent: agent.into(),
+            windows: Vec::new(),
+            out: None,
+            installed: false,
+            verified: false,
+        }
+    }
+
+    /// Add a window, keeping the freshest figure per kind.
+    pub fn add(&mut self, w: BudgetWindow) {
+        match self.windows.iter_mut().find(|x| x.kind == w.kind) {
+            Some(x) if x.observed_at_ms >= w.observed_at_ms => {}
+            Some(x) => *x = w,
+            None => self.windows.push(w),
+        }
+        self.windows.sort_by_key(|w| match w.kind.as_str() {
+            "5h" => 0,
+            "weekly" => 1,
+            _ => 2,
+        });
+    }
+
+    /// Keep the latest limit message.
+    pub fn saw_out(&mut self, out: BudgetOut) {
+        if self
+            .out
+            .as_ref()
+            .is_none_or(|o| o.seen_at_ms < out.seen_at_ms)
+        {
+            self.out = Some(out);
+        }
+    }
+
+    /// Share used in a window at `now`: none once it has reset.
+    fn used(w: &BudgetWindow, now: i64) -> f64 {
+        if w.resets_at_ms.is_some_and(|r| r <= now) {
+            0.0
+        } else {
+            w.used_fraction
+        }
+    }
+
+    /// Room left (0..=1) at `now`: the tightest window; None when nothing is known.
+    pub fn room(&self, now: i64) -> Option<f64> {
+        if self.out.as_ref().is_some_and(|o| o.active(now)) {
+            return Some(0.0);
+        }
+        self.windows
+            .iter()
+            .map(|w| 1.0 - Self::used(w, now))
+            .reduce(f64::min)
+            .map(|r| r.clamp(0.0, 1.0))
+    }
+
+    /// One line: "5h 12% (resets 14:00) · weekly 94% · codex log, 3m ago".
+    pub fn line(&self, now: i64, clock: impl Fn(i64) -> String) -> String {
+        let mut parts = Vec::new();
+        if let Some(o) = self.out.as_ref().filter(|o| o.active(now)) {
+            parts.push(match o.until_ms {
+                Some(t) => format!("OUT until {}", clock(t)),
+                None => "OUT (reset time not given)".into(),
+            });
+        }
+        for w in &self.windows {
+            let reset = w.resets_at_ms.filter(|r| *r > now);
+            let pct = (Self::used(w, now) * 100.0).round();
+            let mut s = format!("{} {pct}%", w.kind);
+            if let Some(r) = reset {
+                s.push_str(&format!(" (resets {})", clock(r)));
+            } else if w.resets_at_ms.is_some() {
+                s.push_str(" (reset since)");
+            }
+            s.push_str(&format!(" [{}, {}]", w.source, age(now - w.observed_at_ms)));
+            parts.push(s);
+        }
+        if parts.is_empty() {
+            return "unknown: no figures from Karv, its own logs or its sessions".into();
+        }
+        parts.join(" · ")
+    }
+}
+
+/// "3m ago", "2h ago", "4d ago".
+pub fn age(ms: i64) -> String {
+    let s = (ms / 1000).max(0);
+    if s < 60 {
+        "just now".into()
+    } else if s < 3600 {
+        format!("{}m ago", s / 60)
+    } else if s < 86_400 {
+        format!("{}h ago", s / 3600)
+    } else {
+        format!("{}d ago", s / 86_400)
+    }
+}
+
+/// The agent with the most room among `candidates` (installed and verified, say),
+/// and one line on why. Unknown room counts as half: a known 20%-used agent beats
+/// it, a 94%-used one doesn't. None when every candidate is out.
+pub fn pick(budget: &Budget, candidates: &[&str], now: i64) -> Option<(String, String)> {
+    let mut best: Option<(&str, f64, Option<f64>)> = None;
+    for &c in candidates {
+        let room = budget
+            .agents
+            .iter()
+            .find(|a| a.agent == c)
+            .and_then(|a| a.room(now));
+        let score = room.unwrap_or(0.5);
+        if score <= 0.0 {
+            continue;
+        }
+        if best.is_none_or(|(_, s, _)| score > s) {
+            best = Some((c, score, room));
+        }
+    }
+    let (agent, _, room) = best?;
+    let others: Vec<String> = candidates
+        .iter()
+        .filter(|&&c| c != agent)
+        .map(|&c| {
+            let r = budget
+                .agents
+                .iter()
+                .find(|a| a.agent == c)
+                .and_then(|a| a.room(now));
+            match r {
+                Some(r) if r <= 0.0 => format!("{c} out"),
+                Some(r) => format!("{c} {}% left", (r * 100.0).round()),
+                None => format!("{c} unknown"),
+            }
+        })
+        .collect();
+    let mine = match room {
+        Some(r) => format!("{}% left", (r * 100.0).round()),
+        None => "room unknown, the others are lower".into(),
+    };
+    let why = if others.is_empty() {
+        format!("{agent}: {mine}, the only one installed and verified")
+    } else {
+        format!("{agent}: {mine} ({})", others.join(", "))
+    };
+    Some((agent.to_owned(), why))
+}
+
+// ---- Limit messages ----
+
+/// An agent's "you've hit your limit" message, with the reset time if it gave one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitHit {
+    pub until_ms: Option<i64>,
+}
+
+const LIMIT_PHRASES: [&str; 10] = [
+    "quota reached",
+    "usage limit reached",
+    "hit your usage limit",
+    "hit your limit",
+    "limit reached",
+    "quota exceeded",
+    "exhausted your capacity",
+    "exhausted your quota",
+    "quota will reset",
+    "resource_exhausted",
+];
+
+/// The text in an event that could be an agent saying it ran out: errors, notices,
+/// its final replies, a failed turn's last message.
+pub fn limit_text(kind: &crate::event::EventKind) -> Option<&str> {
+    use crate::event::{EventKind, TextMode, TurnEndReason};
+    match kind {
+        EventKind::Error { message, .. } => Some(message),
+        EventKind::Notice { text, .. } => Some(text),
+        // Replies only when short: an agent's own limit notice is one line ("You've hit
+        // your limit · resets 3pm"); a longer reply is the agent talking *about* limits.
+        EventKind::AssistantMessage {
+            text,
+            mode: TextMode::Final,
+            ..
+        } if text.len() <= 200 && leads_with_limit(text) => Some(text),
+        EventKind::TurnEnded {
+            reason: TurnEndReason::Failed,
+            last_message: Some(m),
+            ..
+        } => Some(m),
+        _ => None,
+    }
+}
+
+/// A reply that opens with a limit phrase, as agents' own notices do ("You've hit
+/// your limit · resets 3pm", "Claude AI usage limit reached|…").
+fn leads_with_limit(text: &str) -> bool {
+    let low = text.to_lowercase();
+    LIMIT_PHRASES
+        .iter()
+        .filter_map(|p| low.find(p))
+        // In the opening words, with no sentence before it ("I stopped there: …").
+        .any(|at| at < 40 && !low[..at].contains([':', '.', '!', '?', '\n']))
+}
+
+/// Whether `text` is an agent saying it ran out, and until when. `now_ms` and
+/// `offset_secs` (local time minus UTC) place clock times like "resets 3pm".
+/// Long texts are an agent talking *about* limits, not hitting one.
+pub fn limit_hit(text: &str, now_ms: i64, offset_secs: i64) -> Option<LimitHit> {
+    if text.len() > 600 {
+        return None;
+    }
+    let low = text.to_lowercase();
+    if !LIMIT_PHRASES.iter().any(|p| low.contains(p)) {
+        return None;
+    }
+    // Claude Code's old form: "Claude AI usage limit reached|1796772044".
+    if let Some((_, tail)) = low.split_once("limit reached|")
+        && let Ok(secs) = tail.trim().parse::<i64>()
+    {
+        return Some(LimitHit {
+            until_ms: Some(secs * 1000),
+        });
+    }
+    Some(LimitHit {
+        until_ms: reset_time(&low, now_ms, offset_secs),
+    })
+}
+
+/// The reset time after "resets", "try again at/in", "reset after", "until".
+fn reset_time(low: &str, now_ms: i64, offset: i64) -> Option<i64> {
+    const KEYS: [&str; 9] = [
+        "resets at ",
+        "resets ",
+        "reset at ",
+        "reset after ",
+        "reset in ",
+        "try again at ",
+        "try again in ",
+        "available again at ",
+        "until ",
+    ];
+    let (key, rest) = KEYS
+        .iter()
+        .filter_map(|k| low.find(k).map(|i| (*k, &low[i + k.len()..])))
+        .min_by_key(|(_, r)| std::cmp::Reverse(r.len()))?;
+    let rest: String = rest
+        .chars()
+        .take_while(|c| !matches!(c, '(' | '\n' | '|' | '·' | '∙'))
+        .collect();
+    let rest = rest
+        .split(". ")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.');
+    if key.ends_with("in ") || key == "reset after " || rest.starts_with("in ") {
+        return duration(rest.trim_start_matches("in ")).map(|d| now_ms + d * 1000);
+    }
+    clock_time(rest, now_ms, offset)
+}
+
+/// "2 days 3 hours 5 minutes", "18h47m12s", "4h 5m".
+fn duration(s: &str) -> Option<i64> {
+    let mut total = 0i64;
+    let mut num = String::new();
+    let mut any = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        if c == ' ' || c == ',' {
+            if num.is_empty() {
+                continue;
+            }
+            if chars.peek().is_some_and(|n| n.is_ascii_digit()) {
+                return None;
+            }
+            continue;
+        }
+        if num.is_empty() {
+            if c.is_alphabetic() && any {
+                // "and", trailing words
+                let word: String = std::iter::once(c)
+                    .chain(std::iter::from_fn(|| chars.next_if(|c| c.is_alphabetic())))
+                    .collect();
+                if word == "and" {
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        let word: String = std::iter::once(c)
+            .chain(std::iter::from_fn(|| chars.next_if(|c| c.is_alphabetic())))
+            .collect();
+        let n: i64 = num.parse().ok()?;
+        num.clear();
+        let unit = match word.as_str() {
+            "d" | "day" | "days" => 86_400,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            _ => return None,
+        };
+        total += n * unit;
+        any = true;
+    }
+    any.then_some(total)
+}
+
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// "3pm", "3:05 pm", "14:00", "dec 12, 9am", "dec 12th, 2026 3:05 pm", "saturday",
+/// "sat 9am": the next such local time after `now_ms`.
+fn clock_time(s: &str, now_ms: i64, offset: i64) -> Option<i64> {
+    let words: Vec<String> = s
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty() && *w != "at" && *w != "on")
+        .map(str::to_owned)
+        .collect();
+    let local_now = now_ms / 1000 + offset;
+    let today = local_now.div_euclid(86_400);
+    let (mut month, mut day, mut year, mut weekday) = (None, None, None, None);
+    let (mut hour, mut minute) = (None, 0i64);
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if let Some(m) = MONTHS.iter().position(|m| w.starts_with(m)) {
+            month = Some(m as i64 + 1);
+        } else if let Some(d) = WEEKDAYS.iter().position(|d| w.starts_with(d)) {
+            weekday = Some(d as i64);
+        } else if w == "tomorrow" {
+            day = Some(-1);
+        } else if let Some((h, m)) = parse_clock(w, words.get(i + 1).map(String::as_str)) {
+            if words
+                .get(i + 1)
+                .is_some_and(|n| matches!(n.as_str(), "am" | "pm" | "a.m." | "p.m."))
+            {
+                i += 1;
+            }
+            hour = Some(h);
+            minute = m;
+        } else {
+            let digits: String = w.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse::<i64>() {
+                if n > 31 && digits.len() == 4 {
+                    year = Some(n);
+                } else if (1..=31).contains(&n) && month.is_some() && day.is_none() {
+                    day = Some(n);
+                } else {
+                    break;
+                }
+            } else if hour.is_some() || month.is_some() || weekday.is_some() {
+                break;
+            } else {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    let secs = hour.unwrap_or(0) * 3600 + minute * 60;
+    let local = if let (Some(m), Some(d)) = (month, day.filter(|d| *d > 0)) {
+        let (cy, _, _) = civil_from_days(today);
+        let mut y = year.unwrap_or(cy);
+        let mut t = days_from_civil(y, m, d) * 86_400 + secs;
+        if year.is_none() && t <= local_now {
+            y += 1;
+            t = days_from_civil(y, m, d) * 86_400 + secs;
+        }
+        t
+    } else if day == Some(-1) {
+        (today + 1) * 86_400 + secs
+    } else if let Some(wd) = weekday {
+        // 1970-01-01 was a Thursday (3, counting Monday as 0).
+        let now_wd = (today + 3).rem_euclid(7);
+        let mut ahead = (wd - now_wd).rem_euclid(7);
+        let t = (today + ahead) * 86_400 + secs;
+        if t <= local_now {
+            ahead += 7;
+        }
+        (today + ahead) * 86_400 + secs
+    } else {
+        hour?;
+        let t = today * 86_400 + secs;
+        if t <= local_now { t + 86_400 } else { t }
+    };
+    Some((local - offset) * 1000)
+}
+
+/// "3pm", "3:05pm", "3:05" + "pm", "14:00", "9am".
+fn parse_clock(w: &str, next: Option<&str>) -> Option<(i64, i64)> {
+    let (body, suffix) = if let Some(b) = w.strip_suffix("am").or_else(|| w.strip_suffix("a.m.")) {
+        (b, Some(false))
+    } else if let Some(b) = w.strip_suffix("pm").or_else(|| w.strip_suffix("p.m.")) {
+        (b, Some(true))
+    } else {
+        let s = match next {
+            Some("am" | "a.m.") => Some(false),
+            Some("pm" | "p.m.") => Some(true),
+            _ => None,
+        };
+        (w, s)
+    };
+    let (h, m) = match body.split_once(':') {
+        Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+        None if suffix.is_some() => (body.parse::<i64>().ok()?, 0),
+        None => return None,
+    };
+    if !(0..60).contains(&m) {
+        return None;
+    }
+    let h = match suffix {
+        Some(pm) if (1..=12).contains(&h) => h % 12 + if pm { 12 } else { 0 },
+        Some(_) => return None,
+        None if (0..24).contains(&h) => h,
+        None => return None,
+    };
+    Some((h, m))
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if m <= 2 {
+            yoe + era * 400 + 1
+        } else {
+            yoe + era * 400
+        },
+        m,
+        d,
+    )
+}
+
+/// "2026-12-08T22:11:07.865Z" (UTC, as Codex and Claude Code write) → ms.
+pub fn parse_rfc3339_utc(s: &str) -> Option<i64> {
+    let s = s.trim().trim_end_matches('Z');
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>());
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let mut t = time.split(':');
+    let (h, mi) = (
+        t.next()?.parse::<i64>().ok()?,
+        t.next()?.parse::<i64>().ok()?,
+    );
+    let sec: f64 = t.next().unwrap_or("0").parse().ok()?;
+    Some(
+        (days_from_civil(y, m, day) * 86_400 + h * 3600 + mi * 60) * 1000
+            + (sec * 1000.0).round() as i64,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_reply_about_limits_is_not_a_limit_hit() {
+        use crate::event::{EventKind, TextMode};
+        let reply = |text: &str| EventKind::AssistantMessage {
+            message: crate::ids::MessageId::from("m1"),
+            text: text.to_owned(),
+            mode: TextMode::Final,
+        };
+        let talk = reply(
+            "I stopped there: Gemini's limit reached for this week, so agy can't continue. The tests pass and the branch is committed; resume after Saturday evening when the quota resets, and I'll pick it up.",
+        );
+        assert_eq!(limit_text(&talk), None);
+        let notice = reply("You've hit your limit · resets 3pm");
+        assert_eq!(
+            limit_text(&notice),
+            Some("You've hit your limit · resets 3pm")
+        );
+    }
+
+    use super::*;
+
+    /// 2026-12-09 10:00 local in UTC+1 (09:00 UTC), a Wednesday.
+    const OFF: i64 = 3600;
+    fn now() -> i64 {
+        (days_from_civil(2026, 12, 9) * 86_400 + 9 * 3600) * 1000
+    }
+    fn local(y: i64, m: i64, d: i64, h: i64, mi: i64) -> i64 {
+        (days_from_civil(y, m, d) * 86_400 + h * 3600 + mi * 60 - OFF) * 1000
+    }
+
+    #[test]
+    fn reads_reset_times_from_limit_messages() {
+        let hit = |t: &str| limit_hit(t, now(), OFF).map(|h| h.until_ms);
+        assert_eq!(
+            hit("You've hit your limit · resets 3pm (Europe/Stockholm)"),
+            Some(Some(local(2026, 12, 9, 15, 0)))
+        );
+        assert_eq!(
+            hit("5-hour limit reached ∙ resets 9am"),
+            Some(Some(local(2026, 12, 10, 9, 0))),
+            "9am has passed today: tomorrow"
+        );
+        assert_eq!(
+            hit("Weekly limit reached ∙ resets Dec 12, 9am"),
+            Some(Some(local(2026, 12, 12, 9, 0)))
+        );
+        assert_eq!(
+            hit(
+                "You've hit your usage limit. Upgrade to Pro (https://openai.com/chatgpt/pricing), or try again at 3:05 PM."
+            ),
+            Some(Some(local(2026, 12, 9, 15, 5)))
+        );
+        assert_eq!(
+            hit("You've hit your usage limit. Try again in 4 days 3 hours 5 minutes."),
+            Some(Some(now() + (4 * 86_400 + 3 * 3600 + 5 * 60) * 1000))
+        );
+        assert_eq!(
+            hit(
+                "You have exhausted your capacity on this model. Your quota will reset after 18h47m12s."
+            ),
+            Some(Some(now() + (18 * 3600 + 47 * 60 + 12) * 1000))
+        );
+        assert_eq!(
+            hit("Usage limit reached until Saturday"),
+            Some(Some(local(2026, 12, 12, 0, 0)))
+        );
+        assert_eq!(
+            hit("Claude AI usage limit reached|1796772044"),
+            Some(Some(1_796_772_044_000))
+        );
+        assert_eq!(hit("Usage limit reached"), Some(None));
+        assert_eq!(hit("HTTP 429: quota exceeded"), Some(None));
+        assert_eq!(hit("All tests pass."), None);
+        let essay = format!(
+            "When the usage limit reached message shows up, {}",
+            "x".repeat(700)
+        );
+        assert_eq!(hit(&essay), None, "a long reply about limits isn't one");
+    }
+
+    #[test]
+    fn parses_utc_timestamps() {
+        assert_eq!(parse_rfc3339_utc("1970-01-01T00:00:01.5Z"), Some(1500));
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-08T22:11:07.865Z"),
+            Some((days_from_civil(2026, 12, 8) * 86_400 + 22 * 3600 + 11 * 60 + 7) * 1000 + 865)
+        );
+    }
+
+    fn win(kind: &str, used: f64) -> BudgetWindow {
+        BudgetWindow {
+            kind: kind.into(),
+            used_fraction: used,
+            resets_at_ms: Some(now() + 3_600_000),
+            source: "karv".into(),
+            observed_at_ms: now() - 60_000,
+        }
+    }
+
+    #[test]
+    fn picks_the_agent_with_room() {
+        let mut codex = AgentBudget::new("codex");
+        codex.add(win("5h", 0.12));
+        codex.add(win("weekly", 0.94));
+        let mut claude = AgentBudget::new("claude");
+        claude.add(win("5h", 0.3));
+        let mut agy = AgentBudget::new("agy");
+        agy.saw_out(BudgetOut {
+            until_ms: Some(now() + 86_400_000),
+            seen_at_ms: now(),
+            message: "quota".into(),
+            source: "session".into(),
+        });
+        let b = Budget {
+            at_ms: now(),
+            agents: vec![claude, codex, agy],
+        };
+        let (a, why) = pick(&b, &["claude", "codex", "agy"], now()).unwrap();
+        assert_eq!(a, "claude");
+        assert_eq!(why, "claude: 70% left (codex 6% left, agy out)");
+        // Unknown beats nearly spent; nothing beats out.
+        let (a, _) = pick(&b, &["codex", "gemini-unknown"], now()).unwrap();
+        assert_eq!(a, "gemini-unknown");
+        assert!(pick(&b, &["agy"], now()).is_none());
+        assert_eq!(
+            pick(&b, &["codex"], now()).unwrap().1,
+            "codex: 6% left, the only one installed and verified"
+        );
+    }
+
+    #[test]
+    fn keeps_the_freshest_figure_per_window_and_forgets_reset_ones() {
+        let mut a = AgentBudget::new("codex");
+        a.add(win("weekly", 0.5));
+        let mut newer = win("weekly", 0.9);
+        newer.observed_at_ms = now();
+        a.add(newer);
+        let mut older = win("weekly", 0.1);
+        older.observed_at_ms = 0;
+        a.add(older);
+        assert_eq!(a.windows.len(), 1);
+        assert_eq!(a.room(now()).map(|r| (r * 10.0).round()), Some(1.0));
+        assert_eq!(a.room(now() + 7_200_000), Some(1.0), "reset since");
+        assert!(AgentBudget::new("agy").room(now()).is_none());
+        assert!(
+            AgentBudget::new("agy")
+                .line(now(), |_| String::new())
+                .starts_with("unknown")
+        );
+        assert_eq!(window_kind(Some(18_000.0), "x"), "5h");
+        assert_eq!(window_kind(None, "Weekly Cap"), "weekly");
+    }
+}

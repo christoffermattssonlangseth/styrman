@@ -300,6 +300,13 @@ pub enum ClientMsg {
     ReopenSession {
         session: SessionId,
     },
+    /// Continue the session's work with another agent in its folder ("Continue
+    /// with Codex" on the out-of-budget banner); no `to`: the one with most room.
+    Handoff {
+        session: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<AgentKind>,
+    },
     /// Start `agent` in `cwd` in a new cmux tab on the Mac, shared with the phone.
     StartSession {
         agent: AgentKind,
@@ -509,6 +516,9 @@ pub enum ServerMsg {
     },
     Usage {
         providers: Vec<UsageProvider>,
+        /// Every source per agent (Karv, Codex's logs, limit messages); newer daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<crate::budget::Budget>,
     },
     Folders {
         listing: FolderListing,

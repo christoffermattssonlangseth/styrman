@@ -55,6 +55,8 @@ pub mod audit;
 mod briefs;
 #[path = "digest.rs"]
 pub(crate) mod digest;
+#[path = "handoff.rs"]
+pub(crate) mod handoff;
 #[path = "ideas.rs"]
 mod ideas;
 #[path = "morning.rs"]
@@ -112,6 +114,8 @@ pub struct Daemon {
     /// Read-aloud audio for the phone (Kokoro on this Mac).
     pub speech: crate::speech::Speech,
     pub(crate) agent_watch: agent_watch::AgentWatch,
+    /// Sessions out of budget (budget.json) and their pushes.
+    pub(crate) budget: Mutex<crate::budget::BudgetMem>,
 }
 
 struct Inner {
@@ -266,6 +270,7 @@ impl Daemon {
             follower: Default::default(),
             speech: Default::default(),
             agent_watch: Default::default(),
+            budget: Default::default(),
         });
         for (session, launch) in relink {
             daemon.terminals.link(&session, &launch);
@@ -770,6 +775,7 @@ impl Daemon {
         let mut title: Option<String> = None;
         let mut checkpoint_turn: Option<(u64, String)> = None;
         let mut discarded = Vec::new();
+        let mut budget_events = Vec::new();
         let reopening = inner.reopening.contains(&rec.id);
         for kind in events {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
@@ -832,6 +838,7 @@ impl Daemon {
                     discarded.push(prompt);
                 }
                 if shared {
+                    budget_events.push((ev.kind.clone(), ev.at_ms));
                     published.push(ev);
                 }
             }
@@ -846,6 +853,10 @@ impl Daemon {
                 .map(|cwd| (rec.id.clone(), cwd, seq, now, label))
         });
         drop(g);
+        // Before the events reach the bus: the notifier then sees the mark.
+        for (kind, at) in budget_events {
+            self.budget_event(&rec.id, rec.native.agent, &kind, at);
+        }
         if let Some((session_id, cwd, seq, at_ms, label)) = checkpoint_job
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -940,10 +951,12 @@ impl Daemon {
             effort: None,
             outdated: false,
             behind: false,
+            out_of_budget: None,
         }
     }
 
     fn with_capabilities(&self, mut s: SessionSummary) -> SessionSummary {
+        s.out_of_budget = self.session_out(&s.id);
         s.in_terminal_wrapper = self.terminals.is_live(&s.id);
         s.mode = s
             .in_terminal_wrapper
@@ -3358,6 +3371,20 @@ impl Daemon {
             Request::AgentChecked { agent, check } => {
                 self.record_check(agent, &check).map(|()| Response::Ok)
             }
+            Request::Handoff { session, to } => {
+                self.handoff(&session, to, "cli".into())
+                    .map(|(session, agent, why)| Response::HandedOff {
+                        session,
+                        agent,
+                        why,
+                    })
+            }
+            Request::PickAgent => self
+                .pick_agent(None)
+                .map(|(agent, why)| Response::Picked { agent, why }),
+            Request::Budget => Ok(Response::Budget {
+                budget: self.budget(),
+            }),
             Request::Agents => Ok(Response::Agents {
                 agents: self.agent_versions(),
                 updates: self.agent_updates(),

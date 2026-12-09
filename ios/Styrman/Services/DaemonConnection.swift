@@ -109,6 +109,8 @@ final class DaemonConnection {
     /// Digest requested before the connection finished reconnecting (sent on `.hello`).
     @ObservationIgnored private var pendingDigestSinceMs: Int64?
     private(set) var usage: [UsageProvider]?
+    /// Every source per agent (newer Macs); nil from older ones.
+    private(set) var budget: Budget?
     /// Card decks on this Mac (open ones first).
     var decks: [DeckSummary] = []
     var openDecks: [DeckSummary] { decks.filter { $0.state == .open } }
@@ -635,8 +637,9 @@ final class DaemonConnection {
         case .promptDelivered(let sid, let text, let id):
             timelines[sid]?.markDelivered(text, id: id)
             saveOutbox()
-        case .usage(let providers):
+        case .usage(let providers, let budget):
             usage = providers
+            self.budget = budget
         case .folders(let listing):
             folders = listing
         case .changes(let sid, let branch, let diff, let truncated, let ahead):
@@ -1117,6 +1120,12 @@ final class DaemonConnection {
     func reopenSession(_ session: String) {
         guard state == .connected else { lastError = "Not connected to your Mac."; return }
         send(.reopenSession(session: session))
+    }
+
+    /// Continue `session`'s work with `to` in its folder; the new session opens.
+    func handoff(_ session: String, to: AgentKind?) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.handoff(session: session, to: to))
     }
 
     // MARK: Terminals of your own

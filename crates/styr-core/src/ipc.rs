@@ -173,6 +173,17 @@ pub enum Request {
     },
     /// Versions, checks and recent updates of every agent (`styr agents`).
     Agents,
+    /// Each agent's budget: usage windows and limit messages (`styr usage`).
+    Budget,
+    /// Continue a session's work with another agent in its folder (`styr handoff`);
+    /// `to: None` picks the agent with the most room.
+    Handoff {
+        session: SessionId,
+        #[serde(default)]
+        to: Option<AgentKind>,
+    },
+    /// The installed, verified agent with the most room (`styr new auto`).
+    PickAgent,
     /// Turn the automatic check of new agent versions on, off or loud.
     SetAgentWatch {
         mode: AgentWatchMode,
@@ -519,6 +530,18 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         time: Option<String>,
     },
+    Budget {
+        budget: crate::budget::Budget,
+    },
+    HandedOff {
+        session: SessionId,
+        agent: AgentKind,
+        why: String,
+    },
+    Picked {
+        agent: AgentKind,
+        why: String,
+    },
     Agents {
         agents: Vec<AgentVersionInfo>,
         updates: Vec<AgentUpdate>,
@@ -742,6 +765,9 @@ pub struct SessionSummary {
     /// Its running terminal wrapper predates the current wrapper level.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub behind: bool,
+    /// The agent said it hit its usage limit: until when, and what it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_budget: Option<crate::budget::BudgetOut>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

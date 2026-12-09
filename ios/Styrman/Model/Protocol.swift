@@ -95,6 +95,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var worker: Bool = false
     /// When the agent last answered or asked something (newer daemons).
     var spokeMs: Int64? = nil
+    /// The agent said it hit its usage limit (newer daemons).
+    var outOfBudget: BudgetOut? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -105,6 +107,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case askedBy = "asked_by"
         case name, worker
         case spokeMs = "spoke_ms"
+        case outOfBudget = "out_of_budget"
     }
 
     init(from decoder: Decoder) throws {
@@ -133,6 +136,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         worker = (try? c.decodeIfPresent(Bool.self, forKey: .worker)) ?? false
         spokeMs = (try? c.decodeIfPresent(Int64.self, forKey: .spokeMs)) ?? nil
+        outOfBudget = (try? c.decodeIfPresent(BudgetOut.self, forKey: .outOfBudget)) ?? nil
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).
@@ -408,7 +412,7 @@ struct Lossy<T: Decodable>: Decodable {
 enum ServerMsg: Decodable, Sendable {
     case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false)
     case sessions([SessionSummary])
-    case usage([UsageProvider])
+    case usage([UsageProvider], Budget?)
     case sessionUpdated(SessionSummary)
     case sessionRemoved(id: String)
     case events(session: String, events: [Event])
@@ -465,7 +469,7 @@ enum ServerMsg: Decodable, Sendable {
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
-        case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
+        case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs, brief
         case sinceMs = "since_ms", items
@@ -489,7 +493,7 @@ enum ServerMsg: Decodable, Sendable {
                               cert: try? c.decodeIfPresent(String.self, forKey: .lanCert)),
                 resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false,
                 shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false)
-        case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers))
+        case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
         case "session_updated": self = .sessionUpdated(try c.decode(SessionSummary.self, forKey: .session))
         case "session_removed": self = .sessionRemoved(id: try c.decode(String.self, forKey: .id))
@@ -617,6 +621,8 @@ enum ClientMsg: Encodable, Sendable {
     case setWorker(session: String, on: Bool)
     /// End the session's old wrapper and resume its conversation in a new one.
     case reopenSession(session: String)
+    /// Continue the session's work with another agent (nil: the one with most room).
+    case handoff(session: String, to: AgentKind?)
     /// Typed in the live terminal: raw bytes (base64) for the agent's terminal.
     case terminalInput(session: String, data: String)
     /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
@@ -637,7 +643,7 @@ enum ClientMsg: Encodable, Sendable {
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
-        case data, cols, rows, compare, goal, seq, shell
+        case data, cols, rows, compare, goal, seq, shell, to
     }
 
     func encode(to encoder: Encoder) throws {
@@ -676,6 +682,9 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("watch_screen", forKey: .type); try c.encode(s, forKey: .session)
         case .reopenSession(let s):
             try c.encode("reopen_session", forKey: .type); try c.encode(s, forKey: .session)
+        case .handoff(let s, let to):
+            try c.encode("handoff", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encodeIfPresent(to?.rawValue, forKey: .to)
         case .terminalInput(let s, let data):
             try c.encode("terminal_input", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(data, forKey: .data)

@@ -356,6 +356,10 @@ struct SessionDetailView: View {
             }
             .animation(.easeOut(duration: 0.2), value: timeline.loaded)
             .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                if let summary, let out = summary.outOfBudget {
+                    OutOfBudgetBanner(summary: summary, out: out)
+                }
                 if let summary,
                    let crew = CrewGraph.build(
                     for: summary.id,
@@ -364,6 +368,7 @@ struct SessionDetailView: View {
                    ),
                    crew.shouldShowStrip {
                     CrewStripView(graph: crew)
+                }
                 }
             }
             .background(SessionBackground(agent: agent))

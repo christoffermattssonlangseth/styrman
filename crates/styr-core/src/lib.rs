@@ -4,6 +4,7 @@
 pub mod adapter;
 pub mod agy_menu;
 pub mod audit;
+pub mod budget;
 pub mod codex_menu;
 pub mod command;
 pub mod deck;

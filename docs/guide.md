@@ -395,6 +395,24 @@ Viewers can read claims but cannot claim, unclaim, add notes, or hand off. Admin
 
 Open **Usage** from the mobile session list to see the available quota windows, reset times, and activity estimates. Run a KarvMac build with local quota export on the same Mac as `styrd`, then sync Karv once. Styrman reads the export and sends the quota figures over its paired connection. Provider credentials stay with Karv.
 
+## Route work by budget
+
+Claude Code, Codex and agy each have their own limits. Styrman keeps one view of all three and hands work to whoever has room.
+
+```sh
+styr usage                       # per agent: each window's % used, reset time, source and age
+styr usage --json
+styr handoff <session>           # continue a session's work with the agent with most room
+styr handoff <session> --to codex
+styr new auto -C ~/work/x "fix the flaky test"   # start whoever has room; says which and why
+```
+
+- **Where the figures come from.** Karv's export when it's there; the rate-limit snapshots Codex writes into its session logs (`~/.codex/sessions`, 5-hour and weekly); and the "usage limit reached … resets at" messages the agents show, seen in a session's events or in Claude Code's transcripts. Each figure says its source and age; an agent with none says *unknown*. Styrman reads no credentials or auth files. The app's **Usage** screen shows the same view.
+- **Running out.** When a shared session's agent says it hit its limit, the session is marked *out of budget until* the time it gave (5 hours when it didn't say), and you get one push (it counts as an error in the app's notification settings). The session shows a banner with **Continue with …** for each other agent that's installed and verified, most room first. The mark goes once the agent replies again.
+- **Handoff.** The new session starts in the same folder (the same worktree, if the original ran in one) with a prompt built from the original's goal (its brief, else its first prompt), its latest request, its last three replies, the git changes and commits since it started, and what's left. The original stays for reference.
+- **Picking.** `auto` takes the agent with the most room in its tightest window among those installed and verified (`styr agents`). An agent with no figures counts as half full: it beats one at 94% but not one at 20%. An agent that's out is never picked.
+- **Not yet.** agy's own quota figures come only through Karv; the screen-only Claude message "Usage limit reached · Continuing automatically at …" in a terminal isn't read.
+
 ## How it works
 
 ```
