@@ -118,6 +118,8 @@ struct SailingBoat: View {
 /// Reduce Motion it stays put.
 struct SailingStrip: View {
     let working: Bool
+    /// The chat's session: the game's runs go to its workspace's board.
+    var session: String? = nil
     var height: CGFloat = 26
     /// One crossing, in seconds of work.
     var crossing: Double = 45
@@ -182,7 +184,7 @@ struct SailingStrip: View {
         // Tap the boat: a game of sailing it yourself.
         .contentShape(Rectangle())
         .onTapGesture { playing = true }
-        .sheet(isPresented: $playing) { BoatGame().macSheet(width: 460, height: 760) }
+        .sheet(isPresented: $playing) { BoatGame(session: session).macSheet(width: 460, height: 760) }
         .accessibilityElement()
         .accessibilityLabel("Boat")
         .accessibilityHint("Opens a sailing game")

@@ -150,6 +150,11 @@ final class DaemonConnection {
     private(set) var notesLoaded = false
     /// False for a Mac whose Styrman predates notes: Rules shows its old rules.
     private(set) var notesSupported = true
+    /// The sailing game's boards, by session (each is its workspace's board).
+    private(set) var sailBoards: [String: SailBoard] = [:]
+    /// False for a Mac whose Styrman predates the sailing board: the game keeps
+    /// only the phone's own best.
+    private(set) var sailBoardSupported = true
     /// Your always-allow rules on this machine (approvals that learn).
     private(set) var allowRules: [AllowRule] = []
     private(set) var allowRulesLoaded = false
@@ -329,6 +334,7 @@ final class DaemonConnection {
         rulesLoaded = false
         notes = []
         notesLoaded = false
+        sailBoards = [:]
         allowRules = []
         allowRulesLoaded = false
         allowSuggestions = []
@@ -361,6 +367,7 @@ final class DaemonConnection {
         rulesLoaded = false
         notes = []
         notesLoaded = false
+        sailBoards = [:]
         allowRules = []
         allowRulesLoaded = false
         allowSuggestions = []
@@ -560,6 +567,7 @@ final class DaemonConnection {
             // Notes (and agents' proposals, for the Inbox).
             notesSupported = true
             send(.getNotes)
+            sailBoardSupported = true
             briefsSupported = true
             send(.getBriefs)
             digestSupported = true
@@ -683,6 +691,8 @@ final class DaemonConnection {
             notes = list
             notesLoaded = true
             notesSupported = true
+        case .sailBoard(let board):
+            sailBoards[board.session] = board
         case .allowRules(let list, let enabled):
             allowRules = list
             allowRulesLoaded = true
@@ -763,6 +773,11 @@ final class DaemonConnection {
                 notesSupported = false
                 notesLoaded = true
                 getRules()
+                break
+            }
+            // A Mac whose Styrman predates the sailing board: the local best only, no alert.
+            if message.contains("unknown variant `get_sail_board`") || message.contains("unknown variant `post_sail_run`") {
+                sailBoardSupported = false
                 break
             }
             // A Mac whose Styrman predates ideas: keep them on the phone, no alert.
@@ -858,6 +873,30 @@ final class DaemonConnection {
                                        "accept_note", "dismiss_note", "propose_note"]
     private static let allowRuleMessages = ["get_allow_rules", "add_allow_rule", "delete_allow_rule",
                                             "snooze_allow_suggestion", "set_learn_approvals"]
+
+    // MARK: Sailing board
+
+    /// Ask for the board of `session`'s workspace (answered with `sailBoard`).
+    func getSailBoard(session: String) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard state == .connected, sailBoardSupported else { return }
+        send(.getSailBoard(session: session))
+    }
+
+    /// The board for `session`, once the Mac has said there is one.
+    func sailBoard(for session: String) -> SailBoard? {
+        sailBoards[session].flatMap { $0.exists ? $0 : nil }
+    }
+
+    /// A finished run: kept on the session's workspace board, and only when there
+    /// is one (no team mode or no workspace: it stays on the phone).
+    func postSailRun(session: String, miles: Double, coins: Int) {
+        guard state == .connected, sailBoardSupported, sailBoard(for: session) != nil,
+              miles.isFinite, miles >= 0 else { return }
+        send(.postSailRun(session: session, miles: miles, coins: coins))
+    }
 
     // MARK: Always-allow rules
 

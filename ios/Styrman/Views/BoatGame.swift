@@ -8,11 +8,22 @@ import UIKit
 /// The water speeds up as you go; touching anything runs you aground. You steer
 /// with the helm: turn the wheel (drag round it; on the Mac also ← →) and the boat
 /// turns, harder the further the wheel is over. Let go and the wheel eases back.
+///
+/// In team mode a chat in a workspace has a board: each person's best run there.
+/// Runs go to it (via the chat's session) and the cards show it; with no board the
+/// game keeps only this phone's best.
 struct BoatGame: View {
+    /// The chat the game was opened from: its workspace has the board.
+    var session: String? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(DaemonConnection.self) private var connection
     @AppStorage("boatGameBest") private var best: Double = 0
     @State private var game = BoatGameModel()
+    /// A run was sent and the board with its place hasn't come back yet.
+    @State private var awaitingPlace = false
     @FocusState private var focused: Bool
+
+    private var board: SailBoard? { session.flatMap { connection.sailBoard(for: $0) } }
 
     var body: some View {
         NavigationStack {
@@ -42,13 +53,22 @@ struct BoatGame: View {
             .onKeyPress(.rightArrow) { game.nudge(1); return .handled }
             .onKeyPress(.space) { startIfIdle(); return .handled }
             .onKeyPress(.return) { startIfIdle(); return .handled }
-            .onAppear { focused = true; game.loop.attach(game) }
+            .onAppear {
+                focused = true; game.loop.attach(game)
+                if let session { connection.getSailBoard(session: session) }
+            }
             .onDisappear { game.loop.stop() }
             // Turning the wheel downwards must not pull the sheet away.
             .interactiveDismissDisabled(game.phase == .sailing)
             .onChange(of: game.phase) { _, phase in
-                if phase == .aground { best = max(best, game.miles) }
+                guard phase == .aground else { return }
+                best = max(best, game.miles)
+                if let session, board != nil {
+                    awaitingPlace = true
+                    connection.postSailRun(session: session, miles: game.miles, coins: game.coins)
+                }
             }
+            .onChange(of: board) { awaitingPlace = false }
             .navigationTitle("Sail")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -77,6 +97,7 @@ struct BoatGame: View {
                 Text("Set sail").font(.title2.weight(.bold))
                 Text(steerHint).font(.callout).foregroundStyle(Theme.textSecondary).multilineTextAlignment(.center)
                 if best > 0 { Text("Best: \(BoatGameModel.format(best))").font(.footnote).foregroundStyle(Theme.textSecondary) }
+                if let board, !board.entries.isEmpty { leaderboard(board) }
                 Button("Cast off") { game.start() }.buttonStyle(.borderedProminent).tint(Theme.solid).padding(.top, 4)
             }
             .padding(24)
@@ -90,6 +111,9 @@ struct BoatGame: View {
                     .font(.title3.monospacedDigit())
                 Text(game.miles >= best ? "A new best!" : "Best: \(BoatGameModel.format(best))")
                     .font(.footnote).foregroundStyle(game.miles >= best ? Theme.attention : Theme.textSecondary)
+                if !awaitingPlace, let line = board?.placeLine {
+                    Text(line).font(.footnote.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+                }
                 Button("Sail again") { game.start() }.buttonStyle(.borderedProminent).tint(Theme.solid).padding(.top, 4)
             }
             .padding(24)
@@ -99,6 +123,30 @@ struct BoatGame: View {
         case .sailing:
             EmptyView()
         }
+    }
+
+    /// The workspace's top five, quietly: rank, name, miles; you in bold.
+    private func leaderboard(_ board: SailBoard) -> some View {
+        VStack(spacing: 4) {
+            if let workspace = board.workspace {
+                Text(workspace).font(.caption.weight(.semibold)).foregroundStyle(Theme.textSecondary)
+            }
+            ForEach(board.top()) { entry in
+                HStack(spacing: 8) {
+                    Text("\(entry.rank)").frame(width: 18, alignment: .trailing).foregroundStyle(Theme.textSecondary)
+                    Text(entry.me ? "\(entry.name) (you)" : entry.name).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(BoatGameModel.format(entry.miles))
+                }
+                .font(.footnote.monospacedDigit().weight(entry.me ? .semibold : .regular))
+                .foregroundStyle(entry.me ? Theme.textPrimary : Theme.textSecondary)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .frame(maxWidth: 220)
+        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline))
     }
 
     private var steerHint: String {

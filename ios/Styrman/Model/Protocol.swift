@@ -526,6 +526,8 @@ enum ServerMsg: Decodable, Sendable {
     case rules([Rule])
     /// Every shared note and pending proposal on this machine (sent whenever they change).
     case notes([Note])
+    /// The sailing game's board for a session's workspace (answers the asking phone only).
+    case sailBoard(SailBoard)
     /// Your always-allow rules on this machine, and whether they're on.
     case allowRules([AllowRule], enabled: Bool)
     /// After you allowed `request`: the offer to always allow its kind.
@@ -555,6 +557,7 @@ enum ServerMsg: Decodable, Sendable {
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs, brief, notes
+        case workspace, entries, place
         case enabled, request, suggestion
         case sinceMs = "since_ms", items
         case data, full, rows
@@ -629,6 +632,12 @@ enum ServerMsg: Decodable, Sendable {
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
         case "notes": self = .notes(try c.decode(Lossy<Note>.self, forKey: .notes).values)
+        case "sail_board":
+            self = .sailBoard(SailBoard(
+                session: try c.decode(String.self, forKey: .session),
+                workspace: try c.decodeIfPresent(String.self, forKey: .workspace),
+                entries: (try? c.decodeIfPresent(Lossy<SailEntry>.self, forKey: .entries))?.values ?? [],
+                place: try? c.decodeIfPresent(Int.self, forKey: .place)))
         case "allow_rules": self = .allowRules(try c.decode(Lossy<AllowRule>.self, forKey: .rules).values,
                                                enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true)
         case "allow_suggestion":
@@ -702,6 +711,10 @@ enum ClientMsg: Encodable, Sendable {
     case dismissNote(id: Int64)
     /// Team members suggest a note; an owner or approver decides.
     case proposeNote(scope: String, text: String)
+    /// The sailing game's board for `session`'s workspace.
+    case getSailBoard(session: String)
+    /// A finished sailing run, kept on `session`'s workspace board.
+    case postSailRun(session: String, miles: Double, coins: Int)
     case getAllowRules
     /// Make a suggestion an always-allow rule.
     case addAllowRule(repo: String, kind: String, key: String)
@@ -754,6 +767,7 @@ enum ClientMsg: Encodable, Sendable {
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
         case repo, key, pinned
+        case miles, coins
     }
 
     func encode(to encoder: Encoder) throws {
@@ -899,6 +913,13 @@ enum ClientMsg: Encodable, Sendable {
         case .proposeNote(let scope, let text):
             try c.encode("propose_note", forKey: .type)
             try c.encode(scope, forKey: .scope); try c.encode(text, forKey: .text)
+        case .getSailBoard(let session):
+            try c.encode("get_sail_board", forKey: .type)
+            try c.encode(session, forKey: .session)
+        case .postSailRun(let session, let miles, let coins):
+            try c.encode("post_sail_run", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(miles, forKey: .miles); try c.encode(coins, forKey: .coins)
         case .getAllowRules:
             try c.encode("get_allow_rules", forKey: .type)
         case .addAllowRule(let repo, let kind, let key):
