@@ -184,7 +184,7 @@ struct SailingStrip: View {
         // Tap the boat: a game of sailing it yourself.
         .contentShape(Rectangle())
         .onTapGesture { playing = true }
-        .sheet(isPresented: $playing) { BoatGame(session: session).macSheet(width: 460, height: 760) }
+        .sheet(isPresented: $playing) { BoatGame(session: session).macSheet(width: 460, height: 760).presentationBackground(Theme.canvas) }
         .accessibilityElement()
         .accessibilityLabel("Boat")
         .accessibilityHint("Opens a sailing game")

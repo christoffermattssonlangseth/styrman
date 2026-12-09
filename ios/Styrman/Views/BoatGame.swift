@@ -43,7 +43,9 @@ struct BoatGame: View {
                 .frame(maxWidth: .infinity)
                 .overlay(alignment: .top) { Divider() }
             }
-            .background(Theme.canvas)
+            // Paper all the way down: behind the home indicator too (the sheet's own
+            // black showed under the wheel).
+            .background(Theme.canvas.ignoresSafeArea())
             .focusable()
             .focused($focused)
             .focusEffectDisabled()
@@ -66,6 +68,7 @@ struct BoatGame: View {
                 }
             }
             .navigationTitle("Sail")
+            .toolbarBackground(Theme.canvas, for: .navigationBar)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
