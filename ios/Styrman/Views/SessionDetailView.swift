@@ -1081,7 +1081,12 @@ struct TimelineRow: View {
                 Spacer(minLength: 48)
                 VStack(alignment: .trailing, spacing: 4) {
                     if let files = parts?.files, !files.isEmpty { AttachedFilesRow(files: files) }
-                    if !text.isEmpty {
+                    if ReviewMessage.isReview(text) {
+                        // A review from the Changes sheet: Markdown, with its quoted lines.
+                        ReplyText(raw: text, selectable: true)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                    } else if !text.isEmpty {
                     Text(text).textSelection(.enabled)
                         .foregroundStyle(Theme.textPrimary)
                         .padding(.horizontal, 14).padding(.vertical, 9)
@@ -2498,7 +2503,14 @@ struct PendingPromptRow: View {
             VStack(alignment: .trailing, spacing: 4) {
                 if let files = AttachedFiles.split(prompt.text)?.files, !files.isEmpty { AttachedFilesRow(files: files) }
                 let shown = AttachedFiles.split(prompt.text)?.text ?? prompt.text
-                if !shown.isEmpty {
+                if ReviewMessage.isReview(shown) {
+                    ReplyText(raw: shown)
+                        .opacity(0.75)
+                        .padding(.horizontal, 16).padding(.vertical, 11)
+                        .background(Theme.bubble.opacity(0.6), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                } else if !shown.isEmpty {
                     Text(shown)
                         .textSelection(.enabled)
                         .foregroundStyle(Theme.textPrimary.opacity(0.75))

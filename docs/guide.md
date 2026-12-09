@@ -242,6 +242,17 @@ styr allow off        # every request asks you again (on: back)
 
 Always-allow rules are for personal mode. In [team mode](#team-mode), workspace rules decide instead.
 
+### Review a change
+
+A session's **Changes** (from its menu) lists the folder's uncommitted changes, file by file. Open a file and review it as you would a pull request:
+
+- **Tap a line** (click on the Mac) to comment on it. To comment on several lines, long-press the first (right-click on the Mac), choose *Comment on several lines…*, then tap the last.
+- Your comments show as bubbles under their lines and in **Your review** on the Changes list. Tap one to change it; swipe it, long-press it or use *Delete comment* in the editor to remove it.
+- The review is kept on this device for that session until you send it, also if you close Changes or quit the app. A comment whose line has since gone from the diff says *No longer in the diff*; it is still sent.
+- **N comments · Send review** shows the message as the agent will get it. Choose **Request changes** (address each comment, then say what changed) or **Just questions** (answer, don't change code yet), and add an overall note if you like. **Send** sends it as one ordinary message, so it waits on the phone while your Mac is offline, like anything you type.
+- Each comment names the file and line: the new file's line number, or *removed line N* (the old file's number) for a deleted line, with the quoted lines in a `diff` block. In the conversation the review shows formatted, as your message.
+- If the session has ended or doesn't take messages from Styrman, Send review says so and keeps your comments.
+
 ## Continue on another Mac
 
 Open a shared session's menu and choose **Continue on another Mac…**. Pick a connected Mac and an agent, then review the goal, findings, next step, changed files, and unpushed commits. You can edit the handoff notes before sending. The target checks known repository folders for a matching Git remote. Enter a repository path on the target Mac if it cannot find one automatically.
