@@ -104,6 +104,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                                    hiddenPreviewsBodyPlaceholder: "Cards to review", options: []),
             UNNotificationCategory(identifier: "HANDOFF", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Handed you an item", options: []),
+            UNNotificationCategory(identifier: "BRIEF", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Morning brief", options: []),
         ])
         return true
     }
@@ -217,6 +219,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                 n.userInfo = ["request": requestId, "machine": machine ?? ""]
                 n.categoryIdentifier = "ADMIN"
                 try? await center.add(UNNotificationRequest(identifier: "admin-failed-\(requestId)", content: n, trigger: nil))
+            }
+            return
+        }
+        if content.categoryIdentifier == "BRIEF" {
+            await MainActor.run {
+                self.machines?.requestedMorningBrief = true
             }
             return
         }

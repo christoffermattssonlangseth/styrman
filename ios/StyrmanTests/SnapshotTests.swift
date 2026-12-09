@@ -636,6 +636,19 @@ struct SnapshotTests {
         }
     }
 
+    @Test func renderMorningBrief() async throws {
+        guard enabled else { return }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let machines = Machines.fixture()
+        let brief = DemoConnection(now: Date(timeIntervalSince1970: 1_800_000_000)).demoBrief
+        try await capture("morning-brief", size: Self.phoneSize) {
+            NavigationStack {
+                MorningBriefView(fixture: [(brief: brief, connection: machines.current)])
+            }
+            .environment(machines)
+        }
+    }
+
     @Test func renderNightRuns() async throws {
         guard enabled else { return }
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)

@@ -7,6 +7,7 @@ struct MacMainView: View {
     @Environment(MacAppState.self) private var appState
     @State private var expandedLeads: Set<String> = []
     @State private var showDone = false
+    @State private var showMorningBrief = false
     @State private var renameText = ""
 
     private var activeSessionId: String? { appState.selection?.sessionId }
@@ -82,6 +83,20 @@ struct MacMainView: View {
             guard openInbox else { return }
             appState.selection = .inbox
             machines.requestedInbox = false
+        }
+        .onChange(of: machines.requestedMorningBrief, initial: true) { _, open in
+            guard open else { return }
+            machines.requestedMorningBrief = false
+            showMorningBrief = true
+        }
+        .sheet(isPresented: $showMorningBrief) {
+            NavigationStack {
+                MorningBriefView(open: { id, _ in
+                    showMorningBrief = false
+                    appState.selection = .session(id)
+                })
+            }
+            .frame(minWidth: 460, idealWidth: 560, minHeight: 420, idealHeight: 620)
         }
         .onChange(of: machines.macCommand?.id) { _, _ in
             guard let cmd = machines.macCommand?.command else { return }
@@ -306,6 +321,14 @@ struct MacMainView: View {
 
     @ToolbarContentBuilder
     private var mainToolbar: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button {
+                showMorningBrief = true
+            } label: {
+                Label("Morning brief", systemImage: "sun.horizon")
+            }
+            .help("Morning brief: what your agents did, what waits for you, what broke")
+        }
         ToolbarItem(placement: .primaryAction) {
             Button {
                 appState.showNewSession = true

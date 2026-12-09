@@ -1,0 +1,159 @@
+// The morning brief: what the agents did since you last looked, what waits for
+// you, what broke (styr-core's `morning::MorningBrief`, snake_case JSON).
+// Not the crew's goal brief (`Brief`).
+
+import Foundation
+
+struct MorningBrief: Codable, Equatable, Sendable {
+    let sinceMs: Int64
+    let untilMs: Int64
+    let worked: [Work]
+    let waiting: [Waiting]
+    let broke: [Broke]
+
+    struct Work: Codable, Equatable, Sendable, Identifiable {
+        let session: String
+        let agent: String
+        let folder: String?
+        let title: String?
+        let turns: Int
+        let outcome: String?
+        let files: [String]
+        let running: Bool
+        let lastMs: Int64
+
+        var id: String { session }
+
+        enum CodingKeys: String, CodingKey {
+            case session, agent, folder, title, turns, outcome, files, running
+            case lastMs = "last_ms"
+        }
+
+        init(session: String, agent: String, folder: String?, title: String?, turns: Int,
+             outcome: String?, files: [String], running: Bool, lastMs: Int64) {
+            self.session = session
+            self.agent = agent
+            self.folder = folder
+            self.title = title
+            self.turns = turns
+            self.outcome = outcome
+            self.files = files
+            self.running = running
+            self.lastMs = lastMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            session = try c.decode(String.self, forKey: .session)
+            agent = try c.decode(String.self, forKey: .agent)
+            folder = try c.decodeIfPresent(String.self, forKey: .folder)
+            title = try c.decodeIfPresent(String.self, forKey: .title)
+            turns = try c.decodeIfPresent(Int.self, forKey: .turns) ?? 0
+            outcome = try c.decodeIfPresent(String.self, forKey: .outcome)
+            files = try c.decodeIfPresent([String].self, forKey: .files) ?? []
+            running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+            lastMs = try c.decodeIfPresent(Int64.self, forKey: .lastMs) ?? 0
+        }
+
+        /// "3 turns · 2 files · running"
+        var summary: String {
+            var parts = [turns == 1 ? "1 turn" : "\(turns) turns"]
+            if !files.isEmpty { parts.append(files.count == 1 ? "1 file" : "\(files.count) files") }
+            parts.append(running ? "running" : "ended")
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    struct Waiting: Codable, Equatable, Sendable, Identifiable {
+        let kind: String
+        let session: String?
+        let deck: String?
+        let title: String
+        let detail: String?
+        let sinceMs: Int64
+
+        var id: String { "\(kind)-\(session ?? deck ?? title)-\(sinceMs)" }
+
+        enum CodingKeys: String, CodingKey {
+            case kind, session, deck, title, detail
+            case sinceMs = "since_ms"
+        }
+
+        var symbol: String {
+            switch kind {
+            case "question": "questionmark.bubble"
+            case "deck": "rectangle.stack"
+            default: "hand.raised"
+            }
+        }
+    }
+
+    struct Broke: Codable, Equatable, Sendable, Identifiable {
+        let kind: String
+        let session: String?
+        let title: String
+        let detail: String?
+        let atMs: Int64
+
+        var id: String { "\(kind)-\(session ?? "")-\(title)-\(atMs)-\(detail ?? "")" }
+
+        enum CodingKeys: String, CodingKey {
+            case kind, session, title, detail
+            case atMs = "at_ms"
+        }
+
+        var symbol: String {
+            switch kind {
+            case "session_died": "bolt.slash"
+            case "agent_check": "arrow.triangle.2.circlepath"
+            case "warning": "exclamationmark.triangle"
+            default: "xmark.octagon"
+            }
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case worked, waiting, broke
+        case sinceMs = "since_ms"
+        case untilMs = "until_ms"
+    }
+
+    init(sinceMs: Int64, untilMs: Int64, worked: [Work], waiting: [Waiting], broke: [Broke]) {
+        self.sinceMs = sinceMs
+        self.untilMs = untilMs
+        self.worked = worked
+        self.waiting = waiting
+        self.broke = broke
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sinceMs = try c.decode(Int64.self, forKey: .sinceMs)
+        untilMs = try c.decodeIfPresent(Int64.self, forKey: .untilMs) ?? sinceMs
+        worked = try c.decodeIfPresent(Lossy<Work>.self, forKey: .worked)?.values ?? []
+        waiting = try c.decodeIfPresent(Lossy<Waiting>.self, forKey: .waiting)?.values ?? []
+        broke = try c.decodeIfPresent(Lossy<Broke>.self, forKey: .broke)?.values ?? []
+    }
+
+    var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty }
+
+    /// "4 sessions worked, 2 waiting for you, 1 broke", as the push says it.
+    static func headline(worked: Int, waiting: Int, broke: Int) -> String {
+        var parts: [String] = []
+        if worked > 0 { parts.append(worked == 1 ? "1 session worked" : "\(worked) sessions worked") }
+        if waiting > 0 { parts.append("\(waiting) waiting for you") }
+        if broke > 0 { parts.append("\(broke) broke") }
+        return parts.isEmpty ? "All quiet" : parts.joined(separator: ", ")
+    }
+
+    var headline: String { Self.headline(worked: worked.count, waiting: waiting.count, broke: broke.count) }
+
+    /// "the last 16 hours", "the last 25 minutes"
+    static func span(ms: Int64) -> String {
+        let minutes = max(1, Int(ms / 60_000))
+        if minutes < 90 { return minutes == 1 ? "the last minute" : "the last \(minutes) minutes" }
+        let hours = Int((Double(ms) / 3_600_000).rounded())
+        if hours < 48 { return "the last \(hours) hours" }
+        return "the last \(hours / 24) days"
+    }
+}

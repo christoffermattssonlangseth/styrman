@@ -22,6 +22,8 @@ final class Machines {
     var pushedSession: String?
     /// Open the Inbox (e.g. from tapping an ADMIN push notification).
     var requestedInbox = false
+    /// Open the morning brief (from tapping its daily push).
+    var requestedMorningBrief = false
     /// Open a card deck straight away (e.g. from tapping a DECK push notification).
     struct RequestedDeck: Identifiable, Equatable, Sendable {
         let id: String
@@ -282,6 +284,22 @@ final class Machines {
     }
 
     func retryAll() { all.forEach { $0.retryNow() } }
+
+    /// Ask every connected machine for its morning brief.
+    func requestMorningBriefs() {
+        for c in all { c.requestMorningBrief() }
+    }
+
+    /// Every machine's brief has been read.
+    func markBriefsSeen() {
+        for c in all where c.morningBrief != nil { c.markBriefSeen() }
+    }
+
+    /// Connected machines' morning briefs, in machine order.
+    var morningBriefs: [(brief: MorningBrief, connection: DaemonConnection)] {
+        all.filter { $0.state == .connected }
+            .compactMap { c in c.morningBrief.map { (brief: $0, connection: c) } }
+    }
 
     /// Request a "While you were away" digest from every machine since `sinceMs`.
     func requestDigest(sinceMs: Int64) {

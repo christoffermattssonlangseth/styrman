@@ -1,0 +1,166 @@
+import SwiftUI
+
+/// Morning brief: one card a day of what every agent did since you last looked,
+/// what waits for you and what broke; each row opens what it's about. Not the
+/// crew's goal brief (`BriefView`).
+struct MorningBriefView: View {
+    @Environment(Machines.self) private var machines
+    @Environment(\.dismiss) private var dismiss
+    /// Open a session (its approval or question shows there).
+    var open: (String, DaemonConnection) -> Void = { _, _ in }
+    /// Open a card deck.
+    var openDeck: (String, String, DaemonConnection) -> Void = { _, _, _ in }
+    /// Fixed briefs for previews and snapshots (no request, no "seen").
+    var fixture: [(brief: MorningBrief, connection: DaemonConnection)]? = nil
+
+    private var briefs: [(brief: MorningBrief, connection: DaemonConnection)] {
+        fixture ?? machines.morningBriefs
+    }
+
+    private var several: Bool { briefs.count > 1 }
+
+    var body: some View {
+        List {
+            if briefs.isEmpty {
+                ContentUnavailableView(
+                    machines.all.contains(where: { $0.state == .connected }) ? "Loading the brief" : "Not connected",
+                    systemImage: "sun.horizon",
+                    description: Text("What your agents did since you last looked, what waits for you and what broke.")
+                )
+                .listRowBackground(Color.clear)
+            }
+            ForEach(Array(briefs.enumerated()), id: \.offset) { _, entry in
+                content(entry.brief, on: entry.connection)
+            }
+        }
+        .navigationTitle("Morning brief")
+        #if !os(macOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .onAppear { if fixture == nil { machines.requestMorningBriefs() } }
+        // Read once it's been shown: the next brief starts from here.
+        .onDisappear { if fixture == nil { machines.markBriefsSeen() } }
+    }
+
+    @ViewBuilder
+    private func content(_ brief: MorningBrief, on c: DaemonConnection) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(brief.headline)
+                    .font(.headline)
+                    .foregroundStyle(Theme.textPrimary)
+                Text(several ? "\(c.host), \(MorningBrief.span(ms: brief.untilMs - brief.sinceMs))"
+                             : MorningBrief.span(ms: brief.untilMs - brief.sinceMs).capitalizedFirst)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .padding(.vertical, 2)
+        }
+        if !brief.waiting.isEmpty {
+            Section("Waiting for you") {
+                ForEach(brief.waiting) { w in
+                    row(symbol: w.symbol, tint: Theme.attention, title: w.title, detail: w.detail,
+                        trailing: ago(w.sinceMs, now: brief.untilMs)) {
+                        if let deck = w.deck {
+                            openDeck(deck, w.title, c)
+                        } else if let s = w.session {
+                            open(s, c)
+                        }
+                    }
+                }
+            }
+        }
+        if !brief.broke.isEmpty {
+            Section("Broke") {
+                ForEach(brief.broke) { b in
+                    row(symbol: b.symbol, tint: Theme.error, title: b.title, detail: b.detail,
+                        trailing: b.atMs > 0 ? ago(b.atMs, now: brief.untilMs) : nil,
+                        action: b.session.map { s in { open(s, c) } })
+                }
+            }
+        }
+        if !brief.worked.isEmpty {
+            Section("Worked") {
+                ForEach(brief.worked) { w in
+                    workRow(w) { open(w.session, c) }
+                }
+            }
+        }
+    }
+
+    private func row(symbol: String, tint: Color, title: String, detail: String?, trailing: String?,
+                     action: (() -> Void)?) -> some View {
+        Button { action?() } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: symbol)
+                    .foregroundStyle(tint)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    if let detail {
+                        Text(detail)
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let trailing {
+                    Text(trailing)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(action == nil)
+    }
+
+    private func workRow(_ w: MorningBrief.Work, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(w.running ? Theme.live : Theme.textSecondary.opacity(0.5))
+                        .frame(width: 7, height: 7)
+                    Text([w.folder, w.title].compactMap { $0 }.joined(separator: " · "))
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                }
+                if let outcome = w.outcome {
+                    Text(outcome)
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(2)
+                }
+                Text("\(AgentKind(rawValue: w.agent)?.displayName ?? "Agent") · \(w.summary)")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func ago(_ ms: Int64, now: Int64) -> String {
+        let minutes = max(0, Int((now - ms) / 60_000))
+        if minutes < 60 { return "\(minutes)m" }
+        if minutes < 48 * 60 { return "\(minutes / 60)h" }
+        return "\(minutes / (24 * 60))d"
+    }
+}
+
+private extension String {
+    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
+}

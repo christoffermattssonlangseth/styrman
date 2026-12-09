@@ -451,6 +451,8 @@ enum ServerMsg: Decodable, Sendable {
     case briefs([Brief])
     /// "While you were away" digest since `sinceMs`.
     case digest(sinceMs: Int64, items: [DigestItem])
+    /// The morning brief (what worked, what waits for you, what broke).
+    case morningBrief(MorningBrief)
     /// Per-turn git checkpoints for `session`, newest first.
     case checkpoints(session: String, checkpoints: [CheckpointInfo])
     /// Preview diff and warnings for reverting a turn.
@@ -465,7 +467,7 @@ enum ServerMsg: Decodable, Sendable {
         case shell, shells, code
         case providers, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case rules, tasks, paused, ideas, briefs
+        case rules, tasks, paused, ideas, briefs, brief
         case sinceMs = "since_ms", items
         case data, full, rows
         case checkpoints, seq, undoSeq = "undo_seq"
@@ -542,6 +544,7 @@ enum ServerMsg: Decodable, Sendable {
         case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
         case "digest": self = .digest(sinceMs: try c.decode(Int64.self, forKey: .sinceMs),
                                       items: try c.decode(Lossy<DigestItem>.self, forKey: .items).values)
+        case "morning_brief": self = .morningBrief(try c.decode(MorningBrief.self, forKey: .brief))
         case "tasks": self = .tasks(try c.decode(Lossy<PipelineTask>.self, forKey: .tasks).values,
                                     paused: (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? true)
         case "checkpoints":
@@ -601,6 +604,10 @@ enum ClientMsg: Encodable, Sendable {
     /// Sets the goal of the work `session` leads (a new revision) and sends it to `sendTo`.
     case setBrief(session: String, text: String, sendTo: [String])
     case getDigest(sinceMs: Int64)
+    /// The morning brief; without `sinceMs`, since this phone last marked it seen.
+    case getMorningBrief(sinceMs: Int64? = nil)
+    /// The morning brief was read: the next one starts from now.
+    case markBriefSeen
     case listTasks
     case addTask(folder: String, text: String)
     case updateTask(id: String, text: String? = nil, position: Int? = nil)
@@ -770,6 +777,11 @@ enum ClientMsg: Encodable, Sendable {
         case .getDigest(let sinceMs):
             try c.encode("get_digest", forKey: .type)
             try c.encode(sinceMs, forKey: .sinceMs)
+        case .getMorningBrief(let sinceMs):
+            try c.encode("get_morning_brief", forKey: .type)
+            try c.encodeIfPresent(sinceMs, forKey: .sinceMs)
+        case .markBriefSeen:
+            try c.encode("mark_brief_seen", forKey: .type)
         case .setRule(let scope, let text):
             try c.encode("set_rule", forKey: .type)
             try c.encode(scope, forKey: .scope)

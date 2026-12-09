@@ -77,6 +77,10 @@ final class DaemonConnection {
     /// "While you were away" digest from this Mac.
     private(set) var digest: Digest?
     private(set) var digestSupported = true
+    /// This Mac's morning brief, once asked for (`requestMorningBrief`).
+    private(set) var morningBrief: MorningBrief?
+    /// False when this Mac's Styrman predates the morning brief.
+    private(set) var morningBriefSupported = true
     /// Per-turn git checkpoints per session (newest first).
     private(set) var checkpoints: [String: [CheckpointInfo]] = [:]
     private(set) var checkpointsSupported = true
@@ -530,6 +534,7 @@ final class DaemonConnection {
             briefsSupported = true
             send(.getBriefs)
             digestSupported = true
+            morningBriefSupported = true
             checkpointsSupported = true
             if let sinceMs = pendingDigestSinceMs {
                 pendingDigestSinceMs = nil
@@ -648,6 +653,8 @@ final class DaemonConnection {
             briefs = Dictionary(list.map { ($0.session, $0) }, uniquingKeysWith: { $1 })
         case .digest(let sinceMs, let items):
             digest = items.isEmpty ? nil : Digest(sinceMs: sinceMs, items: items)
+        case .morningBrief(let brief):
+            morningBrief = brief
         case .ideas(let list):
             if let machine = credentials?.deviceId { IdeasStore.shared.received(list, machine: machine) }
         case .tasks(let list, let paused):
@@ -712,6 +719,10 @@ final class DaemonConnection {
                 digestSupported = false
                 break
             }
+            if message.contains("unknown variant `get_morning_brief`") || message.contains("unknown variant `mark_brief_seen`") {
+                morningBriefSupported = false
+                break
+            }
             if message.contains("unknown variant `get_checkpoints`")
                 || message.contains("unknown variant `preview_revert`")
                 || message.contains("unknown variant `revert_turn`") {
@@ -754,6 +765,18 @@ final class DaemonConnection {
         guard state == .connected, briefsSupported else { return false }
         send(.setBrief(session: session, text: text, sendTo: sendTo))
         return true
+    }
+
+    /// Ask for the morning brief (since this phone last marked it seen).
+    func requestMorningBrief() {
+        guard state == .connected, morningBriefSupported else { return }
+        send(.getMorningBrief())
+    }
+
+    /// The brief was read: the next one starts from now.
+    func markBriefSeen() {
+        guard state == .connected, morningBriefSupported else { return }
+        send(.markBriefSeen)
     }
 
     func requestDigest(sinceMs: Int64) {

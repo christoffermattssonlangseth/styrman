@@ -147,12 +147,41 @@ final class DemoConnection: LocalDaemon {
         case .closeShell(let id):
             terminalBuffers[id] = nil
             connection.receiveLocal(.shellClosed(shell: id, code: 0))
-        case .listSessions, .listShells, .shellResize, .subscribe, .unsubscribe:
+        case .getMorningBrief:
+            connection.receiveLocal(.morningBrief(demoBrief))
+        case .listSessions, .listShells, .shellResize, .subscribe, .unsubscribe, .markBriefSeen:
             break
         default:
             return false
         }
         return true
+    }
+
+    /// Demo Mac's night: three sessions worked, two wait for you, one broke.
+    var demoBrief: MorningBrief {
+        let hour: Int64 = 3_600_000
+        return MorningBrief(
+            sinceMs: now - 16 * hour, untilMs: now,
+            worked: [
+                .init(session: "demo-lead", agent: "claude", folder: "harbor", title: "Upload retries", turns: 6,
+                      outcome: "Retries stop after five attempts; delays stay under 15 seconds.",
+                      files: ["src/upload.rs", "src/retry.rs", "tests/retry.rs"], running: true, lastMs: now - 20 * 60_000),
+                .init(session: "demo-metrics", agent: "antigravity", folder: "harbor", title: "Retry metrics", turns: 2,
+                      outcome: "Added a counter for dropped uploads.", files: ["src/metrics.rs"], running: true,
+                      lastMs: now - 2 * hour),
+                .init(session: "demo-done", agent: "antigravity", folder: "harbor", title: "Release notes", turns: 3,
+                      outcome: "Drafted the v0.4 changelog.", files: ["CHANGELOG.md"], running: false, lastMs: now - 5 * hour),
+            ],
+            waiting: [
+                .init(kind: "question", session: "demo-question", deck: nil, title: "beacon · Offline indicator",
+                      detail: "When should the offline banner appear?", sinceMs: now - 7 * hour),
+                .init(kind: "approval", session: "demo-approval", deck: nil, title: "beacon · Reconnect tests",
+                      detail: "Run cargo test", sinceMs: now - 3 * hour),
+            ],
+            broke: [
+                .init(kind: "failed_turn", session: "demo-tests", title: "harbor · Jitter tests",
+                      detail: "A delay bound test timed out after 60 seconds.", atMs: now - 4 * hour),
+            ])
     }
 
     private static var timestamp: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }

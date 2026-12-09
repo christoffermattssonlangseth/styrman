@@ -41,6 +41,7 @@ struct SessionListView: View {
     }
     @State private var activeDeck: ActiveDeck?
     @State private var showNights = false
+    @State private var showMorningBrief = false
     @State private var showTerminals = false
     @State private var showFileBrowser = false
     @State private var showFleet = false
@@ -222,6 +223,18 @@ struct SessionListView: View {
                 .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
                 .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
                 .sheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
+                .sheet(isPresented: $showMorningBrief) {
+                    NavigationStack {
+                        MorningBriefView(
+                            open: { id, _ in showMorningBrief = false; show(id) },
+                            openDeck: { id, title, conn in
+                                showMorningBrief = false
+                                activeDeck = ActiveDeck(id: id, titleHint: title, connection: conn)
+                            }
+                        )
+                    }
+                    .macSheet(width: 560, height: 620)
+                }
                 .sheet(isPresented: $showFileBrowser) {
                     FilesMachinesSheet().environment(machines).macSheet(width: 640, height: 620)
                 }
@@ -245,6 +258,12 @@ struct SessionListView: View {
                     if openInbox {
                         machines.requestedInbox = false
                         showInbox = true
+                    }
+                }
+                .onChange(of: machines.requestedMorningBrief, initial: true) { _, open in
+                    if open {
+                        machines.requestedMorningBrief = false
+                        showMorningBrief = true
                     }
                 }
                 .onChange(of: machines.requestedDeck, initial: true) { _, req in
@@ -321,6 +340,7 @@ struct SessionListView: View {
                 VStack(spacing: 0) {
                     MacSidebarPlace(title: "Inbox", symbol: inboxCount == 0 ? "tray" : "tray.full",
                                     badge: inboxCount) { showInbox = true }
+                    MacSidebarPlace(title: "Morning brief", symbol: "sun.horizon") { showMorningBrief = true }
                     MacSidebarPlace(title: "Command", symbol: "sparkles") { commandMode = true }
                     MacSidebarPlace(title: "Pipeline", symbol: "checklist") { showPipeline = true }
                     MacSidebarPlace(title: "Results", symbol: "photo.on.rectangle.angled") { showResults = true }
@@ -445,6 +465,7 @@ struct SessionListView: View {
         // content never changes, so it stays put while you tap.
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
+                Button { showMorningBrief = true } label: { Label("Morning brief", systemImage: "sun.horizon") }
                 Button { showResults = true } label: { Label("Results", systemImage: "photo.on.rectangle.angled") }
                 Button { showTerminals = true } label: { Label("Terminal", systemImage: "apple.terminal") }
                 Button { showFileBrowser = true } label: { Label("Files", systemImage: "folder") }

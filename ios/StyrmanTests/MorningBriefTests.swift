@@ -1,0 +1,54 @@
+import Foundation
+import Testing
+@testable import Styrman
+
+@MainActor
+struct MorningBriefTests {
+    @Test func protocolEncodesRequestsAndDecodesTheBrief() throws {
+        let ask = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.getMorningBrief())) as? [String: Any]
+        #expect(ask?["type"] as? String == "get_morning_brief")
+        #expect(ask?["since_ms"] == nil)
+        let seen = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.markBriefSeen)) as? [String: Any]
+        #expect(seen?["type"] as? String == "mark_brief_seen")
+
+        let json = """
+        {"type": "morning_brief", "brief": {
+          "since_ms": 1000, "until_ms": 58600000,
+          "worked": [{"session": "s1", "agent": "codex", "folder": "styrman", "turns": 3,
+                      "outcome": "All tests pass.", "files": ["src/a.rs"], "running": false, "last_ms": 5000}],
+          "waiting": [{"kind": "approval", "session": "s2", "title": "styrman · Fix", "detail": "Run cargo test", "since_ms": 2000},
+                      {"kind": "something_new", "title": "x", "since_ms": 3000}],
+          "broke": [{"kind": "agent_check", "title": "Codex 0.9 check failed", "at_ms": 4000}]
+        }}
+        """
+        guard case .morningBrief(let b) = try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8)) else {
+            Issue.record("expected .morningBrief")
+            return
+        }
+        #expect(b.worked.first?.summary == "3 turns · 1 file · ended")
+        #expect(b.worked.first?.title == nil)
+        #expect(b.waiting.count == 2)
+        #expect(b.waiting[1].symbol == "hand.raised")
+        #expect(b.broke.first?.symbol == "arrow.triangle.2.circlepath")
+        #expect(b.headline == "1 session worked, 2 waiting for you, 1 broke")
+        #expect(MorningBrief.span(ms: b.untilMs - b.sinceMs) == "the last 16 hours")
+    }
+
+    @Test func headlineAndSpanRead() {
+        #expect(MorningBrief.headline(worked: 0, waiting: 0, broke: 0) == "All quiet")
+        #expect(MorningBrief.headline(worked: 4, waiting: 0, broke: 1) == "4 sessions worked, 1 broke")
+        #expect(MorningBrief.span(ms: 25 * 60_000) == "the last 25 minutes")
+        #expect(MorningBrief.span(ms: 72 * 3_600_000) == "the last 3 days")
+    }
+
+    @Test func demoMacAnswersWithABrief() {
+        let demo = DemoConnection.machines()
+        demo.requestMorningBriefs()
+        let brief = demo.morningBriefs.first?.brief
+        #expect(brief?.headline == "3 sessions worked, 2 waiting for you, 1 broke")
+        // Every session row opens a session the demo has.
+        for id in (brief?.worked.map(\.session) ?? []) + (brief?.waiting.compactMap(\.session) ?? []) {
+            #expect(demo.current.session(id) != nil, "\(id)")
+        }
+    }
+}

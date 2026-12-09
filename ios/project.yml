@@ -241,6 +241,7 @@ targets:
       - path: Styrman/Views/TerminalLook.swift
       - path: Styrman/Views/Ideas.swift
       - path: Styrman/Views/RevertSheet.swift
+      - path: Styrman/Views/MorningBriefView.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).mac
