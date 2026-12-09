@@ -14,6 +14,7 @@
 //! checked out and clean; otherwise the branch is kept. Nothing is ever pushed.
 
 use super::{BusMsg, Daemon};
+use super::worktrees::{GIT_TIMEOUT, branch_exists, branch_tip, commit_count, on_branch, commit_left_over, create, delete_branch, fast_forward, git, remove, repo_top};
 use crate::policy::{Mode, Person, Role};
 use crate::push::Notification;
 use crate::store::jobs_store::{AcceptedFile, JobState, RunRow};
@@ -54,14 +55,10 @@ const WAKE_MS: i64 = 2 * 60_000;
 const NEAR_LIMIT: f64 = 0.90;
 const SUMMARY_CHARS: usize = 2_000;
 const MAX_DIFF: usize = 400 * 1024;
-const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often a waiting run looks at its session besides the events.
 const RECHECK: Duration = Duration::from_secs(30);
 /// After a restart, how long a run's agent has to reconnect before it counts as gone.
 const PICKUP_GRACE: Duration = Duration::from_secs(90);
-/// The identity of styrd's own commit of left-over work, when git has none.
-const FALLBACK_NAME: &str = "Styrman";
-const FALLBACK_EMAIL: &str = "styrman@localhost";
 
 /// Starts an agent: the agent, the worktree, the prompt, the person it's for.
 pub(crate) type Launch =
@@ -131,44 +128,6 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 // ------------------------------------------------------------------- git
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = crate::changes::git_for(
-        dir,
-        &[&["-c", "core.hooksPath=/dev/null"][..], args].concat(),
-        GIT_TIMEOUT,
-    )
-    .with_context(|| format!("git {}", args.join(" ")))?;
-    Ok(out.trim().to_owned())
-}
-
-/// The repository's top folder holding `dir` (canonical). Inside the git
-/// folder (a job run's worktree is there), the repository's main checkout: a
-/// run's worktree is never a repository with jobs of its own.
-pub(crate) fn repo_top(dir: &Path) -> Result<PathBuf> {
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let not_git = || format!("{} isn't in a git repository", dir.display());
-    let common = git(&dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .with_context(not_git)?;
-    let common = PathBuf::from(common);
-    let common = common.canonicalize().unwrap_or(common);
-    if dir.starts_with(&common) {
-        // The first worktree git lists is the main one (none for a bare repo).
-        let main = git(&dir, &["worktree", "list", "--porcelain"])?
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("worktree "))
-            .map(PathBuf::from)
-            .filter(|m| !m.starts_with(&common) && m.join(".git").exists())
-            .with_context(|| {
-                format!("{} is inside a git folder, not a checkout", dir.display())
-            })?;
-        return Ok(main.canonicalize().unwrap_or(main));
-    }
-    let top = git(&dir, &["rev-parse", "--show-toplevel"]).with_context(not_git)?;
-    let top = PathBuf::from(top);
-    Ok(top.canonicalize().unwrap_or(top))
-}
 
 /// Inside a `.git` folder (a run's worktree, say): never a jobs repository.
 fn in_git_folder(path: &Path) -> bool {
@@ -304,18 +263,10 @@ fn repo_name(repo: &str) -> String {
 }
 
 /// `yyyymmdd-hhmm` in local time.
-fn stamp(zone: &dyn Zone, ms: i64) -> String {
+pub(super) fn stamp(zone: &dyn Zone, ms: i64) -> String {
     let (day, minute) = zone.local(ms);
     let (y, m, d) = styr_core::budget::civil_from_days(day);
     format!("{y:04}{m:02}{d:02}-{:02}{:02}", minute / 60, minute % 60)
-}
-
-fn branch_exists(repo: &Path, branch: &str) -> bool {
-    git(
-        repo,
-        &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")],
-    )
-    .is_ok()
 }
 
 fn short(text: &str, max: usize) -> String {
@@ -465,27 +416,6 @@ pub(crate) enum End {
 
 /// Commit what an agent left uncommitted in `tree`: never signed (no one is
 /// there to unlock a key), and as Styrman when git has no identity.
-fn commit_left_over(tree: &Path, job: &str) -> Result<()> {
-    git(tree, &["add", "-A"])?;
-    let msg = format!("Uncommitted work left by job {job}");
-    let mut args = vec!["-c", "commit.gpgsign=false"];
-    let name = git(tree, &["config", "user.name"]).unwrap_or_default();
-    let email = git(tree, &["config", "user.email"]).unwrap_or_default();
-    let (fallback_name, fallback_email) = (
-        format!("user.name={FALLBACK_NAME}"),
-        format!("user.email={FALLBACK_EMAIL}"),
-    );
-    if name.is_empty() {
-        args.extend(["-c", &fallback_name]);
-    }
-    if email.is_empty() {
-        args.extend(["-c", &fallback_email]);
-    }
-    args.extend(["commit", "-q", "--no-verify", "-m", &msg]);
-    git(tree, &args)?;
-    Ok(())
-}
-
 /// What `jobs_list` finds.
 #[derive(Default)]
 pub(crate) struct JobsListing {
@@ -1041,32 +971,7 @@ impl Daemon {
         row.run.base = Some(base.clone());
         row.run.base_commit = Some(base_commit.clone());
         let stem = format!("styrman/job-{}-{}", def.name, stamp(&LocalZone, row.run.started_ms));
-        let mut branch = stem.clone();
-        let mut k = 2;
-        while branch_exists(repo, &branch) {
-            branch = format!("{stem}-{k}");
-            k += 1;
-        }
-        let common = PathBuf::from(git(
-            repo,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?);
-        let parent = common.join("styrman-jobs");
-        std::fs::create_dir_all(&parent)?;
-        let tree = parent.join(&row.run.id);
-        git(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                &branch,
-                "--",
-                &tree.to_string_lossy(),
-                &base_commit,
-            ],
-        )
-        .context("couldn't make the run's worktree")?;
+        let (branch, tree) = create(repo, "styrman-jobs", &row.run.id, &stem, &base_commit)?;
         row.run.branch = Some(branch.clone());
         row.worktree = Some(tree.to_string_lossy().into_owned());
         self.save_run(row)?;
@@ -1374,7 +1279,7 @@ impl Daemon {
         if on_branch
             && let Some(tree) = &tree
             && !git(tree, &["status", "--porcelain"])?.is_empty()
-            && let Err(e) = commit_left_over(tree, &row.run.job)
+            && let Err(e) = commit_left_over(tree, &format!("Uncommitted work left by job {}", row.run.job))
         {
             reason.get_or_insert_with(|| format!("couldn't commit the work it left: {e:#}"));
             keep = true;
@@ -1394,7 +1299,7 @@ impl Daemon {
             && on_branch
             && let Some(tree) = &tree
         {
-            row.run.checks = self.job_checks(tree);
+            row.run.checks = self.worktree_checks(tree);
             if let Some(c) = &row.run.checks
                 && c.state != ChecksState::Passed
             {
@@ -1454,33 +1359,6 @@ impl Daemon {
         }
     }
 
-    /// The project's checks in the run's worktree, or None with nothing to run.
-    fn job_checks(&self, tree: &Path) -> Option<JobChecks> {
-        let plan = super::checks::plan_for(tree);
-        if plan.config_off || plan.commands.is_empty() {
-            return None;
-        }
-        let out = super::checks::execute(
-            tree,
-            &plan.commands,
-            Duration::from_secs(plan.timeout_secs),
-            &self.checks.shell(),
-        );
-        let (passed, failed) = out.tally.counts();
-        let mut summary = super::checks::summarize(
-            out.state,
-            passed,
-            failed,
-            out.failing.as_ref(),
-            plan.timeout_secs,
-        );
-        summary.push_str(&format!(" · {} s", out.duration.as_secs()));
-        Some(JobChecks {
-            state: out.state,
-            summary,
-        })
-    }
-
     fn end_job_session(&self, row: &RunRow) {
         let Some(s) = &row.run.session else { return };
         if self.terminals.is_live(s) {
@@ -1491,7 +1369,7 @@ impl Daemon {
     fn remove_worktree(&self, row: &RunRow) {
         let Some(tree) = &row.worktree else { return };
         let repo = Path::new(&row.run.repo);
-        let _ = git(repo, &["worktree", "remove", "--force", tree]);
+        let _ = remove(repo, Path::new(tree));
         let _ = std::fs::remove_dir_all(tree);
         let _ = git(repo, &["worktree", "prune"]);
     }
@@ -1514,7 +1392,7 @@ impl Daemon {
         ensure!(branch_exists(&repo, &branch), "branch {branch} is gone");
         // Only what was checked: a branch that moved since (the agent went on
         // after its budget, say) is looked at again first.
-        let tip = git(&repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+        let tip = branch_tip(&repo, &branch)?;
         if let Some(checked) = &row.tip {
             ensure!(
                 *checked == tip,
@@ -1527,24 +1405,9 @@ impl Daemon {
         self.end_job_session(&row);
         self.remove_worktree(&row);
         row.worktree = None;
-        let current = git(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
-        let dirty = !git(&repo, &["status", "--porcelain", "--untracked-files=no"])?.is_empty();
-        let n = row.run.commits;
-        let commits = if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
-        let (review, message) = if current.as_deref() != Some(base.as_str()) {
-            (
-                JobReview::Approved,
-                format!(
-                    "branch {branch} is ready to merge into {base} (your checkout is on {})",
-                    current.as_deref().unwrap_or("no branch")
-                ),
-            )
-        } else if dirty {
-            (
-                JobReview::Approved,
-                format!("branch {branch} is ready to merge (your checkout has uncommitted changes)"),
-            )
-        } else {
+        let (review, message) = fast_forward(&repo, &base, &branch, &tip, row.run.commits, false)?;
+        if review == JobReview::Merged {
+            let _ = delete_branch(&repo, &branch);
             // What the run changed: once merged, not new files for a watch job.
             let paths: Vec<String> = row
                 .run
@@ -1553,21 +1416,8 @@ impl Daemon {
                 .and_then(|b| git(&repo, &["diff", "--name-only", "--no-renames", b, &tip]).ok())
                 .map(|out| out.lines().map(str::to_owned).collect())
                 .unwrap_or_default();
-            match git(&repo, &["merge", "--ff-only", "--quiet", &tip]) {
-                Ok(_) => {
-                    let _ = git(&repo, &["branch", "-D", &branch]);
-                    self.watch_saw(&row.run.repo, &row.run.job, &paths);
-                    (
-                        JobReview::Merged,
-                        format!("{base} fast-forwarded to {branch} ({commits})"),
-                    )
-                }
-                Err(_) => (
-                    JobReview::Approved,
-                    format!("branch {branch} is ready to merge ({base} has moved on, so it can't fast-forward)"),
-                ),
-            }
-        };
+            self.watch_saw(&row.run.repo, &row.run.job, &paths);
+        }
         row.run.review = Some(review);
         row.run.needs_review = false;
         self.save_run(&row)?;
@@ -1589,7 +1439,7 @@ impl Daemon {
         self.remove_worktree(&row);
         row.worktree = None;
         if let Some(b) = &row.run.branch {
-            let _ = git(Path::new(&row.run.repo), &["branch", "-D", b]);
+            let _ = delete_branch(Path::new(&row.run.repo), b);
         }
         row.run.review = Some(JobReview::Discarded);
         row.run.needs_review = false;
@@ -1616,25 +1466,22 @@ impl Daemon {
         let tree = row.worktree.clone().map(PathBuf::from).filter(|t| t.exists());
         let mut reason = None;
         if let Some(t) = &tree {
-            let head = git(t, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_default();
-            if head != format!("refs/heads/{branch}") {
+            if !on_branch(t, &branch) {
                 reason = Some(format!("the run's worktree isn't on {branch} any more"));
             }
         }
-        row.run.commits = git(&repo, &["rev-list", "--count", &format!("{base_commit}..refs/heads/{branch}")])?
-            .parse()
-            .unwrap_or(0);
+        row.run.commits = commit_count(&repo, &base_commit, &format!("refs/heads/{branch}"))?;
         let (files, ins, del) = shortstat(
             &git(&repo, &["diff", "--shortstat", &base_commit, &format!("refs/heads/{branch}")])
                 .unwrap_or_default(),
         );
         (row.run.files_changed, row.run.insertions, row.run.deletions) = (files, ins, del);
-        row.tip = Some(git(&repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?);
+        row.tip = Some(branch_tip(&repo, &branch)?);
         row.run.checks = None;
         if reason.is_none()
             && let Some(t) = &tree
         {
-            row.run.checks = self.job_checks(t);
+            row.run.checks = self.worktree_checks(t);
             if let Some(c) = &row.run.checks
                 && c.state != ChecksState::Passed
             {

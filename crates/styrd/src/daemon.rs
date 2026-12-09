@@ -94,6 +94,8 @@ pub(crate) mod deck;
 pub(crate) mod night;
 #[path = "jobs.rs"]
 pub(crate) mod jobs;
+#[path = "worktrees.rs"]
+mod worktrees;
 #[path = "results.rs"]
 pub(crate) mod results;
 
