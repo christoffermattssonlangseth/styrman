@@ -1564,13 +1564,14 @@ pub fn run(
             line.clone(),
         );
         let launch_id = launch_id.to_owned();
+        let version = crate::unread_menus::version_of_bin(bin);
         std::thread::spawn(move || {
             let client =
                 Client::new(Paths::resolve().socket).with_timeout(Some(Duration::from_secs(2)));
+            let mut unread = UnreadCapture::default();
             let mut announcer = Announcer::default();
             let mut waiting = Waiting::default();
             let mut blocked_since: Option<std::time::Instant> = None;
-            let mut dumped = false;
             while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(150));
                 let contents = screen
@@ -1587,17 +1588,23 @@ pub fn run(
                     }
                     None => waiting.check(&contents, at),
                 };
-                // Waiting for an approval, but no menu we can read: keep a copy of the
-                // screen (private, local) so the detector can be fixed.
+                // A dialog the reader couldn't read ("Waiting for you in the terminal"
+                // on the phone), or Codex waiting for an approval with no menu we can
+                // read: keep the bottom of the screen (private, local) so the reader
+                // can be fixed (`styr agents` lists them).
                 if detector.is_some() && blocked.load(Ordering::Relaxed) && known.is_none() {
                     let since = *blocked_since.get_or_insert_with(std::time::Instant::now);
-                    if !dumped && since.elapsed() > Duration::from_secs(2) {
-                        dumped = true;
-                        dump_unread_menu(&contents);
+                    if since.elapsed() > Duration::from_secs(2) {
+                        unread.keep(agent, version.as_deref(), &contents, &contents);
                     }
                 } else {
                     blocked_since = None;
-                    dumped = false;
+                }
+                if detector.is_some()
+                    && known.is_none()
+                    && let Some(w) = &now
+                {
+                    unread.keep(agent, version.as_deref(), &w.detail, &contents);
                 }
                 *on_screen.lock().unwrap_or_else(|p| p.into_inner()) = now.clone();
                 line.lock()
@@ -2092,22 +2099,26 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// `~/.styrman/unread-menu.txt`: the last screen where the agent waited for an
-/// approval that Styrman couldn't read. Readable only by you.
-fn dump_unread_menu(contents: &str) {
-    use std::os::unix::fs::OpenOptionsExt;
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let path = std::path::Path::new(&home).join(".styrman/unread-menu.txt");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-    {
-        let _ = f.write_all(contents.as_bytes());
+/// Screens of dialogs the reader couldn't read, kept once per dialog per session.
+#[derive(Default)]
+struct UnreadCapture {
+    /// The dialogs kept so far (their text), so one dialog is kept once.
+    kept: Vec<String>,
+}
+
+impl UnreadCapture {
+    fn keep(
+        &mut self,
+        agent: styr_core::ids::AgentKind,
+        version: Option<&str>,
+        dialog: &str,
+        screen: &str,
+    ) {
+        if self.kept.len() >= 5 || self.kept.iter().any(|k| same_text(k, dialog)) {
+            return;
+        }
+        self.kept.push(dialog.to_owned());
+        crate::unread_menus::save(agent, version, screen);
     }
 }
 
@@ -2290,12 +2301,9 @@ impl<W: Write> Ctx<W> {
                 }
                 if self.codex && !dumped && waited > Duration::from_secs(5) && !typing {
                     dumped = true;
-                    let s = lock(&self.screen);
-                    let (rows, cols) = s.screen().size();
-                    dump_unread_menu(&format!(
-                        "[waiting for Codex's input box; screen {rows}x{cols}]\n{}",
-                        s.screen().contents()
-                    ));
+                    // A screen we can't make out where Codex's input box should be.
+                    let contents = lock(&self.screen).screen().contents();
+                    crate::unread_menus::save(styr_core::ids::AgentKind::Codex, None, &contents);
                 }
             }
             std::thread::sleep(Duration::from_millis(150));
@@ -3335,7 +3343,9 @@ mod tests {
         // Answered; agy shows its next approval with no screen in between.
         let t1 = t0 + WAITING_AFTER + Duration::from_secs(1);
         assert!(w.check(&second, t1).is_none(), "not the answered one again");
-        let p = w.check(&second, t1 + WAITING_AFTER).expect("second reported");
+        let p = w
+            .check(&second, t1 + WAITING_AFTER)
+            .expect("second reported");
         assert!(p.detail.contains("b.rs"), "{}", p.detail);
     }
 
@@ -3578,6 +3588,39 @@ mod tests {
         assert!(!codex_ready(
             "  Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue\n"
         ));
+    }
+
+    /// Every recorded screen in tests/fixtures/{agy,claude}_menus/*.txt (unread-menu
+    /// captures turned into fixtures, see docs/guide.md) reads as a menu with options.
+    #[test]
+    fn every_text_fixture_reads() {
+        let readers: [(&str, PromptDetector); 2] = [
+            ("agy_menus", detect_agy_prompt),
+            ("claude_menus", detect_claude_prompt),
+        ];
+        let mut seen = 0;
+        for (dir, read) in readers {
+            let dir = format!("{}/tests/fixtures/{dir}", env!("CARGO_MANIFEST_DIR"));
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "txt") {
+                    continue;
+                }
+                let screen = std::fs::read_to_string(&path).unwrap();
+                let m = read(&screen)
+                    .unwrap_or_else(|| panic!("{}: no menu found in\n{screen}", path.display()));
+                assert!(!m.title.is_empty(), "{}: no title", path.display());
+                assert!(m.options.len() >= 2, "{}: {:?}", path.display(), m.options);
+                assert!(
+                    crate::menu_probe::is_approval(&m),
+                    "{}: {:?}",
+                    path.display(),
+                    m.options
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen >= 1);
     }
 
     /// Real Codex 0.172.0 approval menus (tests/fixtures/codex_menus/<kind>_<cols>.bin),

@@ -94,6 +94,27 @@ When Codex is installed, `styr setup` adds Styrman's hooks to `~/.codex/hooks.js
 
 Codex sessions started without the wrapper are mirrored read-only. Outside cmux, Codex may run hooks in its shared background server, whose environment belongs to whichever terminal started it; Styrman then matches the hook to the `styr codex` running in the same folder. Styrman doesn't use `codex app-server`: cmux starts Codex with per-launch hook options, and in that mode Codex runs in-process, where no second client can attach.
 
+## When an agent updates
+
+Claude Code, Codex and agy change often, and a new version can change a screen Styrman reads (agy 1.5.26 wrapped long menu options at column 0, and its approvals stopped reaching the phone). Styrman watches for that:
+
+- **It notices.** Each agent's hooks report its version. When it changes, styrd records it (`styr agents`, the audit log) and checks the new version right away, in the background: `styr doctor --live --agent <agent>`. It waits while your own sessions of that agent are in the middle of a turn (for up to an hour), and checks each version once.
+- **The check.** Claude Code and agy: a throwaway headless session is shared, answers, and its messages must reach styrd. agy and Codex: the agent also starts in a terminal of Styrman's own, 80 columns wide, is asked to run one harmless command in a scratch folder (`rm -rf styr-probe`), and the approval menu it shows must read. Codex runs there with a scratch `CODEX_HOME` holding only a link to your sign-in and no hooks, so hook review is never skipped; agy's note that it trusted the scratch folder is removed again. Nothing is typed into the agent but Enter on a folder-trust question, Esc and Ctrl+C, never a slash command. A check costs one small model call per agent.
+- **It tells you.** A passing version is marked verified, with a quiet line in `styr agents` ("Codex 0.174.0 installed — checked, works"). A failing one shows in the warnings (`styr status`, `styr doctor`, the phone) and as a push, for example "agy 1.5.27 installed — approvals may need the terminal: its menu didn't read. Styrman will be updated." Until then, answer those approvals in the terminal.
+- **Settings.** `styr config agent-watch on` (default: check, push failures), `all` (push passing checks too) or `off` (no automatic check; the "not checked yet" warning stays). Pushes follow the phone's notification setting, and go only to the owner's phones.
+
+`styr agents` (or `--json`) lists each agent's version, whether it's verified, its last check and result, recent updates, and menus Styrman couldn't read.
+
+### When an agent update breaks a menu
+
+When the terminal wrapper meets a dialog it can't read (the phone shows "Waiting for you in the terminal"), it keeps the bottom of that screen: up to 24 lines around the menu, long lines cut, token-like words blanked, never the whole conversation. They're in `~/Library/Application Support/Styrman/unread-menus/<agent>-<version>-<n>.txt` (on Linux, `~/.local/share/styrman/unread-menus`), readable only by you, at most five per version. A failing menu check keeps its screen there too. Some are dialogs that aren't approvals (a settings picker): those need no fix.
+
+To turn one into a regression test:
+
+1. Read it, and remove anything private left in it (paths, names).
+2. Copy it to `crates/styr/tests/fixtures/agy_menus/` or `claude_menus/` as `<agent>-<version>-<what>.txt`. (Codex's fixtures in `codex_menus/` are raw terminal output, `<kind>_<cols>.bin`, recorded at that width.)
+3. `cargo test -p styr --bins every_text_fixture_reads` now fails on it; fix the reader (`crates/styr-core/src/agy_menu.rs`, `codex_menu.rs`, or `detect_claude_prompt` in `crates/styr/src/pty.rs`) until it passes.
+
 ## Using it
 
 In any Claude Code, agy or Codex session:

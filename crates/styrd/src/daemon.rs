@@ -47,6 +47,8 @@ pub enum BusMsg {
     ShellClosed(String, Option<i32>),
 }
 
+#[path = "agent_watch.rs"]
+pub mod agent_watch;
 #[path = "audit.rs"]
 pub mod audit;
 #[path = "briefs.rs"]
@@ -107,6 +109,7 @@ pub struct Daemon {
     pub(crate) follower: crate::follow::Follower,
     /// Read-aloud audio for the phone (Kokoro on this Mac).
     pub speech: crate::speech::Speech,
+    pub(crate) agent_watch: agent_watch::AgentWatch,
 }
 
 struct Inner {
@@ -260,6 +263,7 @@ impl Daemon {
             live: Mutex::new(HashMap::new()),
             follower: Default::default(),
             speech: Default::default(),
+            agent_watch: Default::default(),
         });
         for (session, launch) in relink {
             daemon.terminals.link(&session, &launch);
@@ -1134,16 +1138,7 @@ impl Daemon {
 
     // ---- agent versions ----
 
-    fn saw_agent_version(&self, agent: AgentKind, version: &str) {
-        let key = format!("seen.{agent}");
-        let mut g = self.lock();
-        if g.store.meta(&key).ok().flatten().as_deref() != Some(version) {
-            tracing::info!(%agent, version, "agent version");
-            let _ = g.store.set_meta(&key, version);
-        }
-    }
-
-    fn is_verified(&self, agent: AgentKind, version: &str) -> bool {
+    pub(crate) fn is_verified(&self, agent: AgentKind, version: &str) -> bool {
         let built_in = self
             .adapter(agent)
             .is_some_and(|a| a.verified_versions().contains(&version));
@@ -1187,6 +1182,7 @@ impl Daemon {
                     agent,
                     version,
                     verified,
+                    last_check: self.last_check(agent),
                 })
             })
             .collect()
@@ -1194,19 +1190,32 @@ impl Daemon {
 
     /// Things worth telling the user about, shown by `styr status`, `styr doctor` and the phone.
     pub fn warnings(&self) -> Vec<String> {
+        self.agent_warnings()
+            .into_iter()
+            .chain(crate::gatekeeper::codex_warning())
+            .collect()
+    }
+
+    /// Agent versions that aren't verified: checking, failed, or never checked.
+    pub fn agent_warnings(&self) -> Vec<String> {
+        let checking = self.agent_checking();
         self.agent_versions()
             .into_iter()
             .filter(|a| !a.verified)
             .map(|a| {
-                let name = match a.agent {
-                    AgentKind::Claude => "Claude Code",
-                    AgentKind::Antigravity => "Antigravity",
-                    AgentKind::Codex => "Codex",
-                    AgentKind::Pty => "agent",
-                };
-                format!("{name} {} hasn't been checked with Styrman yet. Run `styr doctor --live` on the Mac.", a.version)
+                let name = agent_watch::agent_name(a.agent);
+                match &a.last_check {
+                    Some(c) if c.version == a.version => agent_watch::check_line(a.agent, c),
+                    _ if checking == Some(a.agent) => {
+                        format!("{name} {} installed — checking it now.", a.version)
+                    }
+                    _ => format!(
+                        "{name} {} hasn't been checked with Styrman yet. Run `styr doctor --live --agent {}` on the Mac.",
+                        a.version,
+                        a.agent.as_str()
+                    ),
+                }
             })
-            .chain(crate::gatekeeper::codex_warning())
             .collect()
     }
 
@@ -3343,6 +3352,18 @@ impl Daemon {
             }),
             Request::MarkVerified { agent, version } => {
                 self.mark_verified(agent, &version).map(|()| Response::Ok)
+            }
+            Request::AgentChecked { agent, check } => {
+                self.record_check(agent, &check).map(|()| Response::Ok)
+            }
+            Request::Agents => Ok(Response::Agents {
+                agents: self.agent_versions(),
+                updates: self.agent_updates(),
+                watch: self.agent_watch_mode(),
+                checking: self.agent_checking(),
+            }),
+            Request::SetAgentWatch { mode } => {
+                self.set_agent_watch_mode(mode).map(|()| Response::Ok)
             }
             Request::ForgetSessions { ids } => ids
                 .iter()

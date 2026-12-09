@@ -7,6 +7,7 @@ mod codex_hooks;
 mod deck;
 pub(crate) mod hook;
 pub(crate) mod launch;
+mod menu_probe;
 mod net;
 mod night;
 mod pty;
@@ -14,6 +15,7 @@ mod restart;
 mod results;
 mod service;
 mod setup;
+mod unread_menus;
 mod voice;
 
 use anyhow::{Context, Result, bail};
@@ -59,11 +61,26 @@ enum Cmd {
         #[arg(short, long)]
         yes: bool,
     },
-    /// Check every part of the setup; `--live` runs an end-to-end check with Claude Code.
+    /// Check every part of the setup; `--live` runs an end-to-end check with Claude Code
+    /// (and agy and Codex when installed); `--agent codex` checks only that agent.
     Doctor {
         #[arg(long)]
         live: bool,
+        /// With --live: check only this agent (claude, codex, agy).
+        #[arg(long, requires = "live")]
+        agent: Option<styr_core::ids::AgentKind>,
+        /// Started by styrd after the agent's version changed.
+        #[arg(long, hide = true)]
+        auto: bool,
     },
+    /// Agent versions, whether Styrman has checked them, and menus it couldn't read.
+    Agents {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Settings: `styr config agent-watch on|all|off` (check new agent versions on
+    /// their own; `all` also pushes passing checks).
+    Config { key: String, value: Option<String> },
     /// Check that styrd is running.
     Ping,
     /// How the phone reaches this Mac (Tailscale, local network); `restart` restarts Tailscale.
@@ -941,9 +958,20 @@ fn main() -> Result<()> {
                 println!("{:>5}  {}", e.seq, serde_json::to_string(&e.kind)?);
             }
         }
+        Cmd::Agents { json } => agents(json)?,
+        Cmd::Config { key, value } => config(&key, value.as_deref())?,
         Cmd::Pair { url, json, person } => pair_for(url, json, person)?,
         Cmd::Setup { yes } => setup::setup(yes)?,
-        Cmd::Doctor { live } => {
+        Cmd::Doctor {
+            live: true,
+            agent: Some(agent),
+            auto,
+        } => {
+            if !setup::live_agent(agent, auto)? {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Doctor { live, .. } => {
             if !setup::doctor(live)? {
                 std::process::exit(1);
             }
@@ -1833,6 +1861,118 @@ fn push(action: PushCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `styr agents`: versions, checks, recent updates and unread-menu captures.
+fn agents(json: bool) -> Result<()> {
+    let Response::Agents {
+        agents,
+        updates,
+        watch,
+        checking,
+    } = call(Request::Agents)?
+    else {
+        anyhow::bail!("unexpected reply from styrd");
+    };
+    let captures = unread_menus::list();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "agents": agents,
+                "updates": updates,
+                "watch": watch,
+                "checking": checking,
+                "unread_menus": captures,
+            }))?
+        );
+        return Ok(());
+    }
+    if agents.is_empty() {
+        println!("No agent seen yet: versions show up once an agent runs with Styrman's hooks.");
+    }
+    for a in &agents {
+        let state = if checking == Some(a.agent) {
+            "checking now".to_owned()
+        } else if a.verified {
+            "verified".to_owned()
+        } else {
+            "not verified".to_owned()
+        };
+        println!("{:<12} {:<12} {state}", a.agent.as_str(), a.version);
+        if let Some(c) = &a.last_check {
+            let when = ago_at(c.at_ms);
+            let how = if c.automatic { "automatic" } else { "by hand" };
+            if c.ok {
+                println!(
+                    "             last check {} ({how}, {when}): works",
+                    c.version
+                );
+            } else {
+                println!(
+                    "             last check {} ({how}, {when}): {}",
+                    c.version,
+                    c.failures.join("; ")
+                );
+            }
+        }
+    }
+    if !updates.is_empty() {
+        println!("\nRecent updates:");
+        for u in updates.iter().rev().take(5) {
+            println!(
+                "  {} {} → {} ({})",
+                u.agent.as_str(),
+                u.from,
+                u.to,
+                ago_at(u.at_ms)
+            );
+        }
+    }
+    println!(
+        "\nAutomatic check of new versions: {} (styr config agent-watch on|all|off)",
+        watch.as_str()
+    );
+    if !captures.is_empty() {
+        println!("\nMenus Styrman couldn't read (see the guide to turn one into a test):");
+        for p in &captures {
+            println!("  {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+fn ago_at(at_ms: i64) -> String {
+    format!("{} ago", ago(styr_core::event::now_ms() - at_ms))
+}
+
+/// `styr config <key> [value]`.
+fn config(key: &str, value: Option<&str>) -> Result<()> {
+    match key {
+        "agent-watch" => {
+            if let Some(v) = value {
+                let mode: styr_core::ipc::AgentWatchMode =
+                    v.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+                call(Request::SetAgentWatch { mode })?;
+            }
+            let Response::Agents { watch, .. } = call(Request::Agents)? else {
+                anyhow::bail!("unexpected reply from styrd");
+            };
+            println!(
+                "agent-watch: {}",
+                match watch {
+                    styr_core::ipc::AgentWatchMode::On =>
+                        "on (new agent versions are checked; you hear of failures)",
+                    styr_core::ipc::AgentWatchMode::All =>
+                        "all (new agent versions are checked; you hear of every result)",
+                    styr_core::ipc::AgentWatchMode::Off =>
+                        "off (new versions only show a warning; check with styr doctor --live --agent <a>)",
+                }
+            );
+            Ok(())
+        }
+        other => anyhow::bail!("unknown setting '{other}' (known: agent-watch)"),
+    }
 }
 
 #[cfg(test)]

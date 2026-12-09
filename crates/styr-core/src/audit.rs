@@ -20,6 +20,8 @@ pub enum AuditKind {
     Terminal,
     /// A file opened in the app's file browser (never listings).
     FileOpen,
+    /// An agent (Claude Code, Codex, agy) changed version, and how its check went.
+    AgentUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
