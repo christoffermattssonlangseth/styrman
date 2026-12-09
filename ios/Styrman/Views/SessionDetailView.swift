@@ -360,14 +360,23 @@ struct SessionDetailView: View {
                 if let summary, let out = summary.outOfBudget {
                     OutOfBudgetBanner(summary: summary, out: out)
                 }
-                if let summary,
-                   let crew = CrewGraph.build(
-                    for: summary.id,
-                    in: connection.sessions,
-                    timelineFor: { connection.timeline(for: $0) }
-                   ),
-                   crew.shouldShowStrip {
-                    CrewStripView(graph: crew)
+                if let summary {
+                    let crew = CrewGraph.build(
+                        for: summary.id,
+                        in: connection.sessions,
+                        timelineFor: { connection.timeline(for: $0) }
+                    )
+                    // The boat over the crew: it sails while anyone aboard works.
+                    let underWay = summary.status == .working
+                        || (crew.map { ([$0.lead] + $0.helpers).contains(where: \.isWorking) } ?? false)
+                    SailingStrip(working: underWay)
+                        .padding(.horizontal, Theme.Spacing.lg)
+                        .frame(maxWidth: Theme.readingWidth)
+                        .frame(maxWidth: .infinity)
+                        .background(Theme.canvas)
+                    if let crew, crew.shouldShowStrip {
+                        CrewStripView(graph: crew)
+                    }
                 }
                 }
             }

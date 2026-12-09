@@ -49,50 +49,8 @@ struct SailingBoat: View {
                 let y = sea + amp * Self.swell(bx, t)
                 let slope = (Self.swell(bx + 0.01, t) - Self.swell(bx - 0.01, t)) / 0.02
                 let tilt = atan(slope * amp / w) * 0.9
-                var boat = g
-                boat.translateBy(x: bx * w, y: y - 2 * w / 120) // floats: the keel just under
-                boat.rotate(by: .radians(tilt))
-                let u = w / 120 // drawn on a 120-wide boat
-
-                var hull = Path()
-                hull.move(to: CGPoint(x: -22 * u, y: -4 * u))
-                hull.addLine(to: CGPoint(x: 24 * u, y: -5 * u))
-                hull.addQuadCurve(to: CGPoint(x: 13 * u, y: 3 * u), control: CGPoint(x: 21 * u, y: 2 * u))
-                hull.addLine(to: CGPoint(x: -14 * u, y: 3 * u))
-                hull.addQuadCurve(to: CGPoint(x: -22 * u, y: -4 * u), control: CGPoint(x: -20 * u, y: 2 * u))
-                hull.closeSubpath()
-
-                var mast = Path()
-                mast.move(to: CGPoint(x: 0, y: -5 * u))
-                mast.addLine(to: CGPoint(x: 0, y: -46 * u))
-
-                var main = Path() // behind the mast, to the boom
-                main.move(to: CGPoint(x: -2 * u, y: -44 * u))
-                main.addQuadCurve(to: CGPoint(x: -21 * u, y: -9 * u), control: CGPoint(x: -15 * u, y: -24 * u))
-                main.addLine(to: CGPoint(x: -2 * u, y: -9 * u))
-                main.closeSubpath()
-
-                var jib = Path() // ahead of the mast, to the bow
-                jib.move(to: CGPoint(x: 2 * u, y: -40 * u))
-                jib.addQuadCurve(to: CGPoint(x: 20 * u, y: -8 * u), control: CGPoint(x: 14 * u, y: -20 * u))
-                jib.addLine(to: CGPoint(x: 2 * u, y: -8 * u))
-                jib.closeSubpath()
-
-                var flag = Path()
-                let flutter = reduceMotion ? 0 : sin(t * 7) * 1.2
-                flag.move(to: CGPoint(x: 0, y: -46 * u))
-                flag.addLine(to: CGPoint(x: -8 * u, y: (-44 + flutter) * u))
-                flag.addLine(to: CGPoint(x: 0, y: -42 * u))
-                flag.closeSubpath()
-
-                let ink = Theme.textPrimary
-                boat.fill(main, with: .color(ink.opacity(0.14)))
-                boat.fill(jib, with: .color(ink.opacity(0.08)))
-                boat.stroke(main, with: .color(ink), style: StrokeStyle(lineWidth: 1.2 * u, lineJoin: .round))
-                boat.stroke(jib, with: .color(ink), style: StrokeStyle(lineWidth: 1.2 * u, lineJoin: .round))
-                boat.stroke(mast, with: .color(ink), style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round))
-                boat.fill(flag, with: .color(Theme.attention))
-                boat.fill(hull, with: .color(ink))
+                Self.drawBoat(in: g, at: CGPoint(x: bx * w, y: y - 2 * w / 120), // floats: the keel just under
+                              tilt: tilt, unit: w / 120, flutter: reduceMotion ? 0 : sin(t * 7) * 1.2)
 
                 // A low swell in front.
                 let front = water(offset: h * 0.09, phase: 0.61, amp: amp * 0.5)
@@ -103,12 +61,129 @@ struct SailingBoat: View {
         .frame(width: width, height: width * 0.62)
         .accessibilityHidden(true)
     }
+    /// The boat on a 120-wide drawing (`unit` scales it), its waterline at `at`.
+    /// Lines keep a visible width when it's drawn small.
+    static func drawBoat(in g: GraphicsContext, at point: CGPoint, tilt: Double, unit u: Double, flutter: Double) {
+        var boat = g
+        boat.translateBy(x: point.x, y: point.y)
+        boat.rotate(by: .radians(tilt))
+
+        var hull = Path()
+        hull.move(to: CGPoint(x: -22 * u, y: -4 * u))
+        hull.addLine(to: CGPoint(x: 24 * u, y: -5 * u))
+        hull.addQuadCurve(to: CGPoint(x: 13 * u, y: 3 * u), control: CGPoint(x: 21 * u, y: 2 * u))
+        hull.addLine(to: CGPoint(x: -14 * u, y: 3 * u))
+        hull.addQuadCurve(to: CGPoint(x: -22 * u, y: -4 * u), control: CGPoint(x: -20 * u, y: 2 * u))
+        hull.closeSubpath()
+
+        var mast = Path()
+        mast.move(to: CGPoint(x: 0, y: -5 * u))
+        mast.addLine(to: CGPoint(x: 0, y: -46 * u))
+
+        var main = Path() // behind the mast, to the boom
+        main.move(to: CGPoint(x: -2 * u, y: -44 * u))
+        main.addQuadCurve(to: CGPoint(x: -21 * u, y: -9 * u), control: CGPoint(x: -15 * u, y: -24 * u))
+        main.addLine(to: CGPoint(x: -2 * u, y: -9 * u))
+        main.closeSubpath()
+
+        var jib = Path() // ahead of the mast, to the bow
+        jib.move(to: CGPoint(x: 2 * u, y: -40 * u))
+        jib.addQuadCurve(to: CGPoint(x: 20 * u, y: -8 * u), control: CGPoint(x: 14 * u, y: -20 * u))
+        jib.addLine(to: CGPoint(x: 2 * u, y: -8 * u))
+        jib.closeSubpath()
+
+        var flag = Path()
+        flag.move(to: CGPoint(x: 0, y: -46 * u))
+        flag.addLine(to: CGPoint(x: -8 * u, y: (-44 + flutter) * u))
+        flag.addLine(to: CGPoint(x: 0, y: -42 * u))
+        flag.closeSubpath()
+
+        let ink = Theme.textPrimary
+        let line = max(0.9, 1.2 * u)
+        boat.fill(main, with: .color(ink.opacity(0.14)))
+        boat.fill(jib, with: .color(ink.opacity(0.08)))
+        boat.stroke(main, with: .color(ink), style: StrokeStyle(lineWidth: line, lineJoin: .round))
+        boat.stroke(jib, with: .color(ink), style: StrokeStyle(lineWidth: line, lineJoin: .round))
+        boat.stroke(mast, with: .color(ink), style: StrokeStyle(lineWidth: max(1, 1.6 * u), lineCap: .round))
+        boat.fill(flag, with: .color(Theme.attention))
+        boat.fill(hull, with: .color(ink))
+    }
+}
+
+/// A strip of water over the message box, with the boat on it. While the agent
+/// works the boat sails across (and comes round again from the left); between
+/// turns it rides at anchor where it stopped, so the strip is always there and the
+/// conversation doesn't jump as turns start and end. Only drawn on the move while
+/// working (and not at all with Reduce Motion: then it stays put).
+struct SailingStrip: View {
+    let working: Bool
+    var height: CGFloat = 26
+    /// One crossing, in seconds of work.
+    var crossing: Double = 45
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sailed: Double = 0.12 * 45 // starts a little way in
+    @State private var under: Date?
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !working || reduceMotion)) { ctx in
+            let now = ctx.date
+            let t = reduceMotion ? 0 : now.timeIntervalSinceReferenceDate
+            let run = sailed + (under.map { now.timeIntervalSince($0) } ?? 0)
+            Canvas { g, size in
+                let w = size.width, h = size.height
+                let sea = h - 6
+                let amp = 1.6
+                // Swell of a fixed length in points, however wide the strip.
+                func swell(_ x: Double) -> Double { SailingBoat.swell(x / 320, t) }
+                var water = Path()
+                let steps = max(Int(w / 6), 12)
+                for i in 0...steps {
+                    let x = Double(i) / Double(steps) * w
+                    let pt = CGPoint(x: x, y: sea + amp * swell(x))
+                    i == 0 ? water.move(to: pt) : water.addLine(to: pt)
+                }
+                // The water fades out at both ends.
+                g.stroke(water, with: .linearGradient(
+                    Gradient(stops: [.init(color: Theme.textSecondary.opacity(0), location: 0),
+                                     .init(color: Theme.textSecondary.opacity(0.45), location: 0.12),
+                                     .init(color: Theme.textSecondary.opacity(0.45), location: 0.88),
+                                     .init(color: Theme.textSecondary.opacity(0), location: 1)]),
+                    startPoint: .zero, endPoint: CGPoint(x: w, y: 0)),
+                    style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
+
+                let unit = (h - 4) / 52
+                let margin = 26 * unit
+                let along = (run / crossing).truncatingRemainder(dividingBy: 1)
+                let x = margin + along * (w - 2 * margin)
+                let slope = (swell(x + 1) - swell(x - 1)) / 2
+                // Fades in from the left and out at the right as it comes round.
+                let edge = min(along, 1 - along)
+                var boat = g
+                boat.opacity = min(1, edge / 0.04)
+                SailingBoat.drawBoat(in: boat, at: CGPoint(x: x, y: sea + amp * swell(x) - 2 * unit),
+                                     tilt: atan(slope * amp) * 0.9, unit: unit,
+                                     flutter: working && !reduceMotion ? sin(t * 7) * 1.2 : 0)
+            }
+        }
+        .frame(height: height)
+        .onAppear { if working { under = .now } }
+        .onChange(of: working) { _, on in
+            if on {
+                under = .now
+            } else if let start = under {
+                sailed += Date.now.timeIntervalSince(start)
+                under = nil
+            }
+        }
+        .accessibilityHidden(true)
+    }
 }
 
 #Preview {
     VStack(spacing: 40) {
         SailingBoat()
         SailingBoat(width: 200)
+        SailingStrip(working: true)
     }
     .padding()
 }
