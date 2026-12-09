@@ -204,6 +204,13 @@ fn settings(def: &JobDef) -> Vec<(&'static str, String)> {
     ));
     out.push(("budget", format!("{} min", def.budget)));
     out.push(("enabled", if def.enabled { "yes" } else { "no" }.into()));
+    // Last, and always there, so settings line up when compared.
+    out.push((
+        "size",
+        def.size
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_else(|| "not set".into()),
+    ));
     out
 }
 
@@ -218,6 +225,7 @@ pub(crate) fn file_changes(old: Option<&[JobDef]>, new: &[JobDef]) -> Vec<JobFil
                 kind: JobChangeKind::Added,
                 details: settings(n)
                     .into_iter()
+                    .filter(|(k, _)| *k != "size" || n.size.is_some())
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect(),
                 prompt_diff: Some(line_diff("", &n.prompt)),
@@ -796,6 +804,7 @@ impl Daemon {
             last_outcome: last.as_ref().map(|r| r.run.outcome),
             last_run_ms: last.as_ref().map(|r| r.run.started_ms),
             waiting_acceptance: !accepted,
+            size: def.size,
         })
     }
 

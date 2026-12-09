@@ -21,6 +21,7 @@ name = "deps"                  # letters, digits, - and _; unique in the file
 agent = "claude"               # claude | codex | agy
 schedule = "daily 03:00"       # local time
 budget = 45                    # minutes (default 60); "90m" and "2h" work too
+size = "medium"                # small | medium | large | auto: picks the model (optional)
 prompt = """
 Update the dependencies to their latest compatible versions, run the tests,
 and fix what broke. Keep each upgrade a separate commit.
@@ -50,6 +51,7 @@ Keys of a `[[job]]`:
 | `base` | optional | Branch to start from and approve onto. Default: the branch your checkout is on when the run starts. |
 | `budget` | optional | Most minutes the agent may work. Default 60, at most 720. |
 | `enabled` | optional | Default `true`. |
+| `size` | optional | How big the task is: `"small"`, `"medium"`, `"large"`, or `"auto"` (guessed roughly from the prompt). The agent starts with the model and effort the size table gives (`styr config sizes`; see the guide's *Pick the model by task size*). Not set: the agent's own default. Only the model changes: a job near its agent's limit is still skipped, not moved to another agent. |
 
 Nothing else is accepted (also no other sections). The supported TOML is: `[[job]]` headers,
 `key = value`, comments, strings (basic, literal and both multi-line kinds), integers and booleans.

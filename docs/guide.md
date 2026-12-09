@@ -288,7 +288,7 @@ From the Mac:
 styr status [--all]           # sessions: working / needs approval / needs you / done
 styr events <ID>              # a session's full history
 styr send <ID> <text>         # send a prompt, like the phone does
-styr new <agent> [-C dir] [text]  # start an agent in a new terminal tab, shared
+styr new <agent> [-C dir] [--size small|medium|large|auto] [text]  # start an agent in a new terminal tab, shared
 styr forget <ID>… | --ended   # delete sessions and their history
 styr service restart          # restart styrd (packaging/install-local.sh does it after a build)
 styr net [restart]            # how the phone reaches this Mac; restart Tailscale
@@ -585,6 +585,36 @@ styr new auto -C ~/work/x "fix the flaky test"   # start whoever has room; says 
 - **Handoff.** The new session starts in the same folder (the same worktree, if the original ran in one) with a prompt built from the original's goal (its brief, else its first prompt), its latest request, its last three replies, the git changes and commits since it started, and what's left. The original stays for reference.
 - **Picking.** `auto` takes the agent with the most room in its tightest window among those installed and verified (`styr agents`). An agent with no figures counts as half full: it beats one at 94% but not one at 20%. An agent that's out is never picked.
 - **Not yet.** agy's own quota figures come only through Karv; the screen-only Claude message "Usage limit reached · Continuing automatically at …" in a terminal isn't read.
+
+## Pick the model by task size
+
+Whoever hands out work (you, or an agent starting a helper) says how big it is, and Styrman starts the agent with a model and effort to match, through the agent's own launch flags: `claude --model … --effort …`, `codex -m … -c model_reasoning_effort=…`, `agy --model=… --effort=…`. It never types `/model` into a session and never changes an agent's own settings (Claude Code's `/model` would save the choice as your default everywhere).
+
+```sh
+styr new claude --size small "rename parse_cfg to parse_config"
+styr new codex --size large -C ~/work/app "find why the sync drops rows"
+styr ask codex --size medium "add a --json flag to the export command"
+styr new claude --size small --model sonnet "…"   # a model by name wins over the size
+styr config sizes                 # the table
+styr config size claude small sonnet low          # change one: <agent> <size> <model|default> [effort]
+styr config size claude reset     # back to the defaults (`all reset`: every agent)
+styr config sizes --stats         # how sized runs went, per repo and size
+```
+
+| | small | medium | large |
+|---|---|---|---|
+| Claude | haiku, low effort | sonnet, medium | opus, high |
+| Codex | its default model, low reasoning effort | default, medium | default, high |
+| agy | its default model, `--effort low` | default, medium | default, high |
+
+Codex's model list changes with every release and its default is the one meant for coding, so its sizes change the reasoning effort only; agy's models are only known by asking the network (`agy models`), so its table names none either. Set models for them with `styr config size codex large <model>` (`styr config sizes` keeps the table in styrd's settings). The app's **Settings › Model by task size** edits the same table.
+
+- **Where a size comes from.** `--size small|medium|large|auto` on `styr new` and `styr ask` (used when `styr ask` has to start the agent; a helper that's already running keeps its model), `size = "…"` on a job in `.styrman/jobs.toml` (docs/jobs.md), and the **Size** picker in the app's New session (Default, Small, Medium, Large). With no size the agent starts as before, on its own default.
+- **Agents judge the size.** The peers skill Styrman installs tells agents to pass `--size` with their own judgment: small for a lookup, a rename or a one-file fix; medium for a feature in a few files; large for design, a tricky bug or a wide refactor; and, when a helper started small struggles, to start a new one bigger rather than push it.
+- **`auto`** (for people): a cheap, deterministic and rough guess from the prompt: its length, words like *refactor*, *design*, *investigate*, *why* (bigger) or *rename*, *typo*, *format* (smaller), and how many files it names. The session says it was guessed and from what.
+- **What you see.** A sized session records its size, the model and effort it got and why ("small task → haiku (low effort)"; "guessed large task (80 words, “refactor”) → opus (high effort)"). The app shows it in the session's info, and `styr status` has a MODEL column with the reason under the row.
+- **Budget routing still applies.** If the agent asked for is near its limit (a 5-hour or weekly window over 90%, or it said it's out), a sized start goes to the installed, verified agent with most room, and the size maps through that agent's table ("…; claude near its limit (5h 95%), so codex"). A model asked for by name stays with its agent. A handoff (`styr handoff`, **Continue with …**) keeps the session's size through the new agent's table.
+- **How it went** (`styr config sizes --stats`): per repo, agent and size, the runs in the last 90 days, how many ran checks and how many of those failed, errors, average turns, and how many were asked again with a bigger size soon after (same asker, same repo, within 6 hours). Nothing changes on its own; when a repo's small runs fail checks much more often than its medium ones, a suggestion line says so.
 
 ## How it works
 

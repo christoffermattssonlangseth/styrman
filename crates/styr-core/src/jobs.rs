@@ -50,6 +50,9 @@ pub struct JobInfo {
     /// until someone accepts it (see `JobsFilePending`).
     #[serde(default)]
     pub waiting_acceptance: bool,
+    /// The task size the file gives (`size = "small"`): picks the agent's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::size::SizeAsk>,
 }
 
 /// A jobs file nobody has accepted yet (new, or changed since it was accepted,
