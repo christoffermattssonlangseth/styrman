@@ -4,6 +4,8 @@ import SwiftUI
 struct MacInboxView: View {
     @Environment(Machines.self) private var machines
     @Environment(MacAppState.self) private var appState
+    @State private var selectedJob: JobRun?
+    @State private var selectedJobConnection: DaemonConnection?
 
     private var waiting: [(DaemonConnection, SessionSummary)] {
         var rows: [(DaemonConnection, SessionSummary)] = []
@@ -23,7 +25,18 @@ struct MacInboxView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if waiting.isEmpty {
+                ForEach(machines.jobInbox, id: \.key) { entry in
+                    Button {
+                        selectedJobConnection = entry.connection
+                        selectedJob = entry.run
+                    } label: {
+                        JobRunRow(run: entry.run, machine: machines.several ? entry.connection.host : nil)
+                            .padding(Theme.Spacing.lg)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
+                    }
+                    .buttonStyle(.plain)
+                }
+                if waiting.isEmpty && machines.jobInbox.isEmpty {
                     ContentUnavailableView(
                         "All Caught Up",
                         systemImage: "checkmark.circle",
@@ -73,6 +86,14 @@ struct MacInboxView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .sheet(item: $selectedJob) { run in
+            if let connection = selectedJobConnection {
+                JobRunSheet(connection: connection, runId: run.id, initialRun: run) { id, connection in
+                    selectedJob = nil
+                    machines.request(id, on: connection)
+                }
+            }
+        }
     }
 
     private func latestReply(_ tl: SessionTimeline) -> String? {

@@ -258,6 +258,47 @@ pub enum ClientMsg {
         miles: f64,
         coins: u32,
     },
+    /// Recurring jobs and their runs (docs/jobs.md), answered with `Jobs`. `repo`:
+    /// a folder inside one repository, or every repository the phone may see.
+    GetJobs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
+    /// Start a run of `job` now (answered with `Jobs`).
+    RunJobNow {
+        repo: String,
+        job: String,
+    },
+    /// Pause (or, `paused: false`, resume) a job's schedule or watch (answered with `Jobs`).
+    PauseJob {
+        repo: String,
+        job: String,
+        paused: bool,
+    },
+    /// Approve a ready or failed run: fast-forward its base, or keep its branch
+    /// (answered with `JobRunReviewed`).
+    ApproveJobRun {
+        run: String,
+    },
+    /// Discard a run: its worktree and branch go (answered with `JobRunReviewed`).
+    DiscardJobRun {
+        run: String,
+    },
+    /// A run's branch against its base (answered with `JobRunDiff`).
+    GetJobRunDiff {
+        run: String,
+    },
+    /// Accept a repository's new or changed jobs file, the version with
+    /// `sha256` (answered with `Jobs`).
+    AcceptJobsFile {
+        repo: String,
+        sha256: String,
+    },
+    /// Measure a run's branch again and rerun its checks, e.g. after it moved
+    /// (answered with `JobRunRechecked`).
+    RecheckJobRun {
+        run: String,
+    },
     GetIdeas,
     SaveIdea {
         idea: Idea,
@@ -591,6 +632,38 @@ pub enum ServerMsg {
         /// The asking person's place, also when it is below the top ten.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         place: Option<u32>,
+    },
+    /// Recurring jobs and their latest runs (newest first), on `GetJobs` and,
+    /// for every repository the phone may see, whenever a job or run changes.
+    Jobs {
+        jobs: Vec<crate::jobs::JobInfo>,
+        runs: Vec<crate::jobs::JobRun>,
+        #[serde(default)]
+        errors: Vec<crate::jobs::JobsFileError>,
+        /// Jobs files waiting for someone to accept them: nothing in them runs.
+        #[serde(default)]
+        pending: Vec<crate::jobs::JobsFilePending>,
+    },
+    /// A run measured and checked again, and what came of it in words.
+    JobRunRechecked {
+        run: Box<crate::jobs::JobRun>,
+        message: String,
+    },
+    /// An approved or discarded run, and what happened in words.
+    JobRunReviewed {
+        run: Box<crate::jobs::JobRun>,
+        message: String,
+    },
+    /// A run's branch against its base commit: a unified diff (cut past 400 KB,
+    /// `truncated`) and `git diff --stat`.
+    JobRunDiff {
+        run: String,
+        branch: String,
+        base: String,
+        stat: String,
+        diff: String,
+        #[serde(default)]
+        truncated: bool,
     },
     AllowRules {
         rules: Vec<AllowRule>,

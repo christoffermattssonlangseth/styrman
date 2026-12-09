@@ -145,6 +145,11 @@ final class DaemonConnection {
     /// Standing rules on this machine (global + per-folder).
     private(set) var rules: [Rule] = []
     private(set) var rulesLoaded = false
+    private(set) var jobs: JobsSnapshot?
+    private(set) var jobsSupported = true
+    private(set) var jobRunDiff: JobRunDiff?
+    private(set) var jobReviews: [String: (run: JobRun, message: String)] = [:]
+
     /// Shared notes and pending proposals on this machine (what rules became).
     private(set) var notes: [Note] = []
     private(set) var notesLoaded = false
@@ -332,6 +337,9 @@ final class DaemonConnection {
         usageSupported = false
         rules = []
         rulesLoaded = false
+        jobs = nil
+        jobRunDiff = nil
+        jobReviews = [:]
         notes = []
         notesLoaded = false
         sailBoards = [:]
@@ -365,6 +373,9 @@ final class DaemonConnection {
         usageSupported = false
         rules = []
         rulesLoaded = false
+        jobs = nil
+        jobRunDiff = nil
+        jobReviews = [:]
         notes = []
         notesLoaded = false
         sailBoards = [:]
@@ -567,6 +578,8 @@ final class DaemonConnection {
             // Notes (and agents' proposals, for the Inbox).
             notesSupported = true
             send(.getNotes)
+            jobsSupported = true
+            getJobs()
             sailBoardSupported = true
             briefsSupported = true
             send(.getBriefs)
@@ -687,6 +700,17 @@ final class DaemonConnection {
         case .rules(let list):
             rules = list
             rulesLoaded = true
+        case .jobs(let snapshot):
+            jobs = snapshot
+            jobsSupported = true
+        case .jobRunReviewed(let run, let message), .jobRunRechecked(let run, let message):
+            jobReviews[run.id] = (run, message)
+            if let snapshot = jobs {
+                jobs = JobsSnapshot(jobs: snapshot.jobs, runs: snapshot.runs.map { $0.id == run.id ? run : $0 },
+                                    errors: snapshot.errors, pending: snapshot.pending)
+            }
+        case .jobRunDiff(let diff):
+            jobRunDiff = diff
         case .notes(let list):
             notes = list
             notesLoaded = true
@@ -766,6 +790,14 @@ final class DaemonConnection {
             if Self.allowRuleMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
                 allowRulesSupported = false
                 allowRulesLoaded = true
+                break
+            }
+            if Self.newerJobMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
+                lastError = "This Mac’s Styrman is too old for that. Update it to accept jobs files or recheck runs."
+                break
+            }
+            if Self.jobMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
+                jobsSupported = false
                 break
             }
             // A Mac whose Styrman predates notes: Rules shows its rules, no alert.
@@ -873,6 +905,34 @@ final class DaemonConnection {
                                        "accept_note", "dismiss_note", "propose_note"]
     private static let allowRuleMessages = ["get_allow_rules", "add_allow_rule", "delete_allow_rule",
                                             "snooze_allow_suggestion", "set_learn_approvals"]
+
+    private static let jobMessages = ["get_jobs", "run_job_now", "pause_job", "approve_job_run",
+                                      "discard_job_run", "get_job_run_diff"]
+    /// Newer than the first jobs messages: a Mac without them still has jobs.
+    private static let newerJobMessages = ["accept_jobs_file", "recheck_job_run"]
+
+    func getJobs() {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard state == .connected, jobsSupported else { return }
+        send(.getJobs())
+    }
+
+    func canManageJobs(in repo: String) -> Bool {
+        !teamModeSupported || isTeamOwner || canManageWorkspaceRules(for: repo)
+    }
+
+    func sendJobAction(_ message: ClientMsg, repo: String) {
+        guard state == .connected, jobsSupported, canManageJobs(in: repo) else { return }
+        send(message) { [weak self] in self?.lastError = "The job request didn't reach the Mac. Try again." }
+    }
+
+    func getJobRunDiff(_ run: String) {
+        guard state == .connected, jobsSupported else { return }
+        jobRunDiff = nil
+        send(.getJobRunDiff(run: run)) { [weak self] in self?.lastError = "Couldn't request the diff. Try again." }
+    }
 
     // MARK: Sailing board
 

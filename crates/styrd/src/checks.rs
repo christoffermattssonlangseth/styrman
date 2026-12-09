@@ -917,7 +917,7 @@ impl Checks {
         self.me.get()?.upgrade()
     }
 
-    fn shell(&self) -> Shell {
+    pub(crate) fn shell(&self) -> Shell {
         self.shell.get().cloned().unwrap_or_else(Shell::user)
     }
 
@@ -1002,6 +1002,18 @@ impl Daemon {
         let Some(me) = self.checks.daemon() else {
             return;
         };
+        // A recurring job's run checks its worktree itself when it ends.
+        if self
+            .lock()
+            .store
+            .job_run_for_session(rec.id.as_str())
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            self.checks.state().starts.remove(&rec.id);
+            return;
+        }
         if !self.checks.state().starts.contains_key(&rec.id) {
             return; // a turn we didn't see begin (styrd started mid-turn)
         }

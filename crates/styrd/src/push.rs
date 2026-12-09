@@ -574,15 +574,16 @@ pub fn notification_for(
     }
 }
 
-/// Whether a phone's settings let `category` through. Approvals and errors need
-/// notifications on; finished turns and new sessions also "when a turn finishes".
+/// Whether a phone's settings let `category` through. Approvals, errors and a
+/// job run that's ready or failed need notifications on; finished turns and
+/// new sessions also "when a turn finishes".
 /// A test push (no category) always goes.
 pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
     match category {
         None => true,
         Some(
             "PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN" | "AGENT_UPDATE" | "DECK"
-            | "HANDOFF" | "BRIEF" | "BUDGET",
+            | "HANDOFF" | "BRIEF" | "BUDGET" | "JOB",
         ) => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
@@ -627,6 +628,13 @@ impl Daemon {
             // An agent update is about this Mac: for its owner's phones, like admin news.
             let can_receive = if matches!(n.category, Some("ADMIN" | "AGENT_UPDATE" | "BRIEF")) {
                 self.can_receive_admin(&d.id)
+            } else if n.category == Some("JOB") {
+                // A job run is for those who see its repository's jobs, with or
+                // without a session (a run that couldn't start has none).
+                self.can_receive_job_push(&d.id, n.request.as_deref()).unwrap_or_else(|error| {
+                    tracing::warn!(%error, device = %d.id, "could not resolve job push recipients");
+                    false
+                })
             } else {
                 self.can_receive_notification(
                     &d.id, n.session.as_ref(), n.request.as_deref().filter(|_| n.category == Some("PERMISSION")),
@@ -917,6 +925,9 @@ mod tests {
         assert!(wants(&needs_you, Some("TURN_FAILED")));
         assert!(!wants(&needs_you, Some("TURN")));
         assert!(!wants(&needs_you, Some("SHARED")));
+        // A job run that's ready or failed waits for you: not a finished turn.
+        assert!(wants(&needs_you, Some("JOB")));
+        assert!(!wants(&off, Some("JOB")));
         // `styr push test` always arrives.
         assert!(wants(&off, None));
     }

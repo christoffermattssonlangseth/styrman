@@ -10,6 +10,7 @@ struct MorningBrief: Codable, Equatable, Sendable {
     let worked: [Work]
     let waiting: [Waiting]
     let broke: [Broke]
+    let jobs: [JobRun]
 
     struct Work: Codable, Equatable, Sendable, Identifiable {
         let session: String
@@ -114,17 +115,18 @@ struct MorningBrief: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case worked, waiting, broke
+        case worked, waiting, broke, jobs
         case sinceMs = "since_ms"
         case untilMs = "until_ms"
     }
 
-    init(sinceMs: Int64, untilMs: Int64, worked: [Work], waiting: [Waiting], broke: [Broke]) {
+    init(sinceMs: Int64, untilMs: Int64, worked: [Work], waiting: [Waiting], broke: [Broke], jobs: [JobRun] = []) {
         self.sinceMs = sinceMs
         self.untilMs = untilMs
         self.worked = worked
         self.waiting = waiting
         self.broke = broke
+        self.jobs = jobs
     }
 
     init(from decoder: Decoder) throws {
@@ -134,9 +136,10 @@ struct MorningBrief: Codable, Equatable, Sendable {
         worked = try c.decodeIfPresent(Lossy<Work>.self, forKey: .worked)?.values ?? []
         waiting = try c.decodeIfPresent(Lossy<Waiting>.self, forKey: .waiting)?.values ?? []
         broke = try c.decodeIfPresent(Lossy<Broke>.self, forKey: .broke)?.values ?? []
+        jobs = try c.decodeIfPresent(Lossy<JobRun>.self, forKey: .jobs)?.values ?? []
     }
 
-    var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty }
+    var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty }
 
     /// "4 sessions worked, 2 waiting for you, 1 broke", as the push says it.
     static func headline(worked: Int, waiting: Int, broke: Int) -> String {
@@ -147,7 +150,22 @@ struct MorningBrief: Codable, Equatable, Sendable {
         return parts.isEmpty ? "All quiet" : parts.joined(separator: ", ")
     }
 
-    var headline: String { Self.headline(worked: worked.count, waiting: waiting.count, broke: broke.count) }
+    var jobsHeadline: String? {
+        guard !jobs.isEmpty else { return nil }
+        let ready = jobs.filter { $0.outcome == .ready && $0.needsReview }.count
+        let failed = jobs.filter { $0.outcome == .failed }.count
+        let count = jobs.count == 1 ? "1 job ran" : "\(jobs.count) jobs ran"
+        var details: [String] = []
+        if ready > 0 { details.append(ready == 1 ? "1 change to review" : "\(ready) changes to review") }
+        if failed > 0 { details.append("\(failed) failed") }
+        return details.isEmpty ? count : "\(count): \(details.joined(separator: ", "))"
+    }
+
+    var headline: String {
+        let activity = Self.headline(worked: worked.count, waiting: waiting.count, broke: broke.count)
+        guard let jobsHeadline else { return activity }
+        return activity == "All quiet" ? jobsHeadline : "\(activity) · \(jobsHeadline)"
+    }
 
     /// "the last 16 hours", "the last 25 minutes"
     static func span(ms: Int64) -> String {

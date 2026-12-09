@@ -394,6 +394,7 @@ struct FileReviewView: View {
     let file: FileDiff
     let agent: AgentKind
     @Binding var review: ReviewDraft
+    var readOnly = false
     @State private var editing: ReviewEditTarget?
     /// Where a several-line comment starts, while choosing where it ends.
     @State private var rangeStart: Int?
@@ -403,7 +404,7 @@ struct FileReviewView: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(file.lines.enumerated()), id: \.offset) { i, l in
                     row(l, at: i)
-                    if let rl = ReviewLine(l) {
+                    if !readOnly, let rl = ReviewLine(l) {
                         ForEach(review.comments(on: file.path, at: rl)) { c in bubble(c) }
                     }
                 }
@@ -440,38 +441,49 @@ struct FileReviewView: View {
             Text(l.text.isEmpty ? "⋯" : l.text).font(.caption).foregroundStyle(.tertiary)
                 .padding(.horizontal, 12).padding(.vertical, 4)
         default:
-            let inRange = rangeStart == i
-            Button { tapped(i) } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(l.new.map(String.init) ?? l.old.map(String.init) ?? "")
-                        .foregroundStyle(.tertiary).frame(width: 36, alignment: .trailing)
-                    Text(l.kind == .added ? "+" : l.kind == .removed ? "−" : " ")
-                        .foregroundStyle(l.kind == .added ? Theme.diffAdded : Theme.diffRemoved)
-                    Text(l.text.isEmpty ? " " : l.text)
-                        .foregroundStyle(l.kind == .context ? .secondary : .primary)
-                        .fixedSize()
-                }
-                .font(.system(.caption, design: .monospaced))
-                .padding(.horizontal, 8).padding(.vertical, 2)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .background(l.kind == .added ? Theme.diffAdded.opacity(0.14)
-                            : l.kind == .removed ? Theme.diffRemoved.opacity(0.14) : .clear)
-                .overlay(alignment: .leading) {
-                    if inRange { Rectangle().fill(Theme.color(for: agent)).frame(width: 3) }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(accessibilityName(l))
-            .accessibilityHint(rangeStart == nil ? "Comment on this line" : "End the range here and comment")
-            .accessibilityAction(named: "Comment on several lines from here") { rangeStart = i }
-            .contextMenu {
-                Button("Comment", systemImage: "text.bubble") { rangeStart = nil; comment(i...i) }
-                Button("Comment on several lines…", systemImage: "text.line.first.and.arrowtriangle.forward") {
-                    rangeStart = i
-                }
+            if readOnly {
+                lineContent(l, inRange: false).textSelection(.enabled)
+            } else {
+                commentableLine(l, at: i)
             }
         }
+    }
+
+    private func commentableLine(_ l: FileDiff.Line, at i: Int) -> some View {
+        Button { tapped(i) } label: {
+            lineContent(l, inRange: rangeStart == i)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityName(l))
+        .accessibilityHint(rangeStart == nil ? "Comment on this line" : "End the range here and comment")
+        .accessibilityAction(named: "Comment on several lines from here") { rangeStart = i }
+        .contextMenu {
+            Button("Comment", systemImage: "text.bubble") { rangeStart = nil; comment(i...i) }
+            Button("Comment on several lines…", systemImage: "text.line.first.and.arrowtriangle.forward") {
+                rangeStart = i
+            }
+        }
+    }
+
+    private func lineContent(_ l: FileDiff.Line, inRange: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(l.new.map(String.init) ?? l.old.map(String.init) ?? "")
+                .foregroundStyle(.tertiary).frame(width: 36, alignment: .trailing)
+            Text(l.kind == .added ? "+" : l.kind == .removed ? "−" : " ")
+                .foregroundStyle(l.kind == .added ? Theme.diffAdded : Theme.diffRemoved)
+            Text(l.text.isEmpty ? " " : l.text)
+                .foregroundStyle(l.kind == .context ? .secondary : .primary)
+                .fixedSize()
+        }
+        .font(.system(.caption, design: .monospaced))
+        .padding(.horizontal, 8).padding(.vertical, 2)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .background(l.kind == .added ? Theme.diffAdded.opacity(0.14)
+                    : l.kind == .removed ? Theme.diffRemoved.opacity(0.14) : .clear)
+        .overlay(alignment: .leading) {
+            if inRange { Rectangle().fill(Theme.color(for: agent)).frame(width: 3) }
+        }
+        .contentShape(Rectangle())
     }
 
     /// A tap comments on the line, or ends a range begun with a long-press.

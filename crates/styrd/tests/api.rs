@@ -498,17 +498,26 @@ async fn screen_permission_reaches_a_watching_phone_live() {
         .unwrap()
         .unwrap();
     assert_eq!(r, Response::SelectOption { index: 1 });
-    let audit = d
-        .call(Request::Audit {
-            since_ms: 0,
-            limit: 1,
-            person: None,
-        })
-        .await;
-    let Response::Audit { entries } = audit else {
-        panic!("{audit:?}")
-    };
-    assert_eq!(entries[0].kind, styr_core::audit::AuditKind::Deny);
+    // The audit entry is written after the answer goes out: wait for it.
+    let mut entries = vec![];
+    for _ in 0..100 {
+        let audit = d
+            .call(Request::Audit {
+                since_ms: 0,
+                limit: 1,
+                person: None,
+            })
+            .await;
+        let Response::Audit { entries: e } = audit else {
+            panic!("{audit:?}")
+        };
+        if e.first().is_some_and(|e| e.kind == styr_core::audit::AuditKind::Deny) {
+            entries = e;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(entries.first().map(|e| e.kind), Some(styr_core::audit::AuditKind::Deny));
     assert_eq!(entries[0].session.as_deref(), Some(sid.as_str()));
     d.stop().await;
 }
@@ -1756,5 +1765,296 @@ async fn sailing_runs_make_a_board_per_workspace() {
     )
     .await;
     assert_eq!(sail_board(&mut owner_ws).await, (None, vec![], None));
+    d.stop().await;
+}
+
+/// A repository with a commit and `jobs` as its jobs file.
+fn jobs_repo(dir: &std::path::Path, jobs: &str) {
+    std::fs::create_dir_all(dir.join(".styrman")).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README"), "hi\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "first"]);
+    std::fs::write(dir.join(".styrman/jobs.toml"), jobs).unwrap();
+}
+
+/// The next `jobs` message a phone receives that `pred` accepts.
+async fn jobs_msg(
+    ws: &mut Ws,
+    pred: impl Fn(&[styr_core::jobs::JobInfo], &[styr_core::jobs::JobRun]) -> bool,
+) -> (
+    Vec<styr_core::jobs::JobInfo>,
+    Vec<styr_core::jobs::JobRun>,
+    Vec<styr_core::jobs::JobsFileError>,
+    Vec<styr_core::jobs::JobsFilePending>,
+) {
+    loop {
+        match recv(ws).await {
+            ServerMsg::Jobs {
+                jobs,
+                runs,
+                errors,
+                pending,
+            } if pred(&jobs, &runs) => {
+                return (jobs, runs, errors, pending);
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}
+
+/// The next message that isn't a (broadcast) `jobs` list.
+async fn not_jobs(ws: &mut Ws) -> ServerMsg {
+    loop {
+        match recv(ws).await {
+            ServerMsg::Jobs { .. } => {}
+            other => return other,
+        }
+    }
+}
+
+/// Recurring jobs (docs/jobs.md) over the phone protocol and `styr jobs`: the
+/// list, pausing, a run that can't start, review refusals, a broken file, and in
+/// team mode who sees and may act on which repository's jobs. No agent is ever
+/// started here (the job's base branch doesn't exist).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recurring_jobs_over_the_phone() {
+    use styr_core::jobs::{JobOutcome, JobsRequest, JobsResponse, TriggerKind};
+    let d = Daemon::start().await;
+    let root = d.paths.data_dir.canonicalize().unwrap();
+    let inside = root.join("harbour/app");
+    let outside = root.join("lab");
+    let jobs = "[[job]]\nname = \"deps\"\nagent = \"claude\"\nschedule = \"daily 03:00\"\nbase = \"nope\"\nprompt = \"Update deps.\"\n\n[[job]]\nname = \"qc\"\nagent = \"codex\"\nwatch = \"data/in\"\nprompt = \"QC.\"\n";
+    jobs_repo(&inside, jobs);
+    jobs_repo(&outside, jobs);
+    let inside_s = inside.to_string_lossy().into_owned();
+    let outside_s = outside.to_string_lossy().into_owned();
+
+    // `styr jobs check`.
+    let Response::Jobs {
+        jobs: JobsResponse::Check { jobs: checked },
+    } = d
+        .call(Request::Jobs {
+            jobs: JobsRequest::Check {
+                repo: outside_s.clone(),
+            },
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(checked.len(), 2);
+    assert_eq!(checked[0].next.len(), 3);
+    assert!(checked[1].trigger.starts_with("watch data/in"));
+
+    let (url, token) = paired_phone(&d).await;
+    let mut ws = open_team_socket(&url, &token).await;
+    send(&mut ws, json!({"type": "get_jobs", "repo": inside_s})).await;
+    // The answer (not a broadcast of every repository's jobs).
+    let (list, runs, errors, pending) = jobs_msg(&mut ws, |j, _| {
+        !j.is_empty() && j.iter().all(|j| j.repo == inside_s)
+    })
+    .await;
+    assert_eq!(list.len(), 2);
+    assert!(runs.is_empty() && errors.is_empty());
+    assert_eq!(list[0].repo, inside_s);
+    assert_eq!(list[0].repo_name, "app");
+    assert_eq!(list[0].trigger, TriggerKind::Schedule);
+    // A jobs file nobody accepted: nothing in it runs or can be run.
+    assert!(list.iter().all(|j| j.waiting_acceptance && j.next_run_ms.is_none()));
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].first && pending[0].changes.len() == 2, "{pending:?}");
+    send(
+        &mut ws,
+        json!({"type": "run_job_now", "repo": inside_s, "job": "deps"}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = not_jobs(&mut ws).await else {
+        panic!()
+    };
+    assert!(message.contains("nobody has accepted it"), "{message}");
+    send(
+        &mut ws,
+        json!({"type": "accept_jobs_file", "repo": inside_s, "sha256": pending[0].sha256}),
+    )
+    .await;
+    let (list, _, _, pending) = jobs_msg(&mut ws, |j, _| {
+        j.iter().any(|j| j.repo == inside_s && !j.waiting_acceptance)
+    })
+    .await;
+    assert!(pending.iter().all(|p| p.repo != inside_s));
+    assert!(list[0].next_run_ms.is_some());
+    assert_eq!(list[1].watch.as_deref(), Some("data/in"));
+    assert_eq!(list[1].min_gap_minutes, Some(30));
+
+    send(
+        &mut ws,
+        json!({"type": "pause_job", "repo": inside_s, "job": "deps", "paused": true}),
+    )
+    .await;
+    let (list, ..) = jobs_msg(&mut ws, |j, _| j.iter().any(|j| j.paused)).await;
+    let deps = list.iter().find(|j| j.name == "deps" && j.repo == inside_s).unwrap();
+    assert_eq!(deps.next_run_ms, None);
+
+    // Run by hand (paused or not): the base doesn't exist, so it fails at once.
+    send(
+        &mut ws,
+        json!({"type": "run_job_now", "repo": inside_s, "job": "deps"}),
+    )
+    .await;
+    let (_, runs, ..) = jobs_msg(&mut ws, |_, r| {
+        r.iter().any(|r| r.outcome == JobOutcome::Failed)
+    })
+    .await;
+    let run = runs[0].clone();
+    assert!(run.reason.as_deref().unwrap().contains("no branch nope"), "{run:?}");
+    assert!(!run.needs_review && run.branch.is_none() && run.session.is_none());
+    for t in ["approve_job_run", "discard_job_run", "get_job_run_diff"] {
+        send(&mut ws, json!({"type": t, "run": run.id})).await;
+        let ServerMsg::Error { message, .. } = not_jobs(&mut ws).await else {
+            panic!("{t}")
+        };
+        assert!(message.contains("nothing to") || message.contains("no branch"), "{t}: {message}");
+    }
+    send(
+        &mut ws,
+        json!({"type": "run_job_now", "repo": inside_s, "job": "nope"}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = not_jobs(&mut ws).await else {
+        panic!()
+    };
+    assert!(message.contains("no job \"nope\""), "{message}");
+
+    // A broken file shows as an error beside the others.
+    send(&mut ws, json!({"type": "get_jobs", "repo": outside_s})).await;
+    jobs_msg(&mut ws, |j, _| j.iter().any(|j| j.repo == outside_s)).await;
+    std::fs::write(outside.join(".styrman/jobs.toml"), "[[job]]\nnmae = \"x\"\n").unwrap();
+    send(&mut ws, json!({"type": "get_jobs"})).await;
+    let (list, _, errors, _) = jobs_msg(&mut ws, |j, _| j.iter().all(|j| j.repo == inside_s)).await;
+    assert_eq!(list.len(), 2);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("did you mean \"name\""));
+    std::fs::write(outside.join(".styrman/jobs.toml"), jobs).unwrap();
+
+    // Team mode: a member sees only their workspace's jobs and can't act; an
+    // approver acts only in their workspaces.
+    let _owner = add_team_person(&d, "Ana", "owner").await;
+    let member = add_team_person(&d, "Mia", "member").await;
+    let approver = add_team_person(&d, "Abe", "approver").await;
+    assert_eq!(
+        d.call(Request::AddWorkspace {
+            path: root.join("harbour"),
+            name: Some("Harbour".into())
+        })
+        .await,
+        Response::Ok
+    );
+    for (p, a) in [(&member, false), (&approver, true)] {
+        assert_eq!(
+            d.call(Request::SetWorkspacePerson {
+                workspace: "Harbour".into(),
+                person: p.id.clone(),
+                approver: a,
+                remove: false,
+            })
+            .await,
+            Response::Ok
+        );
+    }
+    enable_team_mode(&d).await;
+    let (url, member_phone) = pair_for_person(&d, &member.id).await;
+    let mut member_ws = open_team_socket(&url, &member_phone.token).await;
+    send(&mut member_ws, json!({"type": "get_jobs"})).await;
+    let (list, runs, ..) = jobs_msg(&mut member_ws, |j, _| !j.is_empty()).await;
+    assert!(list.iter().all(|j| j.repo == inside_s), "{list:?}");
+    assert_eq!(runs.len(), 1);
+    // A member can't make another repository's jobs live by asking about it,
+    // nor learn whether a path exists by trying to act on it.
+    let secret = root.join("secret");
+    jobs_repo(&secret, jobs);
+    send(
+        &mut member_ws,
+        json!({"type": "get_jobs", "repo": secret.to_string_lossy()}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = not_jobs(&mut member_ws).await else {
+        panic!()
+    };
+    assert!(message.contains("isn't in one of your workspaces"), "{message}");
+    for (t, repo) in [
+        ("run_job_now", "/no/such/repo"),
+        ("pause_job", "/no/such/repo"),
+        ("accept_jobs_file", inside_s.as_str()),
+    ] {
+        send(
+            &mut member_ws,
+            json!({"type": t, "repo": repo, "job": "deps", "paused": true, "sha256": "x"}),
+        )
+        .await;
+        let ServerMsg::Error { message, .. } = not_jobs(&mut member_ws).await else {
+            panic!("{t}")
+        };
+        assert!(message.starts_with("Not allowed:"), "{t}: {message}");
+    }
+    send(
+        &mut member_ws,
+        json!({"type": "run_job_now", "repo": inside_s, "job": "deps"}),
+    )
+    .await;
+    let reply = not_jobs(&mut member_ws).await;
+    assert!(
+        matches!(&reply, ServerMsg::Error { message, .. } if message.starts_with("Not allowed:")),
+        "{reply:?}"
+    );
+    let (url, approver_phone) = pair_for_person(&d, &approver.id).await;
+    let mut approver_ws = open_team_socket(&url, &approver_phone.token).await;
+    send(
+        &mut approver_ws,
+        json!({"type": "pause_job", "repo": outside_s, "job": "deps", "paused": true}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = not_jobs(&mut approver_ws).await else {
+        panic!()
+    };
+    assert!(message.contains("isn't in one of your workspaces"), "{message}");
+    send(
+        &mut approver_ws,
+        json!({"type": "pause_job", "repo": inside_s, "job": "deps", "paused": false}),
+    )
+    .await;
+    let (list, ..) = jobs_msg(&mut approver_ws, |j, _| {
+        j.iter().any(|j| j.name == "deps" && !j.paused)
+    })
+    .await;
+    assert!(list.iter().all(|j| j.repo == inside_s));
+    // An approver outside their workspaces: refused before the path is looked at.
+    send(
+        &mut approver_ws,
+        json!({"type": "run_job_now", "repo": "/no/such/repo", "job": "deps"}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = not_jobs(&mut approver_ws).await else {
+        panic!()
+    };
+    assert!(message.contains("isn't in one of your workspaces"), "{message}");
+    // The member's question didn't register the secret repository.
+    let (url, owner_phone) = pair_for_person(&d, &_owner.id).await;
+    let mut owner_ws = open_team_socket(&url, &owner_phone.token).await;
+    send(&mut owner_ws, json!({"type": "get_jobs"})).await;
+    let (list, ..) = jobs_msg(&mut owner_ws, |j, _| !j.is_empty()).await;
+    let secret_s = secret.to_string_lossy();
+    assert!(list.iter().all(|j| j.repo != secret_s), "{list:?}");
     d.stop().await;
 }

@@ -37,18 +37,26 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         didSet {
             openPendingSession()
             openPendingDeck()
+            openPendingJob()
         }
     }
     /// A tapped notification's session (and machine, when known), held until the
     /// machines exist: when a tap launches the app, iOS often delivers it before the
     /// scene is active.
     private var pendingSession: (id: String, machine: String?)?
+    private var pendingJob: Machines.RequestedJob?
     private var pendingDeck: (id: String, machine: String?)?
 
     private func openPendingSession() {
         guard let machines, let p = pendingSession else { return }
         pendingSession = nil
         machines.open(session: p.id, machine: p.machine)
+    }
+
+    private func openPendingJob() {
+        guard let machines, let pendingJob else { return }
+        machines.requestedJob = pendingJob
+        self.pendingJob = nil
     }
 
     private func openPendingDeck() {
@@ -104,6 +112,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                                    hiddenPreviewsBodyPlaceholder: "Cards to review", options: []),
             UNNotificationCategory(identifier: "HANDOFF", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Handed you an item", options: []),
+            UNNotificationCategory(identifier: "JOB", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Job finished", options: []),
             UNNotificationCategory(identifier: "BRIEF", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Morning brief", options: []),
         ])
@@ -219,6 +229,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                 n.userInfo = ["request": requestId, "machine": machine ?? ""]
                 n.categoryIdentifier = "ADMIN"
                 try? await center.add(UNNotificationRequest(identifier: "admin-failed-\(requestId)", content: n, trigger: nil))
+            }
+            return
+        }
+        if content.categoryIdentifier == "JOB",
+           let job = Machines.RequestedJob(request: info["request"] as? String, machine: machine) {
+            await MainActor.run {
+                self.pendingJob = job
+                self.openPendingJob()
             }
             return
         }

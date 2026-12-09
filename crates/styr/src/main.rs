@@ -11,6 +11,7 @@ pub(crate) mod hook;
 pub(crate) mod launch;
 mod menu_probe;
 mod net;
+mod jobs;
 mod night;
 mod pty;
 mod restart;
@@ -137,6 +138,11 @@ enum Cmd {
     Ideas {
         #[command(subcommand)]
         action: Option<IdeasCmd>,
+    },
+    /// Recurring jobs: standing orders for an agent (.styrman/jobs.toml), each run a change to approve or discard.
+    Jobs {
+        #[command(subcommand)]
+        action: Option<jobs::JobsCmd>,
     },
     /// Overnight experiments: plan, check, start, and read the morning's verdict.
     Night {
@@ -977,6 +983,7 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Night { action } => night::run(action)?,
+        Cmd::Jobs { action } => jobs::run(action)?,
         Cmd::Results {
             action,
             all,
@@ -2194,6 +2201,12 @@ fn brief_text(b: &styr_core::morning::MorningBrief, now_ms: i64) -> String {
             );
         }
     }
+    if !b.jobs.is_empty() {
+        let _ = writeln!(out, "\nJobs");
+        for r in &b.jobs {
+            let _ = writeln!(out, "  {} · {}", r.repo_name, jobs::run_line(r, now_ms));
+        }
+    }
     if !b.broke.is_empty() {
         let _ = writeln!(out, "\nBroke");
         for x in &b.broke {
@@ -2407,6 +2420,7 @@ mod tests {
                 since_ms: now - 2 * 3600 * 1000,
             }],
             broke: vec![],
+            jobs: vec![],
         };
         let text = brief_text(&b, now);
         assert!(

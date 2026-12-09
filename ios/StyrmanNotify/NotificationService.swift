@@ -112,7 +112,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 content.userInfo["machine"] = machine
                 changed = true
             }
-            if let b {
+            if let b, unchanged.categoryIdentifier != "JOB" {
                 content.title = "\(b.agent) · \(b.repo)"
                 if let asked = b.asked { content.subtitle = "“\(asked)”" }
                 changed = true

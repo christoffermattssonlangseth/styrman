@@ -44,6 +44,8 @@ struct SessionListView: View {
     @AppStorage("decksExpanded") private var decksExpanded = false
     @State private var showNights = false
     @State private var showMorningBrief = false
+    @State private var showJobs = false
+    @State private var pushedJob: Machines.RequestedJob?
     @State private var showTerminals = false
     @State private var showFileBrowser = false
     @State private var showFleet = false
@@ -206,6 +208,10 @@ struct SessionListView: View {
                     NavigationStack {
                         InboxView(
                             open: { id in showInbox = false; show(id) },
+                            openJobSession: { id, conn in
+                                showInbox = false
+                                machines.request(id, on: conn)
+                            },
                             openDeck: { deck, conn in
                                 showInbox = false
                                 activeDeck = ActiveDeck(id: deck.id, titleHint: deck.title, connection: conn)
@@ -228,10 +234,22 @@ struct SessionListView: View {
                 .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
                 .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
                 .sheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
+                .sheet(isPresented: $showJobs) {
+                    JobsView { id, conn in
+                        showJobs = false
+                        machines.request(id, on: conn)
+                    }
+                }
+                .sheet(item: $pushedJob) { request in
+                    PushedJobSheet(request: request) { id, conn in
+                        pushedJob = nil
+                        machines.request(id, on: conn)
+                    }
+                }
                 .sheet(isPresented: $showMorningBrief) {
                     NavigationStack {
                         MorningBriefView(
-                            open: { id, _ in showMorningBrief = false; show(id) },
+                            open: { id, conn in showMorningBrief = false; machines.request(id, on: conn) },
                             openDeck: { id, title, conn in
                                 showMorningBrief = false
                                 activeDeck = ActiveDeck(id: id, titleHint: title, connection: conn)
@@ -276,6 +294,11 @@ struct SessionListView: View {
                         machines.requestedMorningBrief = false
                         showMorningBrief = true
                     }
+                }
+                .onChange(of: machines.requestedJob, initial: true) { _, request in
+                    guard let request else { return }
+                    machines.requestedJob = nil
+                    pushedJob = request
                 }
                 .onChange(of: machines.requestedDeck, initial: true) { _, req in
                     guard let req else { return }
@@ -351,6 +374,7 @@ struct SessionListView: View {
                 VStack(spacing: 0) {
                     MacSidebarPlace(title: "Inbox", symbol: inboxCount == 0 ? "tray" : "tray.full",
                                     badge: inboxCount) { showInbox = true }
+                    MacSidebarPlace(title: "Jobs", symbol: "clock.arrow.circlepath") { showJobs = true }
                     MacSidebarPlace(title: "Morning brief", symbol: "sun.horizon") { showMorningBrief = true }
                     MacSidebarPlace(title: "Command", symbol: "sparkles") { commandMode = true }
                     MacSidebarPlace(title: "Pipeline", symbol: "checklist") { showPipeline = true }
@@ -460,6 +484,7 @@ struct SessionListView: View {
         InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
                             cleared: InboxCleared.load()).count
             + machines.digestItems.count
+            + machines.jobInbox.count + machines.jobFileInbox.count
             + machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }.count
     }
 
@@ -505,6 +530,7 @@ struct SessionListView: View {
         // content never changes, so it stays put while you tap.
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
+                Button { showJobs = true } label: { Label("Jobs", systemImage: "clock.arrow.circlepath") }
                 Button { showMorningBrief = true } label: { Label("Morning brief", systemImage: "sun.horizon") }
                 Button { showResults = true } label: { Label("Results", systemImage: "photo.on.rectangle.angled") }
                 Button { showTerminals = true } label: { Label("Terminal", systemImage: "apple.terminal") }
@@ -583,6 +609,7 @@ struct SessionListView: View {
                 withAnimation(Theme.Motion.snappy) {
                     columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
                 }
+            case .showJobs: showJobs = true
             case .showInbox: showInbox = true
             case .showUsage: showUsage = true
             case .open(let n): if let id = shownOrder.dropFirst(n - 1).first { path = [id] }

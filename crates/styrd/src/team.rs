@@ -1154,7 +1154,7 @@ fn apply_admin(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::Need;
     use crate::idp::tests::{google_token, seed_google};

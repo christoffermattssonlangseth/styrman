@@ -24,6 +24,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
             UNNotificationCategory(identifier: "PERMISSION", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "ADMIN_ACT", actions: [adminApprove, adminDeny], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "ADMIN", actions: [adminApprove, adminDeny], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "JOB", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "TURN", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "TURN_FAILED", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "QUESTION", actions: [], intentIdentifiers: [], options: []),
@@ -52,7 +53,8 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let info = response.notification.request.content.userInfo
+        let content = response.notification.request.content
+        let info = content.userInfo
         let session = info["session"] as? String
         let machine = info["machine"] as? String
         let action = response.actionIdentifier
@@ -63,6 +65,15 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
            let option = info[action == "ALLOW" ? "allow" : "deny"] as? String,
            let creds = await CredentialStore.machine(for: session, named: machine) {
             try? await QuickAnswer.answer(creds, session: session, request: request, option: option)
+            return
+        }
+
+        if content.categoryIdentifier == "JOB",
+           let job = Machines.RequestedJob(request: info["request"] as? String, machine: machine) {
+            await MainActor.run {
+                NSApp.activate(ignoringOtherApps: true)
+                self.machines?.requestedJob = job
+            }
             return
         }
 
