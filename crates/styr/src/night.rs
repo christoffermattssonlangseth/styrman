@@ -1,6 +1,7 @@
-//! `styr night`: overnight experiments (docs/night-runs.md). Confirm nights with
-//! given variants for now: write a plan, check it, lock and start it, then read
-//! the morning's report and apply a variant as a branch.
+//! `styr night`: overnight experiments (docs/night-runs.md). Confirm nights compare
+//! given variants and give a verdict; explore nights send agents to try things and
+//! leave a notebook of leads (exploratory, never a win). Write a plan, check it,
+//! lock and start it, then read the morning's report or notebook and act on it.
 
 use super::{ago, client};
 use anyhow::{Context, Result, bail};
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use styr_core::event::now_ms;
 use styr_core::ipc::{Request, Response};
 use styr_core::night::{
-    NightDetail, NightKind, NightRequest, NightResponse, NightSummary, plan_template,
+    LeadAction, NightDetail, NightKind, NightRequest, NightResponse, NightSummary, plan_template,
 };
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -17,7 +18,7 @@ pub(crate) enum NightCmd {
     /// Write a plan to fill in: .styrman/nights/<name>.yaml.
     New {
         name: String,
-        /// An explore plan (checked, not run yet).
+        /// An explore plan: agents try a direction (or ideas) overnight.
         #[arg(long, conflicts_with = "confirm")]
         explore: bool,
         /// A confirm plan (the default).
@@ -41,8 +42,22 @@ pub(crate) enum NightCmd {
     Stop { id: String },
     /// Print a night's report (Markdown).
     Report { id: String },
-    /// Make a branch with a variant's change (never merges).
+    /// Confirm night: make a branch with a variant's change (never merges).
+    /// Explore night: apply a lead by its number, as an own branch is applied
+    /// (fast-forward only onto a clean checked-out base; failing checks stop the
+    /// first try).
     Apply { id: String, variant: String },
+    /// Explore night: write a draft confirm plan for a lead ("Confirm tonight").
+    /// It isn't locked or started.
+    Confirm { id: String, lead: u32 },
+    /// Explore night: discard a lead's branch and worktree (`--dead-end` for a
+    /// dead end's number).
+    Discard {
+        id: String,
+        lead: u32,
+        #[arg(long)]
+        dead_end: bool,
+    },
 }
 
 fn call(req: NightRequest, wait: bool) -> Result<NightResponse> {
@@ -195,8 +210,68 @@ fn print_detail(d: &NightDetail) {
     if let Some(e) = &s.error {
         println!("{e}");
     }
+    print_explore(s);
     if let Some(r) = &s.report_result_id {
-        println!("report: `styr night report {}` (result {r})", s.id);
+        let what = if s.kind == NightKind::Explore {
+            "notebook"
+        } else {
+            "report"
+        };
+        println!("{what}: `styr night report {}` (result {r})", s.id);
+    }
+}
+
+/// An explore night's attempts and notebook.
+fn print_explore(s: &NightSummary) {
+    for a in &s.attempts {
+        let idea = a
+            .idea_number
+            .map(|n| format!(" (idea {n})"))
+            .unwrap_or_default();
+        let outcome = a
+            .outcome
+            .as_deref()
+            .map(|o| format!("  {}", o.replace('_', " ")))
+            .unwrap_or_default();
+        let note = a
+            .note
+            .as_deref()
+            .map(|n| format!("  ({n})"))
+            .unwrap_or_default();
+        println!(
+            "  {:>2}. {:<7} {:<8} {:>3.0}%  {}{idea}{outcome}{note}",
+            a.index + 1,
+            a.agent.as_str(),
+            a.state,
+            a.progress * 100.0,
+            a.title
+        );
+    }
+    let Some(nb) = &s.notebook else { return };
+    println!("{} (exploratory)", nb.headline);
+    for (k, l) in nb.leads.iter().enumerate() {
+        let review = l
+            .review
+            .as_deref()
+            .map(|r| format!("  [{r}]"))
+            .unwrap_or_default();
+        println!("  lead {}: {}{review}", k + 1, l.title);
+        println!("      {}", l.evidence);
+        if let Some(b) = &l.branch {
+            println!("      branch {b}");
+        }
+    }
+    for (k, d) in nb.dead_ends.iter().enumerate() {
+        println!("  dead end {}: {}: {}", k + 1, d.title, d.why);
+    }
+    for r in &nb.refused {
+        println!("  refused: {} ({})", r.action, r.why);
+    }
+    if !nb.leads.is_empty() {
+        println!(
+            "Act on a lead: `styr night confirm {id} <lead>`, `styr night apply {id} <lead>`, `styr night discard {id} <lead>`",
+            id = s.id
+        );
     }
 }
 
@@ -240,7 +315,7 @@ pub(crate) fn run(cmd: NightCmd) -> Result<()> {
             println!("Fill it in, then `styr night check {name}`.");
         }
         NightCmd::Check { name } => {
-            println!("Checking {name} (the dry run tries the evaluation on 3 tasks)…");
+            println!("Checking {name}…");
             let NightResponse::Check { check } = call(
                 NightRequest::Check {
                     folder: here()?,
@@ -251,18 +326,26 @@ pub(crate) fn run(cmd: NightCmd) -> Result<()> {
             else {
                 bail!("unexpected response");
             };
-            println!(
-                "{} night, baseline {}, variants {}",
-                check.kind.as_str(),
-                check.baseline,
-                check.variants.join(", ")
-            );
-            println!(
-                "{} task(s), {} judged; plan sha256 {}",
-                check.tasks,
-                check.holdout_tasks,
-                &check.plan_sha256[..16]
-            );
+            if check.kind == NightKind::Explore {
+                println!(
+                    "explore night from {}; plan sha256 {}",
+                    check.baseline,
+                    &check.plan_sha256[..16]
+                );
+            } else {
+                println!(
+                    "{} night, baseline {}, variants {}",
+                    check.kind.as_str(),
+                    check.baseline,
+                    check.variants.join(", ")
+                );
+                println!(
+                    "{} task(s), {} judged; plan sha256 {}",
+                    check.tasks,
+                    check.holdout_tasks,
+                    &check.plan_sha256[..16]
+                );
+            }
             for t in &check.dry_run {
                 let m: Vec<String> = t.metrics.iter().map(|(k, v)| format!("{k}={v}")).collect();
                 println!(
@@ -358,13 +441,41 @@ pub(crate) fn run(cmd: NightCmd) -> Result<()> {
             };
             print!("{markdown}");
         }
-        NightCmd::Apply { id, variant } => {
-            let NightResponse::Applied { branch } =
-                call(NightRequest::Apply { id, variant }, false)?
+        NightCmd::Apply { id, variant } => match call(NightRequest::Apply { id, variant }, true)? {
+            NightResponse::Applied { branch } => {
+                println!("Made branch {branch}. Review it and merge it yourself if you want it.");
+            }
+            NightResponse::Lead { result } => println!("{}", result.message),
+            other => bail!("unexpected response: {other:?}"),
+        },
+        NightCmd::Confirm { id, lead } => {
+            let lead = lead.checked_sub(1).context("leads are numbered from 1")?;
+            let NightResponse::Confirmed { draft } =
+                call(NightRequest::Confirm { id, lead }, false)?
             else {
                 bail!("unexpected response");
             };
-            println!("Made branch {branch}. Review it and merge it yourself if you want it.");
+            println!("Wrote a draft confirm plan: {}", draft.path);
+            println!(
+                "It isn't locked or started. Fill in its evaluation, then `styr night check {}`.",
+                draft.name
+            );
+        }
+        NightCmd::Discard { id, lead, dead_end } => {
+            let lead = lead.checked_sub(1).context("numbers start at 1")?;
+            let NightResponse::Lead { result } = call(
+                NightRequest::Lead {
+                    id,
+                    lead,
+                    action: LeadAction::Discard,
+                    dead_end,
+                },
+                true,
+            )?
+            else {
+                bail!("unexpected response");
+            };
+            println!("{}", result.message);
         }
     }
     Ok(())

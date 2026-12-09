@@ -616,6 +616,76 @@ mod tests {
     }
 
     #[test]
+    fn an_explore_notebook_round_trips_with_every_key() {
+        let lead = NightLead {
+            title: "Cache tool schemas".into(),
+            evidence: "2 commits · checks passed".into(),
+            result_ids: vec!["r1".into()],
+            branch: Some("night/wide/1-codex".into()),
+            attempt: 0,
+            agent: Some(AgentKind::Codex),
+            session: Some("s1".into()),
+            commits: 2,
+            checks_state: Some("passed".into()),
+            checks: Some("1 passed".into()),
+            eval: vec![EvalNumber {
+                name: "score".into(),
+                value: 0.81,
+                base: Some(0.77),
+            }],
+            log: Some("# Cache\nOutcome: lead".into()),
+            idea_id: Some("i1".into()),
+            review: None,
+        };
+        let nb = NightNotebook {
+            leads: vec![lead],
+            dead_ends: vec![NightDeadEnd {
+                title: "Smaller model".into(),
+                why: "score dropped".into(),
+                attempt: 1,
+                agent: Some(AgentKind::Claude),
+                branch: None,
+                log: None,
+                idea_id: None,
+                review: None,
+            }],
+            refused: vec![NightRefusal {
+                at_ms: 5,
+                attempt: Some(1),
+                agent: Some(AgentKind::Claude),
+                action: "git push".into(),
+                why: "never at night".into(),
+            }],
+            allowed: 3,
+            headline: "Night wide: 1 lead, 1 dead end, 1 action refused".into(),
+        };
+        let v = serde_json::to_value(&nb).unwrap();
+        assert_eq!(v["leads"][0]["agent"], "codex");
+        assert_eq!(v["leads"][0]["eval"][0]["base"], 0.77);
+        assert!(v["leads"][0]["review"].is_null());
+        assert_eq!(v["dead_ends"][0]["agent"], "claude");
+        assert_eq!(v["refused"][0]["action"], "git push");
+        assert_eq!(serde_json::from_value::<NightNotebook>(v).unwrap(), nb);
+        // The design doc's minimal notebook still reads.
+        let old: NightNotebook = serde_json::from_str(
+            r#"{"leads": [{"title": "t", "evidence": "e", "result_ids": [], "branch": null}],
+                "dead_ends": [{"title": "d", "why": "w"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.leads[0].commits, 0);
+        assert!(old.refused.is_empty());
+        let r = NightRequest::Lead {
+            id: "n".into(),
+            lead: 0,
+            action: LeadAction::Discard,
+            dead_end: true,
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(s.contains(r#""action":"discard""#), "{s}");
+        assert_eq!(serde_json::from_str::<NightRequest>(&s).unwrap(), r);
+    }
+
+    #[test]
     fn requests_round_trip() {
         let r = NightRequest::Start {
             folder: Some("/w".into()),

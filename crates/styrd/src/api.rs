@@ -432,6 +432,11 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             "/v1/nights/{id}/confirm",
             post(night_api::confirm).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
+        .route("/v1/nights/{id}/leads/{n}/{action}", post(night_api::lead))
+        .route(
+            "/v1/nights/{id}/dead_ends/{n}/{action}",
+            post(night_api::dead_end),
+        )
         .route("/v1/decks", get(deck_api::list))
         .route("/v1/decks/{id}", get(deck_api::detail))
         .route("/v1/decks/{id}/items/{n}/image", get(deck_api::image))

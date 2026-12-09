@@ -1446,6 +1446,13 @@ impl Daemon {
     /// Make a branch at the variant's commit in the night's repo. Never merges.
     pub fn night_apply(&self, id: &str, variant: &str) -> Result<String> {
         let n = self.night_by_id(id)?;
+        if n.kind == NightKind::Explore {
+            bail!(
+                "night {} is an explore night: it has leads, not variants (apply one with POST /v1/nights/{}/leads/<n>/apply)",
+                n.name,
+                n.id
+            );
+        }
         if variant == BASELINE {
             bail!("the baseline has nothing to apply");
         }

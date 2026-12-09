@@ -2503,6 +2503,19 @@ mod tests {
     }
 
     #[test]
+    fn night_explore_commands_parse() {
+        for args in [
+            &["styr", "night", "new", "--explore", "wide"][..],
+            &["styr", "night", "confirm", "01J", "2"],
+            &["styr", "night", "apply", "01J", "1"],
+            &["styr", "night", "discard", "01J", "3", "--dead-end"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["styr", "night", "confirm", "01J", "x"]).is_err());
+    }
+
+    #[test]
     fn push_setup_accepts_one_provider_key() {
         assert!(Cli::try_parse_from(["styr", "push", "setup", "AuthKey_ABC.p8"]).is_ok());
         assert!(Cli::try_parse_from(["styr", "push", "setup", "--fcm", "firebase.json"]).is_ok());
