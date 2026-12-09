@@ -115,11 +115,25 @@ pub fn secret_name(name: &str) -> bool {
         || matches!(
             n.as_str(),
             ".netrc" | ".aws" | ".ssh" | ".gnupg" | "keychains" | ".pgpass" | ".npmrc" | ".pypirc"
+                | ".git-credentials" | ".docker" | ".kube" | "auth.json" | ".credentials.json"
+                | "cookies" | "cookies.binarycookies" | "login data"
         )
 }
 
+/// Folders under the home that hold sign-in tokens though their names look ordinary:
+/// Styrman's own (phone tokens), the GitHub CLI's, browsers' profiles.
+const SECRET_DIRS: [&str; 6] = [
+    "Library/Application Support/Styrman",
+    ".config/gh",
+    ".config/styrman",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Firefox",
+    "Library/Safari",
+];
+
 fn secret_path(path: &Path) -> bool {
-    path.components().any(|c| match c {
+    SECRET_DIRS.iter().any(|d| path.starts_with(d))
+        || path.components().any(|c| match c {
         Component::Normal(n) => secret_name(&n.to_string_lossy()),
         _ => false,
     })
@@ -525,6 +539,22 @@ mod tests {
 
     /// home/{notes.md, .hidden, .env, .ssh/id_rsa, server.pem, project/{a.rs, sub/b.txt}},
     /// and outside/secret.txt beside the home.
+    #[test]
+    fn token_stores_are_secret() {
+        for p in [
+            "Library/Application Support/Styrman/styrd.sqlite",
+            ".config/gh/hosts.yml",
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+            "work/.git-credentials",
+            ".docker/config.json",
+            "Library/Application Support/Google/Chrome/Default/Cookies",
+        ] {
+            assert!(secret_path(Path::new(p)), "{p}");
+        }
+        assert!(!secret_path(Path::new("work/styrman/README.md")));
+    }
+
     fn tree() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().join("home");
