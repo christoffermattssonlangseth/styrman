@@ -420,10 +420,15 @@ impl crate::daemon::Daemon {
         kind: &styr_core::event::EventKind,
         at: i64,
     ) -> bool {
-        let Some(text) = styr_core::budget::limit_text(kind) else {
+        let reply = matches!(kind, styr_core::event::EventKind::AssistantMessage { .. });
+        let text = styr_core::budget::limit_text(kind);
+        if text.is_none() && !reply {
             return false;
-        };
-        let hit = limit_hit(text, at, local_offset(at));
+        }
+        let text = text.unwrap_or_default();
+        let hit = (!text.is_empty())
+            .then(|| limit_hit(text, at, local_offset(at)))
+            .flatten();
         let mut g = self.budget_mem();
         let mem = &mut *g;
         let seen = mem.seen.as_mut().expect("loaded");
@@ -444,9 +449,7 @@ impl crate::daemon::Daemon {
                 }
                 fresh
             }
-            None if matches!(kind, styr_core::event::EventKind::AssistantMessage { .. }) => {
-                seen.clear_session(session.as_str())
-            }
+            None if reply => seen.clear_session(session.as_str()),
             None => false,
         };
         if changed

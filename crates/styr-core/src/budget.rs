@@ -286,7 +286,8 @@ fn leads_with_limit(text: &str) -> bool {
     LIMIT_PHRASES
         .iter()
         .filter_map(|p| low.find(p))
-        .any(|at| at < 40)
+        // In the opening words, with no sentence before it ("I stopped there: …").
+        .any(|at| at < 40 && !low[..at].contains([':', '.', '!', '?', '\n']))
 }
 
 /// Whether `text` is an agent saying it ran out, and until when. `now_ms` and
@@ -569,10 +570,15 @@ mod tests {
             text: text.to_owned(),
             mode: TextMode::Final,
         };
-        let talk = reply("I stopped there: Gemini's limit reached for this week, so agy can't continue. The tests pass and the branch is committed; resume after Saturday evening when the quota resets, and I'll pick it up.");
+        let talk = reply(
+            "I stopped there: Gemini's limit reached for this week, so agy can't continue. The tests pass and the branch is committed; resume after Saturday evening when the quota resets, and I'll pick it up.",
+        );
         assert_eq!(limit_text(&talk), None);
         let notice = reply("You've hit your limit · resets 3pm");
-        assert_eq!(limit_text(&notice), Some("You've hit your limit · resets 3pm"));
+        assert_eq!(
+            limit_text(&notice),
+            Some("You've hit your limit · resets 3pm")
+        );
     }
 
     use super::*;
