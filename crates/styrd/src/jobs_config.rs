@@ -873,4 +873,12 @@ prompt = '''raw \n text'''
         assert_eq!(z.local(t).1, 7 * 60 + 5);
         assert_eq!(t, crate::daemon::night::plan::next_local(7, 5, now));
     }
+
+    #[test]
+    fn the_example_file_parses() {
+        let jobs = parse(styr_core::jobs::TEMPLATE).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, "deps");
+        assert!(!jobs[0].enabled);
+    }
 }
