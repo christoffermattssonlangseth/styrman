@@ -308,13 +308,16 @@ impl Daemon {
                 "branch {branch} moved since it was checked; recheck it first"
             );
         }
+        let mut checked_now = false;
         if row.tree.exists() {
             ensure!(
                 on_branch(&row.tree, branch),
                 "the worktree is no longer on {branch}"
             );
             let dirty = !git(&row.tree, &["status", "--porcelain"])?.is_empty();
-            if dirty || row.checked_tip.is_none() || action == BranchAction::Recheck {
+            let checking = dirty || row.checked_tip.is_none() || action == BranchAction::Recheck;
+            checked_now = checking;
+            if checking {
                 if dirty {
                     commit_left_over(&row.tree, "Uncommitted work left by the session")?;
                     tip = branch_tip(repo, branch)?;
@@ -355,6 +358,25 @@ impl Daemon {
         if action == BranchAction::Recheck {
             row.info.ready = true;
             return Ok(format!("Checked {branch}: {verdict}"));
+        }
+        // Checks that ran just now and failed: show them before anything lands
+        // (an Apply that was also the first check used to merge regardless).
+        // Applying again goes ahead, the verdict having been seen.
+        if checked_now
+            && row.info.checks.as_ref().is_some_and(|c| {
+                matches!(
+                    c.state,
+                    styr_core::checks::ChecksState::Failed
+                        | styr_core::checks::ChecksState::TimedOut
+                        | styr_core::checks::ChecksState::Error
+                )
+            })
+        {
+            row.info.ready = true;
+            self.lock().store.save_session_branch(row)?;
+            return Ok(format!(
+                "Not applied: the checks fail ({verdict}). Look at them, then apply again to apply anyway."
+            ));
         }
         let (review, message) =
             fast_forward(repo, &row.info.base, branch, &tip, row.info.commits, true)?;
@@ -474,6 +496,40 @@ mod tests {
         assert!(!other.tree.exists());
         assert!(!branch_exists(&path, &other.info.branch));
         assert!(!path.join("discarded").exists());
+    }
+
+    /// An Apply that is also the first check, with failing checks, shows the
+    /// failure instead of merging; applying again goes ahead.
+    #[tokio::test]
+    async fn failing_checks_stop_the_first_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        repo(&path);
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let row = start(&d, &path);
+        std::fs::write(row.tree.join("tracked"), "no marker\n").unwrap();
+        commit_left_over(&row.tree, "Agent commit").unwrap();
+        let first = d
+            .review_session_branch(&row.info.session, BranchAction::Apply, None)
+            .unwrap();
+        assert!(
+            first.message.starts_with("Not applied"),
+            "{}",
+            first.message
+        );
+        assert_eq!(first.branch.review, None);
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked")).unwrap(),
+            "base\n"
+        );
+        let second = d
+            .review_session_branch(&row.info.session, BranchAction::Apply, None)
+            .unwrap();
+        assert_eq!(second.branch.review, Some(JobReview::Merged));
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked")).unwrap(),
+            "no marker\n"
+        );
     }
 
     #[tokio::test]

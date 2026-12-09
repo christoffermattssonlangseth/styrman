@@ -1476,7 +1476,11 @@ impl Connection {
 
     /// Approve or discard a recurring job's run (answered with `JobRunReviewed`).
     fn review_job_run(&self, run: String, approve: bool, actor: Option<&Person>) {
-        let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
+        let (d, p, device) = (
+            self.daemon.clone(),
+            actor.cloned(),
+            self.device.as_str().to_owned(),
+        );
         self.spawn_job(move || {
             vec![or_error((|| {
                 d.may_act_on_jobs(p.as_ref(), &d.job_run_repo(&run)?)?;
@@ -1486,7 +1490,11 @@ impl Connection {
                     d.discard_job_run(&run)?
                 };
                 let mut entry = AuditEntry::new(
-                    if approve { AuditKind::Approve } else { AuditKind::Deny },
+                    if approve {
+                        AuditKind::Approve
+                    } else {
+                        AuditKind::Deny
+                    },
                     format!("job {} run {}: {message}", row.run.job, row.run.id),
                 );
                 if let Some(s) = &row.run.session {
@@ -1702,7 +1710,9 @@ impl Connection {
 
     async fn send_sessions(&mut self, tx: &mut Tx) -> anyhow::Result<()> {
         let mut sessions = self.daemon.summaries(false)?;
-        let scope = self.daemon.jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
+        let scope = self
+            .daemon
+            .jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
         for summary in &mut sessions {
             hide_out_of_scope_branch(summary, &scope);
         }
@@ -1714,7 +1724,9 @@ impl Connection {
         match self.daemon.summary(&id)? {
             Some(mut s) if s.shared => {
                 if s.own_branch.is_some() {
-                    let scope = self.daemon.jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
+                    let scope = self
+                        .daemon
+                        .jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
                     hide_out_of_scope_branch(&mut s, &scope);
                 }
                 self.known.insert(id);
@@ -1869,15 +1881,24 @@ impl Connection {
             // Recurring jobs (docs/jobs.md): git work, so off the connection's task.
             ClientMsg::GetSessionBranches => {
                 let (d, p) = (self.daemon.clone(), actor.cloned());
-                self.spawn_job(move || vec![or_error(d.session_branches(p.as_ref())
-                    .map(|branches| ServerMsg::SessionBranches { branches }))]);
+                self.spawn_job(move || {
+                    vec![or_error(
+                        d.session_branches(p.as_ref())
+                            .map(|branches| ServerMsg::SessionBranches { branches }),
+                    )]
+                });
                 Ok(())
             }
             ClientMsg::ReviewSessionBranch { session, action } => {
                 use styr_core::branches::BranchAction;
-                let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
+                let (d, p, device) = (
+                    self.daemon.clone(),
+                    actor.cloned(),
+                    self.device.as_str().to_owned(),
+                );
                 self.spawn_job(move || {
-                    let message = match d.review_session_branch(&session, action, Some(p.as_ref())) {
+                    let message = match d.review_session_branch(&session, action, Some(p.as_ref()))
+                    {
                         Ok(result) => {
                             let kind = match action {
                                 BranchAction::Apply => Some(AuditKind::Approve),
@@ -1885,7 +1906,13 @@ impl Connection {
                                 _ => None,
                             };
                             if let Some(kind) = kind {
-                                audit_as(&d, &device, p.as_ref(), AuditEntry::new(kind, &result.message).session(session.to_string()));
+                                audit_as(
+                                    &d,
+                                    &device,
+                                    p.as_ref(),
+                                    AuditEntry::new(kind, &result.message)
+                                        .session(session.to_string()),
+                                );
                             }
                             ServerMsg::SessionBranchReviewed { result }
                         }
@@ -1904,7 +1931,11 @@ impl Connection {
                 Ok(())
             }
             ClientMsg::RunJobNow { repo, job } => {
-                let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
+                let (d, p, device) = (
+                    self.daemon.clone(),
+                    actor.cloned(),
+                    self.device.as_str().to_owned(),
+                );
                 self.spawn_job(move || {
                     vec![or_error((|| {
                         // Who may act, checked before the path is looked at.
@@ -1936,12 +1967,19 @@ impl Connection {
                 Ok(())
             }
             ClientMsg::AcceptJobsFile { repo, sha256 } => {
-                let (d, p, device) = (self.daemon.clone(), actor.cloned(), self.device.as_str().to_owned());
+                let (d, p, device) = (
+                    self.daemon.clone(),
+                    actor.cloned(),
+                    self.device.as_str().to_owned(),
+                );
                 self.spawn_job(move || {
                     vec![or_error((|| {
                         let top = d.job_repo_for(p.as_ref(), &repo, true)?;
-                        let message =
-                            d.accept_jobs_file(&top, Some(&sha256), p.as_ref().map(|p| p.id.as_str()))?;
+                        let message = d.accept_jobs_file(
+                            &top,
+                            Some(&sha256),
+                            p.as_ref().map(|p| p.id.as_str()),
+                        )?;
                         audit_as(
                             &d,
                             &device,
@@ -1984,8 +2022,9 @@ impl Connection {
                     vec![or_error((|| {
                         let repo = d.job_run_repo(&run)?;
                         anyhow::ensure!(
-                            d.jobs_scope(p.as_ref())?
-                                .is_none_or(|roots| roots.iter().any(|r| std::path::Path::new(&repo).starts_with(r))),
+                            d.jobs_scope(p.as_ref())?.is_none_or(|roots| roots
+                                .iter()
+                                .any(|r| std::path::Path::new(&repo).starts_with(r))),
                             "Not allowed: that repository isn't in one of your workspaces."
                         );
                         let (row, stat, diff, truncated) = d.job_run_diff(&run)?;
@@ -2289,9 +2328,18 @@ impl Connection {
                     let device = self.device.as_str().into();
                     if worktree {
                         let repo = self.daemon.job_repo_for(actor, &cwd, false)?;
-                        self.daemon.start_worktree_session(agent, &repo.to_string_lossy(), None, prompt, device, None, person.as_deref())
+                        self.daemon.start_worktree_session(
+                            agent,
+                            &repo.to_string_lossy(),
+                            None,
+                            prompt,
+                            device,
+                            None,
+                            person.as_deref(),
+                        )
                     } else {
-                        self.daemon.start_session(agent, &cwd, prompt, device, person.as_deref())
+                        self.daemon
+                            .start_session(agent, &cwd, prompt, device, person.as_deref())
                     }
                 };
                 match start(agent, prompt.clone()) {
@@ -2760,9 +2808,11 @@ fn hide_out_of_scope_branch(
     summary: &mut styr_core::ipc::SessionSummary,
     scope: &Option<Vec<std::path::PathBuf>>,
 ) {
-    if summary.own_branch_repo.as_ref().is_some_and(|repo| {
-        !crate::daemon::jobs::in_scope(scope, repo)
-    }) {
+    if summary
+        .own_branch_repo
+        .as_ref()
+        .is_some_and(|repo| !crate::daemon::jobs::in_scope(scope, repo))
+    {
         summary.own_branch = None;
         summary.own_branch_repo = None;
     }

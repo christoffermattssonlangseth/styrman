@@ -18,7 +18,10 @@ const MAX_JOB_PROMPT: usize = crate::prompts::MAX_PROMPT_CHARS - 8_000;
 pub enum Trigger {
     Schedule(Schedule),
     /// A folder relative to the repository's top, and `min_gap` in minutes.
-    Watch { folder: String, min_gap: u32 },
+    Watch {
+        folder: String,
+        min_gap: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,7 +296,10 @@ fn job(mut t: Table) -> Result<JobDef, String> {
         match t.take(key) {
             None => Ok(None),
             Some((Value::Str(s), n)) => Ok(Some((s, n))),
-            Some((v, n)) => Err(format!("line {n}: {key} should be text in quotes, not {}", v.kind())),
+            Some((v, n)) => Err(format!(
+                "line {n}: {key} should be text in quotes, not {}",
+                v.kind()
+            )),
         }
     };
     let (name, n) = text(&mut t, "name")?
@@ -430,7 +436,9 @@ fn valid_branch(b: &str) -> bool {
         && !b.contains("//")
         && !b.contains("@{")
         && b.chars().all(|c| {
-            !c.is_control() && !c.is_whitespace() && !matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
         })
 }
 
@@ -449,7 +457,10 @@ fn minutes(v: &Value) -> Option<u32> {
             } else {
                 (s, 1)
             };
-            num.trim().parse::<u32>().ok().and_then(|n| n.checked_mul(mult))
+            num.trim()
+                .parse::<u32>()
+                .ok()
+                .and_then(|n| n.checked_mul(mult))
         }
         Value::Bool(_) => None,
     }
@@ -468,8 +479,13 @@ fn watch_folder(f: &str) -> Result<String, String> {
         ));
     }
     let parts: Vec<&str> = f.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
-        return Err(format!("watch {f:?} should be a plain path inside the repo"));
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return Err(format!(
+            "watch {f:?} should be a plain path inside the repo"
+        ));
     }
     if parts[0] == ".git" {
         return Err("watch can't look inside .git".into());
@@ -511,9 +527,8 @@ impl Schedule {
                 Ok(Schedule::Every { hours: n })
             }
             [days, time] => {
-                let minute = clock(time).ok_or_else(|| {
-                    format!("{time:?} isn't a time like 03:00 (24-hour clock)")
-                })?;
+                let minute = clock(time)
+                    .ok_or_else(|| format!("{time:?} isn't a time like 03:00 (24-hour clock)"))?;
                 let mut set = [false; 7];
                 match *days {
                     "daily" | "everyday" => set = [true; 7],
@@ -557,7 +572,9 @@ impl Schedule {
                         vec![]
                     }
                 }
-                Schedule::Every { hours } => (0..24).step_by(*hours as usize).map(|h| h * 60).collect(),
+                Schedule::Every { hours } => {
+                    (0..24).step_by(*hours as usize).map(|h| h * 60).collect()
+                }
             };
             for m in slots {
                 let t = zone.to_utc(day, m);
@@ -763,7 +780,11 @@ prompt = '''raw \n text'''
     fn a_huge_budget_is_rejected_not_wrapped() {
         // 4294967295h overflows u32 minutes: an error, not a small budget.
         let text = "[[job]]\nname = \"x\"\nagent = \"claude\"\nschedule = \"hourly\"\nbudget = \"71582789h\"\nprompt = \"p\"\n";
-        assert!(parse(text).unwrap_err().contains("budget should be minutes"));
+        assert!(
+            parse(text)
+                .unwrap_err()
+                .contains("budget should be minutes")
+        );
         assert_eq!(minutes(&Value::Str("71582789h".into())), None);
         assert_eq!(minutes(&Value::Str("2h".into())), Some(120));
     }
@@ -772,10 +793,17 @@ prompt = '''raw \n text'''
     fn says_what_is_wrong_and_where() {
         let base = "[[job]]\nname = \"a\"\nagent = \"claude\"\nprompt = \"p\"\n";
         let err = |extra: &str| parse(&format!("{base}{extra}")).unwrap_err();
-        assert!(err("scheduel = \"daily 03:00\"").contains("line 5: unknown key \"scheduel\" (did you mean \"schedule\"?)"), "{}", err("scheduel = \"daily 03:00\""));
+        assert!(
+            err("scheduel = \"daily 03:00\"")
+                .contains("line 5: unknown key \"scheduel\" (did you mean \"schedule\"?)"),
+            "{}",
+            err("scheduel = \"daily 03:00\"")
+        );
         assert!(err("").contains("no trigger"));
         assert!(err("schedule = \"daily 3pm\"").contains("isn't a time"));
-        assert!(err("schedule = \"daily 03:00\"\nwatch = \"x\"").contains("either schedule or watch"));
+        assert!(
+            err("schedule = \"daily 03:00\"\nwatch = \"x\"").contains("either schedule or watch")
+        );
         assert!(err("schedule = \"daily 03:00\"\nmin_gap = 5").contains("only for watch"));
         assert!(err("watch = \"../x\"").contains("plain path"));
         assert!(err("watch = \"/abs\"").contains("inside the repo"));
@@ -787,12 +815,32 @@ prompt = '''raw \n text'''
         assert!(err("schedule = \"daily 03:00\"\nbase = \"-x\"").contains("branch"));
         assert!(err("schedule = 3").contains("should be text"));
         assert!(err("schedule = \"daily 03:00\"\nname = \"b\"").contains("twice"));
-        assert!(parse("name = \"x\"").unwrap_err().contains("after a [[job]]"));
+        assert!(
+            parse("name = \"x\"")
+                .unwrap_err()
+                .contains("after a [[job]]")
+        );
         assert!(parse("[job]\n").unwrap_err().contains("unknown section"));
-        assert!(parse("[[job]]\nagent = \"claude\"").unwrap_err().contains("no name"));
-        assert!(parse("[[job]]\nname = \"a b\"").unwrap_err().contains("letters, digits"));
-        assert!(parse("[[job]]\nname = \"a\"\nagent = \"gpt\"").unwrap_err().contains("claude, codex or agy"));
-        assert!(parse("[[job]]\nname = \"a\"\nagent = \"claude\"\nprompt = \"\"\"\nnever closed").unwrap_err().contains("never closed"));
+        assert!(
+            parse("[[job]]\nagent = \"claude\"")
+                .unwrap_err()
+                .contains("no name")
+        );
+        assert!(
+            parse("[[job]]\nname = \"a b\"")
+                .unwrap_err()
+                .contains("letters, digits")
+        );
+        assert!(
+            parse("[[job]]\nname = \"a\"\nagent = \"gpt\"")
+                .unwrap_err()
+                .contains("claude, codex or agy")
+        );
+        assert!(
+            parse("[[job]]\nname = \"a\"\nagent = \"claude\"\nprompt = \"\"\"\nnever closed")
+                .unwrap_err()
+                .contains("never closed")
+        );
         let twice = format!("{base}schedule = \"hourly\"\n{base}schedule = \"hourly\"\n");
         assert!(parse(&twice).unwrap_err().contains("unique"));
         // The file's name leads every message.
@@ -806,13 +854,40 @@ prompt = '''raw \n text'''
             other => panic!("{other:?}"),
         };
         assert_eq!(days("daily 03:00"), ([true; 7], 180));
-        assert_eq!(days("Weekdays 07:30"), ([true, true, true, true, true, false, false], 450));
-        assert_eq!(days("weekends 10:00").0, [false, false, false, false, false, true, true]);
-        assert_eq!(days("mon,thu 09:00").0, [true, false, false, true, false, false, false]);
-        assert_eq!(days("friday 18:15").0, [false, false, false, false, true, false, false]);
-        assert_eq!(Schedule::parse("hourly").unwrap(), Schedule::Every { hours: 1 });
-        assert_eq!(Schedule::parse("every 6h").unwrap(), Schedule::Every { hours: 6 });
-        for bad in ["", "daily", "daily 24:00", "daily 3:60", "fortnightly 03:00", "every 6m", "mon,xyz 01:00", "at 03:00 daily"] {
+        assert_eq!(
+            days("Weekdays 07:30"),
+            ([true, true, true, true, true, false, false], 450)
+        );
+        assert_eq!(
+            days("weekends 10:00").0,
+            [false, false, false, false, false, true, true]
+        );
+        assert_eq!(
+            days("mon,thu 09:00").0,
+            [true, false, false, true, false, false, false]
+        );
+        assert_eq!(
+            days("friday 18:15").0,
+            [false, false, false, false, true, false, false]
+        );
+        assert_eq!(
+            Schedule::parse("hourly").unwrap(),
+            Schedule::Every { hours: 1 }
+        );
+        assert_eq!(
+            Schedule::parse("every 6h").unwrap(),
+            Schedule::Every { hours: 6 }
+        );
+        for bad in [
+            "",
+            "daily",
+            "daily 24:00",
+            "daily 3:60",
+            "fortnightly 03:00",
+            "every 6m",
+            "mon,xyz 01:00",
+            "at 03:00 daily",
+        ] {
             assert!(Schedule::parse(bad).is_err(), "{bad}");
         }
     }
@@ -823,18 +898,38 @@ prompt = '''raw \n text'''
         // Wednesday 9 December 2026, 02:00 local.
         let now = at(&z, 2026, 12, 9, 2, 0);
         let s = Schedule::parse("daily 03:00").unwrap();
-        let next: Vec<String> = s.upcoming(&z, now, 3).iter().map(|t| show(&z, *t)).collect();
-        assert_eq!(next, ["2026-12-09 03:00", "2026-12-10 03:00", "2026-12-11 03:00"]);
+        let next: Vec<String> = s
+            .upcoming(&z, now, 3)
+            .iter()
+            .map(|t| show(&z, *t))
+            .collect();
+        assert_eq!(
+            next,
+            ["2026-12-09 03:00", "2026-12-10 03:00", "2026-12-11 03:00"]
+        );
         // Exactly at a fire time: the next one.
-        assert_eq!(show(&z, s.next_after(&z, at(&z, 2026, 12, 9, 3, 0))), "2026-12-10 03:00");
+        assert_eq!(
+            show(&z, s.next_after(&z, at(&z, 2026, 12, 9, 3, 0))),
+            "2026-12-10 03:00"
+        );
         let s = Schedule::parse("weekdays 07:30").unwrap();
         let fri = at(&z, 2026, 12, 11, 8, 0);
         assert_eq!(show(&z, s.next_after(&z, fri)), "2026-12-14 07:30"); // Monday
         let s = Schedule::parse("every 6h").unwrap();
-        let next: Vec<String> = s.upcoming(&z, at(&z, 2026, 12, 9, 13, 5), 3).iter().map(|t| show(&z, *t)).collect();
-        assert_eq!(next, ["2026-12-09 18:00", "2026-12-10 00:00", "2026-12-10 06:00"]);
+        let next: Vec<String> = s
+            .upcoming(&z, at(&z, 2026, 12, 9, 13, 5), 3)
+            .iter()
+            .map(|t| show(&z, *t))
+            .collect();
+        assert_eq!(
+            next,
+            ["2026-12-09 18:00", "2026-12-10 00:00", "2026-12-10 06:00"]
+        );
         let s = Schedule::parse("hourly").unwrap();
-        assert_eq!(show(&z, s.next_after(&z, at(&z, 2026, 12, 9, 13, 5))), "2026-12-09 14:00");
+        assert_eq!(
+            show(&z, s.next_after(&z, at(&z, 2026, 12, 9, 13, 5))),
+            "2026-12-09 14:00"
+        );
     }
 
     #[test]
@@ -845,7 +940,10 @@ prompt = '''raw \n text'''
         let before = at(&z, 2026, 3, 28, 12, 0);
         let fires = s.upcoming(&z, before, 3);
         let shown: Vec<String> = fires.iter().map(|t| show(&z, *t)).collect();
-        assert_eq!(shown, ["2026-03-29 03:30", "2026-03-30 02:30", "2026-03-31 02:30"]);
+        assert_eq!(
+            shown,
+            ["2026-03-29 03:30", "2026-03-30 02:30", "2026-03-31 02:30"]
+        );
         // 23 hours apart across the jump, then a day.
         assert_eq!(fires[1] - fires[0], 23 * 3_600_000);
         // Every day still fires at 03:00 on the short day, 23 h after the day before.
@@ -856,20 +954,29 @@ prompt = '''raw \n text'''
         let s = Schedule::parse("daily 02:30").unwrap();
         let fires = s.upcoming(&z, at(&z, 2026, 10, 24, 12, 0), 3);
         let shown: Vec<String> = fires.iter().map(|t| show(&z, *t)).collect();
-        assert_eq!(shown, ["2026-10-25 02:30", "2026-10-26 02:30", "2026-10-27 02:30"]);
+        assert_eq!(
+            shown,
+            ["2026-10-25 02:30", "2026-10-26 02:30", "2026-10-27 02:30"]
+        );
         assert_eq!(fires[1] - fires[0], 25 * 3_600_000);
         // Hourly across fall back: 02:00 and 03:00 local, once each (the hour
         // that repeats fires on its first pass).
         let s = Schedule::parse("hourly").unwrap();
         let fires = s.upcoming(&z, at(&z, 2026, 10, 25, 1, 30), 3);
         let shown: Vec<String> = fires.iter().map(|t| show(&z, *t)).collect();
-        assert_eq!(shown, ["2026-10-25 02:00", "2026-10-25 03:00", "2026-10-25 04:00"]);
+        assert_eq!(
+            shown,
+            ["2026-10-25 02:00", "2026-10-25 03:00", "2026-10-25 04:00"]
+        );
         assert!(fires.windows(2).all(|w| w[1] > w[0]));
         // Hourly across spring forward: 01:00 then 03:00 (02:00 doesn't exist and
         // lands on 03:00, which fires once).
         let fires = s.upcoming(&z, at(&z, 2026, 3, 29, 0, 30), 3);
         let shown: Vec<String> = fires.iter().map(|t| show(&z, *t)).collect();
-        assert_eq!(shown, ["2026-03-29 01:00", "2026-03-29 03:00", "2026-03-29 04:00"]);
+        assert_eq!(
+            shown,
+            ["2026-03-29 01:00", "2026-03-29 03:00", "2026-03-29 04:00"]
+        );
     }
 
     #[test]

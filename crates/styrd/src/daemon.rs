@@ -90,16 +90,16 @@ pub(crate) mod resume;
 pub(crate) mod checks;
 #[path = "deck.rs"]
 pub(crate) mod deck;
-#[path = "night.rs"]
-pub(crate) mod night;
 #[path = "jobs.rs"]
 pub(crate) mod jobs;
-#[path = "worktrees.rs"]
-mod worktrees;
-#[path = "session_branches.rs"]
-pub(crate) mod session_branches;
+#[path = "night.rs"]
+pub(crate) mod night;
 #[path = "results.rs"]
 pub(crate) mod results;
+#[path = "session_branches.rs"]
+pub(crate) mod session_branches;
+#[path = "worktrees.rs"]
+mod worktrees;
 
 pub struct Daemon {
     inner: Mutex<Inner>,
@@ -971,7 +971,11 @@ impl Daemon {
             .map(|t| t.status())
             .unwrap_or(styr_core::SessionStatus::Waiting);
         let activity = tracker.and_then(|t| t.activity());
-        let own_branch = inner.store.session_branch(&rec.id).ok().flatten()
+        let own_branch = inner
+            .store
+            .session_branch(&rec.id)
+            .ok()
+            .flatten()
             .filter(|b| b.info.review.is_none());
         SessionSummary {
             id: rec.id.clone(),
@@ -1095,7 +1099,8 @@ impl Daemon {
     pub fn forget_session(&self, id: &SessionId) -> Result<bool> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
         anyhow::ensure!(
-            self.session_branch_record(id)?.is_none_or(|row| row.info.review.is_some()),
+            self.session_branch_record(id)?
+                .is_none_or(|row| row.info.review.is_some()),
             "Apply or discard this session's own branch before forgetting it."
         );
         let assignment = self.lock().store.assigned_task(id)?;
@@ -1161,15 +1166,17 @@ impl Daemon {
     }
 
     /// `gone_after`: how long a wrapper with no agent pid must be away.
-    pub(crate) fn reap_dead_sessions_after(&self, gone_after: std::time::Duration) -> Result<usize> {
+    pub(crate) fn reap_dead_sessions_after(
+        &self,
+        gone_after: std::time::Duration,
+    ) -> Result<usize> {
         let candidates: Vec<SessionRecord> = {
             let g = self.lock();
             g.store
                 .sessions()?
                 .into_iter()
                 .filter(|r| {
-                    r.agent_pid.is_some()
-                        || self.terminals.wrapper_gone_for(&r.id, gone_after)
+                    r.agent_pid.is_some() || self.terminals.wrapper_gone_for(&r.id, gone_after)
                 })
                 .filter(|r| !g.reopening.contains(&r.id))
                 .filter(|r| {
@@ -1559,7 +1566,10 @@ impl Daemon {
             self.terminals.end(&launch);
             tracing::info!(%session, "ending the session from the phone");
         }
-        if self.session_branch_record(session)?.is_none_or(|row| row.info.review.is_some()) {
+        if self
+            .session_branch_record(session)?
+            .is_none_or(|row| row.info.review.is_some())
+        {
             self.set_sharing(&native, false)?;
         }
         Ok(())
@@ -3168,11 +3178,20 @@ impl Daemon {
                 subject,
             } => self.set_person_identity(&person, &provider, &subject),
             Request::StartWorktreeSession {
-                agent, cwd, prompt, base, cmux_workspace, launch_id,
+                agent,
+                cwd,
+                prompt,
+                base,
+                cmux_workspace,
+                launch_id,
             } => self
                 .start_from_cli(
-                    agent, &cwd.to_string_lossy(), prompt, launch_id.as_deref(),
-                    cmux_workspace.as_deref(), Some(base.as_deref()),
+                    agent,
+                    &cwd.to_string_lossy(),
+                    prompt,
+                    launch_id.as_deref(),
+                    cmux_workspace.as_deref(),
+                    Some(base.as_deref()),
                 )
                 .map(|session| Response::SessionStarting { session }),
             Request::StartSession {

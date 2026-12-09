@@ -362,7 +362,15 @@ impl Daemon {
         };
         let id = if let Some(base) = worktree {
             let owner = self.job_owner(None)?;
-            self.start_worktree_session(agent, cwd, base, prompt, device, workspace, owner.as_deref())?
+            self.start_worktree_session(
+                agent,
+                cwd,
+                base,
+                prompt,
+                device,
+                workspace,
+                owner.as_deref(),
+            )?
         } else {
             self.start_session_in(agent, cwd, prompt, device, workspace)?
         };

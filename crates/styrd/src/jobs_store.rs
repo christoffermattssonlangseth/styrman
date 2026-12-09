@@ -60,7 +60,9 @@ pub(crate) fn upgrade(conn: &rusqlite::Connection) -> Result<()> {
     for (table, column) in ADDED {
         let name = column.split_whitespace().next().unwrap_or(column);
         let has: bool = conn
-            .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+            ))?
             .exists([name])?;
         if !has {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column}"))?;
@@ -142,7 +144,9 @@ impl Store {
     }
 
     pub(crate) fn job_repos(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT repo FROM job_repos ORDER BY repo")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT repo FROM job_repos ORDER BY repo")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -228,7 +232,9 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare("SELECT data, worktree, budget_min, tip, id FROM job_runs WHERE id = ?1")?;
-        let rows = stmt.query_map([id], row)?.collect::<rusqlite::Result<_>>()?;
+        let rows = stmt
+            .query_map([id], row)?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(decode(rows).pop())
     }
 
@@ -238,7 +244,9 @@ impl Store {
             "SELECT data, worktree, budget_min, tip, id FROM job_runs
              WHERE substr(id, 1, length(?1)) = ?1 ORDER BY started_ms DESC LIMIT 5",
         )?;
-        let rows = stmt.query_map([prefix], row)?.collect::<rusqlite::Result<_>>()?;
+        let rows = stmt
+            .query_map([prefix], row)?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(decode(rows))
     }
 
@@ -268,7 +276,9 @@ impl Store {
             "SELECT data, worktree, budget_min, tip, id FROM job_runs WHERE session = ?1
              ORDER BY started_ms DESC LIMIT 1",
         )?;
-        let rows = stmt.query_map([session], row)?.collect::<rusqlite::Result<_>>()?;
+        let rows = stmt
+            .query_map([session], row)?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(decode(rows).pop())
     }
 
@@ -280,7 +290,9 @@ impl Store {
              WHERE outcome NOT IN ('skipped', 'running') AND finished_ms >= ?1
              ORDER BY started_ms DESC, id DESC",
         )?;
-        let rows = stmt.query_map([since_ms], row)?.collect::<rusqlite::Result<_>>()?;
+        let rows = stmt
+            .query_map([since_ms], row)?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(decode(rows).into_iter().map(|r| r.run).collect())
     }
 
@@ -418,15 +430,26 @@ mod tests {
         // 35 finished runs, one waiting for review (old), one running.
         for i in 0..35 {
             store
-                .save_job_run(&run(&format!("n{i:02}"), "deps", 100 + i, JobOutcome::NoChange))
+                .save_job_run(&run(
+                    &format!("n{i:02}"),
+                    "deps",
+                    100 + i,
+                    JobOutcome::NoChange,
+                ))
                 .unwrap();
         }
-        store.save_job_run(&run("waiting", "deps", 1, JobOutcome::Ready)).unwrap();
+        store
+            .save_job_run(&run("waiting", "deps", 1, JobOutcome::Ready))
+            .unwrap();
         let mut reviewed = run("reviewed", "deps", 2, JobOutcome::Ready);
         reviewed.run.review = Some(JobReview::Discarded);
         store.save_job_run(&reviewed).unwrap();
-        store.save_job_run(&run("going", "deps", 3, JobOutcome::Running)).unwrap();
-        store.save_job_run(&run("other", "qc", 4, JobOutcome::Failed)).unwrap();
+        store
+            .save_job_run(&run("going", "deps", 3, JobOutcome::Running))
+            .unwrap();
+        store
+            .save_job_run(&run("other", "qc", 4, JobOutcome::Failed))
+            .unwrap();
 
         let w = store.job_run("waiting").unwrap().unwrap();
         assert!(w.run.needs_review);
@@ -447,7 +470,9 @@ mod tests {
         assert_eq!(store.job_runs(None, None).unwrap().len(), 33);
 
         // Since: finished at or after; never running or skipped ones.
-        store.save_job_run(&run("skip", "qc", 500, JobOutcome::Skipped)).unwrap();
+        store
+            .save_job_run(&run("skip", "qc", 500, JobOutcome::Skipped))
+            .unwrap();
         let since: Vec<String> = store
             .job_runs_since(140)
             .unwrap()

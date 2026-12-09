@@ -186,7 +186,8 @@ pub const TRUST_FOLDER: &str = "trust_folder";
 /// hook runs: answering no makes it quit).
 pub fn is_trust_question(p: &styr_core::ipc::TerminalPrompt) -> bool {
     let t = p.title.to_lowercase();
-    t.contains("trust") && (t.contains("folder") || t.contains("director") || t.contains("project"))
+    t.contains("trust")
+        && (t.contains("folder") || t.contains("director") || t.contains("project"))
         && p.options.iter().any(|o| o.to_lowercase().contains("trust"))
 }
 
@@ -1261,8 +1262,14 @@ mod tests {
         // Its process exits (the agent quit at its folder-trust question, say):
         // the open request is dropped, and that isn't a live wrapper any more.
         drop(rx);
-        assert!(t.wrapper_gone_for(&s, Duration::ZERO), "its request went away");
-        assert!(!t.wrapper_gone_for(&s, Duration::from_secs(60)), "within the grace");
+        assert!(
+            t.wrapper_gone_for(&s, Duration::ZERO),
+            "its request went away"
+        );
+        assert!(
+            !t.wrapper_gone_for(&s, Duration::from_secs(60)),
+            "within the grace"
+        );
     }
 
     /// A name given while the wrapper is busy waits for its next attach.

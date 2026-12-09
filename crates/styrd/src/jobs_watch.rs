@@ -185,7 +185,10 @@ mod tests {
         let mut w = Watch::new(Some(snap(&[])));
         let s1 = snap(&[("in/a", 1, 1)]);
         assert_eq!(w.observe(s1.clone(), 0, None, GAP), None);
-        assert_eq!(w.observe(s1.clone(), 60_000, None, GAP), Some(vec!["in/a".into()]));
+        assert_eq!(
+            w.observe(s1.clone(), 60_000, None, GAP),
+            Some(vec!["in/a".into()])
+        );
         w.consumed();
         let fired = 60_000;
         // Two more files land within the gap: settled, but the gap holds them.
@@ -193,7 +196,10 @@ mod tests {
         assert_eq!(w.observe(s2, 120_000, Some(fired), GAP), None);
         let s3 = snap(&[("in/a", 1, 1), ("in/b", 1, 2), ("in/c", 1, 3)]);
         assert_eq!(w.observe(s3.clone(), 300_000, Some(fired), GAP), None);
-        assert_eq!(w.observe(s3.clone(), fired + GAP - 1, Some(fired), GAP), None);
+        assert_eq!(
+            w.observe(s3.clone(), fired + GAP - 1, Some(fired), GAP),
+            None
+        );
         // After the gap: both, in one run.
         assert_eq!(
             w.observe(s3, fired + GAP, Some(fired), GAP),
@@ -207,7 +213,10 @@ mod tests {
         let look = snap(&[("in/a", 2, 5), ("in/b", 1, 5), ("in/c", 1, 5)]);
         w.seen_as(&look, &["in/a".into(), "in/b".into(), "other/x".into()]);
         assert_eq!(w.observe(look.clone(), 0, None, 0), None);
-        assert_eq!(w.observe(look, 100_000, None, 0), Some(vec!["in/c".to_owned()]));
+        assert_eq!(
+            w.observe(look, 100_000, None, 0),
+            Some(vec!["in/c".to_owned()])
+        );
     }
 
     #[test]

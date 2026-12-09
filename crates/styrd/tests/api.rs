@@ -511,13 +511,18 @@ async fn screen_permission_reaches_a_watching_phone_live() {
         let Response::Audit { entries: e } = audit else {
             panic!("{audit:?}")
         };
-        if e.first().is_some_and(|e| e.kind == styr_core::audit::AuditKind::Deny) {
+        if e.first()
+            .is_some_and(|e| e.kind == styr_core::audit::AuditKind::Deny)
+        {
             entries = e;
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(entries.first().map(|e| e.kind), Some(styr_core::audit::AuditKind::Deny));
+    assert_eq!(
+        entries.first().map(|e| e.kind),
+        Some(styr_core::audit::AuditKind::Deny)
+    );
     assert_eq!(entries[0].session.as_deref(), Some(sid.as_str()));
     d.stop().await;
 }
@@ -1775,11 +1780,22 @@ fn jobs_repo(dir: &std::path::Path, jobs: &str) {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-q", "-b", "main"]);
     std::fs::write(dir.join("README"), "hi\n").unwrap();
@@ -1872,9 +1888,15 @@ async fn recurring_jobs_over_the_phone() {
     assert_eq!(list[0].repo_name, "app");
     assert_eq!(list[0].trigger, TriggerKind::Schedule);
     // A jobs file nobody accepted: nothing in it runs or can be run.
-    assert!(list.iter().all(|j| j.waiting_acceptance && j.next_run_ms.is_none()));
+    assert!(
+        list.iter()
+            .all(|j| j.waiting_acceptance && j.next_run_ms.is_none())
+    );
     assert_eq!(pending.len(), 1);
-    assert!(pending[0].first && pending[0].changes.len() == 2, "{pending:?}");
+    assert!(
+        pending[0].first && pending[0].changes.len() == 2,
+        "{pending:?}"
+    );
     send(
         &mut ws,
         json!({"type": "run_job_now", "repo": inside_s, "job": "deps"}),
@@ -1890,7 +1912,8 @@ async fn recurring_jobs_over_the_phone() {
     )
     .await;
     let (list, _, _, pending) = jobs_msg(&mut ws, |j, _| {
-        j.iter().any(|j| j.repo == inside_s && !j.waiting_acceptance)
+        j.iter()
+            .any(|j| j.repo == inside_s && !j.waiting_acceptance)
     })
     .await;
     assert!(pending.iter().all(|p| p.repo != inside_s));
@@ -1904,7 +1927,10 @@ async fn recurring_jobs_over_the_phone() {
     )
     .await;
     let (list, ..) = jobs_msg(&mut ws, |j, _| j.iter().any(|j| j.paused)).await;
-    let deps = list.iter().find(|j| j.name == "deps" && j.repo == inside_s).unwrap();
+    let deps = list
+        .iter()
+        .find(|j| j.name == "deps" && j.repo == inside_s)
+        .unwrap();
     assert_eq!(deps.next_run_ms, None);
 
     // Run by hand (paused or not): the base doesn't exist, so it fails at once.
@@ -1918,14 +1944,20 @@ async fn recurring_jobs_over_the_phone() {
     })
     .await;
     let run = runs[0].clone();
-    assert!(run.reason.as_deref().unwrap().contains("no branch nope"), "{run:?}");
+    assert!(
+        run.reason.as_deref().unwrap().contains("no branch nope"),
+        "{run:?}"
+    );
     assert!(!run.needs_review && run.branch.is_none() && run.session.is_none());
     for t in ["approve_job_run", "discard_job_run", "get_job_run_diff"] {
         send(&mut ws, json!({"type": t, "run": run.id})).await;
         let ServerMsg::Error { message, .. } = not_jobs(&mut ws).await else {
             panic!("{t}")
         };
-        assert!(message.contains("nothing to") || message.contains("no branch"), "{t}: {message}");
+        assert!(
+            message.contains("nothing to") || message.contains("no branch"),
+            "{t}: {message}"
+        );
     }
     send(
         &mut ws,
@@ -1940,7 +1972,11 @@ async fn recurring_jobs_over_the_phone() {
     // A broken file shows as an error beside the others.
     send(&mut ws, json!({"type": "get_jobs", "repo": outside_s})).await;
     jobs_msg(&mut ws, |j, _| j.iter().any(|j| j.repo == outside_s)).await;
-    std::fs::write(outside.join(".styrman/jobs.toml"), "[[job]]\nnmae = \"x\"\n").unwrap();
+    std::fs::write(
+        outside.join(".styrman/jobs.toml"),
+        "[[job]]\nnmae = \"x\"\n",
+    )
+    .unwrap();
     send(&mut ws, json!({"type": "get_jobs"})).await;
     let (list, _, errors, _) = jobs_msg(&mut ws, |j, _| j.iter().all(|j| j.repo == inside_s)).await;
     assert_eq!(list.len(), 2);
@@ -1992,7 +2028,10 @@ async fn recurring_jobs_over_the_phone() {
     let ServerMsg::Error { message, .. } = not_jobs(&mut member_ws).await else {
         panic!()
     };
-    assert!(message.contains("isn't in one of your workspaces"), "{message}");
+    assert!(
+        message.contains("isn't in one of your workspaces"),
+        "{message}"
+    );
     for (t, repo) in [
         ("run_job_now", "/no/such/repo"),
         ("pause_job", "/no/such/repo"),
@@ -2028,7 +2067,10 @@ async fn recurring_jobs_over_the_phone() {
     let ServerMsg::Error { message, .. } = not_jobs(&mut approver_ws).await else {
         panic!()
     };
-    assert!(message.contains("isn't in one of your workspaces"), "{message}");
+    assert!(
+        message.contains("isn't in one of your workspaces"),
+        "{message}"
+    );
     send(
         &mut approver_ws,
         json!({"type": "pause_job", "repo": inside_s, "job": "deps", "paused": false}),
@@ -2048,7 +2090,10 @@ async fn recurring_jobs_over_the_phone() {
     let ServerMsg::Error { message, .. } = not_jobs(&mut approver_ws).await else {
         panic!()
     };
-    assert!(message.contains("isn't in one of your workspaces"), "{message}");
+    assert!(
+        message.contains("isn't in one of your workspaces"),
+        "{message}"
+    );
     // The member's question didn't register the secret repository.
     let (url, owner_phone) = pair_for_person(&d, &_owner.id).await;
     let mut owner_ws = open_team_socket(&url, &owner_phone.token).await;
@@ -2065,11 +2110,27 @@ async fn phone_reviews_a_saved_session_branch_without_launching_an_agent() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().canonicalize().unwrap();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").arg("-C").arg(&repo)
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
-                "-c", "user.name=Test User", "-c", "user.email=test@example.com"])
-            .args(args).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.com",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
     git(&["init", "-q", "-b", "main"]);
@@ -2080,8 +2141,12 @@ async fn phone_reviews_a_saved_session_branch_without_launching_an_agent() {
     let tree = repo.join(".git/styrman-worktrees").join(sid.as_str());
     git(&["worktree", "add", "-qb", branch, tree.to_str().unwrap()]);
     std::fs::write(tree.join("change"), "agent").unwrap();
-    let tree_out = std::process::Command::new("git").arg("-C").arg(&tree)
-        .args(["add", "change"]).status().unwrap();
+    let tree_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&tree)
+        .args(["add", "change"])
+        .status()
+        .unwrap();
     assert!(tree_out.success());
     git(&["-C", tree.to_str().unwrap(), "commit", "-qm", "change"]);
     let row = json!({
@@ -2089,36 +2154,71 @@ async fn phone_reviews_a_saved_session_branch_without_launching_an_agent() {
                  "base": "main", "commits": 0, "ready": false, "checks": null, "review": null},
         "tree": tree, "base_commit": base, "checked_tip": null
     });
-    rusqlite::Connection::open(&d.paths.db).unwrap().execute(
-        "INSERT INTO session_branches VALUES (?1, ?2, 0)",
-        [sid.as_str(), &row.to_string()],
-    ).unwrap();
+    rusqlite::Connection::open(&d.paths.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO session_branches VALUES (?1, ?2, 0)",
+            [sid.as_str(), &row.to_string()],
+        )
+        .unwrap();
 
     let owner = add_team_person(&d, "Branch owner", "owner").await;
     let member = add_team_person(&d, "Branch member", "member").await;
-    assert_eq!(d.call(Request::AddWorkspace { path: repo.clone(), name: Some("Branch repo".into()) }).await, Response::Ok);
-    assert_eq!(d.call(Request::SetWorkspacePerson {
-        workspace: "Branch repo".into(), person: member.id.clone(), approver: false, remove: false,
-    }).await, Response::Ok);
+    assert_eq!(
+        d.call(Request::AddWorkspace {
+            path: repo.clone(),
+            name: Some("Branch repo".into())
+        })
+        .await,
+        Response::Ok
+    );
+    assert_eq!(
+        d.call(Request::SetWorkspacePerson {
+            workspace: "Branch repo".into(),
+            person: member.id.clone(),
+            approver: false,
+            remove: false,
+        })
+        .await,
+        Response::Ok
+    );
     enable_team_mode(&d).await;
 
     let (url, phone) = pair_for_person(&d, &member.id).await;
     let mut ws = open_team_socket(&url, &phone.token).await;
     send(&mut ws, json!({"type": "get_session_branches"})).await;
-    let ServerMsg::SessionBranches { branches } = not_jobs(&mut ws).await else { panic!() };
+    let ServerMsg::SessionBranches { branches } = not_jobs(&mut ws).await else {
+        panic!()
+    };
     assert_eq!(branches.len(), 1);
     assert!(branches[0].ready);
     assert_eq!(branches[0].commits, 1);
-    send(&mut ws, json!({"type": "review_session_branch", "session": sid, "action": "discard"})).await;
+    send(
+        &mut ws,
+        json!({"type": "review_session_branch", "session": sid, "action": "discard"}),
+    )
+    .await;
     assert!(matches!(not_jobs(&mut ws).await, ServerMsg::Error { .. }));
     assert!(tree.is_dir());
 
     let (url, phone) = pair_for_person(&d, &owner.id).await;
     let mut ws = open_team_socket(&url, &phone.token).await;
-    send(&mut ws, json!({"type": "review_session_branch", "session": sid, "action": "apply"})).await;
-    let ServerMsg::SessionBranchReviewed { result } = not_jobs(&mut ws).await else { panic!() };
-    assert_eq!(result.branch.review, Some(styr_core::jobs::JobReview::Merged));
+    send(
+        &mut ws,
+        json!({"type": "review_session_branch", "session": sid, "action": "apply"}),
+    )
+    .await;
+    let ServerMsg::SessionBranchReviewed { result } = not_jobs(&mut ws).await else {
+        panic!()
+    };
+    assert_eq!(
+        result.branch.review,
+        Some(styr_core::jobs::JobReview::Merged)
+    );
     assert!(!tree.exists());
-    assert_eq!(std::fs::read_to_string(repo.join("change")).unwrap(), "agent");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("change")).unwrap(),
+        "agent"
+    );
     d.stop().await;
 }

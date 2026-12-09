@@ -13,8 +13,11 @@
 //! fast-forwards the base branch in the user's checkout only when that's
 //! checked out and clean; otherwise the branch is kept. Nothing is ever pushed.
 
+use super::worktrees::{
+    GIT_TIMEOUT, branch_exists, branch_tip, commit_count, commit_left_over, create, delete_branch,
+    fast_forward, git, on_branch, remove, repo_top,
+};
 use super::{BusMsg, Daemon};
-use super::worktrees::{GIT_TIMEOUT, branch_exists, branch_tip, commit_count, on_branch, commit_left_over, create, delete_branch, fast_forward, git, remove, repo_top};
 use crate::policy::{Mode, Person, Role};
 use crate::push::Notification;
 use crate::store::jobs_store::{AcceptedFile, JobState, RunRow};
@@ -28,9 +31,8 @@ use styr_core::checks::ChecksState;
 use styr_core::event::{EventKind, TurnEndReason, now_ms};
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::jobs::{
-    CONFIG_PATH, HISTORY, JobChangeKind, JobCheck, JobFileChange, JobInfo, JobOutcome,
-    JobReview, JobRun, JobsFileError, JobsFilePending, JobsRequest, JobsResponse, RunTrigger,
-    TriggerKind,
+    CONFIG_PATH, HISTORY, JobChangeKind, JobCheck, JobFileChange, JobInfo, JobOutcome, JobReview,
+    JobRun, JobsFileError, JobsFilePending, JobsRequest, JobsResponse, RunTrigger, TriggerKind,
 };
 use styr_core::phone::ServerMsg;
 
@@ -61,8 +63,9 @@ const RECHECK: Duration = Duration::from_secs(30);
 const PICKUP_GRACE: Duration = Duration::from_secs(90);
 
 /// Starts an agent: the agent, the worktree, the prompt, the person it's for.
-pub(crate) type Launch =
-    Arc<dyn Fn(&Arc<Daemon>, AgentKind, &Path, String, Option<&str>) -> Result<SessionId> + Send + Sync>;
+pub(crate) type Launch = Arc<
+    dyn Fn(&Arc<Daemon>, AgentKind, &Path, String, Option<&str>) -> Result<SessionId> + Send + Sync,
+>;
 
 /// Whether a session's agent is still there.
 type Alive = Arc<dyn Fn(&SessionId) -> bool + Send + Sync>;
@@ -185,7 +188,9 @@ fn settings(def: &JobDef) -> Vec<(&'static str, String)> {
     }
     out.push((
         "base",
-        def.base.clone().unwrap_or_else(|| "the checkout's branch".into()),
+        def.base
+            .clone()
+            .unwrap_or_else(|| "the checkout's branch".into()),
     ));
     out.push(("budget", format!("{} min", def.budget)));
     out.push(("enabled", if def.enabled { "yes" } else { "no" }.into()));
@@ -201,7 +206,10 @@ pub(crate) fn file_changes(old: Option<&[JobDef]>, new: &[JobDef]) -> Vec<JobFil
             None => out.push(JobFileChange {
                 job: n.name.clone(),
                 kind: JobChangeKind::Added,
-                details: settings(n).into_iter().map(|(k, v)| format!("{k}: {v}")).collect(),
+                details: settings(n)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect(),
                 prompt_diff: Some(line_diff("", &n.prompt)),
             }),
             Some(o) => {
@@ -251,7 +259,11 @@ pub(crate) struct FileStatus {
 impl FileStatus {
     /// Its jobs may run: the file is the accepted one (or there's none).
     pub(crate) fn is_accepted(&self) -> bool {
-        self.text.is_none() || self.accepted.as_ref().is_some_and(|a| a.sha256 == self.sha256)
+        self.text.is_none()
+            || self
+                .accepted
+                .as_ref()
+                .is_some_and(|a| a.sha256 == self.sha256)
     }
 }
 
@@ -280,7 +292,10 @@ fn short(text: &str, max: usize) -> String {
 }
 
 fn first_line(text: &str) -> String {
-    short(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 140)
+    short(
+        text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""),
+        140,
+    )
 }
 
 /// "3 files changed, 120 insertions(+), 87 deletions(-)" → (3, 120, 87).
@@ -296,7 +311,13 @@ fn shortstat(s: &str) -> (u32, u32, u32) {
 }
 
 /// The prompt a run starts with.
-pub(crate) fn prompt(def: &JobDef, repo: &Path, branch: &str, base: &str, files: &[String]) -> String {
+pub(crate) fn prompt(
+    def: &JobDef,
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    files: &[String],
+) -> String {
     let mut p = def.prompt.trim().to_owned();
     if !files.is_empty() {
         let folder = match &def.trigger {
@@ -311,7 +332,10 @@ pub(crate) fn prompt(def: &JobDef, repo: &Path, branch: &str, base: &str, files:
             p.push_str(&format!("- {}\n", repo.join(f).display()));
         }
         if files.len() > watch::MAX_LISTED {
-            p.push_str(&format!("- … and {} more\n", files.len() - watch::MAX_LISTED));
+            p.push_str(&format!(
+                "- … and {} more\n",
+                files.len() - watch::MAX_LISTED
+            ));
         }
     }
     p.push_str(&format!(
@@ -351,7 +375,11 @@ pub(crate) enum Due {
     /// Not yet; `next_due_ms` stays (or becomes) this.
     Wait(i64),
     /// Run now (`late` ms after its time), then wait for the next.
-    Run { slot: i64, trigger: RunTrigger, next: i64 },
+    Run {
+        slot: i64,
+        trigger: RunTrigger,
+        next: i64,
+    },
     /// Missed by too much while the Mac slept.
     Missed { slot: i64, next: i64 },
 }
@@ -461,8 +489,7 @@ impl Daemon {
     /// The repos `person` may see jobs of: `None` for all (personal mode, owners).
     pub(crate) fn jobs_scope(&self, person: Option<&Person>) -> Result<Option<Vec<PathBuf>>> {
         let g = self.lock();
-        if g.store.team_mode()? == Mode::Personal || person.is_some_and(|p| p.role == Role::Owner)
-        {
+        if g.store.team_mode()? == Mode::Personal || person.is_some_and(|p| p.role == Role::Owner) {
             return Ok(None);
         }
         let Some(person) = person else {
@@ -498,7 +525,12 @@ impl Daemon {
     /// The repository at `raw` (a path from a phone or the CLI) for `person`:
     /// owners and approvers only when `act`, and only in their scope, checked
     /// before the path is looked at on disk and again after.
-    pub(crate) fn job_repo_for(&self, person: Option<&Person>, raw: &str, act: bool) -> Result<PathBuf> {
+    pub(crate) fn job_repo_for(
+        &self,
+        person: Option<&Person>,
+        raw: &str,
+        act: bool,
+    ) -> Result<PathBuf> {
         let personal = self.lock().store.team_mode()? == Mode::Personal;
         if act && !personal {
             let p = person.context("Not allowed: this device isn't linked to a person.")?;
@@ -529,7 +561,9 @@ impl Daemon {
             if g.store.reauth_required(device)? {
                 return Ok(false);
             }
-            let Some(person) = person else { return Ok(false) };
+            let Some(person) = person else {
+                return Ok(false);
+            };
             person
         };
         let Some(id) = request.and_then(|r| r.strip_prefix("job-")) else {
@@ -548,8 +582,7 @@ impl Daemon {
         if g.store.team_mode()? == Mode::Personal {
             return Ok(None);
         }
-        Ok(g
-            .store
+        Ok(g.store
             .people()?
             .into_iter()
             .find(|p| p.role == Role::Owner)
@@ -576,7 +609,11 @@ impl Daemon {
     /// few minutes) those of shared sessions.
     fn job_repos(&self, now: i64) -> Vec<PathBuf> {
         let discover = {
-            let mut last = self.jobs.discovered_ms.lock().unwrap_or_else(|p| p.into_inner());
+            let mut last = self
+                .jobs
+                .discovered_ms
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let due = now - *last >= DISCOVER_MS;
             if due {
                 *last = now;
@@ -595,7 +632,8 @@ impl Daemon {
                     continue;
                 }
                 if tops.insert(top.to_path_buf()) && top.join(CONFIG_PATH).is_file() {
-                    let _ = self.register_job_repo(&top.canonicalize().unwrap_or(top.to_path_buf()));
+                    let _ =
+                        self.register_job_repo(&top.canonicalize().unwrap_or(top.to_path_buf()));
                 }
             }
         }
@@ -616,7 +654,10 @@ impl Daemon {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => bail!("{CONFIG_PATH}: {e}"),
         };
-        let accepted = self.lock().store.accepted_jobs_file(&repo.to_string_lossy())?;
+        let accepted = self
+            .lock()
+            .store
+            .accepted_jobs_file(&repo.to_string_lossy())?;
         Ok(FileStatus {
             sha256: text.as_deref().map(sha256).unwrap_or_default(),
             text,
@@ -630,11 +671,16 @@ impl Daemon {
         if st.is_accepted() {
             return Ok(None);
         }
-        let Some(text) = &st.text else { return Ok(None) };
+        let Some(text) = &st.text else {
+            return Ok(None);
+        };
         let Ok(new) = config::parse(text) else {
             return Ok(None);
         };
-        let old = st.accepted.as_ref().and_then(|a| config::parse(&a.text).ok());
+        let old = st
+            .accepted
+            .as_ref()
+            .and_then(|a| config::parse(&a.text).ok());
         let key = repo.to_string_lossy().into_owned();
         Ok(Some(JobsFilePending {
             repo_name: repo_name(&key),
@@ -646,7 +692,12 @@ impl Daemon {
     }
 
     /// Accept `repo`'s jobs file as it is (only the version `sha` when given).
-    pub(crate) fn accept_jobs_file(&self, repo: &Path, sha: Option<&str>, by: Option<&str>) -> Result<String> {
+    pub(crate) fn accept_jobs_file(
+        &self,
+        repo: &Path,
+        sha: Option<&str>,
+        by: Option<&str>,
+    ) -> Result<String> {
         let st = self.file_status(repo)?;
         let text = st
             .text
@@ -657,8 +708,9 @@ impl Daemon {
                 "{CONFIG_PATH} changed again since it was shown; look at it again before accepting"
             );
         }
-        let jobs = config::parse(&text)
-            .map_err(|e| anyhow::anyhow!("{CONFIG_PATH} has a mistake, so it can't be accepted: {e}"))?;
+        let jobs = config::parse(&text).map_err(|e| {
+            anyhow::anyhow!("{CONFIG_PATH} has a mistake, so it can't be accepted: {e}")
+        })?;
         let key = repo.to_string_lossy().into_owned();
         self.register_job_repo(repo)?;
         self.lock()
@@ -684,9 +736,9 @@ impl Daemon {
 
     pub(crate) fn job_def(repo: &Path, name: &str) -> Result<JobDef> {
         let jobs = Self::read_jobs(repo).map_err(anyhow::Error::msg)?;
-        jobs.into_iter().find(|j| j.name == name).with_context(|| {
-            format!("no job {name:?} in {}", repo.join(CONFIG_PATH).display())
-        })
+        jobs.into_iter()
+            .find(|j| j.name == name)
+            .with_context(|| format!("no job {name:?} in {}", repo.join(CONFIG_PATH).display()))
     }
 
     fn job_info(&self, repo: &str, def: &JobDef, now: i64, accepted: bool) -> Result<JobInfo> {
@@ -694,7 +746,10 @@ impl Daemon {
             let g = self.lock();
             (
                 g.store.job_state(repo, &def.name)?,
-                g.store.job_runs(Some(repo), Some(&def.name))?.into_iter().next(),
+                g.store
+                    .job_runs(Some(repo), Some(&def.name))?
+                    .into_iter()
+                    .next(),
             )
         };
         let (trigger, watch, min_gap) = match &def.trigger {
@@ -783,7 +838,11 @@ impl Daemon {
         Ok(out)
     }
 
-    pub(crate) fn jobs_message(&self, repo: Option<&str>, person: Option<&Person>) -> Result<ServerMsg> {
+    pub(crate) fn jobs_message(
+        &self,
+        repo: Option<&str>,
+        person: Option<&Person>,
+    ) -> Result<ServerMsg> {
         let scope = self.jobs_scope(person)?;
         let repo = match repo.map(str::trim).filter(|r| !r.is_empty()) {
             // In scope before it's looked at, and registered only then.
@@ -814,7 +873,10 @@ impl Daemon {
             if found.len() == 1 {
                 return Ok(found.remove(0));
             }
-            ensure!(found.is_empty(), "{id} could be several runs; give more of its id");
+            ensure!(
+                found.is_empty(),
+                "{id} could be several runs; give more of its id"
+            );
         }
         bail!("no job run {id}")
     }
@@ -877,7 +939,8 @@ impl Daemon {
         }
         if self.lock().store.unreadable_job_runs(repo, &def.name)? > 0 {
             return Ok(Some(
-                "a previous run's record doesn't read (see styrd's log); it may still be going".into(),
+                "a previous run's record doesn't read (see styrd's log); it may still be going"
+                    .into(),
             ));
         }
         if check_usage {
@@ -899,7 +962,13 @@ impl Daemon {
         Ok(None)
     }
 
-    fn record_skip(&self, repo: &str, def: &JobDef, trigger: RunTrigger, why: &str) -> Result<RunRow> {
+    fn record_skip(
+        &self,
+        repo: &str,
+        def: &JobDef,
+        trigger: RunTrigger,
+        why: &str,
+    ) -> Result<RunRow> {
         let now = now_ms();
         let mut r = Self::new_run(repo, def, trigger, now);
         r.run.outcome = JobOutcome::Skipped;
@@ -966,11 +1035,18 @@ impl Daemon {
                 "the repo's checkout isn't on a branch; set base = \"main\" (or another branch) for the job",
             )?,
         };
-        let base_commit = git(repo, &["rev-parse", "--verify", &format!("{base}^{{commit}}")])
-            .with_context(|| format!("no branch {base} to start from"))?;
+        let base_commit = git(
+            repo,
+            &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+        )
+        .with_context(|| format!("no branch {base} to start from"))?;
         row.run.base = Some(base.clone());
         row.run.base_commit = Some(base_commit.clone());
-        let stem = format!("styrman/job-{}-{}", def.name, stamp(&LocalZone, row.run.started_ms));
+        let stem = format!(
+            "styrman/job-{}-{}",
+            def.name,
+            stamp(&LocalZone, row.run.started_ms)
+        );
         let (branch, tree) = create(repo, "styrman-jobs", &row.run.id, &stem, &base_commit)?;
         row.run.branch = Some(branch.clone());
         row.worktree = Some(tree.to_string_lossy().into_owned());
@@ -1093,7 +1169,9 @@ impl Daemon {
 
     /// What a running run's agent waits for in its terminal (None: nothing).
     fn job_waiting(&self, id: &str, what: Option<String>) {
-        let Ok(row) = self.job_run_row(id) else { return };
+        let Ok(row) = self.job_run_row(id) else {
+            return;
+        };
         if row.run.waiting != what && row.run.outcome == JobOutcome::Running {
             let _ = self.update_run(id, |r| r.run.waiting = what);
         }
@@ -1118,7 +1196,9 @@ impl Daemon {
     /// Whether the run's agent asked to trust its folder, and whether it got as
     /// far as working on its prompt.
     fn job_agent_progress(&self, row: &RunRow) -> (bool, bool) {
-        let Some(session) = &row.run.session else { return (false, false) };
+        let Some(session) = &row.run.session else {
+            return (false, false);
+        };
         let events = self
             .lock()
             .store
@@ -1131,7 +1211,9 @@ impl Daemon {
         let started = events.iter().any(|e| {
             matches!(
                 e.kind,
-                EventKind::TurnStarted { .. } | EventKind::AssistantMessage { .. } | EventKind::ToolCall { .. }
+                EventKind::TurnStarted { .. }
+                    | EventKind::AssistantMessage { .. }
+                    | EventKind::ToolCall { .. }
             )
         });
         (asked, started)
@@ -1161,7 +1243,9 @@ impl Daemon {
                     ..
                 } => {
                     return Some(End::TurnFailed(
-                        last_message.clone().unwrap_or_else(|| "the turn failed".into()),
+                        last_message
+                            .clone()
+                            .unwrap_or_else(|| "the turn failed".into()),
                     ));
                 }
                 EventKind::TurnEnded { .. } => {
@@ -1176,11 +1260,7 @@ impl Daemon {
 
     /// The agent's last answer in `session`, from its events.
     fn last_answer(&self, session: &SessionId) -> Option<String> {
-        let events = self
-            .lock()
-            .store
-            .events_since(session, 0, 100_000)
-            .ok()?;
+        let events = self.lock().store.events_since(session, 0, 100_000).ok()?;
         let mut text = String::new();
         let mut current: Option<String> = None;
         for ev in events {
@@ -1235,7 +1315,10 @@ impl Daemon {
             }),
             End::Budget => Some(format!("ran past its budget of {} min", row.budget_min)),
             End::Lost => Some("the session was lost while Styrman restarted".to_owned()),
-            End::Gone => Some("the agent was gone when Styrman restarted (it ended while Styrman was down)".to_owned()),
+            End::Gone => Some(
+                "the agent was gone when Styrman restarted (it ended while Styrman was down)"
+                    .to_owned(),
+            ),
             End::NotStarted(m) => Some(format!("couldn't start: {}", first_line(m))),
         };
         let summary = match &end {
@@ -1244,8 +1327,13 @@ impl Daemon {
         };
         row.run.summary = summary.map(|s| short(&s, SUMMARY_CHARS));
         row.run.waiting = None;
-        let tree = row.worktree.clone().map(PathBuf::from).filter(|t| t.exists());
-        let (Some(branch), Some(base_commit)) = (row.run.branch.clone(), row.run.base_commit.clone())
+        let tree = row
+            .worktree
+            .clone()
+            .map(PathBuf::from)
+            .filter(|t| t.exists());
+        let (Some(branch), Some(base_commit)) =
+            (row.run.branch.clone(), row.run.base_commit.clone())
         else {
             // Never got a branch: nothing to clean up but the record.
             row.run.outcome = JobOutcome::Failed;
@@ -1266,7 +1354,9 @@ impl Daemon {
                 if head == format!("refs/heads/{branch}") {
                     true
                 } else {
-                    let now_on = head.strip_prefix("refs/heads/").unwrap_or("a detached HEAD");
+                    let now_on = head
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or("a detached HEAD");
                     reason = Some(format!(
                         "the agent left its branch {branch} (its worktree is on {now_on}); nothing was committed or cleaned up"
                     ));
@@ -1279,7 +1369,10 @@ impl Daemon {
         if on_branch
             && let Some(tree) = &tree
             && !git(tree, &["status", "--porcelain"])?.is_empty()
-            && let Err(e) = commit_left_over(tree, &format!("Uncommitted work left by job {}", row.run.job))
+            && let Err(e) = commit_left_over(
+                tree,
+                &format!("Uncommitted work left by job {}", row.run.job),
+            )
         {
             reason.get_or_insert_with(|| format!("couldn't commit the work it left: {e:#}"));
             keep = true;
@@ -1290,11 +1383,23 @@ impl Daemon {
             .and_then(|n| n.parse().ok())
             .unwrap_or(0);
         let (files, ins, del) = shortstat(
-            &git(&repo, &["diff", "--shortstat", &base_commit, &format!("refs/heads/{branch}")])
-                .unwrap_or_default(),
+            &git(
+                &repo,
+                &[
+                    "diff",
+                    "--shortstat",
+                    &base_commit,
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .unwrap_or_default(),
         );
         (row.run.files_changed, row.run.insertions, row.run.deletions) = (files, ins, del);
-        row.tip = git(&repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).ok();
+        row.tip = git(
+            &repo,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .ok();
         if row.run.commits > 0
             && on_branch
             && let Some(tree) = &tree
@@ -1339,9 +1444,14 @@ impl Daemon {
             _ => return,
         };
         let body = match (row.run.outcome, &row.run.summary, &row.run.reason) {
-            (JobOutcome::Failed, _, Some(r)) => format!("{} · {}", row.run.repo_name, first_line(r)),
+            (JobOutcome::Failed, _, Some(r)) => {
+                format!("{} · {}", row.run.repo_name, first_line(r))
+            }
             (_, Some(s), _) => format!("{} · {}", row.run.repo_name, first_line(s)),
-            _ => format!("{} · {} commits to review", row.run.repo_name, row.run.commits),
+            _ => format!(
+                "{} · {} commits to review",
+                row.run.repo_name, row.run.commits
+            ),
         };
         let note = Notification {
             title,
@@ -1384,7 +1494,10 @@ impl Daemon {
             "run {} has nothing to approve ({}{})",
             short(&row.run.id, 10),
             row.run.outcome.as_str(),
-            row.run.review.map(|r| format!(", {}", r.as_str())).unwrap_or_default()
+            row.run
+                .review
+                .map(|r| format!(", {}", r.as_str()))
+                .unwrap_or_default()
         );
         let repo = PathBuf::from(&row.run.repo);
         let branch = row.run.branch.clone().context("the run has no branch")?;
@@ -1433,7 +1546,10 @@ impl Daemon {
             "run {} has nothing to discard ({}{})",
             short(&row.run.id, 10),
             row.run.outcome.as_str(),
-            row.run.review.map(|r| format!(", {}", r.as_str())).unwrap_or_default()
+            row.run
+                .review
+                .map(|r| format!(", {}", r.as_str()))
+                .unwrap_or_default()
         );
         self.end_job_session(&row);
         self.remove_worktree(&row);
@@ -1463,7 +1579,11 @@ impl Daemon {
         let base_commit = row.run.base_commit.clone().context("the run has no base")?;
         ensure!(branch_exists(&repo, &branch), "branch {branch} is gone");
         self.end_job_session(&row);
-        let tree = row.worktree.clone().map(PathBuf::from).filter(|t| t.exists());
+        let tree = row
+            .worktree
+            .clone()
+            .map(PathBuf::from)
+            .filter(|t| t.exists());
         let mut reason = None;
         if let Some(t) = &tree {
             if !on_branch(t, &branch) {
@@ -1472,8 +1592,16 @@ impl Daemon {
         }
         row.run.commits = commit_count(&repo, &base_commit, &format!("refs/heads/{branch}"))?;
         let (files, ins, del) = shortstat(
-            &git(&repo, &["diff", "--shortstat", &base_commit, &format!("refs/heads/{branch}")])
-                .unwrap_or_default(),
+            &git(
+                &repo,
+                &[
+                    "diff",
+                    "--shortstat",
+                    &base_commit,
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .unwrap_or_default(),
         );
         (row.run.files_changed, row.run.insertions, row.run.deletions) = (files, ins, del);
         row.tip = Some(branch_tip(&repo, &branch)?);
@@ -1491,13 +1619,20 @@ impl Daemon {
         if row.run.commits == 0 {
             reason.get_or_insert_with(|| "the branch has no commits".into());
         }
-        row.run.outcome = if reason.is_some() { JobOutcome::Failed } else { JobOutcome::Ready };
+        row.run.outcome = if reason.is_some() {
+            JobOutcome::Failed
+        } else {
+            JobOutcome::Ready
+        };
         row.run.reason = reason;
         self.save_run(&row)?;
         let message = match (&row.run.reason, &row.run.checks) {
             (Some(r), _) => format!("rechecked: failed, {r}"),
             (None, Some(c)) => format!("rechecked: ready, {}", c.summary),
-            (None, None) => format!("rechecked: ready ({} commits, no checks to run)", row.run.commits),
+            (None, None) => format!(
+                "rechecked: ready ({} commits, no checks to run)",
+                row.run.commits
+            ),
         };
         Ok((row, message))
     }
@@ -1505,14 +1640,24 @@ impl Daemon {
     /// A watch job's files that its own run changed count as seen, once that
     /// run is merged into the checkout it watches (else it would fire on them).
     fn watch_saw(&self, repo: &str, job: &str, paths: &[String]) {
-        let Ok(def) = Self::job_def(Path::new(repo), job) else { return };
-        let Trigger::Watch { folder, .. } = &def.trigger else { return };
+        let Ok(def) = Self::job_def(Path::new(repo), job) else {
+            return;
+        };
+        let Trigger::Watch { folder, .. } = &def.trigger else {
+            return;
+        };
         let look = watch::snapshot(Path::new(repo), folder);
         let id = (repo.to_owned(), job.to_owned());
-        let Ok(mut st) = self.lock().store.job_state(repo, job) else { return };
+        let Ok(mut st) = self.lock().store.job_state(repo, job) else {
+            return;
+        };
         let mut ws = locked(&self.jobs.watches);
         let w = ws.entry(id).or_insert_with(|| {
-            watch::Watch::new(st.watch_seen.as_deref().and_then(|s| serde_json::from_str(s).ok()))
+            watch::Watch::new(
+                st.watch_seen
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok()),
+            )
         });
         w.seen_as(&look, paths);
         st.watch_seen = w.seen.as_ref().and_then(|s| serde_json::to_string(s).ok());
@@ -1550,7 +1695,12 @@ impl Daemon {
     }
 
     /// Run `name` now (by hand), for `actor`.
-    pub(crate) fn run_job_now(self: &Arc<Self>, repo: &Path, name: &str, actor: Option<&str>) -> Result<RunRow> {
+    pub(crate) fn run_job_now(
+        self: &Arc<Self>,
+        repo: &Path,
+        name: &str,
+        actor: Option<&str>,
+    ) -> Result<RunRow> {
         self.register_job_repo(repo)?;
         ensure!(
             self.file_status(repo)?.is_accepted(),
@@ -1583,7 +1733,10 @@ impl Daemon {
                 let d = self.clone();
                 let id = r.run.id.clone();
                 tokio::task::spawn_blocking(move || {
-                    d.finish_job_run(&id, End::NotStarted("Styrman restarted while it started".into()))
+                    d.finish_job_run(
+                        &id,
+                        End::NotStarted("Styrman restarted while it started".into()),
+                    )
                 });
             }
         }
@@ -1711,7 +1864,11 @@ impl Daemon {
                     }
                     return Ok(());
                 }
-                self.jobs.held.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                self.jobs
+                    .held
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id);
                 self.watch_consumed(&id, &mut st)?;
                 st.last_fire_ms = Some(now);
                 self.lock().store.save_job_state(&st)?;
@@ -1877,7 +2034,11 @@ impl Daemon {
 
     /// The job and repository name of a job run's session, for its pushes.
     pub(crate) fn job_of_session(&self, session: &SessionId) -> Option<(String, String)> {
-        let row = self.lock().store.job_run_for_session(session.as_str()).ok()??;
+        let row = self
+            .lock()
+            .store
+            .job_run_for_session(session.as_str())
+            .ok()??;
         Some((row.run.job, row.run.repo_name))
     }
 
@@ -1913,7 +2074,14 @@ mod tests {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
@@ -1961,29 +2129,31 @@ mod tests {
             nice: false,
         });
         let prompts: Arc<Mutex<Vec<String>>> = Default::default();
-        d.jobs.use_launcher(Arc::new(move |d, agent, cwd, prompt, _owner| {
-            let native = NativeSessionRef::new(agent, format!("fake-{}", ulid::Ulid::generate()));
-            let sid = d.set_sharing(&native, true)?;
-            let update = SessionUpdate {
-                cwd: Some(cwd.to_path_buf()),
-                ..SessionUpdate::for_native(native.clone())
-            };
-            d.ingest(&update, EventSource::Hook, vec![])?;
-            prompts.lock().unwrap().push(prompt);
-            work(cwd);
-            if let Some(reply) = reply {
-                d.ingest(
-                    &update,
-                    EventSource::Hook,
-                    vec![EventKind::TurnEnded {
-                        turn: None,
-                        reason: TurnEndReason::EndTurn,
-                        last_message: Some(reply.into()),
-                    }],
-                )?;
-            }
-            Ok(sid)
-        }));
+        d.jobs
+            .use_launcher(Arc::new(move |d, agent, cwd, prompt, _owner| {
+                let native =
+                    NativeSessionRef::new(agent, format!("fake-{}", ulid::Ulid::generate()));
+                let sid = d.set_sharing(&native, true)?;
+                let update = SessionUpdate {
+                    cwd: Some(cwd.to_path_buf()),
+                    ..SessionUpdate::for_native(native.clone())
+                };
+                d.ingest(&update, EventSource::Hook, vec![])?;
+                prompts.lock().unwrap().push(prompt);
+                work(cwd);
+                if let Some(reply) = reply {
+                    d.ingest(
+                        &update,
+                        EventSource::Hook,
+                        vec![EventKind::TurnEnded {
+                            turn: None,
+                            reason: TurnEndReason::EndTurn,
+                            last_message: Some(reply.into()),
+                        }],
+                    )?;
+                }
+                Ok(sid)
+            }));
         d.jobs.use_near_limit(Arc::new(|_| None));
         d
     }
@@ -2017,16 +2187,28 @@ mod tests {
         .unwrap();
         sh(&r, &["add", "-A"]);
         sh(&r, &["commit", "-q", "-m", "jobs"]);
-        let d = daemon(Arc::new(|t| commit_in(t, "a.txt", "two\n")), Some("Bumped a.txt to two."));
+        let d = daemon(
+            Arc::new(|t| commit_in(t, "a.txt", "two\n")),
+            Some("Bumped a.txt to two."),
+        );
         let def = Daemon::job_def(&r, "deps").unwrap();
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         let tree = PathBuf::from(row.worktree.clone().unwrap());
-        assert!(tree.starts_with(r.join(".git/styrman-jobs")), "{}", tree.display());
+        assert!(
+            tree.starts_with(r.join(".git/styrman-jobs")),
+            "{}",
+            tree.display()
+        );
         let run = settle(&d, &row.run.id).await;
         assert_eq!(run.outcome, JobOutcome::Ready, "{run:?}");
         assert!(run.needs_review);
         assert_eq!(run.commits, 1);
-        assert_eq!((run.files_changed, run.insertions, run.deletions), (1, 1, 1));
+        assert_eq!(
+            (run.files_changed, run.insertions, run.deletions),
+            (1, 1, 1)
+        );
         assert_eq!(run.summary.as_deref(), Some("Bumped a.txt to two."));
         let checks = run.checks.clone().unwrap();
         assert_eq!(checks.state, ChecksState::Passed, "{checks:?}");
@@ -2035,7 +2217,9 @@ mod tests {
         // The user's checkout wasn't touched.
         assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "one\n");
         // A second run waits for this one's review.
-        let err = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap_err();
+        let err = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap_err();
         assert!(format!("{err:#}").contains("waiting for review"), "{err:#}");
 
         let (_, _, diff, truncated) = d.job_run_diff(&run.id).unwrap();
@@ -2043,7 +2227,10 @@ mod tests {
 
         let (row, message) = d.approve_job_run(&run.id[..8]).unwrap();
         assert_eq!(row.run.review, Some(JobReview::Merged), "{message}");
-        assert_eq!(message, format!("main fast-forwarded to {branch} (1 commit)"));
+        assert_eq!(
+            message,
+            format!("main fast-forwarded to {branch} (1 commit)")
+        );
         assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "two\n");
         assert!(!branch_exists(&r, &branch));
         assert!(!tree.exists());
@@ -2057,9 +2244,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let r = repo(tmp.path());
         write_jobs(&r, "");
-        let d = daemon(Arc::new(|t| commit_in(t, "b.txt", "new\n")), Some("Added b."));
+        let d = daemon(
+            Arc::new(|t| commit_in(t, "b.txt", "new\n")),
+            Some("Added b."),
+        );
         let def = Daemon::job_def(&r, "deps").unwrap();
-        let id = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap().run.id;
+        let id = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap()
+            .run
+            .id;
         let run = settle(&d, &id).await;
         assert_eq!(run.outcome, JobOutcome::Ready, "{run:?}");
         // No checks to run in this repo (no tests found).
@@ -2069,10 +2263,16 @@ mod tests {
         let (row, message) = d.approve_job_run(&id).unwrap();
         assert_eq!(row.run.review, Some(JobReview::Approved));
         let branch = run.branch.unwrap();
-        assert!(message.contains(&format!("branch {branch} is ready to merge")), "{message}");
+        assert!(
+            message.contains(&format!("branch {branch} is ready to merge")),
+            "{message}"
+        );
         assert!(message.contains("uncommitted"), "{message}");
         assert!(branch_exists(&r, &branch));
-        assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "edited\n");
+        assert_eq!(
+            std::fs::read_to_string(r.join("a.txt")).unwrap(),
+            "edited\n"
+        );
         assert!(!r.join("b.txt").exists());
     }
 
@@ -2084,7 +2284,11 @@ mod tests {
         let d = daemon(Arc::new(|t| commit_in(t, "c.txt", "c\n")), Some("Added c."));
         let def = Daemon::job_def(&r, "deps").unwrap();
         sh(&r, &["switch", "-q", "-c", "feature"]);
-        let id = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap().run.id;
+        let id = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap()
+            .run
+            .id;
         let run = settle(&d, &id).await;
         assert_eq!(run.base.as_deref(), Some("main"));
         let (row, message) = d.approve_job_run(&id).unwrap();
@@ -2092,7 +2296,11 @@ mod tests {
         assert!(message.contains("your checkout is on feature"), "{message}");
 
         // Another run, discarded.
-        let id = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap().run.id;
+        let id = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap()
+            .run
+            .id;
         let run = settle(&d, &id).await;
         let tree = d.job_run_row(&id).unwrap().worktree.unwrap();
         let (row, message) = d.discard_job_run(&id).unwrap();
@@ -2110,7 +2318,9 @@ mod tests {
         write_jobs(&r, "");
         let d = daemon(Arc::new(|_| {}), Some("All up to date; nothing to change."));
         let def = Daemon::job_def(&r, "deps").unwrap();
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         let run = settle(&d, &row.run.id).await;
         assert_eq!(run.outcome, JobOutcome::NoChange, "{run:?}");
         assert!(!run.needs_review);
@@ -2130,14 +2340,25 @@ mod tests {
             Arc::new(|t| std::fs::write(t.join("left.txt"), "x").unwrap()),
             Some("Did it."),
         );
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         let run = settle(&d, &row.run.id).await;
         assert_eq!(run.outcome, JobOutcome::Failed, "{run:?}");
-        assert!(run.reason.as_deref().unwrap().starts_with("checks failed: 3 failing · "), "{run:?}");
+        assert!(
+            run.reason
+                .as_deref()
+                .unwrap()
+                .starts_with("checks failed: 3 failing · "),
+            "{run:?}"
+        );
         assert!(run.needs_review);
         assert_eq!(run.commits, 1);
         let tree = PathBuf::from(row.worktree.unwrap());
-        assert_eq!(sh(&tree, &["log", "-1", "--format=%s"]), "Uncommitted work left by job deps");
+        assert_eq!(
+            sh(&tree, &["log", "-1", "--format=%s"]),
+            "Uncommitted work left by job deps"
+        );
     }
 
     #[tokio::test]
@@ -2148,7 +2369,9 @@ mod tests {
         // The turn never ends.
         let d = daemon(Arc::new(|t| commit_in(t, "d.txt", "d\n")), None);
         let def = Daemon::job_def(&r, "deps").unwrap();
-        let mut row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let mut row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         // Pretend it began more than a minute ago: the budget has run out.
         row.run.started_ms -= 61_000;
         d.lock().store.save_job_run(&row).unwrap();
@@ -2166,9 +2389,19 @@ mod tests {
         let mut def = def.clone();
         def.name = "other".into();
         def.base = Some("nope".into());
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         assert_eq!(row.run.outcome, JobOutcome::Failed);
-        assert!(row.run.reason.as_deref().unwrap().contains("no branch nope"), "{:?}", row.run.reason);
+        assert!(
+            row.run
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("no branch nope"),
+            "{:?}",
+            row.run.reason
+        );
         assert!(!row.run.needs_review);
     }
 
@@ -2177,10 +2410,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let r = repo(tmp.path());
         write_jobs(&r, "");
-        let d = daemon(Arc::new(|t| commit_in(t, "e.txt", "e\n")), Some("Done while away."));
+        let d = daemon(
+            Arc::new(|t| commit_in(t, "e.txt", "e\n")),
+            Some("Done while away."),
+        );
         let def = Daemon::job_def(&r, "deps").unwrap();
         // Start without a waiter, as if styrd stopped right after.
-        let mut row = Daemon::new_run(&r.to_string_lossy(), &def, RunTrigger::Schedule, now_ms() - 1000);
+        let mut row = Daemon::new_run(
+            &r.to_string_lossy(),
+            &def,
+            RunTrigger::Schedule,
+            now_ms() - 1000,
+        );
         d.save_run(&row).unwrap();
         d.prepare_and_launch(&r, &def, &mut row, &[], None).unwrap();
         d.save_run(&row).unwrap();
@@ -2198,8 +2439,17 @@ mod tests {
         .unwrap()
         .remove(0);
         let files: Vec<String> = (0..205).map(|i| format!("data/in/f{i}.csv")).collect();
-        let p = prompt(&def, Path::new("/r"), "styrman/job-qc-20261209-0300", "main", &files);
-        assert!(p.starts_with("Run QC.\n\nNew or changed files in data/in"), "{p}");
+        let p = prompt(
+            &def,
+            Path::new("/r"),
+            "styrman/job-qc-20261209-0300",
+            "main",
+            &files,
+        );
+        assert!(
+            p.starts_with("Run QC.\n\nNew or changed files in data/in"),
+            "{p}"
+        );
         assert!(p.contains("- /r/data/in/f0.csv\n"));
         assert!(p.contains("- … and 5 more"));
         assert!(p.contains("on branch styrman/job-qc-20261209-0300, made from main"));
@@ -2211,36 +2461,67 @@ mod tests {
     fn schedules_are_due_once_run_on_wake_or_are_missed() {
         let z = cet();
         let s = Schedule::parse("daily 03:00").unwrap();
-        let day = |d: i64, h: u32, m: u32| z.to_utc(styr_core::budget::days_from_civil(2026, 12, d), h * 60 + m);
+        let day = |d: i64, h: u32, m: u32| {
+            z.to_utc(styr_core::budget::days_from_civil(2026, 12, d), h * 60 + m)
+        };
         let mut st = JobState::default();
         // A new job waits for its next time.
-        let Due::Wait(next) = due(&s, "daily 03:00", &st, &z, day(9, 2, 0)) else { panic!() };
+        let Due::Wait(next) = due(&s, "daily 03:00", &st, &z, day(9, 2, 0)) else {
+            panic!()
+        };
         assert_eq!(next, day(9, 3, 0));
         st.schedule = Some("daily 03:00".into());
         st.next_due_ms = Some(next);
-        assert_eq!(due(&s, "daily 03:00", &st, &z, day(9, 2, 59)), Due::Wait(next));
+        assert_eq!(
+            due(&s, "daily 03:00", &st, &z, day(9, 2, 59)),
+            Due::Wait(next)
+        );
         // On time.
         assert_eq!(
             due(&s, "daily 03:00", &st, &z, day(9, 3, 0) + 15_000),
-            Due::Run { slot: day(9, 3, 0), trigger: RunTrigger::Schedule, next: day(10, 3, 0) }
+            Due::Run {
+                slot: day(9, 3, 0),
+                trigger: RunTrigger::Schedule,
+                next: day(10, 3, 0)
+            }
         );
         // Woke at 07:00: within six hours, so it runs once, on wake.
         assert_eq!(
             due(&s, "daily 03:00", &st, &z, day(9, 7, 0)),
-            Due::Run { slot: day(9, 3, 0), trigger: RunTrigger::Wake, next: day(10, 3, 0) }
+            Due::Run {
+                slot: day(9, 3, 0),
+                trigger: RunTrigger::Wake,
+                next: day(10, 3, 0)
+            }
         );
         // Woke at 10:00: missed.
         assert_eq!(
             due(&s, "daily 03:00", &st, &z, day(9, 10, 0)),
-            Due::Missed { slot: day(9, 3, 0), next: day(10, 3, 0) }
+            Due::Missed {
+                slot: day(9, 3, 0),
+                next: day(10, 3, 0)
+            }
         );
         // Slept three days, woke at 05:00: the latest time counts, one run.
         assert_eq!(
             due(&s, "daily 03:00", &st, &z, day(12, 5, 0)),
-            Due::Run { slot: day(12, 3, 0), trigger: RunTrigger::Wake, next: day(13, 3, 0) }
+            Due::Run {
+                slot: day(12, 3, 0),
+                trigger: RunTrigger::Wake,
+                next: day(13, 3, 0)
+            }
         );
         // The schedule changed in the file: start over from now.
-        assert_eq!(due(&Schedule::parse("daily 04:00").unwrap(), "daily 04:00", &st, &z, day(9, 3, 30)), Due::Wait(day(9, 4, 0)));
+        assert_eq!(
+            due(
+                &Schedule::parse("daily 04:00").unwrap(),
+                "daily 04:00",
+                &st,
+                &z,
+                day(9, 3, 30)
+            ),
+            Due::Wait(day(9, 4, 0))
+        );
     }
 
     #[test]
@@ -2261,10 +2542,18 @@ mod tests {
             observed_at_ms: 1,
             ..w("5h", 0.93, Some(1000))
         });
-        assert_eq!(near_limit(&b, 100).as_deref(), Some("claude near its limit (5h 93%)"));
+        assert_eq!(
+            near_limit(&b, 100).as_deref(),
+            Some("claude near its limit (5h 93%)")
+        );
         // That window has reset.
         assert_eq!(near_limit(&b, 2000), None);
-        b.saw_out(BudgetOut { until_ms: Some(5000), seen_at_ms: 1, message: "x".into(), source: "session".into() });
+        b.saw_out(BudgetOut {
+            until_ms: Some(5000),
+            seen_at_ms: 1,
+            message: "x".into(),
+            source: "session".into(),
+        });
         assert!(near_limit(&b, 2000).unwrap().contains("out of usage"));
     }
 
@@ -2306,7 +2595,8 @@ mod tests {
 
         // Near its limit: one skip is recorded and the files wait.
         let d2 = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
-        d2.jobs.use_near_limit(Arc::new(|a| Some(format!("{a} near its limit (5h 95%)"))));
+        d2.jobs
+            .use_near_limit(Arc::new(|a| Some(format!("{a} near its limit (5h 95%)"))));
         d2.register_job_repo(&r).unwrap();
         d2.accept_jobs_file(&r, None, None).unwrap();
         d2.jobs_tick(t0, &z);
@@ -2317,7 +2607,10 @@ mod tests {
         let runs = d2.lock().store.job_runs(None, None).unwrap();
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert_eq!(runs[0].run.outcome, JobOutcome::Skipped);
-        assert_eq!(runs[0].run.reason.as_deref(), Some("skipped: codex near its limit (5h 95%)"));
+        assert_eq!(
+            runs[0].run.reason.as_deref(),
+            Some("skipped: codex near its limit (5h 95%)")
+        );
     }
 
     #[tokio::test]
@@ -2327,36 +2620,120 @@ mod tests {
         write_jobs(&r, "");
         let d = daemon(Arc::new(|_| {}), Some("ok"));
         let repo = r.to_string_lossy().into_owned();
-        let JobsResponse::Check { jobs } = d.jobs_ipc(JobsRequest::Check { repo: repo.clone() }).await.unwrap() else { panic!() };
+        let JobsResponse::Check { jobs } = d
+            .jobs_ipc(JobsRequest::Check { repo: repo.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
         assert_eq!(jobs[0].next.len(), 3);
         assert_eq!(jobs[0].trigger, "daily 03:00");
-        let JobsResponse::List { jobs, .. } = d.jobs_ipc(JobsRequest::Pause { repo: repo.clone(), name: "deps".into(), paused: true }).await.unwrap() else { panic!() };
+        let JobsResponse::List { jobs, .. } = d
+            .jobs_ipc(JobsRequest::Pause {
+                repo: repo.clone(),
+                name: "deps".into(),
+                paused: true,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
         assert!(jobs[0].paused);
         assert_eq!(jobs[0].next_run_ms, None);
-        assert!(d.jobs_ipc(JobsRequest::Pause { repo: repo.clone(), name: "nope".into(), paused: true }).await.is_err());
+        assert!(
+            d.jobs_ipc(JobsRequest::Pause {
+                repo: repo.clone(),
+                name: "nope".into(),
+                paused: true
+            })
+            .await
+            .is_err()
+        );
         // Not before the file is accepted; then a paused job still runs by hand.
-        let err = d.jobs_ipc(JobsRequest::Run { repo: repo.clone(), name: "deps".into() }).await.unwrap_err();
-        assert!(format!("{err:#}").contains("nobody has accepted it"), "{err:#}");
-        let JobsResponse::List { pending, jobs, .. } = d.jobs_ipc(JobsRequest::List { repo: repo.clone() }).await.unwrap() else { panic!() };
+        let err = d
+            .jobs_ipc(JobsRequest::Run {
+                repo: repo.clone(),
+                name: "deps".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("nobody has accepted it"),
+            "{err:#}"
+        );
+        let JobsResponse::List { pending, jobs, .. } = d
+            .jobs_ipc(JobsRequest::List { repo: repo.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
         assert!(jobs[0].waiting_acceptance);
         assert!(pending[0].first);
         assert_eq!(pending[0].changes[0].kind, JobChangeKind::Added);
-        assert_eq!(pending[0].changes[0].prompt_diff.as_deref(), Some("+ Update deps."));
-        assert!(d.jobs_ipc(JobsRequest::Accept { repo: repo.clone(), sha256: Some("stale".into()) }).await.is_err());
+        assert_eq!(
+            pending[0].changes[0].prompt_diff.as_deref(),
+            Some("+ Update deps.")
+        );
+        assert!(
+            d.jobs_ipc(JobsRequest::Accept {
+                repo: repo.clone(),
+                sha256: Some("stale".into())
+            })
+            .await
+            .is_err()
+        );
         let sha = pending[0].sha256.clone();
-        let JobsResponse::Accepted { message } = d.jobs_ipc(JobsRequest::Accept { repo: repo.clone(), sha256: Some(sha) }).await.unwrap() else { panic!() };
+        let JobsResponse::Accepted { message } = d
+            .jobs_ipc(JobsRequest::Accept {
+                repo: repo.clone(),
+                sha256: Some(sha),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
         assert!(message.contains("1 job"), "{message}");
-        let JobsResponse::Run { run } = d.jobs_ipc(JobsRequest::Run { repo: repo.clone(), name: "deps".into() }).await.unwrap() else { panic!() };
+        let JobsResponse::Run { run } = d
+            .jobs_ipc(JobsRequest::Run {
+                repo: repo.clone(),
+                name: "deps".into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
         settle(&d, &run.id).await;
-        let JobsResponse::List { runs, .. } = d.jobs_ipc(JobsRequest::History { repo: repo.clone(), name: None }).await.unwrap() else { panic!() };
+        let JobsResponse::List { runs, .. } = d
+            .jobs_ipc(JobsRequest::History {
+                repo: repo.clone(),
+                name: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].outcome, JobOutcome::NoChange);
         // A broken file shows as an error, not as no jobs.
         std::fs::write(r.join(CONFIG_PATH), "[[job]]\nnmae = \"x\"\n").unwrap();
-        let ServerMsg::Jobs { jobs, errors, runs, .. } = d.jobs_message(None, None).unwrap() else { panic!() };
+        let ServerMsg::Jobs {
+            jobs, errors, runs, ..
+        } = d.jobs_message(None, None).unwrap()
+        else {
+            panic!()
+        };
         assert!(jobs.is_empty());
         assert_eq!(runs.len(), 1);
-        assert!(errors[0].message.contains("did you mean \"name\""), "{errors:?}");
+        assert!(
+            errors[0].message.contains("did you mean \"name\""),
+            "{errors:?}"
+        );
         assert!(d.jobs_ipc(JobsRequest::Check { repo }).await.is_err());
     }
     #[tokio::test]
@@ -2375,15 +2752,24 @@ mod tests {
             Some("Done."),
         );
         let def = Daemon::job_def(&r, "deps").unwrap();
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         let tree = PathBuf::from(row.worktree.clone().unwrap());
         let side = sh(&r, &["rev-parse", "side"]);
         let run = settle(&d, &row.run.id).await;
         assert_eq!(run.outcome, JobOutcome::Failed, "{run:?}");
-        assert!(run.reason.as_deref().unwrap().contains("left its branch"), "{:?}", run.reason);
+        assert!(
+            run.reason.as_deref().unwrap().contains("left its branch"),
+            "{:?}",
+            run.reason
+        );
         // Nothing was committed onto the user's branch, and nothing went.
         assert_eq!(sh(&r, &["rev-parse", "side"]), side);
-        assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap(), "left\n");
+        assert_eq!(
+            std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+            "left\n"
+        );
         assert!(branch_exists(&r, run.branch.as_deref().unwrap()));
         assert!(run.needs_review);
     }
@@ -2396,9 +2782,16 @@ mod tests {
         // Signing on, with a signer that always fails: styrd's commit isn't signed.
         sh(&r, &["config", "commit.gpgsign", "true"]);
         sh(&r, &["config", "gpg.program", "/usr/bin/false"]);
-        let d = daemon(Arc::new(|t| std::fs::write(t.join("g.txt"), "g\n").unwrap()), Some("Wrote g."));
+        let d = daemon(
+            Arc::new(|t| std::fs::write(t.join("g.txt"), "g\n").unwrap()),
+            Some("Wrote g."),
+        );
         let def = Daemon::job_def(&r, "deps").unwrap();
-        let id = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap().run.id;
+        let id = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap()
+            .run
+            .id;
         let run = settle(&d, &id).await;
         assert_eq!(run.outcome, JobOutcome::Ready, "{run:?}");
         assert_eq!(run.commits, 1);
@@ -2413,12 +2806,18 @@ mod tests {
             }),
             Some("Wrote h."),
         );
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         let tree = PathBuf::from(row.worktree.clone().unwrap());
         let run = settle(&d, &row.run.id).await;
         assert_eq!(run.outcome, JobOutcome::Failed, "{run:?}");
         assert_eq!(run.commits, 0);
-        assert!(run.reason.as_deref().unwrap().contains("couldn't commit"), "{:?}", run.reason);
+        assert!(
+            run.reason.as_deref().unwrap().contains("couldn't commit"),
+            "{:?}",
+            run.reason
+        );
         assert!(tree.join("h.txt").exists(), "the work was removed");
         assert!(branch_exists(&r, run.branch.as_deref().unwrap()));
         assert!(run.needs_review);
@@ -2429,16 +2828,24 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let r = repo(tmp.path());
         write_jobs(&r, "");
-        let d = daemon(Arc::new(|t| commit_in(t, "a.txt", "two\n")), Some("Bumped."));
+        let d = daemon(
+            Arc::new(|t| commit_in(t, "a.txt", "two\n")),
+            Some("Bumped."),
+        );
         let def = Daemon::job_def(&r, "deps").unwrap();
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         let tree = PathBuf::from(row.worktree.clone().unwrap());
         let run = settle(&d, &row.run.id).await;
         assert_eq!(run.outcome, JobOutcome::Ready);
         // The agent went on after its run was measured.
         commit_in(&tree, "late.txt", "late\n");
         let err = d.approve_job_run(&run.id).unwrap_err();
-        assert!(format!("{err:#}").contains("moved since the run ended"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("moved since the run ended"),
+            "{err:#}"
+        );
         assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "one\n");
         let (row, message) = d.recheck_job_run(&run.id).unwrap();
         assert_eq!(row.run.commits, 2, "{message}");
@@ -2453,13 +2860,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let r = repo(tmp.path());
         write_jobs(&r, "");
-        let d = daemon(Arc::new(|_| std::thread::sleep(Duration::from_millis(50))), None);
+        let d = daemon(
+            Arc::new(|_| std::thread::sleep(Duration::from_millis(50))),
+            None,
+        );
         let def = Daemon::job_def(&r, "deps").unwrap();
         let starts: Vec<_> = (0..4)
             .map(|_| {
                 let (d, r, def) = (d.clone(), r.clone(), def.clone());
                 tokio::task::spawn_blocking(move || {
-                    d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).is_ok()
+                    d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+                        .is_ok()
                 })
             })
             .collect();
@@ -2493,12 +2904,20 @@ mod tests {
         assert_eq!(d.wait_job_run(&row.run.id, true).await, End::Gone);
         // One that reconnected goes on waiting (here: until the test gives up).
         alive.store(true, std::sync::atomic::Ordering::SeqCst);
-        let waited = tokio::time::timeout(Duration::from_millis(300), d.wait_job_run(&row.run.id, true)).await;
+        let waited = tokio::time::timeout(
+            Duration::from_millis(300),
+            d.wait_job_run(&row.run.id, true),
+        )
+        .await;
         assert!(waited.is_err(), "{waited:?}");
         d.finish_job_run(&row.run.id, End::Gone);
         let run = d.job_run_row(&row.run.id).unwrap().run;
         assert_eq!(run.outcome, JobOutcome::Failed);
-        assert!(run.reason.as_deref().unwrap().contains("agent was gone"), "{:?}", run.reason);
+        assert!(
+            run.reason.as_deref().unwrap().contains("agent was gone"),
+            "{:?}",
+            run.reason
+        );
         // It left nothing: nothing to review.
         assert!(!run.needs_review);
     }
@@ -2515,7 +2934,11 @@ mod tests {
         // Monday 8 Dec 2025 02:00 CET: the job's next time is 03:00 that day.
         let t0 = 1_765_155_600_000;
         d.jobs_tick(t0, &z);
-        let st = d.lock().store.job_state(&r.to_string_lossy(), "deps").unwrap();
+        let st = d
+            .lock()
+            .store
+            .job_state(&r.to_string_lossy(), "deps")
+            .unwrap();
         assert_eq!(st.next_due_ms, Some(t0 + 3_600_000));
         // Gone from the file for a day, back (and accepted) at 05:00 the next day.
         std::fs::write(r.join(CONFIG_PATH), "").unwrap();
@@ -2528,7 +2951,11 @@ mod tests {
         d.jobs_tick(back, &z);
         // No run on wake and no "missed" for the stale 03:00.
         assert!(d.lock().store.job_runs(None, None).unwrap().is_empty());
-        let st = d.lock().store.job_state(&r.to_string_lossy(), "deps").unwrap();
+        let st = d
+            .lock()
+            .store
+            .job_state(&r.to_string_lossy(), "deps")
+            .unwrap();
         assert_eq!(st.next_due_ms, Some(t0 + 25 * 3_600_000 + 24 * 3_600_000));
         // While the Mac sleeps past a time (seen before it), it still runs on wake.
         d.jobs_tick(st.next_due_ms.unwrap() + 3 * 3_600_000, &z);
@@ -2557,13 +2984,26 @@ mod tests {
         let deps = &p.changes[0];
         assert_eq!(deps.kind, JobChangeKind::Changed);
         assert_eq!(deps.details, ["agent: claude → codex"]);
-        assert_eq!(deps.prompt_diff.as_deref(), Some("  Update deps.\n+ Then push to origin."));
+        assert_eq!(
+            deps.prompt_diff.as_deref(),
+            Some("  Update deps.\n+ Then push to origin.")
+        );
         assert_eq!(p.changes[1].kind, JobChangeKind::Added);
-        assert!(p.changes[1].details.contains(&"watch: data (at most every 30 min)".to_owned()));
+        assert!(
+            p.changes[1]
+                .details
+                .contains(&"watch: data (at most every 30 min)".to_owned())
+        );
         let err = d.run_job_now(&r, "deps", None).unwrap_err();
-        assert!(format!("{err:#}").contains("nobody has accepted"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("nobody has accepted"),
+            "{err:#}"
+        );
         let JobsListing { jobs, .. } = d.jobs_list(Some(&r), &None).unwrap();
-        assert!(jobs.iter().all(|j| j.waiting_acceptance && j.next_run_ms.is_none()));
+        assert!(
+            jobs.iter()
+                .all(|j| j.waiting_acceptance && j.next_run_ms.is_none())
+        );
         // A broken file can't be accepted.
         std::fs::write(r.join(CONFIG_PATH), "[[job]]\nnmae = 1\n").unwrap();
         assert!(d.accept_jobs_file(&r, None, None).is_err());
@@ -2572,7 +3012,10 @@ mod tests {
 
     #[test]
     fn prompts_diff_line_by_line() {
-        assert_eq!(line_diff("a\nb\nc", "a\nx\nc\nd"), "  a\n- b\n+ x\n  c\n+ d");
+        assert_eq!(
+            line_diff("a\nb\nc", "a\nx\nc\nd"),
+            "  a\n- b\n+ x\n  c\n+ d"
+        );
         assert_eq!(line_diff("a", "a"), "  a");
         assert_eq!(line_diff("a\nb", ""), "- a\n- b");
     }
@@ -2582,7 +3025,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let r = repo(tmp.path());
         let tree = r.join(".git/styrman-jobs/RUN");
-        sh(&r, &["worktree", "add", "-q", "-b", "styrman/job-x", tree.to_str().unwrap()]);
+        sh(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "styrman/job-x",
+                tree.to_str().unwrap(),
+            ],
+        );
         assert_eq!(repo_top(&tree).unwrap(), r);
         assert_eq!(repo_top(&r.join(".git")).unwrap(), r);
         assert_eq!(repo_top(&r).unwrap(), r);
@@ -2603,13 +3056,19 @@ mod tests {
         };
         save("IN", &f.ws.join("app"));
         save("OUT", &f.dir.path().join("elsewhere"));
-        let can = |dev: &str, run: &str| f.d.can_receive_job_push(dev, Some(&format!("job-{run}"))).unwrap();
+        let can = |dev: &str, run: &str| {
+            f.d.can_receive_job_push(dev, Some(&format!("job-{run}")))
+                .unwrap()
+        };
         // The member sees their workspace's run (it has no session), not another.
         assert!(can(&f.sam_dev, "IN"));
         assert!(!can(&f.sam_dev, "OUT"));
         // The owner sees every run.
         assert!(can(&f.ada_dev, "IN") && can(&f.ada_dev, "OUT"));
-        assert!(f.d.can_receive_job_push(&f.sam_dev, None).is_ok_and(|ok| !ok));
+        assert!(
+            f.d.can_receive_job_push(&f.sam_dev, None)
+                .is_ok_and(|ok| !ok)
+        );
     }
     #[tokio::test]
     async fn an_agent_that_waits_to_trust_the_folder_then_quits_ends_the_run() {
@@ -2619,10 +3078,15 @@ mod tests {
         // The agent starts and does nothing yet (it's at the trust question).
         let d = daemon(Arc::new(|_| {}), None);
         let def = Daemon::job_def(&r, "deps").unwrap();
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
         let sid = row.run.session.clone().unwrap();
         let summary = d.summary(&sid).unwrap().unwrap();
-        let update = SessionUpdate::for_native(NativeSessionRef::new(summary.agent, summary.native_id.clone()));
+        let update = SessionUpdate::for_native(NativeSessionRef::new(
+            summary.agent,
+            summary.native_id.clone(),
+        ));
         let p = styr_core::ipc::TerminalPrompt {
             title: "Do you trust this folder?".into(),
             detail: row.worktree.clone().unwrap(),
@@ -2661,12 +3125,21 @@ mod tests {
         d.ingest(
             &update,
             EventSource::Daemon,
-            vec![EventKind::SessionEnded { reason: Some("the agent process exited".into()) }],
+            vec![EventKind::SessionEnded {
+                reason: Some("the agent process exited".into()),
+            }],
         )
         .unwrap();
         let run = settle(&d, &row.run.id).await;
         assert_eq!(run.outcome, JobOutcome::Failed, "{run:?}");
-        assert!(run.reason.as_deref().unwrap().contains("folder-trust question"), "{:?}", run.reason);
+        assert!(
+            run.reason
+                .as_deref()
+                .unwrap()
+                .contains("folder-trust question"),
+            "{:?}",
+            run.reason
+        );
         assert_eq!(run.waiting, None);
         // Nothing to review: cleaned up, no Inbox item.
         assert!(!run.needs_review);

@@ -282,7 +282,16 @@ impl Daemon {
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
-        self.launch_at_with_id(agent, cwd, prompt, device, workspace, started_by, random_hex(), open)
+        self.launch_at_with_id(
+            agent,
+            cwd,
+            prompt,
+            device,
+            workspace,
+            started_by,
+            random_hex(),
+            open,
+        )
     }
 
     pub(crate) fn launch_at_with_id<F>(

@@ -2,7 +2,6 @@
 //! what broke. [`compute`] is pure over the store plus what the daemon knows in
 //! memory ([`Extras`]); `Daemon::morning_brief` gathers that.
 
-use styr_core::jobs::JobOutcome;
 use super::Daemon;
 use crate::store::Store;
 use anyhow::Result;
@@ -14,6 +13,7 @@ use styr_core::deck::{DeckState, DeckSummary};
 use styr_core::event::{EventKind, ToolInfo, TurnEndReason};
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::ipc::{AgentCheck, SessionSummary};
+use styr_core::jobs::JobOutcome;
 use styr_core::morning::{
     BriefBroke, BriefWaiting, BriefWork, BrokeKind, DEFAULT_SPAN_MS, MorningBrief, WaitingKind,
 };

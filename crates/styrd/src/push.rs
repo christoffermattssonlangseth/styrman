@@ -925,7 +925,10 @@ mod tests {
             options: vec!["Trust all and continue".into()],
             ..p
         };
-        assert_ne!(crate::terminals::menu_tool(&hooks).name, crate::terminals::TRUST_FOLDER);
+        assert_ne!(
+            crate::terminals::menu_tool(&hooks).name,
+            crate::terminals::TRUST_FOLDER
+        );
     }
 
     #[test]
