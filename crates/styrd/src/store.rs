@@ -435,6 +435,8 @@ impl Store {
         // Recurring jobs (jobs_store.rs): new tables, created if missing.
         conn.execute_batch(jobs_store::SCHEMA)?;
         jobs_store::upgrade(&conn)?;
+        // Explore nights' attempts and unattended answers: new tables, created if missing.
+        conn.execute_batch(night_explore_store::SCHEMA)?;
 
         let mut store = Self { conn };
         store.migrate_rules_to_notes()?;
@@ -452,6 +454,7 @@ impl Store {
                     folder: row.get(1)?,
                     text: row.get(2)?,
                     created_ms: row.get(3)?,
+                    tried: None,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -1696,6 +1699,9 @@ pub(crate) mod checks_store;
 
 #[path = "night_store.rs"]
 pub(crate) mod night_store;
+
+#[path = "night_explore_store.rs"]
+pub(crate) mod night_explore_store;
 
 #[path = "claim_store.rs"]
 pub(crate) mod claim_store;

@@ -35,6 +35,8 @@ use styr_core::results::{CodeVersion, ResultInput, ResultVersion};
 
 #[path = "night_chart.rs"]
 mod chart;
+#[path = "night_explore.rs"]
+pub(crate) mod explore;
 #[path = "night_plan.rs"]
 pub(crate) mod plan;
 #[path = "night_stats.rs"]
@@ -378,6 +380,7 @@ fn summary(n: &NightRow) -> NightSummary {
         report_result_id: n.report_result_id.clone(),
         notebook: None,
         error: n.error.clone(),
+        attempts: vec![],
     }
 }
 
@@ -502,8 +505,45 @@ impl Daemon {
                     result_id: n.report_result_id,
                 }
             }
-            NightRequest::Apply { id, variant } => NightResponse::Applied {
-                branch: self.night_apply(&id, &variant)?,
+            NightRequest::Apply { id, variant } => {
+                let n = self.night_by_id(&id)?;
+                if n.kind == NightKind::Explore {
+                    let lead = variant
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|k| *k >= 1)
+                        .with_context(|| {
+                            format!(
+                                "night {} is an explore night: give a lead's number (1, 2, …)",
+                                n.name
+                            )
+                        })?;
+                    NightResponse::Lead {
+                        result: Box::new(self.night_lead(
+                            &id,
+                            lead - 1,
+                            styr_core::night::LeadAction::Apply,
+                            false,
+                            None,
+                        )?),
+                    }
+                } else {
+                    NightResponse::Applied {
+                        branch: self.night_apply(&id, &variant)?,
+                    }
+                }
+            }
+            NightRequest::Confirm { id, lead } => NightResponse::Confirmed {
+                draft: self.night_confirm(&id, lead)?,
+            },
+            NightRequest::Lead {
+                id,
+                lead,
+                action,
+                dead_end,
+            } => NightResponse::Lead {
+                result: Box::new(self.night_lead(&id, lead, action, dead_end, None)?),
             },
         })
     }
@@ -515,17 +555,18 @@ impl Daemon {
 
     pub fn night_list(&self, folder: Option<&Path>) -> Result<Vec<NightSummary>> {
         let f = folder.map(|f| f.to_string_lossy().into_owned());
-        Ok(self
-            .lock()
-            .store
-            .nights(f.as_deref())?
+        let rows = self.lock().store.nights(f.as_deref())?;
+        Ok(rows
             .iter()
-            .map(summary)
+            .map(|n| match n.kind {
+                NightKind::Explore => self.full_detail(n).summary,
+                NightKind::Confirm => summary(n),
+            })
             .collect())
     }
 
     pub fn night_detail(&self, id: &str) -> Result<NightDetail> {
-        Ok(detail(&self.night_by_id(id)?))
+        Ok(self.full_detail(&self.night_by_id(id)?))
     }
 
     /// Validate a plan and dry-run its evaluation on a few tasks in a scratch
@@ -544,44 +585,51 @@ impl Daemon {
             .as_ref()
             .map(|n| n.id.clone())
             .unwrap_or_else(|| styr_core::ids::SessionId::generate().to_string());
-        let row = NightRow {
-            id: id.clone(),
-            name: name.into(),
-            folder: folder.to_string_lossy().into_owned(),
-            kind: plan.kind,
-            title: plan.title.clone().unwrap_or_else(|| name.into()),
-            state: NightState::Planned,
-            machine: Self::host_name(),
-            plan_yaml: text.clone(),
-            plan_sha256: sha.clone(),
-            tasks_text: None,
-            tasks_sha256: None,
-            created_ms: existing.as_ref().map_or_else(now_ms, |n| n.created_ms),
-            locked_ms: None,
-            start_at_ms: None,
-            stop_at_ms: None,
-            started_ms: None,
-            finished_ms: None,
-            variants: std::iter::once(new_variant(
-                BASELINE,
-                plan.baseline.as_deref().unwrap_or(""),
-                None,
-                0,
-            ))
-            .chain(
-                plan.variants
-                    .iter()
-                    .map(|v| new_variant(&v.name, v.reference.as_deref().unwrap_or(""), None, 0)),
-            )
-            .collect(),
-            stages: stages(),
-            holdout: vec![],
-            flaky_tasks: 0,
-            report_md: None,
-            report_result_id: None,
-            chart_result_id: None,
-            error: None,
-        };
+        let row =
+            NightRow {
+                id: id.clone(),
+                name: name.into(),
+                folder: folder.to_string_lossy().into_owned(),
+                kind: plan.kind,
+                title: plan.title.clone().unwrap_or_else(|| name.into()),
+                state: NightState::Planned,
+                machine: Self::host_name(),
+                plan_yaml: text.clone(),
+                plan_sha256: sha.clone(),
+                tasks_text: None,
+                tasks_sha256: None,
+                created_ms: existing.as_ref().map_or_else(now_ms, |n| n.created_ms),
+                locked_ms: None,
+                start_at_ms: None,
+                stop_at_ms: None,
+                started_ms: None,
+                finished_ms: None,
+                variants: if plan.kind == NightKind::Explore {
+                    vec![]
+                } else {
+                    std::iter::once(new_variant(
+                        BASELINE,
+                        plan.baseline.as_deref().unwrap_or(""),
+                        None,
+                        0,
+                    ))
+                    .chain(plan.variants.iter().map(|v| {
+                        new_variant(&v.name, v.reference.as_deref().unwrap_or(""), None, 0)
+                    }))
+                    .collect()
+                },
+                stages: if plan.kind == NightKind::Explore {
+                    explore::stages()
+                } else {
+                    stages()
+                },
+                holdout: vec![],
+                flaky_tasks: 0,
+                report_md: None,
+                report_result_id: None,
+                chart_result_id: None,
+                error: None,
+            };
         self.save_night(&row)?;
 
         let mut check = NightCheck {
@@ -600,6 +648,9 @@ impl Daemon {
         if plan.kind == NightKind::Explore {
             check.problems = problems;
             check.notes = notes;
+            if check.problems.is_empty() {
+                self.explore_check(folder, &plan, &mut check);
+            }
             return Ok(check);
         }
         if git(folder, &["rev-parse", "--git-dir"]).is_err() {
@@ -753,22 +804,22 @@ impl Daemon {
                 NightState::Locked
                     if n.start_at_ms.is_none() && current.as_deref() == Some(&n.plan_sha256) =>
                 {
-                    return Ok(detail(n));
+                    return Ok(self.full_detail(n));
                 }
                 NightState::Planned => {
                     let row = self.lock_plan(Path::new(&n.folder), &n.name, Some(n))?;
-                    return Ok(detail(&row));
+                    return Ok(self.full_detail(&row));
                 }
                 _ if n.id == name_or_id || folder.is_none() => {
                     // By id: a night that's past locking gets a fresh lock of its plan.
                     let row = self.lock_plan(Path::new(&n.folder), &n.name, None)?;
-                    return Ok(detail(&row));
+                    return Ok(self.full_detail(&row));
                 }
                 _ => {}
             }
         }
         let folder = folder.context("which folder's plan? (run it in the repo)")?;
-        Ok(detail(&self.lock_plan(folder, name_or_id, None)?))
+        Ok(self.full_detail(&self.lock_plan(folder, name_or_id, None)?))
     }
 
     fn lock_plan(&self, folder: &Path, name: &str, planned: Option<&NightRow>) -> Result<NightRow> {
@@ -777,6 +828,9 @@ impl Daemon {
         let (problems, _) = plan.validate();
         if !problems.is_empty() {
             bail!("the plan can't be locked:\n- {}", problems.join("\n- "));
+        }
+        if plan.kind == NightKind::Explore {
+            return self.explore_lock(folder, name, text, &plan, planned);
         }
         git(folder, &["rev-parse", "--git-dir"])
             .with_context(|| format!("{} isn't a git repository", folder.display()))?;
@@ -839,11 +893,6 @@ impl Daemon {
         name_or_id: &str,
         at_ms: Option<i64>,
     ) -> Result<NightDetail> {
-        if let Some(n) = self.find_night(folder, name_or_id)?
-            && n.kind == NightKind::Explore
-        {
-            bail!("explore nights aren't built yet; only confirm nights run for now");
-        }
         let locked = self.night_lock(folder, name_or_id)?;
         let s = &locked.summary;
         if s.state != NightState::Locked || s.start_at_ms.is_some() {
@@ -856,9 +905,7 @@ impl Daemon {
         let plan = Plan::parse(locked.plan_yaml.as_deref().unwrap_or(""))?;
         let start = at_ms.unwrap_or_else(now_ms);
         let stop = plan
-            .budget
-            .as_ref()
-            .and_then(|b| b.stop_at.as_deref())
+            .stop_at_clock()
             .map(plan::clock)
             .transpose()?
             .map(|(h, m)| plan::next_local(h, m, start));
@@ -867,14 +914,14 @@ impl Daemon {
             n.stop_at_ms = stop;
         })?;
         self.spawn_night(&row.id);
-        Ok(detail(&row))
+        Ok(self.full_detail(&row))
     }
 
     /// Stop a night: a running one stops with a partial report, a locked one just ends.
     pub async fn night_stop(&self, id: &str) -> Result<NightDetail> {
         let n = self.night_by_id(id)?;
         if n.state.is_done() {
-            return Ok(detail(&n));
+            return Ok(self.full_detail(&n));
         }
         let id = n.id.clone();
         if let Some(flag) = stop_flag(&id) {
@@ -891,14 +938,14 @@ impl Daemon {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            return Ok(detail(&self.night_row(&id)?));
+            return Ok(self.full_detail(&self.night_row(&id)?));
         }
         let row = self.update_night(&id, |n| {
             n.state = NightState::Stopped;
             n.finished_ms = Some(now_ms());
             n.error = Some("Stopped before it ran.".into());
         })?;
-        Ok(detail(&row))
+        Ok(self.full_detail(&row))
     }
 
     /// Pick up started nights after a restart.
@@ -1033,6 +1080,9 @@ impl Daemon {
 
     async fn run_night(self: &Arc<Self>, id: &str, flag: &AtomicBool) -> Result<()> {
         let n = self.night_row(id)?;
+        if n.kind == NightKind::Explore {
+            return self.run_explore(id, flag).await;
+        }
         let plan = Plan::parse(&n.plan_yaml)?;
         let eval = plan.evaluation.clone().context("no evaluation")?;
         let stop_at = || self.night_row(id).ok().and_then(|n| n.stop_at_ms);

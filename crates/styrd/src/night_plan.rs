@@ -87,7 +87,11 @@ impl Unattended {
             Some(serde_yaml::Value::String(s)) => vec![s.clone()],
             Some(serde_yaml::Value::Sequence(v)) => v
                 .iter()
-                .map(|x| x.as_str().map(str::to_owned).unwrap_or_else(|| format!("{x:?}")))
+                .map(|x| {
+                    x.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{x:?}"))
+                })
                 .collect(),
             Some(other) => vec![format!("{other:?}")],
         }
@@ -427,7 +431,10 @@ impl Plan {
             }
         };
         if !direction && self.ideas.is_empty() {
-            p.push("an explore plan needs a `direction` (or `ideas: [n, …]` from the folder's ideas)".into());
+            p.push(
+                "an explore plan needs a `direction` (or `ideas: [n, …]` from the folder's ideas)"
+                    .into(),
+            );
         }
         if direction && self.agents.is_none() {
             p.push("say which `agents` try the direction, like {claude: 2, codex: 1}".into());
@@ -443,8 +450,7 @@ impl Plan {
                 p.push(format!("idea {i} is listed twice"));
             }
         }
-        let attempts =
-            self.ideas.len() + agents.iter().map(|(_, c)| *c as usize).sum::<usize>();
+        let attempts = self.ideas.len() + agents.iter().map(|(_, c)| *c as usize).sum::<usize>();
         if attempts > MAX_ATTEMPTS {
             p.push(format!(
                 "{attempts} attempts is too many for one night (at most {MAX_ATTEMPTS})"
@@ -476,7 +482,11 @@ impl Plan {
                 p.push(format!("`budget.max_agent_usage`: {e}"));
             }
         }
-        if self.budget.as_ref().is_none_or(|b| b.per_agent_minutes.is_none()) {
+        if self
+            .budget
+            .as_ref()
+            .is_none_or(|b| b.per_agent_minutes.is_none())
+        {
             n.push(format!(
                 "no `budget.per_agent_minutes`: each attempt gets {DEFAULT_ATTEMPT_MINUTES} minutes"
             ));
@@ -486,7 +496,10 @@ impl Plan {
         }
         for (key, t) in [
             ("stop_at", self.stop_at.as_ref()),
-            ("budget.stop_at", self.budget.as_ref().and_then(|b| b.stop_at.as_ref())),
+            (
+                "budget.stop_at",
+                self.budget.as_ref().and_then(|b| b.stop_at.as_ref()),
+            ),
             ("start_at", self.start_at.as_ref()),
         ] {
             if let Some(t) = t
@@ -846,12 +859,17 @@ budget: { stop_at: "25:00" }
 
     #[test]
     fn an_explore_plan_from_ideas_needs_no_direction() {
-        let p = Plan::parse("kind: explore\nideas: [3, 7]\neval: python eval/quick.py\nstop_at: \"06:00\"\n")
-            .unwrap();
+        let p = Plan::parse(
+            "kind: explore\nideas: [3, 7]\neval: python eval/quick.py\nstop_at: \"06:00\"\n",
+        )
+        .unwrap();
         let (problems, notes) = p.validate();
         assert!(problems.is_empty(), "{problems:?}");
         assert!(notes.iter().any(|n| n.contains("exploratory")), "{notes:?}");
-        assert!(notes.iter().any(|n| n.contains("no `unattended`")), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("no `unattended`")),
+            "{notes:?}"
+        );
         assert_eq!(p.ideas, [3, 7]);
         assert_eq!(p.stop_at_clock(), Some("06:00"));
         assert_eq!(p.unattended_rules().allow, [INSIDE_WORKTREE]);
@@ -914,10 +932,17 @@ unattended:
         assert!(p.validate().0.iter().any(|e| e.contains("which `agents`")));
         let p = Plan::parse("kind: explore\ndirection: go\nagents: { codex: 9 }\n").unwrap();
         assert!(p.validate().0.iter().any(|e| e.contains("1 to 6")));
-        let p = Plan::parse("kind: explore\ndirection: go\nagents: { claude: 6, codex: 6, agy: 1 }\n").unwrap();
+        let p =
+            Plan::parse("kind: explore\ndirection: go\nagents: { claude: 6, codex: 6, agy: 1 }\n")
+                .unwrap();
         assert!(p.validate().0.iter().any(|e| e.contains("too many")));
         let p = Plan::parse("kind: explore\ndirection: go\nagents: [claude]\n").unwrap();
-        assert!(p.validate().0.iter().any(|e| e.contains("how many of each")));
+        assert!(
+            p.validate()
+                .0
+                .iter()
+                .any(|e| e.contains("how many of each"))
+        );
     }
 
     #[test]
@@ -925,10 +950,22 @@ unattended:
         let mut text = DOC_PLAN.replace("kind: confirm            # or explore", "kind: confirm");
         text.push_str("ideas: [1]\nstop_at: \"07:00\"\n");
         let (problems, notes) = Plan::parse(&text).unwrap().validate();
-        assert!(notes.iter().any(|n| n.contains("`ideas`, `eval`")), "{notes:?}");
-        assert!(problems.iter().any(|p| p.contains("under `budget`")), "{problems:?}");
-        assert_eq!(fraction(&serde_yaml::from_str("60%").unwrap()).unwrap(), 0.6);
-        assert_eq!(fraction(&serde_yaml::from_str("0.5").unwrap()).unwrap(), 0.5);
+        assert!(
+            notes.iter().any(|n| n.contains("`ideas`, `eval`")),
+            "{notes:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("under `budget`")),
+            "{problems:?}"
+        );
+        assert_eq!(
+            fraction(&serde_yaml::from_str("60%").unwrap()).unwrap(),
+            0.6
+        );
+        assert_eq!(
+            fraction(&serde_yaml::from_str("0.5").unwrap()).unwrap(),
+            0.5
+        );
         assert!(fraction(&serde_yaml::from_str("0").unwrap()).is_err());
     }
 

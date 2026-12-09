@@ -989,6 +989,7 @@ fn main() -> Result<()> {
                         folder: absolute_folder(dir)?.to_string_lossy().into_owned(),
                         text,
                         created_ms: now_ms(),
+                        tried: None,
                     },
                 })?;
                 println!("{id}");
@@ -2249,6 +2250,18 @@ fn brief_text(b: &styr_core::morning::MorningBrief, now_ms: i64) -> String {
             let _ = writeln!(out, "  {} · {}", r.repo_name, jobs::run_line(r, now_ms));
         }
     }
+    if !b.nights.is_empty() {
+        let _ = writeln!(out, "\nNights");
+        for n in &b.nights {
+            let _ = writeln!(
+                out,
+                "  {} ({} ago): `styr night report {}`",
+                n.headline,
+                ago(now_ms - n.finished_ms),
+                n.id
+            );
+        }
+    }
     if !b.broke.is_empty() {
         let _ = writeln!(out, "\nBroke");
         for x in &b.broke {
@@ -2463,6 +2476,7 @@ mod tests {
             }],
             broke: vec![],
             jobs: vec![],
+            nights: vec![],
         };
         let text = brief_text(&b, now);
         assert!(

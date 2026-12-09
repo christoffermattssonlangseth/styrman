@@ -50,11 +50,13 @@ impl Daemon {
             device,
             workspace,
             owner,
+            None,
             crate::launcher::open_terminal,
         )
     }
 
-    fn launch_worktree<F>(
+    /// `stem`: the branch name to use (made unique); `styrman/<agent>-<time>` if None.
+    pub(crate) fn launch_worktree<F>(
         self: &Arc<Self>,
         agent: AgentKind,
         repo: &Path,
@@ -63,6 +65,7 @@ impl Daemon {
         device: DeviceId,
         workspace: Option<&str>,
         owner: Option<&str>,
+        stem: Option<String>,
         open: F,
     ) -> Result<SessionId>
     where
@@ -91,8 +94,10 @@ impl Daemon {
         let mut created = None;
         let result = (|| {
             self.record_launch_owner(&session, owner)?;
-            let stamp = super::jobs::stamp(&super::jobs::config::LocalZone, now_ms());
-            let stem = format!("styrman/{agent}-{stamp}");
+            let stem = stem.clone().unwrap_or_else(|| {
+                let stamp = super::jobs::stamp(&super::jobs::config::LocalZone, now_ms());
+                format!("styrman/{agent}-{stamp}")
+            });
             let (branch, tree) = create(
                 repo,
                 "styrman-worktrees",
@@ -190,7 +195,7 @@ impl Daemon {
         }).collect())
     }
 
-    fn stop_branch_session(&self, session: &SessionId) -> Result<()> {
+    pub(crate) fn stop_branch_session(&self, session: &SessionId) -> Result<()> {
         let status = self.summary(session)?.map(|s| s.status);
         if status != Some(SessionStatus::Done) && self.terminals.is_live(session) {
             let launch = self
@@ -427,6 +432,7 @@ mod tests {
                 None,
                 None,
                 "test".into(),
+                None,
                 None,
                 None,
                 |_, tree, _, _, _| {

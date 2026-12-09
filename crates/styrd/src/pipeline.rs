@@ -576,6 +576,7 @@ mod tests {
             folder: "/test-rules".into(),
             text: "add a fixture".into(),
             created_ms: 1,
+            tried: None,
         })
         .unwrap();
         let ideas = d.idea_context(cwd).unwrap().unwrap();

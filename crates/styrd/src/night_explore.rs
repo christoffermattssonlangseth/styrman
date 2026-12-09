@@ -1,0 +1,2228 @@
+//! Explore nights (docs/night-runs.md, "Explore mode"): a direction (or ideas from
+//! the folder's list) and a budget; each attempt is an agent in its own worktree
+//! and branch (an own-branch session, `session_branches.rs`), started by styrd.
+//!
+//! While the night runs, permission requests from its sessions are answered by
+//! styrd from the plan's `unattended` rules (`decide`), never waiting for anyone;
+//! every answer is logged. An attempt ends when its turn ends, its minutes or the
+//! night's total run out, its agent nears its usage limit, or at `stop_at`; then
+//! styrd commits what it left, runs the project's checks and the plan's `eval`,
+//! and reads the agent's log (`.styrman/attempt.md`, kept out of the branch).
+//!
+//! When every attempt has ended, the morning notebook is written: leads ranked by
+//! evidence, dead ends with reasons, what was refused. It is stored, saved as a
+//! result package, pushed and put in the morning brief. Everything it says is
+//! exploratory: a lead is worth confirming, never a win.
+
+use super::super::Daemon;
+use super::super::jobs::End;
+use super::super::worktrees::{branch_tip, commit_count, commit_left_over, git, on_branch};
+use super::plan::{INSIDE_WORKTREE, Plan, Unattended};
+use super::{detail, file_safe, sha256_hex, stage};
+use crate::push::Notification;
+use crate::store::night_explore_store::{AttemptRecord, ExploreRow, UnattendedRow};
+use crate::store::night_store::NightRow;
+use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use styr_core::branches::BranchAction;
+use styr_core::event::{
+    EventKind, OptionKind, PermissionOption, PermissionOutcome, ToolInfo, ToolKind, now_ms,
+};
+use styr_core::ids::{AgentKind, DeviceId, SessionId};
+use styr_core::jobs::JobReview;
+use styr_core::night::{
+    ConfirmDraft, EvalNumber, LeadAction, LeadResult, NightAttempt, NightCheck, NightDeadEnd,
+    NightDetail, NightKind, NightLead, NightNotebook, NightRefusal, NightStage, NightState,
+};
+use styr_core::results::{ResultInput, ResultVersion};
+
+/// The device a night's prompts and answers come from.
+pub(crate) const DEVICE: &str = "night";
+/// The attempt log, in the attempt's worktree (read at the end, kept out of the branch).
+pub(crate) const LOG_PATH: &str = ".styrman/attempt.md";
+/// How often the runner looks at its attempts.
+const POLL: Duration = Duration::from_secs(2);
+/// How long the plan's `eval` may run.
+const EVAL_TIMEOUT: Duration = Duration::from_secs(600);
+/// How much of an attempt log goes into the notebook's Markdown.
+const LOG_LINES: usize = 40;
+
+/// Starts an attempt's agent in its own worktree: (agent, repo, base branch,
+/// branch stem, prompt) → its session.
+pub(crate) type AttemptLaunch = Arc<
+    dyn Fn(&Arc<Daemon>, AgentKind, &Path, &str, String, String) -> Result<SessionId> + Send + Sync,
+>;
+
+/// Tests: whether an agent is near its usage limit (and why).
+pub(crate) type NearLimit = Arc<dyn Fn(AgentKind) -> Option<String> + Send + Sync>;
+/// Tests: whether a session's agent is still there.
+pub(crate) type Alive = Arc<dyn Fn(&SessionId) -> bool + Send + Sync>;
+
+/// A session of a running explore night: whose it is and what it may do.
+#[derive(Debug, Clone)]
+pub(crate) struct NightSession {
+    pub night: String,
+    pub attempt: u32,
+    pub agent: AgentKind,
+    pub worktree: PathBuf,
+    /// The night's folder (the user's repo): its Always allow rules apply.
+    pub folder: PathBuf,
+    pub rules: Unattended,
+}
+
+/// The daemon's part (a field of [`Daemon`]).
+#[derive(Default)]
+pub struct Explore {
+    /// Sessions of running explore nights. Only these get unattended answers.
+    sessions: Mutex<HashMap<SessionId, NightSession>>,
+    /// Tests: start agents with this instead of a terminal.
+    launcher: OnceLock<AttemptLaunch>,
+    /// Tests: an agent near its limit, without reading the usage sources.
+    near_limit: OnceLock<NearLimit>,
+    /// Tests: whether an attempt's agent is still there.
+    alive: OnceLock<Alive>,
+    /// Tests: how often to look, and how long a picked-up agent has to show up.
+    poll: OnceLock<Duration>,
+    pickup_grace: OnceLock<Duration>,
+}
+
+impl Explore {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, NightSession>> {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn session(&self, s: &SessionId) -> Option<NightSession> {
+        self.sessions().get(s).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_launcher(&self, l: AttemptLaunch) {
+        let _ = self.launcher.set(l);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_near_limit(&self, f: NearLimit) {
+        let _ = self.near_limit.set(f);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_alive(&self, f: Alive) {
+        let _ = self.alive.set(f);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_timing(&self, poll: Duration, grace: Duration) {
+        let _ = self.poll.set(poll);
+        let _ = self.pickup_grace.set(grace);
+    }
+}
+
+// ------------------------------------------------------------------ pure parts
+
+/// The first line of `text`, at most `max` characters, cut at a word.
+pub(crate) fn one_line(text: &str, max: usize) -> String {
+    let line = text.trim().lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(max).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a);
+    format!("{}…", cut.trim_end_matches([',', ';', ':', '.']))
+}
+
+/// An idea's title: its first line up to a colon.
+pub(crate) fn idea_title(text: &str) -> String {
+    let line = one_line(text, 200);
+    let head = line.split_once(": ").map_or(line.as_str(), |(h, _)| h);
+    one_line(head, 80)
+}
+
+/// The agent an idea names, as in "… (Codex, M)".
+pub(crate) fn idea_agent(text: &str) -> Option<AgentKind> {
+    let mut rest = text;
+    let mut found = None;
+    while let Some(open) = rest.find('(') {
+        let inner = &rest[open + 1..];
+        let end = inner.find(')').unwrap_or(inner.len());
+        let first = inner[..end]
+            .split([',', ' ', ';'])
+            .find(|w| !w.is_empty())
+            .unwrap_or("")
+            .to_lowercase();
+        match first.as_str() {
+            "claude" => found = Some(AgentKind::Claude),
+            "codex" => found = Some(AgentKind::Codex),
+            "agy" | "antigravity" => found = Some(AgentKind::Antigravity),
+            _ => {}
+        }
+        rest = &inner[end.min(inner.len())..];
+    }
+    found
+}
+
+pub(crate) fn agent_label(a: AgentKind) -> &'static str {
+    match a {
+        AgentKind::Claude => "Claude",
+        AgentKind::Codex => "Codex",
+        AgentKind::Antigravity => "agy",
+        AgentKind::Pty => "The agent",
+    }
+}
+
+/// What the attempt's agent is told.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attempt_prompt(
+    night: &str,
+    title: &str,
+    direction: &str,
+    from_idea: bool,
+    nth: u32,
+    of: u32,
+    base: &str,
+    minutes: u32,
+    rules: &Unattended,
+    eval: Option<&str>,
+) -> String {
+    let mut p = direction.trim().to_owned();
+    if from_idea {
+        p = format!("An idea from this project's list, to try tonight:\n\n{p}");
+    }
+    let allowed = rules
+        .allow
+        .iter()
+        .map(|a| {
+            if a == INSIDE_WORKTREE {
+                "edits inside your worktree".to_owned()
+            } else {
+                format!("`{a}`")
+            }
+        })
+        .chain(
+            rules
+                .workspace_rules()
+                .then(|| "the user's Always allow rules".to_owned()),
+        )
+        .collect::<Vec<_>>();
+    let allowed = if allowed.is_empty() {
+        "nothing".to_owned()
+    } else {
+        allowed.join(", ")
+    };
+    p.push_str(&format!(
+        "\n\n---\nThis is an unattended exploratory night (\"{title}\", night {night}) that Styrman started; nobody is watching until morning.\n"
+    ));
+    if of > 1 {
+        p.push_str(&format!(
+            "- You're attempt {nth} of {of} at this; the others work in parallel, so take an angle of your own.\n"
+        ));
+    }
+    p.push_str(&format!(
+        "- You're in your own git worktree, on your own branch made from {base}. Work only in this folder: anything that writes outside it is refused.\n\
+         - Try things. Commit each attempt on your branch with a clear message, including ones that didn't work out if they're worth seeing. Don't push, merge or switch branches.\n\
+         - Nobody can answer permission prompts: Styrman answers them from the night's plan. Allowed: {allowed}. Everything else is refused and logged; work around a refusal or note it.\n\
+         - Keep a short log in {LOG_PATH} (Styrman reads it for the morning notebook and keeps it out of the branch; don't commit it):\n\
+         \x20 # <one line: what you tried>\n\
+         \x20 Outcome: lead | dead end\n\
+         \x20 Why: <one line: why it's worth confirming, or why it's a dead end>\n\
+         \x20 ## Tried / ## What happened / ## Evidence (commands, numbers, files)\n\
+         - Show figures, plots or tables you make with `styr show <file>`, so they're kept as result packages.\n\
+         - You have about {minutes} minutes.\n"
+    ));
+    if let Some(e) = eval {
+        p.push_str(&format!(
+            "- At the end Styrman runs `{e}` in your worktree; its numbers are exploratory.\n"
+        ));
+    }
+    p.push_str(
+        "- This is exploration: say what you saw, with evidence. Never claim a win or that something is better; a lead is something worth confirming.\n\
+         - End with a short summary.",
+    );
+    p
+}
+
+/// What an attempt log says about itself.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct LogSummary {
+    pub title: Option<String>,
+    /// Some(true): a lead; Some(false): a dead end.
+    pub lead: Option<bool>,
+    pub why: Option<String>,
+}
+
+pub(crate) fn parse_log(md: &str) -> LogSummary {
+    let mut s = LogSummary::default();
+    for line in md.lines().map(str::trim) {
+        if s.title.is_none()
+            && let Some(t) = line.strip_prefix("# ")
+        {
+            let t = t.trim();
+            if !t.is_empty() {
+                s.title = Some(one_line(t, 100));
+            }
+            continue;
+        }
+        let lower = line.trim_start_matches(['-', '*', ' ']).to_lowercase();
+        let lower = lower.replace("**", "");
+        if s.lead.is_none()
+            && let Some(v) = lower.strip_prefix("outcome:")
+        {
+            let v = v.trim().replace(['_', '-'], " ");
+            if v.starts_with("lead") {
+                s.lead = Some(true);
+            } else if v.starts_with("dead end") || v.starts_with("deadend") {
+                s.lead = Some(false);
+            }
+        } else if s.why.is_none() && lower.starts_with("why:") {
+            let raw = line.trim_start_matches(['-', '*', ' ']).replace("**", "");
+            let why = raw[4..].trim();
+            if !why.is_empty() {
+                s.why = Some(one_line(why, 200));
+            }
+        }
+    }
+    s
+}
+
+/// The numbers an `eval` command printed: a JSON object (the whole output or its
+/// last such line), else `name: 1.5` / `name=1.5` lines.
+pub(crate) fn parse_eval(out: &str) -> BTreeMap<String, f64> {
+    fn numbers(v: &serde_json::Value) -> Option<BTreeMap<String, f64>> {
+        let o = v.as_object()?;
+        let m: BTreeMap<String, f64> = o
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_f64().filter(|f| f.is_finite())?)))
+            .filter(|(k, _)| k.len() <= 40)
+            .take(20)
+            .collect();
+        (!m.is_empty()).then_some(m)
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(out.trim())
+        && let Some(m) = numbers(&v)
+    {
+        return m;
+    }
+    for line in out.lines().rev() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && let Some(m) = numbers(&v)
+        {
+            return m;
+        }
+    }
+    let mut m = BTreeMap::new();
+    for line in out.lines() {
+        let Some((k, v)) = line.split_once([':', '=']) else {
+            continue;
+        };
+        let k = k.trim();
+        if k.is_empty()
+            || k.len() > 40
+            || !k
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+        {
+            continue;
+        }
+        if let Ok(f) = v.trim().trim_end_matches('%').parse::<f64>()
+            && f.is_finite()
+            && m.len() < 20
+        {
+            m.insert(k.to_owned(), f);
+        }
+    }
+    m
+}
+
+/// How the night answers a request from one of its sessions: (allowed, why).
+/// `workspace`: what the workspace's (or the user's) Always allow rules say, if
+/// the plan takes them into account (Some(false) for a deny rule).
+pub(crate) fn decide(
+    rules: &Unattended,
+    tool: &ToolInfo,
+    worktree: &Path,
+    workspace: Option<bool>,
+) -> (bool, String) {
+    use crate::daemon::learn::{inside, risky_command, tool_paths};
+    let inside_ok = rules.allow.iter().any(|a| a == INSIDE_WORKTREE);
+    if tool.name == crate::terminals::TRUST_FOLDER {
+        return if inside_ok {
+            (true, "it's the attempt's own worktree".into())
+        } else {
+            (
+                false,
+                "trusting the folder isn't in the night's allow list".into(),
+            )
+        };
+    }
+    let all_inside = |paths: &[PathBuf]| paths.iter().all(|p| inside(worktree, p));
+    let paths = tool_paths(tool);
+    let writes = matches!(
+        tool.kind,
+        ToolKind::Edit | ToolKind::Delete | ToolKind::Move
+    );
+    if writes {
+        match &paths {
+            Some(p) if !p.is_empty() && all_inside(p) => {}
+            Some(p) if p.is_empty() => {
+                return (
+                    false,
+                    "a write that names no file is refused at night".into(),
+                );
+            }
+            _ => {
+                return (
+                    false,
+                    "writes outside the attempt's own worktree are always refused".into(),
+                );
+            }
+        }
+    }
+    let command = (tool.kind == ToolKind::Execute)
+        .then(|| crate::policy::extract_command(tool))
+        .flatten();
+    if let Some(c) = command
+        && risky_command(c)
+    {
+        return (
+            false,
+            "it could push, delete, switch branches or run anything; never at night".into(),
+        );
+    }
+    if tool.kind == ToolKind::Execute && command.is_none() {
+        return (false, "a command it can't read".into());
+    }
+    if workspace == Some(false) {
+        return (false, "a workspace rule denies it".into());
+    }
+    for a in &rules.allow {
+        let a = a.trim();
+        if a == INSIDE_WORKTREE {
+            let ok = match tool.kind {
+                ToolKind::Edit | ToolKind::Delete | ToolKind::Move => true,
+                ToolKind::Read => paths
+                    .as_ref()
+                    .is_some_and(|p| !p.is_empty() && all_inside(p)),
+                ToolKind::Search => paths.as_ref().is_some_and(|p| all_inside(p)),
+                _ => false,
+            };
+            if ok {
+                return (true, "inside its worktree".into());
+            }
+        } else if let Some(c) = command {
+            let path_prefix = a.ends_with('/')
+                && !crate::policy::has_shell_chaining(c)
+                && !c.contains(['$', '\\', '(', ')', '#', '`', '|'])
+                && crate::policy::normalize_prefix(c).is_some_and(|n| n.starts_with(a));
+            if path_prefix || crate::policy::permission_allowed(&[a.to_owned()], tool) {
+                return (true, format!("the plan allows `{a}`"));
+            }
+        } else if tool.name == a {
+            return (true, format!("the plan allows {a}"));
+        }
+    }
+    if workspace == Some(true) {
+        return (true, "an Always allow rule".into());
+    }
+    (false, "not in the night's allow list".into())
+}
+
+/// What a request asked for, one line ("git push", "Edit /etc/hosts").
+pub(crate) fn action_text(tool: &ToolInfo) -> String {
+    if let Some(c) = crate::policy::extract_command(tool) {
+        return one_line(c, 160);
+    }
+    if tool.name == crate::terminals::TRUST_FOLDER {
+        return "trust the folder".into();
+    }
+    let t = if tool.title.trim().is_empty() {
+        &tool.name
+    } else {
+        &tool.title
+    };
+    one_line(t, 160)
+}
+
+fn outcome_for(options: &[PermissionOption], allow: bool) -> PermissionOutcome {
+    if allow {
+        return crate::daemon::learn::allow_once(options).unwrap_or(PermissionOutcome::Selected {
+            option: "allow_once".into(),
+            kind: OptionKind::AllowOnce,
+        });
+    }
+    let opt = options
+        .iter()
+        .find(|o| o.kind == OptionKind::RejectOnce)
+        .or_else(|| options.iter().find(|o| o.kind == OptionKind::RejectAlways));
+    PermissionOutcome::Selected {
+        option: opt.map(|o| o.id.clone()).unwrap_or_else(|| "deny".into()),
+        kind: opt.map(|o| o.kind).unwrap_or(OptionKind::RejectOnce),
+    }
+}
+
+/// An attempt's verdict for the notebook: (lead, why).
+pub(crate) fn classify(a: &AttemptRecord) -> (bool, String) {
+    let log = a.log.as_deref().map(parse_log).unwrap_or_default();
+    let note = a.a.note.clone();
+    match log.lead {
+        Some(true) => (
+            true,
+            log.why
+                .unwrap_or_else(|| "the agent marked it a lead".into()),
+        ),
+        Some(false) => (
+            false,
+            log.why
+                .or(note)
+                .unwrap_or_else(|| "the agent marked it a dead end".into()),
+        ),
+        None if a.a.state == "skipped" || a.a.state == "failed" => {
+            (false, note.unwrap_or_else(|| format!("it {}", a.a.state)))
+        }
+        None if a.commits > 0 => (
+            true,
+            format!(
+                "no attempt log; judged by its {} commit{} only",
+                a.commits,
+                if a.commits == 1 { "" } else { "s" }
+            ),
+        ),
+        None => (
+            false,
+            match note {
+                Some(n) => format!("nothing committed and no attempt log ({n})"),
+                None => "nothing committed and no attempt log".into(),
+            },
+        ),
+    }
+}
+
+/// How much evidence a lead has: the agent's own call, figures, checks, numbers,
+/// commits and a log.
+pub(crate) fn evidence_score(a: &AttemptRecord) -> i32 {
+    let log = a.log.as_deref().map(parse_log).unwrap_or_default();
+    let mut s = 0;
+    if log.lead == Some(true) {
+        s += 3;
+    }
+    s += 2 * a.result_ids.len().min(3) as i32;
+    s += match a.checks_state.as_deref() {
+        Some("passed") => 2,
+        Some("failed" | "timed_out" | "error") => -2,
+        _ => 0,
+    };
+    if !a.eval.is_empty() {
+        s += 1;
+    }
+    if a.commits > 0 {
+        s += 1;
+    }
+    if a.log.is_some() {
+        s += 1;
+    }
+    s
+}
+
+fn fmt_num(x: f64) -> String {
+    if x == x.trunc() && x.abs() < 1e9 {
+        format!("{x:.0}")
+    } else if x.abs() >= 100.0 {
+        format!("{x:.1}")
+    } else {
+        format!("{x:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+fn eval_numbers(a: &AttemptRecord, base: &BTreeMap<String, f64>) -> Vec<EvalNumber> {
+    a.eval
+        .iter()
+        .map(|(k, v)| EvalNumber {
+            name: k.clone(),
+            value: *v,
+            base: base.get(k).copied(),
+        })
+        .collect()
+}
+
+fn eval_words(nums: &[EvalNumber]) -> Option<String> {
+    (!nums.is_empty()).then(|| {
+        let parts: Vec<String> = nums
+            .iter()
+            .map(|n| match n.base {
+                Some(b) => format!("{} {} (base {})", n.name, fmt_num(n.value), fmt_num(b)),
+                None => format!("{} {}", n.name, fmt_num(n.value)),
+            })
+            .collect();
+        format!("{}, exploratory", parts.join(", "))
+    })
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The morning notebook from the attempts and what was refused.
+pub(crate) fn build_notebook(
+    name: &str,
+    attempts: &[AttemptRecord],
+    base_eval: &BTreeMap<String, f64>,
+    answers: &[UnattendedRow],
+) -> NightNotebook {
+    let mut leads: Vec<(i32, NightLead)> = vec![];
+    let mut dead_ends = vec![];
+    for a in attempts {
+        let (lead, why) = classify(a);
+        let log = a.log.as_deref().map(parse_log).unwrap_or_default();
+        let title = log.title.clone().unwrap_or_else(|| a.a.title.clone());
+        if lead {
+            let eval = eval_numbers(a, base_eval);
+            let mut ev = vec![];
+            if a.commits > 0 {
+                ev.push(plural(a.commits as usize, "commit", "commits"));
+            }
+            if let Some(c) = &a.checks_state {
+                ev.push(format!("checks {}", c.replace('_', " ")));
+            }
+            if !a.result_ids.is_empty() {
+                ev.push(plural(a.result_ids.len(), "figure", "figures"));
+            }
+            if let Some(e) = eval_words(&eval) {
+                ev.push(e);
+            }
+            let evidence = if ev.is_empty() {
+                why.clone()
+            } else {
+                format!("{}. {why}", ev.join(" · "))
+            };
+            leads.push((
+                evidence_score(a),
+                NightLead {
+                    title,
+                    evidence,
+                    result_ids: a.result_ids.clone(),
+                    branch: a.a.branch.clone(),
+                    attempt: a.a.index,
+                    agent: Some(a.a.agent),
+                    session: a.a.session.clone(),
+                    commits: a.commits,
+                    checks_state: a.checks_state.clone(),
+                    checks: a.checks.clone(),
+                    eval,
+                    log: a.log.clone(),
+                    idea_id: a.a.idea_id.clone(),
+                    review: a.review.clone(),
+                },
+            ));
+        } else {
+            dead_ends.push(NightDeadEnd {
+                title,
+                why,
+                attempt: a.a.index,
+                agent: Some(a.a.agent),
+                branch: a.a.branch.clone(),
+                log: a.log.clone(),
+                idea_id: a.a.idea_id.clone(),
+                review: a.review.clone(),
+            });
+        }
+    }
+    leads.sort_by(|(sa, la), (sb, lb)| sb.cmp(sa).then(la.attempt.cmp(&lb.attempt)));
+    let agent_of = |i: Option<u32>| {
+        i.and_then(|i| attempts.iter().find(|a| a.a.index == i))
+            .map(|a| a.a.agent)
+    };
+    let refused: Vec<NightRefusal> = answers
+        .iter()
+        .filter(|u| !u.allowed)
+        .map(|u| NightRefusal {
+            at_ms: u.at_ms,
+            attempt: u.attempt,
+            agent: u.agent.or_else(|| agent_of(u.attempt)),
+            action: u.action.clone(),
+            why: u.why.clone(),
+        })
+        .collect();
+    let mut headline = format!(
+        "Night {name}: {}, {}",
+        plural(leads.len(), "lead", "leads"),
+        plural(dead_ends.len(), "dead end", "dead ends")
+    );
+    if !refused.is_empty() {
+        headline.push_str(&format!(
+            ", {} refused",
+            plural(refused.len(), "action", "actions")
+        ));
+    }
+    NightNotebook {
+        leads: leads.into_iter().map(|(_, l)| l).collect(),
+        dead_ends,
+        allowed: answers.iter().filter(|u| u.allowed).count() as u32,
+        refused,
+        headline,
+    }
+}
+
+fn clock(ms: i64) -> String {
+    let secs = (ms / 1000) as libc::time_t;
+    // SAFETY: localtime_r only reads and writes the structs passed in.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+/// "9 Dec".
+pub(crate) fn day(ms: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = (ms / 1000) as libc::time_t;
+    // SAFETY: as above.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        format!("{} {}", tm.tm_mday, MONTHS[tm.tm_mon.clamp(0, 11) as usize])
+    }
+}
+
+/// The notebook as Markdown (its result package).
+pub(crate) fn notebook_markdown(
+    n: &NightRow,
+    plan: &Plan,
+    nb: &NightNotebook,
+    attempts: &[AttemptRecord],
+    result_names: &HashMap<String, String>,
+    stopped: bool,
+) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let _ = writeln!(s, "# {}: exploratory notebook\n", n.title);
+    let _ = writeln!(s, "**{}.**\n", nb.headline);
+    let _ = writeln!(
+        s,
+        "Everything here is exploratory: a lead is worth confirming, not a result. Nothing in this notebook says one thing is better than another; a confirm night can (\"Confirm tonight\").\n"
+    );
+    if let Some(d) = plan.direction.as_deref().filter(|d| !d.trim().is_empty()) {
+        let _ = writeln!(s, "Direction: {}\n", d.trim());
+    }
+    if let Some(a) = attempts.first() {
+        let _ = writeln!(
+            s,
+            "Base: {} at {} · {} · plan sha256 {}\n",
+            a.base,
+            &a.base_commit[..a.base_commit.len().min(8)],
+            plural(attempts.len(), "attempt", "attempts"),
+            &n.plan_sha256[..n.plan_sha256.len().min(12)]
+        );
+    }
+    if stopped && let Some(e) = &n.error {
+        let _ = writeln!(s, "{e}\n");
+    }
+    let _ = writeln!(s, "## Leads\n");
+    if nb.leads.is_empty() {
+        let _ = writeln!(s, "None tonight.\n");
+    }
+    for (k, l) in nb.leads.iter().enumerate() {
+        let _ = writeln!(s, "### {}. {}\n", k + 1, l.title);
+        let mut facts = vec![];
+        if let Some(a) = l.agent {
+            facts.push(agent_label(a).to_owned());
+        }
+        if let Some(b) = &l.branch {
+            facts.push(format!("branch `{b}`"));
+        }
+        facts.push(plural(l.commits as usize, "commit", "commits"));
+        if let Some(c) = &l.checks {
+            facts.push(format!("checks: {c}"));
+        }
+        let _ = writeln!(s, "{}\n", facts.join(" · "));
+        let _ = writeln!(s, "Evidence: {}\n", l.evidence);
+        if let Some(e) = eval_words(&l.eval) {
+            let _ = writeln!(s, "Eval (exploratory): {e}\n");
+        }
+        for r in &l.result_ids {
+            let name = result_names.get(r).map_or("figure", String::as_str);
+            let _ = writeln!(s, "- Figure: {name} (result {r})");
+        }
+        if !l.result_ids.is_empty() {
+            s.push('\n');
+        }
+        if let Some(log) = &l.log {
+            let lines: Vec<&str> = log.lines().collect();
+            for line in lines.iter().take(LOG_LINES) {
+                let _ = writeln!(s, "> {line}");
+            }
+            if lines.len() > LOG_LINES {
+                let _ = writeln!(s, "> …");
+            }
+            s.push('\n');
+        }
+    }
+    let _ = writeln!(s, "## Dead ends\n");
+    if nb.dead_ends.is_empty() {
+        let _ = writeln!(s, "None.\n");
+    }
+    for d in &nb.dead_ends {
+        let who = d.agent.map(agent_label).unwrap_or("");
+        let _ = writeln!(s, "- **{}** ({who}): {}", d.title, d.why);
+    }
+    if !nb.dead_ends.is_empty() {
+        s.push('\n');
+    }
+    let _ = writeln!(s, "## Refused while nobody was there\n");
+    if nb.refused.is_empty() {
+        let _ = writeln!(s, "Nothing was refused.");
+    }
+    for r in &nb.refused {
+        let who = match (r.attempt, r.agent) {
+            (Some(i), Some(a)) => format!("attempt {} ({})", i + 1, agent_label(a)),
+            (Some(i), None) => format!("attempt {}", i + 1),
+            _ => "an attempt".into(),
+        };
+        let _ = writeln!(
+            s,
+            "- {} {who}: refused `{}`: {}",
+            clock(r.at_ms),
+            r.action,
+            r.why
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\n{} allowed by the plan's rules.",
+        plural(nb.allowed as usize, "request was", "requests were")
+    );
+    s
+}
+
+/// A YAML string (JSON's double-quoted form is valid YAML).
+fn yaml_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// A draft confirm plan with the lead's branch as a variant against the base.
+pub(crate) fn confirm_plan(
+    night: &str,
+    lead_no: usize,
+    lead: &NightLead,
+    base: &str,
+    eval: Option<&str>,
+) -> String {
+    let branch = lead.branch.as_deref().unwrap_or("");
+    let explore_eval = eval
+        .map(|e| {
+            format!(
+                "  # The explore night measured with `{}` (exploratory numbers). A confirm\n  # night needs a command that writes one JSON line per task to {{out}}.\n",
+                e.replace('\n', " ")
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"# Draft confirm plan from explore night "{night}", lead {lead_no}: {title}
+# Not locked or started. Fill in the evaluation and metrics, then
+# `styr night check <this plan's name>`. Only a confirm night says whether it's better.
+kind: confirm
+title: {title_q}
+goal: {goal}
+baseline: {base}
+variants:
+  - name: lead
+    ref: {branch}
+evaluation:
+{explore_eval}  command: python eval/run.py --tasks {{tasks}} --out {{out}} --seed {{seed}}
+  tasks: eval/tasks.jsonl
+  holdout: {{ fraction: 0.3, seed: 7 }}
+  repeats: 3
+  seeds: [1, 2, 3]
+  protected: [eval/]
+  timeout_per_task: 300s
+metrics:
+  primary: {{ name: score, better: higher }}
+alpha: 0.05
+budget:
+  stop_at: "07:30"
+"#,
+        title = one_line(&lead.title, 100),
+        title_q = yaml_str(&format!("Confirm: {}", one_line(&lead.title, 90))),
+        goal = yaml_str(&format!(
+            "Measure whether \"{}\" holds up against {base}.",
+            one_line(&lead.title, 90)
+        )),
+    )
+}
+
+/// Run `command` in `dir` (via sh), at most `timeout`; its stdout and stderr.
+fn run_shell(dir: &Path, command: &str, timeout: Duration) -> Result<(bool, String, String)> {
+    use std::io::Read;
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        .env("STYRMAN_NIGHT", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("starting the eval command")?;
+    let mut out = child.stdout.take().context("no stdout")?;
+    let mut err = child.stderr.take().context("no stderr")?;
+    let t_out = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    match status {
+        None => bail!("timed out after {}s", timeout.as_secs()),
+        Some(st) => Ok((st.success(), stdout, stderr)),
+    }
+}
+
+/// The plan's `eval` in `dir`: its numbers, or why there are none.
+pub(crate) fn run_eval(
+    dir: &Path,
+    command: &str,
+) -> std::result::Result<BTreeMap<String, f64>, String> {
+    let out_file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let cmd = command.replace(
+        "{out}",
+        &super::shell_quote(&out_file.path().to_string_lossy()),
+    );
+    match run_shell(dir, &cmd, EVAL_TIMEOUT) {
+        Err(e) => Err(format!("{e:#}")),
+        Ok((ok, stdout, stderr)) => {
+            let text = if command.contains("{out}") {
+                std::fs::read_to_string(out_file.path()).unwrap_or_default()
+            } else {
+                stdout
+            };
+            let m = parse_eval(&text);
+            if !ok {
+                let tail: String = stderr
+                    .lines()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                return Err(format!("the eval command failed: {}", one_line(&tail, 200)));
+            }
+            if m.is_empty() {
+                return Err("the eval command printed no numbers".into());
+            }
+            Ok(m)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the daemon's part
+
+pub(super) fn stages() -> Vec<NightStage> {
+    ["explore", "notebook"]
+        .iter()
+        .map(|n| NightStage {
+            name: (*n).into(),
+            started_ms: None,
+            finished_ms: None,
+        })
+        .collect()
+}
+
+fn ended(state: &str) -> bool {
+    matches!(state, "done" | "stopped" | "skipped" | "failed")
+}
+
+/// What happened to a lead's branch, in the notebook's words.
+fn review_word(r: Option<JobReview>) -> Option<String> {
+    r.map(|r| {
+        match r {
+            JobReview::Merged => "applied",
+            JobReview::Approved => "kept",
+            JobReview::Discarded => "discarded",
+        }
+        .to_owned()
+    })
+}
+
+impl Daemon {
+    fn explore_row(&self, id: &str) -> Result<ExploreRow> {
+        Ok(self
+            .lock()
+            .store
+            .explore(id)?
+            .unwrap_or_else(|| ExploreRow {
+                night_id: id.to_owned(),
+                ..Default::default()
+            }))
+    }
+
+    fn update_explore(&self, id: &str, f: impl FnOnce(&mut ExploreRow)) -> Result<ExploreRow> {
+        let g = self.lock();
+        let mut e = g.store.explore(id)?.unwrap_or_else(|| ExploreRow {
+            night_id: id.to_owned(),
+            ..Default::default()
+        });
+        f(&mut e);
+        g.store.save_explore(&e)?;
+        Ok(e)
+    }
+
+    fn update_attempt(
+        &self,
+        id: &str,
+        index: u32,
+        f: impl FnOnce(&mut AttemptRecord),
+    ) -> Result<()> {
+        self.update_explore(id, |e| {
+            if let Some(a) = e.attempts.iter_mut().find(|a| a.a.index == index) {
+                f(a);
+            }
+        })?;
+        Ok(())
+    }
+
+    /// The night's detail with its attempts and notebook (explore nights).
+    pub(crate) fn full_detail(&self, n: &NightRow) -> NightDetail {
+        let mut d = detail(n);
+        if n.kind == NightKind::Explore
+            && let Ok(Some(e)) = self.lock().store.explore(&n.id)
+        {
+            let now = now_ms();
+            d.summary.attempts = e
+                .attempts
+                .iter()
+                .map(|a| {
+                    let mut w = a.a.clone();
+                    if w.state == "running"
+                        && let Some(s) = w.started_ms
+                    {
+                        w.progress = ((now - s) as f64 / (w.minutes.max(1) as f64 * 60_000.0))
+                            .clamp(0.0, 1.0);
+                    }
+                    w
+                })
+                .collect();
+            d.summary.notebook = e.notebook;
+        }
+        d
+    }
+
+    /// The ideas named in the plan, resolved in the folder's list now:
+    /// (number, id, text), or the problems.
+    fn plan_ideas(&self, folder: &Path, plan: &Plan) -> (Vec<(u32, String, String)>, Vec<String>) {
+        if plan.ideas.is_empty() {
+            return (vec![], vec![]);
+        }
+        let list = match self.ideas_for(folder) {
+            Ok(l) => l,
+            Err(e) => return (vec![], vec![format!("reading the folder's ideas: {e:#}")]),
+        };
+        let mut out = vec![];
+        let mut problems = vec![];
+        for n in &plan.ideas {
+            match list.get((*n as usize).wrapping_sub(1)) {
+                Some(i) => out.push((*n, i.id.clone(), i.text.clone())),
+                None => problems.push(format!(
+                    "there's no idea {n} for this folder ({} in `styr ideas`)",
+                    list.len()
+                )),
+            }
+        }
+        (out, problems)
+    }
+
+    /// The base branch an explore night starts from: the plan's, else the one
+    /// checked out.
+    fn explore_base(folder: &Path, plan: &Plan) -> Result<(String, String)> {
+        let base = match plan.baseline.as_deref().filter(|b| !b.trim().is_empty()) {
+            Some(b) => b.trim().to_owned(),
+            None => git(folder, &["symbolic-ref", "--quiet", "--short", "HEAD"]).context(
+                "the checkout isn't on a branch; say which with `baseline: main` in the plan",
+            )?,
+        };
+        let commit = branch_tip(folder, &base)
+            .with_context(|| format!("`baseline`: {base} isn't a local branch"))?;
+        Ok((base, commit))
+    }
+
+    /// The attempts a plan makes: its ideas, then each agent's tries at the direction.
+    fn plan_attempts(
+        &self,
+        folder: &Path,
+        plan: &Plan,
+        base: &str,
+        base_commit: &str,
+    ) -> Result<Vec<AttemptRecord>> {
+        let (ideas, problems) = self.plan_ideas(folder, plan);
+        if !problems.is_empty() {
+            bail!("{}", problems.join("; "));
+        }
+        let counts = plan.agent_counts().map_err(anyhow::Error::msg)?;
+        let fallback = counts.first().map_or(AgentKind::Claude, |(a, _)| *a);
+        let minutes = plan.attempt_minutes();
+        let new = |index: u32, agent, title: String, direction: String| AttemptRecord {
+            a: NightAttempt {
+                index,
+                agent,
+                title,
+                idea_id: None,
+                idea_number: None,
+                session: None,
+                branch: None,
+                state: "waiting".into(),
+                started_ms: None,
+                finished_ms: None,
+                minutes,
+                progress: 0.0,
+                note: None,
+                outcome: None,
+            },
+            direction,
+            nth: 1,
+            of: 1,
+            worktree: None,
+            base: base.to_owned(),
+            base_commit: base_commit.to_owned(),
+            log: None,
+            commits: 0,
+            checks_state: None,
+            checks: None,
+            eval: BTreeMap::new(),
+            eval_error: None,
+            result_ids: vec![],
+            summary: None,
+            review: None,
+            used_ms: 0,
+        };
+        let mut out = vec![];
+        for (number, id, text) in ideas {
+            let mut a = new(
+                out.len() as u32,
+                idea_agent(&text).unwrap_or(fallback),
+                idea_title(&text),
+                text.clone(),
+            );
+            a.a.idea_id = Some(id);
+            a.a.idea_number = Some(number);
+            out.push(a);
+        }
+        if let Some(direction) = plan.direction.as_deref().filter(|d| !d.trim().is_empty()) {
+            for (agent, count) in counts {
+                for k in 1..=count {
+                    let mut a = new(
+                        out.len() as u32,
+                        agent,
+                        one_line(direction, 80),
+                        direction.trim().to_owned(),
+                    );
+                    a.nth = k;
+                    a.of = count;
+                    out.push(a);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `styr night check` for an explore plan: what it would try, and problems.
+    pub(super) fn explore_check(&self, folder: &Path, plan: &Plan, check: &mut NightCheck) {
+        if git(folder, &["rev-parse", "--git-dir"]).is_err() {
+            check
+                .problems
+                .push(format!("{} isn't a git repository", folder.display()));
+            return;
+        }
+        match Self::explore_base(folder, plan) {
+            Ok((base, _)) => check.baseline = base,
+            Err(e) => check.problems.push(format!("{e:#}")),
+        }
+        let (ideas, problems) = self.plan_ideas(folder, plan);
+        check.problems.extend(problems);
+        let launchable = crate::launcher::launchable_agents();
+        let mut lines = vec![];
+        for (n, _, text) in &ideas {
+            let agent = idea_agent(text)
+                .or_else(|| plan.agent_counts().ok()?.first().map(|(a, _)| *a))
+                .unwrap_or(AgentKind::Claude);
+            lines.push(format!(
+                "idea {n} ({}): {}",
+                agent_label(agent),
+                idea_title(text)
+            ));
+            if !launchable.contains(&agent) {
+                check.notes.push(format!(
+                    "{} isn't set up on this machine (`styr setup`); idea {n} would fail",
+                    agent_label(agent)
+                ));
+            }
+        }
+        for (agent, count) in plan.agent_counts().unwrap_or_default() {
+            lines.push(format!("{} × {count} on the direction", agent_label(agent)));
+            if !launchable.contains(&agent) {
+                check.notes.push(format!(
+                    "{} isn't set up on this machine (`styr setup`); its attempts would fail",
+                    agent_label(agent)
+                ));
+            }
+        }
+        check.variants = lines.clone();
+        let total: usize = ideas.len()
+            + plan
+                .agent_counts()
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, c)| *c as usize)
+                .sum::<usize>();
+        check.notes.insert(
+            0,
+            format!(
+                "{} in parallel, {} minutes each{}: {}",
+                plural(total, "attempt", "attempts"),
+                plan.attempt_minutes(),
+                plan.total_minutes()
+                    .map(|t| format!(", {t} agent-minutes in all"))
+                    .unwrap_or_default(),
+                lines.join("; ")
+            ),
+        );
+    }
+
+    /// Lock an explore plan: its text, its base and the attempts it makes.
+    pub(super) fn explore_lock(
+        &self,
+        folder: &Path,
+        name: &str,
+        text: String,
+        plan: &Plan,
+        planned: Option<&NightRow>,
+    ) -> Result<NightRow> {
+        git(folder, &["rev-parse", "--git-dir"])
+            .with_context(|| format!("{} isn't a git repository", folder.display()))?;
+        let (base, base_commit) = Self::explore_base(folder, plan)?;
+        let attempts = self.plan_attempts(folder, plan, &base, &base_commit)?;
+        if attempts.is_empty() {
+            bail!("the plan makes no attempts");
+        }
+        let now = now_ms();
+        let row = NightRow {
+            id: planned
+                .map(|n| n.id.clone())
+                .unwrap_or_else(|| styr_core::ids::SessionId::generate().to_string()),
+            name: name.into(),
+            folder: folder.to_string_lossy().into_owned(),
+            kind: NightKind::Explore,
+            title: plan.title.clone().unwrap_or_else(|| name.into()),
+            state: NightState::Locked,
+            machine: Self::host_name(),
+            plan_sha256: sha256_hex(text.as_bytes()),
+            plan_yaml: text,
+            tasks_text: None,
+            tasks_sha256: None,
+            created_ms: planned.map_or(now, |n| n.created_ms),
+            locked_ms: Some(now),
+            start_at_ms: None,
+            stop_at_ms: None,
+            started_ms: None,
+            finished_ms: None,
+            variants: vec![],
+            stages: stages(),
+            holdout: vec![],
+            flaky_tasks: 0,
+            report_md: None,
+            report_result_id: None,
+            chart_result_id: None,
+            error: None,
+        };
+        let g = self.lock();
+        g.store.save_night(&row)?;
+        g.store.save_explore(&ExploreRow {
+            night_id: row.id.clone(),
+            attempts,
+            notebook: None,
+            base_eval: BTreeMap::new(),
+        })?;
+        drop(g);
+        tracing::info!(night = %row.id, name, "explore plan locked");
+        Ok(row)
+    }
+
+    // ------------------------------------------------------------ unattended answers
+
+    /// A request from a session of a running explore night, answered from the
+    /// plan: never waits. Called with the store locked (`auto_decide_permission`).
+    pub(crate) fn night_decision(
+        &self,
+        store: &crate::store::Store,
+        session: &SessionId,
+        tool: &ToolInfo,
+        options: &[PermissionOption],
+    ) -> Result<Option<(PermissionOutcome, String, bool)>> {
+        let Some(s) = self.explore.session(session) else {
+            return Ok(None);
+        };
+        let workspace = self.night_workspace_verdict(store, &s, session, tool)?;
+        let (allowed, why) = decide(&s.rules, tool, &s.worktree, workspace);
+        let action = action_text(tool);
+        store.add_unattended(
+            &s.night,
+            &UnattendedRow {
+                at_ms: now_ms(),
+                attempt: Some(s.attempt),
+                agent: Some(s.agent),
+                action: action.clone(),
+                allowed,
+                why: why.clone(),
+            },
+        )?;
+        let _ = store.insert_audit(
+            &crate::daemon::audit::AuditEntry::new(
+                if allowed {
+                    crate::daemon::audit::AuditKind::Approve
+                } else {
+                    crate::daemon::audit::AuditKind::Denied
+                },
+                format!(
+                    "night {}: {} `{action}` unattended ({why})",
+                    s.night,
+                    if allowed { "allowed" } else { "refused" }
+                ),
+            )
+            .session(session.as_str()),
+        );
+        tracing::info!(night = %s.night, %session, allowed, %action, "unattended answer: {why}");
+        let text = if allowed {
+            format!("Night: allowed `{action}` ({why})")
+        } else {
+            format!("Night: refused `{action}` ({why})")
+        };
+        Ok(Some((outcome_for(options, allowed), text, !allowed)))
+    }
+
+    /// What the Always allow rules say (if the plan takes them): Some(false) a
+    /// workspace deny, Some(true) an allow.
+    fn night_workspace_verdict(
+        &self,
+        store: &crate::store::Store,
+        s: &NightSession,
+        _session: &SessionId,
+        tool: &ToolInfo,
+    ) -> Result<Option<bool>> {
+        use styr_core::team::ApprovalLevel;
+        if !s.rules.workspace_rules() {
+            return Ok(None);
+        }
+        if store.team_mode()? == crate::policy::Mode::Team {
+            let Some(w) = Self::folder_workspace(store, &s.folder)? else {
+                return Ok(None);
+            };
+            return Ok(
+                match crate::policy::evaluate_workspace_rules(&w.rules, tool).map(|r| r.level) {
+                    Some(ApprovalLevel::Deny) => Some(false),
+                    Some(ApprovalLevel::AutoAllow) => Some(true),
+                    _ => None,
+                },
+            );
+        }
+        if !crate::daemon::learn::enabled(store)? {
+            return Ok(None);
+        }
+        let folder = s.folder.to_string_lossy();
+        Ok(store
+            .allow_rules()?
+            .iter()
+            .any(|r| {
+                r.repo == folder
+                    && crate::daemon::learn::rule_matches(&r.kind, &r.key, tool, &s.worktree)
+            })
+            .then_some(true))
+    }
+
+    /// Requests the agent shows in its terminal (not through a hook): answered
+    /// the same way. `seen`: the last event looked at.
+    fn answer_open_requests(&self, session: &SessionId, seen: &mut u64) {
+        let events = match self.lock().store.events_since(session, *seen, 10_000) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for ev in events {
+            *seen = (*seen).max(ev.seq);
+            let EventKind::PermissionRequested {
+                request,
+                tool,
+                options,
+                ..
+            } = &ev.kind
+            else {
+                continue;
+            };
+            if !self.request_open(session, request) {
+                continue;
+            }
+            let decided = {
+                let g = self.lock();
+                self.night_decision(&g.store, session, tool, options)
+            };
+            let Ok(Some((PermissionOutcome::Selected { option, .. }, _, _))) = decided else {
+                continue;
+            };
+            if let Err(e) = self.answer_permission_only_for_night(session, request, &option) {
+                tracing::info!(%session, "couldn't answer a night request: {e}");
+            }
+        }
+    }
+
+    fn answer_permission_only_for_night(
+        &self,
+        session: &SessionId,
+        request: &styr_core::ids::RequestId,
+        option: &str,
+    ) -> std::result::Result<(), String> {
+        let device = DeviceId::from(DEVICE);
+        if let Some(r) = self.resolve_screen_permission(session, request, option, device.clone()) {
+            return r.map_err(|e| format!("{e:#}"));
+        }
+        self.broker
+            .resolve(session, request, option, device)
+            .map_err(|e| e.to_string())
+    }
+
+    // ------------------------------------------------------------ the runner
+
+    fn attempt_alive(&self, s: &SessionId) -> bool {
+        match self.explore.alive.get() {
+            Some(f) => f(s),
+            None => self.terminals.is_live(s),
+        }
+    }
+
+    fn agent_near(&self, agent: AgentKind, share: f64) -> Option<String> {
+        if let Some(f) = self.explore.near_limit.get() {
+            return f(agent);
+        }
+        let name = crate::budget::agent_name(agent);
+        self.budget()
+            .agents
+            .iter()
+            .find(|a| a.agent == name)
+            .and_then(|a| super::super::jobs::near_limit_at(a, now_ms(), share))
+    }
+
+    fn register(&self, n: &NightRow, plan: &Plan, a: &AttemptRecord) {
+        let (Some(s), Some(tree)) = (&a.a.session, &a.worktree) else {
+            return;
+        };
+        self.explore.sessions().insert(
+            SessionId::from(s.as_str()),
+            NightSession {
+                night: n.id.clone(),
+                attempt: a.a.index,
+                agent: a.a.agent,
+                worktree: PathBuf::from(tree),
+                folder: PathBuf::from(&n.folder),
+                rules: plan.unattended_rules(),
+            },
+        );
+    }
+
+    fn unregister(&self, session: Option<&String>) {
+        if let Some(s) = session {
+            self.explore.sessions().remove(&SessionId::from(s.as_str()));
+        }
+    }
+
+    /// Start one attempt's agent in its own worktree (blocking: git).
+    fn launch_attempt(
+        self: &Arc<Self>,
+        n: &NightRow,
+        plan: &Plan,
+        a: &AttemptRecord,
+    ) -> Result<(SessionId, String, PathBuf, String)> {
+        let folder = Path::new(&n.folder);
+        let prompt = attempt_prompt(
+            &n.name,
+            &n.title,
+            &a.direction,
+            a.a.idea_id.is_some(),
+            a.nth,
+            a.of,
+            &a.base,
+            a.a.minutes,
+            &plan.unattended_rules(),
+            plan.eval.as_deref(),
+        );
+        let stem = format!(
+            "night/{}/{}-{}",
+            file_safe(&n.name),
+            a.a.index + 1,
+            crate::budget::agent_name(a.a.agent)
+        );
+        let launcher = self.explore.launcher.get().cloned().unwrap_or_else(|| {
+            Arc::new(
+                |d: &Arc<Daemon>, agent, repo: &Path, base: &str, stem, prompt| {
+                    if !crate::launcher::launchable_agents().contains(&agent) {
+                        bail!("{agent} isn't set up on the machine (run `styr setup`)");
+                    }
+                    d.launch_worktree(
+                        agent,
+                        repo,
+                        Some(base),
+                        Some(prompt),
+                        DeviceId::from(DEVICE),
+                        None,
+                        None,
+                        Some(stem),
+                        crate::launcher::open_terminal,
+                    )
+                },
+            )
+        });
+        let session = launcher(self, a.a.agent, folder, &a.base, stem, prompt)?;
+        let record = self
+            .session_branch_record(&session)?
+            .context("the attempt's session has no own branch")?;
+        let _ = self.rename_shared(
+            &session,
+            &format!("night {} · {}", n.name, one_line(&a.a.title, 50)),
+        );
+        Ok((session, record.info.branch, record.tree, record.base_commit))
+    }
+
+    /// Commit what the attempt left, measure it, run checks and eval (blocking).
+    fn finish_attempt(
+        self: &Arc<Self>,
+        n: &NightRow,
+        plan: &Plan,
+        index: u32,
+        end: End,
+        note: Option<String>,
+    ) -> Result<()> {
+        let e = self.explore_row(&n.id)?;
+        let a = e
+            .attempts
+            .iter()
+            .find(|a| a.a.index == index)
+            .cloned()
+            .context("no such attempt")?;
+        let session = a.a.session.as_deref().map(SessionId::from);
+        if let Some(s) = &session {
+            if matches!(end, End::Budget) {
+                self.stop_job_agent(s);
+            }
+            if self.terminals.is_live(s) {
+                let _ = self.end_session(s);
+            }
+        }
+        self.unregister(a.a.session.as_ref());
+        let now = now_ms();
+        let used = a.a.started_ms.map_or(0, |s| (now - s).max(0));
+        let mut rec = a.clone();
+        rec.used_ms = used;
+        rec.a.finished_ms = Some(now);
+        rec.a.progress = 1.0;
+        let (state, mut why) = match &end {
+            End::Idle(_) => ("done", None),
+            End::SessionEnded => ("done", None),
+            End::Budget => ("stopped", None),
+            End::TurnFailed(m) => (
+                "failed",
+                Some(format!("its turn failed: {}", one_line(m, 120))),
+            ),
+            End::Lost | End::Gone => ("failed", Some("its agent went away".to_owned())),
+            End::NotStarted(m) => (
+                "failed",
+                Some(format!("it couldn't start: {}", one_line(m, 160))),
+            ),
+        };
+        if note.is_some() {
+            why = note;
+        }
+        rec.a.state = state.into();
+        rec.a.note = why;
+        if let Some(s) = &session {
+            rec.summary = self.last_answer(s).map(|t| one_line(&t, 400));
+            rec.result_ids = self
+                .lock()
+                .store
+                .results(None, Some(s.as_str()))
+                .map(|r| r.into_iter().map(|r| r.id).collect())
+                .unwrap_or_default();
+        }
+        if let (Some(tree), Some(branch)) = (rec.worktree.clone(), rec.a.branch.clone()) {
+            let tree = PathBuf::from(tree);
+            let repo = Path::new(&n.folder);
+            if tree.exists() {
+                let base_commit = rec.base_commit.clone();
+                if let Err(e) = self.tidy_attempt_tree(&tree, &branch, &base_commit, &mut rec) {
+                    rec.a.note.get_or_insert_with(|| format!("{e:#}"));
+                }
+            }
+            rec.commits =
+                commit_count(repo, &rec.base_commit, &format!("refs/heads/{branch}")).unwrap_or(0);
+            if rec.commits > 0
+                && tree.exists()
+                && let Some(c) = self.worktree_checks(&tree)
+            {
+                rec.checks_state = Some(c.state.as_str().to_owned());
+                rec.checks = Some(c.summary);
+            }
+            if let Some(cmd) = plan.eval.as_deref()
+                && tree.exists()
+            {
+                match run_eval(&tree, cmd) {
+                    Ok(m) => rec.eval = m,
+                    Err(e) => rec.eval_error = Some(e),
+                }
+            }
+        }
+        let (lead, _) = classify(&rec);
+        rec.a.outcome = Some(if lead { "lead" } else { "dead_end" }.into());
+        if let Some(t) = rec.log.as_deref().and_then(|l| parse_log(l).title) {
+            rec.a.title = t;
+        }
+        // Nothing to look at: clean the worktree and branch up now.
+        if !lead
+            && rec.commits == 0
+            && let Some(s) = &session
+            && self.session_branch_record(s)?.is_some()
+        {
+            match self.review_session_branch(s, BranchAction::Discard, None) {
+                Ok(_) => {
+                    rec.a.branch = None;
+                    rec.worktree = None;
+                }
+                Err(e) => tracing::info!(night = %n.id, "couldn't clean up a dead end: {e:#}"),
+            }
+        }
+        self.update_attempt(&n.id, index, |a| *a = rec)?;
+        Ok(())
+    }
+
+    /// Read and remove the attempt log, keep it out of the branch, and commit what
+    /// the agent left.
+    fn tidy_attempt_tree(
+        &self,
+        tree: &Path,
+        branch: &str,
+        base_commit: &str,
+        rec: &mut AttemptRecord,
+    ) -> Result<()> {
+        let log_file = tree.join(LOG_PATH);
+        if let Ok(text) = std::fs::read_to_string(&log_file) {
+            rec.log = Some(text.chars().take(20_000).collect());
+        }
+        let in_base = git(
+            tree,
+            &["cat-file", "-e", &format!("{base_commit}:{LOG_PATH}")],
+        )
+        .is_ok();
+        if !in_base && log_file.exists() {
+            std::fs::remove_file(&log_file)?;
+        }
+        if !on_branch(tree, branch) {
+            bail!("the agent left its branch {branch}; nothing more was committed");
+        }
+        if !git(tree, &["status", "--porcelain"])?.is_empty() {
+            commit_left_over(tree, "Night: what the attempt left uncommitted")?;
+        }
+        Ok(())
+    }
+
+    /// Run (or pick up) an explore night until its notebook is written.
+    pub(super) async fn run_explore(self: &Arc<Self>, id: &str, flag: &AtomicBool) -> Result<()> {
+        let n = self.night_row(id)?;
+        let plan = Plan::parse(&n.plan_yaml)?;
+        let poll = *self.explore.poll.get().unwrap_or(&POLL);
+        let grace = *self
+            .explore
+            .pickup_grace
+            .get()
+            .unwrap_or(&super::super::jobs::PICKUP_GRACE);
+        let stop_at = || self.night_row(id).ok().and_then(|n| n.stop_at_ms);
+        let should_stop =
+            || flag.load(Ordering::SeqCst) || stop_at().is_some_and(|s| now_ms() >= s);
+
+        if n.state == NightState::Locked {
+            while n.start_at_ms.is_some_and(|s| now_ms() < s) {
+                if should_stop() {
+                    break;
+                }
+                tokio::time::sleep(poll.min(Duration::from_millis(500))).await;
+            }
+        }
+        let n = self.night_row(id)?;
+        if matches!(n.state, NightState::Locked | NightState::Building) {
+            self.update_night(id, |n| {
+                n.state = NightState::Building;
+                n.started_ms.get_or_insert(now_ms());
+                stage(n, "explore", true);
+            })?;
+        }
+        if matches!(n.state, NightState::Locked | NightState::Building) {
+            let stopped = self
+                .explore_attempts(id, &plan, &should_stop, poll, grace)
+                .await?;
+            return self.write_notebook(id, stopped).await;
+        }
+        // Analysing: it was writing the notebook.
+        self.write_notebook(id, n.error.is_some()).await
+    }
+
+    /// Launch, watch and finish the attempts. Returns whether the night stopped early.
+    async fn explore_attempts(
+        self: &Arc<Self>,
+        id: &str,
+        plan: &Plan,
+        should_stop: &(dyn Fn() -> bool + Sync),
+        poll: Duration,
+        grace: Duration,
+    ) -> Result<bool> {
+        let n = self.night_row(id)?;
+        let share = plan.usage_share();
+        let total_ms = plan.total_minutes().map(|m| m as i64 * 60_000);
+        let started = now_ms();
+        // Picked up after a restart: running attempts' agents must show up again.
+        let mut grace_until: HashMap<u32, i64> = HashMap::new();
+        for a in self.explore_row(id)?.attempts {
+            if a.a.state == "running" {
+                self.register(&n, plan, &a);
+                grace_until.insert(a.a.index, started + grace.as_millis() as i64);
+            }
+        }
+        let mut seen: HashMap<u32, u64> = HashMap::new();
+        let mut last_usage_ms = 0i64;
+        let mut stopped = false;
+        loop {
+            let now = now_ms();
+            let e = self.explore_row(id)?;
+            let stop_now = should_stop();
+            stopped |= stop_now;
+            let used_ms: i64 = e
+                .attempts
+                .iter()
+                .map(|a| match (a.a.state.as_str(), a.a.started_ms) {
+                    ("running", Some(s)) => (now - s).max(0),
+                    _ => a.used_ms,
+                })
+                .sum();
+            let out_of_total = total_ms.is_some_and(|t| used_ms >= t);
+            let check_usage = now - last_usage_ms >= 60_000;
+            if check_usage {
+                last_usage_ms = now;
+            }
+            for a in &e.attempts {
+                let index = a.a.index;
+                match a.a.state.as_str() {
+                    "waiting" => {
+                        let skip = if stop_now {
+                            Some("the night stopped before it started".to_owned())
+                        } else if out_of_total {
+                            Some("the night's total budget was used up".to_owned())
+                        } else {
+                            self.agent_near(a.a.agent, share)
+                                .map(|w| format!("skipped: {w}"))
+                        };
+                        if let Some(why) = skip {
+                            self.update_attempt(id, index, |a| {
+                                a.a.state = "skipped".into();
+                                a.a.note = Some(why);
+                                a.a.outcome = Some("dead_end".into());
+                                a.a.progress = 1.0;
+                            })?;
+                            continue;
+                        }
+                        let (d, row, p, rec) = (self.clone(), n.clone(), plan.clone(), a.clone());
+                        let launched =
+                            tokio::task::spawn_blocking(move || d.launch_attempt(&row, &p, &rec))
+                                .await?;
+                        match launched {
+                            Ok((session, branch, tree, base_commit)) => {
+                                let at = now_ms();
+                                self.update_attempt(id, index, |a| {
+                                    a.a.state = "running".into();
+                                    a.a.session = Some(session.to_string());
+                                    a.a.branch = Some(branch);
+                                    a.a.started_ms = Some(at);
+                                    a.worktree = Some(tree.to_string_lossy().into_owned());
+                                    a.base_commit = base_commit;
+                                })?;
+                                let a = self
+                                    .explore_row(id)?
+                                    .attempts
+                                    .into_iter()
+                                    .find(|x| x.a.index == index);
+                                if let Some(a) = a {
+                                    self.register(&n, plan, &a);
+                                }
+                                tracing::info!(night = %id, attempt = index, %session, "explore attempt started");
+                            }
+                            Err(err) => {
+                                tracing::warn!(night = %id, attempt = index, "explore attempt couldn't start: {err:#}");
+                                self.update_attempt(id, index, |a| {
+                                    a.a.state = "failed".into();
+                                    a.a.note = Some(format!(
+                                        "it couldn't start: {}",
+                                        one_line(&format!("{err:#}"), 160)
+                                    ));
+                                    a.a.outcome = Some("dead_end".into());
+                                    a.a.progress = 1.0;
+                                    a.a.finished_ms = Some(now_ms());
+                                })?;
+                            }
+                        }
+                    }
+                    "running" => {
+                        let Some(session) = a.a.session.as_deref().map(SessionId::from) else {
+                            self.finish_blocking(
+                                &n,
+                                plan,
+                                index,
+                                End::NotStarted("no session".into()),
+                                None,
+                            )
+                            .await?;
+                            continue;
+                        };
+                        let since = a.a.started_ms.unwrap_or(now);
+                        let cursor = seen.entry(index).or_insert(0);
+                        self.answer_open_requests(&session, cursor);
+                        let mut end = self.job_end_so_far(&session, since);
+                        let mut note = None;
+                        if end.is_none() && grace_until.get(&index).is_some_and(|t| now >= *t) {
+                            grace_until.remove(&index);
+                            if !self.attempt_alive(&session) {
+                                end = Some(End::Gone);
+                            }
+                        }
+                        if end.is_none() && now - since >= a.a.minutes as i64 * 60_000 {
+                            end = Some(End::Budget);
+                            note = Some(format!("stopped at its {} minutes", a.a.minutes));
+                        }
+                        if end.is_none() && out_of_total {
+                            end = Some(End::Budget);
+                            note = Some("stopped: the night's total budget was used up".into());
+                        }
+                        if end.is_none() && stop_now {
+                            end = Some(End::Budget);
+                            note = Some("stopped with the night".into());
+                        }
+                        if end.is_none()
+                            && check_usage
+                            && let Some(w) = self.agent_near(a.a.agent, share)
+                        {
+                            end = Some(End::Budget);
+                            note = Some(format!("stopped: {w}"));
+                        }
+                        if let Some(end) = end {
+                            self.finish_blocking(&n, plan, index, end, note).await?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let e = self.explore_row(id)?;
+            if e.attempts.iter().all(|a| ended(&a.a.state)) {
+                break;
+            }
+            tokio::time::sleep(poll).await;
+        }
+        self.update_night(id, |n| stage(n, "explore", false))?;
+        Ok(stopped)
+    }
+
+    async fn finish_blocking(
+        self: &Arc<Self>,
+        n: &NightRow,
+        plan: &Plan,
+        index: u32,
+        end: End,
+        note: Option<String>,
+    ) -> Result<()> {
+        let (d, row, p) = (self.clone(), n.clone(), plan.clone());
+        let id = n.id.clone();
+        let res = tokio::task::spawn_blocking(move || d.finish_attempt(&row, &p, index, end, note))
+            .await?;
+        if let Err(e) = res {
+            tracing::warn!(night = %id, attempt = index, "finishing an attempt: {e:#}");
+            self.update_attempt(&id, index, |a| {
+                a.a.state = "failed".into();
+                a.a.note.get_or_insert_with(|| format!("{e:#}"));
+                a.a.outcome = Some("dead_end".into());
+                a.a.progress = 1.0;
+                a.a.finished_ms = Some(now_ms());
+            })?;
+        }
+        tracing::info!(night = %id, attempt = index, "explore attempt ended");
+        Ok(())
+    }
+
+    /// The plan's eval on the base, in a scratch checkout (blocking).
+    fn base_eval(&self, n: &NightRow, cmd: &str, commit: &str) -> BTreeMap<String, f64> {
+        let Ok(dir) = self
+            .nights_dir()
+            .map(|d| d.join(&n.id).join("checkouts").join("base"))
+        else {
+            return BTreeMap::new();
+        };
+        let folder = Path::new(&n.folder);
+        let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&dir));
+        let _ = git(folder, &["worktree", "prune"]);
+        if git(
+            folder,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--force",
+                &dir.to_string_lossy(),
+                commit,
+            ],
+        )
+        .is_err()
+        {
+            return BTreeMap::new();
+        }
+        let m = run_eval(&dir, cmd).unwrap_or_default();
+        let _ = git(
+            folder,
+            &["worktree", "remove", "--force", &dir.to_string_lossy()],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = git(folder, &["worktree", "prune"]);
+        m
+    }
+
+    /// Build, store and save the notebook, push it, and end the night.
+    async fn write_notebook(self: &Arc<Self>, id: &str, stopped: bool) -> Result<()> {
+        let n = self.update_night(id, |n| {
+            n.state = NightState::Analysing;
+            stage(n, "notebook", true);
+            if stopped && n.error.is_none() {
+                n.error = Some(match n.stop_at_ms {
+                    Some(_) => "Stopped at the plan's stop time.".into(),
+                    None => "Stopped.".into(),
+                });
+            }
+        })?;
+        let plan = Plan::parse(&n.plan_yaml)?;
+        let d = self.clone();
+        let row = n.clone();
+        let (md, nb) = tokio::task::spawn_blocking(move || -> Result<(String, NightNotebook)> {
+            let mut e = d.explore_row(&row.id)?;
+            if let Some(cmd) = plan.eval.as_deref()
+                && e.base_eval.is_empty()
+                && e.attempts.iter().any(|a| !a.eval.is_empty())
+                && let Some(commit) = e.attempts.first().map(|a| a.base_commit.clone())
+            {
+                e.base_eval = d.base_eval(&row, cmd, &commit);
+            }
+            let answers = d.lock().store.unattended(&row.id)?;
+            let nb = build_notebook(&row.name, &e.attempts, &e.base_eval, &answers);
+            let names: HashMap<String, String> = {
+                let g = d.lock();
+                nb.leads
+                    .iter()
+                    .flat_map(|l| l.result_ids.iter())
+                    .filter_map(|r| Some((r.clone(), g.store.result(r).ok()??.name)))
+                    .collect()
+            };
+            let md = notebook_markdown(&row, &plan, &nb, &e.attempts, &names, stopped);
+            e.notebook = Some(nb.clone());
+            d.lock().store.save_explore(&e)?;
+            Ok((md, nb))
+        })
+        .await??;
+        let result_id = self.save_notebook(&n, &md, &nb.headline)?;
+        let n = self.update_night(id, |n| {
+            n.report_md = Some(md.clone());
+            n.report_result_id = Some(result_id);
+            stage(n, "notebook", false);
+            n.state = if stopped {
+                NightState::Stopped
+            } else {
+                NightState::Reported
+            };
+            n.finished_ms = Some(now_ms());
+        })?;
+        tracing::info!(night = %id, "{}", nb.headline);
+        self.notify_explore(&n, nb.headline.clone());
+        let _ = self.bus.send(super::super::BusMsg::IdeasChanged);
+        Ok(())
+    }
+
+    fn save_notebook(&self, n: &NightRow, md: &str, headline: &str) -> Result<String> {
+        let folder = Path::new(&n.folder);
+        let v = ResultVersion {
+            version: 0,
+            sha256: String::new(),
+            bytes: 0,
+            mime: "text/markdown".into(),
+            session: format!("night:{}", n.id),
+            agent: "styrd".into(),
+            session_title: Some(format!("Night run: {}", n.title)),
+            machine: Self::host_name(),
+            created_ms: now_ms(),
+            caption: Some(format!("{headline} (exploratory)")),
+            command: None,
+            guessed: false,
+            inputs: vec![ResultInput {
+                path: format!(".styrman/nights/{}.yaml (locked)", n.name),
+                sha256: Some(n.plan_sha256.clone()),
+                bytes: Some(n.plan_yaml.len() as u64),
+            }],
+            code: None,
+        };
+        let rec = self.record_made_result(
+            folder,
+            &format!(".styrman/nights/{}.notebook.md", n.name),
+            md.as_bytes(),
+            v,
+        )?;
+        if let Ok(dir) = self.nights_dir().map(|d| d.join(&n.id)) {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("notebook.md"), md);
+        }
+        Ok(rec.id)
+    }
+
+    fn notify_explore(self: &Arc<Self>, n: &NightRow, body: String) {
+        let note = Notification {
+            title: match n.state {
+                NightState::Stopped => "Night run stopped".into(),
+                _ => "Night notebook ready".into(),
+            },
+            body,
+            session: None,
+            category: Some("NIGHT"),
+            collapse_id: Some(format!("night-{}", n.id)),
+            request: Some(format!("night-{}", n.id)),
+        };
+        let d = self.clone();
+        tokio::spawn(async move {
+            d.push_to_devices(&note, false).await;
+        });
+    }
+
+    // ------------------------------------------------------------ lead actions
+
+    fn lead_attempt(&self, n: &NightRow, lead: u32, dead_end: bool) -> Result<(ExploreRow, u32)> {
+        if n.kind != NightKind::Explore {
+            bail!(
+                "night {} is a confirm night; it has variants, not leads",
+                n.name
+            );
+        }
+        let e = self.explore_row(&n.id)?;
+        let nb = e.notebook.as_ref().with_context(|| {
+            format!(
+                "night {} has no notebook yet ({})",
+                n.name,
+                n.state.as_str()
+            )
+        })?;
+        let attempt = if dead_end {
+            nb.dead_ends
+                .get(lead as usize)
+                .map(|d| d.attempt)
+                .with_context(|| format!("night {} has no dead end {}", n.name, lead + 1))?
+        } else {
+            nb.leads
+                .get(lead as usize)
+                .map(|l| l.attempt)
+                .with_context(|| format!("night {} has no lead {}", n.name, lead + 1))?
+        };
+        Ok((e, attempt))
+    }
+
+    /// "Confirm tonight": a draft confirm plan with the lead's branch as a variant
+    /// against the base, written next to the night's plan. Not locked or started.
+    pub(crate) fn night_confirm(&self, id: &str, lead: u32) -> Result<ConfirmDraft> {
+        let n = self.night_by_id(id)?;
+        let (e, _) = self.lead_attempt(&n, lead, false)?;
+        let nb = e.notebook.as_ref().context("no notebook")?;
+        let l = &nb.leads[lead as usize];
+        let branch = l
+            .branch
+            .as_deref()
+            .context("this lead has no branch to confirm")?;
+        let folder = Path::new(&n.folder);
+        if branch_tip(folder, branch).is_err() {
+            bail!("the lead's branch {branch} is gone (applied or discarded)");
+        }
+        let base = e
+            .attempts
+            .iter()
+            .find(|a| a.a.index == l.attempt)
+            .map_or_else(|| "main".to_owned(), |a| a.base.clone());
+        let plan = Plan::parse(&n.plan_yaml)?;
+        let yaml = confirm_plan(&n.name, lead as usize + 1, l, &base, plan.eval.as_deref());
+        let dir = folder.join(".styrman").join("nights");
+        std::fs::create_dir_all(&dir)?;
+        let stem = format!("{}-lead-{}", n.name, lead + 1);
+        let mut name = stem.clone();
+        let mut k = 2;
+        while dir.join(format!("{name}.yaml")).exists() || dir.join(format!("{name}.yml")).exists()
+        {
+            name = format!("{stem}-{k}");
+            k += 1;
+        }
+        let path = dir.join(format!("{name}.yaml"));
+        std::fs::write(&path, &yaml)?;
+        tracing::info!(night = %n.id, lead, path = %path.display(), "draft confirm plan written");
+        Ok(ConfirmDraft {
+            name,
+            plan_yaml: yaml,
+            path: path.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// Apply or discard a lead's (or dead end's) branch, by the own-branch rules.
+    /// An idea is marked done only when its branch is applied.
+    pub(crate) fn night_lead(
+        &self,
+        id: &str,
+        lead: u32,
+        action: LeadAction,
+        dead_end: bool,
+        phone: Option<Option<&crate::policy::Person>>,
+    ) -> Result<LeadResult> {
+        let n = self.night_by_id(id)?;
+        let (e, attempt) = self.lead_attempt(&n, lead, dead_end)?;
+        let a = e
+            .attempts
+            .iter()
+            .find(|a| a.a.index == attempt)
+            .context("no such attempt")?;
+        if a.review
+            .as_deref()
+            .is_some_and(|r| r == "applied" || r == "discarded")
+        {
+            bail!(
+                "that branch was already {}",
+                a.review.as_deref().unwrap_or("")
+            );
+        }
+        let session =
+            a.a.session
+                .as_deref()
+                .map(SessionId::from)
+                .context("that attempt never started")?;
+        let res = self.review_session_branch(
+            &session,
+            match action {
+                LeadAction::Apply => BranchAction::Apply,
+                LeadAction::Discard => BranchAction::Discard,
+            },
+            phone,
+        )?;
+        let review = review_word(res.branch.review);
+        let idea = a.a.idea_id.clone();
+        self.update_explore(&n.id, |e| {
+            if let Some(a) = e.attempts.iter_mut().find(|a| a.a.index == attempt) {
+                a.review = review.clone().or(a.review.take());
+                if review.as_deref() == Some("discarded") {
+                    a.a.branch = None;
+                }
+            }
+            if let Some(nb) = e.notebook.as_mut() {
+                for l in nb.leads.iter_mut().filter(|l| l.attempt == attempt) {
+                    l.review = review.clone().or(l.review.take());
+                    if review.as_deref() == Some("discarded") {
+                        l.branch = None;
+                    }
+                }
+                for d in nb.dead_ends.iter_mut().filter(|d| d.attempt == attempt) {
+                    d.review = review.clone().or(d.review.take());
+                    if review.as_deref() == Some("discarded") {
+                        d.branch = None;
+                    }
+                }
+            }
+        })?;
+        if review.as_deref() == Some("applied")
+            && let Some(idea) = idea
+            && self.lock().store.delete_idea(&idea).unwrap_or(false)
+        {
+            tracing::info!(night = %n.id, %idea, "idea done: its night branch was applied");
+        }
+        let _ = self.bus.send(super::super::BusMsg::IdeasChanged);
+        Ok(LeadResult {
+            message: res.message,
+            night: self.full_detail(&self.night_row(&n.id)?),
+        })
+    }
+
+    /// "tried 9 Dec, branch ready" for each idea a night attempted (its latest try).
+    pub(crate) fn idea_tries(&self) -> HashMap<String, String> {
+        let all = self.lock().store.all_explore_attempts().unwrap_or_default();
+        let mut latest: HashMap<String, AttemptRecord> = HashMap::new();
+        for (_, a) in all {
+            let Some(idea) = a.a.idea_id.clone() else {
+                continue;
+            };
+            if a.a.state == "waiting" {
+                continue;
+            }
+            let newer = latest
+                .get(&idea)
+                .is_none_or(|b| a.a.started_ms.unwrap_or(0) >= b.a.started_ms.unwrap_or(0));
+            if newer {
+                latest.insert(idea, a);
+            }
+        }
+        latest
+            .into_iter()
+            .map(|(idea, a)| {
+                let when =
+                    a.a.started_ms
+                        .or(a.a.finished_ms)
+                        .map(day)
+                        .unwrap_or_default();
+                let what = match (
+                    a.a.state.as_str(),
+                    a.a.outcome.as_deref(),
+                    a.review.as_deref(),
+                ) {
+                    ("running", _, _) => "being tried tonight",
+                    ("skipped", _, _) => "skipped",
+                    (_, _, Some("kept")) => "branch kept",
+                    (_, _, Some("discarded")) => "discarded",
+                    (_, _, Some("applied")) => "applied",
+                    (_, Some("lead"), _) if a.a.branch.is_some() => "branch ready",
+                    (_, Some("lead"), _) => "a lead",
+                    _ => "dead end",
+                };
+                (idea, format!("tried {when}, {what}"))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+#[path = "night_explore_tests.rs"]
+mod tests;

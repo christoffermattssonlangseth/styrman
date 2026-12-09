@@ -251,7 +251,7 @@ pub(crate) fn may_learn(kind: &str, key: &str) -> bool {
 
 /// The files and folders a request names: its locations and path arguments.
 /// None when one of them can't be judged (`~`, `$HOME`: the shell's, not ours).
-fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
+pub(crate) fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
     let mut paths = tool.locations.clone();
     for key in [
         "file_path",
@@ -297,7 +297,7 @@ fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
 
 /// `path` (relative to `repo`) is inside `repo`, following symlinks as far as
 /// the path exists.
-fn inside(repo: &Path, path: &Path) -> bool {
+pub(crate) fn inside(repo: &Path, path: &Path) -> bool {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -419,7 +419,7 @@ fn session_folder(store: &Store, session: &SessionId) -> Result<Option<PathBuf>>
     Ok(store.session_folders(session)?.pop())
 }
 
-fn enabled(store: &Store) -> Result<bool> {
+pub(crate) fn enabled(store: &Store) -> Result<bool> {
     Ok(store.meta(OFF_META)?.as_deref() != Some("1"))
 }
 

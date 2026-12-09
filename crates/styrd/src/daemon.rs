@@ -137,6 +137,8 @@ pub struct Daemon {
     pub(crate) checks: checks::Checks,
     /// Recurring jobs' runs and watch folders (`daemon/jobs.rs`).
     pub(crate) jobs: jobs::Jobs,
+    /// Explore nights' running sessions and their unattended rules (`night_explore.rs`).
+    pub(crate) explore: night::explore::Explore,
     branch_operation: Mutex<()>,
 }
 
@@ -295,6 +297,7 @@ impl Daemon {
             budget: Default::default(),
             checks: Default::default(),
             jobs: Default::default(),
+            explore: Default::default(),
             branch_operation: Mutex::new(()),
         });
         daemon.checks_attach();
@@ -2526,6 +2529,10 @@ impl Daemon {
         use styr_core::team::ApprovalLevel;
 
         let g = self.lock();
+        // A running explore night's session: answered from its plan, never waits.
+        if let Some(decision) = self.night_decision(&g.store, session, tool, options)? {
+            return Ok(Some(decision));
+        }
         if g.store.team_mode()? != policy::Mode::Team {
             // Personal mode: only the user's own always-allow rules.
             return Self::learned_decision(&g.store, session, cwd, tool, options);

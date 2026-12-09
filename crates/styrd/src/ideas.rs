@@ -28,9 +28,12 @@ fn ideas_for(store: &Store, cwd: &Path) -> Result<Vec<Idea>> {
 
 impl Daemon {
     pub(crate) fn ideas_message(&self) -> Result<ServerMsg> {
-        Ok(ServerMsg::Ideas {
-            ideas: self.lock().store.ideas()?,
-        })
+        let mut ideas = self.lock().store.ideas()?;
+        let tries = self.idea_tries();
+        for idea in &mut ideas {
+            idea.tried = tries.get(&idea.id).cloned();
+        }
+        Ok(ServerMsg::Ideas { ideas })
     }
 
     pub(crate) fn save_idea(&self, mut idea: Idea) -> Result<()> {
@@ -120,6 +123,7 @@ mod tests {
             folder: folder.into(),
             text: text.into(),
             created_ms: time,
+            tried: None,
         }
     }
 

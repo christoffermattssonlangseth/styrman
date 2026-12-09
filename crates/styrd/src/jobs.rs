@@ -60,7 +60,7 @@ const MAX_DIFF: usize = 400 * 1024;
 /// How often a waiting run looks at its session besides the events.
 const RECHECK: Duration = Duration::from_secs(30);
 /// After a restart, how long a run's agent has to reconnect before it counts as gone.
-const PICKUP_GRACE: Duration = Duration::from_secs(90);
+pub(crate) const PICKUP_GRACE: Duration = Duration::from_secs(90);
 
 /// Starts an agent: the agent, the worktree, the prompt, the person it's for.
 pub(crate) type Launch = Arc<
@@ -351,6 +351,16 @@ pub(crate) fn prompt(
 
 /// Why `agent` shouldn't start now: a window over 90% used, or it said it's out.
 fn near_limit(b: &styr_core::budget::AgentBudget, now: i64) -> Option<String> {
+    near_limit_at(b, now, NEAR_LIMIT)
+}
+
+/// Why `agent` shouldn't start (or go on) now: a window used past `share`, or
+/// it said it's out.
+pub(crate) fn near_limit_at(
+    b: &styr_core::budget::AgentBudget,
+    now: i64,
+    share: f64,
+) -> Option<String> {
     if b.out.as_ref().is_some_and(|o| o.active(now)) {
         return Some(format!("{} said it's out of usage", b.agent));
     }
@@ -358,7 +368,7 @@ fn near_limit(b: &styr_core::budget::AgentBudget, now: i64) -> Option<String> {
         .iter()
         .filter(|w| w.kind == "5h" || w.kind == "weekly")
         .filter(|w| w.resets_at_ms.is_none_or(|r| r > now))
-        .find(|w| w.used_fraction > NEAR_LIMIT)
+        .find(|w| w.used_fraction > share)
         .map(|w| {
             format!(
                 "{} near its limit ({} {:.0}%)",
@@ -1186,7 +1196,7 @@ impl Daemon {
 
     /// Past its budget: stop the agent's turn, and if that can't be done, end
     /// its session (so it doesn't go on committing to the branch).
-    fn stop_job_agent(&self, session: &SessionId) {
+    pub(crate) fn stop_job_agent(&self, session: &SessionId) {
         if let Err(e) = self.interrupt(session) {
             tracing::info!(%session, "couldn't stop a job's turn ({e:#}); ending its session");
             let _ = self.end_session(session);
@@ -1220,7 +1230,7 @@ impl Daemon {
     }
 
     /// From the store: a turn of `session` that ended, or the session gone.
-    fn job_end_so_far(&self, session: &SessionId, since_ms: i64) -> Option<End> {
+    pub(crate) fn job_end_so_far(&self, session: &SessionId, since_ms: i64) -> Option<End> {
         let summary = self.summary(session).ok()?;
         let Some(summary) = summary else {
             return Some(End::Lost);
@@ -1259,7 +1269,7 @@ impl Daemon {
     }
 
     /// The agent's last answer in `session`, from its events.
-    fn last_answer(&self, session: &SessionId) -> Option<String> {
+    pub(crate) fn last_answer(&self, session: &SessionId) -> Option<String> {
         let events = self.lock().store.events_since(session, 0, 100_000).ok()?;
         let mut text = String::new();
         let mut current: Option<String> = None;
