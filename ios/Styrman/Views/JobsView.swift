@@ -31,7 +31,12 @@ struct JobsView: View {
 
     @ViewBuilder private func repos(on connection: DaemonConnection) -> some View {
         if let snapshot = connection.jobs {
-            let paths = Set(snapshot.jobs.map(\.repo) + snapshot.runs.map(\.repo) + snapshot.errors.map(\.repo))
+            let paths = Set(snapshot.jobs.map(\.repo) + snapshot.runs.map(\.repo) + snapshot.errors.map(\.repo)
+                            + snapshot.pending.map(\.repo))
+            ForEach(snapshot.pending) { pending in
+                JobsFileBanner(connection: connection, pending: pending)
+                    .listRowBackground(Theme.attention.opacity(0.08))
+            }
             if paths.isEmpty {
                 Text("No recurring jobs").foregroundStyle(Theme.textSecondary)
             }
@@ -43,7 +48,9 @@ struct JobsView: View {
                     RepoJobsView(connection: connection, repo: repo, name: name, openSession: openSession)
                 } label: {
                     VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                        Label(name, systemImage: "folder").foregroundStyle(Theme.textPrimary)
+                        Label(name, systemImage: snapshot.pending.contains { $0.repo == repo }
+                              ? "exclamationmark.triangle" : "folder")
+                            .foregroundStyle(Theme.textPrimary)
                         Text(repo).font(.caption).foregroundStyle(Theme.textSecondary)
                     }
                 }
@@ -67,6 +74,12 @@ private struct RepoJobsView: View {
     var body: some View {
         List {
             if let snapshot = connection.jobs {
+                if let pending = snapshot.pending.first(where: { $0.repo == repo }) {
+                    Section {
+                        JobsFileBanner(connection: connection, pending: pending, showsErrors: false)
+                    }
+                    .listRowBackground(Theme.attention.opacity(0.08))
+                }
                 Section("Jobs") {
                     ForEach(snapshot.errors.filter { $0.repo == repo }, id: \.message) { error in
                         Text(error.message).foregroundStyle(Theme.error)
@@ -100,7 +113,9 @@ private struct RepoJobsView: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             Text(job.name).font(.system(.headline, design: .serif)).foregroundStyle(Theme.textPrimary)
             Text(job.triggerLabel).font(.subheadline).foregroundStyle(Theme.textPrimary)
-            if let next = job.nextRunMs {
+            if job.isWaitingAcceptance {
+                Text("Waiting for you to accept the jobs file").foregroundStyle(Theme.attention)
+            } else if let next = job.nextRunMs {
                 Text("Next run · \(jobDate(next).formatted(date: .abbreviated, time: .shortened))")
             } else if !job.enabled {
                 Text("Disabled in jobs.toml")
@@ -123,7 +138,7 @@ private struct RepoJobsView: View {
                     Button("Run now") {
                         connection.sendJobAction(.runJobNow(repo: repo, job: job.name), repo: repo)
                     }
-                    .disabled(runs.contains { $0.outcome == .running || $0.needsReview })
+                    .disabled(job.isWaitingAcceptance || runs.contains { $0.outcome == .running || $0.needsReview })
                 }
                 .buttonStyle(.bordered)
                 .disabled(connection.state != .connected)
@@ -133,6 +148,84 @@ private struct RepoJobsView: View {
         .font(.footnote)
         .foregroundStyle(Theme.textSecondary)
         .padding(.vertical, Theme.Spacing.xs)
+    }
+}
+
+/// A jobs file waiting to be accepted: what changed, and Accept (owners and approvers).
+struct JobsFileBanner: View {
+    let connection: DaemonConnection
+    let pending: JobsFilePending
+    var machine: String?
+    /// Off where the screen around it already shows the connection's errors.
+    var showsErrors = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Label(pending.headline, systemImage: "exclamationmark.triangle")
+                .font(.headline)
+                .foregroundStyle(Theme.attention)
+            Text([pending.first
+                  ? "Nothing in .styrman/jobs.toml runs until you accept it."
+                  : "It changed since it was accepted (a pull or an edit). Nothing in it runs until you accept it.",
+                  machine].compactMap { $0 }.joined(separator: " · "))
+                .font(.footnote)
+                .foregroundStyle(Theme.textSecondary)
+            if pending.changes.isEmpty {
+                Text("Only comments or layout changed.").font(.footnote).foregroundStyle(Theme.textSecondary)
+            }
+            ForEach(pending.changes, id: \.job) { change in
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    Text(change.title).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+                    ForEach(change.details, id: \.self) { line in
+                        Text(line).font(.footnote).foregroundStyle(Theme.textSecondary)
+                    }
+                    if let diff = change.promptDiff {
+                        PromptDiff(text: diff)
+                    }
+                }
+            }
+            if connection.canManageJobs(in: pending.repo) {
+                Button("Accept", systemImage: "checkmark") {
+                    connection.sendJobAction(.acceptJobsFile(repo: pending.repo, sha256: pending.sha256),
+                                             repo: pending.repo)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(connection.state != .connected)
+            } else {
+                Text("An owner or approver can accept it.").font(.footnote).foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(JobErrors(connection: connection, on: showsErrors))
+    }
+}
+
+private struct JobErrors: ViewModifier {
+    let connection: DaemonConnection
+    let on: Bool
+
+    func body(content: Content) -> some View {
+        if on { content.jobErrorAlert(connection) } else { content }
+    }
+}
+
+/// A prompt's line diff: "+ " lines added, "- " lines gone, the rest the same.
+private struct PromptDiff: View {
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                Text(line.isEmpty ? " " : line)
+                    .font(Theme.mono)
+                    .foregroundStyle(line.hasPrefix("+ ") ? Theme.diffAdded
+                                     : line.hasPrefix("- ") ? Theme.diffRemoved : Theme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(Theme.Spacing.sm)
+        .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: 6))
+        .textSelection(.enabled)
     }
 }
 
@@ -247,6 +340,11 @@ struct JobRunView: View {
                 .buttonStyle(.borderedProminent)
                 Button("Discard", role: .destructive) { confirmDiscard = true }
                     .buttonStyle(.bordered)
+                // After the branch moved (approve says so): measure it again, rerun the checks.
+                Button("Recheck") {
+                    connection.sendJobAction(.recheckJobRun(run: run.id), repo: run.repo)
+                }
+                .buttonStyle(.bordered)
             }
             .disabled(connection.state != .connected)
             .confirmationDialog("Discard this run?", isPresented: $confirmDiscard, titleVisibility: .visible) {

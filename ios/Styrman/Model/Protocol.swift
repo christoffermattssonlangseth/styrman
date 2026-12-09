@@ -529,6 +529,7 @@ enum ServerMsg: Decodable, Sendable {
     /// The sailing game's board for a session's workspace (answers the asking phone only).
     case jobs(JobsSnapshot)
     case jobRunReviewed(run: JobRun, message: String)
+    case jobRunRechecked(run: JobRun, message: String)
     case jobRunDiff(JobRunDiff)
     case sailBoard(SailBoard)
     /// Your always-allow rules on this machine, and whether they're on.
@@ -638,6 +639,9 @@ enum ServerMsg: Decodable, Sendable {
         case "job_run_reviewed":
             self = .jobRunReviewed(run: try c.decode(JobRun.self, forKey: .run),
                                    message: try c.decode(String.self, forKey: .message))
+        case "job_run_rechecked":
+            self = .jobRunRechecked(run: try c.decode(JobRun.self, forKey: .run),
+                                    message: try c.decode(String.self, forKey: .message))
         case "job_run_diff": self = .jobRunDiff(try JobRunDiff(from: decoder))
         case "notes": self = .notes(try c.decode(Lossy<Note>.self, forKey: .notes).values)
         case "sail_board":
@@ -727,6 +731,10 @@ enum ClientMsg: Encodable, Sendable {
     case approveJobRun(run: String)
     case discardJobRun(run: String)
     case getJobRunDiff(run: String)
+    /// Accept a repo's new or changed jobs file, the version with `sha256` (answered with `jobs`).
+    case acceptJobsFile(repo: String, sha256: String)
+    /// Measure a run's branch again and rerun its checks (answered with `job_run_rechecked`).
+    case recheckJobRun(run: String)
     /// A finished sailing run, kept on `session`'s workspace board.
     case postSailRun(session: String, miles: Double, coins: Int)
     case getAllowRules
@@ -780,7 +788,7 @@ enum ClientMsg: Encodable, Sendable {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
-        case repo, key, pinned, job, run
+        case repo, key, pinned, job, run, sha256
         case miles, coins
     }
 
@@ -947,6 +955,13 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(run, forKey: .run)
         case .getJobRunDiff(let run):
             try c.encode("get_job_run_diff", forKey: .type)
+            try c.encode(run, forKey: .run)
+        case .acceptJobsFile(let repo, let sha256):
+            try c.encode("accept_jobs_file", forKey: .type)
+            try c.encode(repo, forKey: .repo)
+            try c.encode(sha256, forKey: .sha256)
+        case .recheckJobRun(let run):
+            try c.encode("recheck_job_run", forKey: .type)
             try c.encode(run, forKey: .run)
         case .getSailBoard(let session):
             try c.encode("get_sail_board", forKey: .type)

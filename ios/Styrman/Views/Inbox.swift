@@ -226,7 +226,7 @@ struct InboxView: View {
 
     var body: some View {
         Group {
-            if !anyTeamMode && items.isEmpty && machines.jobInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty {
                 emptyState
             } else {
@@ -248,7 +248,7 @@ struct InboxView: View {
                             NoteProposalCard(connection: entry.connection, note: entry.note,
                                              machine: machines.several ? entry.connection.host : nil)
                         }
-                        if items.isEmpty && machines.jobInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        if items.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"
@@ -258,6 +258,12 @@ struct InboxView: View {
                                 description: Text("Switch filter to see other team items.")
                             )
                             .padding(.top, 48)
+                        }
+                        ForEach(machines.jobFileInbox, id: \.key) { entry in
+                            JobsFileBanner(connection: entry.connection, pending: entry.pending,
+                                           machine: machines.several ? entry.connection.host : nil)
+                                .padding(Theme.Spacing.lg)
+                                .styrmanCard(accentBar: Theme.attention)
                         }
                         ForEach(machines.jobInbox, id: \.key) { entry in
                             Button {

@@ -99,7 +99,10 @@ struct JobsTests {
             (.runJobNow(repo: "/work", job: "qc"), ["type": "run_job_now", "repo": "/work", "job": "qc"]),
             (.approveJobRun(run: "r1"), ["type": "approve_job_run", "run": "r1"]),
             (.discardJobRun(run: "r1"), ["type": "discard_job_run", "run": "r1"]),
-            (.getJobRunDiff(run: "r1"), ["type": "get_job_run_diff", "run": "r1"])
+            (.getJobRunDiff(run: "r1"), ["type": "get_job_run_diff", "run": "r1"]),
+            (.acceptJobsFile(repo: "/work", sha256: "9f2c"),
+             ["type": "accept_jobs_file", "repo": "/work", "sha256": "9f2c"]),
+            (.recheckJobRun(run: "r1"), ["type": "recheck_job_run", "run": "r1"])
         ]
         for (request, expected) in requests {
             let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: String]
@@ -111,6 +114,50 @@ struct JobsTests {
         #expect(json?["type"] as? String == "pause_job")
         #expect(json?["repo"] as? String == "/work")
         #expect(json?["job"] as? String == "qc")
+    }
+
+    @Test func aJobsFileWaitingToBeAcceptedDecodes() throws {
+        let waiting = job(schedule: "daily 03:00").replacingOccurrences(
+            of: "\"paused\":false}", with: "\"paused\":false,\"waiting_acceptance\":true}")
+        let json = """
+        {"type":"jobs","jobs":[\(waiting)],"runs":[],"errors":[],
+         "pending":[{"repo":"/work/harbor","repo_name":"harbor","sha256":"9f2c","first":false,
+           "changes":[{"job":"qc","kind":"changed","details":["agent: claude → codex"],
+                       "prompt_diff":"  Run QC\\n+ Then push."},
+                      {"job":"old","kind":"removed","details":[],"prompt_diff":null}]}]}
+        """
+        guard case .jobs(let snapshot) = try decode(json) else {
+            Issue.record("Expected jobs snapshot")
+            return
+        }
+        #expect(snapshot.jobs.first?.isWaitingAcceptance == true)
+        let pending = try #require(snapshot.pending.first)
+        #expect(pending.headline == "Jobs file changed in harbor")
+        #expect(pending.sha256 == "9f2c")
+        #expect(pending.changes.map(\.title) == ["Job qc changed", "Job old removed"])
+        #expect(pending.changes.first?.details == ["agent: claude → codex"])
+        #expect(pending.changes.first?.promptDiff == "  Run QC\n+ Then push.")
+        #expect(pending.changes.last?.promptDiff == nil)
+        // An older Mac sends neither.
+        guard case .jobs(let old) = try decode(#"{"type":"jobs","jobs":[\#(job(schedule: "hourly"))],"runs":[],"errors":[]}"#) else {
+            Issue.record("Expected jobs snapshot")
+            return
+        }
+        #expect(old.pending.isEmpty)
+        #expect(old.jobs.first?.isWaitingAcceptance == false)
+    }
+
+    @Test func aRecheckedRunDecodes() throws {
+        guard case .jobRunRechecked(let rechecked, let message) = try decode(
+            """
+            {"type":"job_run_rechecked","run":\(run),"message":"rechecked: failed, checks failed: 3 failing"}
+            """
+        ) else {
+            Issue.record("Expected recheck result")
+            return
+        }
+        #expect(rechecked.id == "run123")
+        #expect(message.hasPrefix("rechecked:"))
     }
 
     @Test func olderDaemonDoesNotRaiseAnAlert() {

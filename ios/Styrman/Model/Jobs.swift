@@ -32,11 +32,16 @@ struct JobInfo: Decodable, Equatable, Sendable {
     let nextRunMs: Int64?
     let lastOutcome: JobOutcome?
     let lastRunMs: Int64?
+    /// Its jobs file is new or changed and nobody accepted it: it doesn't run (older Macs: absent).
+    let waitingAcceptance: Bool?
+
+    var isWaitingAcceptance: Bool { waitingAcceptance == true }
 
     enum CodingKeys: String, CodingKey {
         case repo, name, agent, prompt, trigger, schedule, watch, base, enabled, paused
         case repoName = "repo_name", minGapMinutes = "min_gap_minutes", budgetMinutes = "budget_minutes"
         case nextRunMs = "next_run_ms", lastOutcome = "last_outcome", lastRunMs = "last_run_ms"
+        case waitingAcceptance = "waiting_acceptance"
     }
 
     var triggerLabel: String {
@@ -136,6 +141,68 @@ struct JobRun: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// A jobs file that's new or changed since it was accepted: nothing in it runs until accepted.
+struct JobsFilePending: Decodable, Equatable, Sendable, Identifiable {
+    struct Change: Decodable, Equatable, Sendable {
+        enum Kind: String, Decodable, Sendable {
+            case added, removed, changed
+        }
+
+        let job: String
+        let kind: Kind
+        let details: [String]
+        /// The prompt's lines, each starting with "  " (same), "- " (gone) or "+ " (new).
+        let promptDiff: String?
+
+        enum CodingKeys: String, CodingKey {
+            case job, kind, details
+            case promptDiff = "prompt_diff"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            job = try c.decode(String.self, forKey: .job)
+            kind = try c.decode(Kind.self, forKey: .kind)
+            details = try c.decodeIfPresent([String].self, forKey: .details) ?? []
+            promptDiff = try c.decodeIfPresent(String.self, forKey: .promptDiff)
+        }
+
+        var title: String {
+            switch kind {
+            case .added: "New job \(job)"
+            case .removed: "Job \(job) removed"
+            case .changed: "Job \(job) changed"
+            }
+        }
+    }
+
+    let repo: String
+    let repoName: String
+    let sha256: String
+    let first: Bool
+    let changes: [Change]
+
+    var id: String { repo }
+
+    var headline: String {
+        first ? "New jobs file in \(repoName)" : "Jobs file changed in \(repoName)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case repo, sha256, first, changes
+        case repoName = "repo_name"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try c.decode(String.self, forKey: .repo)
+        repoName = try c.decode(String.self, forKey: .repoName)
+        sha256 = try c.decode(String.self, forKey: .sha256)
+        first = try c.decodeIfPresent(Bool.self, forKey: .first) ?? false
+        changes = try c.decodeIfPresent([Change].self, forKey: .changes) ?? []
+    }
+}
+
 struct JobsSnapshot: Decodable, Sendable {
     struct FileError: Decodable, Sendable {
         let repo: String
@@ -145,6 +212,27 @@ struct JobsSnapshot: Decodable, Sendable {
     let jobs: [JobInfo]
     let runs: [JobRun]
     let errors: [FileError]
+    /// Jobs files waiting to be accepted (older Macs don't send it).
+    let pending: [JobsFilePending]
+
+    init(jobs: [JobInfo], runs: [JobRun], errors: [FileError], pending: [JobsFilePending] = []) {
+        self.jobs = jobs
+        self.runs = runs
+        self.errors = errors
+        self.pending = pending
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case jobs, runs, errors, pending
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        jobs = try c.decode([JobInfo].self, forKey: .jobs)
+        runs = try c.decode([JobRun].self, forKey: .runs)
+        errors = try c.decodeIfPresent([FileError].self, forKey: .errors) ?? []
+        pending = try c.decodeIfPresent([JobsFilePending].self, forKey: .pending) ?? []
+    }
 }
 
 struct JobRunDiff: Decodable, Sendable {

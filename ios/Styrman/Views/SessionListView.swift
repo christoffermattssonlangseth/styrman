@@ -484,7 +484,7 @@ struct SessionListView: View {
         InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
                             cleared: InboxCleared.load()).count
             + machines.digestItems.count
-            + machines.jobInbox.count
+            + machines.jobInbox.count + machines.jobFileInbox.count
             + machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }.count
     }
 

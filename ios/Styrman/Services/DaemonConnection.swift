@@ -703,11 +703,11 @@ final class DaemonConnection {
         case .jobs(let snapshot):
             jobs = snapshot
             jobsSupported = true
-        case .jobRunReviewed(let run, let message):
+        case .jobRunReviewed(let run, let message), .jobRunRechecked(let run, let message):
             jobReviews[run.id] = (run, message)
             if let snapshot = jobs {
                 jobs = JobsSnapshot(jobs: snapshot.jobs, runs: snapshot.runs.map { $0.id == run.id ? run : $0 },
-                                    errors: snapshot.errors)
+                                    errors: snapshot.errors, pending: snapshot.pending)
             }
         case .jobRunDiff(let diff):
             jobRunDiff = diff
@@ -790,6 +790,10 @@ final class DaemonConnection {
             if Self.allowRuleMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
                 allowRulesSupported = false
                 allowRulesLoaded = true
+                break
+            }
+            if Self.newerJobMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
+                lastError = "This Mac’s Styrman is too old for that. Update it to accept jobs files or recheck runs."
                 break
             }
             if Self.jobMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
@@ -904,6 +908,8 @@ final class DaemonConnection {
 
     private static let jobMessages = ["get_jobs", "run_job_now", "pause_job", "approve_job_run",
                                       "discard_job_run", "get_job_run_diff"]
+    /// Newer than the first jobs messages: a Mac without them still has jobs.
+    private static let newerJobMessages = ["accept_jobs_file", "recheck_job_run"]
 
     func getJobs() {
         #if DEBUG

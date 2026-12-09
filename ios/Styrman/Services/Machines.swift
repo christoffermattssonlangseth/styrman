@@ -58,6 +58,15 @@ final class Machines {
             }
             .sorted { ($0.run.finishedMs ?? $0.run.startedMs) > ($1.run.finishedMs ?? $1.run.startedMs) }
     }
+    /// Jobs files waiting to be accepted, on every connected Mac (Inbox items).
+    var jobFileInbox: [(key: String, pending: JobsFilePending, connection: DaemonConnection)] {
+        all.filter { $0.state == .connected }
+            .flatMap { connection in
+                (connection.jobs?.pending ?? []).map { pending in
+                    ("\(ObjectIdentifier(connection))-file-\(pending.repo)", pending, connection)
+                }
+            }
+    }
     /// The session currently open in the Mac window's detail column (used by menu bar commands).
     var activeSessionId: String?
     /// Menu-bar command for the session list and detail pane on the Mac (bumping `id` so repeats fire).
