@@ -16,26 +16,29 @@ struct BoatGame: View {
 
     var body: some View {
         NavigationStack {
-            TimelineView(.animation(paused: game.phase != .sailing)) { ctx in
-                let _ = game.step(to: ctx.date)
-                VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                // Only the water and the score redraw every frame (the cards, with
+                // their blur, did too, which made it lag).
+                TimelineView(.animation(paused: game.phase != .sailing)) { ctx in
+                    let _ = game.step(to: ctx.date)
                     Canvas { g, size in
                         game.size = size
                         BoatGameDrawing.draw(game, in: &g, size: size)
                     }
                     .clipped()
                     .overlay(alignment: .topLeading) { scoreBoard }
-                    .overlay { card }
+                }
+                .overlay { card }
+                TimelineView(.animation(paused: game.phase != .sailing)) { _ in
                     HelmWheel(angle: game.wheel,
                               turn: { game.turn(by: $0) },
                               hold: { game.holding = $0 })
-                        .frame(height: 170)
-                        .frame(maxWidth: .infinity)
-                        .background(Theme.canvas)
-                        .overlay(alignment: .top) { Divider() }
                 }
+                .frame(height: 170)
+                .frame(maxWidth: .infinity)
+                .overlay(alignment: .top) { Divider() }
             }
-            .background(BoatGameDrawing.sea)
+            .background(Theme.canvas)
             .focusable()
             .focused($focused)
             .focusEffectDisabled()
@@ -62,9 +65,7 @@ struct BoatGame: View {
         }
         .font(.callout.weight(.semibold).monospacedDigit())
         .foregroundStyle(Theme.textPrimary)
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(.thinMaterial, in: Capsule())
-        .padding(12)
+        .padding(14)
         .opacity(game.phase == .ready ? 0 : 1)
     }
 
@@ -79,7 +80,8 @@ struct BoatGame: View {
                 Button("Cast off") { game.start() }.buttonStyle(.borderedProminent).tint(Theme.solid).padding(.top, 4)
             }
             .padding(24)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline))
             .padding(32)
         case .aground:
             VStack(spacing: 10) {
@@ -91,7 +93,8 @@ struct BoatGame: View {
                 Button("Sail again") { game.start() }.buttonStyle(.borderedProminent).tint(Theme.solid).padding(.top, 4)
             }
             .padding(24)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline))
             .padding(32)
         case .sailing:
             EmptyView()
@@ -269,46 +272,37 @@ final class BoatGameModel {
 }
 
 enum BoatGameDrawing {
-    #if canImport(UIKit)
-    static let sea = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor(red: 0.07, green: 0.12, blue: 0.17, alpha: 1)
-        : UIColor(red: 0.85, green: 0.91, blue: 0.94, alpha: 1) })
-    static let foam = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor(white: 1, alpha: 0.14) : UIColor(white: 1, alpha: 0.75) })
+    /// Ink on paper, like the boat over the chat: faint lines for the water.
+    static var foam: Color { Theme.textSecondary.opacity(0.28) }
     static let wood = Color(red: 0.55, green: 0.38, blue: 0.22)
-    #else
-    static let sea = Color(red: 0.85, green: 0.91, blue: 0.94)
-    static let foam = Color.white.opacity(0.75)
-    static let wood = Color(red: 0.55, green: 0.38, blue: 0.22)
-    #endif
 
     static func draw(_ game: BoatGameModel, in g: inout GraphicsContext, size: CGSize) {
         // Ripples drifting down with the water.
-        let gap = 46.0
+        let gap = 70.0
         let offset = game.waterPhase.truncatingRemainder(dividingBy: gap)
         var ripples = Path()
         var row = 0
         for y in stride(from: -gap + offset, through: size.height + gap, by: gap) {
             let shift = Double(row % 3) * 37
-            for x in stride(from: -20 + shift, through: size.width + 40, by: 110) {
+            for x in stride(from: -20 + shift * 1.6, through: size.width + 40, by: 170) {
                 ripples.move(to: CGPoint(x: x, y: y))
-                ripples.addQuadCurve(to: CGPoint(x: x + 22, y: y), control: CGPoint(x: x + 11, y: y - 4))
+                ripples.addQuadCurve(to: CGPoint(x: x + 16, y: y), control: CGPoint(x: x + 8, y: y - 3))
             }
             row += 1
         }
-        g.stroke(ripples, with: .color(foam), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+        g.stroke(ripples, with: .color(foam), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
 
         // The wake: two lines spreading out behind the boat, fading.
         let wake = game.wake
         if wake.count > 2 {
             for side in [-1.0, 1.0] {
                 var p = Path()
-                for (i, pt) in wake.reversed().enumerated() {
+                for (i, pt) in wake.reversed().prefix(7).enumerated() {
                     let spread = 5 + Double(i) * 0.9
                     let q = CGPoint(x: pt.x + side * spread, y: pt.y)
                     i == 0 ? p.move(to: q) : p.addLine(to: q)
                 }
-                g.stroke(p, with: .color(foam), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                g.stroke(p, with: .color(foam), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
             }
         }
 
@@ -332,12 +326,10 @@ enum BoatGameDrawing {
             p.move(to: mid(pts[n - 1], pts[0]))
             for i in 0..<n { p.addQuadCurve(to: mid(pts[i], pts[(i + 1) % n]), control: pts[i]) }
             p.closeSubpath()
-            g.fill(p.offsetBy(dx: 0, dy: 3), with: .color(foam))
-            g.fill(p, with: .color(Theme.textSecondary))
-            g.stroke(p, with: .color(Theme.textPrimary.opacity(0.35)), lineWidth: 1)
+            g.fill(p, with: .color(Theme.textSecondary.opacity(0.3)))
+            g.stroke(p, with: .color(Theme.textPrimary), lineWidth: 1.3)
         case .buoy:
             let c = CGRect(x: t.x - t.r, y: t.y - t.r, width: t.r * 2, height: t.r * 2)
-            g.fill(Path(ellipseIn: c.insetBy(dx: -4, dy: -4)), with: .color(foam))
             g.fill(Path(ellipseIn: c), with: .color(Color(red: 0.85, green: 0.25, blue: 0.2)))
             g.fill(Path(ellipseIn: c.insetBy(dx: t.r * 0.45, dy: t.r * 0.45)), with: .color(.white))
         case .log:
@@ -345,9 +337,8 @@ enum BoatGameDrawing {
             let dx = cos(t.spin) * t.r, dy = sin(t.spin) * t.r
             p.move(to: CGPoint(x: t.x - dx, y: t.y - dy))
             p.addLine(to: CGPoint(x: t.x + dx, y: t.y + dy))
-            g.stroke(p, with: .color(foam), style: StrokeStyle(lineWidth: 16, lineCap: .round))
-            g.stroke(p, with: .color(wood), style: StrokeStyle(lineWidth: 11, lineCap: .round))
-            g.stroke(p, with: .color(.black.opacity(0.18)), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [6, 5]))
+            g.stroke(p, with: .color(Theme.textPrimary), style: StrokeStyle(lineWidth: 11, lineCap: .round))
+            g.stroke(p, with: .color(wood), style: StrokeStyle(lineWidth: 8.5, lineCap: .round))
         case .coin:
             let c = CGRect(x: t.x - t.r, y: t.y - t.r, width: t.r * 2, height: t.r * 2)
             g.fill(Path(ellipseIn: c), with: .color(Theme.attention))
