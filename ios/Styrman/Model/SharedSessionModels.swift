@@ -300,3 +300,29 @@ enum HelperNavigation {
         return path + [id]
     }
 }
+
+
+/// Sessions nothing has happened in for a while, folded away at the bottom of the
+/// list so the ones in play stand out. A whole family (a session and its helpers)
+/// goes together, and only when none of it is working, asking for approval or in
+/// error, and its newest activity is older than `after`.
+enum QuietSessions {
+    static let after: TimeInterval = 2 * 60 * 60
+    static let title = "Quiet"
+
+    static func split(_ items: [SessionSummary], nowMs: Int64) -> (busy: [SessionSummary], quiet: [SessionSummary]) {
+        let cutoff = nowMs - Int64(after * 1000)
+        var rootOf: [String: String] = [:]
+        var live: Set<String> = []
+        var latest: [String: Int64] = [:]
+        for s in items {
+            let r = SessionSection.root(of: s, in: items).id
+            rootOf[s.id] = r
+            latest[r] = max(latest[r] ?? .min, s.spokeOrUpdatedMs)
+            if s.status == .working || s.status == .needsApproval || s.status == .error { live.insert(r) }
+        }
+        let quietRoots = Set(latest.filter { !live.contains($0.key) && $0.value < cutoff }.map(\.key))
+        let isQuiet = { (s: SessionSummary) in quietRoots.contains(rootOf[s.id] ?? s.id) }
+        return (items.filter { !isQuiet($0) }, items.filter(isQuiet))
+    }
+}

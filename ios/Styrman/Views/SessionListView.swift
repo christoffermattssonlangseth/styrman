@@ -66,7 +66,7 @@ struct SessionListView: View {
     private var isMacSidebar: Bool { false }
     #endif
     /// Sections folded shut (Done starts so).
-    @State private var folded: Set<String> = ["Done"]
+    @State private var folded: Set<String> = ["Done", QuietSessions.title]
     /// Sessions whose older helpers are unfolded.
     @State private var openHelpers: Set<String> = []
     /// Sessions whose helpers you've shown (helpers start folded away, behind the
@@ -94,6 +94,9 @@ struct SessionListView: View {
         return all.filter { ids.contains($0.id) }
     }
     private var done: [SessionSummary] { machines.grouped.done }
+    /// Now, for what counts as quiet: moves on with each change to the list, so a
+    /// session settles into Quiet the next time anything updates.
+    private var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
     /// The machine a session is on.
     private func owner(_ id: String) -> DaemonConnection { machines.connection(for: id) }
     /// A machine with something to say (an error from what you asked of it).
@@ -412,9 +415,14 @@ struct SessionListView: View {
                 // One list in your order: nothing moves unless you move it.
                 let tops = order.ordered(all)
                 let topIds = Set(tops.map(\.id))
-                cards(tops + all.filter { !topIds.contains($0.id) }, arranging: true)
+                // Ones quiet for a while fold away at the bottom (tap to open).
+                let split = QuietSessions.split(tops + all.filter { !topIds.contains($0.id) }, nowMs: nowMs)
+                cards(split.busy, arranging: true)
+                group(QuietSessions.title, split.quiet)
             } else {
-                cards(active)
+                let split = QuietSessions.split(active, nowMs: nowMs)
+                cards(split.busy)
+                group(QuietSessions.title, split.quiet)
                 group(SessionSection.done.title, done)
             }
         }
