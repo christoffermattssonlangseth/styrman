@@ -126,6 +126,19 @@ To turn one into a regression test:
 2. Copy it to `crates/styr/tests/fixtures/agy_menus/` or `claude_menus/` as `<agent>-<version>-<what>.txt`. (Codex's fixtures in `codex_menus/` are raw terminal output, `<kind>_<cols>.bin`, recorded at that width.)
 3. `cargo test -p styr --bins every_text_fixture_reads` now fails on it; fix the reader (`crates/styr-core/src/agy_menu.rs`, `codex_menu.rs`, or `detect_claude_prompt` in `crates/styr/src/pty.rs`) until it passes.
 
+## Morning brief
+
+One card a day: what every agent did since you last looked, what waits for you, and what broke. Open it from the session list's **More** menu (on the Mac, the sidebar or the toolbar), or tap its push.
+
+- **Waiting for you:** open approvals and questions, and card decks still to review, oldest first.
+- **Broke:** failed turns, sessions that died in the middle of a turn or on a fatal error, agent update checks that failed, and the daemon's standing warnings.
+- **Worked:** each shared session that finished turns: agent, folder, title, turns, its last line, the files it edited, and whether it's still running.
+
+Every row opens its session (where the approval or question is) or deck. It covers the time since this phone last opened the brief (closing it marks it seen), or the last 16 hours, never more than three days.
+
+- **On the Mac:** `styr brief` prints it (`--hours 8` for another span, `--json` for scripts).
+- **The push:** `styr config brief-time 08:00` sends "Morning brief: 4 sessions worked, 2 waiting for you, 1 broke" once a day at that time; `off` (the default) turns it off. It's sent only when there's more than standing warnings in it, follows the phone's notification setting, goes to the owner's phones, and is skipped if the Mac slept through the time by three hours.
+
 ## Using it
 
 In any Claude Code, agy or Codex session:
