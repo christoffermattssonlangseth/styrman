@@ -49,12 +49,13 @@ import Testing
         #expect(!BoatGameModel.touches(log, x: 100, y: 130, r: 11))  // well clear below
     }
 
-    @Test func theBoatStaysInTheChannel() {
+    @Test func steeringIntoTheBankRunsYouAground() {
         let (g, t0) = sailing()
         g.holding = true
         g.turn(by: 100)
         for i in 1...300 { g.step(to: t0.addingTimeInterval(Double(i) / 30)) }
-        #expect(g.boatX <= 400 - 16)
+        #expect(g.phase == .aground)
+        #expect(g.boatX <= 400 - BoatGameModel.bank)
     }
 
     @Test func everyRowLeavesAWayThroughWithinReach() {

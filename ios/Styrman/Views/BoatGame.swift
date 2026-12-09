@@ -154,15 +154,18 @@ final class BoatGameModel {
     var miles: Double { travelled / 900 }
     var boatY: Double { size.height * 0.78 }
     /// Points a second the water moves: picks up over a minute or so.
-    /// How far into the run's difficulty: 0 at the start and creeping up
-    /// (a fifth after a minute, half after three and a half, 0.8 after eight),
-    /// never quite 1.
-    var difficulty: Double { 1 - exp(-elapsed / 300) }
-    /// A little faster over time: 150 at the start, about 170 after a minute,
-    /// 215 after five, never more than 280.
-    var speed: Double { 150 + 130 * difficulty }
+    /// How far into the run's difficulty: 0 at the start, rising quickly at
+    /// first then slowly (half way after about a minute and three quarters,
+    /// 0.9 after six minutes), never quite 1.
+    var difficulty: Double { 1 - exp(-elapsed / 150) }
+    /// Faster over time: 150 at the start, about 205 after a minute, 290 after
+    /// five, never more than 310.
+    var speed: Double { 150 + 160 * difficulty }
     /// The clear way through the last row, which the next row's gap is always within reach of.
     @ObservationIgnored private(set) var gapX: Double = 195
+
+    /// How far each bank reaches into the picture.
+    static let bank = 18.0
 
     static func format(_ miles: Double) -> String { String(format: "%.1f nm", miles) }
 
@@ -212,9 +215,13 @@ final class BoatGameModel {
         // Across the channel at a pace of its own, not the water's: at full
         // speed it used to fly sideways.
         boatX += sin(heading) * 300 * dt
-        if boatX < 16 || boatX > size.width - 16 {
-            boatX = min(max(boatX, 16), size.width - 16)
-            heading *= 0.5
+        // The banks: touch one and you're aground, as on a rock (hugging the
+        // edge used to keep you safe for ever).
+        let edge = Self.bank + 8
+        if boatX < edge || boatX > size.width - edge {
+            boatX = min(max(boatX, edge), size.width - edge)
+            phase = .aground
+            return
         }
 
         for i in things.indices { things[i].y += v * dt }
@@ -253,7 +260,7 @@ final class BoatGameModel {
         // How far across the boat can surely get in that time (well under its best).
         let reach = 300 * sin(0.9) * seconds * 0.55
         let gap = gapWidth
-        gapX = min(max(gapX + Double.random(in: -reach...reach), gap / 2 + 8), w - gap / 2 - 8)
+        gapX = min(max(gapX + Double.random(in: -reach...reach), gap / 2 + Self.bank + 4), w - gap / 2 - Self.bank - 4)
         let clear = (gapX - gap / 2)...(gapX + gap / 2)
 
         let count = Double.random(in: 0...1) < 0.3 + 0.5 * d ? 2 : 1
@@ -338,8 +345,33 @@ enum BoatGameDrawing {
             }
         }
 
+        drawBanks(game, in: &g, size: size)
         for t in game.things { drawThing(t, in: &g) }
         drawBoat(at: CGPoint(x: game.boatX, y: game.boatY), heading: game.heading, in: &g)
+    }
+
+    /// A shore down each side, a wavering ink line with the land lightly
+    /// shaded beyond it, drifting down with the water.
+    private static func drawBanks(_ game: BoatGameModel, in g: inout GraphicsContext, size: CGSize) {
+        let b = BoatGameModel.bank
+        let ph = game.waterPhase
+        for side in [0.0, 1.0] {
+            var line = Path(), land = Path()
+            let steps = max(Int(size.height / 8), 10)
+            for i in 0...steps {
+                let y = Double(i) / Double(steps) * size.height
+                let wobble = 2.5 * sin((y - ph) / 23 + side * 2) + 1.5 * sin((y - ph) / 9 + side)
+                let x = side == 0 ? b + wobble : size.width - b + wobble
+                i == 0 ? line.move(to: CGPoint(x: x, y: y)) : line.addLine(to: CGPoint(x: x, y: y))
+            }
+            land.addPath(line)
+            let outer = side == 0 ? 0.0 : size.width
+            land.addLine(to: CGPoint(x: outer, y: size.height))
+            land.addLine(to: CGPoint(x: outer, y: 0))
+            land.closeSubpath()
+            g.fill(land, with: .color(Theme.textSecondary.opacity(0.12)))
+            g.stroke(line, with: .color(Theme.textPrimary.opacity(0.55)), lineWidth: 1.2)
+        }
     }
 
     private static func drawThing(_ t: BoatGameModel.Thing, in g: inout GraphicsContext) {
@@ -423,30 +455,35 @@ struct HelmWheel: View {
         GeometryReader { geo in
             let c = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2 + 4)
             let r = min(geo.size.height * 0.42, 70)
+            // The app's logo, turned: rim, hub ring, eight spokes with their
+            // handles, and the prompt in the middle (its red cursor shows where
+            // midships is).
             Canvas { g, _ in
                 var w = g
                 w.translateBy(x: c.x, y: c.y)
                 w.rotate(by: .radians(angle))
+                let s = r * 1.12 / 40            // the logo's handles reach r = 40
                 let ink = Theme.textPrimary
-                let wood = BoatGameDrawing.wood
-                func ring(_ rr: Double) -> Path { Path(ellipseIn: CGRect(x: -rr, y: -rr, width: rr * 2, height: rr * 2)) }
+                func ring(_ rr: Double) -> Path { Path(ellipseIn: CGRect(x: -rr * s, y: -rr * s, width: rr * 2 * s, height: rr * 2 * s)) }
                 var spokes = Path(), handles = Path()
                 for k in 0..<8 {
                     let a = Double(k) * .pi / 4
-                    spokes.move(to: CGPoint(x: cos(a) * r * 0.2, y: sin(a) * r * 0.2))
-                    spokes.addLine(to: CGPoint(x: cos(a) * r * 0.86, y: sin(a) * r * 0.86))
-                    handles.move(to: CGPoint(x: cos(a) * r * 0.9, y: sin(a) * r * 0.9))
-                    handles.addLine(to: CGPoint(x: cos(a) * r * 1.12, y: sin(a) * r * 1.12))
+                    let at = { (rr: Double) in CGPoint(x: cos(a) * rr * s, y: sin(a) * rr * s) }
+                    spokes.move(to: at(18.5)); spokes.addLine(to: at(33))
+                    handles.move(to: at(34)); handles.addLine(to: at(40))
                 }
-                w.stroke(spokes, with: .color(wood), style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                w.stroke(handles, with: .color(wood), style: StrokeStyle(lineWidth: 9, lineCap: .round))
-                w.stroke(ring(r * 0.8), with: .color(wood), lineWidth: 8)
-                w.stroke(ring(r * 0.8), with: .color(ink.opacity(0.25)), lineWidth: 1)
-                w.fill(ring(r * 0.2), with: .color(ink))
-                // The king spoke, marked: straight up is midships.
-                var king = Path()
-                king.move(to: CGPoint(x: 0, y: -r * 0.9)); king.addLine(to: CGPoint(x: 0, y: -r * 1.12))
-                w.stroke(king, with: .color(Theme.attention), style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                w.stroke(ring(26.5), with: .color(ink), lineWidth: 4.5 * s)
+                w.stroke(ring(17), with: .color(ink), lineWidth: 3 * s)
+                w.stroke(spokes, with: .color(ink), style: StrokeStyle(lineWidth: 3.2 * s, lineCap: .round))
+                w.stroke(handles, with: .color(ink), style: StrokeStyle(lineWidth: 6 * s, lineCap: .round))
+                var prompt = Path()
+                prompt.move(to: CGPoint(x: -8.25 * s, y: -6.75 * s))
+                prompt.addLine(to: CGPoint(x: -1.5 * s, y: 0))
+                prompt.addLine(to: CGPoint(x: -8.25 * s, y: 6.75 * s))
+                w.stroke(prompt, with: .color(ink), style: StrokeStyle(lineWidth: 4.2 * s, lineCap: .round, lineJoin: .round))
+                var cursor = Path()
+                cursor.move(to: CGPoint(x: 1.5 * s, y: 6.75 * s)); cursor.addLine(to: CGPoint(x: 9 * s, y: 6.75 * s))
+                w.stroke(cursor, with: .color(Color(red: 0.784, green: 0.333, blue: 0.239)), style: StrokeStyle(lineWidth: 4.2 * s, lineCap: .round))
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
