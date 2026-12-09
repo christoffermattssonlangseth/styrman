@@ -1805,6 +1805,19 @@ impl Connection {
             ClientMsg::ProposeNote { scope, text } => {
                 action_reply(tx, self.daemon.propose_note_as(&scope, &text, actor)).await
             }
+            // The board answers only the asking phone; its workspace is the session's.
+            ClientMsg::GetSailBoard { session } => {
+                self.orchestration_reply(tx, self.daemon.sail_board(&session, actor))
+                    .await
+            }
+            ClientMsg::PostSailRun {
+                session,
+                miles,
+                coins,
+            } => {
+                let board = self.daemon.post_sail_run(&session, actor, miles, coins);
+                self.orchestration_reply(tx, board).await
+            }
             ClientMsg::GetIdeas => {
                 self.orchestration_reply(tx, self.daemon.ideas_message())
                     .await
@@ -2617,6 +2630,11 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::PreviewRevert { session, .. }
         | ClientMsg::GetModels { session }
         | ClientMsg::WatchScreen { session } => (Need::Read, Some(session), ""),
+        // The sailing game: viewers post their own runs too (see sail.rs for who
+        // sees which board).
+        ClientMsg::GetSailBoard { session } | ClientMsg::PostSailRun { session, .. } => {
+            (Need::Read, Some(session), "")
+        }
         ClientMsg::StartSession { cwd, .. } => (Need::Start, None, cwd),
         ClientMsg::OpenShell { .. }
         | ClientMsg::ListShells

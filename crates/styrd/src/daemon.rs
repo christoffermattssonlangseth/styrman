@@ -68,6 +68,8 @@ pub(crate) mod morning;
 pub(crate) mod notes;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;
+#[path = "sail.rs"]
+pub(crate) mod sail;
 pub use crate::policy;
 
 #[derive(Clone)]

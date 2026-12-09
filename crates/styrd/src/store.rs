@@ -429,6 +429,8 @@ impl Store {
         // Shared notes (what rules became), see notes_store.rs: created if missing,
         // and each scope's rule copied into one note once.
         conn.execute_batch(notes_store::SCHEMA)?;
+        // The sailing game's board (sail_store.rs): a new table, created if missing.
+        conn.execute_batch(sail_store::SCHEMA)?;
 
         let mut store = Self { conn };
         store.migrate_rules_to_notes()?;
@@ -1693,6 +1695,9 @@ pub(crate) mod learn_store;
 
 #[path = "notes_store.rs"]
 pub(crate) mod notes_store;
+
+#[path = "sail_store.rs"]
+pub(crate) mod sail_store;
 
 #[cfg(test)]
 mod tests {

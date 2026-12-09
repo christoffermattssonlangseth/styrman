@@ -369,7 +369,7 @@ struct SessionDetailView: View {
                     // The boat over the crew: it sails while anyone aboard works.
                     let underWay = summary.status == .working
                         || (crew.map { ([$0.lead] + $0.helpers).contains(where: \.isWorking) } ?? false)
-                    SailingStrip(working: underWay)
+                    SailingStrip(working: underWay, session: summary.id)
                         .padding(.horizontal, Theme.Spacing.lg)
                         .frame(maxWidth: Theme.readingWidth)
                         .frame(maxWidth: .infinity)
