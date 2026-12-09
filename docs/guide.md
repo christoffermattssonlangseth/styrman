@@ -251,6 +251,33 @@ The file is read strictly: a typo is an error naming its line (`styr jobs check`
 
 **Team mode.** A job's session follows its workspace's approval rules like any other. Everyone who sees the workspace sees its jobs and runs; only owners and the workspace's approvers run, pause, accept, approve or discard them. The push about a run goes only to those who see its repository; on the phone it's its own kind of notification, on with notifications, whatever "when a turn finishes" says.
 
+## Night runs
+
+Overnight experiments, in two kinds kept apart on purpose ([night-runs.md](night-runs.md) has every key and message). A **confirm** night compares given variants (branches) on a locked plan: Styrman runs the evaluation itself in its own checkouts and has a verdict with confidence intervals in the morning. An **explore** night sends agents to try things and leaves a notebook of leads; everything it finds is exploratory, worth confirming, never a win.
+
+`styr night new --explore wide` writes a commented plan to `.styrman/nights/wide.yaml`:
+
+```yaml
+kind: explore
+title: wide
+direction: Make the tool loop faster without losing edit quality.
+agents: { claude: 2, codex: 1 }    # three attempts on the direction
+ideas: [3, 7]                      # and one attempt per idea from `styr ideas`
+eval: python eval/quick.py         # optional; its numbers are reported as exploratory
+budget: { per_agent_minutes: 60, total_minutes: 240, max_agent_usage: 80%, stop_at: "07:30" }
+unattended: { allow: [inside_worktree, "cargo test"], also: workspace_rules, otherwise: deny_and_log }
+```
+
+`styr night check wide` validates it (strictly: a typo or a risky command in the allow list is named), and `styr night start wide [--at 22:00]` locks and starts it. Each attempt is an own-branch session (`night/wide/1-codex`, like `styr new --worktree`) you can open from the app: the agent is told it's an unattended exploratory night, to commit its attempts, to keep a short log in `.styrman/attempt.md` ending in `Outcome: lead` or `Outcome: dead end` and why, and to show figures with `styr show`. Attempts stop at their minutes, at `stop_at`, or when their agent nears its usage limit (an agent already past it is skipped, and the notebook says so). A restarted daemon picks the night up.
+
+**Nobody presses Allow at night.** While it runs, Styrman answers that night's sessions itself, from the plan: writes outside the attempt's own worktree and risky commands (`git push`, `rm -rf`, …) are always refused, then the allow list and (with `also: workspace_rules`) your Always allow rules, and anything else is refused and logged. Your other sessions are untouched.
+
+**In the morning** you get a push ("Night wide: 3 leads, 5 dead ends"), a line in the morning brief, and the notebook (in the app's Night runs, `styr night status <id>`, or as a result package): leads ranked by evidence (log, checks, commits, figures, eval numbers beside the base's), dead ends with their reasons, and what was refused. Per lead:
+
+- **Confirm tonight** (`styr night confirm <id> <lead>`) writes a draft confirm plan with the lead's branch as the variant; fill in its evaluation and check it.
+- **Apply** (`styr night apply <id> <lead>`) applies the branch as an own-branch session is applied: fast-forward onto a clean checked-out base, and failing checks stop the first try. Applying an idea's branch marks the idea done; until then the idea says "tried 9 Dec, branch ready".
+- **Discard** (`styr night discard <id> <lead>`) removes its branch and worktree.
+
 ## Using it
 
 In any Claude Code, agy or Codex session:
