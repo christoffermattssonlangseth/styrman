@@ -132,13 +132,28 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
   plan was locked, its own worktree, a normal shared session called `night <name> · <title>` you
   can open from the app.
 - Every agent starts **restricted, by its own flags** (the user's config files are never edited):
-  - Claude Code: `--permission-mode default` (`manual` on versions that call it that; never
-    acceptEdits or bypass) and `--settings` JSON turning on its sandbox with
-    `failIfUnavailable: true`, `allowUnsandboxedCommands: false`, `autoAllowBashIfSandboxed: false`
-    and no network domains: its commands can write only in the worktree and temp, with no network,
-    and it still asks before every action. Needs 2.1 or later.
+  - Claude Code (2.1 or later): `--restricted`, so none of your user, project or local settings
+    files are read (your allow rules, plugins and MCP servers don't apply), `--strict-mcp-config`
+    with no MCP servers, `--tools` naming the usual built-in tools, Styrman's own plugin (its
+    hooks) via `--plugin-dir`, `--permission-mode default` (`manual` where the installed version
+    calls it that, read from the `--permission-mode` choices in its `--help`; never acceptEdits,
+    auto, dontAsk or bypass), and `--settings` turning on its sandbox with `failIfUnavailable`,
+    no unsandboxed commands, no auto-allowed Bash, no network domains, no unix sockets, no local
+    binding, no Apple Events, writes allowed in the worktree plus exactly the git files a commit
+    on its branch needs (its worktree's git folder, its branch's ref and reflog), and its `.git`
+    link and the git folder's links denied. These setting names were checked against the
+    installed 2.1.341. In `--restricted` mode its file tools are also confined to the working
+    directory.
   - Codex: `--sandbox workspace-write --ask-for-approval on-request -c
-    sandbox_workspace_write.network_access=false`.
+    sandbox_workspace_write.network_access=false -c sandbox_workspace_write.writable_roots=[]`
+    (with the network off, Codex's own sandbox opens no unix sockets). A `git commit` that
+    needs to write outside the worktree comes to styrd as a request to run outside the sandbox,
+    and is allowed only as a built-in (below).
+  - Both run with `GIT_OBJECT_DIRECTORY` set to a store of the attempt's own (in its worktree's
+    git folder) and the repository's objects as a read-only alternate: an attempt's commits never
+    write the shared object store. styrd moves the new objects over (adding, never replacing)
+    when the attempt ends, after checking the worktree's `.git` link and its git folder's links
+    are still git's own (an attempt that changed them is kept as it is and not touched).
   - agy (and any other agent): it can't be limited to its worktree by its own flags, so it isn't
     started for a night; `styr night check` says so. The same goes for a Claude or Codex whose
     `--help` doesn't show these flags.
@@ -156,7 +171,8 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
 - Ending is in two steps. First, at once and for every attempt that has to end (stop, `stop_at`,
   a budget, the agent near its limit, a request that couldn't be answered): its session no longer
   gets automatic answers, its turn is interrupted and its session ended. Then, for all of them
-  side by side, the slow part below. However the night's runner ends (done, an error, a panic,
+  side by side and in the background, the slow part below, while the night keeps watching its
+  other attempts (their minutes, `stop_at`, their requests). However the night's runner ends (done, an error, a panic,
   `styr night stop` on a night that already ended), none of its sessions keeps automatic answers
   and agents still running are stopped.
 - Finishing an attempt: styrd reads the log (as a plain file only, never through a symlink,
@@ -165,17 +181,29 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
   configured in your folder, not as the attempt may have changed them) on the branch if it has
   commits, and runs `eval` (its numbers are kept: a JSON object (the whole output or its last such
   line), else `name: value` or `name=value` lines, with the base's numbers from the same command
-  run once on the locked base). An attempt without commits is a dead end and its branch is
-  discarded. An agent that left its branch: its worktree and branch are kept as they are ("left
+  run once on the locked base). The checks' verdict and the commit they ran on are kept with the
+  branch, so Apply doesn't run them again unless the branch moved; when it does, it's the same
+  jailed checks with your folder's configuration, never the attempt's own `checks.toml`. An
+  attempt without commits is a dead end and its branch is discarded. An agent that left its branch: its worktree and branch are kept as they are ("left
   its branch"), no checks, never discarded automatically.
-- **Checks and `eval` run agent-written code**, so styrd confines them: on macOS under
-  `sandbox-exec` with a profile that allows writes only in the worktree and a fresh temp folder per
-  run, and no network; on Linux under `bwrap` if it's installed (the system read-only, the
-  worktree and temp writable, no network), else unconfined (the plan check's notes say which). Each
-  runs in its own process group with a time limit; on timeout the whole group is killed.
-- If the attempt changed a file the `eval` command names (its script, data folder, …), the eval
-  runs in a scratch checkout of the attempt with the base's copies of those files, and the
-  notebook says "it changed the evaluation (eval/run.py); measured with the base's copy".
+- **Checks and `eval` run agent-written code**, so styrd confines them. On macOS: `sandbox-exec`
+  with a profile passed inline (never a file the code could rewrite between runs) that allows
+  writes only in the worktree (not its `.git` link) and a fresh temp folder per run (plus
+  Foundation's own `TemporaryDirectory.*` folders and cargo's lock files), no network, no unix
+  sockets outside those two folders (so never styrd's own socket, which is also denied by
+  name), no `open`, `launchctl`, `osascript` or the pasteboard, and no LaunchServices or Apple
+  Events. Builds go to the run's temp folder (`CARGO_TARGET_DIR`), offline. Shared caches
+  (Xcode's DerivedData, SwiftPM's caches, a `CARGO_TARGET_DIR` of your own, the registry) aren't
+  writable: a check that needs them, a download or a local port fails, and the notebook says
+  "couldn't run confined (the sandbox refused: …)" rather than calling it a failure. On Linux:
+  `bwrap` if it's installed (the system read-only, the worktree and temp writable, the `.git`
+  link read-only, styrd's socket folder hidden, no network), else unconfined (the plan check's
+  notes say which). Each runs in its own process group with a time limit; on timeout the whole
+  group is killed.
+- If the attempt changed anything in the `eval` script's folder (or a top-level file the command
+  names), the eval runs in a scratch checkout of the attempt with the base's copy of that whole
+  folder (files the attempt added there removed), and the notebook says "it changed the
+  evaluation (eval); measured with the base's copy".
 - Leads: attempts whose log says lead (or, with no verdict in the log, that left commits),
   ranked by evidence: checks passed, commits, figures, eval numbers, a log. Dead ends
   with the log's reason (or "no commits", "skipped: …").
@@ -212,16 +240,22 @@ untouched. In order:
    back to the session's last tool at night), a Codex patch with a header it doesn't parse:
    refused.
 3. Writes (edit, delete, move, a patch's `Move to:`) outside the attempt's own worktree: always
-   refused. "Inside" is checked component by component: a symlink on the way that points
-   outside the worktree, dangling or not, makes it outside.
+   refused. "Inside" is where the path really leads: every symlink on the way is followed
+   component by component (its `..` from where the link really is), dangling ones too. A write
+   through any symlink, even one pointing inside, or with `..` in its path, is refused. A
+   command Codex runs in a folder (`cwd`, `workdir`) outside the worktree is refused.
 4. Risky commands (`git push`, `rm -rf`, `sudo`, …): refused, "never at night".
 5. Commands that could reach outside the worktree, **whatever would allow them** (the plan or
    an Always allow rule): any word containing `push`; git's `-c`, `-C`, `--git-dir`,
    `--work-tree`, `--exec-path`; `git update-ref`, `switch`, `checkout`, `reset`, `rebase`,
    `stash`, `worktree`, `remote`, `config`, `fetch`, `pull`, `tag`, `merge` (and similar);
    `branch -f/-D/-m`; `commit --amend/-C/-c/-F`; interpreters with inline code (`python -c`,
-   `node -e`, `sh -c`) or a script outside the worktree; and any argument that is a path outside
-   the worktree (absolute elsewhere, `~`, `..` out of it, also as `--flag=value`). So
+   `node -e`) or a script outside the worktree; a shell given `-c` anywhere in the command
+   (`xargs sh -c`, `nice bash -lc`); risky programs, subcommands and flags anywhere after the
+   program, judged on the words as the shell passes them, so quotes don't hide them
+   (`find . '-exec' …`, `find . "-delete"`, `sed '-i'`); and any argument that is a path outside
+   the worktree (absolute elsewhere, `~`, `..` out of it, or a relative path that exists and
+   leads out through a symlink; also as `--flag=value`). So
    `cargo test --target-dir /anywhere` or `cp x /tmp/y` is refused even if `cargo test` or `cp` is
    allowed.
 6. Built in, always allowed: `git add`, `git commit -m '<message>'`, `git status`, `git diff`,
@@ -237,12 +271,20 @@ Every answer is recorded with the attempt and why; the notebook lists what was r
 ("refused: git push (never at night)") and counts what was allowed. An answer that doesn't reach
 the agent is logged as such and ends the attempt (it can't go on without someone there).
 
-What this does and doesn't promise: the agents' own sandboxes (Claude Code's, Codex's) confine
-the commands they run themselves to the worktree and temp with no network; styrd refuses any
-request that reaches outside; checks and `eval` are confined by `sandbox-exec`/`bwrap`. Not
-covered: allow rules in your own Claude or Codex settings (an agent may act on those without
-asking styrd, though still inside its sandbox), and Linux machines without `bwrap`, where checks
-and `eval` run unconfined (the plan check says so).
+What this does and doesn't promise:
+
+- An agent's own commands (Claude Code's Bash, Codex's shell) run in its own sandbox: writes only
+  in the worktree, temp and (Claude) the attempt's git files, no network.
+- Claude Code's edits, writes and other tools aren't in that sandbox; they go through its
+  permission check, with only `--settings` and Styrman's hooks configured (`--restricted`), so
+  every one comes to styrd, which refuses anything outside the worktree.
+- Codex reads your `~/.codex` config, but the flags above override its sandbox, approval and
+  writable-folder settings. Not covered: rules in `~/.codex/rules` that allow commands without
+  asking (they still run in Codex's sandbox) and MCP servers in your Codex config.
+- Checks and `eval` run under `sandbox-exec`/`bwrap`; on Linux without `bwrap` they run
+  unconfined (the plan check says so).
+- Not confined: reading. An attempt can read files outside its worktree (your home folder
+  included), though it can't send them anywhere without network.
 
 ## Morning notebook
 
