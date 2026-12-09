@@ -1,11 +1,13 @@
-//! SQLite persistence for approvals that learn (schema v18): how often the user
-//! allowed or denied each kind of request per repo, and their always-allow rules.
+//! SQLite persistence for approvals that learn: how often the user allowed or
+//! denied each kind of request per repo, and their always-allow rules. The tables
+//! are created if missing on every open (`SCHEMA_LEARN` is idempotent), with no
+//! schema version of their own.
 
 use super::Store;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
-pub(crate) const SCHEMA_V18: &str = r#"
+pub(crate) const SCHEMA_LEARN: &str = r#"
 CREATE TABLE IF NOT EXISTS approval_history (
     repo                TEXT NOT NULL,
     kind                TEXT NOT NULL,
@@ -168,24 +170,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migration_adds_the_tables_to_an_older_store() {
-        let store = Store::open_in_memory().unwrap();
-        store
-            .conn
-            .execute_batch(
-                "DROP TABLE approval_history; DROP TABLE allow_rules; PRAGMA user_version = 17;",
-            )
-            .unwrap();
-        let mut store = Store::init(store.conn).unwrap();
-        let version: i64 = store
-            .conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, 18);
-        store
-            .record_decision("/r", "execute", "cargo test", true, 1)
-            .unwrap();
-        assert!(store.allow_rules().unwrap().is_empty());
+    fn the_tables_appear_in_any_store_without_a_schema_version_of_their_own() {
+        // An older store (v17), and one where another change already took the next
+        // version: either way the tables are made, and the version isn't touched.
+        for version in [17, super::super::SCHEMA_VERSION] {
+            let store = Store::open_in_memory().unwrap();
+            store
+                .conn
+                .execute_batch(&format!(
+                    "DROP TABLE approval_history; DROP TABLE allow_rules; PRAGMA user_version = {version};"
+                ))
+                .unwrap();
+            let mut store = Store::init(store.conn).unwrap();
+            let after: i64 = store
+                .conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(after, version.max(17));
+            store
+                .record_decision("/r", "execute", "cargo test", true, 1)
+                .unwrap();
+            store
+                .add_allow_rule("/r", "execute", "cargo test", 1)
+                .unwrap();
+            // Opening again keeps what's there.
+            let store = Store::init(store.conn).unwrap();
+            assert_eq!(store.allow_rules().unwrap().len(), 1);
+            assert_eq!(
+                store
+                    .decision_counts("/r", "execute", "cargo test")
+                    .unwrap()
+                    .unwrap()
+                    .allows,
+                1
+            );
+        }
     }
 
     #[test]

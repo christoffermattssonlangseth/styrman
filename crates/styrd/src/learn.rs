@@ -64,10 +64,32 @@ const RISKY_COMMANDS: &[&str] = &[
     "fish",
     "nohup",
     "osascript",
+    // Interpreters that run any code they're given, and macOS `open` (runs apps).
+    "perl",
+    "ruby",
+    "php",
+    "lua",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    "tclsh",
+    "pwsh",
+    "powershell",
+    "open",
 ];
-/// Subcommands never offered or answered by a rule, wherever they appear after the command.
+/// Subcommands and flags never offered or answered by a rule, wherever they
+/// appear after the command.
 const RISKY_SUBCOMMANDS: &[(&str, &[&str])] = &[
     ("git", &["push", "reset", "clean", "checkout", "restore"]),
+    // find deletes, runs commands, or writes files with these.
+    (
+        "find",
+        &[
+            "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ],
+    ),
     ("npm", &["publish"]),
     ("pnpm", &["publish"]),
     ("yarn", &["publish"]),
@@ -178,9 +200,30 @@ pub(crate) fn risky_command(command: &str) -> bool {
         return true;
     }
     let rest: Vec<&str> = words.collect();
+    if first == "sed" && rest.iter().any(|w| sed_in_place(w)) {
+        return true;
+    }
     RISKY_SUBCOMMANDS
         .iter()
         .any(|(cmd, subs)| first == *cmd && rest.iter().any(|w| subs.contains(w)))
+}
+
+/// `sed` editing files in place: `-i`, `-i.bak`, `-i''`, `--in-place[=…]`, or
+/// `-i` among combined short flags (`-Ei`, `-ni`).
+fn sed_in_place(word: &str) -> bool {
+    let word = word.trim_matches(['\'', '"']);
+    if word == "--in-place" || word.starts_with("--in-place=") {
+        return true;
+    }
+    word.strip_prefix('-')
+        .filter(|flags| !flags.starts_with('-'))
+        .is_some_and(|flags| {
+            flags.starts_with('i')
+                || flags
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .any(|c| c == 'i')
+        })
 }
 
 /// Whether a learned (repo, kind, key) may ever be offered or made a rule.
@@ -193,23 +236,62 @@ pub(crate) fn may_learn(kind: &str, key: &str) -> bool {
                 && (key.contains(' ') || !NEEDS_SUBCOMMAND.contains(&base_name(key)))
         }
         "edit" => key == EDIT_IN_REPO,
-        _ => {
+        // By tool name, and only for paths inside the repo (see `decision_key`).
+        "read" | "search" => {
             !key.is_empty()
                 && !NEVER_LEARNED_TOOLS.contains(&key)
                 && !key.contains(char::is_whitespace)
         }
+        // Fetch, MCP, think and other tools reach outside the repo, or say
+        // nothing of where: never learned.
+        _ => false,
     }
 }
 
-/// The files an edit touches.
-fn edit_paths(tool: &ToolInfo) -> Vec<PathBuf> {
+/// The files and folders a request names: its locations and path arguments.
+/// None when one of them can't be judged (`~`, `$HOME`: the shell's, not ours).
+fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
     let mut paths = tool.locations.clone();
-    for key in ["file_path", "path", "notebook_path"] {
+    for key in [
+        "file_path",
+        "path",
+        "notebook_path",
+        "dir_path",
+        "directory",
+    ] {
         if let Some(path) = tool.input.get(key).and_then(|v| v.as_str()) {
             paths.push(PathBuf::from(path));
         }
     }
-    paths
+    if let Some(list) = tool.input.get("paths").and_then(|v| v.as_array()) {
+        for path in list {
+            paths.push(PathBuf::from(path.as_str()?));
+        }
+    }
+    // A glob pattern that names a folder (`/etc/**/*.conf`, `../x/*`): its
+    // literal part. A plain pattern (`**/*.rs`, a grep regex) stays in the folder.
+    if let Some(pattern) = tool.input.get("pattern").and_then(|v| v.as_str())
+        && (pattern.starts_with(['/', '~', '$']) || pattern.contains(".."))
+    {
+        let literal: PathBuf = Path::new(pattern)
+            .components()
+            .take_while(|c| {
+                !c.as_os_str()
+                    .to_string_lossy()
+                    .contains(['*', '?', '[', '{'])
+            })
+            .collect();
+        paths.push(if literal.as_os_str().is_empty() {
+            PathBuf::from(pattern)
+        } else {
+            literal
+        });
+    }
+    let unjudgeable = |p: &PathBuf| {
+        let s = p.to_string_lossy();
+        s.starts_with('~') || s.contains('$')
+    };
+    (!paths.iter().any(unjudgeable)).then_some(paths)
 }
 
 /// `path` (relative to `repo`) is inside `repo`, following symlinks as far as
@@ -249,15 +331,33 @@ pub(crate) fn decision_key(tool: &ToolInfo, repo: &Path) -> Option<(String, Stri
     let kind = policy::tool_kind_str(tool.kind).to_owned();
     let key = match tool.kind {
         ToolKind::Delete | ToolKind::Move => return None,
-        ToolKind::Execute => command_key(policy::extract_command(tool)?)?,
+        // A risky use (`find . -delete`) doesn't count toward offering `find`.
+        ToolKind::Execute => {
+            let command = policy::extract_command(tool)?;
+            if risky_command(command) {
+                return None;
+            }
+            command_key(command)?
+        }
         ToolKind::Edit => {
-            let paths = edit_paths(tool);
+            let paths = tool_paths(tool)?;
             if paths.is_empty() || !paths.iter().all(|p| inside(repo, p)) {
                 return None;
             }
             EDIT_IN_REPO.to_owned()
         }
-        _ => tool.name.clone(),
+        // Reads need a path; a search without one searches where the agent
+        // works, which counts as the repo.
+        ToolKind::Read | ToolKind::Search => {
+            let paths = tool_paths(tool)?;
+            if (paths.is_empty() && tool.kind == ToolKind::Read)
+                || !paths.iter().all(|p| inside(repo, p))
+            {
+                return None;
+            }
+            tool.name.clone()
+        }
+        ToolKind::Fetch | ToolKind::Mcp | ToolKind::Think | ToolKind::Other => return None,
     };
     Some((kind, key))
 }
@@ -274,11 +374,11 @@ pub(crate) fn rule_matches(rule_kind: &str, rule_key: &str, tool: &ToolInfo, rep
             policy::extract_command(tool).is_some_and(|c| !risky_command(c))
                 && policy::permission_allowed(&[rule_key.to_owned()], tool)
         }
-        ToolKind::Edit => {
-            rule_key == EDIT_IN_REPO && decision_key(tool, repo).is_some_and(|(_, k)| k == rule_key)
+        // The same paths-inside-the-repo condition as when it was learned.
+        ToolKind::Edit | ToolKind::Read | ToolKind::Search => {
+            decision_key(tool, repo).is_some_and(|(_, k)| k == rule_key)
         }
-        ToolKind::Delete | ToolKind::Move => false,
-        _ => tool.name == rule_key && !NEVER_LEARNED_TOOLS.contains(&tool.name.as_str()),
+        _ => false,
     }
 }
 
@@ -639,15 +739,16 @@ mod tests {
         assert!(!may_learn("move", "Move"));
         assert!(!may_learn("edit", "Edit"));
         assert!(!may_learn("other", "ExitPlanMode"));
-        for key in ["cargo test", "git status", "ls", "WebFetch"] {
-            let kind = if key == "WebFetch" {
-                "fetch"
-            } else {
-                "execute"
-            };
-            assert!(may_learn(kind, key), "{key}");
+        for key in ["cargo test", "git status", "ls", "find", "sed"] {
+            assert!(may_learn("execute", key), "{key}");
         }
         assert!(may_learn("edit", EDIT_IN_REPO));
+        assert!(may_learn("read", "Read"));
+        assert!(may_learn("search", "Grep"));
+        // Tools that reach outside the repo, or say nothing of where: never.
+        for kind in ["fetch", "mcp", "think", "other"] {
+            assert!(!may_learn(kind, "WebFetch"), "{kind}");
+        }
     }
 
     #[test]
@@ -666,10 +767,17 @@ mod tests {
         assert_eq!(decision_key(&edit(Path::new("/etc/hosts")), &repo), None);
         assert_eq!(decision_key(&edit(&repo.join("../escape")), &repo), None);
         assert_eq!(decision_key(&tool("Delete", ToolKind::Delete), &repo), None);
-        assert_eq!(
-            decision_key(&tool("WebFetch", ToolKind::Fetch), &repo),
-            Some(("fetch".into(), "WebFetch".into()))
-        );
+        for kind in [
+            ToolKind::Fetch,
+            ToolKind::Mcp,
+            ToolKind::Think,
+            ToolKind::Other,
+        ] {
+            assert_eq!(decision_key(&tool("WebFetch", kind), &repo), None);
+        }
+        // `~` and `$HOME` can't be judged from here: refused, not taken as repo/~.
+        assert_eq!(decision_key(&edit(Path::new("~/.zshrc")), &repo), None);
+        assert_eq!(decision_key(&edit(Path::new("$HOME/.zshrc")), &repo), None);
         assert_eq!(
             decision_key(&tool("AskUserQuestion", ToolKind::Other), &repo),
             None
@@ -685,6 +793,148 @@ mod tests {
         assert!(!inside(&repo, &repo.join("link/file")));
         assert!(inside(&repo, &repo.join("a/b/c")));
         assert!(inside(&repo, Path::new("relative.txt")));
+    }
+
+    #[test]
+    fn find_and_sed_flags_that_delete_run_or_write_are_risky() {
+        let repo = tempfile::tempdir().unwrap();
+        let repo = repo.path().canonicalize().unwrap();
+        for cmd in [
+            "find . -delete",
+            "find / -exec rm {} +",
+            "find . -name x -execdir rm {} +",
+            "find . -ok rm {} +",
+            "find . -okdir rm {} +",
+            "find . -fprint out",
+            "find . -fprintf out %p",
+            "find . -fls out",
+            "sed -i s/a/b/ f",
+            "sed -i.bak s/a/b/ f",
+            "sed -i'' s/a/b/ f",
+            "sed -Ei s/a/b/ f",
+            "sed -n -i s/a/b/ f",
+            "sed --in-place s/a/b/ f",
+            "sed --in-place=.bak s/a/b/ f",
+        ] {
+            assert!(risky_command(cmd), "{cmd}");
+            assert_eq!(decision_key(&bash(cmd), &repo), None, "not counted: {cmd}");
+            let key = command_key(cmd).unwrap();
+            assert!(!rule_matches("execute", &key, &bash(cmd), &repo), "{cmd}");
+        }
+        // Plain uses still match a learned `find` / `sed`.
+        assert!(rule_matches(
+            "execute",
+            "find",
+            &bash("find . -name '*.rs'"),
+            &repo
+        ));
+        assert!(rule_matches(
+            "execute",
+            "sed",
+            &bash("sed -n 1,20p src/main.rs"),
+            &repo
+        ));
+        assert!(rule_matches(
+            "execute",
+            "sed",
+            &bash("sed -E s/a/b/ f"),
+            &repo
+        ));
+    }
+
+    #[test]
+    fn interpreters_and_open_are_never_learned_or_matched() {
+        let repo = tempfile::tempdir().unwrap();
+        let repo = repo.path().canonicalize().unwrap();
+        for word in [
+            "perl",
+            "ruby",
+            "php",
+            "lua",
+            "awk",
+            "gawk",
+            "tclsh",
+            "pwsh",
+            "powershell",
+            "open",
+        ] {
+            let cmd = format!("{word} script");
+            assert!(risky_command(&cmd), "{word}");
+            assert!(!may_learn("execute", word), "{word}");
+            assert!(!may_learn("execute", &cmd), "{word}");
+            assert!(!rule_matches("execute", word, &bash(&cmd), &repo), "{word}");
+        }
+        assert!(risky_command("/usr/bin/awk '{print}' f"));
+    }
+
+    fn with_input(name: &str, kind: ToolKind, input: serde_json::Value) -> ToolInfo {
+        ToolInfo {
+            input,
+            ..tool(name, kind)
+        }
+    }
+
+    #[test]
+    fn reads_and_searches_are_learned_only_inside_the_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let repo = repo.path().canonicalize().unwrap();
+        let read = |path: &str| with_input("Read", ToolKind::Read, json!({ "file_path": path }));
+        let inside_read = read(&repo.join("src/main.rs").to_string_lossy());
+        assert_eq!(
+            decision_key(&inside_read, &repo),
+            Some(("read".into(), "Read".into()))
+        );
+        assert!(rule_matches("read", "Read", &inside_read, &repo));
+        for path in [
+            "~/.ssh/id_ed25519",
+            "/etc/hosts",
+            "../other/secret",
+            &outside.path().join("x").to_string_lossy(),
+        ] {
+            assert_eq!(decision_key(&read(path), &repo), None, "{path}");
+            assert!(!rule_matches("read", "Read", &read(path), &repo), "{path}");
+        }
+        // A read that names no path isn't learned.
+        let bare = with_input("Read", ToolKind::Read, json!({}));
+        assert_eq!(decision_key(&bare, &repo), None);
+        assert!(!rule_matches("read", "Read", &bare, &repo));
+
+        // Searches: no path is where the agent works (the repo); else the path.
+        let grep = |input| with_input("Grep", ToolKind::Search, input);
+        let here = grep(json!({ "pattern": "fn main" }));
+        assert_eq!(
+            decision_key(&here, &repo),
+            Some(("search".into(), "Grep".into()))
+        );
+        assert!(rule_matches("search", "Grep", &here, &repo));
+        assert!(rule_matches(
+            "search",
+            "Grep",
+            &grep(json!({ "pattern": "x", "path": repo.join("src") })),
+            &repo
+        ));
+        assert!(!rule_matches(
+            "search",
+            "Grep",
+            &grep(json!({ "pattern": "x", "path": "/Users" })),
+            &repo
+        ));
+        // A glob whose literal part leaves the repo.
+        let glob =
+            |pattern: &str| with_input("Glob", ToolKind::Search, json!({ "pattern": pattern }));
+        assert!(rule_matches("search", "Glob", &glob("**/*.rs"), &repo));
+        for pattern in ["/etc/**/*.conf", "~/.ssh/*", "../*/secrets", "$HOME/*"] {
+            assert!(
+                !rule_matches("search", "Glob", &glob(pattern), &repo),
+                "{pattern}"
+            );
+        }
+        // Locations count too, and the tool must be the rule's.
+        let mut located = here.clone();
+        located.locations = vec![PathBuf::from("/etc")];
+        assert!(!rule_matches("search", "Grep", &located, &repo));
+        assert!(!rule_matches("search", "Glob", &here, &repo));
     }
 
     #[test]
@@ -725,17 +975,11 @@ mod tests {
             &repo
         ));
         assert!(!rule_matches("execute", "git", &bash("git push"), &repo));
-        // Kinds and tools must agree.
-        assert!(rule_matches(
-            "fetch",
-            "WebFetch",
-            &tool("WebFetch", ToolKind::Fetch),
-            &repo
-        ));
+        // Kinds and tools must agree; fetches are never covered.
         assert!(!rule_matches(
             "fetch",
             "WebFetch",
-            &tool("WebSearch", ToolKind::Fetch),
+            &tool("WebFetch", ToolKind::Fetch),
             &repo
         ));
         assert!(!rule_matches(

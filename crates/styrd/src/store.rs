@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 17;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -419,13 +419,10 @@ impl Store {
             tx.commit()?;
         }
 
-        // v18: approvals that learn (decision counts per repo, always-allow rules).
-        if version < 18 {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(learn_store::SCHEMA_V18)?;
-            tx.pragma_update(None, "user_version", 18)?;
-            tx.commit()?;
-        }
+        // Approvals that learn (decision counts per repo, always-allow rules): new
+        // tables only, created if missing on every open rather than behind a
+        // schema version, so this never competes with another change for a number.
+        conn.execute_batch(learn_store::SCHEMA_LEARN)?;
 
         Ok(Self { conn })
     }
