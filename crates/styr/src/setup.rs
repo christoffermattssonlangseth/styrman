@@ -1312,7 +1312,7 @@ fn menu_result(
                 label,
                 "it didn't ask for approval in time, so its menu wasn't checked",
             );
-            vec![]
+            vec!["its approval menu couldn't be checked (it didn't ask in time)".to_owned()]
         }
         Err(e) => {
             line(
@@ -1320,7 +1320,9 @@ fn menu_result(
                 label,
                 format!("the menu check didn't run: {e:#}"),
             );
-            vec![]
+            // Not a pass: a check that couldn't run says nothing about the menu
+            // (Codex 0.173 refused the probe's old approval flag, and this said "works").
+            vec!["its approval menu couldn't be checked (the check didn't start)".to_owned()]
         }
     }
 }
@@ -1494,7 +1496,7 @@ fn live_codex(version: &str) -> Result<Vec<String>> {
     std::fs::write(
         home.path().join("config.toml"),
         format!(
-            "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\n\n[projects.{:?}]\ntrust_level = \"trusted\"\n\n[tui]\nscreen_reader_detection_done = true\n",
+            "approval_policy = \"on-request\"\nsandbox_mode = \"read-only\"\n\n[projects.{:?}]\ntrust_level = \"trusted\"\n\n[tui]\nscreen_reader_detection_done = true\n",
             dir.to_string_lossy()
         ),
     )?;
@@ -1502,7 +1504,7 @@ fn live_codex(version: &str) -> Result<Vec<String>> {
         bin: &codex,
         args: vec![
             "-a".into(),
-            "untrusted".into(),
+            "on-request".into(),
             "-s".into(),
             "read-only".into(),
             PROBE_PROMPT.into(),
