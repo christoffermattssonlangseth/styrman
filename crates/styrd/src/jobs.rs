@@ -1215,7 +1215,7 @@ impl Daemon {
                                 def,
                                 RunTrigger::Schedule,
                                 &format!(
-                                    "missed: the Mac was asleep at {:02}:{:02}",
+                                    "missed while the Mac was asleep ({:02}:{:02})",
                                     minute / 60,
                                     minute % 60
                                 ),

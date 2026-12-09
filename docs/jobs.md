@@ -67,8 +67,9 @@ Readable, in the machine's local time zone:
 | `hourly` | every hour on the hour |
 | `every 6h` | every 6 hours from local midnight (00:00, 06:00, 12:00, 18:00); N divides 24 |
 
-Daylight saving: a time that doesn't exist that day (02:30 when clocks spring forward) fires at
-the first moment after the gap; a time that happens twice (fall back) fires once.
+Daylight saving: a time that doesn't exist that day (02:30 when clocks spring forward) fires as
+far past the jump as it was meant to be (03:30), once; a time that happens twice (fall back)
+fires once, the first time. `every 6h` and `hourly` keep to the local clock's hours.
 
 ### Watch folders
 
@@ -77,7 +78,10 @@ When files are new or changed since the last run, it waits until nothing has cha
 60 s (*settled*), and no sooner than `min_gap` after the previous run of the job, then starts a
 run and tells the agent which files are new or changed (paths relative to the repo, at most
 200 listed). The first look at a folder only takes stock: files already there don't fire.
-Deleted files don't fire. The files are read from your checkout (a new data file usually isn't
+Deleted files don't fire. Files that land while the job is paused or disabled are taken as
+seen. When a run can't start (the previous one is waiting for review, the agent is near its
+limit), the files wait and one `skipped` run records why; the job runs once it can. The files
+are read from your checkout (a new data file usually isn't
 committed, so it isn't in the run's worktree): the prompt gives their full paths.
 
 ## A run
@@ -128,8 +132,8 @@ Restarts and sleep:
   is finished as `failed` ("the session was lost while Styrman restarted"), reviewable if it
   left commits.
 - A scheduled time missed while the Mac slept or styrd was off runs once on wake when it's
-  less than 6 hours late (trigger `wake`), else it's recorded as `skipped` ("missed: the Mac
-  was asleep at 03:00"). Several missed times make one run.
+  less than 6 hours late (trigger `wake`), else it's recorded as `skipped` ("skipped: missed while the Mac was
+  asleep (03:00)"). Several missed times make one run.
 - A new job (or one added to a file styrd hadn't seen) waits for its next time; it doesn't
   catch up on the past.
 
@@ -237,8 +241,8 @@ team-mode permissions as described above; a refusal is the usual `error`.
   `"skipped: claude near its limit (5h 93%)"`, `"skipped: the previous run is waiting for
   review"`, `"checks failed: 3 failing"`); else `null`.
 - `session`: the agent's session (open it like any other); `null` for skipped runs.
-- `branch`, `base`, `base_commit`: `null` when it never started. `branch` stays set after
-  review (as history).
+- `branch`, `base`, `base_commit`: `null` when it never started; `branch` is also `null` once a
+  run that ended without commits was cleaned up. After review `branch` stays set (as history).
 - `commits`, `files_changed`, `insertions`, `deletions`: the branch against `base_commit`, at
   the end of the run.
 - `summary`: the agent's last answer (up to 2,000 characters), `null` until it ends.
@@ -248,8 +252,9 @@ team-mode permissions as described above; a refusal is the usual `error`.
 
 ### Messages
 
-**`get_jobs`** → `jobs`. `repo` optional: a folder inside a repo (only that repo), or absent
-(every repo with jobs the phone may see).
+**`get_jobs`** → `jobs`. `repo` optional: a folder inside a repo (only that repo; styrd also
+starts looking at that repo's jobs from then on), or absent (every repo with jobs the phone may
+see).
 
 ```json
 {"type": "get_jobs", "repo": "/Users/me/work/harbor"}
@@ -327,7 +332,7 @@ ones), newest first, as `JobRun`s. The headline adds *"3 jobs ran: 2 changes to 
 failed"*. Older apps ignore the field.
 
 Push, once per run that ends `ready` or `failed`: title `Job ready: deps` / `Job failed: deps`,
-body the summary's first line (or the reason), category `JOB`, the session as usual, and
+body `<repo> · ` and the summary's first line (for a failure, the reason), category `JOB`, the session as usual, and
 `request` = `job-<run id>`, so a tap can open the run.
 
 ## Permissions (team mode)

@@ -218,6 +218,50 @@ mod tests {
     }
 
     #[test]
+    fn jobs_add_a_line_to_the_headline() {
+        use crate::jobs::{JobOutcome, JobReview, JobRun, RunTrigger};
+        let run = |outcome, review| JobRun {
+            id: "r".into(),
+            repo: "/r".into(),
+            repo_name: "r".into(),
+            job: "deps".into(),
+            agent: AgentKind::Claude,
+            trigger: RunTrigger::Schedule,
+            outcome,
+            review,
+            needs_review: false,
+            reason: None,
+            started_ms: 0,
+            finished_ms: Some(1),
+            session: None,
+            branch: Some("b".into()),
+            base: None,
+            base_commit: None,
+            commits: 1,
+            files_changed: 1,
+            insertions: 1,
+            deletions: 0,
+            summary: None,
+            checks: None,
+            new_files: vec![],
+        };
+        let mut b = MorningBrief::default();
+        assert_eq!(b.jobs_line(), None);
+        b.jobs = vec![
+            run(JobOutcome::Ready, None),
+            run(JobOutcome::Ready, None),
+            run(JobOutcome::Failed, None),
+            run(JobOutcome::Ready, Some(JobReview::Merged)),
+        ];
+        assert_eq!(b.headline(), "4 jobs ran: 2 changes to review, 1 failed");
+        assert!(!b.is_empty());
+        b.jobs = vec![run(JobOutcome::NoChange, None)];
+        assert_eq!(b.headline(), "1 job ran");
+        let s = serde_json::to_string(&MorningBrief::default()).unwrap();
+        assert!(!s.contains("jobs"), "{s}");
+    }
+
+    #[test]
     fn round_trips_as_json() {
         let mut b = MorningBrief {
             since_ms: 1,

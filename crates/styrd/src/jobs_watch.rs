@@ -21,11 +21,11 @@ pub type Snapshot = BTreeMap<String, (u64, i64)>;
 /// folder has no files.
 pub fn snapshot(repo: &Path, folder: &str) -> Snapshot {
     let mut out = Snapshot::new();
-    walk(repo, &repo.join(folder), folder, 0, &mut out);
+    walk(&repo.join(folder), folder, 0, &mut out);
     out
 }
 
-fn walk(repo: &Path, dir: &Path, rel: &str, depth: usize, out: &mut Snapshot) {
+fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Snapshot) {
     if depth > MAX_DEPTH || out.len() >= MAX_FILES {
         return;
     }
@@ -45,7 +45,7 @@ fn walk(repo: &Path, dir: &Path, rel: &str, depth: usize, out: &mut Snapshot) {
             continue;
         };
         if meta.is_dir() {
-            walk(repo, &e.path(), &path, depth + 1, out);
+            walk(&e.path(), &path, depth + 1, out);
         } else if meta.is_file() {
             let mtime = meta
                 .modified()
