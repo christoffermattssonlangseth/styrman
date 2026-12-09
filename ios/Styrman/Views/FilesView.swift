@@ -106,6 +106,8 @@ struct FilesSheet: View {
     @Environment(\.dismiss) private var dismiss
     let sessionId: String
     let cwd: String?
+    /// "Ask about this" in the folder browser: a mention for the message box.
+    var onAsk: ((String) -> Void)?
 
     @State private var preview: URL?
     @State private var opening: String?
@@ -122,15 +124,35 @@ struct FilesSheet: View {
         let hiddenFiles = all.filter { hidden.contains($0.id) }
         NavigationStack {
             List {
+                if let cwd {
+                    Section {
+                        NavigationLink {
+                            FileBrowserView(start: cwd, sessionFolder: cwd, onAsk: onAsk)
+                        } label: {
+                            Label {
+                                Text("Browse \((cwd as NSString).lastPathComponent)")
+                                Text((cwd as NSString).abbreviatingWithTildeInPath)
+                            } icon: { Image(systemName: "folder") }
+                        }
+                    }
+                }
                 if let failed {
                     Text(failed).font(.footnote).foregroundStyle(.secondary)
                 }
-                ForEach(files) { f in
-                    Button { open(f) } label: { row(f) }
-                        .buttonStyle(.plain)
-                        .disabled(opening != nil)
-                        .swipeActions { Button("Hide", systemImage: "eye.slash") { setHidden(f, true) }.tint(.gray) }
-                        .contextMenu { Button("Hide", systemImage: "eye.slash") { setHidden(f, true) } }
+                Section {
+                    ForEach(files) { f in
+                        Button { open(f) } label: { row(f) }
+                            .buttonStyle(.plain)
+                            .disabled(opening != nil)
+                            .swipeActions { Button("Hide", systemImage: "eye.slash") { setHidden(f, true) }.tint(.gray) }
+                            .contextMenu { Button("Hide", systemImage: "eye.slash") { setHidden(f, true) } }
+                    }
+                } header: {
+                    if cwd != nil && !files.isEmpty { Text("From this session") }
+                } footer: {
+                    if cwd != nil && all.isEmpty {
+                        Text("PDFs, figures and documents the agent shows, writes or names show up here too.")
+                    }
                 }
                 if !hiddenFiles.isEmpty {
                     Section {
@@ -156,7 +178,7 @@ struct FilesSheet: View {
                 hidden = Set(UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [])
             }
             .overlay {
-                if all.isEmpty {
+                if all.isEmpty && cwd == nil {
                     ContentUnavailableView("No files yet", systemImage: "doc",
                                            description: Text("PDFs, figures and documents the agent shows, writes or names show up here."))
                 }

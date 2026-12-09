@@ -569,7 +569,10 @@ struct SessionDetailView: View {
                     .macSheet(width: 720, height: 600)
             }
             .sheet(isPresented: $showFiles) {
-                FilesSheet(sessionId: sessionId, cwd: summary?.cwd)
+                FilesSheet(sessionId: sessionId, cwd: summary?.cwd) { mention in
+                    showFiles = false
+                    composerPrefill = mention
+                }
                     .macSheet(width: 540, height: 520)
             }
     }

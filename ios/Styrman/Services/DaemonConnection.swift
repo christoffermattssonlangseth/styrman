@@ -1277,7 +1277,19 @@ final class DaemonConnection {
     /// A call to the Mac's HTTP API with this phone's token (used by Results and Decks).
     func httpCall(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
                   body: Data? = nil, timeout: TimeInterval = 30, ephemeral: Bool = false) async throws -> (Data, Int) {
-        if let local { return try local.request(path, query: query, method: method, body: body, on: self) }
+        let (data, status, _) = try await httpResponse(path, query: query, method: method, body: body,
+                                                       timeout: timeout, ephemeral: ephemeral)
+        return (data, status)
+    }
+
+    /// `httpCall` with the response's headers (lowercased names).
+    func httpResponse(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
+                      body: Data? = nil, timeout: TimeInterval = 30,
+                      ephemeral: Bool = false) async throws -> (Data, Int, [String: String]) {
+        if let local {
+            let (data, status) = try local.request(path, query: query, method: method, body: body, on: self)
+            return (data, status, [:])
+        }
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
         let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
         var c = URLComponents(url: base.appending(path: path), resolvingAgainstBaseURL: false)
@@ -1296,7 +1308,12 @@ final class DaemonConnection {
         req.timeoutInterval = timeout
         let activeSession = ephemeral ? self.ephemeralSession : self.session
         let (data, resp) = try await activeSession.data(for: req)
-        return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
+        let http = resp as? HTTPURLResponse
+        var headers: [String: String] = [:]
+        for (k, v) in http?.allHeaderFields ?? [:] {
+            if let k = k as? String, let v = v as? String { headers[k.lowercased()] = v }
+        }
+        return (data, http?.statusCode ?? 0, headers)
     }
 
     /// A file an agent showed (`styr show`), from the cache or the Mac. Shown files

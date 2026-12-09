@@ -195,6 +195,9 @@ final class DemoConnection: LocalDaemon {
                  on connection: DaemonConnection) throws -> (Data, Int) {
         let deckPath = "v1/decks/\(Self.deckID)"
         let resultPath = "v1/results/\(Self.resultID)"
+        if method == "GET", path == "v1/files" || path == "v1/files/read" {
+            return DemoFiles.respond(path, query: query)
+        }
         switch (method, path) {
         case ("GET", "v1/decks"):
             return (try DeckJSON.encoder.encode(DeckList(decks: [deck.summary])), 200)

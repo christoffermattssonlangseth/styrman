@@ -100,6 +100,22 @@ struct SnapshotTests {
                 .environment(demo)
                 .environment(demo.current)
         }
+        let harbor = "/Users/demo/harbor"
+        let src = try await demo.current.listFiles(harbor + "/src")
+        try await capture("demo-files", size: Self.phoneSize) {
+            NavigationStack { FileBrowserView(start: harbor + "/src", sessionFolder: harbor, onAsk: { _ in }, fixture: src) }
+                .environment(demo)
+                .environment(demo.current)
+        }
+        for (name, file) in [("demo-file-code", "src/upload.rs"), ("demo-file-markdown", "README.md"),
+                             ("demo-file-csv", "data/uploads.csv")] {
+            let content = try await demo.current.readFile(harbor + "/" + file)
+            try await capture(name, size: Self.phoneSize) {
+                NavigationStack { FileViewer(path: harbor + "/" + file, sessionFolder: harbor, onAsk: { _ in }, fixture: content) }
+                    .environment(demo)
+                    .environment(demo.current)
+            }
+        }
     }
 
     @Test func renderResumePreview() async throws {

@@ -42,6 +42,7 @@ struct SessionListView: View {
     @State private var activeDeck: ActiveDeck?
     @State private var showNights = false
     @State private var showTerminals = false
+    @State private var showFileBrowser = false
     @State private var showFleet = false
     #if targetEnvironment(macCatalyst)
     @State private var sidebarNavigation = SidebarNavigation()
@@ -221,6 +222,9 @@ struct SessionListView: View {
                 .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
                 .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
                 .sheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
+                .sheet(isPresented: $showFileBrowser) {
+                    FilesMachinesSheet().environment(machines).macSheet(width: 640, height: 620)
+                }
                 .sheet(isPresented: $showTerminals) {
                     TerminalsSheet().environment(machines).macSheet(width: 860, height: 600)
                 }
@@ -443,6 +447,7 @@ struct SessionListView: View {
             Menu {
                 Button { showResults = true } label: { Label("Results", systemImage: "photo.on.rectangle.angled") }
                 Button { showTerminals = true } label: { Label("Terminal", systemImage: "apple.terminal") }
+                Button { showFileBrowser = true } label: { Label("Files", systemImage: "folder") }
                 if !machines.isDemo {
                     Button { showPipeline = true } label: { Label("Pipeline", systemImage: "checklist") }
                     Button { showNights = true } label: { Label("Night runs", systemImage: "moon.stars") }
