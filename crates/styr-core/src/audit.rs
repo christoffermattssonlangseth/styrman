@@ -18,6 +18,8 @@ pub enum AuditKind {
     Denied,
     /// A terminal of your own was opened or closed (never what was typed in it).
     Terminal,
+    /// An agent (Claude Code, Codex, agy) changed version, and how its check went.
+    AgentUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

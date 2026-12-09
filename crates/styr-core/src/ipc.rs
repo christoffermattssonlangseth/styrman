@@ -165,6 +165,18 @@ pub enum Request {
         agent: AgentKind,
         version: String,
     },
+    /// The result of a live check of one agent (`styr doctor --live --agent <a>`);
+    /// a passing one marks the version verified.
+    AgentChecked {
+        agent: AgentKind,
+        check: AgentCheck,
+    },
+    /// Versions, checks and recent updates of every agent (`styr agents`).
+    Agents,
+    /// Turn the automatic check of new agent versions on, off or loud.
+    SetAgentWatch {
+        mode: AgentWatchMode,
+    },
     /// Delete sessions and their history.
     ForgetSessions {
         ids: Vec<SessionId>,
@@ -487,6 +499,14 @@ pub enum Response {
         agents: Vec<AgentVersionInfo>,
         warnings: Vec<String>,
     },
+    Agents {
+        agents: Vec<AgentVersionInfo>,
+        updates: Vec<AgentUpdate>,
+        watch: AgentWatchMode,
+        /// The agent being checked right now, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checking: Option<AgentKind>,
+    },
     TypePrompt {
         text: String,
     },
@@ -778,6 +798,67 @@ pub struct AgentVersionInfo {
     /// Most recently seen version.
     pub version: String,
     pub verified: bool,
+    /// The most recent live check of this agent (any version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check: Option<AgentCheck>,
+}
+
+/// One live check of an agent version (`styr doctor --live --agent <a>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCheck {
+    pub version: String,
+    pub at_ms: i64,
+    pub ok: bool,
+    /// What failed, in plain words ("approvals may need the terminal: its menu didn't read").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+    /// Started by styrd on its own after the version changed.
+    #[serde(default)]
+    pub automatic: bool,
+}
+
+/// An agent seen at a new version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUpdate {
+    pub agent: AgentKind,
+    pub from: String,
+    pub to: String,
+    pub at_ms: i64,
+}
+
+/// Whether styrd checks a new agent version on its own (`styr config agent-watch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentWatchMode {
+    /// Check new versions; push only when a check fails.
+    #[default]
+    On,
+    /// Check new versions and push every result, passing ones too.
+    All,
+    /// Don't check on its own (the warning still shows).
+    Off,
+}
+
+impl AgentWatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::All => "all",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for AgentWatchMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "on" => Ok(Self::On),
+            "all" => Ok(Self::All),
+            "off" => Ok(Self::Off),
+            other => Err(format!("'{other}': use on, all or off")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

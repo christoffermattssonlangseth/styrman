@@ -3335,7 +3335,9 @@ mod tests {
         // Answered; agy shows its next approval with no screen in between.
         let t1 = t0 + WAITING_AFTER + Duration::from_secs(1);
         assert!(w.check(&second, t1).is_none(), "not the answered one again");
-        let p = w.check(&second, t1 + WAITING_AFTER).expect("second reported");
+        let p = w
+            .check(&second, t1 + WAITING_AFTER)
+            .expect("second reported");
         assert!(p.detail.contains("b.rs"), "{}", p.detail);
     }
 

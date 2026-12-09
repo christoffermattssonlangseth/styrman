@@ -136,6 +136,7 @@ pub async fn run_with(
     let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
     let live = tokio::spawn(live::run(daemon.clone(), stop_rx.clone()));
     let follower = tokio::spawn(follow::run(daemon.clone(), stop_rx.clone()));
+    let agent_watch = tokio::spawn(daemon::agent_watch::run(daemon.clone(), stop_rx.clone()));
     let reaper = {
         let d = daemon.clone();
         let mut stop = stop_rx.clone();
@@ -161,6 +162,7 @@ pub async fn run_with(
     let _ = dispatcher.await;
     let _ = live.await;
     let _ = follower.await;
+    let _ = agent_watch.await;
     let _ = reaper.await;
     // Every change to the prompt queues is in the store before stopping.
     keeper.flush_queues();
