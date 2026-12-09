@@ -207,9 +207,14 @@ struct InboxView: View {
         machines.recentDoneDecks
     }
 
+    /// Offers to always allow what was just approved, on every Mac.
+    private var allowSuggestionEntries: [(connection: DaemonConnection, pending: PendingAllowSuggestion)] {
+        machines.all.flatMap { c in c.allowSuggestions.reversed().map { (connection: c, pending: $0) } }
+    }
+
     var body: some View {
         Group {
-            if !anyTeamMode && items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && allowSuggestionEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty {
                 emptyState
             } else {
@@ -223,7 +228,11 @@ struct InboxView: View {
                             }
                             .pickerStyle(.segmented)
                         }
-                        if items.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        ForEach(allowSuggestionEntries, id: \.pending.suggestion.identity) { entry in
+                            AllowSuggestionCard(connection: entry.connection, pending: entry.pending,
+                                                machine: machines.several ? entry.connection.host : nil)
+                        }
+                        if items.isEmpty && allowSuggestionEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"

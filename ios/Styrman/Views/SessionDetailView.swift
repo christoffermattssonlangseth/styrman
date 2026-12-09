@@ -964,6 +964,16 @@ struct SessionDetailView: View {
                         .background(Theme.canvas)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+                // Just approved the same kind of thing many times: offer to always allow it.
+                if let pending = connection.allowSuggestion(for: sessionId) {
+                    AllowSuggestionCard(connection: connection, pending: pending)
+                        .id(pending.suggestion.identity)
+                        .frame(maxWidth: 560)
+                        .padding(.horizontal, Theme.Spacing.md).padding(.top, Theme.Spacing.xs).padding(.bottom, Theme.Spacing.xs)
+                        .frame(maxWidth: .infinity)
+                        .background(Theme.canvas)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
                 if let walk, walk.isOn, summary.acceptsPrompts {
                     WalkBanner(walk: walk)
                 }

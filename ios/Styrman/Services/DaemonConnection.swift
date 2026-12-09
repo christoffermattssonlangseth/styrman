@@ -145,6 +145,15 @@ final class DaemonConnection {
     /// Standing rules on this machine (global + per-folder).
     private(set) var rules: [Rule] = []
     private(set) var rulesLoaded = false
+    /// Your always-allow rules on this machine (approvals that learn).
+    private(set) var allowRules: [AllowRule] = []
+    private(set) var allowRulesLoaded = false
+    /// Whether always-allow rules answer requests here (the switch in Rules).
+    private(set) var learnApprovals = true
+    /// False for a Mac whose Styrman predates always-allow rules.
+    private(set) var allowRulesSupported = true
+    /// Offers to always allow what you just approved, newest last (one per kind).
+    private(set) var allowSuggestions: [PendingAllowSuggestion] = []
     /// Pipeline tasks on this machine, and whether dispatch is paused.
     private(set) var tasks: [PipelineTask] = []
     private(set) var tasksLoaded = false
@@ -313,6 +322,9 @@ final class DaemonConnection {
         usageSupported = false
         rules = []
         rulesLoaded = false
+        allowRules = []
+        allowRulesLoaded = false
+        allowSuggestions = []
         tasks = []
         tasksLoaded = false
         pipelinePaused = true
@@ -340,6 +352,9 @@ final class DaemonConnection {
         usageSupported = false
         rules = []
         rulesLoaded = false
+        allowRules = []
+        allowRulesLoaded = false
+        allowSuggestions = []
         tasks = []
         tasksLoaded = false
         pipelinePaused = true
@@ -652,6 +667,18 @@ final class DaemonConnection {
         case .rules(let list):
             rules = list
             rulesLoaded = true
+        case .allowRules(let list, let enabled):
+            allowRules = list
+            allowRulesLoaded = true
+            learnApprovals = enabled
+            allowRulesSupported = true
+            // A rule made (here or elsewhere) answers its offer.
+            allowSuggestions.removeAll { pending in
+                list.contains { $0.repo == pending.suggestion.repo && $0.kind == pending.suggestion.kind && $0.key == pending.suggestion.key }
+            }
+        case .allowSuggestion(let session, let request, let suggestion):
+            allowSuggestions.removeAll { $0.suggestion.identity == suggestion.identity }
+            allowSuggestions.append(PendingAllowSuggestion(session: session, request: request, suggestion: suggestion))
         case .briefs(let list):
             briefs = Dictionary(list.map { ($0.session, $0) }, uniquingKeysWith: { $1 })
         case .digest(let sinceMs, let items):
@@ -707,6 +734,12 @@ final class DaemonConnection {
                 // The answer to `openShell` (refused, or the folder is gone).
                 openingShell = false
                 shellError = message
+                break
+            }
+            // A Mac whose Styrman predates always-allow rules: say so in Rules, no alert.
+            if Self.allowRuleMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
+                allowRulesSupported = false
+                allowRulesLoaded = true
                 break
             }
             // A Mac whose Styrman predates ideas: keep them on the phone, no alert.
@@ -798,6 +831,51 @@ final class DaemonConnection {
     }
 
     private static let ideaMessages = ["get_ideas", "save_idea", "delete_idea"]
+    private static let allowRuleMessages = ["get_allow_rules", "add_allow_rule", "delete_allow_rule",
+                                            "snooze_allow_suggestion", "set_learn_approvals"]
+
+    // MARK: Always-allow rules
+
+    func getAllowRules() {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard state == .connected else { return }
+        send(.getAllowRules)
+    }
+
+    /// The offer to always allow what was just approved in `session`, if any.
+    func allowSuggestion(for session: String) -> PendingAllowSuggestion? {
+        allowSuggestions.last { $0.session == session }
+    }
+
+    /// "Always allow": the Mac answers these requests in this repo from now on.
+    func acceptAllowSuggestion(_ pending: PendingAllowSuggestion) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        let s = pending.suggestion
+        send(.addAllowRule(repo: s.repo, kind: s.kind, key: s.key))
+        allowSuggestions.removeAll { $0.suggestion.identity == s.identity }
+    }
+
+    /// "Not now": offered again only after more approvals.
+    func snoozeAllowSuggestion(_ pending: PendingAllowSuggestion) {
+        let s = pending.suggestion
+        allowSuggestions.removeAll { $0.suggestion.identity == s.identity }
+        guard state == .connected else { return }
+        send(.snoozeAllowSuggestion(repo: s.repo, kind: s.kind, key: s.key))
+    }
+
+    func deleteAllowRule(_ rule: AllowRule) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        allowRules.removeAll { $0.id == rule.id }
+        send(.deleteAllowRule(id: rule.id))
+    }
+
+    func setLearnApprovals(_ on: Bool) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        learnApprovals = on
+        send(.setLearnApprovals(on: on))
+    }
 
     func getRules() {
         #if DEBUG

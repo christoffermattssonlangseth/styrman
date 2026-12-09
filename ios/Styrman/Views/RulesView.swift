@@ -20,6 +20,7 @@ struct RulesView: View {
                       picked !== connection else { return }
                 machine = picked
                 picked.getRules()
+                picked.getAllowRules()
             }
         )
     }
@@ -129,6 +130,11 @@ struct RulesView: View {
                     Text("By folder")
                 } footer: {
                     Text("Added after global rules when an agent starts in that folder or a subfolder.")
+                }
+
+                // Personal mode: always-allow rules learned from your approvals.
+                if !connection.teamModeSupported {
+                    AllowRulesSection(connection: connection)
                 }
 
                 if connection.teamModeSupported {
