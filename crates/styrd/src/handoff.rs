@@ -331,4 +331,15 @@ mod tests {
                 .contains("no folder")
         );
     }
+
+    /// `styr new auto` asks styrd; with nothing verified it says so plainly.
+    #[tokio::test]
+    async fn pick_agent_over_ipc_says_why_not() {
+        use styr_core::ipc::{Request, Response};
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        match d.handle(Request::PickAgent).await {
+            Response::Error { message } => assert!(message.contains("styr agents"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
 }

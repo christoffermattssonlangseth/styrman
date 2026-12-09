@@ -228,7 +228,7 @@ enum Cmd {
     /// Start an agent in a folder in a new cmux tab (in this workspace when run inside cmux), shared with the phone
     /// (what the phone's New session does).
     New {
-        /// claude, codex or agy.
+        /// claude, codex, agy, or auto (the installed, verified agent with most room).
         agent: String,
         /// The folder (inside your home directory). Default: the current one.
         #[arg(long, short = 'C')]
@@ -1231,7 +1231,15 @@ fn main() -> Result<()> {
             println!("saved; sessions started from your phone can now open cmux tabs");
         }
         Cmd::New { agent, dir, prompt } => {
-            let agent = parse_agent(&agent)?;
+            let agent = if agent == "auto" {
+                let Response::Picked { agent, why } = call(Request::PickAgent)? else {
+                    bail!("unexpected reply from styrd (is it older than this styr?)");
+                };
+                println!("picked {why}");
+                agent
+            } else {
+                parse_agent(&agent)?
+            };
             let cwd = std::fs::canonicalize(dir.unwrap_or(std::env::current_dir()?))?;
             let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
             let cmux_workspace = std::env::var("CMUX_WORKSPACE_ID").ok();

@@ -654,6 +654,10 @@ mod tests {
         let (a, _) = pick(&b, &["codex", "gemini-unknown"], now()).unwrap();
         assert_eq!(a, "gemini-unknown");
         assert!(pick(&b, &["agy"], now()).is_none());
+        assert_eq!(
+            pick(&b, &["codex"], now()).unwrap().1,
+            "codex: 6% left, the only one installed and verified"
+        );
     }
 
     #[test]
