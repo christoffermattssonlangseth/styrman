@@ -62,6 +62,12 @@ pub fn is_held(value: &str) -> bool {
 /// The real `codex` (symlinks followed), as a terminal's PATH would find it, past
 /// Styrman's own wrappers (`~/.styrman/bin/codex` comes first on a set-up Mac).
 fn codex_bin() -> Option<PathBuf> {
+    real_bin("codex")
+}
+
+/// The real `name` binary (symlinks followed), as a terminal's PATH would find it,
+/// past Styrman's own wrappers in `~/.styrman/bin`.
+pub(crate) fn real_bin(name: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let ours = home.as_ref().map(|h| h.join(".styrman"));
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
@@ -72,7 +78,7 @@ fn codex_bin() -> Option<PathBuf> {
         dirs.push(home.join(".local/bin"));
     }
     dirs.into_iter()
-        .map(|d| d.join("codex"))
+        .map(|d| d.join(name))
         .filter(|p| p.is_file())
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .find(|p| !ours.as_ref().is_some_and(|o| p.starts_with(o)))

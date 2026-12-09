@@ -114,9 +114,22 @@ pub fn secret_name(name: &str) -> bool {
         || n.starts_with("credentials")
         || matches!(
             n.as_str(),
-            ".netrc" | ".aws" | ".ssh" | ".gnupg" | "keychains" | ".pgpass" | ".npmrc" | ".pypirc"
-                | ".git-credentials" | ".docker" | ".kube" | "auth.json" | ".credentials.json"
-                | "cookies" | "cookies.binarycookies" | "login data"
+            ".netrc"
+                | ".aws"
+                | ".ssh"
+                | ".gnupg"
+                | "keychains"
+                | ".pgpass"
+                | ".npmrc"
+                | ".pypirc"
+                | ".git-credentials"
+                | ".docker"
+                | ".kube"
+                | "auth.json"
+                | ".credentials.json"
+                | "cookies"
+                | "cookies.binarycookies"
+                | "login data"
         )
 }
 
@@ -134,9 +147,9 @@ const SECRET_DIRS: [&str; 6] = [
 fn secret_path(path: &Path) -> bool {
     SECRET_DIRS.iter().any(|d| path.starts_with(d))
         || path.components().any(|c| match c {
-        Component::Normal(n) => secret_name(&n.to_string_lossy()),
-        _ => false,
-    })
+            Component::Normal(n) => secret_name(&n.to_string_lossy()),
+            _ => false,
+        })
 }
 
 /// `raw` (absolute, `~/…`, or relative to the home) as a real path the scope allows:

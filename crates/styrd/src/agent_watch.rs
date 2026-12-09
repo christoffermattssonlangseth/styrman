@@ -357,7 +357,14 @@ pub async fn run_check_process(agent: AgentKind) -> Result<()> {
 /// The watch: wakes when a version changes (and every few minutes, for checks put
 /// off while the agent was busy) and runs whatever check is due.
 pub async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut last_look: Option<std::time::Instant> = None;
     loop {
+        if last_look.is_none_or(|t| t.elapsed() >= LOOK_EVERY) {
+            last_look = Some(std::time::Instant::now());
+            for (agent, version) in installed_versions().await {
+                daemon.saw_agent_version(agent, &version);
+            }
+        }
         daemon.run_due_checks(run_check_process).await;
         tokio::select! {
             _ = stop.wait_for(|v| *v) => return,
@@ -367,8 +374,62 @@ pub async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<boo
     }
 }
 
+/// How often the installed agents are asked their version (also at start), so an
+/// update is checked before the first session runs on it, and Codex, whose hooks
+/// don't say their version, is watched too.
+const LOOK_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// The installed version of each agent found on this machine (`<agent> --version`,
+/// past Styrman's wrappers, ten seconds at most each).
+async fn installed_versions() -> Vec<(AgentKind, String)> {
+    let mut found = vec![];
+    for (agent, bin) in [
+        (AgentKind::Claude, "claude"),
+        (AgentKind::Codex, "codex"),
+        (AgentKind::Antigravity, "agy"),
+    ] {
+        let Some(path) = crate::gatekeeper::real_bin(bin) else {
+            continue;
+        };
+        let mut cmd = tokio::process::Command::new(&path);
+        cmd.arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
+            continue;
+        };
+        if let Some(v) = first_version(&String::from_utf8_lossy(&out.stdout)) {
+            found.push((agent, v));
+        }
+    }
+    found
+}
+
+/// The first dotted number in `--version` output: "codex-cli 0.173.0" → 0.173.0,
+/// "2.1.340 (Claude Code)" → 2.1.340.
+fn first_version(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|w| w.trim_start_matches('v'))
+        .find(|w| {
+            w.split('.').count() >= 2
+                && w.split('.')
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn version_lines_of_each_agent() {
+        use super::first_version as f;
+        assert_eq!(f("codex-cli 0.173.0\n").as_deref(), Some("0.173.0"));
+        assert_eq!(f("2.1.340 (Claude Code)\n").as_deref(), Some("2.1.340"));
+        assert_eq!(f("agy v1.5.26").as_deref(), Some("1.5.26"));
+        assert_eq!(f("no version here"), None);
+    }
+
     use super::*;
     use crate::store::Store;
     use std::sync::atomic::{AtomicUsize, Ordering};
