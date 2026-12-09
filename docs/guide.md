@@ -178,22 +178,23 @@ Run `styrd` on a Linux server or VPS and your agents keep working when the lapto
 You need:
 
 - Linux on x86_64 or arm64 with systemd (built and tested on Debian 12; any current distribution should do).
-- A Rust toolchain to build (`rustup`); there are no prebuilt Linux packages yet.
+- `curl` (to download the release). Nothing else: the binaries are static and run on any distribution.
 - Tailscale on the server, signed in to the same tailnet as your phone. Don't forward styrd's port to the internet.
 - `tmux`: sessions you start from the phone run in tmux on Linux.
 - The agents themselves (`claude`, `codex`, `agy`), installed and signed in **on the server**, as the user styrd runs as.
 
-Install, as your own user (not root):
+Install, as your own user (not root), over ssh:
 
 ```sh
-git clone https://github.com/christoffermattssonlangseth/styrman && cd styrman
-packaging/install-linux.sh        # builds, installs into ~/.local/bin, starts the systemd user service
+curl -fsSL https://raw.githubusercontent.com/christoffermattssonlangseth/styrman/main/packaging/install-linux.sh | sh
 sudo loginctl enable-linger $USER # if the installer couldn't: keeps styrd running after you log out, and starts it at boot
 styr setup                        # Claude plugin, routing, a check of everything
 styr pair                         # QR code in the terminal: scan it, or in the app: Settings › Add a machine…
 ```
 
-`packaging/install-linux.sh --bin DIR` installs binaries you built elsewhere instead of building. Run the installer again to update.
+The installer downloads the latest release for the server's CPU (x86_64 or arm64), checks its SHA-256, installs `styr` and `styrd` into `~/.local/bin`, starts the systemd user service, and checks Tailscale, tmux and the agents. It never uses sudo; it tells you the one command to run if something needs it. Run it again to update. To read it first: download it, look, then `sh install-linux.sh`.
+
+Options (piped, put them after `sh -s --`): `--version 0.2.0` installs a given release; `--build` builds from a checkout instead (needs Rust: `git clone … && cd styrman && packaging/install-linux.sh --build`); `--bin DIR` installs binaries you built elsewhere.
 
 Where things are on Linux:
 
