@@ -19,8 +19,6 @@ struct BoatGame: View {
     @Environment(DaemonConnection.self) private var connection
     @AppStorage("boatGameBest") private var best: Double = 0
     @State private var game = BoatGameModel()
-    /// A run was sent and the board with its place hasn't come back yet.
-    @State private var awaitingPlace = false
     @FocusState private var focused: Bool
 
     private var board: SailBoard? { session.flatMap { connection.sailBoard(for: $0) } }
@@ -64,11 +62,9 @@ struct BoatGame: View {
                 guard phase == .aground else { return }
                 best = max(best, game.miles)
                 if let session, board != nil {
-                    awaitingPlace = true
                     connection.postSailRun(session: session, miles: game.miles, coins: game.coins)
                 }
             }
-            .onChange(of: board) { awaitingPlace = false }
             .navigationTitle("Sail")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -111,7 +107,8 @@ struct BoatGame: View {
                     .font(.title3.monospacedDigit())
                 Text(game.miles >= best ? "A new best!" : "Best: \(BoatGameModel.format(best))")
                     .font(.footnote).foregroundStyle(game.miles >= best ? Theme.attention : Theme.textSecondary)
-                if !awaitingPlace, let line = board?.placeLine {
+                // Your place, updated when the Mac answers the run.
+                if let line = board?.placeLine {
                     Text(line).font(.footnote.weight(.semibold)).foregroundStyle(Theme.textPrimary)
                 }
                 Button("Sail again") { game.start() }.buttonStyle(.borderedProminent).tint(Theme.solid).padding(.top, 4)
