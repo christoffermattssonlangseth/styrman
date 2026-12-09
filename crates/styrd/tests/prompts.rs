@@ -627,6 +627,9 @@ async fn asking_an_agent_by_name_gets_a_helper_of_its_own() {
                 text: "review this".into(),
                 wait_secs: None,
                 cmux_workspace: None,
+                size: None,
+                model: None,
+                effort: None,
             })
         })
     };
@@ -666,6 +669,9 @@ async fn asking_an_agent_by_name_gets_a_helper_of_its_own() {
             text: "review this".into(),
             wait_secs: None,
             cmux_workspace: None,
+            size: None,
+            model: None,
+            effort: None,
         })
     });
     let typed = tokio::time::timeout(Duration::from_secs(5), elsewhere)
@@ -1147,6 +1153,9 @@ async fn agents_ask_each_other_and_get_the_reply() {
             text: "what does the parser do with tabs?".into(),
             wait_secs: Some(10),
             cmux_workspace: None,
+            size: None,
+            model: None,
+            effort: None,
         })
     });
 
@@ -1172,6 +1181,9 @@ async fn agents_ask_each_other_and_get_the_reply() {
             text: "and you?".into(),
             wait_secs: Some(1),
             cmux_workspace: None,
+            size: None,
+            model: None,
+            effort: None,
         })
     })
     .await

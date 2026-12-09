@@ -676,6 +676,13 @@ impl Terminals {
         self.lock().restarting.remove(launch);
     }
 
+    /// The model and effort `launch` was started with (a sized start).
+    pub fn set_chosen(&self, launch: &str, model: Option<String>, effort: Option<String>) {
+        self.lock()
+            .chosen
+            .insert(launch.to_owned(), (model, effort));
+    }
+
     /// The model and effort the phone last chose for `launch`.
     pub fn chosen(&self, launch: &str) -> (Option<String>, Option<String>) {
         self.lock().chosen.get(launch).cloned().unwrap_or_default()

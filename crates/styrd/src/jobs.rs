@@ -62,9 +62,19 @@ const RECHECK: Duration = Duration::from_secs(30);
 /// After a restart, how long a run's agent has to reconnect before it counts as gone.
 const PICKUP_GRACE: Duration = Duration::from_secs(90);
 
-/// Starts an agent: the agent, the worktree, the prompt, the person it's for.
+/// Starts an agent: the agent, the worktree, the prompt, the person it's for,
+/// the model and effort its size gave.
 pub(crate) type Launch = Arc<
-    dyn Fn(&Arc<Daemon>, AgentKind, &Path, String, Option<&str>) -> Result<SessionId> + Send + Sync,
+    dyn Fn(
+            &Arc<Daemon>,
+            AgentKind,
+            &Path,
+            String,
+            Option<&str>,
+            Option<styr_core::size::SizeChoice>,
+        ) -> Result<SessionId>
+        + Send
+        + Sync,
 >;
 
 /// Whether a session's agent is still there.
@@ -470,7 +480,7 @@ impl Daemon {
         if let Some(l) = self.jobs.launcher.get() {
             return l.clone();
         }
-        Arc::new(|d, agent, cwd, prompt, owner| {
+        Arc::new(|d, agent, cwd, prompt, owner, size| {
             if !crate::launcher::launchable_agents().contains(&agent) {
                 bail!("{agent} isn't set up on the machine (run `styr setup`)");
             }
@@ -481,6 +491,7 @@ impl Daemon {
                 styr_core::ids::DeviceId::from(DEVICE),
                 None,
                 owner,
+                size,
                 crate::launcher::open_terminal,
             )
         })
@@ -943,23 +954,25 @@ impl Daemon {
                     .into(),
             ));
         }
-        if check_usage {
-            let near = match self.jobs.near_limit.get() {
-                Some(f) => f(def.agent),
-                None => {
-                    let name = crate::budget::agent_name(def.agent);
-                    self.budget()
-                        .agents
-                        .iter()
-                        .find(|a| a.agent == name)
-                        .and_then(|a| near_limit(a, now_ms()))
-                }
-            };
-            if let Some(why) = near {
-                return Ok(Some(why));
-            }
+        if check_usage && let Some(why) = self.agent_near_limit(def.agent) {
+            return Ok(Some(why));
         }
         Ok(None)
+    }
+
+    /// Why `agent` shouldn't take new work now (near or out of its limit), if so.
+    pub(crate) fn agent_near_limit(&self, agent: AgentKind) -> Option<String> {
+        match self.jobs.near_limit.get() {
+            Some(f) => f(agent),
+            None => {
+                let name = crate::budget::agent_name(agent);
+                self.budget()
+                    .agents
+                    .iter()
+                    .find(|a| a.agent == name)
+                    .and_then(|a| near_limit(a, now_ms()))
+            }
+        }
     }
 
     fn record_skip(
@@ -1053,7 +1066,17 @@ impl Daemon {
         self.save_run(row)?;
         let text = prompt(def, repo, &branch, &base, files);
         let owner = self.job_owner(actor)?;
-        let session = (self.launcher())(self, def.agent, &tree, text, owner.as_deref())?;
+        // A job's size picks its model; its agent stays (a job near its agent's
+        // limit is skipped instead, see `job_blocked`).
+        let (_, size) = super::sizes::choose(
+            &self.size_table(),
+            def.agent,
+            &super::sizes::SizeRequest::sized(def.size),
+            Some(&def.prompt),
+            |_| None,
+            |_| None,
+        )?;
+        let session = (self.launcher())(self, def.agent, &tree, text, owner.as_deref(), size)?;
         row.run.session = Some(session.clone());
         // Kept before anything else: a crash now still finds the live agent.
         self.save_run(row)?;
@@ -2130,7 +2153,7 @@ mod tests {
         });
         let prompts: Arc<Mutex<Vec<String>>> = Default::default();
         d.jobs
-            .use_launcher(Arc::new(move |d, agent, cwd, prompt, _owner| {
+            .use_launcher(Arc::new(move |d, agent, cwd, prompt, _owner, _size| {
                 let native =
                     NativeSessionRef::new(agent, format!("fake-{}", ulid::Ulid::generate()));
                 let sid = d.set_sharing(&native, true)?;

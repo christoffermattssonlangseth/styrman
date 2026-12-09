@@ -490,6 +490,7 @@ mod tests {
             checks: None,
             own_branch: None,
             own_branch_repo: None,
+            size: None,
         }
     }
 

@@ -2318,14 +2318,35 @@ impl Connection {
                 compare,
                 goal,
                 worktree,
+                size,
+                model,
+                effort,
             } => {
                 let first = prompt
                     .as_deref()
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
                     .map(str::to_owned);
-                let start = |agent, prompt| {
+                let sized = crate::daemon::sizes::SizeRequest {
+                    size,
+                    model,
+                    effort,
+                };
+                let first_agent = agent;
+                let start = |agent, prompt: Option<String>| {
                     let device = self.device.as_str().into();
+                    // A model named for the first agent isn't one for the one it's
+                    // compared with: that one gets the size alone.
+                    let sized = match agent == first_agent {
+                        true => sized.clone(),
+                        false => crate::daemon::sizes::SizeRequest {
+                            model: None,
+                            ..sized.clone()
+                        },
+                    };
+                    let (agent, size) =
+                        self.daemon
+                            .choose_size(agent, &sized, prompt.as_deref())?;
                     if worktree {
                         let repo = self.daemon.job_repo_for(actor, &cwd, false)?;
                         self.daemon.start_worktree_session(
@@ -2336,10 +2357,17 @@ impl Connection {
                             device,
                             None,
                             person.as_deref(),
+                            size,
                         )
                     } else {
-                        self.daemon
-                            .start_session(agent, &cwd, prompt, device, person.as_deref())
+                        self.daemon.start_session(
+                            agent,
+                            &cwd,
+                            prompt,
+                            device,
+                            person.as_deref(),
+                            size,
+                        )
                     }
                 };
                 match start(agent, prompt.clone()) {

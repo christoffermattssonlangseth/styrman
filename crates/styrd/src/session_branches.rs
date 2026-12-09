@@ -30,6 +30,7 @@ impl Daemon {
         device: DeviceId,
         workspace: Option<&str>,
         owner: Option<&str>,
+        size: Option<styr_core::size::SizeChoice>,
     ) -> Result<SessionId> {
         ensure!(
             crate::launcher::launchable_agents().contains(&agent),
@@ -50,6 +51,7 @@ impl Daemon {
             device,
             workspace,
             owner,
+            size,
             crate::launcher::open_terminal,
         )
     }
@@ -63,6 +65,7 @@ impl Daemon {
         device: DeviceId,
         workspace: Option<&str>,
         owner: Option<&str>,
+        size: Option<styr_core::size::SizeChoice>,
         open: F,
     ) -> Result<SessionId>
     where
@@ -128,6 +131,7 @@ impl Daemon {
                 workspace,
                 owner,
                 launch,
+                size,
                 open,
             )
         })();
@@ -427,6 +431,7 @@ mod tests {
                 None,
                 None,
                 "test".into(),
+                None,
                 None,
                 None,
                 |_, tree, _, _, _| {

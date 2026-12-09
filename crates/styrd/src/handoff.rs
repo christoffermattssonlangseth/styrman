@@ -171,7 +171,26 @@ impl Daemon {
             kinds: &kinds,
             git: git_summary(&cwd, s.created_ms),
         });
-        let id = self.start_session_in(agent, &cwd.to_string_lossy(), Some(text), device, None)?;
+        // A sized session hands over at the same size, through the new agent's table.
+        let size = self.size_of(session).and_then(|c| c.size).map(|size| {
+            styr_core::size::resolve(
+                &self.size_table(),
+                agent,
+                size,
+                None,
+                None,
+                None,
+                Some(&format!("handed over from {from}")),
+            )
+        });
+        let id = self.start_session_in(
+            agent,
+            &cwd.to_string_lossy(),
+            Some(text),
+            device,
+            None,
+            size,
+        )?;
         tracing::info!(%session, new = %id, %agent, "handed off");
         Ok((id, agent, why))
     }

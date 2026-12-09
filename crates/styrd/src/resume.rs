@@ -719,7 +719,7 @@ impl Daemon {
             request,
             device,
             |daemon, agent, path, prompt, device, owner| {
-                daemon.start_session(agent, path, Some(prompt), device, owner)
+                daemon.start_session(agent, path, Some(prompt), device, owner, None)
             },
         )
     }
@@ -1041,6 +1041,7 @@ mod tests {
                         device,
                         None,
                         owner,
+                        None,
                         |_, _, _, _, _| Ok("test terminal"),
                     )
                 },

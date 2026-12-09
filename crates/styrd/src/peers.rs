@@ -158,6 +158,7 @@ impl Daemon {
         text: &str,
         wait: Option<Duration>,
         workspace: Option<&str>,
+        size: &crate::daemon::sizes::SizeRequest,
     ) -> Result<AskOutcome> {
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "nothing to ask");
@@ -182,12 +183,15 @@ impl Daemon {
                 self.count_send(&key, true)?;
                 let message = labelled(from.as_ref(), text);
                 let mut bus = self.subscribe();
+                // The size (if any) is judged on the question itself, not its label.
+                let (agent, size) = self.choose_size(agent, size, Some(text))?;
                 let id = self.start_session_in(
                     agent,
                     &cwd.to_string_lossy(),
                     Some(message.clone()),
                     device,
                     workspace,
+                    size,
                 )?;
                 if let Some(f) = &from {
                     self.remember_helper(&f.id, agent, &id);
@@ -354,8 +358,10 @@ impl Daemon {
         launch: Option<&str>,
         workspace: Option<&str>,
         worktree: Option<Option<&str>>,
+        size: &crate::daemon::sizes::SizeRequest,
     ) -> Result<SessionId> {
         let from = launch.and_then(|l| self.session_of_launch(l));
+        let (agent, size) = self.choose_size(agent, size, prompt.as_deref())?;
         let device = match &from {
             Some(f) => DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", f.id).as_str()),
             None => "cli".into(),
@@ -370,9 +376,10 @@ impl Daemon {
                 device,
                 workspace,
                 owner.as_deref(),
+                size,
             )?
         } else {
-            self.start_session_in(agent, cwd, prompt, device, workspace)?
+            self.start_session_in(agent, cwd, prompt, device, workspace, size)?
         };
         if let Some(f) = &from {
             self.remember_helper(&f.id, agent, &id);
@@ -785,7 +792,14 @@ mod tests {
         }
         d.terminals.link(&ids[2], "LC");
         let e = d
-            .ask(Some("LC"), "claude", "help", None, None)
+            .ask(
+                Some("LC"),
+                "claude",
+                "help",
+                None,
+                None,
+                &Default::default(),
+            )
             .await
             .unwrap_err()
             .to_string();

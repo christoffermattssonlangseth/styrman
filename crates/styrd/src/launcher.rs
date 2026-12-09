@@ -13,6 +13,7 @@ use std::time::Duration;
 use styr_core::event::{EventKind, EventSource};
 use styr_core::ids::{AgentKind, DeviceId, SessionId};
 use styr_core::phone::{FolderEntry, FolderListing};
+use styr_core::size::SizeChoice;
 
 /// The phone's first message waits at most this long for the agent to start.
 pub(crate) const START_GRACE: Duration = Duration::from_secs(90);
@@ -229,11 +230,21 @@ impl Daemon {
         prompt: Option<String>,
         device: DeviceId,
         started_by: Option<&str>,
+        size: Option<SizeChoice>,
     ) -> Result<SessionId> {
         if !launchable_agents().contains(&agent) {
             bail!("{} isn't set up on the machine (run `styr setup`)", agent);
         }
-        self.start_session_with(agent, cwd, prompt, device, None, started_by, open_terminal)
+        self.start_session_with(
+            agent,
+            cwd,
+            prompt,
+            device,
+            None,
+            started_by,
+            size,
+            open_terminal,
+        )
     }
 
     /// `start_session`, as a new tab in cmux workspace `workspace` when given (an
@@ -245,11 +256,21 @@ impl Daemon {
         prompt: Option<String>,
         device: DeviceId,
         workspace: Option<&str>,
+        size: Option<SizeChoice>,
     ) -> Result<SessionId> {
         if !launchable_agents().contains(&agent) {
             bail!("{} isn't set up on the machine (run `styr setup`)", agent);
         }
-        self.start_session_with(agent, cwd, prompt, device, workspace, None, open_terminal)
+        self.start_session_with(
+            agent,
+            cwd,
+            prompt,
+            device,
+            workspace,
+            None,
+            size,
+            open_terminal,
+        )
     }
 
     pub(crate) fn start_session_with<F>(
@@ -260,13 +281,16 @@ impl Daemon {
         device: DeviceId,
         workspace: Option<&str>,
         started_by: Option<&str>,
+        size: Option<SizeChoice>,
         open: F,
     ) -> Result<SessionId>
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
         let cwd = inside_home(Path::new(cwd))?;
-        self.launch_at(agent, cwd, prompt, device, workspace, started_by, open)
+        self.launch_at(
+            agent, cwd, prompt, device, workspace, started_by, size, open,
+        )
     }
 
     pub(crate) fn launch_at<F>(
@@ -277,6 +301,7 @@ impl Daemon {
         device: DeviceId,
         workspace: Option<&str>,
         started_by: Option<&str>,
+        size: Option<SizeChoice>,
         open: F,
     ) -> Result<SessionId>
     where
@@ -290,6 +315,7 @@ impl Daemon {
             workspace,
             started_by,
             random_hex(),
+            size,
             open,
         )
     }
@@ -303,6 +329,7 @@ impl Daemon {
         workspace: Option<&str>,
         started_by: Option<&str>,
         launch: String,
+        size: Option<SizeChoice>,
         open: F,
     ) -> Result<SessionId>
     where
@@ -323,7 +350,7 @@ impl Daemon {
                 native: native.clone(),
                 cwd: Some(cwd.clone()),
                 workspace_roots: vec![],
-                model: None,
+                model: size.as_ref().and_then(|c| c.model.clone()),
                 title: None,
                 start: styr_core::event::StartKind::New,
             }],
@@ -334,6 +361,16 @@ impl Daemon {
         }
         self.set_sharing(&native, true)?;
         self.terminals.link(&session, &launch);
+        if let Some(c) = &size {
+            // Shown as the session's model and effort until the agent reports its own.
+            self.terminals
+                .set_chosen(&launch, c.model.clone(), c.effort.clone());
+            let asker = device
+                .as_str()
+                .strip_prefix(crate::peers::AGENT_DEVICE_PREFIX)
+                .map(SessionId::from);
+            self.record_size(&session, agent, c, &cwd, asker.as_ref());
+        }
         self.notify_session_changed(&session);
         if let Some(text) = prompt
             .map(|t| t.trim().to_owned())
@@ -353,9 +390,9 @@ impl Daemon {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "~".into());
         let title = format!("{} · {folder}", agent_label(agent));
-        // Only fixed text and a hex id go into the command; the folder is passed
-        // separately (or quoted).
-        let command = format!("STYR_PRESET_LAUNCH_ID={launch} {name}");
+        // Only fixed text, a hex id and checked model names go into the command;
+        // the folder is passed separately (or quoted).
+        let command = agent_command(agent, name, &launch, size.as_ref());
         let opened = match open(&title, &cwd, &command, &launch, workspace) {
             Ok(w) => w,
             Err(e) => {
@@ -363,7 +400,7 @@ impl Daemon {
                 return Err(e);
             }
         };
-        tracing::info!(%session, %agent, cwd = %cwd.display(), %opened, "started from the phone");
+        tracing::info!(%session, %agent, cwd = %cwd.display(), %opened, why = size.as_ref().map(|c| c.why.as_str()), "started from the phone");
         // If the agent never comes up (cmux closed, agent missing), say so.
         let d = self.clone();
         let s = session.clone();
@@ -589,6 +626,25 @@ fn tmux_args(cwd: &Path, command: &str, launch: &str, shell: &str) -> Vec<std::f
     ]
 }
 
+/// The shell command that starts `agent` in a new terminal: its preset terminal
+/// id, and the model and effort chosen for it as the agent's own launch flags
+/// (never a typed `/model`, which would change the user's saved default).
+pub(crate) fn agent_command(
+    agent: AgentKind,
+    name: &str,
+    launch: &str,
+    size: Option<&SizeChoice>,
+) -> String {
+    let mut command = format!("STYR_PRESET_LAUNCH_ID={launch} {name}");
+    if let Some(c) = size {
+        for arg in styr_core::size::launch_args(agent, c.model.as_deref(), c.effort.as_deref()) {
+            command.push(' ');
+            command.push_str(&shell_quote(&arg));
+        }
+    }
+    command
+}
+
 /// `'it''s'` for the shell: single quotes, with any inside closed and escaped.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -696,6 +752,56 @@ mod tests {
     }
 
     #[test]
+    fn sized_starts_pass_the_model_as_launch_flags() {
+        let t = styr_core::size::SizeTable::default();
+        let pick = |agent, size| styr_core::size::resolve(&t, agent, size, None, None, None, None);
+        use styr_core::size::TaskSize::*;
+        let l = "0123456789abcdef";
+        assert_eq!(
+            agent_command(AgentKind::Claude, "claude", l, None),
+            "STYR_PRESET_LAUNCH_ID=0123456789abcdef claude"
+        );
+        assert_eq!(
+            agent_command(
+                AgentKind::Claude,
+                "claude",
+                l,
+                Some(&pick(AgentKind::Claude, Small))
+            ),
+            "STYR_PRESET_LAUNCH_ID=0123456789abcdef claude '--model' 'haiku' '--effort' 'low'"
+        );
+        assert_eq!(
+            agent_command(
+                AgentKind::Codex,
+                "codex",
+                l,
+                Some(&pick(AgentKind::Codex, Large))
+            ),
+            "STYR_PRESET_LAUNCH_ID=0123456789abcdef codex '-c' 'model_reasoning_effort=high'"
+        );
+        assert_eq!(
+            agent_command(
+                AgentKind::Antigravity,
+                "agy",
+                l,
+                Some(&pick(AgentKind::Antigravity, Medium))
+            ),
+            "STYR_PRESET_LAUNCH_ID=0123456789abcdef agy '--effort=medium'"
+        );
+        let opus =
+            styr_core::size::SizeChoice::explicit(AgentKind::Codex, Some("gpt-6.2-sol"), None);
+        assert_eq!(
+            agent_command(AgentKind::Codex, "codex", l, Some(&opus)),
+            "STYR_PRESET_LAUNCH_ID=0123456789abcdef codex '-m' 'gpt-6.2-sol'"
+        );
+        for agent in styr_core::size::SIZED_AGENTS {
+            for size in styr_core::size::TaskSize::ALL {
+                assert!(!agent_command(agent, "x", l, Some(&pick(agent, size))).contains("/model"));
+            }
+        }
+    }
+
+    #[test]
     fn folder_names_are_one_plain_component() {
         for ok in ["app", "my project", "v2.0"] {
             assert!(valid_folder_name(ok).is_ok(), "{ok}");
@@ -716,6 +822,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sized_start_launches_with_flags_and_says_why() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let cwd = home().unwrap().to_string_lossy().into_owned();
+        let req = crate::daemon::sizes::SizeRequest::sized(Some(styr_core::size::SizeAsk::Small));
+        let (agent, size) = d
+            .choose_size(AgentKind::Claude, &req, Some("rename x"))
+            .unwrap();
+        let command = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = command.clone();
+        let session = d
+            .start_session_with(
+                agent,
+                &cwd,
+                Some("rename x".into()),
+                "agent:asker".into(),
+                None,
+                None,
+                size,
+                move |_, _, cmd, _, _| {
+                    *seen.lock().unwrap() = cmd.to_owned();
+                    Ok("fake")
+                },
+            )
+            .unwrap();
+        let cmd = command.lock().unwrap().clone();
+        assert!(
+            cmd.ends_with(" claude '--model' 'haiku' '--effort' 'low'"),
+            "{cmd}"
+        );
+        let s = d.summary(&session).unwrap().unwrap();
+        assert_eq!(s.model.as_deref(), Some("haiku"));
+        let c = s.size.unwrap();
+        assert_eq!(c.why, "small task → haiku (low effort)");
+    }
+
+    #[tokio::test]
     async fn start_session_records_owner_before_launch_and_fails_closed_in_team_mode() {
         let mut store = crate::store::Store::open_in_memory().unwrap();
         store
@@ -733,6 +875,7 @@ mod tests {
             &cwd,
             None,
             "dev1".into(),
+            None,
             None,
             None,
             move |_, _, _, _, _| {
@@ -759,6 +902,7 @@ mod tests {
                 "dev1".into(),
                 None,
                 Some("alice"),
+                None,
                 move |_, _, _, launch, _| {
                     let native = crate::daemon::placeholder_native(AgentKind::Claude, launch);
                     let rec = d_check.session_by_native(&native).unwrap().unwrap();

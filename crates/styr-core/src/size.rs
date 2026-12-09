@@ -160,7 +160,8 @@ impl AgentSizes {
 }
 
 /// The agents that have a size table, in the order they're shown.
-pub const SIZED_AGENTS: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity];
+pub const SIZED_AGENTS: [AgentKind; 3] =
+    [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity];
 
 /// Claude Code's `--effort` levels.
 pub const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -310,7 +311,9 @@ pub fn short_agent(a: AgentKind) -> &'static str {
 /// What a session was started with, and why: kept with the session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SizeChoice {
-    pub size: TaskSize,
+    /// None: no size was given, only a model or effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TaskSize>,
     /// Guessed from the prompt (`auto`), not said by whoever handed out the work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inferred: bool,
@@ -322,14 +325,34 @@ pub struct SizeChoice {
     pub why: String,
 }
 
+impl SizeChoice {
+    /// Only a model and/or effort, asked for by name.
+    pub fn explicit(agent: AgentKind, model: Option<&str>, effort: Option<&str>) -> Self {
+        let mut why = match model {
+            Some(m) => format!("{m} asked for"),
+            None => format!("{} default model", short_agent(agent)),
+        };
+        if let Some(e) = effort {
+            why.push_str(&format!(" ({e} effort)"));
+        }
+        Self {
+            size: None,
+            inferred: false,
+            model: model.map(Into::into),
+            effort: effort.map(Into::into),
+            why,
+        }
+    }
+}
+
 /// The model and effort for `size` on `agent`. An explicit model (or effort) wins
-/// over the table. `routed`: why the agent isn't the one asked for (a budget
-/// fallback), said in `why`.
+/// over the table. `guessed`: the size was inferred from the prompt, from these
+/// signals. `routed`: why the agent isn't the one asked for (a budget fallback).
 pub fn resolve(
     table: &SizeTable,
     agent: AgentKind,
     size: TaskSize,
-    inferred: bool,
+    guessed: Option<&str>,
     explicit_model: Option<&str>,
     explicit_effort: Option<&str>,
     routed: Option<&str>,
@@ -341,19 +364,15 @@ pub fn resolve(
     let effort = explicit_effort
         .map(str::to_owned)
         .or_else(|| entry.effort.clone());
-    let what = SizeEntry {
-        model: model.clone(),
-        effort: effort.clone(),
-    };
-    let model_part = match &what.model {
+    let model_part = match &model {
         Some(m) => m.clone(),
         None => format!("{} default", short_agent(agent)),
     };
-    let mut why = format!(
-        "{}{size} task → {model_part}",
-        if inferred { "guessed " } else { "" }
-    );
-    if let Some(e) = &what.effort {
+    let mut why = match guessed {
+        Some(signals) => format!("guessed {size} task ({signals}) → {model_part}"),
+        None => format!("{size} task → {model_part}"),
+    };
+    if let Some(e) = &effort {
         why.push_str(&format!(" ({e} effort)"));
     }
     if explicit_model.is_some() && entry.model.as_deref() != explicit_model {
@@ -363,8 +382,8 @@ pub fn resolve(
         why.push_str(&format!("; {r}"));
     }
     SizeChoice {
-        size,
-        inferred,
+        size: Some(size),
+        inferred: guessed.is_some(),
         model,
         effort,
         why,
@@ -468,7 +487,9 @@ fn looks_like_file(w: &str) -> bool {
         && (2..=5).contains(&ext.len())
         && ext.chars().all(|c| c.is_ascii_alphanumeric())
         && ext.chars().any(|c| c.is_ascii_alphabetic())
-        && stem.chars().all(|c| c.is_ascii_alphanumeric() || "/_-.".contains(c))
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_-.".contains(c))
 }
 
 /// A rough, cheap guess of a task's size from its prompt: its length, words like
@@ -566,9 +587,7 @@ pub struct SizeStat {
 /// A line suggesting a bigger model for a size whose small-model runs fail checks
 /// much more often than the next size's in the same repo.
 pub fn suggestion(stats: &[SizeStat]) -> Vec<String> {
-    let rate = |s: &SizeStat| {
-        (s.checked >= 3).then(|| s.checks_failed as f32 / s.checked as f32)
-    };
+    let rate = |s: &SizeStat| (s.checked >= 3).then(|| s.checks_failed as f32 / s.checked as f32);
     let mut out = vec![];
     for s in stats.iter().filter(|s| s.size == TaskSize::Small) {
         let Some(r) = rate(s) else { continue };
@@ -647,63 +666,118 @@ mod tests {
         let t = SizeTable::default();
         let c = |s| t.entry(AgentKind::Claude, s);
         assert_eq!(c(TaskSize::Small), SizeEntry::new(Some("haiku"), "low"));
-        assert_eq!(c(TaskSize::Medium), SizeEntry::new(Some("sonnet"), "medium"));
+        assert_eq!(
+            c(TaskSize::Medium),
+            SizeEntry::new(Some("sonnet"), "medium")
+        );
         assert_eq!(c(TaskSize::Large), SizeEntry::new(Some("opus"), "high"));
         for a in [AgentKind::Codex, AgentKind::Antigravity] {
             assert_eq!(t.entry(a, TaskSize::Small), SizeEntry::new(None, "low"));
             assert_eq!(t.entry(a, TaskSize::Large), SizeEntry::new(None, "high"));
         }
-        assert_eq!(t.entry(AgentKind::Pty, TaskSize::Large), SizeEntry::default());
+        assert_eq!(
+            t.entry(AgentKind::Pty, TaskSize::Large),
+            SizeEntry::default()
+        );
         assert!(t.text().contains("claude:\n  small  haiku, low effort\n"));
-        assert!(t.text().contains("agy:\n  small  default model, low effort\n"));
+        assert!(
+            t.text()
+                .contains("agy:\n  small  default model, low effort\n")
+        );
     }
 
     #[test]
     fn edits_check_names_and_survive_a_round_trip() {
         let mut t = SizeTable::default();
-        t.set(AgentKind::Claude, TaskSize::Small, "sonnet", None).unwrap();
+        t.set(AgentKind::Claude, TaskSize::Small, "sonnet", None)
+            .unwrap();
         assert_eq!(
             t.entry(AgentKind::Claude, TaskSize::Small),
             SizeEntry::new(Some("sonnet"), "low"),
             "no effort given: the old one stays"
         );
-        t.set(AgentKind::Codex, TaskSize::Large, "gpt-6.2-sol", Some("xhigh"))
-            .unwrap();
-        t.set(AgentKind::Antigravity, TaskSize::Medium, "default", Some("default"))
-            .unwrap();
+        t.set(
+            AgentKind::Codex,
+            TaskSize::Large,
+            "gpt-6.2-sol",
+            Some("xhigh"),
+        )
+        .unwrap();
+        t.set(
+            AgentKind::Antigravity,
+            TaskSize::Medium,
+            "default",
+            Some("default"),
+        )
+        .unwrap();
         assert_eq!(
             t.entry(AgentKind::Antigravity, TaskSize::Medium),
             SizeEntry::default()
         );
-        assert!(t.set(AgentKind::Claude, TaskSize::Small, "x; rm", None).is_err());
-        assert!(t.set(AgentKind::Claude, TaskSize::Small, "--evil", None).is_err());
-        assert!(t.set(AgentKind::Claude, TaskSize::Small, "opus", Some("huge")).is_err());
+        assert!(
+            t.set(AgentKind::Claude, TaskSize::Small, "x; rm", None)
+                .is_err()
+        );
+        assert!(
+            t.set(AgentKind::Claude, TaskSize::Small, "--evil", None)
+                .is_err()
+        );
+        assert!(
+            t.set(AgentKind::Claude, TaskSize::Small, "opus", Some("huge"))
+                .is_err()
+        );
         assert!(t.set(AgentKind::Pty, TaskSize::Small, "x", None).is_err());
 
         let json = serde_json::to_string(&t).unwrap();
         assert_eq!(SizeTable::from_stored(Some(&json)), t);
         // Unreadable or partial: the defaults fill in.
         assert_eq!(SizeTable::from_stored(Some("nope")), SizeTable::default());
-        let partial = r#"{"agents":[{"agent":"codex","small":{"model":"m1"},"medium":{},"large":{}}]}"#;
+        let partial =
+            r#"{"agents":[{"agent":"codex","small":{"model":"m1"},"medium":{},"large":{}}]}"#;
         let p = SizeTable::from_stored(Some(partial));
-        assert_eq!(p.entry(AgentKind::Codex, TaskSize::Small).model.as_deref(), Some("m1"));
+        assert_eq!(
+            p.entry(AgentKind::Codex, TaskSize::Small).model.as_deref(),
+            Some("m1")
+        );
         assert_eq!(
             p.entry(AgentKind::Claude, TaskSize::Small),
             SizeEntry::new(Some("haiku"), "low")
         );
         t.reset(Some(AgentKind::Codex));
-        assert_eq!(t.agent(AgentKind::Codex), SizeTable::default().agent(AgentKind::Codex));
+        assert_eq!(
+            t.agent(AgentKind::Codex),
+            SizeTable::default().agent(AgentKind::Codex)
+        );
     }
 
     #[test]
     fn resolution_explicit_model_wins_and_routing_says_why() {
         let t = SizeTable::default();
-        let c = resolve(&t, AgentKind::Claude, TaskSize::Small, false, None, None, None);
+        let c = resolve(
+            &t,
+            AgentKind::Claude,
+            TaskSize::Small,
+            None,
+            None,
+            None,
+            None,
+        );
         assert_eq!(c.model.as_deref(), Some("haiku"));
         assert_eq!(c.effort.as_deref(), Some("low"));
         assert_eq!(c.why, "small task → haiku (low effort)");
+        assert_eq!(c.size, Some(TaskSize::Small));
+        let e = SizeChoice::explicit(AgentKind::Claude, Some("opus"), None);
+        assert_eq!((e.size, e.why.as_str()), (None, "opus asked for"));
 
-        let c = resolve(&t, AgentKind::Claude, TaskSize::Small, false, Some("opus"), None, None);
+        let c = resolve(
+            &t,
+            AgentKind::Claude,
+            TaskSize::Small,
+            None,
+            Some("opus"),
+            None,
+            None,
+        );
         assert_eq!(c.model.as_deref(), Some("opus"));
         assert_eq!(c.effort.as_deref(), Some("low"));
         assert!(c.why.ends_with("model asked for"), "{}", c.why);
@@ -714,7 +788,7 @@ mod tests {
             &t,
             AgentKind::Codex,
             TaskSize::Large,
-            true,
+            Some("80 words"),
             None,
             None,
             Some("claude near its limit, so codex"),
@@ -723,14 +797,17 @@ mod tests {
         assert_eq!(c.effort.as_deref(), Some("high"));
         assert_eq!(
             c.why,
-            "guessed large task → codex default (high effort); claude near its limit, so codex"
+            "guessed large task (80 words) → codex default (high effort); claude near its limit, so codex"
         );
     }
 
     #[test]
     fn launch_args_use_each_agents_own_flags() {
         let a = |agent| launch_args(agent, Some("m-1.5"), Some("low"));
-        assert_eq!(a(AgentKind::Claude), ["--model", "m-1.5", "--effort", "low"]);
+        assert_eq!(
+            a(AgentKind::Claude),
+            ["--model", "m-1.5", "--effort", "low"]
+        );
         assert_eq!(
             a(AgentKind::Codex),
             ["-m", "m-1.5", "-c", "model_reasoning_effort=low"]
@@ -768,15 +845,21 @@ mod tests {
         assert_eq!(s("fix the typo in README.md"), TaskSize::Small);
         assert_eq!(s("where is the config loaded?"), TaskSize::Small);
         assert_eq!(
-            s("Add a --json flag to the status command that prints the session list as JSON, and document it in the guide"),
+            s(
+                "Add a --json flag to the status command that prints the session list as JSON, and document it in the guide"
+            ),
             TaskSize::Medium
         );
         assert_eq!(
-            s("Refactor the session store across daemon.rs, store.rs, api.rs and peers.rs so the locking is simpler"),
+            s(
+                "Refactor the session store across daemon.rs, store.rs, api.rs and peers.rs so the locking is simpler"
+            ),
             TaskSize::Large
         );
         assert_eq!(
-            s("Investigate why the push relay drops notifications after a restart and design a fix"),
+            s(
+                "Investigate why the push relay drops notifications after a restart and design a fix"
+            ),
             TaskSize::Large
         );
         let long = "please make the change described here ".repeat(30);
@@ -802,11 +885,19 @@ mod tests {
         };
         let stats = vec![stat(TaskSize::Small, 5, 4), stat(TaskSize::Medium, 4, 0)];
         let text = stats_text(&stats);
-        assert!(text.starts_with("~/work/app\n  claude small   haiku"), "{text}");
+        assert!(
+            text.starts_with("~/work/app\n  claude small   haiku"),
+            "{text}"
+        );
         assert!(text.contains("checks failed 4/5"));
-        assert!(text.contains("suggestion: in ~/work/app, small claude runs (haiku) failed checks 4/5"));
+        assert!(
+            text.contains("suggestion: in ~/work/app, small claude runs (haiku) failed checks 4/5")
+        );
         assert!(suggestion(&[stat(TaskSize::Small, 5, 1)]).is_empty());
-        assert!(suggestion(&[stat(TaskSize::Small, 2, 2)]).is_empty(), "too few runs");
+        assert!(
+            suggestion(&[stat(TaskSize::Small, 2, 2)]).is_empty(),
+            "too few runs"
+        );
         assert!(stats_text(&[]).starts_with("No sized runs yet"));
     }
 }

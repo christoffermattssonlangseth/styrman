@@ -35,10 +35,12 @@ pub struct JobDef {
     pub base: Option<String>,
     pub budget: u32,
     pub enabled: bool,
+    /// The task's size: picks the agent's model and effort from the size table.
+    pub size: Option<styr_core::size::SizeAsk>,
 }
 
-const KEYS: [&str; 9] = [
-    "name", "agent", "prompt", "schedule", "watch", "min_gap", "base", "budget", "enabled",
+const KEYS: [&str; 10] = [
+    "name", "agent", "prompt", "schedule", "watch", "min_gap", "base", "budget", "enabled", "size",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -406,6 +408,13 @@ fn job(mut t: Table) -> Result<JobDef, String> {
             ));
         }
     };
+    let size = match text(&mut t, "size")? {
+        None => None,
+        Some((v, n)) => Some(
+            v.parse()
+                .map_err(|e: String| format!("{}: {e}", job_at(n)))?,
+        ),
+    };
     Ok(JobDef {
         name,
         agent,
@@ -415,6 +424,7 @@ fn job(mut t: Table) -> Result<JobDef, String> {
         base,
         budget,
         enabled,
+        size,
     })
 }
 
@@ -787,6 +797,31 @@ prompt = '''raw \n text'''
         );
         assert_eq!(minutes(&Value::Str("71582789h".into())), None);
         assert_eq!(minutes(&Value::Str("2h".into())), Some(120));
+    }
+
+    #[test]
+    fn a_job_can_say_its_size() {
+        let job = |extra: &str| {
+            parse(&format!(
+                "[[job]]\nname = \"a\"\nagent = \"claude\"\nprompt = \"p\"\nschedule = \"hourly\"\n{extra}"
+            ))
+        };
+        assert_eq!(job("").unwrap()[0].size, None);
+        assert_eq!(
+            job("size = \"small\"").unwrap()[0].size,
+            Some(styr_core::size::SizeAsk::Small)
+        );
+        assert_eq!(
+            job("size = \"auto\"").unwrap()[0].size,
+            Some(styr_core::size::SizeAsk::Auto)
+        );
+        assert!(job("size = \"huge\"").unwrap_err().contains("unknown size"));
+        assert!(job("size = 2").unwrap_err().contains("should be text"));
+        assert!(
+            job("sise = \"small\"")
+                .unwrap_err()
+                .contains("did you mean \"size\"")
+        );
     }
 
     #[test]

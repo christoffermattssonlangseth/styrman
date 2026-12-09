@@ -243,7 +243,36 @@ fn new_session_shapes() {
             compare: None,
             goal: false,
             worktree: false,
+            size: None,
+            model: None,
+            effort: None,
         }
+    );
+    // A size from the app's New session (and a model by name).
+    let m: ClientMsg = serde_json::from_value(json!({"type": "start_session", "agent": "claude",
+        "cwd": "/x", "size": "small", "model": "opus"}))
+    .unwrap();
+    assert!(matches!(
+        m,
+        ClientMsg::StartSession {
+            size: Some(styr_core::size::SizeAsk::Small),
+            model: Some(ref m),
+            effort: None,
+            ..
+        } if m == "opus"
+    ));
+    // A sized session tells the app what it got and why.
+    let c = styr_core::size::SizeChoice {
+        size: Some(styr_core::size::TaskSize::Small),
+        inferred: true,
+        model: Some("haiku".into()),
+        effort: Some("low".into()),
+        why: "guessed small task (4 words) → haiku (low effort)".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&c).unwrap(),
+        json!({"size": "small", "inferred": true, "model": "haiku", "effort": "low",
+            "why": "guessed small task (4 words) → haiku (low effort)"})
     );
     let m: ClientMsg = serde_json::from_value(json!({"type": "start_session", "agent": "claude",
         "cwd": "/Users/me/work/x", "prompt": "hi", "compare": "codex", "goal": true}))

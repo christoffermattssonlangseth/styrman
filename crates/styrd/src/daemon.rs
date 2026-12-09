@@ -98,6 +98,8 @@ pub(crate) mod night;
 pub(crate) mod results;
 #[path = "session_branches.rs"]
 pub(crate) mod session_branches;
+#[path = "sizes.rs"]
+pub(crate) mod sizes;
 #[path = "worktrees.rs"]
 mod worktrees;
 
@@ -1006,6 +1008,12 @@ impl Daemon {
             checks: None,
             own_branch: own_branch.as_ref().map(|b| b.info.branch.clone()),
             own_branch_repo: own_branch.map(|b| b.info.repo),
+            size: inner
+                .store
+                .size_record(&rec.id)
+                .ok()
+                .flatten()
+                .map(|r| r.choice),
         }
     }
 
@@ -3184,6 +3192,9 @@ impl Daemon {
                 base,
                 cmux_workspace,
                 launch_id,
+                size,
+                model,
+                effort,
             } => self
                 .start_from_cli(
                     agent,
@@ -3192,6 +3203,11 @@ impl Daemon {
                     launch_id.as_deref(),
                     cmux_workspace.as_deref(),
                     Some(base.as_deref()),
+                    &sizes::SizeRequest {
+                        size,
+                        model,
+                        effort,
+                    },
                 )
                 .map(|session| Response::SessionStarting { session }),
             Request::StartSession {
@@ -3200,6 +3216,9 @@ impl Daemon {
                 prompt,
                 cmux_workspace,
                 launch_id,
+                size,
+                model,
+                effort,
             } => self
                 .start_from_cli(
                     agent,
@@ -3208,6 +3227,11 @@ impl Daemon {
                     launch_id.as_deref(),
                     cmux_workspace.as_deref(),
                     None,
+                    &sizes::SizeRequest {
+                        size,
+                        model,
+                        effort,
+                    },
                 )
                 .map(|session| Response::SessionStarting { session }),
             Request::ShareLaunch {
@@ -3240,6 +3264,9 @@ impl Daemon {
                 text,
                 wait_secs,
                 cmux_workspace,
+                size,
+                model,
+                effort,
             } => {
                 let wait = wait_secs.map(std::time::Duration::from_secs);
                 self.ask(
@@ -3248,6 +3275,11 @@ impl Daemon {
                     &text,
                     wait,
                     cmux_workspace.as_deref(),
+                    &sizes::SizeRequest {
+                        size,
+                        model,
+                        effort,
+                    },
                 )
                 .await
                 .and_then(|o| match o {
@@ -3548,6 +3580,26 @@ impl Daemon {
             Request::SetAgentWatch { mode } => {
                 self.set_agent_watch_mode(mode).map(|()| Response::Ok)
             }
+            Request::Sizes {
+                set,
+                reset,
+                reset_all,
+            } => (|| {
+                if reset_all {
+                    self.reset_size_table(None)?;
+                } else if let Some(a) = reset {
+                    self.reset_size_table(Some(a))?;
+                }
+                if let Some(e) = set {
+                    self.set_size_entry(e.agent, e.size, &e.model, e.effort.as_deref())?;
+                }
+                Ok(Response::Sizes {
+                    table: self.size_table(),
+                })
+            })(),
+            Request::SizeStats => self
+                .size_stats()
+                .map(|stats| Response::SizeStats { stats }),
             Request::BriefTime { time } => time
                 .map_or(Ok(()), |t| self.set_brief_time(&t))
                 .and_then(|()| self.brief_time())

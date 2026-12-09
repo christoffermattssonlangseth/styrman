@@ -114,8 +114,19 @@ enum Cmd {
     },
     /// Settings: `styr config agent-watch on|all|off` (check new agent versions on
     /// their own; `all` also pushes passing checks); `styr config brief-time 08:00|off`
-    /// (a daily morning-brief push).
-    Config { key: String, value: Option<String> },
+    /// (a daily morning-brief push); `styr config sizes [--stats]` (the model each
+    /// task size gets, per agent, and how sized runs went); `styr config size
+    /// <agent> <small|medium|large> <model|default> [effort]` (change one; `styr
+    /// config size <agent|all> reset` puts the defaults back).
+    Config {
+        key: String,
+        value: Option<String>,
+        /// More values (`styr config size claude small haiku low`).
+        rest: Vec<String>,
+        /// With `sizes`: how sized runs went, per repo and size.
+        #[arg(long)]
+        stats: bool,
+    },
     /// Check that styrd is running.
     Ping,
     /// How the phone reaches this machine (Tailscale, local network); `restart` restarts Tailscale.
@@ -279,6 +290,8 @@ enum Cmd {
         dir: Option<std::path::PathBuf>,
         /// An optional first message, typed in once the agent is ready.
         prompt: Vec<String>,
+        #[command(flatten)]
+        sized: SizeArgs,
     },
     /// Review the branch of an isolated session.
     Branch {
@@ -312,6 +325,9 @@ enum Cmd {
         /// How long to wait for the reply, in seconds.
         #[arg(long, default_value_t = 600)]
         timeout: u64,
+        /// Used when the agent has to be started for this.
+        #[command(flatten)]
+        sized: SizeArgs,
     },
     /// Show files on the phone, in this agent session: figures, screenshots, PDFs.
     /// Meant for agents, for something the user would want to see.
@@ -1129,7 +1145,12 @@ fn main() -> Result<()> {
         Cmd::Usage { json } => usage(json)?,
         Cmd::Agents { json } => agents(json)?,
         Cmd::Brief { hours, json } => brief(hours, json)?,
-        Cmd::Config { key, value } => config(&key, value.as_deref())?,
+        Cmd::Config {
+            key,
+            value,
+            rest,
+            stats,
+        } => config(&key, value.as_deref(), &rest, stats)?,
         Cmd::Pair { url, json, person } => pair_for(url, json, person)?,
         Cmd::Setup { yes } => setup::setup(yes)?,
         Cmd::Doctor {
@@ -1257,6 +1278,7 @@ fn main() -> Result<()> {
             text,
             no_wait,
             timeout,
+            sized,
         } => {
             let text = text.join(" ");
             let launch_id = std::env::var("STYR_LAUNCH_ID")
@@ -1273,6 +1295,9 @@ fn main() -> Result<()> {
                     cmux_workspace: std::env::var("CMUX_WORKSPACE_ID")
                         .ok()
                         .filter(|w| !w.is_empty()),
+                    size: sized.size,
+                    model: sized.model,
+                    effort: sized.effort,
                 })?;
             match r {
                 Response::AskReply {
@@ -1400,7 +1425,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::New { agent, dir, prompt, worktree, base } => {
+        Cmd::New { agent, dir, prompt, worktree, base, sized } => {
             let agent = if agent == "auto" {
                 let Response::Picked { agent, why } = call(Request::PickAgent)? else {
                     bail!("unexpected reply from styrd (is it older than this styr?)");
@@ -1417,10 +1442,13 @@ fn main() -> Result<()> {
             // Opening the tab can take longer than the usual 5 s (no cmux: tmux or
             // Terminal instead); timing out here said "failed" for a session that started.
             let launch_id = std::env::var("STYR_LAUNCH_ID").ok().filter(|s| !s.is_empty());
+            let SizeArgs { size, model, effort } = sized;
             let request = if worktree {
-                Request::StartWorktreeSession { agent, cwd, prompt, base, cmux_workspace, launch_id }
+                Request::StartWorktreeSession {
+                    agent, cwd, prompt, base, cmux_workspace, launch_id, size, model, effort,
+                }
             } else {
-                Request::StartSession { agent, cwd, prompt, cmux_workspace, launch_id }
+                Request::StartSession { agent, cwd, prompt, cmux_workspace, launch_id, size, model, effort }
             };
             let started = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
                 .with_timeout(Some(std::time::Duration::from_secs(60)))
@@ -1799,8 +1827,8 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
     }
     let now = now_ms();
     println!(
-        "{:<10} {:<12} {:<15} {:<7} {:>8}  {}",
-        "ID", "AGENT", "STATUS", "SHARED", "UPDATED", "CWD"
+        "{:<10} {:<12} {:<15} {:<7} {:>8}  {:<16} {}",
+        "ID", "AGENT", "STATUS", "SHARED", "UPDATED", "MODEL", "CWD"
     );
     for s in sessions {
         let status = match s.status {
@@ -1815,14 +1843,36 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
             cwd.push_str(" [own branch]");
         }
         println!(
-            "{:<10} {:<12} {:<15} {:<7} {:>8}  {}",
+            "{:<10} {:<12} {:<15} {:<7} {:>8}  {:<16} {}",
             &s.id.as_str()[s.id.as_str().len().saturating_sub(8)..],
             s.agent.to_string(),
             status,
             if s.shared { "yes" } else { "no" },
             ago(now - s.updated_ms),
+            model_column(s),
             cwd
         );
+        if let Some(c) = &s.size {
+            println!("{:<10} ({})", "", c.why);
+        }
+    }
+}
+
+/// "haiku/low", "opus", "-": the model (and effort) a session runs with.
+fn model_column(s: &SessionSummary) -> String {
+    let model = s
+        .model
+        .as_deref()
+        .or_else(|| s.size.as_ref().and_then(|c| c.model.as_deref()));
+    let effort = s
+        .effort
+        .as_deref()
+        .or_else(|| s.size.as_ref().and_then(|c| c.effort.as_deref()));
+    match (model, effort) {
+        (Some(m), Some(e)) => format!("{m}/{e}"),
+        (Some(m), None) => m.to_owned(),
+        (None, Some(e)) => format!("default/{e}"),
+        (None, None) => "-".into(),
     }
 }
 
@@ -2265,6 +2315,23 @@ fn brief_text(b: &styr_core::morning::MorningBrief, now_ms: i64) -> String {
 
 /// `styr agents`: versions, checks, recent updates and unread-menu captures.
 /// "claude", "codex", "agy" (or "antigravity").
+/// `--size`, `--model`, `--effort` on `styr new` and `styr ask`.
+#[derive(clap::Args, Debug, Default)]
+struct SizeArgs {
+    /// How big the task is: small (a lookup, a rename, a one-file fix), medium (a
+    /// feature in a few files), large (design, a tricky bug, a wide refactor), or
+    /// auto (guessed roughly from the prompt). Picks the agent's model and effort
+    /// (`styr config sizes`).
+    #[arg(long)]
+    size: Option<styr_core::size::SizeAsk>,
+    /// A model by name (the agent's own, e.g. opus); wins over --size.
+    #[arg(long)]
+    model: Option<String>,
+    /// A reasoning effort by name (low, medium, high, …); wins over --size.
+    #[arg(long)]
+    effort: Option<String>,
+}
+
 fn parse_agent(s: &str) -> Result<AgentKind> {
     match s {
         "agy" => Ok(AgentKind::Antigravity),
@@ -2388,8 +2455,33 @@ fn ago_at(at_ms: i64) -> String {
 }
 
 /// `styr config <key> [value]`.
-fn config(key: &str, value: Option<&str>) -> Result<()> {
+fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Result<()> {
     match key {
+        "sizes" => {
+            if stats {
+                let Response::SizeStats { stats } = call(Request::SizeStats)? else {
+                    anyhow::bail!("unexpected reply from styrd (is it older than this styr?)");
+                };
+                print!("{}", styr_core::size::stats_text(&stats));
+                return Ok(());
+            }
+            let table = sizes_call(None, None, false)?;
+            print!("{}", table.text());
+            println!(
+                "\nChange one: styr config size <agent> <small|medium|large> <model|default> [effort]"
+            );
+            Ok(())
+        }
+        "size" => {
+            let edit = size_edit(value, rest)?;
+            let table = match edit {
+                SizeCmd::Set(e) => sizes_call(Some(e), None, false)?,
+                SizeCmd::Reset(None) => sizes_call(None, None, true)?,
+                SizeCmd::Reset(Some(a)) => sizes_call(None, Some(a), false)?,
+            };
+            print!("{}", table.text());
+            Ok(())
+        }
         "agent-watch" => {
             if let Some(v) = value {
                 let mode: styr_core::ipc::AgentWatchMode =
@@ -2427,13 +2519,111 @@ fn config(key: &str, value: Option<&str>) -> Result<()> {
             }
             Ok(())
         }
-        other => anyhow::bail!("unknown setting '{other}' (known: agent-watch, brief-time)"),
+        other => anyhow::bail!(
+            "unknown setting '{other}' (known: agent-watch, brief-time, sizes, size)"
+        ),
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum SizeCmd {
+    Set(styr_core::ipc::SizeEdit),
+    /// None: every agent.
+    Reset(Option<AgentKind>),
+}
+
+/// `styr config size <agent> <size> <model> [effort]`, or `<agent|all> reset`.
+fn size_edit(agent: Option<&str>, rest: &[String]) -> Result<SizeCmd> {
+    const USAGE: &str =
+        "usage: styr config size <claude|codex|agy> <small|medium|large> <model|default> [effort]";
+    let agent = agent.context(USAGE)?;
+    if rest.first().map(String::as_str) == Some("reset") && rest.len() == 1 {
+        return Ok(SizeCmd::Reset(match agent {
+            "all" => None,
+            a => Some(parse_agent(a)?),
+        }));
+    }
+    let [size, model, effort @ ..] = rest else {
+        anyhow::bail!(USAGE);
+    };
+    anyhow::ensure!(effort.len() <= 1, USAGE);
+    Ok(SizeCmd::Set(styr_core::ipc::SizeEdit {
+        agent: parse_agent(agent)?,
+        size: size.parse().map_err(|e: String| anyhow::anyhow!(e))?,
+        model: model.clone(),
+        effort: effort.first().cloned(),
+    }))
+}
+
+fn sizes_call(
+    set: Option<styr_core::ipc::SizeEdit>,
+    reset: Option<AgentKind>,
+    reset_all: bool,
+) -> Result<styr_core::size::SizeTable> {
+    let Response::Sizes { table } = call(Request::Sizes {
+        set,
+        reset,
+        reset_all,
+    })?
+    else {
+        anyhow::bail!("unexpected reply from styrd (is it older than this styr?)");
+    };
+    Ok(table)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_config_arguments() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            size_edit(Some("claude"), &v(&["small", "sonnet", "low"])).unwrap(),
+            SizeCmd::Set(styr_core::ipc::SizeEdit {
+                agent: AgentKind::Claude,
+                size: styr_core::size::TaskSize::Small,
+                model: "sonnet".into(),
+                effort: Some("low".into()),
+            })
+        );
+        assert!(matches!(
+            size_edit(Some("agy"), &v(&["large", "default"])).unwrap(),
+            SizeCmd::Set(e) if e.agent == AgentKind::Antigravity && e.effort.is_none()
+        ));
+        assert_eq!(
+            size_edit(Some("all"), &v(&["reset"])).unwrap(),
+            SizeCmd::Reset(None)
+        );
+        assert_eq!(
+            size_edit(Some("codex"), &v(&["reset"])).unwrap(),
+            SizeCmd::Reset(Some(AgentKind::Codex))
+        );
+        assert!(size_edit(None, &[]).is_err());
+        assert!(size_edit(Some("claude"), &v(&["huge", "opus"])).is_err());
+        assert!(size_edit(Some("claude"), &v(&["small"])).is_err());
+        assert!(size_edit(Some("claude"), &v(&["small", "a", "b", "c"])).is_err());
+    }
+
+    #[test]
+    fn new_and_ask_take_a_size() {
+        let cli = Cli::try_parse_from(["styr", "new", "claude", "--size", "small", "fix", "it"]).unwrap();
+        let Cmd::New { sized, prompt, .. } = cli.cmd else {
+            panic!()
+        };
+        assert_eq!(sized.size, Some(styr_core::size::SizeAsk::Small));
+        assert_eq!(prompt, ["fix", "it"]);
+        let cli = Cli::try_parse_from([
+            "styr", "ask", "codex", "--size", "auto", "--model", "gpt-x", "why?",
+        ])
+        .unwrap();
+        let Cmd::Ask { sized, .. } = cli.cmd else {
+            panic!()
+        };
+        assert_eq!(sized.size, Some(styr_core::size::SizeAsk::Auto));
+        assert_eq!(sized.model.as_deref(), Some("gpt-x"));
+        assert!(Cli::try_parse_from(["styr", "new", "claude", "--size", "huge"]).is_err());
+    }
 
     #[test]
     fn brief_prints_three_sections() {

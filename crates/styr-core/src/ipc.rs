@@ -270,6 +270,13 @@ pub enum Request {
         /// as a tab there, beside the agent that asked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cmux_workspace: Option<String>,
+        /// Used when the agent has to be started for this (see `StartSession`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<crate::size::SizeAsk>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     /// Answer an open permission or question as the phone would (`styr doctor
     /// --live`, tests). The local socket is the user's own, like the terminal.
@@ -348,6 +355,19 @@ pub enum Request {
     DeckCancel {
         id: String,
     },
+    /// The size → model table (`styr config sizes`); with `set`, change one cell
+    /// first; with `reset`, put an agent (or, with `reset_all`, every agent) back
+    /// to the defaults. Answered with `Sizes`.
+    Sizes {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<SizeEdit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset: Option<AgentKind>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset_all: bool,
+    },
+    /// How sized runs went, per repo and size (`styr config sizes --stats`).
+    SizeStats,
     /// Register with a push relay (`styr push relay <url>`).
     PushRelay {
         url: String,
@@ -363,6 +383,14 @@ pub enum Request {
         base: Option<String>,
         cmux_workspace: Option<String>,
         launch_id: Option<String>,
+        /// The task's size (`--size`): picks the model and effort from the size
+        /// table; `model`/`effort` given by name win over it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<crate::size::SizeAsk>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     /// Start `agent` in `cwd` in a new cmux tab, shared with the phone (`styr new`).
     StartSession {
@@ -378,6 +406,14 @@ pub enum Request {
         /// helper, which phones then show under that agent's session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_id: Option<String>,
+        /// The task's size (`--size`): picks the model and effort from the size
+        /// table; `model`/`effort` given by name win over it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<crate::size::SizeAsk>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     /// `/styr` caught by a `styr <agent>` terminal wrapper (Codex rejects unknown
     /// slash commands before any hook sees them).
@@ -614,6 +650,12 @@ pub enum Response {
         agent: AgentKind,
         why: String,
     },
+    Sizes {
+        table: crate::size::SizeTable,
+    },
+    SizeStats {
+        stats: Vec<crate::size::SizeStat>,
+    },
     Agents {
         agents: Vec<AgentVersionInfo>,
         updates: Vec<AgentUpdate>,
@@ -761,6 +803,17 @@ pub struct PersonInfo {
     pub devices: Vec<String>,
 }
 
+/// One cell of the size table to change (`styr config size <agent> <size> <model> [effort]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SizeEdit {
+    pub agent: AgentKind,
+    pub size: crate::size::TaskSize,
+    /// "default": the agent's own.
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
 /// Metadata an adapter learned about a session; `None` fields leave stored values alone.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SessionUpdate {
@@ -847,6 +900,9 @@ pub struct SessionSummary {
     pub own_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_branch_repo: Option<String>,
+    /// The size it was started with, the model and effort that gave, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::size::SizeChoice>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

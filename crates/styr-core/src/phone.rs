@@ -506,6 +506,15 @@ pub enum ClientMsg {
         /// Make the first message the new session's goal brief.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         goal: bool,
+        /// The task's size: the agent starts with the model and effort the size
+        /// table gives (the session's `size` says which, and why).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<crate::size::SizeAsk>,
+        /// A model (and effort) by name: wins over the size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     GetSessionBranches,
     ReviewSessionBranch {
