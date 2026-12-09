@@ -177,8 +177,8 @@ Run `styrd` on a Linux server or VPS and your agents keep working when the lapto
 
 You need:
 
-- Linux on x86_64 or arm64 with systemd (built and tested on Debian 12; any current distribution should do).
-- `curl` (to download the release). Nothing else: the binaries are static and run on any distribution.
+- Linux on x86_64 or arm64 with systemd. The release binaries are static (musl), so the distribution and its glibc don't matter; tested on Debian 12.
+- `curl`, to download the release (no Rust needed).
 - Tailscale on the server, signed in to the same tailnet as your phone. Don't forward styrd's port to the internet.
 - `tmux`: sessions you start from the phone run in tmux on Linux.
 - The agents themselves (`claude`, `codex`, `agy`), installed and signed in **on the server**, as the user styrd runs as.
@@ -216,8 +216,9 @@ Not on Linux yet:
 - **cmux**: it's a Mac app. Sessions from the phone use tmux instead.
 - **Read-aloud voices** (`styr voice`, Kokoro): Apple Silicon Macs only.
 - **Tailscale self-repair** (`styr net restart` and the automatic restart when the tunnel breaks): `tailscale down/up` needs root on Linux, so it's off. To allow it, run `sudo tailscale set --operator=$USER` and set `STYR_TAILSCALE_HEAL=1` for the service (`systemctl --user edit styrd`).
-- **Usage monitoring** reads a Mac app's snapshot, so it shows nothing on a server.
-- No packages (apt, Homebrew on Linux) or prebuilt binaries; some CLI messages still say "Mac".
+- **Usage monitoring** (headroom per plan) comes from Karv, a Mac app, so a server has none: the app says so on its Usage screen, and the pipeline dispatches tasks there without a quota guard.
+- **Packages**: no apt or Homebrew-on-Linux package; install with the script above (it updates, too).
+- **Wording**: a few places still say "Mac" when they mean the machine: `styr setup`'s and `styr doctor`'s messages, and some text in the iPhone app.
 
 On a server with a shared private network (a cloud VPC), you can turn off the local-network listener with `STYR_LAN=0` (`systemctl --user edit styrd`, then add `Environment=STYR_LAN=0` under `[Service]`). It already needs a paired device's token and TLS with a pinned certificate, and offers no pairing.
 
