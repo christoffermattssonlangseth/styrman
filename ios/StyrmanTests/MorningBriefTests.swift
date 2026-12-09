@@ -34,6 +34,36 @@ struct MorningBriefTests {
         #expect(MorningBrief.span(ms: b.untilMs - b.sinceMs) == "the last 16 hours")
     }
 
+    @Test func nightsJoinTheBriefAndItsHeadline() throws {
+        let json = """
+        {"type": "morning_brief", "brief": {
+          "since_ms": 1000, "until_ms": 2000, "worked": [], "waiting": [], "broke": [],
+          "nights": [{"id": "n1", "name": "wide", "title": "Wide", "kind": "explore",
+                      "state": "reported", "headline": "Night wide: 3 leads, 5 dead ends",
+                      "result_id": "r1", "finished_ms": 1500}]
+        }}
+        """
+        guard case .morningBrief(let b) = try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8)) else {
+            Issue.record("expected .morningBrief")
+            return
+        }
+        #expect(b.nights.first?.resultId == "r1")
+        #expect(!b.isEmpty)
+        #expect(b.headline == "Night wide: 3 leads, 5 dead ends")
+    }
+
+    @Test func aTriedIdeaSaysSo() throws {
+        let r = try JSONDecoder().decode(
+            RemoteIdea.self,
+            from: Data(#"{"id": "i", "folder": "/w", "text": "t", "created_ms": 1, "tried": "tried 9 Dec, branch ready"}"#.utf8)
+        )
+        #expect(r.tried == "tried 9 Dec, branch ready")
+        let plain = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(RemoteIdea(id: "i", folder: "/w", text: "t", createdMs: 1))
+        ) as? [String: Any]
+        #expect(plain?["tried"] == nil)
+    }
+
     @Test func headlineAndSpanRead() {
         #expect(MorningBrief.headline(worked: 0, waiting: 0, broke: 0) == "All quiet")
         #expect(MorningBrief.headline(worked: 4, waiting: 0, broke: 1) == "4 sessions worked, 1 broke")

@@ -16,6 +16,8 @@ struct Idea: Codable, Identifiable, Hashable {
     var machine: String?
     /// The Mac has it.
     var synced = false
+    /// A night tried it ("tried 9 Dec, branch ready"), as the Mac says.
+    var tried: String?
 
     var folderName: String? { folder.map { ($0 as NSString).lastPathComponent } }
 
@@ -90,6 +92,7 @@ final class IdeasStore {
                 seen.insert(r.id)
                 var i = idea
                 if idea.synced || i.text == r.text { i.text = r.text; i.folder = r.folder; i.synced = true }
+                i.tried = r.tried
                 out.append(i)
             } else if !idea.synced {
                 out.append(idea)
@@ -97,7 +100,7 @@ final class IdeasStore {
         }
         for r in list where !seen.contains(r.id) {
             out.append(Idea(id: r.id, text: r.text, created: Date(timeIntervalSince1970: Double(r.createdMs) / 1000),
-                            folder: r.folder, machine: machine, synced: true))
+                            folder: r.folder, machine: machine, synced: true, tried: r.tried))
         }
         ideas = out.sorted { $0.created < $1.created }
         save()
@@ -307,6 +310,11 @@ struct IdeasList: View {
     private func row(_ idea: Idea) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(idea.text).lineLimit(5)
+            if let tried = idea.tried {
+                Label(tried, systemImage: "moon.stars")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+            }
             HStack(spacing: 10) {
                 syncLabel(idea)
                 Text(idea.created, format: .relative(presentation: .named))

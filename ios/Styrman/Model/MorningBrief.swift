@@ -11,6 +11,26 @@ struct MorningBrief: Codable, Equatable, Sendable {
     let waiting: [Waiting]
     let broke: [Broke]
     let jobs: [JobRun]
+    /// Night runs that finished in the window (their notebook or report).
+    let nights: [Night]
+
+    struct Night: Codable, Equatable, Sendable, Identifiable {
+        let id: String
+        let name: String
+        let title: String
+        let kind: String
+        let state: String
+        /// "Night wide: 3 leads, 5 dead ends"
+        let headline: String
+        let resultId: String?
+        let finishedMs: Int64
+
+        enum CodingKeys: String, CodingKey {
+            case id, name, title, kind, state, headline
+            case resultId = "result_id"
+            case finishedMs = "finished_ms"
+        }
+    }
 
     struct Work: Codable, Equatable, Sendable, Identifiable {
         let session: String
@@ -115,18 +135,22 @@ struct MorningBrief: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case worked, waiting, broke, jobs
+        case worked, waiting, broke, jobs, nights
         case sinceMs = "since_ms"
         case untilMs = "until_ms"
     }
 
-    init(sinceMs: Int64, untilMs: Int64, worked: [Work], waiting: [Waiting], broke: [Broke], jobs: [JobRun] = []) {
+    init(
+        sinceMs: Int64, untilMs: Int64, worked: [Work], waiting: [Waiting], broke: [Broke],
+        jobs: [JobRun] = [], nights: [Night] = []
+    ) {
         self.sinceMs = sinceMs
         self.untilMs = untilMs
         self.worked = worked
         self.waiting = waiting
         self.broke = broke
         self.jobs = jobs
+        self.nights = nights
     }
 
     init(from decoder: Decoder) throws {
@@ -137,9 +161,10 @@ struct MorningBrief: Codable, Equatable, Sendable {
         waiting = try c.decodeIfPresent(Lossy<Waiting>.self, forKey: .waiting)?.values ?? []
         broke = try c.decodeIfPresent(Lossy<Broke>.self, forKey: .broke)?.values ?? []
         jobs = try c.decodeIfPresent(Lossy<JobRun>.self, forKey: .jobs)?.values ?? []
+        nights = try c.decodeIfPresent(Lossy<Night>.self, forKey: .nights)?.values ?? []
     }
 
-    var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty }
+    var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty && nights.isEmpty }
 
     /// "4 sessions worked, 2 waiting for you, 1 broke", as the push says it.
     static func headline(worked: Int, waiting: Int, broke: Int) -> String {
@@ -163,8 +188,10 @@ struct MorningBrief: Codable, Equatable, Sendable {
 
     var headline: String {
         let activity = Self.headline(worked: worked.count, waiting: waiting.count, broke: broke.count)
-        guard let jobsHeadline else { return activity }
-        return activity == "All quiet" ? jobsHeadline : "\(activity) · \(jobsHeadline)"
+        let extra = ([jobsHeadline] + nights.map(\.headline)).compactMap { $0 }
+        guard !extra.isEmpty else { return activity }
+        let more = extra.joined(separator: " · ")
+        return activity == "All quiet" ? more : "\(activity) · \(more)"
     }
 
     /// "the last 16 hours", "the last 25 minutes"

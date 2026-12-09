@@ -732,7 +732,7 @@ extension DaemonConnection {
 
         let exploreJSON = """
         {
-          "id": "01JNIGHT003", "name": "explore-tool-loops", "title": "Explore faster tool loops",
+          "id": "01JNIGHT003", "name": "tool-loops", "title": "Explore faster tool loops",
           "kind": "explore", "folder": "/Users/me/work/beacon", "machine": "studio",
           "state": "reported",
           "plan_sha256": "7c04d9aa3312ef01", "locked_ms": 1764950400000,
@@ -740,24 +740,51 @@ extension DaemonConnection {
           "started_ms": 1764954010000, "finished_ms": 1764998000000,
           "variants": [],
           "stages": [
-            {"name": "build", "started_ms": 1764954010000, "finished_ms": 1764995000000},
-            {"name": "analyse", "started_ms": 1764995000000, "finished_ms": 1764998000000}
+            {"name": "explore", "started_ms": 1764954010000, "finished_ms": 1764995000000},
+            {"name": "notebook", "started_ms": 1764995000000, "finished_ms": 1764998000000}
           ],
-          "flaky_tasks": null, "holdout_tasks": null,
-          "report_result_id": null,
+          "flaky_tasks": 0, "holdout_tasks": 0,
+          "report_result_id": "res-notebook-003",
+          "attempts": [
+            {"index": 0, "agent": "codex", "title": "Cache tool schemas", "idea_id": "i9", "idea_number": 2,
+             "session": "s-a1", "branch": "night/tool-loops/1-codex", "state": "done",
+             "started_ms": 1764954010000, "finished_ms": 1764957000000, "minutes": 60, "progress": 1.0,
+             "outcome": "lead"},
+            {"index": 1, "agent": "claude", "title": "Batch consecutive file reads",
+             "session": "s-a2", "branch": "night/tool-loops/2-claude", "state": "done",
+             "started_ms": 1764954010000, "finished_ms": 1764957600000, "minutes": 60, "progress": 1.0,
+             "outcome": "lead"},
+            {"index": 2, "agent": "claude", "title": "Smaller model for edits",
+             "session": "s-a3", "state": "stopped",
+             "started_ms": 1764954010000, "finished_ms": 1764957610000, "minutes": 60, "progress": 1.0,
+             "note": "stopped: its 60 minutes were up", "outcome": "dead_end"},
+            {"index": 3, "agent": "codex", "title": "Make tool loops faster", "state": "skipped",
+             "minutes": 60, "progress": 0.0, "note": "skipped: codex near its limit (5h 93%)"}
+          ],
           "notebook": {
+            "headline": "Night tool-loops: 2 leads, 2 dead ends, 1 action refused",
+            "allowed": 14,
             "leads": [
-              {"title": "Cache tool schemas", "evidence": "Cut prompt tokens by 18% and trimmed median latency 4.2s across 24 sample tasks (exploratory).",
-               "result_ids": ["res-lead-01", "res-lead-02"], "branch": "night/explore-tool-loops/lead-1"},
-              {"title": "Batch consecutive file reads", "evidence": "Reduced round-trips from 6 to 2 on multi-file refactors (exploratory).",
-               "result_ids": ["res-lead-03"], "branch": "night/explore-tool-loops/lead-2"}
+              {"title": "Cache tool schemas", "evidence": "2 commits · checks passed · log: prompt tokens down 18% on 24 sample tasks · eval score 0.81 (base 0.77), exploratory",
+               "result_ids": ["res-lead-01", "res-lead-02"], "branch": "night/tool-loops/1-codex",
+               "attempt": 0, "agent": "codex", "session": "s-a1", "commits": 2,
+               "checks_state": "passed", "checks": "cargo test passed",
+               "eval": [{"name": "score", "value": 0.81, "base": 0.77}, {"name": "seconds", "value": 41.2, "base": 45.4}],
+               "log": "# Cache tool schemas\\n\\nTried: keep the tool schemas in a cached prefix.\\n\\nOutcome: lead, prompt tokens down on every sample task.",
+               "idea_id": "i9"},
+              {"title": "Batch consecutive file reads", "evidence": "1 commit · checks passed · log: round-trips 6 → 2 on multi-file refactors",
+               "result_ids": ["res-lead-03"], "branch": "night/tool-loops/2-claude",
+               "attempt": 1, "agent": "claude", "session": "s-a2", "commits": 1, "checks_state": "passed"}
             ],
             "dead_ends": [
-              {"title": "Smaller model for edits", "why": "score dropped 6 points on multi-file diffs"},
-              {"title": "Disable streaming parser", "why": "time-to-first-token regressed by 1.8s"}
+              {"title": "Smaller model for edits", "why": "score dropped 6 points on multi-file diffs", "attempt": 2, "agent": "claude"},
+              {"title": "Make tool loops faster", "why": "skipped: codex near its limit (5h 93%)", "attempt": 3, "agent": "codex"}
+            ],
+            "refused": [
+              {"at_ms": 1764955000000, "attempt": 1, "agent": "claude", "action": "git push origin HEAD", "why": "never at night"}
             ]
           },
-          "plan_yaml": "kind: explore\\ntitle: Explore faster tool loops\\ndirection: Find safe ways to cut tool-call latency without losing edit quality.\\nbudget:\\n  stop_at: \\"07:30\\"\\n  max_agent_usage: 60%"
+          "plan_yaml": "kind: explore\\ntitle: Explore faster tool loops\\ndirection: Make tool loops faster without losing edit quality.\\nagents: { claude: 2, codex: 1 }\\nideas: [2]\\nbudget:\\n  per_agent_minutes: 60\\n  stop_at: \\"07:30\\"\\nunattended:\\n  allow: [inside_worktree, \\"cargo test\\"]\\n  also: workspace_rules\\n  otherwise: deny_and_log"
         }
         """
 

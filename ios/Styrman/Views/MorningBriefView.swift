@@ -48,6 +48,16 @@ struct MorningBriefView: View {
         .onDisappear { if fixture == nil { machines.markBriefsSeen() } }
     }
 
+    private func nightLabel(_ n: MorningBrief.Night) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Label(n.headline, systemImage: n.kind == "explore" ? "moon.stars" : "checkmark.seal")
+                .foregroundStyle(Theme.textPrimary)
+            Text(n.kind == "explore" ? "Exploratory notebook" : "Confirm report")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
     @ViewBuilder
     private func content(_ brief: MorningBrief, on c: DaemonConnection) -> some View {
         Section {
@@ -76,6 +86,22 @@ struct MorningBriefView: View {
                     .foregroundStyle(Theme.textSecondary)
             }
             .padding(.vertical, 2)
+        }
+        if !brief.nights.isEmpty {
+            Section("Nights") {
+                ForEach(brief.nights) { n in
+                    #if os(macOS)
+                    nightLabel(n)
+                    #else
+                    NavigationLink {
+                        NightDetailView(id: n.id, title: n.title)
+                            .environment(c)
+                    } label: {
+                        nightLabel(n)
+                    }
+                    #endif
+                }
+            }
         }
         if !brief.waiting.isEmpty {
             Section("Waiting for you") {
