@@ -483,6 +483,31 @@ struct SnapshotTests {
                 .environment(conn)
         }
 
+        // 6b. A review being written: bubbles under lines, the pending list, the bar.
+        if let file = conn.changes[Self.leadSessionId]?.files.first {
+            let lines = file.lines.compactMap(ReviewLine.init)
+            var review = ReviewDraft()
+            if let l = lines.first(where: { $0.kind == .added }) { review.set("Rename this to something clearer.", path: file.path, lines: [l]) }
+            if let l = lines.first(where: { $0.kind == .removed }) { review.set("Why did this go?", path: file.path, lines: [l]) }
+            if lines.count > 3 { review.set("Can these be one call?", path: file.path, lines: Array(lines[1...3])) }
+            review.save(session: Self.leadSessionId)
+            defer { ReviewDraft().save(session: Self.leadSessionId) }
+            try await capture("changes-review", size: Self.phoneSize) {
+                ChangesSheet(sessionId: Self.leadSessionId, agent: .claude, cwd: "/Users/me/work/harbor")
+                    .environment(machines)
+                    .environment(conn)
+            }
+            try await capture("file-review", size: Self.phoneSize) {
+                NavigationStack {
+                    FileReviewView(file: file, agent: .claude, review: .constant(review))
+                }
+            }
+            try await capture("review-message", size: Self.phoneSize) {
+                ScrollView { ReplyText(raw: ReviewMessage.compose(review), selectable: true).padding() }
+                    .background(Theme.canvas)
+            }
+        }
+
         // 7. Settings
         try await capture("settings", size: Self.phoneSize) {
             NavigationStack {

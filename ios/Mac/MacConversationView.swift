@@ -346,9 +346,13 @@ private struct MacTimelineRow: View {
         case .user(_, let text, _, _):
             HStack {
                 Spacer(minLength: 60)
-                Text(text)
-                    .font(.body)
-                    .textSelection(.enabled)
+                Group {
+                    if ReviewMessage.isReview(text) {
+                        ReplyText(raw: text, selectable: true)
+                    } else {
+                        Text(text).font(.body).textSelection(.enabled)
+                    }
+                }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))

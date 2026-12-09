@@ -11,8 +11,8 @@ import Testing
     +++ b/src/upload.rs
     @@ -40,4 +40,5 @@ impl Client {
          pub async fn upload(&self, req: Request) -> Result<Response> {
-    -        let res = self.send(req).await?;
-    +        let res = self.retry(req).await?;
+    -let res = self.send(req).await?;
+    +let res = self.retry(req).await?;
     +        log::debug!("sent");
              res.error_for_status()
     diff --git a/notes.txt b/notes.txt
@@ -39,13 +39,13 @@ import Testing
     }
 
     @Test func commentsBecomeOneMessage() {
-        let files = GitChanges.files(diff)
-        let msg = ReviewMessage.compose([
-            ReviewComment(path: "src/upload.rs", line: files[0].lines[2], text: "Cap the retries at 3."),
-            ReviewComment(path: "src/upload.rs", line: files[0].lines[1], text: "Why did this go?"),
-        ])
-        #expect(msg.contains("1. `src/upload.rs` line 41: `let res = self.retry(req).await?;`\n   Cap the retries at 3."))
-        #expect(msg.contains("2. `src/upload.rs` (removed line 41): `let res = self.send(req).await?;`"))
+        let lines = GitChanges.files(diff)[0].lines.map { ReviewLine($0) }
+        var review = ReviewDraft()
+        review.set("Cap the retries at 3.", path: "src/upload.rs", lines: [lines[2]!])
+        review.set("Why did this go?", path: "src/upload.rs", lines: [lines[1]!])
+        let msg = ReviewMessage.compose(review)
+        #expect(msg.contains("**1. `src/upload.rs` line 41**\n```diff\n+let res = self.retry(req).await?;\n```\nCap the retries at 3."))
+        #expect(msg.contains("**2. `src/upload.rs` removed line 41**\n```diff\n-let res = self.send(req).await?;\n```\nWhy did this go?"))
     }
 }
 
