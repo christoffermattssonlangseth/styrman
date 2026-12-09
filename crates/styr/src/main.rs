@@ -2,6 +2,7 @@
 //! (`styr hook <agent> <event>`) and inspection commands.
 
 mod audit;
+mod checks;
 mod cmux_access;
 mod codex_hooks;
 mod deck;
@@ -292,6 +293,16 @@ enum Cmd {
         /// A file it was made from (repeat for several), kept with its hash.
         #[arg(long = "input", short = 'i')]
         inputs: Vec<std::path::PathBuf>,
+    },
+    /// The project's checks Styrman runs after an agent's turn changes this
+    /// repository: what would run here (no argument), `run` them now, turn them
+    /// `on`/`off` here, or `send-back on|off` (failures go back to the agent).
+    Checks {
+        #[command(subcommand)]
+        action: Option<checks::ChecksCmd>,
+        /// The folder (default: this one).
+        #[arg(long, global = true)]
+        dir: Option<std::path::PathBuf>,
     },
     /// Crash, hang and memory reports the phone app sent (newest first).
     Diagnostics {
@@ -1232,6 +1243,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Checks { action, dir } => checks::run(action, dir)?,
         Cmd::Voice { action } => match action {
             None => voice::status()?,
             Some(VoiceCmd::Setup) => voice::setup()?,

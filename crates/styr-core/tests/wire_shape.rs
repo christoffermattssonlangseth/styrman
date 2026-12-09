@@ -375,3 +375,45 @@ fn ideas_phone_shapes() {
         json!({"type": "ideas", "ideas": [wire_idea]})
     );
 }
+
+#[test]
+fn checks_shape() {
+    use styr_core::checks::{ChecksBrief, ChecksState};
+    roundtrip(
+        &EventKind::Checks {
+            brief: ChecksBrief {
+                run: "01jx".into(),
+                state: ChecksState::Failed,
+                summary: "3 failing".into(),
+                passed: Some(211),
+                failed: Some(3),
+                started_ms: 1_000,
+                duration_ms: Some(38_000),
+                inferred: true,
+            },
+        },
+        json!({
+            "type": "checks", "run": "01jx", "state": "failed", "summary": "3 failing",
+            "passed": 211, "failed": 3, "started_ms": 1000, "duration_ms": 38000,
+            "inferred": true
+        }),
+    );
+    roundtrip(
+        &EventKind::Checks {
+            brief: ChecksBrief {
+                run: "01jy".into(),
+                state: ChecksState::Running,
+                summary: "Checking…".into(),
+                passed: None,
+                failed: None,
+                started_ms: 5,
+                duration_ms: None,
+                inferred: false,
+            },
+        },
+        json!({
+            "type": "checks", "run": "01jy", "state": "running", "summary": "Checking…",
+            "started_ms": 5, "inferred": false
+        }),
+    );
+}

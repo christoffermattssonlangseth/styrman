@@ -32,7 +32,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     git_for(dir, args, Duration::from_secs(10))
 }
 
-fn git_for(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+pub(crate) fn git_for(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)

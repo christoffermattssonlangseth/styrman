@@ -169,7 +169,11 @@ impl StatusTracker {
                 };
             }
             Error { fatal: true, .. } => self.phase = Phase::Error,
-            Error { fatal: false, .. } | Notice { .. } | TaskEnded { .. } | FileShared { .. } => {}
+            Error { fatal: false, .. }
+            | Notice { .. }
+            | TaskEnded { .. }
+            | FileShared { .. }
+            | Checks { .. } => {}
         }
     }
 

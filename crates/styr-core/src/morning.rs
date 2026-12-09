@@ -73,6 +73,8 @@ pub enum BrokeKind {
     SessionDied,
     AgentCheck,
     Warning,
+    /// The agent said it was done, but the project's checks fail (its latest run).
+    ChecksFail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

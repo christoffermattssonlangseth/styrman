@@ -1,0 +1,12 @@
+# What Styrman runs after an agent's turn changes this repository ("Done, checked";
+# `styr checks` shows it). The workspace without the CLI's end-to-end hook test
+# (it hangs outside a real terminal), then the CLI's own unit tests.
+timeout = "20m"
+
+[[check]]
+name = "tests"
+run = "cargo test -q --workspace --exclude styr"
+
+[[check]]
+name = "cli tests"
+run = "cargo test -q -p styr --bins"

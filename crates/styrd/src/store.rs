@@ -419,6 +419,10 @@ impl Store {
             tx.commit()?;
         }
 
+        // Checks runs ("Done, checked"), see checks_store.rs. Created if missing
+        // rather than as a numbered version: a new table needs no data migration.
+        conn.execute_batch(checks_store::SCHEMA)?;
+
         Ok(Self { conn })
     }
 
@@ -1694,6 +1698,9 @@ pub(crate) mod workspace_store;
 
 #[path = "results_store.rs"]
 pub(crate) mod results_store;
+
+#[path = "checks_store.rs"]
+pub(crate) mod checks_store;
 
 #[path = "night_store.rs"]
 pub(crate) mod night_store;
