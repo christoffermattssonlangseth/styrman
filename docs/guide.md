@@ -171,6 +171,27 @@ It isn't an agent session. It isn't shared with peers or other people, and it do
 
 It works the same on a Linux server ([Server mode](#server-mode-linux)), where it's the quickest way to get a shell on the server from your phone.
 
+## Browse your files
+
+Look through a machine's files from the app, read-only:
+
+- **In a session's folder:** the session's ⋯ menu › **Files** › **Browse** *folder*.
+- **At home:** **Files** in the iPhone's ⋯ menu. With several machines paired, pick one first.
+
+A folder shows its folders first, then files, with size, when each changed and, inside a git repository, a badge: **M** modified, **N** new, **I** ignored. The path at the top goes back up a level or more with a tap. Sort by name or date, filter by name, pull to refresh, and show hidden files from the sort menu. Very big folders load a page at a time (**Show more**).
+
+Tap a file to read it: source code in a monospaced font with light syntax colouring, Markdown rendered, images you can zoom, PDFs, and CSV or TSV files as a table (the first 300 rows). Long text files open with their first 256 KB, marked **Partial**, and **Show more** loads the next part. Images and PDFs up to 32 MB open whole. From a file:
+
+- **Share** saves it to Files, AirDrops it, or opens it in another app.
+- **Ask about this** puts `@path` (relative to the session's folder) in the session's message box and takes you back there, for "what does this do?" or "fix the test in it".
+- **Copy path** copies its full path on the machine.
+
+You can't upload, rename or delete anything from here. What you can see:
+
+- **Only your home folder.** Paths are resolved, symlinks included, before they're checked, so `..` or a link pointing out of your home opens nothing. In [team mode](#team-mode) the owner sees the whole home; everyone else sees only the workspaces they're a member of.
+- **Never secrets.** `.env*`, `*.pem`, `*.key`, `*.p12`, `id_*` (SSH keys), `.netrc`, `credentials*`, `.ssh/`, `.aws/`, `.gnupg/` and keychains are listed with a lock but never sent to the phone, even with hidden files shown ("not shown for safety").
+- **Audited.** Every file opened is recorded in the audit log with the phone that opened it (`styr audit`). Folder listings aren't.
+
 ## Server mode (Linux)
 
 Run `styrd` on a Linux server or VPS and your agents keep working when the laptop is closed. The app treats the server as one more machine: pair it like a second Mac, and its sessions show up in the list with the server's machine tag.
@@ -237,7 +258,7 @@ styr team on                                # needs at least one owner
 - **Workspaces.** A workspace is a folder with its own members and approvers (`styr workspace add ~/lab/pictor --name pictor`, `styr workspace person pictor Ada --approver`). Members can start agents only in workspaces they belong to; commits need a workspace approver. Being a workspace approver takes both the `--approver` flag and the approver (or owner) role, so demoting someone to member ends their approving at once.
 - **Allowed commands.** `styr workspace allow pictor "pytest"` lets the person who started a session approve that command (and tools by exact name) themselves. Everything else, including chained commands like `a && b`, goes to the workspace's approvers, or to owners when it has none.
 - **Scripting.** `styr people --json`, `styr workspace --json` and `styr rules workspace <ws> list --json` print the lists as JSON.
-- **Audit log.** Prompts, answers, approvals, commits, reverts, session starts and refusals, by person and session, kept 180 days: `styr audit`.
+- **Audit log.** Prompts, answers, approvals, commits, reverts, session starts, files opened in the [file browser](#browse-your-files) and refusals, by person and session, kept 180 days: `styr audit`.
 - Phones are disconnected and checked again whenever people, roles, workspaces or the mode change. A phone not linked to anyone is refused.
 
 ### Pairing with Google or Microsoft
