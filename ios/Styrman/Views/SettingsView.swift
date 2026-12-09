@@ -83,7 +83,7 @@ struct SettingsView: View {
                     showRules = true
                 } label: {
                     HStack {
-                        Label("Rules", systemImage: "list.bullet.rectangle")
+                        Label("Notes & rules", systemImage: "list.bullet.rectangle")
                             .foregroundStyle(.primary)
                         Spacer()
                         Image(systemName: "chevron.right")
@@ -92,7 +92,7 @@ struct SettingsView: View {
                     }
                 }
             } footer: {
-                Text("Standing instructions given to every agent Styrman starts or wraps. Rules apply from an agent's next start.")
+                Text("Notes every agent Styrman starts or wraps is given, per repo and everywhere (agents suggest some), from its next start; and the rules that answer approvals.")
             }
             Section {
                 Toggle("Text first", isOn: $textFirst)

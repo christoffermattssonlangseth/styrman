@@ -207,6 +207,15 @@ struct InboxView: View {
         machines.recentDoneDecks
     }
 
+    /// Agents' suggested notes, on every Mac where this phone may decide them.
+    private var noteProposalEntries: [(key: String, connection: DaemonConnection, note: Note)] {
+        machines.all
+            .filter { $0.state == .connected && $0.canDecideNotes }
+            .flatMap { c in
+                c.noteProposals.map { (key: "\(ObjectIdentifier(c).hashValue)-\($0.id)", connection: c, note: $0) }
+            }
+    }
+
     /// Offers to always allow what was just approved, on every Mac.
     private var allowSuggestionEntries: [(connection: DaemonConnection, pending: PendingAllowSuggestion)] {
         machines.all.flatMap { c in c.allowSuggestions.reversed().map { (connection: c, pending: $0) } }
@@ -214,7 +223,7 @@ struct InboxView: View {
 
     var body: some View {
         Group {
-            if !anyTeamMode && items.isEmpty && allowSuggestionEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty {
                 emptyState
             } else {
@@ -232,7 +241,11 @@ struct InboxView: View {
                             AllowSuggestionCard(connection: entry.connection, pending: entry.pending,
                                                 machine: machines.several ? entry.connection.host : nil)
                         }
-                        if items.isEmpty && allowSuggestionEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        ForEach(noteProposalEntries, id: \.key) { entry in
+                            NoteProposalCard(connection: entry.connection, note: entry.note,
+                                             machine: machines.several ? entry.connection.host : nil)
+                        }
+                        if items.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"

@@ -49,6 +49,30 @@ pub enum Request {
         scope: String,
         text: String,
     },
+    /// The notes (and proposals) that apply in `cwd` (`Response::Notes`).
+    NotesFor {
+        cwd: PathBuf,
+    },
+    /// Add a note: in `scope` (a folder stands for its repo), or everywhere when empty.
+    AddNote {
+        scope: String,
+        text: String,
+        #[serde(default)]
+        pinned: bool,
+    },
+    /// Delete a note, or dismiss a proposal.
+    RemoveNote {
+        id: i64,
+    },
+    /// An agent suggests a note for its repo; the user approves it on the phone.
+    /// The session as for `ShowFile`: this terminal's, or `session`.
+    ProposeNote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        text: String,
+    },
     IdeasFor {
         cwd: PathBuf,
     },
@@ -465,6 +489,9 @@ pub enum Response {
     },
     Rules {
         text: Option<String>,
+    },
+    Notes {
+        notes: Vec<crate::phone::Note>,
     },
     AllowRules {
         rules: Vec<crate::phone::AllowRule>,

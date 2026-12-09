@@ -524,6 +524,8 @@ enum ServerMsg: Decodable, Sendable {
     case committed(session: String, commit: String?, pushed: Bool)
     /// Standing instructions for this machine (global + per-folder).
     case rules([Rule])
+    /// Every shared note and pending proposal on this machine (sent whenever they change).
+    case notes([Note])
     /// Your always-allow rules on this machine, and whether they're on.
     case allowRules([AllowRule], enabled: Bool)
     /// After you allowed `request`: the offer to always allow its kind.
@@ -552,7 +554,7 @@ enum ServerMsg: Decodable, Sendable {
         case shell, shells, code
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case rules, tasks, paused, ideas, briefs, brief
+        case rules, tasks, paused, ideas, briefs, brief, notes
         case enabled, request, suggestion
         case sinceMs = "since_ms", items
         case data, full, rows
@@ -626,6 +628,7 @@ enum ServerMsg: Decodable, Sendable {
                                         text: try c.decodeIfPresent(String.self, forKey: .text),
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
+        case "notes": self = .notes(try c.decode(Lossy<Note>.self, forKey: .notes).values)
         case "allow_rules": self = .allowRules(try c.decode(Lossy<AllowRule>.self, forKey: .rules).values,
                                                enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true)
         case "allow_suggestion":
@@ -689,6 +692,16 @@ enum ClientMsg: Encodable, Sendable {
     case setNotifications(on: Bool, finished: Bool)
     case getRules
     case setRule(scope: String, text: String)
+    case getNotes
+    /// `scope` empty: everywhere; a folder stands for its repo.
+    case addNote(scope: String, text: String, pinned: Bool)
+    case editNote(id: Int64, text: String?, pinned: Bool?)
+    case deleteNote(id: Int64)
+    /// Add a proposal, as it is or with `text` instead.
+    case acceptNote(id: Int64, text: String?)
+    case dismissNote(id: Int64)
+    /// Team members suggest a note; an owner or approver decides.
+    case proposeNote(scope: String, text: String)
     case getAllowRules
     /// Make a suggestion an always-allow rule.
     case addAllowRule(repo: String, kind: String, key: String)
@@ -740,7 +753,7 @@ enum ClientMsg: Encodable, Sendable {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
-        case repo, key
+        case repo, key, pinned
     }
 
     func encode(to encoder: Encoder) throws {
@@ -865,6 +878,27 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encodeIfPresent(id, forKey: .id)
         case .getRules:
             try c.encode("get_rules", forKey: .type)
+        case .getNotes:
+            try c.encode("get_notes", forKey: .type)
+        case .addNote(let scope, let text, let pinned):
+            try c.encode("add_note", forKey: .type)
+            try c.encode(scope, forKey: .scope); try c.encode(text, forKey: .text); try c.encode(pinned, forKey: .pinned)
+        case .editNote(let id, let text, let pinned):
+            try c.encode("edit_note", forKey: .type)
+            try c.encode(id, forKey: .id)
+            try c.encodeIfPresent(text, forKey: .text); try c.encodeIfPresent(pinned, forKey: .pinned)
+        case .deleteNote(let id):
+            try c.encode("delete_note", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .acceptNote(let id, let text):
+            try c.encode("accept_note", forKey: .type)
+            try c.encode(id, forKey: .id); try c.encodeIfPresent(text, forKey: .text)
+        case .dismissNote(let id):
+            try c.encode("dismiss_note", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .proposeNote(let scope, let text):
+            try c.encode("propose_note", forKey: .type)
+            try c.encode(scope, forKey: .scope); try c.encode(text, forKey: .text)
         case .getAllowRules:
             try c.encode("get_allow_rules", forKey: .type)
         case .addAllowRule(let repo, let kind, let key):

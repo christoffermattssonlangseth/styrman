@@ -24,6 +24,7 @@ use tokio::sync::broadcast;
 pub enum BusMsg {
     TasksChanged,
     IdeasChanged,
+    NotesChanged,
     BriefsChanged,
     PipelineWake,
     /// A persisted event of a shared session.
@@ -63,6 +64,8 @@ mod ideas;
 pub(crate) mod learn;
 #[path = "morning.rs"]
 pub(crate) mod morning;
+#[path = "notes.rs"]
+pub(crate) mod notes;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;
 pub use crate::policy;
@@ -628,10 +631,11 @@ impl Daemon {
             // Next steps as buttons on the phone: only for sessions it shows.
             let next = (plan.set_sharing.unwrap_or(view.shared)
                 || self.summary(&view.id)?.is_some_and(|s| s.shared))
-            .then_some(pipeline::NEXT_STEPS);
+            // ... and how to leave a note for later agents (shared sessions can).
+            .then(|| format!("{}\n\n{}", notes::PROPOSE_HINT, pipeline::NEXT_STEPS));
             let text = match (self.applicable_context(update.cwd.as_deref())?, next) {
                 (Some(context), Some(next)) => Some(format!("{context}\n\n{next}")),
-                (context, next) => context.or(next.map(str::to_owned)),
+                (context, next) => context.or(next),
             };
             if let Some(text) = text {
                 return Ok(HookDecision::SessionContext(text));
@@ -2362,10 +2366,11 @@ impl Daemon {
                     }
                     continue;
                 }
-                Need::Read | Need::TaskEdit | Need::Approve => {
+                Need::Read | Need::TaskEdit | Need::Approve | Need::Propose => {
                     let action = match need {
                         Need::Read => Action::Read,
                         Need::TaskEdit => Action::StartSession { cwd },
+                        Need::Propose => Action::ProposeNote,
                         _ => Action::Approve {
                             session_owner: None,
                         },
@@ -2867,6 +2872,35 @@ impl Daemon {
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
             Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::NotesFor { cwd } => {
+                self.notes_for(&cwd).map(|notes| Response::Notes { notes })
+            }
+            Request::AddNote {
+                scope,
+                text,
+                pinned,
+            } => self
+                .add_note(&scope, &text, pinned, None)
+                .map(|_| Response::Ok),
+            Request::RemoveNote { id } => self.remove_note(id).map(|_| Response::Ok),
+            Request::ProposeNote {
+                launch_id,
+                session,
+                text,
+            } => {
+                let target = match (session, launch_id) {
+                    (Some(id), _) => Ok(SessionId::from(id.as_str())),
+                    (None, Some(l)) => self.session_of_launch(&l).map(|s| s.id).ok_or_else(|| {
+                        anyhow::anyhow!("this terminal's session isn't shared with the phone; type /styr in it first")
+                    }),
+                    (None, None) => Err(anyhow::anyhow!(
+                        "run this from an agent session started through Styrman, or pass --session <id> (see `styr status`)"
+                    )),
+                };
+                target
+                    .and_then(|id| self.propose_note(&id, &text))
+                    .map(|note| Response::Notes { notes: vec![note] })
+            }
             Request::AllowRules => self
                 .allow_rules()
                 .map(|(rules, enabled)| Response::AllowRules { rules, enabled }),

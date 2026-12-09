@@ -568,7 +568,7 @@ pub fn setup(yes: bool) -> Result<()> {
                 "`styr ask` and `styr show` can reach Styrman",
             );
         } else if ask(
-            "Let Codex ask your other agents and show you figures (`styr ask`, `styr show`)? Its sandbox blocks Styrman's socket; this adds rules to ~/.codex/rules/default.rules so that only `styr ask`, `styr peers` and `styr show` run outside it.",
+            "Let Codex ask your other agents and show you figures (`styr ask`, `styr show`)? Its sandbox blocks Styrman's socket; this adds rules to ~/.codex/rules/default.rules so that only `styr ask`, `styr peers`, `styr show` and `styr notes propose` run outside it.",
             yes,
         ) {
             match crate::codex_hooks::allow_peers() {

@@ -1,5 +1,6 @@
-// Standing instructions given to agents at SessionStart: global rules and
-// per-folder rules, per paired machine.
+// Notes (what rules became), given to agents at SessionStart: global notes and
+// per-repo notes, per paired machine, with agents' suggestions on top; then the
+// approval rules. A Mac whose Styrman predates notes shows its old rules here.
 
 import SwiftUI
 
@@ -9,6 +10,8 @@ struct RulesView: View {
     @State private var machine: DaemonConnection?
     @State private var editing: RuleEdit?
     @State private var addingFolder = false
+    @State private var noteEditing: NoteEditing?
+    @State private var addingRepoNote = false
 
     private var connection: DaemonConnection { machine ?? machines.current }
 
@@ -19,6 +22,7 @@ struct RulesView: View {
                 guard let picked = machines.all.first(where: { ObjectIdentifier($0) == id }),
                       picked !== connection else { return }
                 machine = picked
+                picked.getNotes()
                 picked.getRules()
                 picked.getAllowRules()
             }
@@ -46,90 +50,10 @@ struct RulesView: View {
                     }
                 }
 
-                Section {
-                    Button {
-                        editing = RuleEdit(scope: "", text: globalRule?.text ?? "")
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Label("Everywhere", systemImage: "globe")
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            if let text = globalRule?.text, !text.isEmpty {
-                                Text(text)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(3)
-                            } else {
-                                Text("No global rules yet")
-                                    .font(.footnote)
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                    }
-                    .disabled(connection.state != .connected)
-                } header: {
-                    Text("Global")
-                } footer: {
-                    Text("Given to every agent Styrman starts or wraps on \(machines.several ? connection.host : "your Mac"). Rules apply from an agent's next start.")
-                }
-
-                Section {
-                    if !connection.rulesLoaded && connection.state == .connected {
-                        ProgressView()
-                    } else if folderRules.isEmpty {
-                        Text("No folder rules yet")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(folderRules) { rule in
-                            Button {
-                                editing = RuleEdit(scope: rule.scope, text: rule.text)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack {
-                                        Label(rule.scopeName, systemImage: "folder")
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    Text(rule.scope)
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Text(rule.text)
-                                        .font(.footnote)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(3)
-                                }
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    connection.setRule(scope: rule.scope, text: "")
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                    Button {
-                        addingFolder = true
-                    } label: {
-                        Label("Add folder rule…", systemImage: "folder.badge.plus")
-                    }
-                    .disabled(connection.state != .connected)
-                } header: {
-                    Text("By folder")
-                } footer: {
-                    Text("Added after global rules when an agent starts in that folder or a subfolder.")
+                if connection.notesSupported {
+                    NotesSections(connection: connection, editing: $noteEditing, addingForRepo: $addingRepoNote)
+                } else {
+                    legacyRuleSections
                 }
 
                 // Personal mode: always-allow rules learned from your approvals.
@@ -138,27 +62,7 @@ struct RulesView: View {
                 }
 
                 if connection.teamModeSupported {
-                    Section {
-                        NavigationLink {
-                            WorkspaceRulesView(connection: connection)
-                        } label: {
-                            HStack {
-                                Label("Approval rules", systemImage: "checkmark.shield")
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                let total = connection.teamWorkspaces.reduce(0) { $0 + $1.rules.count }
-                                if total > 0 {
-                                    Text("\(total)")
-                                        .font(.caption.weight(.semibold)).monospacedDigit()
-                                        .foregroundStyle(Theme.textSecondary)
-                                }
-                            }
-                        }
-                    } header: {
-                        Text("Workspace approvals")
-                    } footer: {
-                        Text("Per-workspace auto-allow, member, approver-only, and deny rules for agent permission requests.")
-                    }
+                    workspaceApprovals
                 }
             }
             .scrollContentBackground(.hidden)
@@ -166,7 +70,7 @@ struct RulesView: View {
             #if targetEnvironment(macCatalyst)
             .formStyle(.grouped)
             #endif
-            .navigationTitle("Rules")
+            .navigationTitle(connection.notesSupported ? "Notes" : "Rules")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -174,13 +78,136 @@ struct RulesView: View {
                         .keyboardShortcut(.cancelAction)
                 }
             }
-            .onAppear { connection.getRules() }
+            .onAppear {
+                connection.getNotes()
+                if !connection.notesSupported { connection.getRules() }
+            }
             .sheet(item: $editing) { item in
                 RuleEditorSheet(connection: connection, scope: item.scope, initialText: item.text)
             }
             .sheet(isPresented: $addingFolder) {
                 AddFolderRuleSheet(connection: connection)
             }
+            .sheet(item: $noteEditing) { item in
+                NoteEditorSheet(connection: connection, editing: item)
+            }
+            .sheet(isPresented: $addingRepoNote) {
+                AddRepoNoteSheet(connection: connection)
+            }
+        }
+    }
+
+    /// The rules of a Mac whose Styrman predates notes.
+    @ViewBuilder
+    private var legacyRuleSections: some View {
+        Section {
+            Button {
+                editing = RuleEdit(scope: "", text: globalRule?.text ?? "")
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Label("Everywhere", systemImage: "globe")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    if let text = globalRule?.text, !text.isEmpty {
+                        Text(text)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                    } else {
+                        Text("No global rules yet")
+                            .font(.footnote)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            .disabled(connection.state != .connected)
+        } header: {
+            Text("Global")
+        } footer: {
+            Text("Given to every agent Styrman starts or wraps on \(machines.several ? connection.host : "your Mac"). Rules apply from an agent's next start.")
+        }
+
+        Section {
+            if !connection.rulesLoaded && connection.state == .connected {
+                ProgressView()
+            } else if folderRules.isEmpty {
+                Text("No folder rules yet")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(folderRules) { rule in
+                    Button {
+                        editing = RuleEdit(scope: rule.scope, text: rule.text)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Label(rule.scopeName, systemImage: "folder")
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Text(rule.scope)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(rule.text)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                        }
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            connection.setRule(scope: rule.scope, text: "")
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+            Button {
+                addingFolder = true
+            } label: {
+                Label("Add folder rule…", systemImage: "folder.badge.plus")
+            }
+            .disabled(connection.state != .connected)
+        } header: {
+            Text("By folder")
+        } footer: {
+            Text("Added after global rules when an agent starts in that folder or a subfolder.")
+        }
+    }
+
+    private var workspaceApprovals: some View {
+        Section {
+            NavigationLink {
+                WorkspaceRulesView(connection: connection)
+            } label: {
+                HStack {
+                    Label("Approval rules", systemImage: "checkmark.shield")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    let total = connection.teamWorkspaces.reduce(0) { $0 + $1.rules.count }
+                    if total > 0 {
+                        Text("\(total)")
+                            .font(.caption.weight(.semibold)).monospacedDigit()
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+        } header: {
+            Text("Workspace approvals")
+        } footer: {
+            Text("Per-workspace auto-allow, member, approver-only, and deny rules for agent permission requests.")
         }
     }
 

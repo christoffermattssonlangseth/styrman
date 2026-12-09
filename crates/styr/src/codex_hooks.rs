@@ -140,11 +140,13 @@ fn snake(ev: &str) -> String {
 
 /// Codex runs commands in its sandbox, which can't reach Styrman's socket; with
 /// `approval_policy = "never"` it can't ask to leave it either. These rules let only
-/// `styr ask`, `styr peers` and `styr show` run outside it (the user agrees first).
-pub const PEER_RULES: [&str; 3] = [
+/// `styr ask`, `styr peers`, `styr show` and `styr notes propose` run outside it
+/// (the user agrees first).
+pub const PEER_RULES: [&str; 4] = [
     r#"prefix_rule(pattern=["styr", "ask"], decision="allow")"#,
     r#"prefix_rule(pattern=["styr", "peers"], decision="allow")"#,
     r#"prefix_rule(pattern=["styr", "show"], decision="allow")"#,
+    r#"prefix_rule(pattern=["styr", "notes", "propose"], decision="allow")"#,
 ];
 
 /// The rules missing from `rules` (a `.rules` file's text), ignoring spacing.
@@ -171,7 +173,8 @@ fn rules_text() -> String {
         .join("\n")
 }
 
-/// Whether Codex may run `styr ask`, `styr peers` and `styr show` outside its sandbox.
+/// Whether Codex may run `styr ask`, `styr peers`, `styr show` and `styr notes propose`
+/// outside its sandbox.
 pub fn peers_allowed() -> bool {
     missing_rules(&rules_text()).is_empty()
 }
@@ -296,7 +299,7 @@ mod tests {
         let mine = r#"prefix_rule(pattern=["cmux", "read-screen"], decision="allow")"#;
         assert_eq!(missing_rules(mine), PEER_RULES.to_vec());
         let spaced = r#"prefix_rule(pattern=["styr","ask"], decision="allow")"#;
-        assert_eq!(missing_rules(spaced), vec![PEER_RULES[1], PEER_RULES[2]]);
+        assert_eq!(missing_rules(spaced), PEER_RULES[1..].to_vec());
         assert!(missing_rules(&PEER_RULES.join("\n")).is_empty());
     }
 

@@ -244,7 +244,7 @@ pub fn plan(d: &Diagnosis, home: &Path) -> Vec<Fix> {
                 "Codex asks",
                 Confirm {
                     action: Action::CodexPeers,
-                    question: "Let Codex run `styr ask`, `styr peers` and `styr show` outside its sandbox? Adds rules to ~/.codex/rules/default.rules.".into(),
+                    question: "Let Codex run `styr ask`, `styr peers`, `styr show` and `styr notes propose` outside its sandbox? Adds rules to ~/.codex/rules/default.rules.".into(),
                     backup: Some(home.join(".codex/rules/default.rules")),
                 },
             );

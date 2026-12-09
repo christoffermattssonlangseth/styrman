@@ -232,7 +232,7 @@ Styrman counts how you answer approvals, per repo. When you've allowed the same 
 - **Not now** asks again only after ten more approvals. Removing a rule does the same.
 - **What counts as the same kind:** for a command, its first word, plus the second when it's a plain subcommand (`cargo test`, `git status`), so `cargo test -q --workspace` matches a `cargo test` rule. For edits, every edit inside the repo (`edits inside styrman`), never a file outside it, also through a symlink. Reads and searches by tool name (`Read`, `Grep`), and only when every path they name is inside the repo (a read must name one; a search without one searches where the agent works). Fetches, MCP tools and anything else are never learned. Paths with `~` or `$` are never counted as inside. The repo is the folder with `.git` at or above where the agent is working.
 - **Never offered, never answered by a rule:** deletes and moves, questions and plan approvals, commands chained or substituted (`a && b`, `|`, `;`, `$(…)`, backticks, redirection), interpreters that run any code (`perl`, `ruby`, `awk`, `php`, `lua`, `pwsh`, …) and macOS `open`, `find` with `-delete`, `-exec` and the like, `sed -i`, and risky commands: `rm`, `sudo`, `git push`, `git reset`, `git clean`, `git checkout`, `curl`, `wget`, `ssh`, `scp`, `chmod`, `chown`, `dd`, `mkfs`, `kill`, `killall`, `launchctl`, `brew`, `docker`, `npm publish`, `cargo publish` and a few more. A bare `git`, `npm` or `cargo` is never a rule on its own either.
-- **See and remove them** in Settings › Rules › *Always allow* (swipe a rule to remove it; the switch there turns them all off), or on the Mac:
+- **See and remove them** in Settings › Notes & rules › *Always allow* (swipe a rule to remove it; the switch there turns them all off), or on the Mac:
 
 ```sh
 styr allow            # your rules, numbered
@@ -252,6 +252,37 @@ A session's **Changes** (from its menu) lists the folder's uncommitted changes, 
 - **N comments · Send review** shows the message as the agent will get it. Choose **Request changes** (address each comment, then say what changed) or **Just questions** (answer, don't change code yet), and add an overall note if you like. **Send** sends it as one ordinary message, so it waits on the phone while your Mac is offline, like anything you type.
 - Each comment names the file and line: the new file's line number, or *removed line N* (the old file's number) for a deleted line, with the quoted lines in a `diff` block. In the conversation the review shows formatted, as your message.
 - If the session has ended or doesn't take messages from Styrman, Send review says so and keeps your comments.
+
+## Shared notes
+
+Each repo has a notebook every agent shares: short notes that Claude, Codex and agy are all given when they start in that repo, after the notes for everywhere. Use them for what every agent should know: a decision ("we use rustls, not openssl"), a gotcha ("the API tests need `STYR_TEST_PORT`"), a command that must not be run ("never run hook_e2e: it hangs").
+
+- **Order:** notes for everywhere first, then the repo's; within each, pinned notes first, then the newest. A folder inside a repo stands for the whole repo (the folder with `.git` at or above it).
+- **Who and when:** each note says who added it (you, a teammate in team mode, or the agent that suggested it) and when.
+- **When it applies:** from an agent's next start. A running agent doesn't get a new note.
+- **On the phone:** Settings › Notes & rules lists the notes of each repo. Tap one to edit it, swipe left to delete, swipe right to pin. *Add note* adds one for that repo or everywhere; *Add notes for a repo…* picks another repo.
+
+**Agents suggest notes.** A shared session is told, once at its start, that it can suggest a note when it learns something future agents in the repo should know:
+
+```sh
+styr notes propose "Never run hook_e2e: it hangs"
+```
+
+The suggestion goes to the phone's Inbox as a card, *Claude suggests a note for styrman*, with **Add**, **Edit, then add** and **Dismiss**, and to the top of the Notes screen. Until you add it, no agent is given it. A session can suggest at most 3 notes an hour (dismissed ones count), each at most 500 characters, and the same text twice is refused. Codex needs `styr notes propose` allowed outside its sandbox; `styr doctor --fix` asks to add it to `~/.codex/rules/default.rules` with the other `styr` commands.
+
+From the Mac:
+
+```sh
+styr notes                         # this repo's notes and suggestions, numbered
+styr notes add "Use the fixtures in tests/data"   # for this repo
+styr notes add --global --pin "Answer in British English"
+styr notes rm 2                    # delete note 2, or dismiss suggestion 2
+styr notes propose "text"          # what agents run (inside a shared session)
+```
+
+Notes used to be called rules: each folder's rule became one note, word for word. `styr rules` still prints what an agent starting here is given, and `styr rules set [folder] "text"` (and older apps) replace that folder's notes with one text.
+
+**Team mode:** owners and approvers add, edit, delete and accept notes; members can only suggest one (from the app, it's waiting for an owner or approver); viewers only read them.
 
 ## Continue on another Mac
 
@@ -446,7 +477,7 @@ Shell commands containing `&`, `|`, `;`, newlines, backticks, `$(…)`, process 
 
 The daemon, `styr` and the app validate rules the same way: prefixes are one line, at most 200 characters, with balanced quotes; an `auto_allow` or `member` prefix with chaining operators is refused unless it allows chaining (it could never match), and allow-list prefixes can't contain shell syntax.
 
-Most specific rule wins (longest command prefix; specific tool kind beats `any`); at equal specificity, `deny` beats `approver` beats `member` beats `auto_allow`. Manage rules from the Mac CLI with `styr rules workspace <ws> list|allow|member|approver|deny <prefix-or-kind>|remove <id>`, or from the app via **Settings → Rules → Approval rules** and **"Always allow in <workspace>…"** on approval cards (submitted as owner-approved admin requests).
+Most specific rule wins (longest command prefix; specific tool kind beats `any`); at equal specificity, `deny` beats `approver` beats `member` beats `auto_allow`. Manage rules from the Mac CLI with `styr rules workspace <ws> list|allow|member|approver|deny <prefix-or-kind>|remove <id>`, or from the app via **Settings → Notes & rules → Approval rules** and **"Always allow in <workspace>…"** on approval cards (submitted as owner-approved admin requests).
 
 #### Claim and hand off
 

@@ -114,7 +114,14 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<NetAction>,
     },
-    /// Print applicable rules and ideas, or set a rule.
+    /// Shared notes every agent in this repo is given at its start: list them,
+    /// `add` one, `rm <n>` one, or (agents) `propose` one for you to approve.
+    Notes {
+        #[command(subcommand)]
+        action: Option<NotesCmd>,
+    },
+    /// Print what agents here are given (notes and ideas), or set a folder's notes
+    /// as one text (`set`; rules became notes, see `styr notes`).
     Rules {
         #[command(subcommand)]
         action: Option<RulesCmd>,
@@ -441,6 +448,38 @@ enum AllowCmd {
     Off,
     /// Answer requests by your rules again.
     On,
+}
+
+#[derive(Subcommand)]
+enum NotesCmd {
+    /// Add a note for this repo (everywhere with --global).
+    Add {
+        #[arg(required = true)]
+        text: Vec<String>,
+        /// For every folder, not just this repo.
+        #[arg(long)]
+        global: bool,
+        /// Put it first.
+        #[arg(long)]
+        pin: bool,
+        #[arg(short = 'C', long)]
+        dir: Option<std::path::PathBuf>,
+    },
+    /// Remove a note, or dismiss a proposal, by its number in `styr notes`.
+    Rm {
+        number: usize,
+        #[arg(short = 'C', long)]
+        dir: Option<std::path::PathBuf>,
+    },
+    /// Suggest a note for this repo, for future agents here. Meant for agents: the
+    /// user adds it (or not) from the phone, and until then no agent is given it.
+    Propose {
+        #[arg(required = true)]
+        text: Vec<String>,
+        /// The session (an id from `styr status`), when not run inside one.
+        #[arg(long)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -904,6 +943,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Notes { action } => notes(action)?,
         Cmd::Ideas { action } => match action {
             None => {
                 let Response::Ideas { ideas } = call(Request::IdeasFor {
@@ -1745,6 +1785,90 @@ fn shorten_home(p: &std::path::Path) -> String {
     }
 }
 
+fn notes_here(dir: Option<std::path::PathBuf>) -> Result<Vec<styr_core::phone::Note>> {
+    let Response::Notes { notes } = call(Request::NotesFor {
+        cwd: absolute_folder(dir)?,
+    })?
+    else {
+        bail!("unexpected response from styrd");
+    };
+    Ok(notes)
+}
+
+fn notes(action: Option<NotesCmd>) -> Result<()> {
+    match action {
+        None => {
+            let notes = notes_here(None)?;
+            if notes.is_empty() {
+                println!("No notes here yet. Add one with `styr notes add \"text\"`.");
+            }
+            for (i, n) in notes.iter().enumerate() {
+                let text = n.text.trim().replace('\n', "\n   ");
+                let mark = if n.proposed { "(proposed) " } else { "" };
+                println!("{}. {mark}{text}", i + 1);
+                let mut about = vec![n.by.clone(), ago_at(n.created_ms)];
+                if n.scope.is_empty() {
+                    about.push("everywhere".into());
+                }
+                if n.pinned {
+                    about.push("pinned".into());
+                }
+                println!("   {}", about.join(" · "));
+            }
+            if notes.iter().any(|n| n.proposed) {
+                println!("\nProposals reach agents once you add them in the app (Inbox, or Settings › Notes & rules).");
+            }
+        }
+        Some(NotesCmd::Add {
+            text,
+            global,
+            pin,
+            dir,
+        }) => {
+            let scope = if global {
+                String::new()
+            } else {
+                absolute_folder(dir)?.to_string_lossy().into_owned()
+            };
+            expect_ok(call(Request::AddNote {
+                scope,
+                text: text.join(" "),
+                pinned: pin,
+            })?)?;
+            println!("Added. Agents get it from their next start.");
+        }
+        Some(NotesCmd::Rm { number, dir }) => {
+            let notes = notes_here(dir)?;
+            let Some(note) = number.checked_sub(1).and_then(|i| notes.get(i)) else {
+                bail!("no note {number} (see `styr notes`)");
+            };
+            expect_ok(call(Request::RemoveNote { id: note.id })?)?;
+            let what = if note.proposed {
+                "Dismissed"
+            } else {
+                "Removed"
+            };
+            println!("{what}: {}", note.text.lines().next().unwrap_or_default());
+        }
+        Some(NotesCmd::Propose { text, session }) => {
+            let session = session
+                .map(|s| resolve_session(&s).map(|id| id.to_string()))
+                .transpose()?;
+            match call(Request::ProposeNote {
+                launch_id: launch_id(),
+                session,
+                text: text.join(" "),
+            })? {
+                Response::Notes { .. } => println!(
+                    "Proposed. The user decides on the phone; no agent is given it until they add it."
+                ),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ago(ms: i64) -> String {
     let s = (ms / 1000).max(0);
     match s {
@@ -2324,6 +2448,38 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn notes_cli_parses_add_rm_and_propose() {
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "notes"]).unwrap().cmd,
+            Cmd::Notes { action: None }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "notes", "add", "use", "fixtures", "--global", "--pin"]).unwrap().cmd,
+            Cmd::Notes { action: Some(NotesCmd::Add { text, global: true, pin: true, dir: None }) }
+                if text.join(" ") == "use fixtures"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "notes", "rm", "2"])
+                .unwrap()
+                .cmd,
+            Cmd::Notes {
+                action: Some(NotesCmd::Rm { number: 2, .. })
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "notes", "propose", "Never run hook_e2e"]).unwrap().cmd,
+            Cmd::Notes { action: Some(NotesCmd::Propose { text, session: None }) }
+                if text == ["Never run hook_e2e"]
+        ));
+        assert!(Cli::try_parse_from(["styr", "notes", "propose"]).is_err());
+        // `styr rules` keeps working.
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "rules"]).unwrap().cmd,
+            Cmd::Rules { action: None }
+        ));
     }
 
     #[test]

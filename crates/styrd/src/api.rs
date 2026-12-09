@@ -1595,6 +1595,7 @@ impl Connection {
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
+                    Ok(BusMsg::NotesChanged) => send(tx, &self.daemon.notes_message()?).await?,
                     Ok(BusMsg::BriefsChanged) => send(tx, &self.daemon.briefs_message()?).await?,
                     Ok(BusMsg::Screen(session, text, cols)) => {
                         if self.subs.contains_key(&session) {
@@ -1632,6 +1633,7 @@ impl Connection {
                         self.send_sessions(tx).await?;
                         send(tx, &self.daemon.tasks_message()?).await?;
                         send(tx, &self.daemon.ideas_message()?).await?;
+                        send(tx, &self.daemon.notes_message()?).await?;
                         for (shell, owner) in std::mem::take(&mut self.shells) {
                             if self.can_view_shell(&owner) {
                                 if self.daemon.shells.attach(&shell, &owner).is_ok() {
@@ -1777,6 +1779,31 @@ impl Connection {
                     .and_then(|_| self.daemon.rules())
                     .map(|rules| ServerMsg::Rules { rules });
                 self.orchestration_reply(tx, reply).await
+            }
+            // Changes reach every phone (this one too) as `Notes`.
+            ClientMsg::GetNotes => {
+                self.orchestration_reply(tx, self.daemon.notes_message())
+                    .await
+            }
+            ClientMsg::AddNote {
+                scope,
+                text,
+                pinned,
+            } => {
+                let added = self.daemon.add_note(&scope, &text, pinned, actor);
+                action_reply(tx, added.map(drop)).await
+            }
+            ClientMsg::EditNote { id, text, pinned } => {
+                let edited = self.daemon.edit_note(id, text.as_deref(), pinned);
+                action_reply(tx, edited).await
+            }
+            ClientMsg::DeleteNote { id } => action_reply(tx, self.daemon.delete_note(id)).await,
+            ClientMsg::AcceptNote { id, text } => {
+                action_reply(tx, self.daemon.accept_note(id, text.as_deref())).await
+            }
+            ClientMsg::DismissNote { id } => action_reply(tx, self.daemon.dismiss_note(id)).await,
+            ClientMsg::ProposeNote { scope, text } => {
+                action_reply(tx, self.daemon.propose_note_as(&scope, &text, actor)).await
             }
             ClientMsg::GetIdeas => {
                 self.orchestration_reply(tx, self.daemon.ideas_message())
@@ -2559,6 +2586,8 @@ pub(crate) enum Need<'a> {
     Approve,
     Permission(&'a RequestId),
     Commit,
+    /// Suggest a shared note: members may, an owner or approver decides.
+    Propose,
 }
 
 /// The policy need of a message, the session whose owner it concerns, and the
@@ -2569,6 +2598,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::ListSessions
         | ClientMsg::GetUsage
         | ClientMsg::GetRules
+        | ClientMsg::GetNotes
         | ClientMsg::GetAllowRules
         | ClientMsg::GetIdeas
         | ClientMsg::GetBriefs
@@ -2605,10 +2635,17 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::DeleteAllowRule { .. }
         | ClientMsg::SnoozeAllowSuggestion { .. }
         | ClientMsg::SetLearnApprovals { .. } => (Need::Approve, None, ""),
+        // Notes too (they are rules now); members may only propose one.
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }
         | ClientMsg::SetRule { .. }
+        | ClientMsg::AddNote { .. }
+        | ClientMsg::EditNote { .. }
+        | ClientMsg::DeleteNote { .. }
+        | ClientMsg::AcceptNote { .. }
+        | ClientMsg::DismissNote { .. }
         | ClientMsg::SetPipelinePaused { .. } => (Need::Approve, None, ""),
+        ClientMsg::ProposeNote { .. } => (Need::Propose, None, ""),
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::ReopenSession { session }
