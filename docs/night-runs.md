@@ -119,14 +119,29 @@ unattended: { allow: [inside_worktree, "cargo test"], also: workspace_rules, oth
 Parsing is strict (unknown keys are errors) and `styr night check` names the mistakes: a direction
 without `agents`, confirm-only keys (`variants`, `evaluation`, `metrics`, `checks`, `alpha`),
 more than 12 attempts, budgets out of range, risky commands in the allow list (`git push`, `rm -rf`,
-…, which are never allowed at night), `also`/`otherwise` values it doesn't know, ideas that don't
-exist. Its notes say how the night will run (attempts, minutes, base).
+…, which are never allowed at night), allow entries too broad to mean anything (a bare `git`,
+`cargo`, `make`; an interpreter without a script path inside the repo, like `python` or
+`python -c …`; a path outside the worktree), `also`/`otherwise` values it doesn't know, ideas that
+don't exist, and agents that can't be started restricted (below). Its notes say how the night will
+run (attempts, minutes, base, each agent's restricting flags, how checks and `eval` are confined).
 
 The run (styrd, `crates/styrd/src/night_explore.rs`):
 
 - At start every attempt is launched as an **own-branch session** (the same machinery as
-  `styr new --worktree`): branch `night/<name>/<n>-<agent>` from the base, its own worktree, a
-  normal shared session called `night <name> · <title>` you can open from the app.
+  `styr new --worktree`): branch `night/<name>/<n>-<agent>` from the base commit recorded when the
+  plan was locked, its own worktree, a normal shared session called `night <name> · <title>` you
+  can open from the app.
+- Every agent starts **restricted, by its own flags** (the user's config files are never edited):
+  - Claude Code: `--permission-mode default` (`manual` on versions that call it that; never
+    acceptEdits or bypass) and `--settings` JSON turning on its sandbox with
+    `failIfUnavailable: true`, `allowUnsandboxedCommands: false`, `autoAllowBashIfSandboxed: false`
+    and no network domains: its commands can write only in the worktree and temp, with no network,
+    and it still asks before every action. Needs 2.1 or later.
+  - Codex: `--sandbox workspace-write --ask-for-approval on-request -c
+    sandbox_workspace_write.network_access=false`.
+  - agy (and any other agent): it can't be limited to its worktree by its own flags, so it isn't
+    started for a night; `styr night check` says so. The same goes for a Claude or Codex whose
+    `--help` doesn't show these flags.
 - The agent's prompt is the direction (or the idea's text) plus a footer: an unattended
   exploratory night, nobody watching; its own branch and worktree only; try things and commit each
   attempt; keep a short log in **`.styrman/attempt.md`** (what was tried, what happened, the
@@ -138,12 +153,29 @@ The run (styrd, `crates/styrd/src/night_explore.rs`):
   its usage window isn't started (the attempt is `skipped: codex near its limit (5h 93%)`) or is
   stopped if running. Attempts start together; the state is saved after every change, so a
   restarted styrd picks up the running night (attempts whose agent is gone count as ended).
-- When an attempt ends, styrd reads and removes the log (it stays out of the branch), commits
-  what the agent left uncommitted ("Night: what the attempt left uncommitted"), runs the
-  project's checks on the branch if it has commits, and runs `eval` in the worktree (its
-  numbers are kept: a JSON object (the whole output or its last such line), else `name: value` or
-  `name=value` lines, with the base's numbers from the same command
-  run once on the base). An attempt without commits is a dead end and its branch is discarded.
+- Ending is in two steps. First, at once and for every attempt that has to end (stop, `stop_at`,
+  a budget, the agent near its limit, a request that couldn't be answered): its session no longer
+  gets automatic answers, its turn is interrupted and its session ended. Then, for all of them
+  side by side, the slow part below. However the night's runner ends (done, an error, a panic,
+  `styr night stop` on a night that already ended), none of its sessions keeps automatic answers
+  and agents still running are stopped.
+- Finishing an attempt: styrd reads the log (as a plain file only, never through a symlink,
+  at most 64 KiB) and removes it (it stays out of the branch), commits what the agent left
+  uncommitted ("Night: what the attempt left uncommitted"), runs the project's checks (as
+  configured in your folder, not as the attempt may have changed them) on the branch if it has
+  commits, and runs `eval` (its numbers are kept: a JSON object (the whole output or its last such
+  line), else `name: value` or `name=value` lines, with the base's numbers from the same command
+  run once on the locked base). An attempt without commits is a dead end and its branch is
+  discarded. An agent that left its branch: its worktree and branch are kept as they are ("left
+  its branch"), no checks, never discarded automatically.
+- **Checks and `eval` run agent-written code**, so styrd confines them: on macOS under
+  `sandbox-exec` with a profile that allows writes only in the worktree and a fresh temp folder per
+  run, and no network; on Linux under `bwrap` if it's installed (the system read-only, the
+  worktree and temp writable, no network), else unconfined (the plan check's notes say which). Each
+  runs in its own process group with a time limit; on timeout the whole group is killed.
+- If the attempt changed a file the `eval` command names (its script, data folder, …), the eval
+  runs in a scratch checkout of the attempt with the base's copies of those files, and the
+  notebook says "it changed the evaluation (eval/run.py); measured with the base's copy".
 - Leads: attempts whose log says lead (or, with no verdict in the log, that left commits),
   ranked by evidence: checks passed, commits, figures, eval numbers, a log. Dead ends
   with the log's reason (or "no commits", "skipped: …").
@@ -175,18 +207,42 @@ While the night runs, styrd answers every permission request from **that night's
 itself (hooks and screen-detected prompts alike), never waiting for a human; other sessions are
 untouched. In order:
 
-1. Writes (edit, delete, move) outside the attempt's own worktree: always refused.
-2. Risky commands (`git push`, `rm -rf`, `sudo`, …): refused, "never at night".
-3. A workspace `deny` rule matching it: refused.
-4. The allow list: `inside_worktree` (edits and reads inside the worktree), a command prefix
+1. A workspace `deny` rule matching it: refused (always looked at, whatever `also` says).
+2. What styrd can't read: a tool it doesn't know, a screen prompt it can't parse (it never falls
+   back to the session's last tool at night), a Codex patch with a header it doesn't parse:
+   refused.
+3. Writes (edit, delete, move, a patch's `Move to:`) outside the attempt's own worktree: always
+   refused. "Inside" is checked component by component: a symlink on the way that points
+   outside the worktree, dangling or not, makes it outside.
+4. Risky commands (`git push`, `rm -rf`, `sudo`, …): refused, "never at night".
+5. Commands that could reach outside the worktree, **whatever would allow them** (the plan or
+   an Always allow rule): any word containing `push`; git's `-c`, `-C`, `--git-dir`,
+   `--work-tree`, `--exec-path`; `git update-ref`, `switch`, `checkout`, `reset`, `rebase`,
+   `stash`, `worktree`, `remote`, `config`, `fetch`, `pull`, `tag`, `merge` (and similar);
+   `branch -f/-D/-m`; `commit --amend/-C/-c/-F`; interpreters with inline code (`python -c`,
+   `node -e`, `sh -c`) or a script outside the worktree; and any argument that is a path outside
+   the worktree (absolute elsewhere, `~`, `..` out of it, also as `--flag=value`). So
+   `cargo test --target-dir /anywhere` or `cp x /tmp/y` is refused even if `cargo test` or `cp` is
+   allowed.
+6. Built in, always allowed: `git add`, `git commit -m '<message>'`, `git status`, `git diff`,
+   `git log`, `git show`, and `styr show <file inside>`: what the prompt asks the agent to do.
+7. The allow list: `inside_worktree` (edits and reads inside the worktree), a command prefix
    (`cargo test` matches `cargo test -q`, as Always-allow rules match), a path prefix ending in
    `/`, or a tool name.
-5. `also: workspace_rules`: the workspace's (or your folder's) Always allow rules.
-6. Otherwise refused and logged.
+8. `also: workspace_rules`: the workspace's (or your folder's) Always allow rules, with the
+   checks of 5 applied to commands they allow.
+9. Otherwise refused and logged.
 
 Every answer is recorded with the attempt and why; the notebook lists what was refused
-("refused: git push (never at night)") and counts what was allowed. Nothing a night does touches
-the user's checkout or any branch but its own.
+("refused: git push (never at night)") and counts what was allowed. An answer that doesn't reach
+the agent is logged as such and ends the attempt (it can't go on without someone there).
+
+What this does and doesn't promise: the agents' own sandboxes (Claude Code's, Codex's) confine
+the commands they run themselves to the worktree and temp with no network; styrd refuses any
+request that reaches outside; checks and `eval` are confined by `sandbox-exec`/`bwrap`. Not
+covered: allow rules in your own Claude or Codex settings (an agent may act on those without
+asking styrd, though still inside its sandbox), and Linux machines without `bwrap`, where checks
+and `eval` run unconfined (the plan check says so).
 
 ## Morning notebook
 
@@ -203,7 +259,8 @@ Per lead:
   lead's branch as variant (the explore eval command, if any, noted in a comment). It isn't locked or
   started; fill in the evaluation and `styr night check` it.
 - **Apply** (`styr night apply <id> <lead>`, `POST /v1/nights/{id}/leads/{n}/apply`): the
-  own-branch apply, same rules: fast-forward only when the base is checked out and clean, and
+  own-branch apply, same rules: fast-forward only when the base is checked out and clean (the
+  night's own plan, notebook and Confirm drafts in `.styrman/nights/` don't count as changes), and
   failing checks stop the first apply (apply again to go ahead). Applying an idea's lead marks the
   idea done.
 - **Discard** (`styr night discard <id> <lead>`, `POST /v1/nights/{id}/leads/{n}/discard`; a dead
