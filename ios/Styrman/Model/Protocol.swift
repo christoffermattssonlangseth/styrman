@@ -614,6 +614,8 @@ enum ClientMsg: Encodable, Sendable {
     case setWorker(session: String, on: Bool)
     /// End the session's old wrapper and resume its conversation in a new one.
     case reopenSession(session: String)
+    /// Continue the session's work with another agent (nil: the one with most room).
+    case handoff(session: String, to: AgentKind?)
     /// Typed in the live terminal: raw bytes (base64) for the agent's terminal.
     case terminalInput(session: String, data: String)
     /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
@@ -634,7 +636,7 @@ enum ClientMsg: Encodable, Sendable {
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
-        case data, cols, rows, compare, goal, seq, shell
+        case data, cols, rows, compare, goal, seq, shell, to
     }
 
     func encode(to encoder: Encoder) throws {
@@ -673,6 +675,9 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("watch_screen", forKey: .type); try c.encode(s, forKey: .session)
         case .reopenSession(let s):
             try c.encode("reopen_session", forKey: .type); try c.encode(s, forKey: .session)
+        case .handoff(let s, let to):
+            try c.encode("handoff", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encodeIfPresent(to?.rawValue, forKey: .to)
         case .terminalInput(let s, let data):
             try c.encode("terminal_input", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(data, forKey: .data)

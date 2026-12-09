@@ -236,6 +236,14 @@ enum Cmd {
         /// An optional first message, typed in once the agent is ready.
         prompt: Vec<String>,
     },
+    /// Continue a session's work with another agent in the same folder: a new
+    /// session gets the goal, what was done and what's left; the original stays.
+    Handoff {
+        session: String,
+        /// claude, codex, agy, or auto (the installed, verified one with most room).
+        #[arg(long, default_value = "auto")]
+        to: String,
+    },
     /// List the other shared sessions an agent can talk to.
     Peers {
         #[arg(long)]
@@ -1223,10 +1231,7 @@ fn main() -> Result<()> {
             println!("saved; sessions started from your phone can now open cmux tabs");
         }
         Cmd::New { agent, dir, prompt } => {
-            let agent: AgentKind = match agent.as_str() {
-                "agy" => AgentKind::Antigravity,
-                other => other.parse().map_err(|e| anyhow::anyhow!("{e}"))?,
-            };
+            let agent = parse_agent(&agent)?;
             let cwd = std::fs::canonicalize(dir.unwrap_or(std::env::current_dir()?))?;
             let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
             let cmux_workspace = std::env::var("CMUX_WORKSPACE_ID").ok();
@@ -1261,6 +1266,29 @@ fn main() -> Result<()> {
                 }
                 Response::SessionStarting { session } => {
                     println!("started {session} in a new cmux tab (shared with your phone)")
+                }
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Cmd::Handoff { session, to } => {
+            let id = resolve_session(&session)?;
+            let to = match to.as_str() {
+                "auto" => None,
+                other => Some(parse_agent(other)?),
+            };
+            let reply = styr_core::ipc::Client::new(Paths::resolve().socket)
+                .with_timeout(Some(std::time::Duration::from_secs(60)))
+                .call(&Request::Handoff { session: id, to })?;
+            match reply {
+                Response::HandedOff {
+                    session,
+                    agent,
+                    why,
+                } => {
+                    println!("handed off to {agent}: {session} (the original stays)");
+                    if to.is_none() {
+                        println!("picked {why}");
+                    }
                 }
                 other => bail!("unexpected response: {other:?}"),
             }
@@ -1886,6 +1914,14 @@ fn push(action: PushCmd) -> Result<()> {
 }
 
 /// `styr agents`: versions, checks, recent updates and unread-menu captures.
+/// "claude", "codex", "agy" (or "antigravity").
+fn parse_agent(s: &str) -> Result<AgentKind> {
+    match s {
+        "agy" => Ok(AgentKind::Antigravity),
+        other => other.parse().map_err(|e| anyhow::anyhow!("{e}")),
+    }
+}
+
 fn budget() -> Result<styr_core::budget::Budget> {
     match call(Request::Budget)? {
         Response::Budget { budget } => Ok(budget),

@@ -55,6 +55,8 @@ pub mod audit;
 mod briefs;
 #[path = "digest.rs"]
 pub(crate) mod digest;
+#[path = "handoff.rs"]
+pub(crate) mod handoff;
 #[path = "ideas.rs"]
 mod ideas;
 #[path = "pipeline.rs"]
@@ -3367,6 +3369,17 @@ impl Daemon {
             Request::AgentChecked { agent, check } => {
                 self.record_check(agent, &check).map(|()| Response::Ok)
             }
+            Request::Handoff { session, to } => {
+                self.handoff(&session, to, "cli".into())
+                    .map(|(session, agent, why)| Response::HandedOff {
+                        session,
+                        agent,
+                        why,
+                    })
+            }
+            Request::PickAgent => self
+                .pick_agent(None)
+                .map(|(agent, why)| Response::Picked { agent, why }),
             Request::Budget => Ok(Response::Budget {
                 budget: self.budget(),
             }),

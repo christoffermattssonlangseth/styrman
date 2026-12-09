@@ -155,19 +155,52 @@ struct BudgetCard: View {
 
 // MARK: - Session banner
 
-/// Above a session whose agent hit its usage limit: until when, what it said.
+/// Above a session whose agent hit its usage limit: until when, what it said, and
+/// "Continue with …" for the other agents (most room first, when the Mac says).
 struct OutOfBudgetBanner: View {
+    @Environment(DaemonConnection.self) private var connection
     let summary: SessionSummary
     let out: BudgetOut
+    @State private var sent = false
+
+    private var others: [AgentKind] {
+        let all: [AgentKind] = [.claude, .codex, .antigravity].filter { $0 != summary.agent }
+        guard let budget = connection.budget else { return all }
+        let now = Date()
+        func room(_ k: AgentKind) -> Double {
+            guard let a = budget.agents.first(where: { $0.kind == k }) else { return 0.5 }
+            if let o = a.out, o.untilMs.map({ BudgetText.date($0) > now }) ?? true { return 0 }
+            let used = a.windows.map { w in
+                (w.resetsAtMs.map { BudgetText.date($0) <= now } ?? false) ? 0 : w.usedFraction
+            }.max()
+            return used.map { 1 - $0 } ?? 0.5
+        }
+        return all
+            .filter { k in budget.agents.first(where: { $0.kind == k }).map { $0.installed && $0.verified } ?? false }
+            .sorted { room($0) > room($1) }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Label("Out of budget \(BudgetText.until(out))", systemImage: "exclamationmark.octagon.fill")
                 .font(.subheadline.weight(.semibold))
             Text(out.message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            if !others.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(others, id: \.rawValue) { k in
+                        Button("Continue with \(k.displayName)") {
+                            sent = true
+                            connection.handoff(summary.id, to: k)
+                        }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(sent)
+                    }
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, Theme.Spacing.lg).padding(.vertical, 10)
         .background(.thinMaterial)
+        .task { if connection.budget == nil { connection.refreshUsage() } }
     }
 }

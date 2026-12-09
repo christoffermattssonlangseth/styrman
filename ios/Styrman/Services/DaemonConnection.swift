@@ -1099,6 +1099,12 @@ final class DaemonConnection {
         send(.reopenSession(session: session))
     }
 
+    /// Continue `session`'s work with `to` in its folder; the new session opens.
+    func handoff(_ session: String, to: AgentKind?) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.handoff(session: session, to: to))
+    }
+
     // MARK: Terminals of your own
 
     /// Open a terminal of your own: in `session`'s folder, else `cwd`, else home.

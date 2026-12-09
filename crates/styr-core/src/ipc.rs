@@ -175,6 +175,15 @@ pub enum Request {
     Agents,
     /// Each agent's budget: usage windows and limit messages (`styr usage`).
     Budget,
+    /// Continue a session's work with another agent in its folder (`styr handoff`);
+    /// `to: None` picks the agent with the most room.
+    Handoff {
+        session: SessionId,
+        #[serde(default)]
+        to: Option<AgentKind>,
+    },
+    /// The installed, verified agent with the most room (`styr new auto`).
+    PickAgent,
     /// Turn the automatic check of new agent versions on, off or loud.
     SetAgentWatch {
         mode: AgentWatchMode,
@@ -503,6 +512,15 @@ pub enum Response {
     },
     Budget {
         budget: crate::budget::Budget,
+    },
+    HandedOff {
+        session: SessionId,
+        agent: AgentKind,
+        why: String,
+    },
+    Picked {
+        agent: AgentKind,
+        why: String,
     },
     Agents {
         agents: Vec<AgentVersionInfo>,

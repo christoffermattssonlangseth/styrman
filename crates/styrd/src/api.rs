@@ -1941,6 +1941,21 @@ impl Connection {
                     }
                 }
             }
+            ClientMsg::Handoff { session, to } => {
+                let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
+                let device: styr_core::ids::DeviceId = self.device.as_str().into();
+                tokio::task::spawn_blocking(move || {
+                    let reply = match daemon.handoff(&session, to, device) {
+                        Ok((session, _, _)) => ServerMsg::SessionStarting { session },
+                        Err(e) => ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    };
+                    let _ = jobs.send(vec![reply]);
+                });
+                Ok(())
+            }
             ClientMsg::ReopenSession { session } => {
                 let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
                 tokio::spawn(async move {
@@ -2497,6 +2512,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::ReopenSession { session }
+        | ClientMsg::Handoff { session, .. }
         | ClientMsg::TerminalInput { session, .. }
         | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
         ClientMsg::Commit { session, .. } | ClientMsg::RevertTurn { session, .. } => {
@@ -2600,6 +2616,15 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::ReopenSession { session } => {
             (AuditKind::StartSession, "reopened".into(), Some(session))
         }
+        ClientMsg::Handoff { session, to } => (
+            AuditKind::StartSession,
+            format!(
+                "handed off to {}",
+                to.map(|a| a.to_string())
+                    .unwrap_or_else(|| "the agent with most room".into())
+            ),
+            Some(session),
+        ),
         ClientMsg::SetBrief { session, text, .. } => {
             (AuditKind::Prompt, format!("goal: {text}"), Some(session))
         }
