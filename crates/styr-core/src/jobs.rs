@@ -237,6 +237,10 @@ pub struct JobRun {
     pub checks: Option<JobChecks>,
     #[serde(default)]
     pub new_files: Vec<String>,
+    /// While it runs: what its agent waits for in its terminal, in words
+    /// ("Claude asks to trust the folder"). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 impl JobRun {
@@ -417,6 +421,7 @@ mod tests {
                 summary: "x".into(),
             }),
             new_files: vec![],
+            waiting: None,
         };
         let s = serde_json::to_string(&run).unwrap();
         assert!(s.contains("\"outcome\":\"ready\""), "{s}");

@@ -147,6 +147,17 @@ struct JobsTests {
         #expect(old.jobs.first?.isWaitingAcceptance == false)
     }
 
+    @Test func aRunWaitingAtTheTrustQuestionIsInTheInbox() throws {
+        let waiting = run.replacingOccurrences(of: "\"outcome\": \"failed\"", with: "\"outcome\": \"running\"")
+            .replacingOccurrences(of: "\"review\": null, \"needs_review\": true",
+                                  with: "\"review\": null, \"needs_review\": false, \"waiting\": \"Claude asks to trust the folder\"")
+        let r = try JSONDecoder().decode(JobRun.self, from: Data(waiting.utf8))
+        #expect(r.needsYou && !r.needsReview)
+        #expect(r.rowTitle == "Job qc is waiting: Claude asks to trust the folder")
+        let plain = try JSONDecoder().decode(JobRun.self, from: Data(run.utf8))
+        #expect(plain.waiting == nil && plain.needsYou)
+    }
+
     @Test func aRecheckedRunDecodes() throws {
         guard case .jobRunRechecked(let rechecked, let message) = try decode(
             """

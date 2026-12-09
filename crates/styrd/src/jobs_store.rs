@@ -392,6 +392,7 @@ mod tests {
                 summary: None,
                 checks: None,
                 new_files: vec![],
+                waiting: None,
             },
             worktree: Some("/w".into()),
             budget_min: 60,

@@ -52,7 +52,7 @@ final class Machines {
     var jobInbox: [(key: String, run: JobRun, connection: DaemonConnection)] {
         all.filter { $0.state == .connected }
             .flatMap { connection in
-                (connection.jobs?.runs ?? []).filter(\.needsReview).map { run in
+                (connection.jobs?.runs ?? []).filter(\.needsYou).map { run in
                     ("\(ObjectIdentifier(connection))-\(run.id)", run, connection)
                 }
             }

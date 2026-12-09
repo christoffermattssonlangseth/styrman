@@ -149,6 +149,15 @@ struct Inner {
     chosen: HashMap<String, (Option<String>, Option<String>)>,
 }
 
+impl Inner {
+    /// The wrapper's `AttachTerminal` is open right now. One whose wrapper went
+    /// away (the agent quit, the terminal closed) leaves a closed sender behind:
+    /// that isn't a live wrapper.
+    fn held_open(&self, launch: &str) -> bool {
+        self.attached.get(launch).is_some_and(|tx| !tx.is_closed())
+    }
+}
+
 fn canon(p: &std::path::Path) -> std::path::PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned())
 }
@@ -170,7 +179,32 @@ fn same_dialog(menu_detail: &str, screen: &str) -> bool {
         .any(|l| screen.contains(&l))
 }
 
+/// The tool name of an agent's "do you trust this folder?" question.
+pub const TRUST_FOLDER: &str = "trust_folder";
+
+/// The agent asks whether to trust the folder it was started in (before any
+/// hook runs: answering no makes it quit).
+pub fn is_trust_question(p: &styr_core::ipc::TerminalPrompt) -> bool {
+    let t = p.title.to_lowercase();
+    t.contains("trust") && (t.contains("folder") || t.contains("director") || t.contains("project"))
+        && p.options.iter().any(|o| o.to_lowercase().contains("trust"))
+}
+
 pub fn menu_tool(p: &styr_core::ipc::TerminalPrompt) -> ToolInfo {
+    if is_trust_question(p) {
+        let folder = p.detail.trim();
+        return ToolInfo {
+            name: TRUST_FOLDER.into(),
+            kind: ToolKind::Other,
+            title: if folder.is_empty() {
+                "Trust this folder".into()
+            } else {
+                format!("Trust the folder {folder}")
+            },
+            input: serde_json::json!({ "folder": folder }),
+            locations: vec![],
+        };
+    }
     let lines: Vec<&str> = p
         .detail
         .lines()
@@ -322,17 +356,17 @@ impl Terminals {
     pub fn is_live(&self, session: &SessionId) -> bool {
         let g = self.lock();
         g.launch_of.get(session).is_some_and(|l| {
-            g.attached.contains_key(l)
-                || g.last_seen.get(l).is_some_and(|t| t.elapsed() < LIVE_GRACE)
+            g.held_open(l) || g.last_seen.get(l).is_some_and(|t| t.elapsed() < LIVE_GRACE)
         })
     }
 
     /// The session's wrapper was linked but hasn't been attached for `after`: its
-    /// terminal closed or its agent quit (e.g. to update) before reporting a pid.
+    /// terminal closed or its agent quit (e.g. to update, or at its folder-trust
+    /// question) before reporting a pid.
     pub fn wrapper_gone_for(&self, session: &SessionId, after: Duration) -> bool {
         let g = self.lock();
         g.launch_of.get(session).is_some_and(|l| {
-            !g.attached.contains_key(l) && g.last_seen.get(l).is_some_and(|t| t.elapsed() >= after)
+            !g.held_open(l) && g.last_seen.get(l).is_some_and(|t| t.elapsed() >= after)
         })
     }
 
@@ -385,7 +419,7 @@ impl Terminals {
     }
 
     fn launch_live(g: &Inner, launch: &str) -> bool {
-        g.attached.contains_key(launch)
+        g.held_open(launch)
             || g.last_seen
                 .get(launch)
                 .is_some_and(|t| t.elapsed() < LIVE_GRACE)
@@ -511,7 +545,7 @@ impl Terminals {
             return false;
         };
         if g.closing.contains_key(&launch)
-            || !g.attached.contains_key(&launch)
+            || !g.held_open(&launch)
             || g.on_screen.contains_key(&launch)
         {
             return false;
@@ -1221,8 +1255,14 @@ mod tests {
             t.wrapper_gone_for(&s, Duration::ZERO),
             "detached past the limit"
         );
-        let _rx = t.attach("L");
+        let rx = t.attach("L");
         assert!(!t.wrapper_gone_for(&s, Duration::ZERO), "attached now");
+        assert!(t.is_live(&s));
+        // Its process exits (the agent quit at its folder-trust question, say):
+        // the open request is dropped, and that isn't a live wrapper any more.
+        drop(rx);
+        assert!(t.wrapper_gone_for(&s, Duration::ZERO), "its request went away");
+        assert!(!t.wrapper_gone_for(&s, Duration::from_secs(60)), "within the grace");
     }
 
     /// A name given while the wrapper is busy waits for its next attach.
