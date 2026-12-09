@@ -113,8 +113,9 @@ struct SailingBoat: View {
 /// A strip of water over the message box, with the boat on it. While the agent
 /// works the boat sails across (and comes round again from the left); between
 /// turns it rides at anchor where it stopped, so the strip is always there and the
-/// conversation doesn't jump as turns start and end. Only drawn on the move while
-/// working (and not at all with Reduce Motion: then it stays put).
+/// conversation doesn't jump as turns start and end. At anchor it still rocks on the
+/// swell, drawn less often (15 a second, against 30 under way) to spare the battery;
+/// with Reduce Motion it stays put.
 struct SailingStrip: View {
     let working: Bool
     var height: CGFloat = 26
@@ -125,7 +126,7 @@ struct SailingStrip: View {
     @State private var under: Date?
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !working || reduceMotion)) { ctx in
+        TimelineView(.animation(minimumInterval: working ? 1 / 30 : 1 / 15, paused: reduceMotion)) { ctx in
             let now = ctx.date
             let t = reduceMotion ? 0 : now.timeIntervalSinceReferenceDate
             let run = sailed + (under.map { now.timeIntervalSince($0) } ?? 0)
@@ -162,7 +163,7 @@ struct SailingStrip: View {
                 boat.opacity = min(1, edge / 0.04)
                 SailingBoat.drawBoat(in: boat, at: CGPoint(x: x, y: sea + amp * swell(x) - 2 * unit),
                                      tilt: atan(slope * amp) * 0.9, unit: unit,
-                                     flutter: working && !reduceMotion ? sin(t * 7) * 1.2 : 0)
+                                     flutter: reduceMotion ? 0 : sin(t * 7) * 1.2)
             }
         }
         .frame(height: height)
