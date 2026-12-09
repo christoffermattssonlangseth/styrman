@@ -720,6 +720,20 @@ struct SnapshotTests {
             }
         }
 
+        try await capture("nights-explore-tonight", size: Self.phoneSize) {
+            NavigationStack {
+                NightDetailView(
+                    id: explore.id,
+                    title: explore.title,
+                    fixture: explore,
+                    fixtureNow: fixedNow,
+                    initialTab: .tonight
+                )
+                .environment(machines)
+                .environment(conn)
+            }
+        }
+
         try await capture("nights-notebook", size: Self.phoneSize) {
             NavigationStack {
                 NightDetailView(

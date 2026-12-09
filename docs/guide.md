@@ -251,6 +251,33 @@ The file is read strictly: a typo is an error naming its line (`styr jobs check`
 
 **Team mode.** A job's session follows its workspace's approval rules like any other. Everyone who sees the workspace sees its jobs and runs; only owners and the workspace's approvers run, pause, accept, approve or discard them. The push about a run goes only to those who see its repository; on the phone it's its own kind of notification, on with notifications, whatever "when a turn finishes" says.
 
+## Night runs
+
+Overnight experiments, in two kinds kept apart on purpose ([night-runs.md](night-runs.md) has every key and message). A **confirm** night compares given variants (branches) on a locked plan: Styrman runs the evaluation itself in its own checkouts and has a verdict with confidence intervals in the morning. An **explore** night sends agents to try things and leaves a notebook of leads; everything it finds is exploratory, worth confirming, never a win.
+
+`styr night new --explore wide` writes a commented plan to `.styrman/nights/wide.yaml`:
+
+```yaml
+kind: explore
+title: wide
+direction: Make the tool loop faster without losing edit quality.
+agents: { claude: 2, codex: 1 }    # three attempts on the direction
+ideas: [3, 7]                      # and one attempt per idea from `styr ideas`
+eval: python eval/quick.py         # optional; its numbers are reported as exploratory
+budget: { per_agent_minutes: 60, total_minutes: 240, max_agent_usage: 80%, stop_at: "07:30" }
+unattended: { allow: [inside_worktree, "cargo test"], also: workspace_rules, otherwise: deny_and_log }
+```
+
+`styr night check wide` validates it (strictly: a typo or a risky command in the allow list is named), and `styr night start wide [--at 22:00]` locks and starts it. Each attempt is an own-branch session (`night/wide/1-codex`, like `styr new --worktree`) you can open from the app: the agent is told it's an unattended exploratory night, to commit its attempts, to keep a short log in `.styrman/attempt.md` ending in `Outcome: lead` or `Outcome: dead end` and why, and to show figures with `styr show`. Attempts stop at their minutes, at `stop_at`, or when their agent nears its usage limit (an agent already past it is skipped, and the notebook says so). A restarted daemon picks the night up.
+
+**Nobody presses Allow at night.** Each agent starts restricted by its own flags. Claude Code runs in `--restricted` mode (none of your settings files, allow rules, plugins or MCP servers; only Styrman's hooks), asking before every action, with its sandbox on: its commands write only in the worktree and the git files its own commits need, with no network or sockets. Codex runs with `--sandbox workspace-write`, no network and no extra writable folders. An attempt's commits go to an object store of its own, which your repository sees through its alternates while the attempt runs (so `git log --all`, `fsck` and `gc` keep working) and which Styrman imports afterwards, re-hashed and checked by git, adding only objects your repository doesn't have; an attempt whose objects don't check out is set aside, its branch removed. agy can't be limited this way, so a night won't start it (`styr night check` says so). While the night runs, Styrman answers that night's sessions itself, from the plan. Your workspace's deny rules come first. Then anything that reaches outside the attempt's worktree is refused, whatever would otherwise allow it: writes (and any write through a symlink), paths in a command's arguments (symlinks followed), `git -C`/`-c`, switching branches, stash, `python -c`, `sh -c` anywhere, and risky words even in quotes. Risky commands (`git push`, `rm -rf`, …) are refused too. `git add`, `git commit -m`, `git status/diff/log/show` and `styr show` are allowed, then the allow list and (with `also: workspace_rules`) your Always allow rules; anything else is refused and logged. Your other sessions are untouched. The project's checks (your folder's configuration, never the attempt's) and the plan's `eval` run agent-written code, so Styrman runs them under `sandbox-exec` (macOS; `bwrap` on Linux if installed): writes only in the worktree and a temp folder, no network, no sockets (styrd's included), no starting apps. A check that needs a shared cache or the network says "couldn't run confined". If an attempt changed the eval's folder, the eval uses the base's copy and the notebook says so. Not covered: Codex's own command rules (`~/.codex/rules`, which can let a command run without asking Styrman) and the MCP servers in your Codex config, and reads outside the worktree ([night-runs.md](night-runs.md#approvals-at-night) has the details).
+
+**In the morning** you get a push ("Night wide: 3 leads, 5 dead ends"), a line in the morning brief, and the notebook (in the app's Night runs, `styr night status <id>`, or as a result package): leads ranked by evidence (log, checks, commits, figures, eval numbers beside the base's), dead ends with their reasons, and what was refused. Per lead:
+
+- **Confirm tonight** (`styr night confirm <id> <lead>`) writes a draft confirm plan with the lead's branch as the variant; fill in its evaluation and check it.
+- **Apply** (`styr night apply <id> <lead>`) applies the branch as an own-branch session is applied: fast-forward onto a clean checked-out base, and failing checks stop the first try. Applying an idea's branch marks the idea done; until then the idea says "tried 9 Dec, branch ready".
+- **Discard** (`styr night discard <id> <lead>`) removes its branch and worktree.
+
 ## Using it
 
 In any Claude Code, agy or Codex session:

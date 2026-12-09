@@ -677,6 +677,7 @@ async fn ideas_sync_phone_and_cli_changes_to_all_connections() {
         folder: "/work/repo".into(),
         text: "Add a fixture".into(),
         created_ms: 123,
+        tried: None,
     };
     send(&mut phone, json!({"type": "save_idea", "idea": idea})).await;
     for ws in [&mut phone, &mut observer] {

@@ -1,5 +1,6 @@
 // Night runs over HTTP (see docs/night-runs.md): list, detail, lock, start, stop,
-// apply a winning variant to a branch, and confirm an explore lead into a draft plan.
+// apply a confirm night's variant to a branch; for explore nights, confirm a lead into a
+// draft plan, apply a lead's branch or discard it.
 
 import Foundation
 
@@ -47,6 +48,18 @@ extension DaemonConnection {
         let (data, status) = try await httpCall("v1/nights/\(id)/confirm", method: "POST", body: body, timeout: 20)
         guard status == 200 else { throw Self.nightsFailure(status, data) }
         return try NightsJSON.decoder.decode(NightConfirmResponse.self, from: data)
+    }
+
+    /// Apply or discard an explore night's lead (0-based), or discard a dead end's branch.
+    func actOnNightLead(
+        _ id: String, lead: Int, action: NightLeadAction, deadEnd: Bool = false
+    ) async throws -> NightLeadResult {
+        let what = deadEnd ? "dead_ends" : "leads"
+        let (data, status) = try await httpCall(
+            "v1/nights/\(id)/\(what)/\(lead)/\(action.rawValue)", method: "POST", timeout: 180
+        )
+        guard status == 200 else { throw Self.nightsFailure(status, data) }
+        return try NightsJSON.decoder.decode(NightLeadResult.self, from: data)
     }
 
     private static func nightsFailure(_ status: Int, _ data: Data) -> Error {

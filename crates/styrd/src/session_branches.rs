@@ -20,6 +20,11 @@ pub(crate) struct BranchRecord {
     pub checked_tip: Option<String>,
 }
 
+/// A night attempt's branch (`night/<name>/<n>-<agent>`).
+pub(crate) fn is_night_branch(branch: &str) -> bool {
+    branch.starts_with("night/")
+}
+
 impl Daemon {
     pub(crate) fn start_worktree_session(
         self: &Arc<Self>,
@@ -47,25 +52,31 @@ impl Daemon {
             agent,
             &repo,
             base,
+            None,
             prompt,
             device,
             workspace,
             owner,
             size,
+            None,
             crate::launcher::open_terminal,
         )
     }
 
-    fn launch_worktree<F>(
+    /// `stem`: the branch name to use (made unique); `styrman/<agent>-<time>` if None.
+    /// `base_commit`: start from this commit (on `base`) instead of `base`'s tip.
+    pub(crate) fn launch_worktree<F>(
         self: &Arc<Self>,
         agent: AgentKind,
         repo: &Path,
         base: Option<&str>,
+        base_commit: Option<&str>,
         prompt: Option<String>,
         device: DeviceId,
         workspace: Option<&str>,
         owner: Option<&str>,
         size: Option<styr_core::size::SizeChoice>,
+        stem: Option<String>,
         open: F,
     ) -> Result<SessionId>
     where
@@ -82,8 +93,19 @@ impl Daemon {
         };
         git(repo, &["check-ref-format", &format!("refs/heads/{base}")])
             .with_context(|| format!("invalid local branch name {base}"))?;
-        let base_commit =
-            branch_tip(repo, &base).with_context(|| format!("no local branch {base}"))?;
+        let tip = branch_tip(repo, &base).with_context(|| format!("no local branch {base}"))?;
+        let base_commit = match base_commit {
+            None => tip,
+            Some(c) => {
+                let c = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{commit}}")])
+                    .with_context(|| format!("no commit {c}"))?;
+                ensure!(
+                    c == tip || git(repo, &["merge-base", "--is-ancestor", &c, &tip]).is_ok(),
+                    "{c} isn't on {base}"
+                );
+                c
+            }
+        };
         let launch = crate::launcher::random_hex();
         let native = super::placeholder_native(agent, &launch);
         let (record, _) = self
@@ -94,8 +116,10 @@ impl Daemon {
         let mut created = None;
         let result = (|| {
             self.record_launch_owner(&session, owner)?;
-            let stamp = super::jobs::stamp(&super::jobs::config::LocalZone, now_ms());
-            let stem = format!("styrman/{agent}-{stamp}");
+            let stem = stem.clone().unwrap_or_else(|| {
+                let stamp = super::jobs::stamp(&super::jobs::config::LocalZone, now_ms());
+                format!("styrman/{agent}-{stamp}")
+            });
             let (branch, tree) = create(
                 repo,
                 "styrman-worktrees",
@@ -194,7 +218,7 @@ impl Daemon {
         }).collect())
     }
 
-    fn stop_branch_session(&self, session: &SessionId) -> Result<()> {
+    pub(crate) fn stop_branch_session(&self, session: &SessionId) -> Result<()> {
         let status = self.summary(session)?.map(|s| s.status);
         if status != Some(SessionStatus::Done) && self.terminals.is_live(session) {
             let launch = self
@@ -248,6 +272,19 @@ impl Daemon {
         action: BranchAction,
         phone: Option<Option<&crate::policy::Person>>,
     ) -> Result<BranchResult> {
+        self.review_session_branch_ignoring(session, action, phone, &[])
+    }
+
+    /// As `review_session_branch`; `ignore_untracked`: untracked files of the
+    /// checkout (repo-relative) that don't make it dirty for an apply (a night's
+    /// own plan and its Confirm drafts).
+    pub(crate) fn review_session_branch_ignoring(
+        &self,
+        session: &SessionId,
+        action: BranchAction,
+        phone: Option<Option<&crate::policy::Person>>,
+        ignore_untracked: &[String],
+    ) -> Result<BranchResult> {
         let _operation = self
             .branch_operation
             .lock()
@@ -264,7 +301,7 @@ impl Daemon {
                 self.may_act_on_jobs(person, &row.info.repo)?;
             }
         }
-        let message = self.act_on_branch(&mut row, action)?;
+        let message = self.act_on_branch(&mut row, action, ignore_untracked)?;
         if action != BranchAction::Show {
             self.notify_session_changed(session);
         }
@@ -274,7 +311,12 @@ impl Daemon {
         })
     }
 
-    fn act_on_branch(&self, row: &mut BranchRecord, action: BranchAction) -> Result<String> {
+    fn act_on_branch(
+        &self,
+        row: &mut BranchRecord,
+        action: BranchAction,
+        ignore_untracked: &[String],
+    ) -> Result<String> {
         if action == BranchAction::Show {
             self.refresh_branch(row)?;
             return Ok(format!(
@@ -318,6 +360,12 @@ impl Daemon {
                 on_branch(&row.tree, branch),
                 "the worktree is no longer on {branch}"
             );
+            if is_night_branch(branch) {
+                if let Some(why) = self.import_attempt(repo, &row.tree, branch) {
+                    anyhow::bail!("{why}");
+                }
+                super::night::explore::verify_night_tree(repo, &row.tree)?;
+            }
             let dirty = !git(&row.tree, &["status", "--porcelain"])?.is_empty();
             let checking = dirty || row.checked_tip.is_none() || action == BranchAction::Recheck;
             checked_now = checking;
@@ -331,7 +379,13 @@ impl Daemon {
                     row.info.commits > 0,
                     "the branch has no commits; discard it to clean up"
                 );
-                row.info.checks = self.worktree_checks(&row.tree);
+                // A night's attempt: jailed, with the checks as your folder has
+                // them (never the attempt's own), as at the night's finish.
+                row.info.checks = if is_night_branch(branch) {
+                    self.night_checks(repo, &row.tree)
+                } else {
+                    self.worktree_checks(&row.tree)
+                };
                 row.checked_tip = Some(tip.clone());
                 row.info.checked = true;
                 self.lock().store.save_session_branch(row)?;
@@ -383,7 +437,15 @@ impl Daemon {
             ));
         }
         let (review, message) =
-            fast_forward(repo, &row.info.base, branch, &tip, row.info.commits, true)?;
+            fast_forward(
+                repo,
+                &row.info.base,
+                branch,
+                &tip,
+                row.info.commits,
+                true,
+                ignore_untracked,
+            )?;
         if row.tree.exists() {
             remove_clean(repo, &row.tree)?;
         }
@@ -430,7 +492,9 @@ mod tests {
                 repo,
                 None,
                 None,
+                None,
                 "test".into(),
+                None,
                 None,
                 None,
                 None,

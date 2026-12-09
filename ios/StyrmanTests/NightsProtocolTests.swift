@@ -114,7 +114,92 @@ struct NightsProtocolTests {
         #expect(detail.notebook?.deadEnds.count == 1)
         #expect(detail.notebook?.deadEnds[0].why == "score dropped 6 points")
         #expect(detail.winningVariants.isEmpty)
-        #expect(detail.summary.headlineVerdict == "1 lead (exploratory)")
+        #expect(detail.summary.headlineVerdict == "1 lead, 1 dead end (exploratory)")
+        #expect(detail.attempts.isEmpty)
+        #expect(detail.notebook?.refused.isEmpty == true)
+    }
+
+    /// The shape styrd sends for an explore night (styr-core `NightSummary` with
+    /// `attempts`, and the full notebook), and what lead actions answer.
+    @Test func decodesExploreAttemptsNotebookAndLeadResult() throws {
+        let night = """
+        {
+          "id": "01JEXPLORE", "name": "wide", "title": "Wide", "kind": "explore",
+          "folder": "/w/r", "machine": "mac", "state": "building",
+          "plan_sha256": "abc", "locked_ms": 1, "start_at_ms": null, "stop_at_ms": 9,
+          "started_ms": 2, "finished_ms": null, "variants": [],
+          "stages": [{"name": "explore", "started_ms": 2, "finished_ms": null},
+                     {"name": "notebook", "started_ms": null, "finished_ms": null}],
+          "flaky_tasks": 0, "holdout_tasks": 0, "report_result_id": null, "notebook": null,
+          "error": null,
+          "attempts": [
+            {"index": 0, "agent": "codex", "title": "Cache tool schemas", "idea_id": "i1",
+             "idea_number": 1, "session": "s1", "branch": "night/wide/1-codex", "state": "running",
+             "started_ms": 2, "finished_ms": null, "minutes": 20, "progress": 0.25,
+             "note": null, "outcome": null},
+            {"index": 1, "agent": "claude", "title": "Make it faster.", "idea_id": null,
+             "idea_number": null, "session": null, "branch": null, "state": "skipped",
+             "started_ms": null, "finished_ms": null, "minutes": 20, "progress": 0.0,
+             "note": "skipped: claude near its limit (5h 93%)", "outcome": "dead_end"}
+          ],
+          "plan_yaml": "kind: explore\\n"
+        }
+        """
+        let detail = try NightsJSON.decoder.decode(NightDetail.self, from: Data(night.utf8))
+        #expect(detail.attempts.count == 2)
+        #expect(detail.attempts[0].agent == .codex)
+        #expect(detail.attempts[0].ideaNumber == 1)
+        #expect(detail.attempts[0].isRunning)
+        #expect(detail.attempts[0].progress == 0.25)
+        #expect(detail.attempts[1].outcomeLabel == "dead end")
+        #expect(detail.summary.attempts == detail.attempts)
+        #expect(detail.summary.headlineVerdict == "1 of 2 attempts running")
+
+        let notebook = """
+        {
+          "leads": [{"title": "Cache tool schemas", "evidence": "2 commits · checks passed",
+                     "result_ids": ["r1"], "branch": "night/wide/1-codex", "attempt": 0,
+                     "agent": "codex", "session": "s1", "commits": 2, "checks_state": "passed",
+                     "checks": "1 passed", "eval": [{"name": "score", "value": 0.81, "base": 0.77}],
+                     "log": "# Cache\\nOutcome: lead", "idea_id": "i1", "review": null}],
+          "dead_ends": [{"title": "Smaller model", "why": "score dropped", "attempt": 1,
+                         "agent": "claude", "branch": null, "log": null, "idea_id": null, "review": null}],
+          "refused": [{"at_ms": 5, "attempt": 1, "agent": "claude", "action": "git push",
+                       "why": "never at night"}],
+          "allowed": 3,
+          "headline": "Night wide: 1 lead, 1 dead end, 1 action refused"
+        }
+        """
+        let nb = try NightsJSON.decoder.decode(NightNotebook.self, from: Data(notebook.utf8))
+        #expect(nb.leads[0].eval == [NightEvalNumber(name: "score", value: 0.81, base: 0.77)])
+        #expect(nb.leads[0].checksState == "passed")
+        #expect(nb.leads[0].commits == 2)
+        #expect(nb.leads[0].agent == .codex)
+        #expect(nb.leads[0].ideaId == "i1")
+        #expect(nb.deadEnds[0].attempt == 1)
+        #expect(nb.refused[0].action == "git push")
+        #expect(nb.allowed == 3)
+        #expect(nb.headline.hasPrefix("Night wide"))
+        for text in [nb.headline, nb.leads[0].evidence] {
+            #expect(!text.lowercased().contains("win"))
+            #expect(!text.lowercased().contains("better"))
+        }
+
+        let result = """
+        {"message": "Applied night/wide/1-codex onto main.", "night": \(night)}
+        """
+        let r = try NightsJSON.decoder.decode(NightLeadResult.self, from: Data(result.utf8))
+        #expect(r.message.hasPrefix("Applied"))
+        #expect(r.night.id == "01JEXPLORE")
+        #expect(NightLeadAction.discard.rawValue == "discard")
+    }
+
+    @MainActor @Test func theFixtureExploreNightDecodesWithAttemptsAndNotebook() {
+        let explore = DaemonConnection.fixtureNights[2]
+        #expect(explore.kind == .explore)
+        #expect(explore.attempts.count == 4)
+        #expect(explore.notebook?.leads.count == 2)
+        #expect(explore.notebook?.refused.count == 1)
     }
 
     @Test func encodesAndDecodesActionPayloads() throws {
@@ -138,5 +223,11 @@ struct NightsProtocolTests {
         )
         #expect(confirmResp.name == "confirm-cache-tool-schemas")
         #expect(confirmResp.planYaml == "kind: confirm\n")
+        #expect(confirmResp.path == nil)
+        let withPath = try NightsJSON.decoder.decode(
+            NightConfirmResponse.self,
+            from: Data(#"{"name": "wide-lead-1", "plan_yaml": "kind: confirm\n", "path": "/w/r/.styrman/nights/wide-lead-1.yaml"}"#.utf8)
+        )
+        #expect(withPath.path == "/w/r/.styrman/nights/wide-lead-1.yaml")
     }
 }

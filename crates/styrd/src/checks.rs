@@ -565,12 +565,17 @@ fn human_secs(s: u64) -> String {
 // ------------------------------------------------------------------- running
 
 /// How to start a command: the user's login shell (their PATH) under `nice`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Shell {
     pub program: String,
     /// `-l`: a login shell, which reads the user's profile.
     pub login: bool,
     pub nice: bool,
+    /// Run inside this (a night's jail): the program goes after `prefix`, with
+    /// `env` set, and `preamble` before each script.
+    pub prefix: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub preamble: String,
 }
 
 impl Shell {
@@ -579,22 +584,31 @@ impl Shell {
             program: crate::launcher::login_shell(),
             login: true,
             nice: true,
+            ..Default::default()
         }
     }
 
     fn command(&self, script: &str) -> Command {
         let nice = Path::new("/usr/bin/nice");
-        let mut cmd = if self.nice && nice.is_file() {
-            let mut c = Command::new(nice);
-            c.args(["-n", "10"]).arg(&self.program);
-            c
-        } else {
-            Command::new(&self.program)
-        };
-        if self.login {
-            cmd.arg("-l");
+        let mut argv: Vec<std::ffi::OsString> = vec![];
+        if self.nice && nice.is_file() {
+            argv.extend([nice.as_os_str().to_owned(), "-n".into(), "10".into()]);
         }
-        cmd.arg("-c").arg(script);
+        argv.extend(self.prefix.iter().map(Into::into));
+        argv.push(self.program.clone().into());
+        if self.login {
+            argv.push("-l".into());
+        }
+        argv.push("-c".into());
+        argv.push(format!("{}{script}", self.preamble).into());
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        if !self.prefix.is_empty() || !self.env.is_empty() {
+            crate::daemon::night::sandbox::strip_styr_env(&mut cmd);
+        }
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
         cmd
     }
 }
@@ -1637,6 +1651,7 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
             program: "/bin/sh".into(),
             login: false,
             nice: true,
+            ..Default::default()
         }
     }
 

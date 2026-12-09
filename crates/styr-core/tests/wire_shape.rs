@@ -399,6 +399,7 @@ fn ideas_phone_shapes() {
         folder: "/work/repo".into(),
         text: "Write more tests".into(),
         created_ms: 123,
+        tried: None,
     };
     let wire_idea = json!({
         "id": idea.id, "folder": "/work/repo", "text": "Write more tests", "created_ms": 123

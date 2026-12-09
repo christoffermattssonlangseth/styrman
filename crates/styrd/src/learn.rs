@@ -209,6 +209,119 @@ pub(crate) fn risky_command(command: &str) -> bool {
         .any(|(cmd, subs)| first == *cmd && rest.iter().any(|w| subs.contains(w)))
 }
 
+/// Shells, which run whatever `-c` gives them.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh"];
+
+/// The same judgement on a command already split into (unquoted) words, looking
+/// at every word, not only the first: a risky program, a risky subcommand or
+/// flag anywhere after it (`find . '-exec' …`), `sed` in place, a shell given
+/// `-c` anywhere (`xargs sh -c`).
+/// Programs that run the command after them (`nice cargo test`): what they
+/// run is what's judged. Each with its options that take a separate value.
+const WRAPPERS: &[(&str, &[&str])] = &[
+    ("nice", &["-n"]),
+    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
+    ("time", &[]),
+    ("caffeinate", &["-t", "-w"]),
+    ("stdbuf", &["-i", "-o", "-e"]),
+    ("env", &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+    ("command", &[]),
+    ("exec", &["-a"]),
+    ("nohup", &[]),
+    ("ionice", &["-c", "-n"]),
+    ("chrt", &[]),
+    ("taskpolicy", &["-c", "-d", "-g", "-t", "-l"]),
+];
+
+/// How many leading words are wrappers (and their options, `NAME=value`
+/// assignments, `timeout`'s duration) before the program they run.
+pub(crate) fn skip_wrappers(words: &[&str]) -> usize {
+    let mut i = 0;
+    loop {
+        let Some(w) = words.get(i) else { return i };
+        // `NAME=value` before a command.
+        if w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && !k.starts_with('-') && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }) {
+            i += 1;
+            continue;
+        }
+        let b = base_name(w);
+        let Some((name, valued)) = WRAPPERS.iter().find(|(n, _)| *n == b) else {
+            return i;
+        };
+        i += 1;
+        while let Some(o) = words.get(i) {
+            if o.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && !k.starts_with('-') && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+            }) {
+                i += 1;
+                continue;
+            }
+            if !o.starts_with('-') || *o == "-" || *o == "--" {
+                if *o == "--" {
+                    i += 1;
+                }
+                break;
+            }
+            let flag = o.split_once('=').map_or(*o, |(f, _)| f);
+            i += if valued.contains(&flag) && !o.contains('=') { 2 } else { 1 };
+        }
+        // `timeout 60 cargo test`, `chrt 10 make`: a number before the command.
+        if matches!(*name, "timeout" | "chrt")
+            && words.get(i).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            i += 1;
+        }
+    }
+}
+
+pub(crate) fn risky_words(words: &[&str]) -> Option<String> {
+    // Risky wrappers themselves (`env`, `exec`, `nohup`) are refused below as the
+    // first word; the others are looked through.
+    if let Some(why) = risky_words_at(words) {
+        return Some(why);
+    }
+    let start = skip_wrappers(words);
+    if start > 0 && start < words.len() {
+        return risky_words_at(&words[start..]);
+    }
+    None
+}
+
+fn risky_words_at(words: &[&str]) -> Option<String> {
+    let first = base_name(words.first()?);
+    if RISKY_COMMANDS
+        .iter()
+        .any(|risky| first == *risky || first.starts_with(&format!("{risky}.")))
+    {
+        return Some(format!("`{first}` is never allowed unattended"));
+    }
+    let rest = &words[1..];
+    for (cmd, subs) in RISKY_SUBCOMMANDS {
+        if first == *cmd
+            && let Some(w) = rest.iter().find(|w| subs.contains(w))
+        {
+            return Some(format!("`{first} {w}` is never allowed unattended"));
+        }
+    }
+    if first == "sed" && rest.iter().any(|w| sed_in_place(w)) {
+        return Some("`sed` editing files in place".into());
+    }
+    for (i, w) in words.iter().enumerate() {
+        let b = base_name(w);
+        if SHELLS.contains(&b)
+            && words[i + 1..].iter().any(|f| {
+                f.strip_prefix('-')
+                    .is_some_and(|fl| !fl.starts_with('-') && fl.contains('c'))
+            })
+        {
+            return Some(format!("`{b} -c` runs code given inline; refused at night"));
+        }
+    }
+    None
+}
+
 /// `sed` editing files in place: `-i`, `-i.bak`, `-i''`, `--in-place[=…]`, or
 /// `-i` among combined short flags (`-Ei`, `-ni`).
 fn sed_in_place(word: &str) -> bool {
@@ -251,7 +364,7 @@ pub(crate) fn may_learn(kind: &str, key: &str) -> bool {
 
 /// The files and folders a request names: its locations and path arguments.
 /// None when one of them can't be judged (`~`, `$HOME`: the shell's, not ours).
-fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
+pub(crate) fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
     let mut paths = tool.locations.clone();
     for key in [
         "file_path",
@@ -295,9 +408,9 @@ fn tool_paths(tool: &ToolInfo) -> Option<Vec<PathBuf>> {
     (!paths.iter().any(unjudgeable)).then_some(paths)
 }
 
-/// `path` (relative to `repo`) is inside `repo`, following symlinks as far as
-/// the path exists.
-fn inside(repo: &Path, path: &Path) -> bool {
+/// `path` (relative to `repo`) is inside `repo`, following symlinks: every
+/// symlink on the way (dangling or not) must point inside `repo` too.
+pub(crate) fn inside(repo: &Path, path: &Path) -> bool {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -306,22 +419,91 @@ fn inside(repo: &Path, path: &Path) -> bool {
     if path.components().any(|c| c == Component::ParentDir) {
         return false;
     }
-    // The deepest part that exists, resolved, then the rest (not there yet).
-    let mut existing = path.as_path();
-    let mut rest = Vec::new();
-    while !existing.exists() {
-        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
-            return false;
-        };
-        rest.push(name.to_owned());
-        existing = parent;
-    }
-    let Ok(mut resolved) = existing.canonicalize() else {
+    let (Some(repo_r), Some(at)) = (resolve(repo), resolve(&path)) else {
         return false;
     };
-    resolved.extend(rest.iter().rev());
-    let repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    resolved.starts_with(&repo)
+    at.starts_with(&repo_r)
+}
+
+/// As `inside`, for a path that may have `..` in it: resolved as the system
+/// would (each `..` from where the path really is at that point).
+pub(crate) fn really_inside(repo: &Path, path: &Path) -> bool {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        repo.join(path)
+    };
+    let (Some(repo_r), Some(at)) = (resolve(repo), resolve(&path)) else {
+        return false;
+    };
+    at.starts_with(&repo_r)
+}
+
+/// Where `path` really is: every symlink on the way followed where it points
+/// (its target read component by component, `..` taken from where the link
+/// really is, never folded as text), dangling ones too; the part that doesn't
+/// exist yet appended as written. None: a loop, or too many links.
+pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut todo: VecDeque<std::ffi::OsString> = VecDeque::new();
+    let push_front = |todo: &mut VecDeque<std::ffi::OsString>, p: &Path| {
+        for c in p.components().rev() {
+            match c {
+                Component::RootDir => todo.push_front("/".into()),
+                Component::CurDir => {}
+                Component::ParentDir => todo.push_front("..".into()),
+                Component::Normal(n) => todo.push_front(n.to_owned()),
+                Component::Prefix(_) => {}
+            }
+        }
+    };
+    push_front(&mut todo, path);
+    let mut cur = PathBuf::from("/");
+    let mut links = 0;
+    let mut missing = false;
+    while let Some(c) = todo.pop_front() {
+        if c == "/" {
+            cur = PathBuf::from("/");
+            missing = false;
+            continue;
+        }
+        if c == ".." {
+            // `cur` is resolved, so its parent is the real one.
+            cur.pop();
+            missing = std::fs::symlink_metadata(&cur).is_err();
+            continue;
+        }
+        let next = cur.join(&c);
+        if missing {
+            cur = next;
+            continue;
+        }
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > 40 {
+                    return None;
+                }
+                let target = std::fs::read_link(&next).ok()?;
+                // Relative targets start from the link's folder (`cur`, resolved).
+                push_front(&mut todo, &target);
+            }
+            Ok(_) => cur = next,
+            Err(_) => {
+                missing = true;
+                cur = next;
+            }
+        }
+    }
+    Some(cur)
+}
+
+/// Tools whose first word alone covers too much to be a rule or an allow entry.
+pub(crate) fn needs_subcommand(word: &str) -> bool {
+    NEEDS_SUBCOMMAND.contains(&base_name(word))
 }
 
 /// The (kind, key) a request is counted under in `repo`; None if it isn't learned.
@@ -419,7 +601,7 @@ fn session_folder(store: &Store, session: &SessionId) -> Result<Option<PathBuf>>
     Ok(store.session_folders(session)?.pop())
 }
 
-fn enabled(store: &Store) -> Result<bool> {
+pub(crate) fn enabled(store: &Store) -> Result<bool> {
     Ok(store.meta(OFF_META)?.as_deref() != Some("1"))
 }
 
@@ -673,6 +855,32 @@ mod tests {
             input: json!({}),
             locations: vec![],
         }
+    }
+
+    #[test]
+    fn symlinks_on_the_way_must_stay_inside_even_dangling() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let out = t.path().join("out");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&out, repo.join("to-out")).unwrap();
+        std::os::unix::fs::symlink(out.join("not-yet"), repo.join("dangling")).unwrap();
+        std::os::unix::fs::symlink("src", repo.join("to-src")).unwrap();
+        std::os::unix::fs::symlink("src/missing", repo.join("dangling-in")).unwrap();
+        std::os::unix::fs::symlink("../out", repo.join("rel-out")).unwrap();
+        assert!(inside(&repo, Path::new("src/a.rs")));
+        assert!(inside(&repo, Path::new("new/deep/file")));
+        assert!(inside(&repo, Path::new("to-src/a.rs")));
+        assert!(inside(&repo, Path::new("dangling-in")));
+        assert!(!inside(&repo, Path::new("to-out/x")));
+        assert!(!inside(&repo, Path::new("dangling")));
+        assert!(!inside(&repo, Path::new("dangling/x")));
+        assert!(!inside(&repo, Path::new("rel-out")));
+        assert!(!inside(&repo, &out.join("x")));
+        assert!(!inside(&repo, Path::new("../out/x")));
+        // Absolute paths through the repo's own resolved form.
+        assert!(inside(&repo, &repo.canonicalize().unwrap().join("src/a.rs")));
     }
 
     #[test]

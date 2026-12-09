@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use styr_core::ipc::{Request, Response};
-use styr_core::night::{NightDetail, NightRequest, NightResponse, NightState, Verdict};
+use styr_core::night::{NightDetail, NightKind, NightRequest, NightResponse, NightState, Verdict};
 use styr_core::phone::PairResponse;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -327,7 +327,13 @@ async fn a_confirm_night_end_to_end() {
         .send()
         .await
         .unwrap();
-    assert_eq!(confirm.status(), 501);
+    assert_eq!(confirm.status(), 400);
+    let body: Value = confirm.json().await.unwrap();
+    assert!(
+        body.to_string()
+            .contains("confirm night; it has variants, not leads"),
+        "{body}"
+    );
 
     // Apply: a branch at the variant, never a merge; not for a disqualified one.
     let applied: Value = http
@@ -419,6 +425,254 @@ async fn a_confirm_night_end_to_end() {
     };
     assert!(markdown.contains("Stopped"), "{markdown}");
     assert_eq!(git(&r, &["worktree", "list"]).lines().count(), 1);
+
+    d.stop().await;
+}
+
+/// An explore night over IPC and HTTP, short of starting it (that would start
+/// real agents): checked, locked with its attempts, listed for the app, its
+/// lead actions refused until there's a notebook, then stopped before it ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explore_night_is_checked_locked_listed_and_stopped() {
+    // What the agents' `--version`/`--help` say, so no real agent binary runs.
+    let help = tempfile::tempdir().unwrap();
+    std::fs::write(
+        help.path().join("claude.txt"),
+        "2.1.341 (Claude Code)\n  --permission-mode <mode> (choices: \"acceptEdits\", \"default\", \"plan\")\n  --plugin-dir <path>\n  --restricted\n  --settings <file-or-json>\n  --strict-mcp-config\n  --tools <tools...>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        help.path().join("codex.txt"),
+        "codex-cli 0.173.0\n  --sandbox <SANDBOX_MODE> [possible values: read-only, workspace-write]\n  --ask-for-approval <APPROVAL_POLICY>\n    on-request\n",
+    )
+    .unwrap();
+    // SAFETY: only this test reads it, and only a night's agent check looks at it.
+    unsafe { std::env::set_var("STYRMAN_AGENT_HELP_DIR", help.path()) };
+    let d = Daemon::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path().join("repo");
+    std::fs::create_dir_all(&r).unwrap();
+    repo(&r);
+    let r = r.canonicalize().unwrap();
+    let folder = r.to_string_lossy().into_owned();
+    std::fs::write(
+        r.join(".styrman/nights/wide.yaml"),
+        "kind: explore\ntitle: Wide\ndirection: Make it faster.\nagents: { claude: 2, codex: 1 }\nideas: [1]\nbudget: { per_agent_minutes: 20, stop_at: \"07:30\" }\nunattended: { allow: [inside_worktree, \"cargo test\"], also: workspace_rules }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r.join(".styrman/nights/bad.yaml"),
+        "kind: explore\ndirection: x\nagents: { claude: 1 }\nunattended: { allow: [\"git push\", git] }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r.join(".styrman/nights/agy.yaml"),
+        "kind: explore\ndirection: x\nagents: { agy: 1 }\n",
+    )
+    .unwrap();
+
+    // An idea to try, by the agent it names.
+    let c = styr_core::ipc::Client::new(&d.paths.socket);
+    let f = folder.clone();
+    tokio::task::spawn_blocking(move || {
+        c.call(&Request::SaveIdea {
+            idea: styr_core::phone::Idea {
+                id: "i1".into(),
+                folder: f,
+                text: "Cache tool schemas: fewer tokens per call (Codex, S)".into(),
+                created_ms: 1,
+                tried: None,
+            },
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let NightResponse::Check { check } = night(
+        &d,
+        NightRequest::Check {
+            folder: folder.clone(),
+            name: "wide".into(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(check.kind, NightKind::Explore);
+    assert!(check.problems.is_empty(), "{:?}", check.problems);
+    assert_eq!(check.baseline, "main");
+    assert!(
+        check.notes[0].starts_with("4 attempts in parallel, 20 minutes each"),
+        "{:?}",
+        check.notes
+    );
+    assert_eq!(
+        check.variants,
+        [
+            "idea 1 (Codex): Cache tool schemas",
+            "Claude × 2 on the direction",
+            "Codex × 1 on the direction"
+        ]
+    );
+    let NightResponse::Check { check: bad } = night(
+        &d,
+        NightRequest::Check {
+            folder: folder.clone(),
+            name: "bad".into(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert!(
+        bad.problems
+            .iter()
+            .any(|p| p.contains("can't be allowed unattended")),
+        "{:?}",
+        bad.problems
+    );
+    let NightResponse::Check { check: agy } = night(
+        &d,
+        NightRequest::Check {
+            folder: folder.clone(),
+            name: "agy".into(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert!(
+        agy.problems.iter().any(|p| p.contains("agy can't run unattended")),
+        "{:?}",
+        agy.problems
+    );
+    for want in ["\"git\" alone allows every `git` command"] {
+        assert!(
+            bad.problems.iter().any(|p| p.contains(want)),
+            "{want}: {:?}",
+            bad.problems
+        );
+    }
+    assert!(
+        !check.problems.iter().any(|p| p.contains("can't run unattended")),
+        "{:?}",
+        check.problems
+    );
+    assert!(
+        check.notes.iter().any(|n| n.contains("the checks and `eval` run")),
+        "{:?}",
+        check.notes
+    );
+
+    let NightResponse::Detail { detail } = night(
+        &d,
+        NightRequest::Lock {
+            folder: Some(folder.clone()),
+            name_or_id: "wide".into(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    let id = detail.summary.id.clone();
+    assert_eq!(detail.summary.state, NightState::Locked);
+    assert!(detail.summary.variants.is_empty());
+    let a = &detail.summary.attempts;
+    assert_eq!(a.len(), 4);
+    assert_eq!(a[0].idea_id.as_deref(), Some("i1"));
+    assert_eq!(a[0].idea_number, Some(1));
+    assert_eq!(a[0].agent, styr_core::ids::AgentKind::Codex);
+    assert!(a.iter().all(|a| a.state == "waiting" && a.minutes == 20));
+
+    let (code, _, urls) = d.pairing().await;
+    let base = http_base(&urls[0]);
+    let paired: PairResponse = pair(&d, &base, &code).await.json().await.unwrap();
+    let http = reqwest::Client::new();
+    let j: Value = http
+        .get(format!("{base}/v1/nights/{id}"))
+        .bearer_auth(&paired.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j["kind"], "explore");
+    assert_eq!(j["attempts"][0]["agent"], "codex");
+    assert_eq!(j["attempts"][1]["state"], "waiting");
+    assert!(j["notebook"].is_null());
+    let list: Value = http
+        .get(format!("{base}/v1/nights?folder={folder}"))
+        .bearer_auth(&paired.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = list["nights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == Value::String(id.clone()))
+        .unwrap();
+    assert_eq!(listed["attempts"].as_array().unwrap().len(), 4);
+
+    let post = |path: String, body: Value| {
+        let http = http.clone();
+        let token = paired.token.clone();
+        async move {
+            let r = http
+                .post(path)
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            (status, r.text().await.unwrap())
+        }
+    };
+    let (status, body) = post(
+        format!("{base}/v1/nights/{id}/confirm"),
+        serde_json::json!({"lead": 0}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(body.contains("has no notebook yet"), "{body}");
+    let (status, body) = post(format!("{base}/v1/nights/{id}/leads/0/apply"), Value::Null).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, _) = post(format!("{base}/v1/nights/{id}/leads/0/merge"), Value::Null).await;
+    assert_eq!(status, 404);
+    let (status, _) = post(
+        format!("{base}/v1/nights/{id}/dead_ends/0/apply"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, body) = post(
+        format!("{base}/v1/nights/{id}/apply"),
+        serde_json::json!({"variant": "A"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(body.contains("leads, not variants"), "{body}");
+
+    // Stopped before it started: no agent was launched, nothing touched.
+    let NightResponse::Detail { detail } = night(&d, NightRequest::Stop { id: id.clone() })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(detail.summary.state, NightState::Stopped);
+    assert_eq!(git(&r, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(git(&r, &["branch", "--list", "night/*"]), "");
 
     d.stop().await;
 }

@@ -1,6 +1,7 @@
 // Night runs: overnight explore and confirm experiments.
 // List of runs, calm night-sky tonight timeline, locked plan, morning verdict with
-// likely-range interval bars and Apply, and explore lab notebook with Confirm tonight.
+// likely-range interval bars and Apply, and the explore notebook: leads with evidence and
+// figures, dead ends, refused actions, and Confirm tonight / Apply / Discard per lead.
 
 import SwiftUI
 
@@ -280,6 +281,8 @@ struct NightDetailView: View {
     @State private var applyCandidate: NightVariant?
     @State private var appliedBranch: String?
     @State private var draftConfirm: NightConfirmResponse?
+    @State private var leadCandidate: NightLeadIntent?
+    @State private var leadMessage: String?
     @State private var openResultId: String?
 
     private var availableTabs: [NightDetailTab] {
@@ -330,6 +333,16 @@ struct NightDetailView: View {
                                 .styrmanCard(accentBar: Theme.error)
                         }
 
+                        if let leadMessage {
+                            Text(leadMessage)
+                                .font(.footnote)
+                                .foregroundStyle(Theme.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(Theme.Spacing.md)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .styrmanCard(accentBar: Theme.live)
+                        }
+
                         if let appliedBranch {
                             HStack(spacing: Theme.Spacing.sm) {
                                 Image(systemName: "checkmark.circle.fill")
@@ -365,7 +378,13 @@ struct NightDetailView: View {
                                     notebook: nb,
                                     busy: actionBusy,
                                     onOpenResult: { rid in openResultId = rid },
-                                    onConfirmLead: { idx in Task { await confirmLead(idx) } }
+                                    onLead: { intent in
+                                        if case .confirm(let idx) = intent {
+                                            Task { await confirmLead(idx) }
+                                        } else {
+                                            leadCandidate = intent
+                                        }
+                                    }
                                 )
                             }
                         case .plan:
@@ -413,6 +432,30 @@ struct NightDetailView: View {
             Button("Cancel", role: .cancel) { applyCandidate = nil }
         } message: { variant in
             Text("Creates a new branch with variant \(variant.name)'s changes for you to review. Nothing is merged on its own.")
+        }
+        .confirmationDialog(
+            leadDialogTitle,
+            isPresented: Binding(
+                get: { leadCandidate != nil },
+                set: { if !$0 { leadCandidate = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: leadCandidate
+        ) { intent in
+            switch intent {
+            case .apply:
+                Button("Apply") { Task { await act(intent) } }
+            default:
+                Button("Discard", role: .destructive) { Task { await act(intent) } }
+            }
+            Button("Cancel", role: .cancel) { leadCandidate = nil }
+        } message: { intent in
+            switch intent {
+            case .apply:
+                Text("Applies the lead's branch like an own-branch session: only onto a clean, checked-out base, and failing checks stop the first try. Applying an idea's branch marks the idea done.")
+            default:
+                Text("Removes the branch and its worktree on the Mac.")
+            }
         }
         .sheet(item: $draftConfirm) { draft in
             NightDraftPlanSheet(draft: draft)
@@ -506,6 +549,39 @@ struct NightDetailView: View {
         }
     }
 
+    private var leadDialogTitle: String {
+        switch leadCandidate {
+        case .apply(let i): "Apply lead \(i + 1)?"
+        case .discard(let i): "Discard lead \(i + 1)?"
+        case .discardDeadEnd: "Discard this dead end's branch?"
+        default: "Lead"
+        }
+    }
+
+    private func act(_ intent: NightLeadIntent) async {
+        actionBusy = true
+        error = nil
+        leadMessage = nil
+        defer { actionBusy = false; leadCandidate = nil }
+        do {
+            let r: NightLeadResult
+            switch intent {
+            case .apply(let i):
+                r = try await connection.actOnNightLead(id, lead: i, action: .apply)
+            case .discard(let i):
+                r = try await connection.actOnNightLead(id, lead: i, action: .discard)
+            case .discardDeadEnd(let i):
+                r = try await connection.actOnNightLead(id, lead: i, action: .discard, deadEnd: true)
+            case .confirm:
+                return
+            }
+            detail = r.night
+            leadMessage = r.message
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     private func confirmLead(_ index: Int) async {
         actionBusy = true
         error = nil
@@ -550,6 +626,20 @@ struct NightSkyTimeline: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             skyBand
+
+            if !detail.attempts.isEmpty {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                    Text("Attempts")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+
+                    ForEach(detail.attempts) { attempt in
+                        attemptRow(attempt)
+                    }
+                }
+                .padding(Theme.Spacing.md)
+                .styrmanCard()
+            }
 
             if !detail.variants.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Spacing.md) {
@@ -672,6 +762,46 @@ struct NightSkyTimeline: View {
         .styrmanCard()
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Night timeline, \(detail.state.label)")
+    }
+
+    private func attemptRow(_ a: NightAttempt) -> some View {
+        let fill: Color = a.isLead ? Theme.live
+            : a.outcome == "dead_end" || a.state == "skipped" || a.state == "failed" ? Theme.textSecondary
+            : Theme.attention
+        let status = a.outcomeLabel ?? a.state
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(a.agent.displayName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Text(a.ideaNumber.map { "idea \($0): \(a.title)" } ?? a.title)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Text(a.isRunning ? "\(Int((a.progress * Double(a.minutes)).rounded())) / \(a.minutes) min" : status)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(a.isLead ? Theme.live : Theme.textSecondary)
+            }
+            GeometryReader { geo in
+                let p = min(max(a.progress, 0), 1)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Theme.bubble)
+                    Capsule()
+                        .fill(fill)
+                        .frame(width: max(p > 0 ? 6 : 0, geo.size.width * p))
+                }
+            }
+            .frame(height: 8)
+            .animation(reduceMotion ? nil : Theme.Motion.snappy, value: a.progress)
+            if let note = a.note, !note.isEmpty {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func variantProgressRow(_ v: NightVariant) -> some View {
@@ -1123,18 +1253,30 @@ struct NightIntervalBar: View {
 
 // MARK: - Explore Notebook Section
 
+/// What a lead button asks for.
+enum NightLeadIntent: Equatable, Hashable {
+    case confirm(Int)
+    case apply(Int)
+    case discard(Int)
+    case discardDeadEnd(Int)
+}
+
 struct NightNotebookSection: View {
     let notebook: NightNotebook
     let busy: Bool
     let onOpenResult: (String) -> Void
-    let onConfirmLead: (Int) -> Void
+    let onLead: (NightLeadIntent) -> Void
+    @State private var openLogs: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-            HStack(spacing: Theme.Spacing.sm) {
-                Image(systemName: "binoculars.fill")
-                    .foregroundStyle(Theme.attention)
-                Text("Exploratory notes — confirm a lead in a locked run before calling it a win.")
+            VStack(alignment: .leading, spacing: 4) {
+                if !notebook.headline.isEmpty {
+                    Text(notebook.headline)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                }
+                Text("Exploratory: leads are worth a closer look, not results. Confirm one in a locked run before relying on it.")
                     .font(.footnote)
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1145,95 +1287,246 @@ struct NightNotebookSection: View {
 
             if !notebook.leads.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                    Text("Leads")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-
+                    sectionTitle("Leads")
                     ForEach(Array(notebook.leads.enumerated()), id: \.element.id) { idx, lead in
-                        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                            Text(lead.title)
-                                .font(.headline.weight(.semibold))
-                                .foregroundStyle(Theme.textPrimary)
-
-                            if !lead.evidence.isEmpty {
-                                Text(lead.evidence)
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
-                            if let branch = lead.branch, !branch.isEmpty {
-                                Label(branch, systemImage: "arrow.triangle.branch")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .lineLimit(1)
-                            }
-
-                            if !lead.resultIds.isEmpty {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: Theme.Spacing.sm) {
-                                        ForEach(lead.resultIds, id: \.self) { rid in
-                                            Button {
-                                                onOpenResult(rid)
-                                            } label: {
-                                                let shortId = rid.count <= 16 ? rid : String(rid.prefix(12)) + "…"
-                                                Label(shortId, systemImage: "photo.on.rectangle.angled")
-                                                    .font(.caption.weight(.medium))
-                                                    .foregroundStyle(Theme.textPrimary)
-                                                    .padding(.horizontal, 9)
-                                                    .padding(.vertical, 5)
-                                                    .background(Theme.bubble, in: Capsule())
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                }
-                            }
-
-                            HStack {
-                                Button {
-                                    onConfirmLead(idx)
-                                } label: {
-                                    Label("Confirm tonight", systemImage: "moon.stars")
-                                }
-                                .buttonStyle(StyrmanPrimaryButtonStyle())
-                                .disabled(busy)
-                                Spacer()
-                            }
-                            .padding(.top, 2)
-                        }
-                        .padding(Theme.Spacing.md)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .styrmanCard()
+                        leadCard(idx, lead)
                     }
                 }
             }
 
             if !notebook.deadEnds.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                    Text("Dead ends")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-
+                    sectionTitle("Dead ends")
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(notebook.deadEnds.enumerated()), id: \.element.id) { idx, dead in
                             if idx > 0 { Divider().overlay(Theme.hairline) }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(dead.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(Theme.textPrimary)
-                                Text(dead.why)
-                                    .font(.footnote)
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(Theme.Spacing.md)
+                            deadEndRow(idx, dead)
                         }
                     }
                     .styrmanCard()
                 }
             }
+
+            if !notebook.refused.isEmpty || notebook.allowed > 0 {
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    sectionTitle("Unattended answers")
+                    VStack(alignment: .leading, spacing: 6) {
+                        if notebook.allowed > 0 {
+                            Text("\(notebook.allowed) \(notebook.allowed == 1 ? "action" : "actions") allowed by the plan's rules")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        ForEach(notebook.refused) { r in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Refused: \(r.action)")
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                                Text([r.agent?.displayName, r.attempt.map { "attempt \($0 + 1)" }, r.why]
+                                    .compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(Theme.Spacing.md)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .styrmanCard()
+                }
+            }
         }
+    }
+
+    private func sectionTitle(_ t: String) -> some View {
+        Text(t)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(Theme.textPrimary)
+    }
+
+    private func leadCard(_ idx: Int, _ lead: NightLead) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(idx + 1).")
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+                Text(lead.title)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if let review = lead.review {
+                    Text(review.capitalized)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(review == "discarded" ? Theme.textSecondary : Theme.live)
+                }
+            }
+
+            if !lead.evidence.isEmpty {
+                Text(lead.evidence)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let agent = lead.agent {
+                Text(lead.checksState == "failed" ? "\(agent.displayName) · checks failed" : agent.displayName)
+                    .font(.caption)
+                    .foregroundStyle(lead.checksState == "failed" ? Theme.error : Theme.textSecondary)
+            }
+
+            if !lead.eval.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Eval (exploratory)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    ForEach(lead.eval) { n in
+                        HStack(spacing: 6) {
+                            Text(n.name)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer(minLength: 0)
+                            Text(Self.number(n.value))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(Theme.textPrimary)
+                            if let base = n.base {
+                                Text("base \(Self.number(base))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                        }
+                    }
+                }
+                .padding(Theme.Spacing.sm)
+                .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if let branch = lead.branch, !branch.isEmpty {
+                Label(branch, systemImage: "arrow.triangle.branch")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+            }
+
+            if !lead.resultIds.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        ForEach(Array(lead.resultIds.enumerated()), id: \.element) { n, rid in
+                            Button {
+                                onOpenResult(rid)
+                            } label: {
+                                Label("Figure \(n + 1)", systemImage: "photo.on.rectangle.angled")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Theme.bubble, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            logDisclosure(lead.id, lead.log)
+
+            if lead.review == nil, lead.branch != nil {
+                leadButtons(idx)
+                    .padding(.top, 2)
+            }
+        }
+        .padding(Theme.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .styrmanCard()
+    }
+
+    private func leadButtons(_ idx: Int) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Button {
+                onLead(.confirm(idx))
+            } label: {
+                Label("Confirm tonight", systemImage: "moon.stars")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(StyrmanPrimaryButtonStyle())
+            HStack(spacing: Theme.Spacing.sm) {
+                Button {
+                    onLead(.apply(idx))
+                } label: {
+                    Label("Apply", systemImage: "arrow.triangle.merge")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(StyrmanSecondaryButtonStyle())
+                Button(role: .destructive) {
+                    onLead(.discard(idx))
+                } label: {
+                    Label("Discard", systemImage: "trash")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(StyrmanSecondaryButtonStyle())
+            }
+        }
+        .disabled(busy)
+    }
+
+    private func deadEndRow(_ idx: Int, _ dead: NightDeadEnd) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(dead.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 0)
+                if let agent = dead.agent {
+                    Text(agent.displayName)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            Text(dead.why)
+                .font(.footnote)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            logDisclosure(dead.id, dead.log)
+            if dead.branch != nil, dead.review == nil {
+                Button {
+                    onLead(.discardDeadEnd(idx))
+                } label: {
+                    Label("Discard branch", systemImage: "trash")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.textSecondary)
+                .disabled(busy)
+                .padding(.top, 2)
+            }
+        }
+        .padding(Theme.Spacing.md)
+    }
+
+    @ViewBuilder
+    private func logDisclosure(_ key: String, _ log: String?) -> some View {
+        if let log, !log.isEmpty {
+            DisclosureGroup(
+                isExpanded: Binding(
+                    get: { openLogs.contains(key) },
+                    set: { if $0 { openLogs.insert(key) } else { openLogs.remove(key) } }
+                )
+            ) {
+                MarkdownDocument(text: log)
+                    .padding(.top, Theme.Spacing.sm)
+            } label: {
+                Text("Attempt log")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .tint(Theme.textSecondary)
+        }
+    }
+
+    static func number(_ v: Double) -> String {
+        if v == v.rounded(), abs(v) < 1e12 { return String(Int64(v)) }
+        return String(format: "%.4g", v)
     }
 }
 
@@ -1247,7 +1540,7 @@ private struct NightDraftPlanSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                    Text("Saved draft confirm plan: .styrman/nights/\(draft.name).yaml")
+                    Text("Saved a draft confirm plan: \(draft.path ?? ".styrman/nights/\(draft.name).yaml"). It isn't locked or started; check it on the Mac with `styr night check \(draft.name)`.")
                         .font(.footnote)
                         .foregroundStyle(Theme.textSecondary)
 

@@ -33,6 +33,34 @@ fn s(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// What an `apply_patch` patch touches: every file it updates, adds, deletes or
+/// moves to, and the `*** ` header lines it has that aren't understood here.
+#[derive(Debug, Default, PartialEq)]
+pub struct PatchPaths {
+    pub paths: Vec<String>,
+    pub unknown_headers: Vec<String>,
+}
+
+pub fn patch_paths(patch: &str) -> PatchPaths {
+    const FILE_HEADERS: [&str; 4] = [
+        "*** Update File: ",
+        "*** Add File: ",
+        "*** Delete File: ",
+        "*** Move to: ",
+    ];
+    const OTHER: [&str; 3] = ["*** Begin Patch", "*** End Patch", "*** End of File"];
+    let mut out = PatchPaths::default();
+    for l in patch.lines() {
+        let line = l.trim_end_matches('\r');
+        if let Some(p) = FILE_HEADERS.iter().find_map(|h| line.strip_prefix(h)) {
+            out.paths.push(p.trim().to_owned());
+        } else if line.starts_with("***") && !OTHER.contains(&line.trim()) {
+            out.unknown_headers.push(line.to_owned());
+        }
+    }
+    out
+}
+
 /// Codex calls its file editor `apply_patch`; everything else maps like Claude's tools.
 fn codex_tool(name: &str, input: Value) -> ToolInfo {
     match name {
@@ -43,15 +71,7 @@ fn codex_tool(name: &str, input: Value) -> ToolInfo {
                 .or(input["command"].as_str())
                 .or(input.as_str())
                 .unwrap_or("");
-            let files: Vec<String> = patch
-                .lines()
-                .filter_map(|l| {
-                    ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
-                        .iter()
-                        .find_map(|p| l.strip_prefix(p))
-                })
-                .map(str::to_owned)
-                .collect();
+            let files = patch_paths(patch).paths;
             ToolInfo {
                 name: name.to_owned(),
                 kind: ToolKind::Edit,

@@ -1042,7 +1042,11 @@ impl Daemon {
                         input: serde_json::json!({ "screen": p.detail }),
                         locations: vec![],
                     }
-                } else if from_screen.kind != ToolKind::Other {
+                } else if from_screen.kind != ToolKind::Other
+                    // A night's session: only what the screen itself says (the
+                    // night refuses what it can't read), never an older tool.
+                    || self.explore.session(&summary.id).is_some()
+                {
                     from_screen
                 } else {
                     self.terminals

@@ -123,6 +123,9 @@ pub struct Idea {
     pub folder: String,
     pub text: String,
     pub created_ms: i64,
+    /// Set by styrd when an explore night tried it: "tried 9 Dec, branch ready".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tried: Option<String>,
 }
 
 /// The goal of a piece of work, in the user's words: kept per lead session, with a

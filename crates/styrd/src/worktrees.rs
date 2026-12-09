@@ -143,14 +143,23 @@ pub(super) fn fast_forward(
     tip: &str,
     n: u32,
     include_untracked: bool,
+    ignore_untracked: &[String],
 ) -> Result<(JobReview, String)> {
     let current = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
-    let untracked = if include_untracked {
+    let untracked = if !include_untracked {
+        "--untracked-files=no"
+    } else if ignore_untracked.is_empty() {
         "--untracked-files=normal"
     } else {
-        "--untracked-files=no"
+        // File by file, so the ones to ignore can be told apart.
+        "--untracked-files=all"
     };
-    let dirty = !git(repo, &["status", "--porcelain", untracked])?.is_empty();
+    let dirty = git(repo, &["status", "--porcelain", untracked])?
+        .lines()
+        .any(|l| {
+            !l.strip_prefix("?? ")
+                .is_some_and(|p| ignore_untracked.iter().any(|i| i == p.trim_matches('"')))
+        });
     let commits = if n == 1 {
         "1 commit".to_owned()
     } else {
@@ -208,7 +217,27 @@ pub(super) fn commit_left_over(tree: &Path, msg: &str) -> Result<()> {
 impl Daemon {
     /// The project's checks in the run's worktree, or None with nothing to run.
     pub(super) fn worktree_checks(&self, tree: &Path) -> Option<JobChecks> {
-        let plan = super::checks::plan_for(tree);
+        self.checks_in(tree, tree, &self.checks.shell())
+    }
+
+    /// The checks configured in `config_from`, run in `tree` with `shell`.
+    pub(super) fn checks_in(
+        &self,
+        tree: &Path,
+        config_from: &Path,
+        shell: &super::checks::Shell,
+    ) -> Option<JobChecks> {
+        self.checks_in_with_tail(tree, config_from, shell).map(|(c, _)| c)
+    }
+
+    /// As `checks_in`, with the output's tail.
+    pub(super) fn checks_in_with_tail(
+        &self,
+        tree: &Path,
+        config_from: &Path,
+        shell: &super::checks::Shell,
+    ) -> Option<(JobChecks, String)> {
+        let plan = super::checks::plan_for(config_from);
         if plan.config_off || plan.commands.is_empty() {
             return None;
         }
@@ -216,7 +245,7 @@ impl Daemon {
             tree,
             &plan.commands,
             Duration::from_secs(plan.timeout_secs),
-            &self.checks.shell(),
+            shell,
         );
         let (passed, failed) = out.tally.counts();
         let mut summary = super::checks::summarize(
@@ -227,9 +256,12 @@ impl Daemon {
             plan.timeout_secs,
         );
         summary.push_str(&format!(" · {} s", out.duration.as_secs()));
-        Some(JobChecks {
-            state: out.state,
-            summary,
-        })
+        Some((
+            JobChecks {
+                state: out.state,
+                summary,
+            },
+            out.tail.text(),
+        ))
     }
 }

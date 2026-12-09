@@ -200,23 +200,121 @@ struct NightStage: Codable, Equatable, Hashable, Identifiable, Sendable {
     var label: String { name.capitalized }
 }
 
+/// One explore attempt: an agent on its own branch, trying a direction or an idea.
+struct NightAttempt: Codable, Equatable, Hashable, Identifiable, Sendable {
+    let index: Int
+    let agent: AgentKind
+    let title: String
+    let ideaId: String?
+    let ideaNumber: Int?
+    let session: String?
+    let branch: String?
+    /// waiting, running, done, stopped, skipped or failed.
+    let state: String
+    let startedMs: Int64?
+    let finishedMs: Int64?
+    let minutes: Int
+    /// 0…1: time used of the attempt's budget (1 when it ended).
+    let progress: Double
+    let note: String?
+    /// lead or dead_end, once it ended.
+    let outcome: String?
+
+    var id: Int { index }
+    var isRunning: Bool { state == "running" }
+    var isWaiting: Bool { state == "waiting" }
+    var isLead: Bool { outcome == "lead" }
+    var outcomeLabel: String? {
+        switch outcome {
+        case "lead": "lead"
+        case "dead_end": "dead end"
+        default: nil
+        }
+    }
+
+    init(
+        index: Int, agent: AgentKind, title: String, ideaId: String? = nil, ideaNumber: Int? = nil,
+        session: String? = nil, branch: String? = nil, state: String = "waiting",
+        startedMs: Int64? = nil, finishedMs: Int64? = nil, minutes: Int = 60, progress: Double = 0,
+        note: String? = nil, outcome: String? = nil
+    ) {
+        self.index = index; self.agent = agent; self.title = title
+        self.ideaId = ideaId; self.ideaNumber = ideaNumber; self.session = session
+        self.branch = branch; self.state = state; self.startedMs = startedMs
+        self.finishedMs = finishedMs; self.minutes = minutes; self.progress = progress
+        self.note = note; self.outcome = outcome
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case index, agent, title, ideaId, ideaNumber, session, branch, state
+        case startedMs, finishedMs, minutes, progress, note, outcome
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        index = try c.decodeIfPresent(Int.self, forKey: .index) ?? 0
+        agent = try c.decodeIfPresent(AgentKind.self, forKey: .agent) ?? .unknown
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        ideaId = try c.decodeIfPresent(String.self, forKey: .ideaId)
+        ideaNumber = try c.decodeIfPresent(Int.self, forKey: .ideaNumber)
+        session = try c.decodeIfPresent(String.self, forKey: .session)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "waiting"
+        startedMs = try c.decodeIfPresent(Int64.self, forKey: .startedMs)
+        finishedMs = try c.decodeIfPresent(Int64.self, forKey: .finishedMs)
+        minutes = try c.decodeIfPresent(Int.self, forKey: .minutes) ?? 0
+        progress = try c.decodeIfPresent(Double.self, forKey: .progress) ?? 0
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        outcome = try c.decodeIfPresent(String.self, forKey: .outcome)
+    }
+}
+
+/// A number the plan's eval printed: exploratory, never a verdict.
+struct NightEvalNumber: Codable, Equatable, Hashable, Identifiable, Sendable {
+    let name: String
+    let value: Double
+    let base: Double?
+
+    var id: String { name }
+}
+
 struct NightLead: Codable, Equatable, Hashable, Identifiable, Sendable {
     let title: String
     let evidence: String
     let resultIds: [String]
     let branch: String?
+    let attempt: Int
+    let agent: AgentKind?
+    let session: String?
+    let commits: Int
+    /// passed, failed, … (the project's checks on the branch).
+    let checksState: String?
+    let checks: String?
+    let eval: [NightEvalNumber]
+    /// The attempt's own log (Markdown).
+    let log: String?
+    let ideaId: String?
+    /// applied, kept or discarded once acted on.
+    let review: String?
 
-    var id: String { "\(title)|\(branch ?? "")" }
+    var id: String { "\(attempt)|\(title)" }
 
     enum CodingKeys: String, CodingKey {
-        case title, evidence, resultIds, branch
+        case title, evidence, resultIds, branch, attempt, agent, session, commits
+        case checksState, checks, eval, log, ideaId, review
     }
 
-    init(title: String, evidence: String, resultIds: [String] = [], branch: String? = nil) {
-        self.title = title
-        self.evidence = evidence
-        self.resultIds = resultIds
-        self.branch = branch
+    init(
+        title: String, evidence: String, resultIds: [String] = [], branch: String? = nil,
+        attempt: Int = 0, agent: AgentKind? = nil, session: String? = nil, commits: Int = 0,
+        checksState: String? = nil, checks: String? = nil, eval: [NightEvalNumber] = [],
+        log: String? = nil, ideaId: String? = nil, review: String? = nil
+    ) {
+        self.title = title; self.evidence = evidence; self.resultIds = resultIds
+        self.branch = branch; self.attempt = attempt; self.agent = agent
+        self.session = session; self.commits = commits; self.checksState = checksState
+        self.checks = checks; self.eval = eval; self.log = log; self.ideaId = ideaId
+        self.review = review
     }
 
     init(from decoder: Decoder) throws {
@@ -225,33 +323,98 @@ struct NightLead: Codable, Equatable, Hashable, Identifiable, Sendable {
         evidence = try c.decodeIfPresent(String.self, forKey: .evidence) ?? ""
         resultIds = try c.decodeIfPresent([String].self, forKey: .resultIds) ?? []
         branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        attempt = try c.decodeIfPresent(Int.self, forKey: .attempt) ?? 0
+        agent = try c.decodeIfPresent(AgentKind.self, forKey: .agent)
+        session = try c.decodeIfPresent(String.self, forKey: .session)
+        commits = try c.decodeIfPresent(Int.self, forKey: .commits) ?? 0
+        checksState = try c.decodeIfPresent(String.self, forKey: .checksState)
+        checks = try c.decodeIfPresent(String.self, forKey: .checks)
+        eval = try c.decodeIfPresent([NightEvalNumber].self, forKey: .eval) ?? []
+        log = try c.decodeIfPresent(String.self, forKey: .log)
+        ideaId = try c.decodeIfPresent(String.self, forKey: .ideaId)
+        review = try c.decodeIfPresent(String.self, forKey: .review)
     }
 }
 
 struct NightDeadEnd: Codable, Equatable, Hashable, Identifiable, Sendable {
     let title: String
     let why: String
+    let attempt: Int
+    let agent: AgentKind?
+    let branch: String?
+    let log: String?
+    let ideaId: String?
+    let review: String?
 
-    var id: String { title }
+    var id: String { "\(attempt)|\(title)" }
+
+    enum CodingKeys: String, CodingKey {
+        case title, why, attempt, agent, branch, log, ideaId, review
+    }
+
+    init(
+        title: String, why: String, attempt: Int = 0, agent: AgentKind? = nil,
+        branch: String? = nil, log: String? = nil, ideaId: String? = nil, review: String? = nil
+    ) {
+        self.title = title; self.why = why; self.attempt = attempt; self.agent = agent
+        self.branch = branch; self.log = log; self.ideaId = ideaId; self.review = review
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decode(String.self, forKey: .title)
+        why = try c.decodeIfPresent(String.self, forKey: .why) ?? ""
+        attempt = try c.decodeIfPresent(Int.self, forKey: .attempt) ?? 0
+        agent = try c.decodeIfPresent(AgentKind.self, forKey: .agent)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        log = try c.decodeIfPresent(String.self, forKey: .log)
+        ideaId = try c.decodeIfPresent(String.self, forKey: .ideaId)
+        review = try c.decodeIfPresent(String.self, forKey: .review)
+    }
+}
+
+/// An action styrd refused for a night's agent while nobody was watching.
+struct NightRefusal: Codable, Equatable, Hashable, Identifiable, Sendable {
+    let atMs: Int64
+    let attempt: Int?
+    let agent: AgentKind?
+    let action: String
+    let why: String
+
+    var id: String { "\(atMs)|\(action)" }
 }
 
 struct NightNotebook: Codable, Equatable, Hashable, Sendable {
     let leads: [NightLead]
     let deadEnds: [NightDeadEnd]
+    let refused: [NightRefusal]
+    /// Actions allowed unattended (counted, not listed).
+    let allowed: Int
+    /// "Night wide: 3 leads, 5 dead ends".
+    let headline: String
 
     enum CodingKeys: String, CodingKey {
-        case leads, deadEnds
+        case leads, deadEnds, refused, allowed, headline
     }
 
-    init(leads: [NightLead] = [], deadEnds: [NightDeadEnd] = []) {
+    init(
+        leads: [NightLead] = [], deadEnds: [NightDeadEnd] = [], refused: [NightRefusal] = [],
+        allowed: Int = 0, headline: String = ""
+    ) {
         self.leads = leads
         self.deadEnds = deadEnds
+        self.refused = refused
+        self.allowed = allowed
+        self.headline = headline
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         leads = try c.decodeIfPresent([NightLead].self, forKey: .leads) ?? []
         deadEnds = try c.decodeIfPresent([NightDeadEnd].self, forKey: .deadEnds) ?? []
+        refused = try c.decodeIfPresent([NightRefusal].self, forKey: .refused) ?? []
+        allowed = try c.decodeIfPresent(Int.self, forKey: .allowed) ?? 0
+        headline = try c.decodeIfPresent(String.self, forKey: .headline) ?? ""
     }
 }
 
@@ -275,6 +438,7 @@ struct NightSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
     let holdoutTasks: Int?
     let reportResultId: String?
     let notebook: NightNotebook?
+    let attempts: [NightAttempt]
 
     var folderName: String {
         let trimmed = folder.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -300,8 +464,14 @@ struct NightSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
     /// Short plain-English verdict or lead summary for list rows.
     var headlineVerdict: String? {
         if kind == .explore {
-            if let nb = notebook, !nb.leads.isEmpty {
-                return "\(nb.leads.count) \(nb.leads.count == 1 ? "lead" : "leads") (exploratory)"
+            if let nb = notebook {
+                let leads = "\(nb.leads.count) \(nb.leads.count == 1 ? "lead" : "leads")"
+                let dead = "\(nb.deadEnds.count) \(nb.deadEnds.count == 1 ? "dead end" : "dead ends")"
+                return "\(leads), \(dead) (exploratory)"
+            }
+            if !attempts.isEmpty, state.isRunning {
+                let running = attempts.filter(\.isRunning).count
+                return "\(running) of \(attempts.count) attempts running"
             }
             return nil
         }
@@ -321,7 +491,7 @@ struct NightSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, name, title, kind, folder, machine, state
         case planSha256, lockedMs, startAtMs, stopAtMs, startedMs, finishedMs
-        case variants, stages, flakyTasks, holdoutTasks, reportResultId, notebook
+        case variants, stages, flakyTasks, holdoutTasks, reportResultId, notebook, attempts
     }
 
     init(
@@ -330,7 +500,8 @@ struct NightSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
         startAtMs: Int64? = nil, stopAtMs: Int64? = nil, startedMs: Int64? = nil, finishedMs: Int64? = nil,
         variants: [NightVariant] = [], stages: [NightStage] = [],
         flakyTasks: Int? = nil, holdoutTasks: Int? = nil,
-        reportResultId: String? = nil, notebook: NightNotebook? = nil
+        reportResultId: String? = nil, notebook: NightNotebook? = nil,
+        attempts: [NightAttempt] = []
     ) {
         self.id = id; self.name = name; self.title = title; self.kind = kind
         self.folder = folder; self.machine = machine; self.state = state
@@ -340,6 +511,7 @@ struct NightSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.variants = variants; self.stages = stages
         self.flakyTasks = flakyTasks; self.holdoutTasks = holdoutTasks
         self.reportResultId = reportResultId; self.notebook = notebook
+        self.attempts = attempts
     }
 
     init(from decoder: Decoder) throws {
@@ -363,6 +535,7 @@ struct NightSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
         holdoutTasks = try c.decodeIfPresent(Int.self, forKey: .holdoutTasks)
         reportResultId = try c.decodeIfPresent(String.self, forKey: .reportResultId)
         notebook = try c.decodeIfPresent(NightNotebook.self, forKey: .notebook)
+        attempts = try c.decodeIfPresent([NightAttempt].self, forKey: .attempts) ?? []
     }
 }
 
@@ -386,6 +559,7 @@ struct NightDetail: Codable, Equatable, Hashable, Identifiable, Sendable {
     let holdoutTasks: Int?
     let reportResultId: String?
     let notebook: NightNotebook?
+    let attempts: [NightAttempt]
     let planYaml: String?
 
     var summary: NightSummary {
@@ -394,7 +568,7 @@ struct NightDetail: Codable, Equatable, Hashable, Identifiable, Sendable {
             state: state, planSha256: planSha256, lockedMs: lockedMs,
             startAtMs: startAtMs, stopAtMs: stopAtMs, startedMs: startedMs, finishedMs: finishedMs,
             variants: variants, stages: stages, flakyTasks: flakyTasks, holdoutTasks: holdoutTasks,
-            reportResultId: reportResultId, notebook: notebook
+            reportResultId: reportResultId, notebook: notebook, attempts: attempts
         )
     }
 
@@ -405,7 +579,7 @@ struct NightDetail: Codable, Equatable, Hashable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, name, title, kind, folder, machine, state
         case planSha256, lockedMs, startAtMs, stopAtMs, startedMs, finishedMs
-        case variants, stages, flakyTasks, holdoutTasks, reportResultId, notebook, planYaml
+        case variants, stages, flakyTasks, holdoutTasks, reportResultId, notebook, attempts, planYaml
     }
 
     init(summary: NightSummary, planYaml: String? = nil) {
@@ -417,6 +591,7 @@ struct NightDetail: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.variants = summary.variants; self.stages = summary.stages
         self.flakyTasks = summary.flakyTasks; self.holdoutTasks = summary.holdoutTasks
         self.reportResultId = summary.reportResultId; self.notebook = summary.notebook
+        self.attempts = summary.attempts
         self.planYaml = planYaml
     }
 
@@ -441,6 +616,7 @@ struct NightDetail: Codable, Equatable, Hashable, Identifiable, Sendable {
         holdoutTasks = try c.decodeIfPresent(Int.self, forKey: .holdoutTasks)
         reportResultId = try c.decodeIfPresent(String.self, forKey: .reportResultId)
         notebook = try c.decodeIfPresent(NightNotebook.self, forKey: .notebook)
+        attempts = try c.decodeIfPresent([NightAttempt].self, forKey: .attempts) ?? []
         planYaml = try c.decodeIfPresent(String.self, forKey: .planYaml)
     }
 }
@@ -461,9 +637,21 @@ struct NightConfirmRequest: Codable, Equatable, Sendable {
     let lead: Int
 }
 
+/// A draft confirm plan written for a lead ("Confirm tonight"): not locked or started.
 struct NightConfirmResponse: Codable, Equatable, Sendable {
     let name: String
     let planYaml: String
+    let path: String?
+}
+
+/// What applying or discarding a lead did, and the night afterwards.
+struct NightLeadResult: Codable, Equatable, Sendable {
+    let message: String
+    let night: NightDetail
+}
+
+enum NightLeadAction: String, Sendable {
+    case apply, discard
 }
 
 enum NightsJSON {

@@ -5,15 +5,18 @@
 //! - `POST /v1/nights/{id}/lock`          → `NightDetail`
 //! - `POST /v1/nights/{id}/start` `{at_ms}` (optional) → `NightDetail`
 //! - `POST /v1/nights/{id}/stop`          → `NightDetail`
-//! - `POST /v1/nights/{id}/apply` `{variant}` → `{"branch": "…"}`
-//! - `POST /v1/nights/{id}/confirm` `{lead}` → not yet (explore nights come later)
+//! - `POST /v1/nights/{id}/apply` `{variant}` → `{"branch": "…"}` (confirm nights)
+//! - `POST /v1/nights/{id}/confirm` `{lead}` → `ConfirmDraft`: a draft confirm plan
+//!   for an explore night's lead (0-based), written next to its plan; not locked
+//! - `POST /v1/nights/{id}/leads/{n}/{apply|discard}` → `LeadResult` (explore)
+//! - `POST /v1/nights/{id}/dead_ends/{n}/discard` → `LeadResult` (explore)
 
 use super::{AppState, Need, authed, error};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use styr_core::night::{AppliedNight, ApplyNight, NightList, StartNight};
+use styr_core::night::{AppliedNight, ApplyNight, ConfirmLead, LeadAction, NightList, StartNight};
 
 #[derive(serde::Deserialize, Default)]
 pub(super) struct ListQuery {
@@ -122,13 +125,67 @@ pub(super) async fn apply(
 pub(super) async fn confirm(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Path(_id): Path<String>,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmLead>,
 ) -> Response {
-    if let Err(r) = authed(&st, &headers, Need::Read, None) {
+    if let Err(r) = authed(&st, &headers, Need::Start, None) {
         return r;
     }
-    error(
-        StatusCode::NOT_IMPLEMENTED,
-        "explore nights aren't built yet, so there are no leads to confirm",
-    )
+    match st.daemon.night_confirm(&id, body.lead) {
+        Ok(d) => Json(d).into_response(),
+        Err(e) => not_found_or(e),
+    }
+}
+
+fn lead_action(action: &str) -> Option<LeadAction> {
+    match action {
+        "apply" => Some(LeadAction::Apply),
+        "discard" => Some(LeadAction::Discard),
+        _ => None,
+    }
+}
+
+async fn act(
+    st: AppState,
+    headers: HeaderMap,
+    id: String,
+    n: u32,
+    action: &str,
+    dead_end: bool,
+) -> Response {
+    let Some(action) = lead_action(action).filter(|a| !dead_end || *a == LeadAction::Discard)
+    else {
+        return error(StatusCode::NOT_FOUND, "no such action");
+    };
+    let person = match authed(&st, &headers, Need::Commit, None) {
+        Ok((_, p)) => p,
+        Err(r) => return r,
+    };
+    let d = st.daemon.clone();
+    // Applying runs the project's checks: off the async threads.
+    let res = tokio::task::spawn_blocking(move || {
+        d.night_lead(&id, n, action, dead_end, Some(person.as_ref()))
+    })
+    .await;
+    match res {
+        Ok(Ok(r)) => Json(r).into_response(),
+        Ok(Err(e)) => not_found_or(e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+    }
+}
+
+pub(super) async fn lead(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, n, action)): Path<(String, u32, String)>,
+) -> Response {
+    act(st, headers, id, n, &action, false).await
+}
+
+pub(super) async fn dead_end(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, n, action)): Path<(String, u32, String)>,
+) -> Response {
+    act(st, headers, id, n, &action, true).await
 }

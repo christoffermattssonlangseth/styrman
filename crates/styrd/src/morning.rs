@@ -159,6 +159,7 @@ pub fn compute(store: &Store, since_ms: i64, now_ms: i64, x: &Extras) -> Result<
         waiting,
         broke,
         jobs: store.job_runs_since(since_ms)?,
+        nights: store.brief_nights(since_ms)?,
     })
 }
 
@@ -311,6 +312,7 @@ pub fn worth_pushing(b: &MorningBrief) -> bool {
         .iter()
         .any(|r| matches!(r.outcome, JobOutcome::Ready | JobOutcome::Failed))
         || !b.worked.is_empty()
+        || !b.nights.is_empty()
         || !b.waiting.is_empty()
         || b.broke.iter().any(|x| x.kind != BrokeKind::Warning)
 }

@@ -1118,9 +1118,11 @@ struct RemoteIdea: Codable, Hashable, Sendable {
     let folder: String
     let text: String
     let createdMs: Int64
+    /// A night tried it: "tried 9 Dec, branch ready" (from the Mac only).
+    var tried: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, folder, text
+        case id, folder, text, tried
         case createdMs = "created_ms"
     }
 }

@@ -26,6 +26,25 @@ pub struct MorningBrief {
     /// first. The `ready` and `failed` ones not reviewed yet wait for you.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<crate::jobs::JobRun>,
+    /// Night runs that finished in the span, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nights: Vec<BriefNight>,
+}
+
+/// A night run that finished: its notebook or report in one line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefNight {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub kind: crate::night::NightKind,
+    pub state: crate::night::NightState,
+    /// "Night wide: 3 leads, 5 dead ends" (exploratory), or the verdict's line.
+    pub headline: String,
+    /// The notebook's (or report's) result package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    pub finished_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +118,7 @@ impl MorningBrief {
             && self.waiting.is_empty()
             && self.broke.is_empty()
             && self.jobs.is_empty()
+            && self.nights.is_empty()
     }
 
     /// "3 jobs ran: 2 changes to review, 1 failed", or None without runs.
@@ -163,6 +183,9 @@ impl MorningBrief {
         }
         if let Some(jobs) = self.jobs_line() {
             parts.push(jobs);
+        }
+        for n in &self.nights {
+            parts.push(n.headline.clone());
         }
         if parts.is_empty() {
             "All quiet".to_owned()
