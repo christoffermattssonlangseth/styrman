@@ -21,6 +21,7 @@ pub mod paths;
 pub mod phone;
 pub mod results;
 pub mod resume;
+pub mod size;
 pub mod status;
 pub mod tailscale;
 pub mod team;
