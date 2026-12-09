@@ -213,6 +213,21 @@ pub enum ClientMsg {
         scope: String,
         text: String,
     },
+    /// The size → model table (answered with `Sizes`).
+    GetSizes,
+    /// Change one cell (`model` "default": the agent's own); answered with `Sizes`.
+    SetSize {
+        agent: AgentKind,
+        size: crate::size::TaskSize,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Put one agent's sizes (or, with none, every agent's) back to the defaults.
+    ResetSizes {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentKind>,
+    },
     /// Every note and pending proposal (answered with `Notes`).
     GetNotes,
     /// A note in `scope` (empty: everywhere; a folder stands for its repo).
@@ -632,6 +647,10 @@ pub enum ServerMsg {
     SessionBranchReviewed { result: crate::branches::BranchResult },
     Rules {
         rules: Vec<Rule>,
+    },
+    /// The size → model table, on `GetSizes`, `SetSize` and `ResetSizes`.
+    Sizes {
+        table: crate::size::SizeTable,
     },
     /// Every note and pending proposal, sent on `GetNotes` and whenever they change.
     Notes {

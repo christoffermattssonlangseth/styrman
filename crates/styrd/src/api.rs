@@ -1832,6 +1832,29 @@ impl Connection {
                 )
                 .await
             }
+            ClientMsg::GetSizes => {
+                let table = self.daemon.size_table();
+                send(tx, &ServerMsg::Sizes { table }).await
+            }
+            ClientMsg::SetSize {
+                agent,
+                size,
+                model,
+                effort,
+            } => {
+                let reply = self
+                    .daemon
+                    .set_size_entry(agent, size, &model, effort.as_deref())
+                    .map(|table| ServerMsg::Sizes { table });
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::ResetSizes { agent } => {
+                let reply = self
+                    .daemon
+                    .reset_size_table(agent)
+                    .map(|table| ServerMsg::Sizes { table });
+                self.orchestration_reply(tx, reply).await
+            }
             ClientMsg::SetRule { scope, text } => {
                 let reply = self
                     .daemon
@@ -2905,6 +2928,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         // Which repos a person sees is narrowed in the handler.
         | ClientMsg::GetSessionBranches
         | ClientMsg::GetJobs { .. }
+        | ClientMsg::GetSizes
         | ClientMsg::GetJobRunDiff { .. } => (Need::Read, None, ""),
         ClientMsg::ReviewSessionBranch { action, .. } => (
             if *action == styr_core::branches::BranchAction::Show { Need::Read } else { Need::Approve },
@@ -2952,6 +2976,9 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }
         | ClientMsg::SetRule { .. }
+        // The size table picks every agent's model.
+        | ClientMsg::SetSize { .. }
+        | ClientMsg::ResetSizes { .. }
         | ClientMsg::AddNote { .. }
         | ClientMsg::EditNote { .. }
         | ClientMsg::DeleteNote { .. }
