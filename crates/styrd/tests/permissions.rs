@@ -546,3 +546,118 @@ async fn phone_sends_reports_and_fetches_shown_files() {
         .unwrap();
     assert_eq!(r.status(), 404);
 }
+
+/// A Bash request from a session working in `cwd`.
+fn command_hook(session: &str, cwd: &std::path::Path, command: &str) -> RawHook {
+    let mut h = hook(
+        session,
+        "PermissionRequest",
+        json!({"tool_name": "Bash", "tool_input": {"command": command},
+               "permission_suggestions": [{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": command}],
+                                           "behavior": "allow", "destination": "localSettings"}]}),
+    );
+    h.payload["cwd"] = json!(cwd);
+    h
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allowed_often_it_offers_a_rule_that_then_answers_for_you() {
+    init();
+    let d = Daemon::start().await;
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let cwd = root.join("crates");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut start = hook("s-learn", "SessionStart", json!({"source": "startup"}));
+    start.payload["cwd"] = json!(cwd);
+    d.call(Request::Hook { hook: start }).await;
+    let mut styr = hook("s-learn", "UserPromptSubmit", json!({"prompt": "/styr"}));
+    styr.payload["cwd"] = json!(cwd);
+    d.call(Request::Hook { hook: styr }).await;
+    let (mut ws, sid) = phone_on_session(&d, "s-learn").await;
+
+    // Allowed five times (with different arguments): the fifth brings the offer.
+    for n in 1..=5 {
+        let pending = spawn_hook(
+            &d,
+            command_hook("s-learn", &cwd, &format!("cargo test -q {n}")),
+        );
+        let req = next_request(&mut ws).await;
+        answer(&mut ws, &sid, &req, "allow").await;
+        pending.await.unwrap().expect("allow reply");
+        if n < 5 {
+            next_resolution(&mut ws).await;
+        }
+    }
+    let suggestion = loop {
+        match recv(&mut ws).await {
+            ServerMsg::AllowSuggestion { suggestion, .. } => break suggestion,
+            ServerMsg::Event { .. } | ServerMsg::SessionUpdated { .. } => continue,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(suggestion.key, "cargo test");
+    assert_eq!(suggestion.kind, "execute");
+    assert_eq!(suggestion.count, 5);
+    assert_eq!(suggestion.repo, root.to_string_lossy());
+    assert_eq!(suggestion.label, "`cargo test`");
+
+    send(
+        &mut ws,
+        json!({"type": "add_allow_rule", "repo": suggestion.repo,
+                          "kind": suggestion.kind, "key": suggestion.key}),
+    )
+    .await;
+    let rules = loop {
+        match recv(&mut ws).await {
+            ServerMsg::AllowRules { rules, enabled } => {
+                assert!(enabled);
+                break rules;
+            }
+            ServerMsg::Event { .. } | ServerMsg::SessionUpdated { .. } => continue,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(rules.len(), 1);
+
+    // Now answered at once, allow once, and the timeline says so.
+    let out = spawn_hook(&d, command_hook("s-learn", &cwd, "cargo test --workspace"))
+        .await
+        .unwrap()
+        .expect("answered by the rule");
+    assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    assert!(out["hookSpecificOutput"]["decision"]["updatedPermissions"].is_null());
+    let notice = loop {
+        if let ServerMsg::Event { event } = recv(&mut ws).await
+            && let EventKind::Notice { text, .. } = event.kind
+        {
+            break text;
+        }
+    };
+    assert!(
+        notice.starts_with("Allowed by your rule: `cargo test`"),
+        "{notice}"
+    );
+
+    // Chained, it still asks.
+    let pending = spawn_hook(&d, command_hook("s-learn", &cwd, "cargo test && rm -rf x"));
+    let req = next_request(&mut ws).await;
+    answer(&mut ws, &sid, &req, "deny").await;
+    assert_eq!(
+        pending.await.unwrap().unwrap()["hookSpecificOutput"]["decision"]["behavior"],
+        "deny"
+    );
+
+    // Turned off, it asks again; and the CLI lists the rule.
+    let Response::AllowRules { rules, .. } = d.call(Request::AllowRules).await else {
+        panic!()
+    };
+    assert_eq!(rules.len(), 1);
+    d.call(Request::SetLearnApprovals { on: false }).await;
+    let pending = spawn_hook(&d, command_hook("s-learn", &cwd, "cargo test"));
+    let req = next_request(&mut ws).await;
+    answer(&mut ws, &sid, &req, "allow").await;
+    pending.await.unwrap().unwrap();
+    d.stop().await;
+}

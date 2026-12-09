@@ -241,8 +241,20 @@ impl Daemon {
     }
 
     /// Answer a permission request for `device`: the terminal menu if the agent shows one,
-    /// else the hook broker. Shared sessions only.
+    /// else the hook broker. Shared sessions only. The answer is counted (see
+    /// `learn`): an allow that earns it brings the offer to always allow it.
     pub fn answer_permission(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        option: &str,
+        device: DeviceId,
+    ) -> Result<Option<styr_core::phone::AllowSuggestion>, String> {
+        self.answer_permission_only(session, request, option, device)?;
+        Ok(self.note_permission_answer(session, request, option))
+    }
+
+    fn answer_permission_only(
         &self,
         session: &SessionId,
         request: &RequestId,

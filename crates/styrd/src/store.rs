@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -416,6 +416,14 @@ impl Store {
                 tx.execute_batch("ALTER TABLE sessions ADD COLUMN current_cwd TEXT;")?;
             }
             tx.pragma_update(None, "user_version", 17)?;
+            tx.commit()?;
+        }
+
+        // v18: approvals that learn (decision counts per repo, always-allow rules).
+        if version < 18 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(learn_store::SCHEMA_V18)?;
+            tx.pragma_update(None, "user_version", 18)?;
             tx.commit()?;
         }
 
@@ -1700,6 +1708,9 @@ pub(crate) mod night_store;
 
 #[path = "claim_store.rs"]
 pub(crate) mod claim_store;
+
+#[path = "learn_store.rs"]
+pub(crate) mod learn_store;
 
 #[cfg(test)]
 mod tests {

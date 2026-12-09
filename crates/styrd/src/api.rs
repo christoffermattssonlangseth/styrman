@@ -1291,10 +1291,10 @@ async fn permission_answer(
         .daemon
         .answer_permission(&session, &request, &body.option, device.as_str().into())
     {
-        Ok(()) => {
+        Ok(suggestion) => {
             audit_as(&st.daemon, &device, person.as_ref(), audit);
             tracing::info!(%device, %request, option = %body.option, "permission answered from a notification");
-            Json(serde_json::json!({"ok": true})).into_response()
+            Json(serde_json::json!({"ok": true, "suggestion": suggestion})).into_response()
         }
         Err(message) => error(StatusCode::CONFLICT, &message),
     }
@@ -1745,6 +1745,34 @@ impl Connection {
                 self.orchestration_reply(tx, self.daemon.ideas_message())
                     .await
             }
+            ClientMsg::GetAllowRules => {
+                self.orchestration_reply(tx, self.daemon.allow_rules_message())
+                    .await
+            }
+            ClientMsg::AddAllowRule { repo, kind, key } => {
+                let reply = self
+                    .daemon
+                    .add_allow_rule(&repo, &kind, &key)
+                    .and_then(|()| self.daemon.allow_rules_message());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::DeleteAllowRule { id } => {
+                let reply = self
+                    .daemon
+                    .delete_allow_rule(id)
+                    .and_then(|()| self.daemon.allow_rules_message());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::SnoozeAllowSuggestion { repo, kind, key } => {
+                action_reply(tx, self.daemon.snooze_allow_suggestion(&repo, &kind, &key)).await
+            }
+            ClientMsg::SetLearnApprovals { on } => {
+                let reply = self
+                    .daemon
+                    .set_learn_approvals(on)
+                    .and_then(|()| self.daemon.allow_rules_message());
+                self.orchestration_reply(tx, reply).await
+            }
             ClientMsg::SaveIdea { idea } => action_reply(tx, self.daemon.save_idea(idea)).await,
             ClientMsg::DeleteIdea { id } => action_reply(tx, self.daemon.delete_idea(&id)).await,
             ClientMsg::GetBriefs => {
@@ -2069,10 +2097,23 @@ impl Connection {
                     self.device.as_str().into(),
                 );
                 match result {
-                    Ok(()) => {
+                    Ok(suggestion) => {
                         audit_as(&self.daemon, &self.device, actor, audit);
                         tracing::info!(device = %self.device, %request, %option, "permission answered from the phone");
-                        Ok(())
+                        match suggestion {
+                            Some(suggestion) => {
+                                send(
+                                    tx,
+                                    &ServerMsg::AllowSuggestion {
+                                        session,
+                                        request,
+                                        suggestion,
+                                    },
+                                )
+                                .await
+                            }
+                            None => Ok(()),
+                        }
                     }
                     Err(message) => send(tx, &ServerMsg::Error { message, id: None }).await,
                 }
@@ -2491,6 +2532,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::ListSessions
         | ClientMsg::GetUsage
         | ClientMsg::GetRules
+        | ClientMsg::GetAllowRules
         | ClientMsg::GetIdeas
         | ClientMsg::GetBriefs
         | ClientMsg::GetDigest { .. }
@@ -2521,6 +2563,11 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::CancelTask { .. }
         | ClientMsg::RequeueTask { .. } => (Need::TaskEdit, None, ""),
         // Rules and ideas reach every agent in a folder, and the pause stops everyone's pipeline.
+        // Always-allow rules answer the owner's approvals.
+        ClientMsg::AddAllowRule { .. }
+        | ClientMsg::DeleteAllowRule { .. }
+        | ClientMsg::SnoozeAllowSuggestion { .. }
+        | ClientMsg::SetLearnApprovals { .. } => (Need::Approve, None, ""),
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }
         | ClientMsg::SetRule { .. }

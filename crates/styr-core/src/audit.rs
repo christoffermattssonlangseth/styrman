@@ -22,6 +22,8 @@ pub enum AuditKind {
     FileOpen,
     /// An agent (Claude Code, Codex, agy) changed version, and how its check went.
     AgentUpdate,
+    /// A personal always-allow rule was added or removed.
+    AllowRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

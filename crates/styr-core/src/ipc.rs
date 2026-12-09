@@ -33,6 +33,15 @@ pub const WRAPPER_LEVEL_FULL: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    /// The personal always-allow rules (`Response::AllowRules`).
+    AllowRules,
+    /// Remove an always-allow rule by its id.
+    DeleteAllowRule {
+        id: i64,
+    },
+    SetLearnApprovals {
+        on: bool,
+    },
     RulesFor {
         cwd: PathBuf,
     },
@@ -444,6 +453,10 @@ pub enum Response {
     },
     Rules {
         text: Option<String>,
+    },
+    AllowRules {
+        rules: Vec<crate::phone::AllowRule>,
+        enabled: bool,
     },
     ResultList {
         results: Vec<crate::results::ResultSummary>,
