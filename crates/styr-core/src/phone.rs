@@ -67,6 +67,25 @@ pub struct Note {
     pub proposed: bool,
 }
 
+/// A person's best run of the sailing game (behind the boat over a chat) on the
+/// board of a team-mode workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SailEntry {
+    /// 1 for the best.
+    pub rank: u32,
+    /// The person's id.
+    pub person: String,
+    pub name: String,
+    /// Nautical miles, at the game's playful scale.
+    pub miles: f64,
+    pub coins: u32,
+    /// When that run ended.
+    pub at_ms: i64,
+    /// The asking phone's person.
+    #[serde(default)]
+    pub me: bool,
+}
+
 /// A personal "always allow" rule (Approvals that learn): permission requests of
 /// `kind` whose key is `key`, made in the git repo at `repo`, are answered "allow
 /// once" by styrd. Only the user makes one (from a suggestion), and can remove it.
@@ -226,6 +245,18 @@ pub enum ClientMsg {
     ProposeNote {
         scope: String,
         text: String,
+    },
+    /// The sailing game's board for the workspace `session` is in (answered with
+    /// `SailBoard`).
+    GetSailBoard {
+        session: SessionId,
+    },
+    /// A finished run of the sailing game, played from `session`'s chat: kept on
+    /// its workspace's board (answered with the board).
+    PostSailRun {
+        session: SessionId,
+        miles: f64,
+        coins: u32,
     },
     GetIdeas,
     SaveIdea {
@@ -546,6 +577,20 @@ pub enum ServerMsg {
     /// Every note and pending proposal, sent on `GetNotes` and whenever they change.
     Notes {
         notes: Vec<Note>,
+    },
+    /// The sailing game's board for `session`'s workspace: each person's best run,
+    /// the top ten. `workspace` is None (and the board empty) outside team mode,
+    /// outside any workspace, or for someone who can't see the workspace: then
+    /// the game keeps only the phone's own best.
+    SailBoard {
+        session: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default)]
+        entries: Vec<SailEntry>,
+        /// The asking person's place, also when it is below the top ten.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<u32>,
     },
     AllowRules {
         rules: Vec<AllowRule>,

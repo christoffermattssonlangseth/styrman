@@ -1589,3 +1589,172 @@ async fn only_resolved_answers_are_audited() {
         "{entries:?}"
     );
 }
+
+/// The next sailing board a phone receives.
+async fn sail_board(
+    ws: &mut Ws,
+) -> (
+    Option<String>,
+    Vec<styr_core::phone::SailEntry>,
+    Option<u32>,
+) {
+    loop {
+        if let ServerMsg::SailBoard {
+            workspace,
+            entries,
+            place,
+            ..
+        } = recv(ws).await
+        {
+            return (workspace, entries, place);
+        }
+    }
+}
+
+/// The sailing game's leaderboard: per team-mode workspace, each person's best run,
+/// seen by the workspace's people and the owner; nothing kept anywhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sailing_runs_make_a_board_per_workspace() {
+    let d = Daemon::start().await;
+    let owner = add_team_person(&d, "Ana", "owner").await;
+    let member = add_team_person(&d, "Mia", "member").await;
+    let viewer = add_team_person(&d, "Vik", "viewer").await;
+    let outsider = add_team_person(&d, "Ola", "member").await;
+    let cwd = d.paths.data_dir.join("harbour");
+    std::fs::create_dir(&cwd).unwrap();
+    assert_eq!(
+        d.call(Request::AddWorkspace {
+            path: cwd.clone(),
+            name: Some("Harbour".into())
+        })
+        .await,
+        Response::Ok
+    );
+    for person in [&member, &viewer] {
+        assert_eq!(
+            d.call(Request::SetWorkspacePerson {
+                workspace: "Harbour".into(),
+                person: person.id.clone(),
+                approver: false,
+                remove: false,
+            })
+            .await,
+            Response::Ok
+        );
+    }
+    let native = NativeSessionRef::new(AgentKind::Claude, "sail-session");
+    let mut update = styr_core::ipc::SessionUpdate::for_native(native.clone());
+    update.cwd = Some(cwd.clone());
+    let Response::Ingested { session, .. } = d
+        .call(Request::Ingest {
+            session: update,
+            source: EventSource::Hook,
+            events: vec![user("work")],
+        })
+        .await
+    else {
+        panic!("no session")
+    };
+    assert_eq!(
+        d.call(Request::SetSharing {
+            native,
+            shared: true
+        })
+        .await,
+        Response::Ok
+    );
+    // A session outside any workspace.
+    let elsewhere = team_test_session(&d).await;
+
+    // Personal mode: no board, and a run is kept nowhere.
+    let (url, token) = paired_phone(&d).await;
+    let mut personal = open_team_socket(&url, &token).await;
+    send(
+        &mut personal,
+        json!({"type": "post_sail_run", "session": session, "miles": 9.0, "coins": 1}),
+    )
+    .await;
+    assert_eq!(sail_board(&mut personal).await, (None, vec![], None));
+
+    enable_team_mode(&d).await;
+    let (url, member_phone) = pair_for_person(&d, &member.id).await;
+    let mut member_ws = open_team_socket(&url, &member_phone.token).await;
+    send(
+        &mut member_ws,
+        json!({"type": "get_sail_board", "session": session}),
+    )
+    .await;
+    assert_eq!(
+        sail_board(&mut member_ws).await,
+        (Some("Harbour".into()), vec![], None)
+    );
+    for (miles, coins) in [(3.0, 2), (1.0, 8)] {
+        send(
+            &mut member_ws,
+            json!({"type": "post_sail_run", "session": session, "miles": miles, "coins": coins}),
+        )
+        .await;
+        let (_, entries, place) = sail_board(&mut member_ws).await;
+        assert_eq!(place, Some(1));
+        assert_eq!(entries.len(), 1, "only the best run counts");
+        assert_eq!((entries[0].miles, entries[0].coins), (3.0, 2));
+        assert!(entries[0].me && entries[0].name == "Mia");
+    }
+    // Nonsense is refused.
+    send(
+        &mut member_ws,
+        json!({"type": "post_sail_run", "session": session, "miles": -1.0, "coins": 0}),
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut member_ws).await,
+        ServerMsg::Error { .. }
+    ));
+
+    // A viewer may post their own run.
+    let (url, viewer_phone) = pair_for_person(&d, &viewer.id).await;
+    let mut viewer_ws = open_team_socket(&url, &viewer_phone.token).await;
+    send(
+        &mut viewer_ws,
+        json!({"type": "post_sail_run", "session": session, "miles": 4.5, "coins": 0}),
+    )
+    .await;
+    let (_, entries, place) = sail_board(&mut viewer_ws).await;
+    assert_eq!(place, Some(1));
+    let names: Vec<_> = entries
+        .iter()
+        .map(|e| (e.rank, e.name.as_str(), e.me))
+        .collect();
+    assert_eq!(names, vec![(1, "Vik", true), (2, "Mia", false)]);
+
+    // Someone outside the workspace sees no board, and their run isn't kept.
+    let (url, outsider_phone) = pair_for_person(&d, &outsider.id).await;
+    let mut outsider_ws = open_team_socket(&url, &outsider_phone.token).await;
+    send(
+        &mut outsider_ws,
+        json!({"type": "post_sail_run", "session": session, "miles": 50.0, "coins": 0}),
+    )
+    .await;
+    assert_eq!(sail_board(&mut outsider_ws).await, (None, vec![], None));
+
+    // The owner sees it; a session outside any workspace has none.
+    let (url, owner_phone) = pair_for_person(&d, &owner.id).await;
+    let mut owner_ws = open_team_socket(&url, &owner_phone.token).await;
+    send(
+        &mut owner_ws,
+        json!({"type": "get_sail_board", "session": session}),
+    )
+    .await;
+    let (workspace, entries, place) = sail_board(&mut owner_ws).await;
+    assert_eq!(workspace.as_deref(), Some("Harbour"));
+    assert_eq!(place, None);
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| !e.me && e.name != "Ola"));
+    send(
+        &mut owner_ws,
+        json!({"type": "get_sail_board", "session": elsewhere}),
+    )
+    .await;
+    assert_eq!(sail_board(&mut owner_ws).await, (None, vec![], None));
+    d.stop().await;
+}
