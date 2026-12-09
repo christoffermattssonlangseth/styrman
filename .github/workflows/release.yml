@@ -1,7 +1,20 @@
-# Build the Mac binaries (styr, styrd) for a version tag and attach them to its
-# GitHub release. The Homebrew formula (christoffermattssonlangseth/homebrew-styrman)
-# points at these assets; update its url/sha256 after a release
-# (packaging/update-formula.sh does that).
+# Build Styrman's binaries (styr, styrd) for a version tag and attach them to its
+# GitHub release: the Mac build, and static Linux builds for x86_64 and arm64.
+# The Homebrew formula (christoffermattssonlangseth/homebrew-styrman) points at the
+# Mac asset; update its url/sha256 after a release (packaging/update-formula.sh does
+# that). packaging/install-linux.sh downloads the Linux assets of the latest release.
+#
+# Assets, each with a .sha256 file (`<hash>  <file>`):
+#   styrman-<version>-aarch64-apple-darwin.tar.gz
+#   styrman-<version>-x86_64-unknown-linux-musl.tar.gz
+#   styrman-<version>-aarch64-unknown-linux-musl.tar.gz
+# Each holds a folder styrman-<version>-<target>/ with styr, styrd, README.md, LICENSE.
+#
+# Linux builds use musl and are statically linked, so one binary runs on any
+# distribution (Debian, Ubuntu, Fedora, Alpine, old or new) whatever its glibc. They're
+# built natively on each architecture in Alpine (whose own C toolchain is musl, so the
+# C parts, aws-lc and SQLite, build without a cross toolchain). The tests run on the
+# Mac here and on Linux in packaging/linux/Dockerfile.test.
 name: release
 on:
   push:
@@ -19,17 +32,65 @@ jobs:
       - name: Test
         run: cargo test --release --locked --workspace
       - name: Package
+        run: packaging/package-release.sh aarch64-apple-darwin target/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-apple-darwin
+          path: dist/
+
+  linux:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      # In a container started by hand: GitHub's own actions (checkout) can't run
+      # inside Alpine. rust:alpine's default target is <arch>-unknown-linux-musl,
+      # statically linked.
+      - name: Build (static, musl)
         run: |
-          v="${GITHUB_REF_NAME#v}"
-          name="styrman-$v-aarch64-apple-darwin"
-          mkdir "$name"
-          cp target/release/styr target/release/styrd README.md LICENSE "$name/"
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          docker run --rm -v "$PWD:/src" -w /src rust:1-alpine sh -euc '
+            apk add --no-cache musl-dev cmake make perl g++ git >/dev/null
+            host=$(rustc -vV | sed -n "s/^host: //p")
+            [ "$host" = "${{ matrix.target }}" ] || { echo "built for $host, wanted ${{ matrix.target }}"; exit 1; }
+            cargo build --release --locked -p styrd -p styr
+            chown -R '"$(id -u):$(id -g)"' target
+          '
+      - name: Check the binaries run anywhere
+        run: |
+          for b in styr styrd; do
+            file "target/release/$b" | tee /dev/stderr | grep -q 'statically linked\|static-pie linked'
+          done
+          # A glibc distribution with nothing extra: the binaries must start there.
+          docker run --rm -v "$PWD/target/release:/b:ro" debian:stable-slim sh -c '/b/styrd --version && /b/styr --version'
+      - name: Package
+        run: packaging/package-release.sh "${{ matrix.target }}" target/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+
+  # One job publishes, so the builds don't race to create the release.
+  publish:
+    needs: [macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          cd dist
+          sha256sum -c ./*.sha256
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" --title "Styrman $GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" styrman-*.tar.gz styrman-*.tar.gz.sha256 --clobber
+          gh release upload "$GITHUB_REF_NAME" ./styrman-*.tar.gz ./styrman-*.tar.gz.sha256 --clobber
