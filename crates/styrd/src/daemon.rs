@@ -90,6 +90,8 @@ pub(crate) mod resume;
 pub(crate) mod checks;
 #[path = "deck.rs"]
 pub(crate) mod deck;
+#[path = "forms.rs"]
+pub(crate) mod forms;
 #[path = "jobs.rs"]
 pub(crate) mod jobs;
 #[path = "night.rs"]
@@ -1011,6 +1013,7 @@ impl Daemon {
             checks: None,
             own_branch: own_branch.as_ref().map(|b| b.info.branch.clone()),
             own_branch_repo: own_branch.map(|b| b.info.repo),
+            form_title: inner.store.session_form_title(&rec.id).ok().flatten(),
             size: inner
                 .store
                 .size_record(&rec.id)
@@ -3380,6 +3383,14 @@ impl Daemon {
                     .map_err(anyhow::Error::from)
                     .and_then(|result| result)
                     .map(|result| Response::Branch { review: result })
+            }
+            Request::Forms { forms } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.forms_ipc(forms))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .map(|forms| Response::Forms { forms })
             }
             Request::Jobs { jobs } => self
                 .jobs_ipc(jobs)

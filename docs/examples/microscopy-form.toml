@@ -1,0 +1,47 @@
+# Save as .styrman/forms/microscopy.toml. Review and accept with
+# styr forms accept microscopy from this checkout.
+title = "Analyse microscopy batch"
+description = "Measure cells in a microscopy dataset and write a summary."
+agent = "codex" # claude, codex or agy
+size = "medium" # small, medium, large or auto
+worktree = true
+allow_edit = false # true lets the runner edit the rendered instructions
+# Team mode can limit runners by person id (see styr people --json).
+# runners = ["ada-id", "sam-id"]
+
+instructions = """
+Measure the images in {{dataset}}. Use the channel {{channel}},
+analyse up to {{limit}} images and use {{label}} as the report title.
+Include plots if {{plots}} is true.
+"""
+
+[[fields]]
+name = "dataset"
+label = "Dataset folder"
+kind = "folder"
+# Relative to the repository. Explicit ~/... and absolute paths under home
+# are also allowed. Every root must be an existing directory.
+roots = ["."]
+
+[[fields]]
+name = "channel"
+label = "Imaging channel"
+kind = "choice"
+choices = ["DAPI", "FITC", "TRITC"]
+
+[[fields]]
+name = "limit"
+label = "Maximum images"
+kind = "number"
+min = 1
+max = 500
+
+[[fields]]
+name = "label"
+label = "Report title"
+kind = "text"
+
+[[fields]]
+name = "plots"
+label = "Include plots"
+kind = "boolean"

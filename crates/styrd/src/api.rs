@@ -1812,6 +1812,11 @@ impl Connection {
                 {
                     *id = Some(format!("branch-{session}"));
                 }
+                if let ClientMsg::Forms { id: request, .. } = &msg
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(request.clone());
+                }
                 return send(tx, &reply).await;
             }
         };
@@ -1950,6 +1955,17 @@ impl Connection {
                         },
                     };
                     vec![message]
+                });
+                Ok(())
+            }
+            ClientMsg::Forms { id, request } => {
+                let daemon = self.daemon.clone();
+                let device = self.device.as_str().to_owned();
+                self.spawn_job(move || {
+                    vec![match daemon.phone_forms(&device, request) {
+                        Ok(reply) => ServerMsg::Forms { id, reply },
+                        Err(error) => ServerMsg::Error { id: Some(id), message: format!("{error:#}") },
+                    }]
                 });
                 Ok(())
             }
@@ -2915,6 +2931,8 @@ pub(crate) enum Need<'a> {
 fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
     use styr_core::Command as C;
     match msg {
+        ClientMsg::Forms { request: styr_core::forms::PhoneFormRequest::Run { form, .. }, .. } => (Need::Start, None, &form.repo),
+        ClientMsg::Forms { .. } => (Need::Read, None, ""),
         ClientMsg::ListSessions
         | ClientMsg::GetUsage
         | ClientMsg::GetRules
