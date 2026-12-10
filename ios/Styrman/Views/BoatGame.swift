@@ -41,7 +41,15 @@ struct BoatGame: View {
                 HelmWheel(game: game)
                 .frame(height: 170)
                 .frame(maxWidth: .infinity)
-                .overlay(alignment: .top) { Divider() }
+                // The water runs on under the wheel (no panel of its own,
+                // which showed as a black box in dark mode).
+                .background {
+                    Canvas { g, size in
+                        _ = game.tick
+                        BoatGameDrawing.drawWater(game, in: &g, size: size, top: game.size.height)
+                    }
+                    .clipped()
+                }
             }
             // Paper all the way down: behind the home indicator too (the sheet's own
             // black showed under the wheel).
@@ -364,20 +372,7 @@ enum BoatGameDrawing {
     static let wood = Color(red: 0.55, green: 0.38, blue: 0.22)
 
     static func draw(_ game: BoatGameModel, in g: inout GraphicsContext, size: CGSize) {
-        // Ripples drifting down with the water.
-        let gap = 70.0
-        let offset = game.waterPhase.truncatingRemainder(dividingBy: gap)
-        var ripples = Path()
-        var row = 0
-        for y in stride(from: -gap + offset, through: size.height + gap, by: gap) {
-            let shift = Double(row % 3) * 37
-            for x in stride(from: -20 + shift * 1.6, through: size.width + 40, by: 170) {
-                ripples.move(to: CGPoint(x: x, y: y))
-                ripples.addQuadCurve(to: CGPoint(x: x + 16, y: y), control: CGPoint(x: x + 8, y: y - 3))
-            }
-            row += 1
-        }
-        g.stroke(ripples, with: .color(foam), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
+        drawWater(game, in: &g, size: size, top: 0)
 
         // The wake: two lines spreading out behind the boat, fading.
         let wake = game.wake
@@ -393,14 +388,34 @@ enum BoatGameDrawing {
             }
         }
 
-        drawBanks(game, in: &g, size: size)
         for t in game.things { drawThing(t, in: &g) }
         drawBoat(at: CGPoint(x: game.boatX, y: game.boatY), heading: game.heading, in: &g)
     }
 
+    /// The water: ripples and a shore down each side, drifting down. `top` is
+    /// where this picture starts in the game's own coordinates (0 for the game,
+    /// the game's height for the strip under the wheel), so the two join up.
+    static func drawWater(_ game: BoatGameModel, in g: inout GraphicsContext, size: CGSize, top: Double) {
+        let gap = 70.0
+        let offset = game.waterPhase.truncatingRemainder(dividingBy: gap)
+        var ripples = Path()
+        var row = 0
+        for y in stride(from: -gap + offset, through: top + size.height + gap, by: gap) {
+            defer { row += 1 }
+            guard y > top - gap else { continue }
+            let shift = Double(row % 3) * 37
+            for x in stride(from: -20 + shift * 1.6, through: size.width + 40, by: 170) {
+                ripples.move(to: CGPoint(x: x, y: y - top))
+                ripples.addQuadCurve(to: CGPoint(x: x + 16, y: y - top), control: CGPoint(x: x + 8, y: y - top - 3))
+            }
+        }
+        g.stroke(ripples, with: .color(foam), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
+        drawBanks(game, in: &g, size: size, top: top)
+    }
+
     /// A shore down each side, a wavering ink line with the land lightly
     /// shaded beyond it, drifting down with the water.
-    private static func drawBanks(_ game: BoatGameModel, in g: inout GraphicsContext, size: CGSize) {
+    private static func drawBanks(_ game: BoatGameModel, in g: inout GraphicsContext, size: CGSize, top: Double) {
         let b = BoatGameModel.bank
         let ph = game.waterPhase
         for side in [0.0, 1.0] {
@@ -408,7 +423,8 @@ enum BoatGameDrawing {
             let steps = max(Int(size.height / 8), 10)
             for i in 0...steps {
                 let y = Double(i) / Double(steps) * size.height
-                let wobble = 2.5 * sin((y - ph) / 23 + side * 2) + 1.5 * sin((y - ph) / 9 + side)
+                let wy = y + top
+                let wobble = 2.5 * sin((wy - ph) / 23 + side * 2) + 1.5 * sin((wy - ph) / 9 + side)
                 let x = side == 0 ? b + wobble : size.width - b + wobble
                 i == 0 ? line.move(to: CGPoint(x: x, y: y)) : line.addLine(to: CGPoint(x: x, y: y))
             }
