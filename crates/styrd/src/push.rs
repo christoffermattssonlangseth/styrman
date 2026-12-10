@@ -30,6 +30,12 @@ pub struct RelayConfig {
 }
 /// Wait this long before pushing a permission request; skip it if answered by then.
 pub const PERMISSION_PUSH_DELAY: Duration = Duration::from_secs(8);
+/// One follow-up for a still-open request.
+pub const PERMISSION_REMINDER_DELAY: Duration = Duration::from_secs(180);
+
+fn reminder_due(minutes: u32, elapsed: Duration) -> bool {
+    elapsed >= Duration::from_secs(u64::from(minutes) * 60)
+}
 /// Only push "finished" for turns at least this long (quick terminal turns stay quiet).
 /// A message another agent sent (`styr ask`), not you.
 fn from_agent(origin: &styr_core::event::Origin) -> bool {
@@ -595,7 +601,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
     match category {
         None => true,
         Some(
-            "PERMISSION" | "QUESTION" | "TURN_FAILED" | "ADMIN" | "AGENT_UPDATE" | "DECK"
+            "PERMISSION" | "PERMISSION_REMINDER" | "QUESTION" | "TURN_FAILED" | "ADMIN" | "AGENT_UPDATE" | "DECK"
             | "HANDOFF" | "BRIEF" | "BUDGET" | "JOB",
         ) => d.notify,
         Some(_) => d.notify && d.notify_finished,
@@ -620,6 +626,17 @@ impl Daemon {
         detailed: Option<&Notification>,
         include_connected: bool,
     ) -> Vec<(String, SendResult)> {
+        self.push_to_devices_filtered(n, detailed, include_connected, |_| true)
+            .await
+    }
+
+    async fn push_to_devices_filtered(
+        self: &Arc<Self>,
+        n: &Notification,
+        detailed: Option<&Notification>,
+        include_connected: bool,
+        filter: impl Fn(&crate::store::DeviceRecord) -> bool,
+    ) -> Vec<(String, SendResult)> {
         let Some(pusher) = self.pusher() else {
             return vec![];
         };
@@ -632,6 +649,9 @@ impl Daemon {
         };
         let mut results = vec![];
         for d in devices {
+            if !filter(&d) {
+                continue;
+            }
             let (Some(token), false) = (d.push_token.clone(), d.revoked) else {
                 continue;
             };
@@ -650,7 +670,7 @@ impl Daemon {
                 })
             } else {
                 self.can_receive_notification(
-                    &d.id, n.session.as_ref(), n.request.as_deref().filter(|_| n.category == Some("PERMISSION")),
+                    &d.id, n.session.as_ref(), n.request.as_deref().filter(|_| matches!(n.category, Some("PERMISSION" | "PERMISSION_REMINDER"))),
                 ).unwrap_or_else(|error| {
                     tracing::warn!(%error, device = %d.id, "could not resolve notification recipients");
                     false
@@ -843,12 +863,35 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
             let request = request.clone();
             let session = ev.session.clone();
             tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
                 tokio::time::sleep(PERMISSION_PUSH_DELAY).await;
                 // Still unanswered? Hook approvals (Claude) and menus read off the
                 // screen (Codex, agy) both show as an open request on the session.
                 if d.request_open(&session, &request) {
                     d.push_to_devices_with_details(&n, detailed.as_ref(), false)
                         .await;
+                } else {
+                    return;
+                }
+                let mut reminded = std::collections::HashSet::new();
+                let mut reminder = n;
+                reminder.body = "Still waiting for you to review this request".into();
+                reminder.category = Some("PERMISSION_REMINDER");
+                reminder.request = Some(request.to_string());
+                // Read preferences afresh at each minute so a change while a request
+                // waits applies without scheduling duplicate reminders.
+                for minute in 1..=30 {
+                    tokio::time::sleep_until(started + Duration::from_secs(minute * 60)).await;
+                    if !d.request_open(&session, &request) {
+                        break;
+                    }
+                    let results = d
+                        .push_to_devices_filtered(&reminder, None, true, |device| {
+                            reminder_due(device.reminder_minutes, Duration::from_secs(minute * 60))
+                                && !reminded.contains(&device.id)
+                        })
+                        .await;
+                    reminded.extend(results.into_iter().map(|(id, _)| id));
                 }
             });
         } else {
@@ -960,6 +1003,13 @@ mod tests {
     }
 
     #[test]
+    fn permission_reminder_threshold() {
+        assert!(!reminder_due(3, PERMISSION_REMINDER_DELAY - Duration::from_secs(1)));
+        assert!(reminder_due(3, PERMISSION_REMINDER_DELAY));
+        assert!(!reminder_due(5, PERMISSION_REMINDER_DELAY));
+    }
+
+    #[test]
     fn a_phone_chooses_which_notifications_it_gets() {
         let phone = |notify, notify_finished| crate::store::DeviceRecord {
             id: "d".into(),
@@ -975,6 +1025,7 @@ mod tests {
             start_token: None,
             notify,
             notify_finished,
+            reminder_minutes: 3,
         };
         let all = phone(true, true);
         let needs_you = phone(true, false);
@@ -984,6 +1035,8 @@ mod tests {
             assert!(!wants(&off, Some(c)));
         }
         assert!(wants(&needs_you, Some("PERMISSION")));
+        assert!(wants(&needs_you, Some("PERMISSION_REMINDER")));
+        assert!(!wants(&off, Some("PERMISSION_REMINDER")));
         assert!(wants(&needs_you, Some("TURN_FAILED")));
         assert!(!wants(&needs_you, Some("TURN")));
         assert!(!wants(&needs_you, Some("SHARED")));

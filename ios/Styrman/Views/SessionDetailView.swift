@@ -534,26 +534,26 @@ struct SessionDetailView: View {
     @ViewBuilder
     private func withSessionSheets<Content: View>(_ content: Content, agent: AgentKind, summary: SessionSummary?) -> some View {
         content
-            .sheet(isPresented: $showTerminal) {
+            .waitingSheet(isPresented: $showTerminal) {
                 TerminalSheet(sessionId: sessionId, agent: agent)
                     .macSheet(width: 760, height: 540)
             }
-            .sheet(isPresented: $showModel) {
+            .waitingSheet(isPresented: $showModel) {
                 ModelSheet(sessionId: sessionId, agent: agent)
                     .macSheet(width: 440, height: 380)
             }
-            .sheet(isPresented: $showUsage) {
+            .waitingSheet(isPresented: $showUsage) {
                 UsageView()
                     .macSheet(width: 520, height: 560)
             }
             #if !targetEnvironment(macCatalyst)
             .background { familyShortcuts }
             #endif
-            .sheet(isPresented: $showAskPeers) {
+            .waitingSheet(isPresented: $showAskPeers) {
                 AskPeersSheet(sessionId: sessionId) { prefix in composerPrefill = prefix }
                     .macSheet(width: 480, height: 480)
             }
-            .sheet(isPresented: $showBrief) {
+            .waitingSheet(isPresented: $showBrief) {
                 NavigationStack {
                     BriefView(session: briefLead, open: { id in
                         showBrief = false
@@ -575,22 +575,22 @@ struct SessionDetailView: View {
                     do { try await Task.sleep(for: .seconds(120)) } catch { return }
                 }
             }
-            .sheet(isPresented: $showOwnTerminal) {
+            .waitingSheet(isPresented: $showOwnTerminal) {
                 NavigationStack {
                     TerminalScreen(place: .session(id: sessionId, folder: summary?.cwd))
                 }
                 .environment(connection)
                 .macSheet(width: 860, height: 600)
             }
-            .sheet(isPresented: $showResume) {
+            .waitingSheet(isPresented: $showResume) {
                 ResumeSheet(session: sessionId, agent: agent, canStop: summary?.canEnd == true)
                     .macSheet(width: 560, height: 580)
             }
-            .sheet(isPresented: $showChanges) {
+            .waitingSheet(isPresented: $showChanges) {
                 ChangesSheet(sessionId: sessionId, agent: agent, cwd: summary?.cwd)
                     .macSheet(width: 720, height: 600)
             }
-            .sheet(isPresented: $showFiles) {
+            .waitingSheet(isPresented: $showFiles) {
                 FilesSheet(sessionId: sessionId, cwd: summary?.cwd) { mention in
                     showFiles = false
                     composerPrefill = mention
@@ -965,7 +965,7 @@ struct SessionDetailView: View {
                     .frame(maxWidth: Theme.readingWidth + 2 * Theme.Spacing.md)
                     .frame(maxWidth: .infinity)
                     .background(Theme.canvas)
-                    .sheet(isPresented: $showClaimSheet) {
+                    .waitingSheet(isPresented: $showClaimSheet) {
                         ClaimDetailSheet(
                             kind: .session,
                             itemId: sessionId,
@@ -1372,7 +1372,7 @@ struct ToolCallRow: View {
         .accessibilityHint("Shows the full command and its output")
         // Output opens in a sheet: expanding rows inline inside a bottom-anchored
         // LazyVStack made SwiftUI lose its scroll position (blank screen).
-        .sheet(isPresented: $showDetail) { ToolDetailView(item: item, title: title) }
+        .waitingSheet(isPresented: $showDetail) { ToolDetailView(item: item, title: title) }
     }
 
     @ViewBuilder private var statusIcon: some View {
@@ -1564,7 +1564,7 @@ struct PermissionCard: View {
         .modifier(OptionalCardChrome(enabled: !embedded, accentBar: item.isOpen ? Theme.attention : nil, filled: item.isOpen))
         .sensoryFeedback(.success, trigger: item.isOpen) { wasOpen, isOpen in wasOpen && !isOpen && sent != nil }
         .sensoryFeedback(.impact(weight: .medium), trigger: sent) { _, new in new != nil }
-        .sheet(isPresented: $showWorkspaceRule) {
+        .waitingSheet(isPresented: $showWorkspaceRule) {
             if let ws = connection.workspace(for: cwd) {
                 let cmd = ["command", "CommandLine", "Command"].compactMap { item.tool.input[$0]?.string }.first
                 AlwaysAllowWorkspaceSheet(workspace: ws, tool: item.tool, command: cmd) { toolKind, prefix in
@@ -2642,7 +2642,7 @@ struct StepsRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows the steps, their commands and output")
-        .sheet(isPresented: $open) {
+        .waitingSheet(isPresented: $open) {
             if tools.count == 1 {
                 ToolDetailView(item: tools[0], title: displayTitle(tools[0].tool, cwd: cwd))
             } else {
@@ -3415,7 +3415,7 @@ struct RunningTasksLink: View {
         .foregroundStyle(.blue)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 4)
-        .sheet(isPresented: $open) { BackgroundTasksSheet(timeline: timeline, cwd: cwd) }
+        .waitingSheet(isPresented: $open) { BackgroundTasksSheet(timeline: timeline, cwd: cwd) }
     }
 }
 
@@ -3518,7 +3518,7 @@ struct TaskCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sheet(isPresented: $open) {
+        .waitingSheet(isPresented: $open) {
             ToolDetailView(item: ToolItem(call: task.id, tool: task.tool,
                                           status: task.ended == nil ? .running : .completed, output: nil),
                            title: displayTitle(task.tool, cwd: cwd))
@@ -3839,7 +3839,7 @@ struct ExchangeCard: View {
         // The buttons inside win over this.
         .onTapGesture { open = true }
         .accessibilityAction(named: "Show the whole conversation") { open = true }
-        .sheet(isPresented: $open) {
+        .waitingSheet(isPresented: $open) {
             ExchangeThread(asker: asker, agent: exchange.agent, repo: exchange.repo, sessionId: sessionId,
                            exchanges: thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo })
         }

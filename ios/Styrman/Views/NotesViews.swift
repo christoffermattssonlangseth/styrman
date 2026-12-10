@@ -241,7 +241,7 @@ struct NoteProposalCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .styrmanCard()
         .accessibilityElement(children: .contain)
-        .sheet(item: $editing) { item in
+        .waitingSheet(item: $editing) { item in
             NoteEditorSheet(connection: connection, editing: item)
         }
     }

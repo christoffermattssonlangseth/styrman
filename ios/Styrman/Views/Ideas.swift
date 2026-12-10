@@ -275,7 +275,7 @@ struct IdeasList: View {
                         .allowsHitTesting(false)
                 }
             }
-            .sheet(item: $editing) { idea in EditIdea(idea: idea) }
+            .waitingSheet(item: $editing) { idea in EditIdea(idea: idea) }
             .onAppear {
                 if let folder {
                     target = IdeaFolder(path: folder, machine: machine)

@@ -457,7 +457,7 @@ struct NightDetailView: View {
                 Text("Removes the branch and its worktree on the Mac.")
             }
         }
-        .sheet(item: $draftConfirm) { draft in
+        .waitingSheet(item: $draftConfirm) { draft in
             NightDraftPlanSheet(draft: draft)
                 .macSheet(width: 560, height: 520)
         }

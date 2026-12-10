@@ -298,7 +298,8 @@ On the phone:
 - **Notifications:**
   - *Needs your approval* arrives if a permission is still unanswered after 8 s.
   - *Finished* arrives for turns of 30 s or more.
-  - Nothing arrives while the app is open.
+  - Ordinary request and turn notifications are suppressed while the app is open. A still-unanswered approval or question gets one review reminder after 3 minutes by default; change the interval in Settings.
+  - The waiting bar shows the oldest connected request, its age and agent, plus a shortcut to the Inbox when more are waiting. Review opens the existing session review screen; the bar itself never decides a request. On the native Mac, the menu bar icon also shows the count.
   - Tapping a notification opens the session.
   - Notifications say only "Claude · repo" (or agy, Codex) unless you run `styr push details on`.
 - **Agent colours:** Claude is orange, agy blue and Codex green, on the badge, the send button and the composer.

@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var peopleMachine: DaemonConnection?
     @State private var reauthMachine: DaemonConnection?
     @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage("approvalReminderMinutes") private var reminderMinutes = 3
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
@@ -18,24 +19,28 @@ struct SettingsView: View {
         #if targetEnvironment(macCatalyst)
         form
             .formStyle(.grouped)
-            .sheet(isPresented: $showRules) { RulesView().macSheet(width: 560, height: 560) }
-            .sheet(item: $peopleMachine) { PeopleView(connection: $0).macSheet(width: 560, height: 560) }
-            .sheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
+            .waitingSheet(isPresented: $showRules) { RulesView().macSheet(width: 560, height: 560) }
+            .waitingSheet(item: $peopleMachine) { PeopleView(connection: $0).macSheet(width: 560, height: 560) }
+            .waitingSheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
         #else
         NavigationStack {
             form
                 .navigationTitle("Settings")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-                .sheet(isPresented: $showRules) { RulesView() }
-                .sheet(item: $peopleMachine) { PeopleView(connection: $0) }
-                .sheet(item: $reauthMachine) { ReauthSheet(connection: $0) }
+                .waitingSheet(isPresented: $showRules) { RulesView() }
+                .waitingSheet(item: $peopleMachine) { PeopleView(connection: $0) }
+                .waitingSheet(item: $reauthMachine) { ReauthSheet(connection: $0) }
         }
         #endif
     }
 
     private var form: some View {
         Form {
+            Stepper("Approval reminder: \(reminderMinutes) min", value: $reminderMinutes, in: 1...30)
+                .onChange(of: reminderMinutes) { _, minutes in
+                    for connection in machines.all { connection.reminderMinutes = minutes }
+                }
             ForEach(machines.all, id: \.credentials?.deviceId) { connection in
                 MachineSettings(
                     connection: connection,
@@ -200,7 +205,7 @@ private struct MachineSettings: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
-                .sheet(isPresented: $showSizes) {
+                .waitingSheet(isPresented: $showSizes) {
                     #if targetEnvironment(macCatalyst)
                     SizeTableView(connection: connection).macSheet(width: 520, height: 600)
                     #else

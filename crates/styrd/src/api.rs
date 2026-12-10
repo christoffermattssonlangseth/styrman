@@ -2200,8 +2200,16 @@ impl Connection {
                     .await
             }
             ClientMsg::ListSessions => self.send_sessions(tx).await,
-            ClientMsg::SetNotifications { on, finished } => {
+            ClientMsg::SetNotifications {
+                on,
+                finished,
+                reminder_minutes,
+            } => {
                 self.daemon.set_notify(&self.device, on, finished)?;
+                if let Some(minutes) = reminder_minutes {
+                    self.daemon
+                        .set_reminder_minutes(&self.device, minutes.clamp(1, 30))?;
+                }
                 tracing::info!(device = %self.device, on, finished, "notification settings");
                 Ok(())
             }

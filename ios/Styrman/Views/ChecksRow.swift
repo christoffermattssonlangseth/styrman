@@ -18,7 +18,7 @@ struct ChecksRow: View {
             .disabled(brief.isRunning)
             .accessibilityLabel(brief.headline)
             .accessibilityHint(brief.isRunning ? "" : "Shows the output")
-            .sheet(isPresented: $showing) {
+            .waitingSheet(isPresented: $showing) {
                 ChecksSheet(brief: brief, sessionId: sessionId)
             }
     }

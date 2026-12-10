@@ -418,7 +418,7 @@ struct InboxView: View {
         }
         .background(Theme.canvas)
         .navigationTitle("Inbox")
-        .sheet(item: $selectedBranch) { branch in
+        .waitingSheet(item: $selectedBranch) { branch in
             if let connection = selectedBranchConnection {
                 NavigationStack {
                     VStack(alignment: .leading) {
@@ -443,7 +443,7 @@ struct InboxView: View {
                 .environment(connection)
             }
         }
-        .sheet(item: $selectedJob) { run in
+        .waitingSheet(item: $selectedJob) { run in
             if let connection = selectedJobConnection {
                 JobRunSheet(connection: connection, runId: run.id, initialRun: run) { id, connection in
                     selectedJob = nil
@@ -462,12 +462,12 @@ struct InboxView: View {
             }
             await machines.refreshDecks()
         }
-        .sheet(item: $activeClaimTarget) { target in
+        .waitingSheet(item: $activeClaimTarget) { target in
             ClaimDetailSheet(kind: target.kind, itemId: target.itemId, itemTitle: target.title)
                 .environment(target.connection)
                 .macSheet(width: 500, height: 560)
         }
-        .sheet(isPresented: Binding(
+        .waitingSheet(isPresented: Binding(
             get: { presentedDeck != nil },
             set: { if !$0 { presentedDeck = nil } }
         )) {

@@ -413,6 +413,8 @@ pub enum ClientMsg {
     SetNotifications {
         on: bool,
         finished: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reminder_minutes: Option<u32>,
     },
     /// A Live Activity push token: `kind` "update" (the running activity's) or "start"
     /// (push-to-start). No token clears it.
@@ -1051,7 +1053,8 @@ mod tests {
             m,
             ClientMsg::SetNotifications {
                 on: true,
-                finished: false
+                finished: false,
+                reminder_minutes: None,
             }
         ));
     }

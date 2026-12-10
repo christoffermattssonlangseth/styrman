@@ -91,6 +91,8 @@ pub struct DeviceRecord {
     /// Also when a turn finishes or a session is shared (approvals and errors always).
     #[serde(skip)]
     pub notify_finished: bool,
+    #[serde(skip)]
+    pub reminder_minutes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,6 +199,14 @@ impl Store {
             conn.execute_batch(
                 "ALTER TABLE devices ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
                  ALTER TABLE devices ADD COLUMN notify_finished INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'reminder_minutes'")?
+            .exists([])?
+        {
+            conn.execute_batch(
+                "ALTER TABLE devices ADD COLUMN reminder_minutes INTEGER NOT NULL DEFAULT 3;",
             )?;
         }
         // Prompts from the phone waiting for their agent (kept through a restart).
@@ -1299,6 +1309,7 @@ impl Store {
             start_token: r.get("start_token")?,
             notify: r.get::<_, i64>("notify")? != 0,
             notify_finished: r.get::<_, i64>("notify_finished")? != 0,
+            reminder_minutes: r.get("reminder_minutes")?,
         })
     }
 
@@ -1412,6 +1423,14 @@ impl Store {
         self.conn.execute(
             "UPDATE devices SET notify = ?2, notify_finished = ?3 WHERE id = ?1",
             params![id, on, finished],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_reminder_minutes(&mut self, id: &str, minutes: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE devices SET reminder_minutes = ?2 WHERE id = ?1",
+            params![id, minutes],
         )?;
         Ok(())
     }

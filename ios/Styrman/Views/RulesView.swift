@@ -89,30 +89,30 @@ struct RulesView: View {
                 connection.getNotes()
                 if !connection.notesSupported { connection.getRules() }
             }
-            .sheet(isPresented: $showForms) {
+            .waitingSheet(isPresented: $showForms) {
                 FormsView { id, connection in
                     showForms = false
                     dismiss()
                     machines.request(id, on: connection)
                 }
             }
-            .sheet(isPresented: $showJobs) {
+            .waitingSheet(isPresented: $showJobs) {
                 JobsView { id, connection in
                     showJobs = false
                     dismiss()
                     machines.request(id, on: connection)
                 }
             }
-            .sheet(item: $editing) { item in
+            .waitingSheet(item: $editing) { item in
                 RuleEditorSheet(connection: connection, scope: item.scope, initialText: item.text)
             }
-            .sheet(isPresented: $addingFolder) {
+            .waitingSheet(isPresented: $addingFolder) {
                 AddFolderRuleSheet(connection: connection)
             }
-            .sheet(item: $noteEditing) { item in
+            .waitingSheet(item: $noteEditing) { item in
                 NoteEditorSheet(connection: connection, editing: item)
             }
-            .sheet(isPresented: $addingRepoNote) {
+            .waitingSheet(isPresented: $addingRepoNote) {
                 AddRepoNoteSheet(connection: connection)
             }
         }

@@ -236,7 +236,7 @@ struct WorkLine: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows the steps and notes from this turn")
-        .sheet(isPresented: $open) {
+        .waitingSheet(isPresented: $open) {
             let canReviewChanges = sessionId != nil && agent != nil && Self.hasFileEdits(items)
             if items.count == 1, let only = tools.first, !canReviewChanges {
                 ToolDetailView(item: only, title: displayTitle(only.tool, cwd: cwd))
@@ -445,12 +445,12 @@ private struct WorkSheet: View {
                         .accessibilityLabel("Close")
                 }
             }
-            .sheet(isPresented: $showChanges) {
+            .waitingSheet(isPresented: $showChanges) {
                 if let sessionId, let agent {
                     ChangesSheet(sessionId: sessionId, agent: agent, cwd: cwd)
                 }
             }
-            .sheet(item: $revertTarget) { cp in
+            .waitingSheet(item: $revertTarget) { cp in
                 if let sessionId, let agent {
                     RevertPreviewSheet(sessionId: sessionId, agent: agent, seq: cp.seq, title: cp.label)
                 }

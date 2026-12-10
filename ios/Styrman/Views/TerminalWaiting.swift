@@ -56,7 +56,7 @@ struct TerminalWaitingCard: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .sheet(isPresented: $open) { TerminalSheet(sessionId: sessionId, agent: agent) }
+        .waitingSheet(isPresented: $open) { TerminalSheet(sessionId: sessionId, agent: agent) }
     }
 }
 

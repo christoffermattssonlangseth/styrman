@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 @main
 struct StyrmanApp: App {
@@ -141,6 +142,7 @@ struct StyrmanApp: App {
         #if targetEnvironment(macCatalyst)
         WindowGroup("Settings", id: "settings") {
             SettingsView()
+                .waitingPresentation()
                 .environment(machines)
                 .environment(connection)
                 .tint(Theme.accent)
@@ -175,6 +177,10 @@ struct StyrmanApp: App {
                 } else if let link = PairingLink(url: url) {
                     pendingLink = link
                 }
+            }
+            .onChange(of: [WaitingRequest.all(in: machines).count, machines.all.filter { $0.state == .connected }.count], initial: true) { _, counts in
+                guard scenePhase == .active, counts[1] > 0 else { return }
+                Task { try? await UNUserNotificationCenter.current().setBadgeCount(counts[0]) }
             }
             .onChange(of: connection.sessions, initial: true) { _, sessions in
                 LiveActivities.shared.connection = connection
@@ -228,10 +234,10 @@ struct RootView: View {
         .onChange(of: machines.all.map(\.credentials?.deviceId)) {
             if machines.paired { showPairing = false }
         }
-        .sheet(item: $pendingLink) { link in
+        .waitingSheet(item: $pendingLink) { link in
             ConfirmPairingView(link: link)
         }
-        .sheet(isPresented: $machines.adding) {
+        .waitingSheet(isPresented: $machines.adding) {
             PairingView(adding: true)
         }
         #if DEBUG

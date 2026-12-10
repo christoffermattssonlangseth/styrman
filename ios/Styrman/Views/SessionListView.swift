@@ -128,18 +128,18 @@ struct SessionListView: View {
             CommandView(open: { id in
                 commandMode = false
                 show(id)
-            }, close: { commandMode = false })
+            }, close: { commandMode = false }).waitingPresentation()
         } else {
-            chats
+            chats.waitingPresentation(sessionId: path.isEmpty ? nil : (machines.activeSessionId ?? path.last))
         }
         #else
         if commandMode && !machines.isDemo {
             CommandView(open: { id in
                 commandMode = false
                 show(id)
-            }, close: { commandMode = false })
+            }, close: { commandMode = false }).waitingPresentation()
         } else {
-            chats
+            chats.waitingPresentation(sessionId: path.isEmpty ? nil : (machines.activeSessionId ?? path.last))
         }
         #endif
     }
@@ -167,7 +167,10 @@ struct SessionListView: View {
             sessions
                 // Each session talks to its own machine.
                 .navigationDestination(for: String.self) { id in
-                    FamilyHost(start: id) { path = HelperNavigation.go(to: $0, in: path) }
+                    FamilyHost(start: id, elsewhere: { path = HelperNavigation.go(to: $0, in: path) },
+                               onShow: { machines.activeSessionId = $0 })
+                        .onAppear { machines.activeSessionId = id }
+                        .onChange(of: id) { _, newId in machines.activeSessionId = newId }
                         .environment(owner(id))
                 }
         }
@@ -204,8 +207,8 @@ struct SessionListView: View {
                 #if !targetEnvironment(macCatalyst)
                 .toolbar { toolbar }
                 #endif
-                .sheet(isPresented: $showUsage) { UsageView().macSheet(width: 520, height: 560) }
-                .sheet(isPresented: $showInbox) {
+                .waitingSheet(isPresented: $showUsage) { UsageView().macSheet(width: 520, height: 560) }
+                .waitingSheet(isPresented: $showInbox) {
                     NavigationStack {
                         InboxView(
                             open: { id in showInbox = false; show(id) },
@@ -227,33 +230,33 @@ struct SessionListView: View {
                     }
                     .macSheet(width: 560, height: 580)
                 }
-                .sheet(item: $activeDeck) { active in
+                .waitingSheet(item: $activeDeck) { active in
                     DeckView(deckId: active.id, titleHint: active.titleHint)
                         .environment(active.connection)
                         .macSheet(width: 540, height: 700)
                 }
-                .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
-                .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
-                .sheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
-                .sheet(isPresented: $showForms) {
+                .waitingSheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
+                .waitingSheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
+                .waitingSheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
+                .waitingSheet(isPresented: $showForms) {
                     FormsView { id, conn in
                         showForms = false
                         machines.request(id, on: conn)
                     }
                 }
-                .sheet(isPresented: $showJobs) {
+                .waitingSheet(isPresented: $showJobs) {
                     JobsView { id, conn in
                         showJobs = false
                         machines.request(id, on: conn)
                     }
                 }
-                .sheet(item: $pushedJob) { request in
+                .waitingSheet(item: $pushedJob) { request in
                     PushedJobSheet(request: request) { id, conn in
                         pushedJob = nil
                         machines.request(id, on: conn)
                     }
                 }
-                .sheet(isPresented: $showMorningBrief) {
+                .waitingSheet(isPresented: $showMorningBrief) {
                     NavigationStack {
                         MorningBriefView(
                             open: { id, conn in showMorningBrief = false; machines.request(id, on: conn) },
@@ -265,20 +268,20 @@ struct SessionListView: View {
                     }
                     .macSheet(width: 560, height: 620)
                 }
-                .sheet(isPresented: $showFileBrowser) {
+                .waitingSheet(isPresented: $showFileBrowser) {
                     FilesMachinesSheet().environment(machines).macSheet(width: 640, height: 620)
                 }
-                .sheet(isPresented: $showTerminals) {
+                .waitingSheet(isPresented: $showTerminals) {
                     TerminalsSheet().environment(machines).macSheet(width: 860, height: 600)
                 }
-                .sheet(isPresented: $showFleet) {
+                .waitingSheet(isPresented: $showFleet) {
                     FleetView(onOpenSession: { id in showFleet = false; show(id) })
                         .macSheet(width: 860, height: 660)
                 }
-                .sheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
-                .sheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
-                .sheet(isPresented: $showNewSession) { NewSessionView().macSheet(width: 520, height: 580) }
-                .sheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
+                .waitingSheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
+                .waitingSheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
+                .waitingSheet(isPresented: $showNewSession) { NewSessionView().macSheet(width: 520, height: 580) }
+                .waitingSheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
                 .refreshable {
                     machines.retryAll()
                     await machines.refreshDecks()
@@ -489,8 +492,9 @@ struct SessionListView: View {
 
     /// Agents waiting for you, as the Inbox lists them, plus any digest rows and open decks.
     private var inboxCount: Int {
-        InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
-                            cleared: InboxCleared.load()).count
+        max(WaitingRequest.all(in: machines).count,
+            InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
+                                cleared: InboxCleared.load()).count)
             + machines.digestItems.count
             + machines.branchInbox.count + machines.jobInbox.count + machines.jobFileInbox.count
             + machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }.count
@@ -1346,7 +1350,7 @@ struct SessionQuickApproval: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .sheet(isPresented: $showWorkspaceRule) {
+            .waitingSheet(isPresented: $showWorkspaceRule) {
                 if let ws = connection.workspace(for: cwd) {
                     let cmd = ["command", "CommandLine", "Command"].compactMap { permission.tool.input[$0]?.string }.first
                     AlwaysAllowWorkspaceSheet(workspace: ws, tool: permission.tool, command: cmd) { toolKind, prefix in

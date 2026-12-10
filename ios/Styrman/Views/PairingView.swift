@@ -81,8 +81,8 @@ struct PairingView: View {
                     ToolbarItem(placement: .cancellationAction) { Button("Sessions", action: onBack) }
                 }
             }
-            .sheet(item: $scanned, onDismiss: { scanAttempt += 1 }) { link in ConfirmPairingView(link: link) }
-            .sheet(isPresented: $showManual) { ManualPairingView() }
+            .waitingSheet(item: $scanned, onDismiss: { scanAttempt += 1 }) { link in ConfirmPairingView(link: link) }
+            .waitingSheet(isPresented: $showManual) { ManualPairingView() }
         }
     }
 }
@@ -334,7 +334,7 @@ struct ManualPairingView: View {
                         .disabled(PairingLink(address: address, code: code) == nil)
                 }
             }
-            .sheet(item: $link, onDismiss: { dismiss() }) { ConfirmPairingView(link: $0) }
+            .waitingSheet(item: $link, onDismiss: { dismiss() }) { ConfirmPairingView(link: $0) }
         }
     }
 }

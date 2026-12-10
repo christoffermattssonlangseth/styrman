@@ -22,7 +22,7 @@ struct MacMainView: View {
     }
 
     private var waitingCount: Int {
-        machines.sessions.filter { $0.status == .needsApproval || $0.status == .waiting }.count
+        max(WaitingRequest.all(in: machines).count, machines.sessions.filter { $0.status == .needsApproval || $0.status == .waiting }.count)
             + machines.digestItems.count
             + machines.branchInbox.count + machines.jobInbox.count
     }
@@ -67,6 +67,11 @@ struct MacMainView: View {
                 )
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            WaitingBar(showingSession: activeSessionId, review: { item in
+                machines.request(item.session.id, on: item.connection)
+            }, inbox: { appState.selection = .inbox })
+        }
         .navigationTitle(windowTitle)
         .navigationSubtitle(windowSubtitle)
         .toolbar { mainToolbar }
@@ -98,25 +103,25 @@ struct MacMainView: View {
             machines.requestedJob = nil
             pushedJob = request
         }
-        .sheet(isPresented: $showForms) {
+        .waitingSheet(isPresented: $showForms) {
             FormsView { id, connection in
                 showForms = false
                 machines.request(id, on: connection)
             }
         }
-        .sheet(isPresented: $showJobs) {
+        .waitingSheet(isPresented: $showJobs) {
             JobsView { id, connection in
                 showJobs = false
                 machines.request(id, on: connection)
             }
         }
-        .sheet(item: $pushedJob) { request in
+        .waitingSheet(item: $pushedJob) { request in
             PushedJobSheet(request: request) { id, connection in
                 pushedJob = nil
                 machines.request(id, on: connection)
             }
         }
-        .sheet(isPresented: $showMorningBrief) {
+        .waitingSheet(isPresented: $showMorningBrief) {
             NavigationStack {
                 MorningBriefView(open: { id, connection in
                     showMorningBrief = false
@@ -129,20 +134,20 @@ struct MacMainView: View {
             guard let cmd = machines.macCommand?.command else { return }
             handleCommand(cmd)
         }
-        .sheet(isPresented: $state.showNewSession) {
+        .waitingSheet(isPresented: $state.showNewSession) {
             MacNewSessionSheet()
         }
-        .sheet(isPresented: $state.showUsage) {
+        .waitingSheet(isPresented: $state.showUsage) {
             MacUsageSheet()
                 .environment(activeConnection ?? machines.current)
         }
-        .sheet(isPresented: $state.showChanges) {
+        .waitingSheet(isPresented: $state.showChanges) {
             if let id = activeSessionId, let conn = activeConnection {
                 MacChangesSheet(sessionId: id, cwd: activeSummary?.cwd)
                     .environment(conn)
             }
         }
-        .sheet(isPresented: $state.showBrief) {
+        .waitingSheet(isPresented: $state.showBrief) {
             if let id = activeSessionId, let conn = activeConnection {
                 MacBriefSheet(sessionId: id)
                     .environment(conn)

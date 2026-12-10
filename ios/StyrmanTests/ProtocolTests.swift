@@ -872,3 +872,29 @@ struct UsagePaceTests {
         #expect(result.message == "Checked")
     }
 }
+
+
+@Test func waitingTimeFormatting() {
+    let start = Date(timeIntervalSince1970: 100)
+    #expect(WaitingRequest.elapsed(since: start, now: start.addingTimeInterval(-1)) == "0 sec")
+    #expect(WaitingRequest.elapsed(since: start, now: start.addingTimeInterval(59)) == "59 sec")
+    #expect(WaitingRequest.elapsed(since: start, now: start.addingTimeInterval(120)) == "2 min")
+    #expect(WaitingRequest.elapsed(since: start, now: start.addingTimeInterval(3600)) == "1 hr")
+}
+
+
+@Test func waitingReminderThreshold() {
+    let start = Date(timeIntervalSince1970: 100)
+    #expect(!WaitingRequest.reminderDue(since: start, now: start.addingTimeInterval(179), minutes: 3))
+    #expect(WaitingRequest.reminderDue(since: start, now: start.addingTimeInterval(180), minutes: 3))
+    #expect(!WaitingRequest.reminderDue(since: start, now: start.addingTimeInterval(180), minutes: 5))
+}
+
+@MainActor @Test func waitingRequestsAreOrderedAndHiddenOnOwnSession() {
+    let machines = DemoConnection.machines()
+    let requests = WaitingRequest.all(in: machines)
+    #expect(requests.count == 2)
+    #expect((requests.first?.since ?? .distantFuture) <= (requests.last?.since ?? .distantPast))
+    #expect(WaitingRequest.oldestVisible(requests, showingSession: nil)?.session.id == requests.first?.session.id)
+    #expect(WaitingRequest.oldestVisible(requests, showingSession: requests.first?.session.id) == nil)
+}

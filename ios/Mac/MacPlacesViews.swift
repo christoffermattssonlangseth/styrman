@@ -93,7 +93,7 @@ struct MacInboxView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .sheet(item: $selectedJob) { run in
+        .waitingSheet(item: $selectedJob) { run in
             if let connection = selectedJobConnection {
                 JobRunSheet(connection: connection, runId: run.id, initialRun: run) { id, connection in
                     selectedJob = nil

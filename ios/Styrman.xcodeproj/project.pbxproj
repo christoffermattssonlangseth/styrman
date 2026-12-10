@@ -84,6 +84,7 @@
 		49C3228F71AD43C16091C244 /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A494FA97E73F2292F21D283 /* SessionDetailView.swift */; };
 		4A00C064AD2EFEB52B8F0AB1 /* MacChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A8D20DC82A73636715E6DB5 /* MacChrome.swift */; };
 		4AB92AD7CF6F43582959B752 /* Ideas.swift in Sources */ = {isa = PBXBuildFile; fileRef = CBB131CE76945C8D20E184AD /* Ideas.swift */; };
+		4B173152A73AFF982BA099FE /* WaitingBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4489CE7095B8AB4962F25412 /* WaitingBar.swift */; };
 		4B398F324DB74E7B8197541E /* DaemonConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C5647A67574DB7C5E369840 /* DaemonConnection.swift */; };
 		4CB23D93345360EF4CF62569 /* NotificationCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8D1EB52D566DDC76FB9F42F /* NotificationCard.swift */; };
 		4D48D8E24EFED60100D2539C /* NextSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200C22B1F6BED499BB84AB0 /* NextSteps.swift */; };
@@ -221,6 +222,7 @@
 		E4D90F048F4487220A55E4F7 /* ResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78DECB0CB788CFE52C68642B /* ResultsView.swift */; };
 		E4F080EFA7EF49002C3B3A96 /* Credentials.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00AE6AE82221B500B2447089 /* Credentials.swift */; };
 		E5522C0E4D1486BD865160D4 /* BudgetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1CE1A3D32E96D8B05A4C022 /* BudgetView.swift */; };
+		E6D526389CAC79C4AD26E6A4 /* WaitingBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4489CE7095B8AB4962F25412 /* WaitingBar.swift */; };
 		E78FCCBF7A92ED04987ADE44 /* NotificationViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6939EBF236410CB1FC396359 /* NotificationViewController.swift */; };
 		E883CBDDD6687EC53F491E0B /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70FD8EDA21890B223957635D /* Pairing.swift */; };
 		E8DD9732767D86CC39BB09A4 /* DeckProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CECEBE8C657CF39013813EA /* DeckProtocol.swift */; };
@@ -353,6 +355,7 @@
 		40406533F70F6382B08422A1 /* DecksAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecksAPI.swift; sourceTree = "<group>"; };
 		40987FE97A9CD7318119D592 /* AgentTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentTypes.swift; sourceTree = "<group>"; };
 		4136C5B93AE12510C816F726 /* FormsProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormsProtocol.swift; sourceTree = "<group>"; };
+		4489CE7095B8AB4962F25412 /* WaitingBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingBar.swift; sourceTree = "<group>"; };
 		45DBF7130A3704CEE2895C33 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		4B88CFA0570E68BBB2FEA8A3 /* CrewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrewView.swift; sourceTree = "<group>"; };
 		4BF41EF17F772721F413BA82 /* ChangesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangesView.swift; sourceTree = "<group>"; };
@@ -758,6 +761,7 @@
 				041370500228E327329A0A86 /* TextFirst.swift */,
 				45DBF7130A3704CEE2895C33 /* Theme.swift */,
 				BCDF33717CBF4E65531B1021 /* UsageView.swift */,
+				4489CE7095B8AB4962F25412 /* WaitingBar.swift */,
 				FA26C9FF4515CF1421F98E98 /* WalkBanner.swift */,
 				5AC8751BC7946C9A2068CA78 /* WorkspaceRulesViews.swift */,
 			);
@@ -1102,6 +1106,7 @@
 				84518D86A08668139E769A5A /* TextFirst.swift in Sources */,
 				378B03E289C2DF2247CCFE28 /* Theme.swift in Sources */,
 				71CAE0B220D6C77FDBE96185 /* Timeline.swift in Sources */,
+				E6D526389CAC79C4AD26E6A4 /* WaitingBar.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1256,6 +1261,7 @@
 				9B9388375EFD227C2D3B3ED8 /* Timeline.swift in Sources */,
 				679620EC756673D37F73FC31 /* UsageView.swift in Sources */,
 				494D951C69223CEE06CDB022 /* Voice.swift in Sources */,
+				4B173152A73AFF982BA099FE /* WaitingBar.swift in Sources */,
 				FA247E57FA3485C0BBC2F578 /* WalkBanner.swift in Sources */,
 				5803732810E396A087D4E372 /* WalkMode.swift in Sources */,
 				2280EBA1862DAD525554F338 /* WorkspaceRulesViews.swift in Sources */,
