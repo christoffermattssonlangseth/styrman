@@ -53,6 +53,10 @@ struct BudgetCard: View {
                         Text("\(out.message) · \(BudgetText.source(out.source)), \(BudgetText.age(out.seenAtMs, now: now))")
                             .font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
                     }
+                    if let at = a.probeOkMs {
+                        Text("Probe succeeded \(BudgetText.age(at, now: now))")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                     ForEach(a.windows, id: \.kind) { w in
                         let reset = w.resetsAtMs.map(BudgetText.date)
                         let used = (reset.map { $0 <= now } ?? false) ? 0 : w.usedFraction
@@ -64,7 +68,7 @@ struct BudgetCard: View {
                         Text(windowNote(w, reset: reset))
                             .font(.caption2).foregroundStyle(.tertiary)
                     }
-                    if a.out == nil && a.windows.isEmpty {
+                    if a.out == nil && a.windows.isEmpty && a.probeOkMs == nil {
                         Text("Unknown: no figures from Karv, its own logs or its sessions.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -81,7 +85,9 @@ struct BudgetCard: View {
         if let reset {
             s = reset > now ? "resets in \(UsageText.compact(reset.timeIntervalSince(now))) · " : "reset since · "
         }
-        return s + "\(BudgetText.source(w.source)), \(BudgetText.age(w.observedAtMs, now: now))"
+        let source = reset.map { $0 <= now } == true ? "assumed" : BudgetText.source(w.source)
+        let at = reset.map { $0 <= now } == true ? (w.resetsAtMs ?? w.observedAtMs) : w.observedAtMs
+        return s + "\(source), \(BudgetText.age(at, now: now))"
     }
 }
 

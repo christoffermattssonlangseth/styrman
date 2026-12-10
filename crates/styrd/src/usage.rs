@@ -46,7 +46,7 @@ fn decode(bytes: &[u8]) -> Vec<UsageProvider> {
     providers
         .into_iter()
         .filter(|provider| {
-            matches!(provider.id.as_str(), "claude" | "codex" | "gemini")
+            matches!(provider.id.as_str(), "claude" | "codex" | "gemini" | "agy" | "antigravity")
                 && !provider.windows.is_empty()
                 && provider
                     .windows

@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use styr_core::budget::{
-    AGENTS, AgentBudget, Budget, BudgetOut, BudgetWindow, limit_hit, parse_rfc3339_utc, window_kind,
+    AGENTS, AgentBudget, Budget, BudgetOut, BudgetWindow, Confidence, limit_hit, parse_rfc3339_utc,
+    window_kind,
 };
 use styr_core::phone::UsageProvider;
 
@@ -17,12 +18,16 @@ const STATE_FILE: &str = "budget.json";
 const WEEK_MS: i64 = 7 * 86_400_000;
 
 /// Limit messages Styrman saw in sessions: kept on disk, so a restart remembers.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Seen {
     #[serde(default)]
     pub agents: BTreeMap<String, BudgetOut>,
     #[serde(default)]
     pub sessions: BTreeMap<String, BudgetOut>,
+    #[serde(default)]
+    succeeded: BTreeMap<String, i64>,
+    #[serde(default)]
+    probe_ok: BTreeMap<String, i64>,
 }
 
 impl Seen {
@@ -61,6 +66,16 @@ impl Seen {
     /// The agent worked again: the session's mark goes. True when there was one.
     pub fn clear_session(&mut self, session: &str) -> bool {
         self.sessions.remove(session).is_some()
+    }
+
+    fn success(&mut self, agent: &str, at: i64) -> bool {
+        // An earlier reply can arrive late, and must not undo a subsequent limit.
+        let prior = self.succeeded.entry(agent.into()).or_default();
+        if *prior >= at {
+            return false;
+        }
+        *prior = at;
+        true
     }
 
     /// The session's mark, while it lasts.
@@ -116,6 +131,11 @@ pub fn assemble(
                 resets_at_ms: (w.resets_at_ms > 0).then_some(w.resets_at_ms),
                 source: "karv".into(),
                 observed_at_ms: p.observed_at_ms,
+                confidence: if p.estimated {
+                    Confidence::Low
+                } else {
+                    Confidence::Medium
+                },
             });
         }
     }
@@ -135,8 +155,32 @@ pub fn assemble(
         }
     }
     for a in &mut agents {
+        a.probe_ok_ms = seen.probe_ok.get(&a.agent).copied();
+        let recovered = a.out.as_ref().and_then(|out| {
+            seen.succeeded
+                .get(&a.agent)
+                .copied()
+                .filter(|at| *at > out.seen_at_ms && !out.active(*at))
+        });
         if a.out.as_ref().is_some_and(|o| !o.active(now)) {
             a.out = None;
+        }
+        for w in &mut a.windows {
+            *w = w.at(now);
+            // A successful post-reset run supersedes a meter that still says out.
+            if let Some(at) = recovered
+                && w.source == "karv"
+                && w.observed_at_ms <= at
+                && w.used_fraction >= 1.0
+            {
+                *w = BudgetWindow {
+                    used_fraction: 0.0,
+                    source: "assumed".into(),
+                    observed_at_ms: at,
+                    confidence: Confidence::Low,
+                    ..w.clone()
+                };
+            }
         }
     }
     Budget { at_ms: now, agents }
@@ -249,8 +293,9 @@ fn codex_line(line: &str) -> Option<(i64, Vec<BudgetWindow>)> {
                 kind: window_kind(minutes.map(|m| m * 60.0), k),
                 used_fraction: used.clamp(0.0, 1.0),
                 resets_at_ms: resets,
-                source: "codex-log".into(),
+                source: "agent log".into(),
                 observed_at_ms: at,
+                confidence: Confidence::High,
             })
         })
         .collect();
@@ -395,10 +440,7 @@ impl crate::daemon::Daemon {
     pub(crate) fn budget_seen(&self) -> Seen {
         let g = self.budget_mem();
         let s = g.seen.as_ref().expect("loaded");
-        Seen {
-            agents: s.agents.clone(),
-            sessions: s.sessions.clone(),
-        }
+        s.clone()
     }
 
     /// The session is out of budget now: until when, from what message.
@@ -420,7 +462,14 @@ impl crate::daemon::Daemon {
         kind: &styr_core::event::EventKind,
         at: i64,
     ) -> bool {
-        let reply = matches!(kind, styr_core::event::EventKind::AssistantMessage { .. });
+        use styr_core::event::{EventKind, TextMode};
+        let reply = matches!(
+            kind,
+            EventKind::AssistantMessage {
+                mode: TextMode::Final,
+                ..
+            }
+        );
         let text = styr_core::budget::limit_text(kind);
         if text.is_none() && !reply {
             return false;
@@ -432,8 +481,10 @@ impl crate::daemon::Daemon {
         let mut g = self.budget_mem();
         let mem = &mut *g;
         let seen = mem.seen.as_mut().expect("loaded");
+        let mut persist = false;
         let changed = match hit {
             Some(hit) => {
+                persist = true;
                 let fresh = seen.mark(
                     session.as_str(),
                     agent_name(agent),
@@ -449,10 +500,13 @@ impl crate::daemon::Daemon {
                 }
                 fresh
             }
-            None if reply => seen.clear_session(session.as_str()),
+            None if reply => {
+                persist = seen.success(agent_name(agent), at);
+                seen.clear_session(session.as_str())
+            }
             None => false,
         };
-        if changed
+        if (changed || persist)
             && let Some(dir) = self.data_dir_path()
             && let Err(error) = seen.save(&dir)
         {
@@ -568,7 +622,7 @@ mod tests {
         assert_eq!((ws[0].kind.as_str(), ws[0].used_fraction), ("5h", 0.13));
         assert_eq!((ws[1].kind.as_str(), ws[1].used_fraction), ("weekly", 0.94));
         assert_eq!(ws[1].resets_at_ms, Some(1_796_889_184_000));
-        assert_eq!(ws[0].source, "codex-log");
+        assert_eq!(ws[0].source, "agent log");
         assert!(codex_windows(&home.path().join("none")).is_none());
     }
 
@@ -627,7 +681,7 @@ mod tests {
         assert_eq!(b.agents[0].room(now), Some(0.0), "claude out");
         let codex = &b.agents[1];
         let weekly = codex.windows.iter().find(|w| w.kind == "weekly").unwrap();
-        assert_eq!(weekly.source, "codex-log", "fresher than Karv's");
+        assert_eq!(weekly.source, "agent log", "fresher than Karv's");
         assert_eq!(b.agents[2].windows[0].kind, "Daily");
         // Saved and loaded.
         let dir = tempfile::tempdir().unwrap();
@@ -638,6 +692,59 @@ mod tests {
                 .session_out("S1", now + 7_200_000)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn expired_reading_becomes_assumed_until_newer_window() {
+        let (_, windows) = codex_line(LINE).unwrap();
+        let reset = windows[1].resets_at_ms.unwrap();
+        let mut newer = windows[1].clone();
+        let budget = assemble(&[], Some(windows), None, &Seen::default(), reset);
+        let weekly = &budget.agents[1].windows[1];
+        assert_eq!(
+            (weekly.source.as_str(), weekly.used_fraction),
+            ("assumed", 0.0)
+        );
+        assert_eq!(weekly.observed_at_ms, reset);
+        assert!(weekly.uncertain(reset));
+        newer.observed_at_ms = reset + 1;
+        newer.resets_at_ms = Some(reset + WEEK_MS);
+        let budget = assemble(&[], Some(vec![newer]), None, &Seen::default(), reset + 1);
+        assert_eq!(budget.agents[1].windows[0].used_fraction, 0.94);
+    }
+
+    #[test]
+    fn agent_quota_and_post_reset_success_outrank_karv() {
+        let at = 100_000;
+        let hit = limit_hit("HTTP 429: Individual quota reached. Resets in 64h", at, 0).unwrap();
+        let reset = at + 64 * 3_600_000;
+        assert_eq!(hit.until_ms, Some(reset));
+        let provider = |fraction| {
+            serde_json::from_value(serde_json::json!({
+                "id": "gemini", "estimated": false, "observed_at_ms": at + 1,
+                "windows": [{"title": "Weekly", "used_fraction": fraction,
+                             "resets_at_ms": reset + WEEK_MS, "rolling": false}]
+            }))
+            .unwrap()
+        };
+        let mut seen = Seen::default();
+        seen.mark(
+            "agy-session",
+            "agy",
+            BudgetOut {
+                until_ms: hit.until_ms,
+                seen_at_ms: at,
+                message: "Individual quota reached".into(),
+                source: "agent error".into(),
+            },
+        );
+        seen.success("agy", reset - 1);
+        let b = assemble(&[provider(0.30)], None, None, &seen, reset - 1);
+        assert_eq!(b.agents[2].room(reset - 1), Some(0.0));
+        seen.success("agy", reset + 1);
+        let b = assemble(&[provider(1.0)], None, None, &seen, reset + 1);
+        assert!(b.agents[2].out.is_none());
+        assert_eq!(b.agents[2].room(reset + 1), Some(1.0));
     }
 
     /// A shared session's agent hits its limit: the session is marked out until

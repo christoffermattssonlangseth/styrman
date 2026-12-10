@@ -16,15 +16,17 @@ struct AgentBudget: Decodable, Sendable, Identifiable {
     let agent: String
     let windows: [BudgetWindow]
     let out: BudgetOut?
+    let probeOkMs: Int64?
     let installed: Bool
     let verified: Bool
     var id: String { agent }
 
-    enum CodingKeys: String, CodingKey { case agent, windows, out, installed, verified }
+    enum CodingKeys: String, CodingKey { case agent, windows, out, installed, verified, probeOkMs = "probe_ok_ms" }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         agent = try c.decode(String.self, forKey: .agent)
         windows = (try? c.decodeIfPresent([BudgetWindow].self, forKey: .windows)) ?? []
+        probeOkMs = try c.decodeIfPresent(Int64.self, forKey: .probeOkMs)
         out = try? c.decodeIfPresent(BudgetOut.self, forKey: .out)
         installed = (try? c.decodeIfPresent(Bool.self, forKey: .installed)) ?? false
         verified = (try? c.decodeIfPresent(Bool.self, forKey: .verified)) ?? false
@@ -55,8 +57,9 @@ struct BudgetWindow: Decodable, Sendable {
     let resetsAtMs: Int64?
     let source: String
     let observedAtMs: Int64
+    let confidence: String?
     enum CodingKeys: String, CodingKey {
-        case kind, source, usedFraction = "used_fraction", resetsAtMs = "resets_at_ms", observedAtMs = "observed_at_ms"
+        case kind, source, confidence, usedFraction = "used_fraction", resetsAtMs = "resets_at_ms", observedAtMs = "observed_at_ms"
     }
 }
 

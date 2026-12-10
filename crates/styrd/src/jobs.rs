@@ -2590,6 +2590,7 @@ mod tests {
             resets_at_ms: resets,
             source: "karv".into(),
             observed_at_ms: 0,
+            confidence: Default::default(),
         };
         let mut b = AgentBudget::new("claude");
         b.add(w("5h", 0.5, None));

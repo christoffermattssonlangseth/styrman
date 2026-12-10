@@ -24,6 +24,10 @@ pub struct AgentBudget {
     /// The agent said it hit its limit; this is when it said it resets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<BudgetOut>,
+    /// Most recent successful check. A print-mode success establishes availability,
+    /// but does not measure a percentage in any usage window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_ok_ms: Option<i64>,
     /// Installed and checked by Styrman (`styr agents`).
     #[serde(default)]
     pub installed: bool,
@@ -38,9 +42,40 @@ pub struct BudgetWindow {
     pub used_fraction: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_ms: Option<i64>,
-    /// "karv", "codex-log".
+    /// "karv", "agent log", "agent error", "probe" or "assumed".
     pub source: String,
     pub observed_at_ms: i64,
+    #[serde(default)]
+    pub confidence: Confidence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl BudgetWindow {
+    /// Effective reading after a known reset, until a fresh measurement arrives.
+    pub fn at(&self, now: i64) -> Self {
+        match self.resets_at_ms {
+            Some(reset) if reset <= now => Self {
+                used_fraction: 0.0,
+                source: "assumed".into(),
+                observed_at_ms: reset,
+                confidence: Confidence::Low,
+                ..self.clone()
+            },
+            _ => self.clone(),
+        }
+    }
+
+    pub fn uncertain(&self, now: i64) -> bool {
+        self.source == "assumed" || now.saturating_sub(self.observed_at_ms) > 7_200_000
+    }
 }
 
 /// An agent out of budget: from its own message.
@@ -94,6 +129,7 @@ impl AgentBudget {
             agent: agent.into(),
             windows: Vec::new(),
             out: None,
+            probe_ok_ms: None,
             installed: false,
             verified: false,
         }
@@ -149,14 +185,19 @@ impl AgentBudget {
     pub fn line(&self, now: i64, clock: impl Fn(i64) -> String) -> String {
         let mut parts = Vec::new();
         if let Some(o) = self.out.as_ref().filter(|o| o.active(now)) {
-            parts.push(match o.until_ms {
+            let out = match o.until_ms {
                 Some(t) => format!("OUT until {}", clock(t)),
                 None => "OUT (reset time not given)".into(),
-            });
+            };
+            parts.push(format!("{out} [{}, {}]", o.source, age(now - o.seen_at_ms)));
+        }
+        if let Some(at) = self.probe_ok_ms {
+            parts.push(format!("probe succeeded {}", age(now - at)));
         }
         for w in &self.windows {
+            let w = w.at(now);
             let reset = w.resets_at_ms.filter(|r| *r > now);
-            let pct = (Self::used(w, now) * 100.0).round();
+            let pct = (w.used_fraction * 100.0).round();
             let mut s = format!("{} {pct}%", w.kind);
             if let Some(r) = reset {
                 s.push_str(&format!(" (resets {})", clock(r)));
@@ -243,7 +284,7 @@ pub struct LimitHit {
     pub until_ms: Option<i64>,
 }
 
-const LIMIT_PHRASES: [&str; 10] = [
+const LIMIT_PHRASES: [&str; 11] = [
     "quota reached",
     "usage limit reached",
     "hit your usage limit",
@@ -254,6 +295,7 @@ const LIMIT_PHRASES: [&str; 10] = [
     "exhausted your quota",
     "quota will reset",
     "resource_exhausted",
+    "http 429",
 ];
 
 /// The text in an event that could be an agent saying it ran out: errors, notices,
@@ -342,7 +384,8 @@ fn reset_time(low: &str, now_ms: i64, offset: i64) -> Option<i64> {
         .trim()
         .trim_end_matches('.');
     if key.ends_with("in ") || key == "reset after " || rest.starts_with("in ") {
-        return duration(rest.trim_start_matches("in ")).map(|d| now_ms + d * 1000);
+        return duration(rest.trim_start_matches("in "))
+            .and_then(|d| now_ms.checked_add(d.checked_mul(1000)?));
     }
     clock_time(rest, now_ms, offset)
 }
@@ -392,7 +435,7 @@ fn duration(s: &str) -> Option<i64> {
             "s" | "sec" | "secs" | "second" | "seconds" => 1,
             _ => return None,
         };
-        total += n * unit;
+        total = total.checked_add(n.checked_mul(unit)?)?;
         any = true;
     }
     any.then_some(total)
@@ -658,6 +701,7 @@ mod tests {
             resets_at_ms: Some(now() + 3_600_000),
             source: "karv".into(),
             observed_at_ms: now() - 60_000,
+            confidence: Confidence::Medium,
         }
     }
 
