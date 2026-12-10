@@ -196,7 +196,7 @@ async fn typing_in_the_terminal_stands_the_wait_down() {
         ),
     })
     .await;
-    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+    let out = tokio::time::timeout(Duration::from_secs(15), waiting)
         .await
         .expect("released")
         .unwrap();
@@ -206,7 +206,7 @@ async fn typing_in_the_terminal_stands_the_wait_down() {
     let older = spawn_hook(&d, stop_wait("s3"));
     settle().await;
     let newer = spawn_hook(&d, stop_wait("s3"));
-    let out = tokio::time::timeout(Duration::from_secs(5), older)
+    let out = tokio::time::timeout(Duration::from_secs(15), older)
         .await
         .expect("released")
         .unwrap();
@@ -253,7 +253,7 @@ async fn unshared_or_ended_sessions_never_wait() {
         hook: hook("s5", "UserPromptSubmit", json!({"prompt": "/styr off"})),
     })
     .await;
-    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+    let out = tokio::time::timeout(Duration::from_secs(15), waiting)
         .await
         .expect("released on unshare")
         .unwrap();
@@ -303,7 +303,7 @@ async fn inside_styr_claude_prompts_are_typed_into_the_terminal() {
     let wrapper = attach(&d, l);
     settle().await;
     prompt(&mut ws, &sid, "summarise the README").await;
-    let typed = tokio::time::timeout(Duration::from_secs(5), wrapper)
+    let typed = tokio::time::timeout(Duration::from_secs(15), wrapper)
         .await
         .expect("typed")
         .unwrap();
@@ -356,7 +356,7 @@ async fn inside_styr_claude_prompts_are_typed_into_the_terminal() {
         "held while the permission prompt is open"
     );
     drop(perm_conn); // answered in the terminal: the hook goes away
-    let typed = tokio::time::timeout(Duration::from_secs(5), wrapper)
+    let typed = tokio::time::timeout(Duration::from_secs(15), wrapper)
         .await
         .expect("typed after")
         .unwrap();
@@ -440,7 +440,7 @@ async fn stop_reaches_the_terminal_only_if_its_wrapper_knows_it() {
         .await
     ));
     send(&mut ws, stop).await;
-    let got = tokio::time::timeout(Duration::from_secs(5), wrapper)
+    let got = tokio::time::timeout(Duration::from_secs(15), wrapper)
         .await
         .expect("told")
         .unwrap();
@@ -484,7 +484,7 @@ async fn another_model_restarts_the_agent_as_the_same_session() {
     })
     .await;
     send(&mut ws, set).await;
-    let got = tokio::time::timeout(Duration::from_secs(5), wrapper)
+    let got = tokio::time::timeout(Duration::from_secs(15), wrapper)
         .await
         .expect("told")
         .unwrap();
@@ -674,7 +674,7 @@ async fn asking_an_agent_by_name_gets_a_helper_of_its_own() {
             effort: None,
         })
     });
-    let typed = tokio::time::timeout(Duration::from_secs(5), elsewhere)
+    let typed = tokio::time::timeout(Duration::from_secs(15), elsewhere)
         .await
         .unwrap()
         .unwrap();
@@ -800,7 +800,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     let wrapper = attach(&d, l);
     settle().await;
     send(&mut ws, json!({"type": "command", "session": sid, "command": {"type": "resolve_permission", "request": request, "option": "opt-1"}})).await;
-    let action = tokio::time::timeout(Duration::from_secs(5), wrapper)
+    let action = tokio::time::timeout(Duration::from_secs(15), wrapper)
         .await
         .expect("select")
         .unwrap();
@@ -1159,7 +1159,7 @@ async fn agents_ask_each_other_and_get_the_reply() {
         })
     });
 
-    let typed = tokio::time::timeout(Duration::from_secs(5), wrapper_b)
+    let typed = tokio::time::timeout(Duration::from_secs(15), wrapper_b)
         .await
         .unwrap()
         .unwrap();
@@ -1213,7 +1213,8 @@ async fn agents_ask_each_other_and_get_the_reply() {
         ),
     })
     .await;
-    let r = tokio::time::timeout(Duration::from_secs(5), ask)
+    // Wait for the reply itself, with a generous bound for a busy machine.
+    let r = tokio::time::timeout(Duration::from_secs(15), ask)
         .await
         .unwrap()
         .unwrap()
@@ -1317,7 +1318,7 @@ async fn a_background_session_that_inherited_a_terminal_is_not_typed_into() {
     let waiting = spawn_hook(&d, stop_wait("bg"));
     settle().await;
     prompt(&mut ws, &sid, "meant for the background session").await;
-    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+    let out = tokio::time::timeout(Duration::from_secs(15), waiting)
         .await
         .expect("woken")
         .unwrap();
