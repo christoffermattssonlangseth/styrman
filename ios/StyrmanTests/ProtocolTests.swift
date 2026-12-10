@@ -933,5 +933,7 @@ struct UsagePaceTests {
     #expect(requests.count == 2)
     #expect((requests.first?.since ?? .distantFuture) <= (requests.last?.since ?? .distantPast))
     #expect(WaitingRequest.oldestVisible(requests, showingSession: nil)?.session.id == requests.first?.session.id)
-    #expect(WaitingRequest.oldestVisible(requests, showingSession: requests.first?.session.id) == nil)
+    // On a waiting session's own screen, the bar shows the next one instead.
+    #expect(WaitingRequest.oldestVisible(requests, showingSession: requests.first?.session.id)?.session.id == requests.last?.session.id)
+    #expect(WaitingRequest.oldestVisible(Array(requests.prefix(1)), showingSession: requests.first?.session.id) == nil)
 }

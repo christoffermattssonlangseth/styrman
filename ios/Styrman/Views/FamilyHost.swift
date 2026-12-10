@@ -105,8 +105,9 @@ struct SessionCrewHeader: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
-        let crew = CrewGraph.build(for: summary.id, in: connection.sessions,
-                                   timelineFor: { connection.timeline(for: $0) })
+        // Traffic from the sessions' status only: reading helpers' timelines redrew
+        // the header (and laid the web out again) on every token a helper streamed.
+        let crew = CrewGraph.build(for: summary.id, in: connection.sessions, timelineFor: { _ in nil })
         let underWay = summary.status == .working
             || (crew.map { ([$0.lead] + $0.helpers).contains(where: \.isWorking) } ?? false)
         VStack(spacing: 0) {

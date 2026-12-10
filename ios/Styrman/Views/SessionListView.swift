@@ -197,6 +197,8 @@ struct SessionListView: View {
                         .environment(owner(id))
                 }
         }
+        // Back on the list: no session is showing (the waiting bar hides none).
+        .onChange(of: path.isEmpty) { _, empty in if empty { machines.activeSessionId = nil } }
         #endif
     }
 

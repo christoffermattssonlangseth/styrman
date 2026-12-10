@@ -253,7 +253,7 @@ struct TerminalToolRow: View {
         .font(terminalFont)
         .frame(maxWidth: .infinity, alignment: .leading)
         #if !os(macOS)
-        .waitingSheet(isPresented: $open, onDismiss: restoreFocus) { ToolDetailView(item: item, title: title) }
+        .waitingSheet(isPresented: $open, onDismiss: { restoreFocus() }) { ToolDetailView(item: item, title: title) }
         #endif
     }
 }

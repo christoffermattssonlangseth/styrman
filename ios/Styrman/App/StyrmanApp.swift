@@ -189,10 +189,7 @@ struct StyrmanApp: App {
                     pendingLink = link
                 }
             }
-            .onChange(of: [WaitingRequest.all(in: machines).count, machines.all.filter { $0.state == .connected }.count], initial: true) { _, counts in
-                guard scenePhase == .active, counts[1] > 0 else { return }
-                Task { try? await UNUserNotificationCenter.current().setBadgeCount(counts[0]) }
-            }
+            .background { WaitingBadge(machines: machines) }
             .onChange(of: connection.sessions, initial: true) { _, sessions in
                 LiveActivities.shared.connection = connection
                 if connection.state == .connected {

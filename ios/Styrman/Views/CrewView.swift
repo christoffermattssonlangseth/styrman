@@ -178,8 +178,12 @@ struct CrewStripView: View {
                 Divider().overlay(Theme.hairline)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-            keyboardVisible = true
+        // Only the on-screen keyboard hides the row: with a hardware keyboard iOS
+        // still posts these for the slim shortcut bar, and the row vanished for good.
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
+            let screen = (note.object as? UIScreen)?.bounds ?? UIScreen.main.bounds
+            keyboardVisible = frame.height > 150 && frame.minY < screen.maxY - 1
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardVisible = false

@@ -67,6 +67,9 @@ struct SessionDetailView: View {
     /// destroying the view unsubscribes the right pair.
     @State private var watchedTarget: (id: String, connection: DaemonConnection)?
     @Environment(\.dismiss) private var dismiss
+    /// The same object every render: a fresh closure in the environment redrew
+    /// every view reading it (each tool row) on every streamed token.
+    @State private var focusRestorer = ConversationFocusRestorer()
 
     private var composerBlocked: Bool {
         focusBlocked || showTerminal || showBrief || showAskPeers || showChanges || showResume ||
@@ -288,7 +291,8 @@ struct SessionDetailView: View {
             if speaker.autoRead, walk?.isOn != true { speaker.speak(latest.text, id: id, agent: agent) }
         }
         .modifier(walkTriggers(summary: summary, reply: latest, permission: permission))
-        .environment(\.restoreConversationFocus) { composerFocusGeneration += 1 }
+        .environment(\.restoreConversationFocus, focusRestorer)
+        .onAppear { focusRestorer.action = { composerFocusGeneration += 1 } }
     }
 
     private func syncWatch() {
@@ -478,7 +482,7 @@ struct SessionDetailView: View {
                 let latest = busy ? nil : latestReplyId
                 let history = timeline.conversationHistory
                 // Text first: your message and the agent's answer, the work between them one line.
-                let textRows = textFirst && !terminalLook ? TextRow.rows(history.items, working: busy) : nil
+                let textRows = textFirst ? TextRow.rows(history.items, working: busy) : nil
                 let rows: [DisplayRow] = textRows == nil ? history.rows : []
                 let count = textRows?.count ?? rows.count
                 if count > shown {
@@ -556,12 +560,9 @@ struct SessionDetailView: View {
 
     @ViewBuilder
     private func conversationStack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        if terminalLook {
-            LazyVStack(alignment: .leading, spacing: 5, content: content)
-        } else {
-            // The original chat stack avoids a bottom-anchor jump after expanding rows.
-            VStack(alignment: .leading, spacing: 12, content: content)
-        }
+        // Plain, not lazy, in both looks: a lazy stack anchored to the bottom left the
+        // scroll position past the content after rows expanded (a blank screen).
+        VStack(alignment: .leading, spacing: terminalLook ? 5 : 12, content: content)
     }
 
     /// The session whose goal brief this one shares: its asker, if it's a helper.
@@ -1013,7 +1014,7 @@ struct SessionDetailView: View {
                         .macSheet(width: 500, height: 560)
                     }
                 }
-                if let p = permission, !terminalLook {
+                if let p = permission {
                     Group {
                         if p.isQuestion {
                             QuestionCard(item: p, sessionId: sessionId, pinned: true)
@@ -1025,7 +1026,9 @@ struct SessionDetailView: View {
                     }
                         // A new request is a new card: "sending" mustn't carry over.
                         .id(p.request)
-                        .frame(maxWidth: terminalLook ? .infinity : 560)
+                        // The full card (diff, always-allow) in either look.
+                        .environment(\.terminalLook, false)
+                        .frame(maxWidth: 560)
                         .padding(.horizontal, Theme.Spacing.md).padding(.top, Theme.Spacing.sm).padding(.bottom, Theme.Spacing.xs)
                         .frame(maxWidth: .infinity)
                         .background(Theme.canvas)
@@ -1143,7 +1146,7 @@ struct TimelineRow: View {
                 line
             }
             .padding(.vertical, 2)
-        case .user(_, let text, _, _) where !terminal && AgentMessage(text) != nil:
+        case .user(_, let text, _, _) where AgentMessage(text) != nil:
             AgentMessageRow(message: AgentMessage(text)!)
         case .user(_, let raw, let fromPhone, let at) where terminal:
             let parts = AttachedFiles.split(raw)
@@ -1186,13 +1189,10 @@ struct TimelineRow: View {
             // Runs of tool calls sit close together (the list's spacing is 12).
             ToolCallRow(item: tool, title: displayTitle(tool.tool, cwd: cwd))
                 .padding(.vertical, -4)
-        case .permission(_, let p) where p.isQuestion && (terminal || !p.isOpen):
+        case .permission(_, let p) where p.isQuestion && !p.isOpen:
             QuestionCard(item: p, sessionId: sessionId)
-        case .permission(_, let p) where p.isTerminalWait && (terminal || !p.isOpen):
+        case .permission(_, let p) where p.isTerminalWait && !p.isOpen:
             TerminalWaitingCard(item: p, sessionId: sessionId, agent: agent)
-        case .permission(_, let p) where terminal:
-            PermissionCard(item: p, title: displayTitle(p.tool, cwd: cwd), sessionId: sessionId, cwd: cwd)
-                .id(p.request)
         case .permission(_, let p) where p.isOpen:
             // The card itself is pinned above the message box.
             Label("Waiting for your answer below", systemImage: "hand.raised.fill")
@@ -1265,40 +1265,28 @@ struct ReplyView: View {
             && (summary?.acceptsPrompts ?? false)
 
         VStack(alignment: .leading, spacing: 6) {
-            if terminal {
-                ReplyText(raw: displayText, selectable: true)
-                    .contextMenu {
-                        Button("Copy") { UIPasteboard.general.string = displayText }
-                        Button(playing ? "Stop reading" : "Read aloud") {
-                            speaker.toggle(displayText, id: id, agent: agent)
-                        }
-                    }
-            } else {
-                ReplyText(raw: displayText, selectable: true)
-            }
+            ReplyText(raw: displayText, selectable: true)
             // Under every reply, as in the Claude app (a long-press selects text).
-            if !terminal {
-                HStack(spacing: 2) {
-                    ActionIcon(
-                        symbol: copied ? "checkmark" : "doc.on.doc",
-                        label: copied ? "Copied" : "Copy",
-                        tint: copied ? tint : .secondary
-                    ) {
-                        UIPasteboard.general.string = displayText
-                        copied = true
-                        Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
-                    }
-                    ActionIcon(
-                        symbol: playing ? "stop.fill" : "speaker.wave.2",
-                        label: playing ? "Stop reading" : "Read aloud",
-                        tint: playing ? tint : .secondary,
-                        animating: playing
-                    ) {
-                        speaker.toggle(displayText, id: id, agent: agent)
-                    }
+            HStack(spacing: 2) {
+                ActionIcon(
+                    symbol: copied ? "checkmark" : "doc.on.doc",
+                    label: copied ? "Copied" : "Copy",
+                    tint: copied ? tint : .secondary
+                ) {
+                    UIPasteboard.general.string = displayText
+                    copied = true
+                    Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
                 }
-                .padding(.leading, -8)
+                ActionIcon(
+                    symbol: playing ? "stop.fill" : "speaker.wave.2",
+                    label: playing ? "Stop reading" : "Read aloud",
+                    tint: playing ? tint : .secondary,
+                    animating: playing
+                ) {
+                    speaker.toggle(displayText, id: id, agent: agent)
+                }
             }
+            .padding(.leading, -8)
 
             if showSteps {
                 NextStepsBar(steps: parsed.steps, agent: agent) { step in
@@ -2489,12 +2477,12 @@ struct Composer: View {
             }
         }
         // Typing takes over from walk mode for this message.
-        .onChange(of: focused) { _, f in if f { walk?.takeOver() } }
+        .onChange(of: focused || inputFocused) { _, f in if f { walk?.takeOver() } }
         .onChange(of: walk?.request) { _, r in
             switch r?.action {
             case .listen:
                 // You're typing: that's yours, not the microphone's.
-                if focused {
+                if focused || inputFocused {
                     walk?.takeOver()
                     return
                 }
@@ -3595,7 +3583,7 @@ extension EnvironmentValues {
     /// navigation stack: back to it if it's already open below, else on top.
     @Entry var conversationFocusBlocked = false
     @Entry var conversationFocusGeneration = 0
-    @Entry var restoreConversationFocus: () -> Void = {}
+    @Entry var restoreConversationFocus = ConversationFocusRestorer()
     @Entry var openInFamily: ((String) -> Void)? = nil
 }
 
@@ -4380,7 +4368,7 @@ private struct ConversationSheet<Sheet: View>: ViewModifier {
     @ViewBuilder let sheetContent: () -> Sheet
 
     func body(content: Content) -> some View {
-        content.waitingSheet(isPresented: $isPresented, onDismiss: restoreFocus, content: sheetContent)
+        content.waitingSheet(isPresented: $isPresented, onDismiss: { restoreFocus() }, content: sheetContent)
     }
 }
 
@@ -4388,4 +4376,12 @@ private extension View {
     func conversationSheet<Sheet: View>(isPresented: Binding<Bool>, @ViewBuilder content: @escaping () -> Sheet) -> some View {
         modifier(ConversationSheet(isPresented: isPresented, sheetContent: content))
     }
+}
+
+
+/// Gives the composer its focus back after a sheet closes. A class, so the
+/// environment holds one stable value instead of a new closure each render.
+final class ConversationFocusRestorer {
+    var action: () -> Void = {}
+    func callAsFunction() { action() }
 }

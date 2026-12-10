@@ -1,3 +1,4 @@
+import UserNotifications
 import SwiftUI
 
 // A read-only handoff to the existing session review UI.
@@ -22,9 +23,9 @@ struct WaitingRequest: Identifiable {
         now.timeIntervalSince(since) >= Double(minutes * 60)
     }
 
+    /// The oldest request outside the session on screen (that one shows its own card).
     static func oldestVisible(_ requests: [WaitingRequest], showingSession: String?) -> WaitingRequest? {
-        guard let first = requests.first, first.session.id != showingSession else { return nil }
-        return first
+        requests.first { $0.session.id != showingSession }
     }
 
     static func elapsed(since: Date, now: Date) -> String {
@@ -37,7 +38,9 @@ struct WaitingRequest: Identifiable {
     @MainActor static func all(in machines: Machines) -> [WaitingRequest] {
         machines.all.filter { $0.state == .connected }.flatMap { connection in
             connection.sessions.filter { $0.shared && $0.status == .needsApproval }.flatMap { session in
-                let permissions = connection.timeline(for: session.id).openPermissions
+                // Only a loaded timeline: views call this in their body, where creating one
+                // (and loading its history) is a side effect. Waiting sessions are preloaded.
+                let permissions = connection.existingTimeline(for: session.id)?.openPermissions ?? []
                 return permissions.isEmpty
                     ? [WaitingRequest(connection: connection, session: session, permission: nil)]
                     : permissions.map { WaitingRequest(connection: connection, session: session, permission: $0) }
@@ -96,10 +99,11 @@ struct WaitingBar: View {
                                 .font(.caption)
                                 .accessibilityLabel("Open waiting session")
                         }
-                        if requests.count > 1 {
-                            Button("+\(requests.count - 1) more", action: inbox)
+                        let others = requests.filter { $0.session.id != showingSession }.count - 1
+                        if others > 0 {
+                            Button("+\(others) more", action: inbox)
                                 .font(.caption)
-                                .accessibilityLabel("\(requests.count - 1) more waiting requests, open Inbox")
+                                .accessibilityLabel("\(others) more waiting requests, open Inbox")
                         }
                     }
                     .padding(8)
@@ -172,3 +176,22 @@ private struct NativeWaitingSheet: ViewModifier {
     }
 }
 #endif
+
+/// Keeps the app icon's badge at the number of sessions waiting for you. Its own
+/// view, reading session summaries only: in the app's body it re-ran the whole
+/// app on every message a waiting session got.
+struct WaitingBadge: View {
+    /// Passed in: it sits outside the views the app hands `Machines` to.
+    let machines: Machines
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        let connected = machines.all.filter { $0.state == .connected }
+        let waiting = connected.flatMap(\.sessions).filter { $0.shared && $0.status == .needsApproval }.count
+        Color.clear
+            .onChange(of: [waiting, connected.count], initial: true) { _, counts in
+                guard scenePhase == .active, counts[1] > 0 else { return }
+                Task { try? await UNUserNotificationCenter.current().setBadgeCount(counts[0]) }
+            }
+    }
+}

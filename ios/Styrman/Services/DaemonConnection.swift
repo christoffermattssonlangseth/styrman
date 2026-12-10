@@ -1266,6 +1266,10 @@ final class DaemonConnection {
 
     // MARK: Timelines
 
+    /// A session's timeline if one is loaded; unlike `timeline(for:)`, never
+    /// creates one or starts loading history (safe to call from a view's body).
+    func existingTimeline(for id: String) -> SessionTimeline? { timelines[id] }
+
     func timeline(for id: String) -> SessionTimeline {
         if let t = timelines[id] { return t }
         let t = SessionTimeline(sessionId: id)
