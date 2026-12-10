@@ -8,7 +8,7 @@ struct SettingsView: View {
     @State private var reauthMachine: DaemonConnection?
     @AppStorage("approvalReminderMinutes") private var reminderMinutes = 3
     @AppStorage(ConversationStyle.workbenchKey) private var workbenchTerminalDefault = false
-    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.defaultValue
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue

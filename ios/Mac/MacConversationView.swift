@@ -12,7 +12,7 @@ struct MacConversationView: View {
     let sessionId: String
 
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
-    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.defaultValue
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     private var terminalLook: Bool { conversationStyle == .terminal }
     @State private var shown = 40

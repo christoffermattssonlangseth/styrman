@@ -7,7 +7,7 @@ struct MacSettingsView: View {
     @AppStorage("globalTerminalHotKey") private var hotkeyChoice = GlobalTerminalHotKey.Choice.optionSpace.rawValue
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
-    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.defaultValue
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
 
     var body: some View {

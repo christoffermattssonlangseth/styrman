@@ -15,6 +15,14 @@ enum ConversationStyle: String, CaseIterable, Identifiable {
     static let key = "conversationStyle"
     static let workbenchKey = "workbenchTerminalDefault"
     var id: String { rawValue }
+
+    /// Until a style is chosen: what the older "Terminal look" switch said, which
+    /// was on unless turned off. Without this, everyone who had it on was
+    /// switched to Chat (a different font) when the style replaced the switch.
+    static var defaultValue: ConversationStyle {
+        let legacy = UserDefaults.standard.object(forKey: "terminalLook") as? Bool ?? true
+        return legacy ? .terminal : .chat
+    }
 }
 
 extension EnvironmentValues {

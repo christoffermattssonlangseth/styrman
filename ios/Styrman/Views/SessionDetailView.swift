@@ -19,7 +19,7 @@ struct SessionDetailView: View {
     /// after it are read aloud automatically.
     @State private var baseline: String??
     @State private var showReadOnlyHelp = false
-    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.defaultValue
     @AppStorage(ConversationStyle.workbenchKey) private var workbenchTerminalDefault = false
     @Environment(\.inWorkbench) private var inWorkbench
     private var terminalLook: Bool { conversationStyle == .terminal || (inWorkbench && workbenchTerminalDefault) }

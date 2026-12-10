@@ -11,7 +11,7 @@ struct StyrmanApp: App {
     @Environment(\.scenePhase) private var scenePhase
     #if targetEnvironment(macCatalyst)
     @Environment(\.openWindow) private var openWindow
-    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.defaultValue
     #endif
 
     private var connection: DaemonConnection { machines.current }

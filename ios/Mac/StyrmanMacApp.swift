@@ -10,7 +10,7 @@ struct StyrmanMacApp: App {
     @State private var hotkey = GlobalTerminalHotKey()
     @AppStorage("globalTerminalHotKey") private var hotkeyChoice = GlobalTerminalHotKey.Choice.optionSpace.rawValue
     @State private var pendingLink: PairingLink?
-    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.defaultValue
     @Environment(\.openWindow) private var openWindow
 
     private var waitingSessions: [WaitingRequest] { WaitingRequest.all(in: machines) }
