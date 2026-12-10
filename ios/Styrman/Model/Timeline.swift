@@ -437,6 +437,23 @@ final class SessionTimeline {
     }
 
     @ObservationIgnored private var cachedHistory: (items: Int, reveals: Int, value: ConversationHistory)?
+    @ObservationIgnored private var cachedTextRows: (items: Int, reveals: Int, working: Bool, value: [TextRow])?
+
+    /// The text-first rows of `conversationHistory`, built once per change. The
+    /// session view redraws for many reasons (any session's status changing); in a
+    /// long session rebuilding these each time made typing and scrolling lag.
+    func textRows(working: Bool) -> [TextRow] {
+        let history = conversationHistory
+        let revision = itemsRevision
+        let revealed = reveals
+        if let cachedTextRows, cachedTextRows.items == revision, cachedTextRows.reveals == revealed,
+           cachedTextRows.working == working {
+            return cachedTextRows.value
+        }
+        let value = TextRow.rows(history.items, working: working)
+        cachedTextRows = (revision, revealed, working, value)
+        return value
+    }
 
     /// Streaming text and status don't change the recorded history.
     var conversationHistory: ConversationHistory {

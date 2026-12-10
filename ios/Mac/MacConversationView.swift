@@ -50,7 +50,7 @@ struct MacConversationView: View {
         let sum = summary
         let busy = sum?.status == .working || sum?.status == .needsApproval
         let history = tl.conversationHistory
-        let textRows = textFirst && !terminalLook ? TextRow.rows(history.items, working: busy) : nil
+        let textRows = textFirst && !terminalLook ? timeline.textRows(working: busy) : nil
         let displayRows: [DisplayRow] = textRows == nil ? history.rows : []
         let totalCount = textRows?.count ?? displayRows.count
 

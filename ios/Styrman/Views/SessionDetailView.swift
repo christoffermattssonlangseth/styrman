@@ -482,7 +482,7 @@ struct SessionDetailView: View {
                 let latest = busy ? nil : latestReplyId
                 let history = timeline.conversationHistory
                 // Text first: your message and the agent's answer, the work between them one line.
-                let textRows = textFirst ? TextRow.rows(history.items, working: busy) : nil
+                let textRows = textFirst ? timeline.textRows(working: busy) : nil
                 let rows: [DisplayRow] = textRows == nil ? history.rows : []
                 let count = textRows?.count ?? rows.count
                 if count > shown {
