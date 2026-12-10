@@ -1055,6 +1055,12 @@ async fn an_explore_night_runs_its_attempts_and_writes_the_notebook() {
         "{:?}",
         n.summary.attempts
     );
+    for attempt in &n.summary.attempts {
+        let session = SessionId::from(attempt.session.as_deref().unwrap());
+        let choice = d.size_of(&session).unwrap();
+        assert!(choice.routing_reason.is_some());
+        assert!(choice.size.is_some());
+    }
     let nb = n.summary.notebook.clone().unwrap();
     assert_eq!(nb.headline, "Night wide: 1 lead, 1 dead end");
     let lead = &nb.leads[0];

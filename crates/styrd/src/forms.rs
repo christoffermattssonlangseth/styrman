@@ -656,6 +656,7 @@ mod tests {
             d.run_form_with(&before, values(), None, Caller::Local, |_| Ok(()), never)
                 .is_err()
         );
+        d.configure_routing(Some((styr_core::routing::WorkKind::DocsTestsSmallFix, styr_core::ids::AgentKind::Codex, "fixture-model".into(), "low".into())), false, None).unwrap();
         let approved = EXAMPLE
             .replace("size = \"medium\"", "size = \"small\"")
             .replace("allow_edit = false", "allow_edit = true");
@@ -678,7 +679,11 @@ mod tests {
                     assert_ne!(tree, repo);
                     assert!(command.contains("codex"));
                     let session = d.session_of_launch(launch).unwrap();
-                    assert_eq!(session.size.unwrap().size, Some(TaskSize::Small));
+                    let choice = session.size.unwrap();
+                    assert_eq!(choice.size, Some(TaskSize::Small));
+                    assert_eq!(choice.model.as_deref(), Some("fixture-model"));
+                    assert!(choice.routing_reason.unwrap().contains("docs-tests-small-fix"));
+                    assert!(command.contains("fixture-model"));
                     assert!(
                         d.lock()
                             .store

@@ -977,7 +977,7 @@ impl Daemon {
                     .into(),
             ));
         }
-        if check_usage && let Some(why) = self.job_usage_block(def.agent) {
+        if check_usage && let Some(why) = self.job_usage_block(self.job_route(def)?.0) {
             return Ok(Some(why));
         }
         Ok(None)
@@ -1018,6 +1018,14 @@ impl Daemon {
         Ok(r)
     }
 
+    fn job_route(&self, def: &JobDef) -> Result<(AgentKind, styr_core::size::SizeChoice)> {
+        self.route_start(
+            def.agent,
+            &super::sizes::SizeRequest::sized(def.size),
+            Some(&def.prompt),
+        )
+    }
+
     fn maybe_queue_job(
         self: &Arc<Self>,
         repo: &Path,
@@ -1033,7 +1041,8 @@ impl Daemon {
         if self.job_blocked(&repo_key, def, false)?.is_some() {
             return Ok(None);
         }
-        let budget = self.budget_for_start(def.agent, true);
+        let (picked, choice) = self.job_route(def)?;
+        let budget = self.budget_for_start(picked, true);
         let target = super::usage_queue::Target::Job {
             repo: repo_key.to_string(),
             name: def.name.clone(),
@@ -1041,11 +1050,12 @@ impl Daemon {
             files: files.to_vec(),
             actor: actor.map(str::to_owned),
             config: self.file_status(repo)?.sha256,
+            routed: Some((picked, choice)),
         };
         let Some(start) = self.defer_start(
             ulid::Ulid::generate().to_string(),
             format!("job {}", def.name),
-            def.agent,
+            picked,
             target,
             trigger != RunTrigger::Manual,
             true,
@@ -1114,6 +1124,7 @@ impl Daemon {
         config: &str,
         actual: AgentKind,
         reason: &str,
+        routed: Option<&(AgentKind, styr_core::size::SizeChoice)>,
     ) -> Result<SessionId> {
         let path = Path::new(repo);
         let status = self.file_status(path)?;
@@ -1137,7 +1148,7 @@ impl Daemon {
                 "The job is paused or disabled."
             );
         }
-        let route = (def.agent != actual).then_some((actual, reason));
+        let route = Some((actual, reason, routed));
         let row = self.start_job_run_with(path, &def, trigger, files, actor, route, Some(id))?;
         row.run.session.context(
             row.run
@@ -1166,10 +1177,15 @@ impl Daemon {
         trigger: RunTrigger,
         files: Vec<String>,
         actor: Option<&str>,
-        route: Option<(AgentKind, &str)>,
+        route: Option<(AgentKind, &str, Option<&(AgentKind, styr_core::size::SizeChoice)>)>,
         queued_id: Option<&str>,
     ) -> Result<RunRow> {
-        let actual = route.map_or(def.agent, |(actual, _)| actual);
+        let (picked, choice) = match route.and_then(|(_, _, r)| r).cloned() {
+            Some(r) => r,
+            None => self.job_route(def)?,
+        };
+        let actual = route.map_or(picked, |(actual, _, _)| actual);
+        let size = Some(super::sizes::substitute_choice(&self.size_table(), picked, actual, choice, route.map_or("", |(_, why, _)| why)));
         let key = repo.to_string_lossy().into_owned();
         if trigger != RunTrigger::Manual {
             let b = self.budget_for_start(actual, self.jobs.launcher.get().is_none());
@@ -1192,7 +1208,7 @@ impl Daemon {
             self.save_run(&row)?;
             row
         };
-        match self.prepare_and_launch(repo, def, &mut row, &files, actor, route) {
+        match self.prepare_and_launch(repo, def, &mut row, &files, actor, size) {
             Ok(()) => {
                 self.save_run(&row)?;
                 self.spawn_job_waiter(&row.run.id, false);
@@ -1218,7 +1234,7 @@ impl Daemon {
         row: &mut RunRow,
         files: &[String],
         actor: Option<&str>,
-        route: Option<(AgentKind, &str)>,
+        size: Option<styr_core::size::SizeChoice>,
     ) -> Result<()> {
         let base = match &def.base {
             Some(b) => b.clone(),
@@ -1245,20 +1261,6 @@ impl Daemon {
         let text = prompt(def, repo, &branch, &base, files);
         let owner = self.job_owner(actor)?;
         let actual = row.run.agent;
-        let (_, size) = super::sizes::choose(
-            &self.size_table(),
-            actual,
-            &super::sizes::SizeRequest::sized(def.size),
-            Some(&def.prompt),
-            |_| None,
-            |_| None,
-        )?;
-        let size = super::usage_queue::choice_for_substitute(
-            def.agent,
-            actual,
-            size,
-            route.map_or("", |(_, why)| why),
-        );
         let session = (self.launcher())(self, actual, &tree, text, owner.as_deref(), size)?;
         row.run.session = Some(session.clone());
         // Kept before anything else: a crash now still finds the live agent.
@@ -2378,7 +2380,7 @@ mod tests {
         });
         let prompts: Arc<Mutex<Vec<String>>> = Default::default();
         d.jobs
-            .use_launcher(Arc::new(move |d, agent, cwd, prompt, _owner, _size| {
+            .use_launcher(Arc::new(move |d, agent, cwd, prompt, _owner, size| {
                 let native =
                     NativeSessionRef::new(agent, format!("fake-{}", ulid::Ulid::generate()));
                 let sid = d.set_sharing(&native, true)?;
@@ -2387,6 +2389,7 @@ mod tests {
                     ..SessionUpdate::for_native(native.clone())
                 };
                 d.ingest(&update, EventSource::Hook, vec![])?;
+                if let Some(choice) = size { d.record_size(&sid, agent, &choice, cwd, None); }
                 prompts.lock().unwrap().push(prompt);
                 work(cwd);
                 if let Some(reply) = reply {
@@ -2404,6 +2407,24 @@ mod tests {
             }));
         d.jobs.use_near_limit(Arc::new(|_| None));
         d
+    }
+
+    #[tokio::test]
+    async fn job_uses_the_routing_rule_and_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = repo(dir.path());
+        write_jobs(&r, "");
+        let d = daemon(Arc::new(|_| {}), Some("done"));
+        let mut def = Daemon::job_def(&r, "deps").unwrap();
+        def.size = None;
+        def.prompt = "Fix the typo in README.md".into();
+        d.configure_routing(Some((styr_core::routing::WorkKind::DocsTestsSmallFix, AgentKind::Codex, "fixture-model".into(), "low".into())), false, None).unwrap();
+        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        assert_eq!(row.run.agent, AgentKind::Codex);
+        let choice = d.size_of(row.run.session.as_ref().unwrap()).unwrap();
+        assert_eq!(choice.model.as_deref(), Some("fixture-model"));
+        assert!(choice.routing_reason.unwrap().contains("docs-tests-small-fix"));
+        settle(&d, &row.run.id).await;
     }
 
     #[tokio::test]

@@ -379,6 +379,14 @@ pub enum Request {
     },
     /// How sized runs went, per repo and size (`styr config sizes --stats`).
     SizeStats,
+    Routing {
+        #[serde(default)]
+        set: Option<(crate::routing::WorkKind, AgentKind, String, String)>,
+        #[serde(default)]
+        reset: bool,
+        #[serde(default)]
+        bias: Option<crate::routing::SizeBias>,
+    },
     /// Register with a push relay (`styr push relay <url>`).
     PushRelay {
         url: String,
@@ -389,6 +397,8 @@ pub enum Request {
     },
     StartWorktreeSession {
         agent: AgentKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_agent: bool,
         cwd: std::path::PathBuf,
         prompt: Option<String>,
         base: Option<String>,
@@ -410,6 +420,8 @@ pub enum Request {
     /// Start `agent` in `cwd` in a new cmux tab, shared with the phone (`styr new`).
     StartSession {
         agent: AgentKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_agent: bool,
         cwd: std::path::PathBuf,
         #[serde(default)]
         prompt: Option<String>,
@@ -686,6 +698,10 @@ pub enum Response {
     },
     Sizes {
         table: crate::size::SizeTable,
+    },
+    Routing {
+        routing: crate::routing::RoutingTable,
+        sizes: crate::size::SizeTable,
     },
     SizeStats {
         stats: Vec<crate::size::SizeStat>,

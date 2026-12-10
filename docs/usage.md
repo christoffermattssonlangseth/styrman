@@ -63,3 +63,43 @@ counts for each usage window. A sample requires comparable readings from the
 same source and reset period, close to the session's start and end. Concurrent
 usage can contribute to the change, and sessions without comparable readings
 still count toward the group total.
+
+## Routing and cheaper defaults
+
+New sessions, helpers, jobs, exploratory night attempts, and forms use a
+shared work-kind routing policy. The classifier is local and heuristic: it
+does not call an agent. With the default light bias, routine edits use the
+small or medium rung; explicit design, architecture and security briefs and
+very long briefs use the large rung. An empty brief is treated as a lead
+session. The judgment rung is Opus at medium effort, between Sonnet and
+Opus high.
+
+Run:
+
+```sh
+styr config routing
+styr config routing set hands-on-code codex default medium
+styr config routing set docs-tests-small-fix claude haiku low
+styr config routing reset
+styr config sizes bias
+styr config sizes bias light     # or balanced / strong
+styr new auto --size auto "Implement the new parser option"
+```
+
+The default rules are drive (Opus medium), plan-design and security-review
+(Opus high), first-pass-review and hands-on-code (Sonnet medium), re-review
+and context-pack (Opus medium), docs-tests-small-fix and classify-route
+(Haiku low). Classification itself always uses heuristics. The corresponding
+size and judgment entries are used for explicitly selected non-Claude
+agents, and edited routing rules may select a different provider. An explicit
+model keeps its named provider; an explicit size selects the corresponding
+work kind without guessing. Deliberate comparison starts keep their two
+requested providers before usage balancing. `styr new auto` lets the rule
+choose the provider first. The older size table remains the mapping for
+provider substitutions and the default rule rungs.
+
+The session's size record carries the original routing reason separately from
+any usage substitution, so a quota fallback does not erase the rule's choice.
+The same record is surfaced in `styr status` and the session summary. The
+rules have no effect on already running agent sessions or the user's own
+agent settings; the model and effort are passed only as native launch flags.

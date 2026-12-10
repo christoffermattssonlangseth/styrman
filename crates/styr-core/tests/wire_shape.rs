@@ -283,7 +283,8 @@ fn new_session_shapes() {
         table["table"]["agents"][0],
         json!({"agent": "claude", "small": {"model": "haiku", "effort": "low"},
             "medium": {"model": "sonnet", "effort": "medium"},
-            "large": {"model": "opus", "effort": "high"}})
+            "large": {"model": "opus", "effort": "high"},
+            "judgment": {"model": "opus", "effort": "medium"}})
     );
     assert_eq!(
         table["table"]["agents"][1]["small"],
@@ -297,6 +298,7 @@ fn new_session_shapes() {
         effort: Some("low".into()),
         why: "guessed small task (4 words) → haiku (low effort)".into(),
         substitution: None,
+        routing_reason: None,
     };
     assert_eq!(
         serde_json::to_value(&c).unwrap(),

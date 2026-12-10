@@ -3246,6 +3246,7 @@ impl Daemon {
             } => self.set_person_identity(&person, &provider, &subject),
             Request::StartWorktreeSession {
                 agent,
+                auto_agent,
                 cwd,
                 prompt,
                 base,
@@ -3269,6 +3270,8 @@ impl Daemon {
                         size,
                         model,
                         effort,
+                        auto_agent,
+                        ..Default::default()
                     },
                     wait_ok,
                     terminal,
@@ -3277,6 +3280,7 @@ impl Daemon {
             }
             Request::StartSession {
                 agent,
+                auto_agent,
                 cwd,
                 prompt,
                 cmux_workspace,
@@ -3299,6 +3303,8 @@ impl Daemon {
                         size,
                         model,
                         effort,
+                        auto_agent,
+                        ..Default::default()
                     },
                     wait_ok,
                     terminal,
@@ -3350,6 +3356,7 @@ impl Daemon {
                         size,
                         model,
                         effort,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -3698,6 +3705,13 @@ impl Daemon {
                     table: self.size_table(),
                 })
             })(),
+            Request::Routing { set, reset, bias } => {
+                self.configure_routing(set, reset, bias)
+                    .map(|routing| Response::Routing {
+                        routing,
+                        sizes: self.size_table(),
+                    })
+            }
             Request::SizeStats => self.size_stats().map(|stats| Response::SizeStats { stats }),
             Request::BriefTime { time } => time
                 .map_or(Ok(()), |t| self.set_brief_time(&t))

@@ -24,6 +24,8 @@ pub(crate) struct SessionLaunch {
     pub base: Option<String>,
     pub size: sizes::SizeRequest,
     pub size_prompt: Option<String>,
+    #[serde(default)]
+    pub routed: Option<(AgentKind, SizeChoice)>,
     pub device: DeviceId,
     pub owner: Option<String>,
     pub goal: bool,
@@ -52,10 +54,14 @@ pub(crate) enum Target {
         files: Vec<String>,
         actor: Option<String>,
         config: String,
+        #[serde(default)]
+        routed: Option<(AgentKind, SizeChoice)>,
     },
     Night {
         id: String,
         index: u32,
+        #[serde(default)]
+        routed: Option<(AgentKind, SizeChoice)>,
     },
 }
 
@@ -376,24 +382,22 @@ impl Daemon {
 
     pub(crate) fn submit_usage_session(
         self: &Arc<Self>,
-        launch: SessionLaunch,
+        mut launch: SessionLaunch,
         wait_ok: bool,
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
         crate::launcher::inside_home(Path::new(&launch.cwd))?;
-        let large = sizes::task_size(&launch.size, launch.task_prompt())
-            .is_some_and(|(s, _)| s == TaskSize::Large);
+        if launch.compare.is_some() {
+            launch.size.pin_agent = true;
+        }
+        let (picked, choice) = match launch.routed.clone() {
+            Some(routed) => routed,
+            None => self.route_start(launch.agent, &launch.size, launch.task_prompt())?,
+        };
+        let large = choice.size == Some(TaskSize::Large);
+        launch.routed = Some((picked, choice));
         if large {
-            // Validate named models and effort before storing the request.
-            sizes::choose(
-                &self.size_table(),
-                launch.agent,
-                &launch.size,
-                launch.task_prompt(),
-                |_| None,
-                |_| None,
-            )?;
-            let budget = self.budget_for_start(launch.agent, true);
+            let budget = self.budget_for_start(picked, true);
             let name = Path::new(&launch.cwd)
                 .file_name()
                 .map(|n| n.to_string_lossy())
@@ -401,7 +405,7 @@ impl Daemon {
             if let Some(start) = self.defer_start(
                 ulid::Ulid::generate().to_string(),
                 name.into(),
-                launch.agent,
+                picked,
                 Target::Session(launch.clone()),
                 launch.is_helper(),
                 wait_ok,
@@ -419,35 +423,28 @@ impl Daemon {
         launch: SessionLaunch,
         approved: Option<(AgentKind, &str)>,
     ) -> Result<SessionId> {
+        let (picked, choice) = match launch.routed.clone() {
+            Some(routed) => routed,
+            None => self.route_start(launch.agent, &launch.size, launch.task_prompt())?,
+        };
         let (agent, size) = if let Some((actual, reason)) = approved {
-            let (mut req, requested) = (launch.size.clone(), launch.agent);
-            if actual != requested {
-                req.model = None;
-                req.effort = None;
-            }
-            let (_, size) = sizes::choose(
-                &self.size_table(),
-                actual,
-                &req,
-                launch.task_prompt(),
-                |_| None,
-                |_| None,
-            )?;
-            let reason = match launch.size.model.as_deref().filter(|_| actual != requested) {
-                Some(model) => format!(
-                    "{reason}. The requested model {model} belongs to {}",
-                    label(requested)
-                ),
-                None => reason.to_owned(),
-            };
             (
                 actual,
-                choice_for_substitute(requested, actual, size, &reason),
+                Some(sizes::substitute_choice(
+                    &self.size_table(),
+                    picked,
+                    actual,
+                    choice,
+                    reason,
+                )),
             )
-        } else if launch.is_helper() {
-            self.choose_size_for(launch.agent, &launch.size, launch.task_prompt(), true)?
         } else {
-            self.choose_size(launch.agent, &launch.size, launch.task_prompt())?
+            self.balance_route(
+                picked,
+                choice,
+                launch.size.model.is_some(),
+                launch.is_helper(),
+            )?
         };
         let first = launch
             .prompt
@@ -462,9 +459,12 @@ impl Daemon {
                 agent: other,
                 size: sizes::SizeRequest {
                     model: None,
+                    pin_agent: true,
+                    auto_agent: false,
                     ..launch.size.clone()
                 },
                 compare: None,
+                routed: None,
                 goal: false,
                 ..launch.clone()
             });
@@ -647,6 +647,7 @@ impl Daemon {
                 files,
                 actor,
                 config,
+                routed,
             } => self.launch_deferred_job(
                 &e.start.id,
                 repo,
@@ -657,6 +658,7 @@ impl Daemon {
                 config,
                 e.actual,
                 &e.start.reason,
+                routed.as_ref(),
             ),
             Target::Night { .. } => unreachable!("night runner owns its attempts"),
         }
@@ -705,14 +707,21 @@ impl Daemon {
         Ok(())
     }
 
-    pub(crate) fn claim_night_start(&self, id: &str) -> Result<Option<(AgentKind, String)>> {
+    pub(crate) fn claim_night_start(
+        &self,
+        id: &str,
+    ) -> Result<Option<(AgentKind, String, Option<(AgentKind, SizeChoice)>)>> {
         let claimed = self.edit_starts(|queue| {
             let e = queue.get_mut(id).context("No such queued start.")?;
             if e.start.state != StartState::Ready {
                 return Ok(None);
             }
             e.start.state = StartState::Launching;
-            Ok(Some((e.actual, e.start.reason.clone())))
+            let routed = match &e.target {
+                Target::Night { routed, .. } => routed.clone(),
+                _ => None,
+            };
+            Ok(Some((e.actual, e.start.reason.clone(), routed)))
         })?;
         if claimed.is_some() {
             self.usage_queue_changed();
@@ -739,20 +748,6 @@ impl Daemon {
         }
         Ok(())
     }
-}
-
-pub(crate) fn choice_for_substitute(
-    requested: AgentKind,
-    actual: AgentKind,
-    mut choice: Option<SizeChoice>,
-    reason: &str,
-) -> Option<SizeChoice> {
-    if actual != requested {
-        choice
-            .get_or_insert_with(|| SizeChoice::explicit(actual, None, None))
-            .record_substitution(requested, actual, reason);
-    }
-    choice
 }
 
 pub(crate) async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
@@ -807,6 +802,7 @@ mod tests {
                 base: None,
                 size: sizes::SizeRequest::default(),
                 size_prompt: None,
+                routed: None,
                 device: DeviceId::from("cli"),
                 owner: None,
                 goal: false,
@@ -822,6 +818,74 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cli_and_phone_queue_the_rule_selected_provider_and_preserve_the_choice() {
+        use styr_core::routing::WorkKind;
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        let mut codex = AgentBudget::new("codex");
+        codex.out = Some(BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "fixture".into(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![codex],
+        });
+        d.configure_routing(
+            Some((
+                WorkKind::PlanDesign,
+                AgentKind::Codex,
+                "fixture-model".into(),
+                "high".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        for device in ["cli", "phone-fixture"] {
+            let start = d
+                .submit_usage_session(
+                    SessionLaunch {
+                        agent: AgentKind::Claude,
+                        cwd: env!("CARGO_MANIFEST_DIR").into(),
+                        prompt: Some("Design a new architecture".into()),
+                        parent: None,
+                        workspace: None,
+                        worktree: false,
+                        base: None,
+                        size: sizes::SizeRequest::default(),
+                        size_prompt: None,
+                        routed: None,
+                        device: DeviceId::from(device),
+                        owner: None,
+                        goal: false,
+                        compare: None,
+                    },
+                    true,
+                    false,
+                )
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(start.agent, AgentKind::Codex);
+            let entries = d.starts().unwrap();
+            let Target::Session(launch) = &entries[&start.id].target else {
+                panic!()
+            };
+            let (_, choice) = launch.routed.as_ref().unwrap();
+            assert_eq!(choice.model.as_deref(), Some("fixture-model"));
+            assert!(
+                choice
+                    .routing_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("plan-design")
+            );
+        }
     }
 
     #[tokio::test]

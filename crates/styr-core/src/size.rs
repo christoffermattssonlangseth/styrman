@@ -139,6 +139,8 @@ pub struct AgentSizes {
     pub small: SizeEntry,
     pub medium: SizeEntry,
     pub large: SizeEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgment: Option<SizeEntry>,
 }
 
 impl AgentSizes {
@@ -190,6 +192,11 @@ fn defaults_for(agent: AgentKind) -> AgentSizes {
         small: s,
         medium: m,
         large: l,
+        judgment: Some(if agent == AgentKind::Claude {
+            SizeEntry::new(Some("opus"), "medium")
+        } else {
+            SizeEntry::new(None, "medium")
+        }),
     }
 }
 
@@ -233,6 +240,14 @@ impl SizeTable {
     pub fn entry(&self, agent: AgentKind, size: TaskSize) -> SizeEntry {
         self.agent(agent)
             .map(|a| a.get(size).clone())
+            .unwrap_or_default()
+    }
+
+    /// Intermediate light-judgment rung; old saved tables omit it.
+    pub fn judgment(&self, agent: AgentKind) -> SizeEntry {
+        self.agent(agent)
+            .and_then(|a| a.judgment.clone())
+            .or_else(|| defaults_for(agent).judgment)
             .unwrap_or_default()
     }
 
@@ -293,6 +308,12 @@ impl SizeTable {
         for a in &self.agents {
             out.push_str(&format!("{}:\n", short_agent(a.agent)));
             for s in TaskSize::ALL {
+                if s == TaskSize::Large {
+                    out.push_str(&format!(
+                        "  judgment {}\n",
+                        self.judgment(a.agent).describe()
+                    ));
+                }
                 out.push_str(&format!("  {:<7}{}\n", s.as_str(), a.get(s).describe()));
             }
         }
@@ -325,6 +346,8 @@ pub struct SizeChoice {
     pub why: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substitution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
 }
 
 impl SizeChoice {
@@ -355,6 +378,7 @@ impl SizeChoice {
             effort: effort.map(Into::into),
             why,
             substitution: None,
+            routing_reason: None,
         }
     }
 }
@@ -402,6 +426,7 @@ pub fn resolve(
         effort,
         why,
         substitution: None,
+        routing_reason: None,
     }
 }
 

@@ -2009,7 +2009,10 @@ impl Connection {
                 self.spawn_job(move || {
                     vec![match daemon.phone_forms(&device, request) {
                         Ok(reply) => ServerMsg::Forms { id, reply },
-                        Err(error) => ServerMsg::Error { id: Some(id), message: format!("{error:#}") },
+                        Err(error) => ServerMsg::Error {
+                            id: Some(id),
+                            message: format!("{error:#}"),
+                        },
                     }]
                 });
                 Ok(())
@@ -2476,10 +2479,12 @@ impl Connection {
                                 size,
                                 model,
                                 effort,
+                                ..Default::default()
                             },
                             goal,
                             compare,
                             size_prompt: None,
+                            routed: None,
                         },
                         false,
                         false,
