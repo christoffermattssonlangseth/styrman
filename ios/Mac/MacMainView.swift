@@ -86,6 +86,7 @@ struct MacMainView: View {
         .navigationSubtitle(windowSubtitle)
         .toolbar { mainToolbar }
         .onChange(of: appState.selection, initial: true) { _, sel in
+            if sel != .nights { appState.nightPath = NavigationPath() }
             machines.activeSessionId = sel?.sessionId
             if let id = sel?.sessionId, appState.familyPath.last != id {
                 appState.familyPath = [id]
@@ -224,6 +225,10 @@ struct MacMainView: View {
                 Label("Pipeline", systemImage: "checklist")
                     .tag(MacSelection.pipeline)
                 Label("Night runs", systemImage: "moon.stars")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    // List selection doesn't change when its selected row is clicked again.
+                    .simultaneousGesture(TapGesture().onEnded { appState.selectNightRuns() })
                     .tag(MacSelection.nights)
             }
 
@@ -370,7 +375,8 @@ struct MacMainView: View {
         case .pipeline:
             MacPipelineView()
         case .nights:
-            NightsView(fixture: nightFixture)
+            @Bindable var state = appState
+            NightsView(path: $state.nightPath, fixture: nightFixture)
         case .session(let id):
             MacConversationView(sessionId: id)
                 .environment(machines.connection(for: id))

@@ -59,4 +59,3 @@ struct MarkdownDocument: View {
         return blocks
     }
 }
-

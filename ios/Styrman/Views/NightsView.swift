@@ -45,7 +45,7 @@ private extension View {
 }
 
 /// A night run paired with the Mac it lives on.
-private struct MachineNight: Identifiable, Hashable {
+struct MachineNight: Identifiable, Hashable {
     let night: NightSummary
     let machine: String
     var id: String { "\(machine)/\(night.id)" }
@@ -104,7 +104,11 @@ enum NightDetailTab: String, CaseIterable, Identifiable {
 
 struct NightsView: View {
     @Environment(Machines.self) private var machines
+    #if os(macOS)
+    @Binding var path: NavigationPath
+    #else
     @Environment(\.dismiss) private var dismiss
+    #endif
     /// Fixture runs for snapshots (skips network).
     var fixture: [NightDetail]? = nil
 
@@ -116,55 +120,67 @@ struct NightsView: View {
     private var connected: [DaemonConnection] { machines.all.filter { $0.state == .connected } }
 
     var body: some View {
-        NavigationStack {
-            content
-                .navigationTitle("Night runs")
-                #if os(macOS)
-                .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button { Task { await load() } } label: {
-                            Label("Refresh night runs", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(loading || fixture != nil)
-                    }
-                }
-                #else
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Close") { dismiss() }
-                            .keyboardShortcut(.cancelAction)
-                    }
-                }
-                #endif
-                .navigationDestination(for: MachineNight.self) { item in
-                    if let c = connection(item.machine) {
-                        NightDetailView(
-                            id: item.night.id,
-                            title: item.night.title,
-                            fixture: fixtureDetails[item.night.id]
-                        )
-                        .environment(c)
-                    } else {
-                        #if os(macOS)
-                        ContentUnavailableView("Mac not connected", systemImage: "moon.zzz",
-                                               description: Text("Reconnect to the Mac that owns this run."))
-                        #else
-                        EmptyView()
-                        #endif
-                    }
-                }
-                #if os(macOS)
-                .task(id: connected.map { key($0) }) {
-                    await loadInitial()
-                }
-                #else
-                .task {
-                    await loadInitial()
-                }
-                #endif
-                .refreshable { await load() }
+        #if os(macOS)
+        NavigationStack(path: $path) {
+            root
         }
+        #else
+        NavigationStack {
+            root
+        }
+        #endif
+    }
+
+    private var root: some View {
+        content
+            .navigationTitle("Night runs")
+            #if os(macOS)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { Task { await load() } } label: {
+                        Label("Refresh night runs", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(loading || fixture != nil)
+                }
+            }
+            #else
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+            #endif
+            .navigationDestination(for: MachineNight.self) { item in
+                if let c = connection(item.machine) {
+                    NightDetailView(
+                        id: item.night.id,
+                        title: item.night.title,
+                        fixture: fixtureDetails[item.night.id]
+                    )
+                    .environment(c)
+                } else {
+                    #if os(macOS)
+                    ContentUnavailableView("Mac not connected", systemImage: "moon.zzz",
+                                           description: Text("Reconnect to the Mac that owns this run."))
+                    #else
+                    EmptyView()
+                    #endif
+                }
+            }
+            #if os(macOS)
+            // A push may leave the root mounted on macOS. Include path emptiness
+            // so returning to the list reloads it even if connections haven't changed.
+            .task(id: path.isEmpty ? connected.map { key($0) } : nil) {
+                if path.isEmpty { await loadInitial() }
+            }
+            #else
+            .task {
+                await loadInitial()
+            }
+            #endif
+            .refreshable { await load() }
     }
 
     private func loadInitial() async {
@@ -250,9 +266,16 @@ struct NightsView: View {
         for c in connected {
             let k = key(c)
             do {
-                loaded[k] = try await c.nights()
+                let nights = try await c.nights()
+                #if os(macOS)
+                guard !Task.isCancelled else { return }
+                #endif
+                loaded[k] = nights
                 failures[k] = nil
             } catch {
+                #if os(macOS)
+                guard !Task.isCancelled else { return }
+                #endif
                 failures[k] = connected.count > 1 ? "\(c.host): \(error.localizedDescription)" : error.localizedDescription
             }
         }

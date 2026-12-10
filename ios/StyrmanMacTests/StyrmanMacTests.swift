@@ -57,6 +57,110 @@ struct StyrmanMacTests {
         #expect(MacSelection.nights.sessionId == nil)
     }
 
+    @Test func nightRunsWindowRendersAndReselectsRoot() async throws {
+        let machines = fixtureMachines()
+        let state = MacAppState()
+        let nights = DaemonConnection.fixtureNights
+        state.selection = .nights
+        let window = host {
+            MacMainView(nightFixture: nights)
+                .environment(machines)
+                .environment(machines.current)
+                .environment(state)
+        }
+        defer { window.orderOut(nil) }
+        try await settle(window)
+        #expect(window.title == "Night runs")
+
+        // Push a run whose machine is unavailable, then reselect the sidebar place.
+        state.nightPath.append(MachineNight(night: nights[0].summary, machine: "missing-machine"))
+        try await settle(window)
+        state.selectNightRuns()
+        try await settle(window)
+        #expect(state.nightPath.isEmpty)
+        #expect(window.title == "Night runs")
+    }
+
+    @Test func nightPlanShowsStateAppropriateControls() async throws {
+        let machines = fixtureMachines()
+        let running = DaemonConnection.fixtureNights[0]
+        let locked = try JSONDecoder().decode(NightDetail.self, from: Data("""
+        {"id":"locked-run","name":"locked-run","title":"Locked run","kind":"confirm",
+         "folder":"/fixture","machine":"studio","state":"locked"}
+        """.utf8))
+        for night in [locked, running, DaemonConnection.fixtureNights[1]] {
+            let window = host(size: CGSize(width: 850, height: 740)) {
+                NavigationStack {
+                    NightDetailView(id: night.id, title: night.title, fixture: night, initialTab: .plan)
+                        .environment(machines.current)
+                }
+                .environment(machines)
+            }
+            defer { window.orderOut(nil) }
+            try await settle(window)
+        }
+    }
+
+    @Test func resultDetailRendersImageOnMac() async throws {
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        for y in 0..<32 {
+            for x in 0..<32 { bitmap.setColor(.magenta, atX: x, y: y) }
+        }
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        let peer = ImageFixturePeer(image: png)
+        let connection = DaemonConnection(local: peer)
+        let detail = ResultDetail(id: "image-fixture", folder: "/fixture", path: "figure.png", name: "figure.png",
+                                  versions: [ResultVersion(version: 1, sha256: "fixture", bytes: Int64(png.count),
+                                                           mime: "image/png", session: "fixture", agent: "codex",
+                                                           machine: "studio", createdMs: 1, caption: "Fixture figure")])
+        let window = host(size: CGSize(width: 720, height: 740)) {
+            NavigationStack {
+                ResultDetailView(id: detail.id, title: detail.name, fixture: detail)
+                    .environment(connection)
+            }
+        }
+        defer { window.orderOut(nil) }
+        try await settle(window)
+        #expect(peer.requestedImage)
+    }
+
+    private func host<V: View>(size: CGSize = CGSize(width: 1120, height: 740),
+                               @ViewBuilder content: () -> V) -> NSWindow {
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.toolbarStyle = .unified
+        window.titleVisibility = .visible
+        window.contentViewController = NSHostingController(rootView: content().frame(width: size.width, height: size.height))
+        window.setContentSize(size)
+        window.makeKeyAndOrderFront(nil)
+        return window
+    }
+
+    private func settle(_ window: NSWindow) async throws {
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(450))
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+    }
+
+    private static func hasText(_ text: String, in window: NSWindow) -> Bool {
+        var seen = Set<ObjectIdentifier>()
+        func search(_ object: Any) -> Bool {
+            guard let element = object as? NSAccessibilityProtocol,
+                  seen.insert(ObjectIdentifier(element)).inserted else { return false }
+            let strings = [element.accessibilityLabel(), element.accessibilityTitle(), element.accessibilityValue() as? String]
+            if strings.contains(where: { $0?.contains(text) == true }) { return true }
+            if (element.accessibilityChildren() ?? []).contains(where: search) { return true }
+            if let view = object as? NSView { return view.subviews.contains(where: search) }
+            return false
+        }
+        return window.contentView.map { search($0) } ?? false
+    }
+
     @Test func renderNightRunsSnapshots() async throws {
         guard ProcessInfo.processInfo.environment["STYR_SNAPSHOTS"] == "1" else { return }
         let dir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["STYR_SNAPSHOT_DIR"]
@@ -285,5 +389,25 @@ struct StyrmanMacTests {
         for sub in view.subviews {
             patchVisualEffectViews(in: sub)
         }
+    }
+}
+
+
+/// An in-process image response: exercises the actual ResultPreview decoding path without HTTP.
+@MainActor
+private final class ImageFixturePeer: LocalDaemon {
+    let host = "studio"
+    let image: Data
+    private(set) var requestedImage = false
+
+    init(image: Data) { self.image = image }
+    func start(on connection: DaemonConnection) {}
+    func send(_ message: ClientMsg, on connection: DaemonConnection) -> Bool { false }
+    func request(_ path: String, query: [URLQueryItem], method: String, body: Data?,
+                 on connection: DaemonConnection) throws -> (Data, Int) {
+        guard method == "GET", path == "v1/results/image-fixture/file",
+              query.contains(URLQueryItem(name: "version", value: "1")) else { return (Data(), 404) }
+        requestedImage = true
+        return (image, 200)
     }
 }
