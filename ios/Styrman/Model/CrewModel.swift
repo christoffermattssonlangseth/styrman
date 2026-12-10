@@ -49,7 +49,7 @@ struct CrewGraph: Equatable {
 
     /// The most helpers the strip draws; the rest are a "+N" at the end, so a big
     /// crew never makes the strip wider than a phone.
-    static let maxShownHelpers = 6
+    static let maxShownHelpers = 4
 
     /// The helpers the strip draws, in their usual order: anyone waiting for you
     /// first, then those working, then the rest; finished ones are left out first.

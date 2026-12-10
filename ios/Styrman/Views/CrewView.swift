@@ -177,6 +177,10 @@ struct CrewStripView: View {
             }
             Divider().overlay(Theme.hairline)
         }
+        // Never wider than the screen: a wide row pushed the whole conversation
+        // sideways (cut off at the left edge).
+        .frame(maxWidth: .infinity)
+        .clipped()
         .background(Theme.canvas)
     }
 
