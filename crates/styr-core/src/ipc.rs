@@ -208,6 +208,11 @@ pub enum Request {
     Agents,
     /// Each agent's budget: usage windows and limit messages (`styr usage`).
     Budget,
+    UsageQueue,
+    DecideStart {
+        id: String,
+        choice: crate::usage::StartChoice,
+    },
     UsageConfig {
         set: Option<(String, u32)>,
     },
@@ -220,6 +225,7 @@ pub enum Request {
     },
     /// The installed, verified agent with the most room (`styr new auto`).
     PickAgent,
+    PickAgentWithProbe,
     /// Turn the automatic check of new agent versions on, off or loud.
     SetAgentWatch {
         mode: AgentWatchMode,
@@ -394,6 +400,10 @@ pub enum Request {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wait_ok: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminal: bool,
     },
     /// Start `agent` in `cwd` in a new cmux tab, shared with the phone (`styr new`).
     StartSession {
@@ -417,6 +427,10 @@ pub enum Request {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wait_ok: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminal: bool,
     },
     /// `/styr` caught by a `styr <agent>` terminal wrapper (Codex rejects unknown
     /// slash commands before any hook sees them).
@@ -645,6 +659,12 @@ pub enum Response {
     },
     Budget {
         budget: crate::budget::Budget,
+    },
+    UsageQueue {
+        starts: Vec<crate::usage::QueuedStart>,
+    },
+    QueuedStart {
+        start: crate::usage::QueuedStart,
     },
     UsageConfig {
         settings: crate::budget::UsageSettings,

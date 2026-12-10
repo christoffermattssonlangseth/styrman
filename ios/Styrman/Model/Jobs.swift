@@ -1,11 +1,12 @@
 import Foundation
 
 enum JobOutcome: String, Codable, Sendable {
-    case running, ready, failed, skipped
+    case queued, running, ready, failed, skipped
     case noChange = "no_change"
 
     var label: String {
         switch self {
+        case .queued: "Queued"
         case .running: "Running"
         case .ready: "Ready"
         case .failed: "Failed"

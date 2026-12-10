@@ -27,6 +27,7 @@ pub enum BusMsg {
     NotesChanged,
     /// A recurring job or one of its runs changed (docs/jobs.md).
     JobsChanged,
+    UsageQueueChanged,
     BriefsChanged,
     PipelineWake,
     /// A persisted event of a shared session.
@@ -100,6 +101,8 @@ pub(crate) mod results;
 pub(crate) mod session_branches;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
+#[path = "usage_queue.rs"]
+pub(crate) mod usage_queue;
 #[path = "worktrees.rs"]
 mod worktrees;
 
@@ -810,10 +813,21 @@ impl Daemon {
         let mut checks_turns: Vec<(bool, u64)> = Vec::new();
         let mut discarded = Vec::new();
         let mut budget_events = Vec::new();
+        let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
         for kind in events {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                 continue;
+            }
+            match &kind {
+                EventKind::SessionStarted { model, start, .. } => {
+                    if *start == styr_core::event::StartKind::New
+                        && !rec.native.native_id.starts_with("launch:")
+                    {
+                        reported_model = model.clone();
+                    }
+                }
+                _ => {}
             }
             match &kind {
                 EventKind::UserMessage { .. } => {
@@ -899,6 +913,11 @@ impl Daemon {
         // Before the events reach the bus: the notifier then sees the mark.
         for (kind, at) in budget_events {
             self.budget_event(&rec.id, rec.native.agent, &kind, at);
+        }
+        if let Some(model) = reported_model
+            && let Err(error) = self.record_reported_launch_model(&rec.id, &model)
+        {
+            tracing::warn!(%error, session = %rec.id, "could not record reported launch model");
         }
         if let Some((session_id, cwd, seq, at_ms, label)) = checkpoint_job
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -3202,21 +3221,27 @@ impl Daemon {
                 size,
                 model,
                 effort,
-            } => self
-                .start_from_cli(
+                wait_ok,
+                terminal,
+            } => {
+                self.start_cli_request(
                     agent,
-                    &cwd.to_string_lossy(),
+                    cwd,
                     prompt,
-                    launch_id.as_deref(),
-                    cmux_workspace.as_deref(),
-                    Some(base.as_deref()),
-                    &sizes::SizeRequest {
+                    launch_id,
+                    cmux_workspace,
+                    true,
+                    base,
+                    sizes::SizeRequest {
                         size,
                         model,
                         effort,
                     },
+                    wait_ok,
+                    terminal,
                 )
-                .map(|session| self.session_start_response(session)),
+                .await
+            }
             Request::StartSession {
                 agent,
                 cwd,
@@ -3226,21 +3251,27 @@ impl Daemon {
                 size,
                 model,
                 effort,
-            } => self
-                .start_from_cli(
+                wait_ok,
+                terminal,
+            } => {
+                self.start_cli_request(
                     agent,
-                    &cwd.to_string_lossy(),
+                    cwd,
                     prompt,
-                    launch_id.as_deref(),
-                    cmux_workspace.as_deref(),
+                    launch_id,
+                    cmux_workspace,
+                    false,
                     None,
-                    &sizes::SizeRequest {
+                    sizes::SizeRequest {
                         size,
                         model,
                         effort,
                     },
+                    wait_ok,
+                    terminal,
                 )
-                .map(|session| self.session_start_response(session)),
+                .await
+            }
             Request::ShareLaunch {
                 launch_id,
                 shared,
@@ -3294,6 +3325,7 @@ impl Daemon {
                         reply: Some(r),
                         timed_out: false,
                     }),
+                    crate::peers::AskOutcome::Queued(start) => Ok(Response::QueuedStart { start: *start }),
                     crate::peers::AskOutcome::Sent => Ok(Response::AskReply {
                         reply: None,
                         timed_out: false,
@@ -3572,9 +3604,22 @@ impl Daemon {
                         why,
                     })
             }
+            Request::PickAgentWithProbe => {
+                let d = self.clone();
+                match tokio::task::spawn_blocking(move || d.pick_agent_for_size(None, true)).await {
+                    Ok(result) => result.map(|(agent, why)| Response::Picked { agent, why }),
+                    Err(error) => Err(error.into()),
+                }
+            }
             Request::PickAgent => self
                 .pick_agent(None)
                 .map(|(agent, why)| Response::Picked { agent, why }),
+            Request::UsageQueue => self
+                .starts_for(None)
+                .map(|starts| Response::UsageQueue { starts }),
+            Request::DecideStart { id, choice } => self
+                .decide_start(&id, None, choice, now_ms())
+                .map(|start| Response::QueuedStart { start }),
             Request::UsageConfig { set } => set
                 .map_or(Ok(()), |(key, value)| self.set_usage_setting(&key, value))
                 .map(|()| Response::UsageConfig {

@@ -16,6 +16,7 @@ pub(crate) enum Result {
 
 pub(crate) type Probe = dyn Fn(AgentKind, i64) -> Result + Send + Sync;
 
+#[cfg(not(test))]
 pub(crate) fn run(agent: AgentKind, now: i64) -> Result {
     let args: &[&str] = match agent {
         AgentKind::Claude => &[
@@ -101,4 +102,38 @@ fn run_command(program: &std::path::Path, args: &[&str], now: i64) -> std::io::R
             Result::Unknown
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn probe_classifies_fake_process_output() {
+        let fake = Path::new("/bin/sh");
+        let at = 100_000;
+        assert!(matches!(
+            run_command(fake, &["-c", "echo OK"], at).unwrap(),
+            Result::Available
+        ));
+        assert!(matches!(
+            run_command(fake, &["-c", "exit 1"], at).unwrap(),
+            Result::Unknown
+        ));
+        let result = run_command(
+            fake,
+            &[
+                "-c",
+                "echo 'HTTP 429: Individual quota reached. Resets in 64h' >&2; exit 1",
+            ],
+            at,
+        )
+        .unwrap();
+        let Result::Limited(out) = result else {
+            panic!("expected quota error, got {result:?}");
+        };
+        assert_eq!(out.until_ms, Some(at + 64 * 3_600_000));
+        assert_eq!(out.source, "probe");
+    }
 }

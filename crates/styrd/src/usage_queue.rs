@@ -1,0 +1,870 @@
+use super::{Daemon, now_ms, sizes};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use styr_core::budget::{AgentBudget, Budget};
+use styr_core::ids::{AgentKind, DeviceId, SessionId};
+use styr_core::jobs::RunTrigger;
+use styr_core::size::{SizeChoice, TaskSize};
+use styr_core::usage::{QueuedStart, StartChoice, StartState};
+
+const KEY: &str = "usage_queue";
+const KEEP_MS: i64 = 86_400_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SessionLaunch {
+    pub agent: AgentKind,
+    pub cwd: String,
+    pub prompt: Option<String>,
+    pub parent: Option<SessionId>,
+    pub workspace: Option<String>,
+    pub worktree: bool,
+    pub base: Option<String>,
+    pub size: sizes::SizeRequest,
+    pub size_prompt: Option<String>,
+    pub device: DeviceId,
+    pub owner: Option<String>,
+    pub goal: bool,
+    pub compare: Option<AgentKind>,
+}
+
+impl SessionLaunch {
+    fn is_helper(&self) -> bool {
+        self.device
+            .as_str()
+            .starts_with(crate::peers::AGENT_DEVICE_PREFIX)
+    }
+
+    fn task_prompt(&self) -> Option<&str> {
+        self.size_prompt.as_deref().or(self.prompt.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum Target {
+    Session(SessionLaunch),
+    Job {
+        repo: String,
+        name: String,
+        trigger: RunTrigger,
+        files: Vec<String>,
+        actor: Option<String>,
+        config: String,
+    },
+    Night {
+        id: String,
+        index: u32,
+    },
+}
+
+impl Target {
+    fn is_night(&self) -> bool {
+        matches!(self, Self::Night { .. })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    start: QueuedStart,
+    target: Target,
+    updated_ms: i64,
+    actual: AgentKind,
+    unattended: bool,
+}
+
+impl Entry {
+    fn choose(&mut self, choice: StartChoice, now: i64, timed_out: bool) -> Result<()> {
+        self.actual = self.start.agent;
+        self.start.state = match choice {
+            StartChoice::Wait => match self.start.reset_ms {
+                Some(at) if at > now => StartState::Waiting,
+                Some(_) => StartState::Ready,
+                None => anyhow::bail!("The agent did not report a reset time."),
+            },
+            StartChoice::Substitute => {
+                self.actual = self
+                    .start
+                    .substitute
+                    .context("No substitute is available.")?;
+                StartState::Ready
+            }
+            StartChoice::Cancel => StartState::Canceled,
+        };
+        self.start.deadline_ms = None;
+        self.updated_ms = now;
+        let action = match choice {
+            StartChoice::Wait => format!("wait for {}", label(self.actual)),
+            StartChoice::Substitute => format!("use {}", label(self.actual)),
+            StartChoice::Cancel => "cancel the start".into(),
+        };
+        self.start.note = Some(if timed_out {
+            format!("Decision timed out. Styrman chose to {action}.")
+        } else {
+            format!("Decision saved. Styrman will {action}.")
+        });
+        Ok(())
+    }
+}
+
+pub(crate) fn label(agent: AgentKind) -> &'static str {
+    crate::budget::display_name(crate::budget::agent_name(agent))
+}
+
+fn hard_limit(budget: &AgentBudget, now: i64) -> Option<(Option<i64>, String)> {
+    if let Some(out) = &budget.out {
+        return Some((out.until_ms, out.message.clone()));
+    }
+    let full: Vec<_> = budget
+        .windows
+        .iter()
+        .filter(|w| {
+            w.used_fraction >= 1.0
+                && w.resets_at_ms.is_none_or(|at| at > now)
+                && !budget.probe_confirms_availability(w, now)
+        })
+        .collect();
+    let first = full.first()?;
+    let reset = full
+        .iter()
+        .map(|w| w.resets_at_ms)
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().max());
+    Some((
+        reset,
+        format!(
+            "{} reached 100% in its {} window",
+            label(budget.agent.parse().ok()?),
+            first.kind
+        ),
+    ))
+}
+
+impl Daemon {
+    pub(crate) fn usage_limit_reason(&self, agent: AgentKind, budget: &Budget) -> Option<String> {
+        budget
+            .agents
+            .iter()
+            .find(|r| r.agent == crate::budget::agent_name(agent))
+            .and_then(|r| hard_limit(r, budget.at_ms))
+            .map(|(_, reason)| reason)
+    }
+
+    fn edit_starts<T>(
+        &self,
+        edit: impl FnOnce(&mut BTreeMap<String, Entry>) -> Result<T>,
+    ) -> Result<T> {
+        let mut g = self.lock();
+        let mut queue = g
+            .store
+            .meta(KEY)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default();
+        let result = edit(&mut queue)?;
+        g.store.set_meta(KEY, &serde_json::to_string(&queue)?)?;
+        Ok(result)
+    }
+
+    fn starts(&self) -> Result<BTreeMap<String, Entry>> {
+        Ok(self
+            .lock()
+            .store
+            .meta(KEY)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn job_start_pending(&self, repo: &str, name: &str) -> Result<bool> {
+        Ok(self.starts()?.values().any(|e| {
+            (e.start.state.pending() || e.start.state == StartState::Launching)
+                && matches!(&e.target, Target::Job { repo: r, name: n, .. } if r == repo && n == name)
+        }))
+    }
+
+    pub(crate) fn starts_for(&self, device: Option<&str>) -> Result<Vec<QueuedStart>> {
+        let mut starts: Vec<_> = self
+            .starts()?
+            .into_values()
+            .filter(|entry| self.start_visible(&entry.target, device))
+            .map(|entry| entry.start)
+            .collect();
+        starts.sort_by(|a, b| (b.state.pending(), &b.id).cmp(&(a.state.pending(), &a.id)));
+        Ok(starts)
+    }
+
+    fn start_visible(&self, target: &Target, device: Option<&str>) -> bool {
+        let Some(device) = device else {
+            return true;
+        };
+        let personal = self.lock().store.team_mode().ok() == Some(crate::policy::Mode::Personal);
+        if personal || self.can_receive_admin(device) {
+            return true;
+        }
+        let actor = self.person_for_device(device);
+        match target {
+            Target::Session(s) => s
+                .owner
+                .as_ref()
+                .is_some_and(|owner| actor.as_ref().is_some_and(|p| p.id == *owner)),
+            Target::Job { repo, .. } => self.may_act_on_jobs(actor.as_ref(), repo).is_ok(),
+            Target::Night { .. } => false,
+        }
+    }
+
+    pub(crate) fn usage_start(&self, id: &str, device: Option<&str>) -> Result<QueuedStart> {
+        self.starts()?
+            .remove(id)
+            .filter(|row| self.start_visible(&row.target, device))
+            .map(|row| row.start)
+            .context("No such queued start.")
+    }
+
+    pub(crate) fn decide_start(
+        &self,
+        id: &str,
+        device: Option<&str>,
+        choice: StartChoice,
+        now: i64,
+    ) -> Result<QueuedStart> {
+        let entry = self.starts()?.remove(id).context("No such queued start.")?;
+        ensure!(
+            self.start_visible(&entry.target, device),
+            "No such queued start."
+        );
+        if let (Some(device), Target::Session(launch)) = (device, &entry.target)
+            && choice != StartChoice::Cancel
+        {
+            self.check_phone_targets(device, [(crate::api::Need::Start, None)], &launch.cwd)
+                .map_err(|(_, _, reason)| anyhow::anyhow!("{reason}"))?;
+        }
+        let start = self.edit_starts(|queue| {
+            let row = queue.get_mut(id).context("No such queued start.")?;
+            ensure!(
+                row.start.state == StartState::Asking
+                    || (row.start.state.pending() && choice == StartChoice::Cancel),
+                "This start has already been decided."
+            );
+            ensure!(
+                choice == StartChoice::Cancel || row.start.deadline_ms.is_none_or(|at| at > now),
+                "The decision deadline has passed."
+            );
+            row.choose(choice, now, false)?;
+            Ok(row.start.clone())
+        })?;
+        self.usage_queue_changed();
+        Ok(start)
+    }
+
+    fn usage_queue_changed(&self) {
+        let _ = self.bus.send(super::BusMsg::UsageQueueChanged);
+    }
+
+    /// Decide whether a large request can start normally. A hard limit gets an
+    /// explicit persisted decision. Near-limit routing remains available for
+    /// medium and small starts.
+    pub(crate) fn defer_start(
+        self: &Arc<Self>,
+        id: String,
+        title: String,
+        requested: AgentKind,
+        target: Target,
+        unattended: bool,
+        wait_ok: bool,
+        terminal: bool,
+        budget: &Budget,
+    ) -> Result<Option<QueuedStart>> {
+        let now = budget.at_ms;
+        let Some((reset_ms, reason)) = budget
+            .agents
+            .iter()
+            .find(|r| r.agent == crate::budget::agent_name(requested))
+            .and_then(|r| hard_limit(r, now))
+        else {
+            return Ok(None);
+        };
+        let settings = self.usage_settings();
+        let wait_now = wait_ok
+            && reset_ms.is_some_and(|at| {
+                at > now && at - now <= i64::from(settings.wait_minutes) * 60_000
+            });
+        let substitute = (!wait_now)
+            .then(|| self.pick_for_start(requested, unattended, true, budget))
+            .flatten();
+        let suggested = if wait_now {
+            StartChoice::Wait
+        } else if substitute.is_some() {
+            StartChoice::Substitute
+        } else if reset_ms.is_some() {
+            StartChoice::Wait
+        } else {
+            StartChoice::Cancel
+        };
+        let mut row = Entry {
+            start: QueuedStart {
+                id: id.clone(),
+                title,
+                agent: requested,
+                substitute,
+                reset_ms,
+                deadline_ms: (!wait_now)
+                    .then_some(now + i64::from(settings.timeout_minutes) * 60_000),
+                state: StartState::Asking,
+                suggested,
+                reason,
+                note: None,
+                session: None,
+            },
+            actual: requested,
+            target,
+            updated_ms: now,
+            unattended,
+        };
+        if wait_now {
+            row.choose(StartChoice::Wait, now, false)?;
+        }
+        let (start, inserted) = self.edit_starts(|queue| {
+            if let Target::Job { repo, name, .. } = &row.target
+                && let Some(same) = queue.values().find(|e| {
+                    (e.start.state.pending() || e.start.state == StartState::Launching)
+                        && matches!(&e.target, Target::Job { repo: r, name: n, .. } if r == repo && n == name)
+                })
+            {
+                return Ok((same.start.clone(), false));
+            }
+            if let Some(existing) = queue.get(&id) {
+                return Ok((existing.start.clone(), false));
+            }
+            let start = row.start.clone();
+            queue.insert(id, row);
+            Ok((start, true))
+        })?;
+        if inserted {
+            self.usage_queue_changed();
+            if !terminal && start.state == StartState::Asking {
+                self.push_usage_decision(&start);
+            }
+        }
+        Ok(Some(start))
+    }
+
+    fn push_usage_decision(self: &Arc<Self>, start: &QueuedStart) {
+        let note = crate::push::Notification {
+            title: format!("{} is out of usage", label(start.agent)),
+            body: format!("Choose what to do with {}.", start.title),
+            session: None,
+            category: Some("USAGE_DECISION"),
+            request: Some(start.id.clone()),
+            collapse_id: Some(start.id.clone()),
+        };
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            daemon.push_to_devices(&note, true).await;
+        });
+    }
+
+    pub(crate) fn can_receive_usage(&self, device: &str, id: Option<&str>) -> bool {
+        id.is_some_and(|id| self.usage_start(id, Some(device)).is_ok())
+    }
+
+    pub(crate) fn submit_usage_session(
+        self: &Arc<Self>,
+        launch: SessionLaunch,
+        wait_ok: bool,
+        terminal: bool,
+    ) -> Result<std::result::Result<SessionId, QueuedStart>> {
+        crate::launcher::inside_home(Path::new(&launch.cwd))?;
+        let large = sizes::task_size(&launch.size, launch.task_prompt())
+            .is_some_and(|(s, _)| s == TaskSize::Large);
+        if large {
+            // Validate named models and effort before storing the request.
+            sizes::choose(
+                &self.size_table(),
+                launch.agent,
+                &launch.size,
+                launch.task_prompt(),
+                |_| None,
+                |_| None,
+            )?;
+            let budget = self.budget_for_start(launch.agent, true);
+            let name = Path::new(&launch.cwd)
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or("session".into());
+            if let Some(start) = self.defer_start(
+                ulid::Ulid::generate().to_string(),
+                name.into(),
+                launch.agent,
+                Target::Session(launch.clone()),
+                launch.is_helper(),
+                wait_ok,
+                terminal,
+                &budget,
+            )? {
+                return Ok(Err(start));
+            }
+        }
+        self.launch_usage_session(launch, None).map(Ok)
+    }
+
+    fn launch_usage_session(
+        self: &Arc<Self>,
+        launch: SessionLaunch,
+        approved: Option<(AgentKind, &str)>,
+    ) -> Result<SessionId> {
+        let (agent, size) = if let Some((actual, reason)) = approved {
+            let (mut req, requested) = (launch.size.clone(), launch.agent);
+            if actual != requested {
+                req.model = None;
+                req.effort = None;
+            }
+            let (_, size) = sizes::choose(
+                &self.size_table(),
+                actual,
+                &req,
+                launch.task_prompt(),
+                |_| None,
+                |_| None,
+            )?;
+            let reason = match launch.size.model.as_deref().filter(|_| actual != requested) {
+                Some(model) => format!(
+                    "{reason}. The requested model {model} belongs to {}",
+                    label(requested)
+                ),
+                None => reason.to_owned(),
+            };
+            (
+                actual,
+                choice_for_substitute(requested, actual, size, &reason),
+            )
+        } else if launch.is_helper() {
+            self.choose_size_for(launch.agent, &launch.size, launch.task_prompt(), true)?
+        } else {
+            self.choose_size(launch.agent, &launch.size, launch.task_prompt())?
+        };
+        let first = launch
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let comparison = launch
+            .compare
+            .filter(|_| first.is_some())
+            .map(|other| SessionLaunch {
+                agent: other,
+                size: sizes::SizeRequest {
+                    model: None,
+                    ..launch.size.clone()
+                },
+                compare: None,
+                goal: false,
+                ..launch.clone()
+            });
+        let goal = first.filter(|_| launch.goal || comparison.is_some());
+        let id = if launch.worktree {
+            self.start_worktree_session(
+                agent,
+                &launch.cwd,
+                launch.base.as_deref(),
+                launch.prompt,
+                launch.device,
+                launch.workspace.as_deref(),
+                launch.owner.as_deref(),
+                size,
+            )?
+        } else if launch.owner.is_some() {
+            self.start_session(
+                agent,
+                &launch.cwd,
+                launch.prompt,
+                launch.device,
+                launch.owner.as_deref(),
+                size,
+            )?
+        } else {
+            self.start_session_in(
+                agent,
+                &launch.cwd,
+                launch.prompt,
+                launch.device,
+                launch.workspace.as_deref(),
+                size,
+            )?
+        };
+        if let Some(parent) = launch.parent {
+            self.remember_helper(&parent, agent, &id);
+        }
+        let mut members = vec![id.clone()];
+        if let Some(comparison) = comparison {
+            match self.submit_usage_session(comparison, false, false) {
+                Ok(Ok(other)) => members.push(other),
+                Ok(Err(_)) => {}
+                Err(error) => tracing::warn!(%error, %id, "could not start comparison session"),
+            }
+        }
+        if let Some(goal) = goal
+            && let Err(error) = self.brief_from_start(&id, &goal, &members)
+        {
+            tracing::warn!(%error, %id, "could not save goal for session");
+        }
+        Ok(id)
+    }
+
+    fn tick_usage_queue(self: &Arc<Self>, now: i64) -> Result<()> {
+        self.tick_usage_queue_with(now, |entry| self.perform_queued(entry))
+    }
+
+    fn tick_usage_queue_with(
+        self: &Arc<Self>,
+        now: i64,
+        launch: impl Fn(&Entry) -> Result<SessionId>,
+    ) -> Result<()> {
+        let pending = self.starts()?.into_values().any(|e| match e.start.state {
+            StartState::Asking => e.start.deadline_ms.is_some_and(|at| at <= now),
+            StartState::Waiting => e.start.reset_ms.is_some_and(|at| at <= now),
+            StartState::Ready => !e.target.is_night(),
+            StartState::Launching => false,
+            _ => now - e.updated_ms >= KEEP_MS,
+        });
+        if !pending {
+            return Ok(());
+        }
+        let (ready, changed, timed_out) = self.edit_starts(|queue| {
+            let mut ready = Vec::new();
+            let mut changed = false;
+            let mut timed_out = Vec::new();
+            queue.retain(|_, e| {
+                e.start.state.pending()
+                    || e.start.state == StartState::Launching
+                    || now - e.updated_ms < KEEP_MS
+            });
+            for e in queue.values_mut() {
+                if e.start.state == StartState::Asking
+                    && e.start.deadline_ms.is_some_and(|t| t <= now)
+                {
+                    e.choose(e.start.suggested, now, true)?;
+                    timed_out.push(e.start.clone());
+                    changed = true;
+                }
+                if e.start.state == StartState::Waiting
+                    && e.start.reset_ms.is_some_and(|t| t <= now)
+                {
+                    e.start.state = StartState::Ready;
+                    e.updated_ms = now;
+                    changed = true;
+                }
+                if e.start.state == StartState::Ready && !e.target.is_night() {
+                    e.start.state = StartState::Launching;
+                    e.updated_ms = now;
+                    ready.push(e.clone());
+                    changed = true;
+                }
+            }
+            Ok((ready, changed, timed_out))
+        })?;
+        if changed {
+            self.usage_queue_changed();
+        }
+        for start in timed_out {
+            let note = crate::push::Notification {
+                title: format!("Usage decision · {}", start.title),
+                body: start.note.unwrap_or_default(),
+                session: None,
+                category: Some("USAGE_RESULT"),
+                collapse_id: Some(start.id.clone()),
+                request: Some(start.id),
+            };
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                daemon.push_to_devices(&note, true).await;
+            });
+        }
+        for e in ready {
+            let result = launch(&e);
+            self.complete_usage_start(&e.start.id, now, result)?;
+        }
+        Ok(())
+    }
+
+    fn perform_queued(self: &Arc<Self>, e: &Entry) -> Result<SessionId> {
+        let budget = self.budget_for_start(e.actual, true);
+        if e.unattended
+            && let Some(why) = self.reserve_reason(e.actual, &budget)
+        {
+            anyhow::bail!("{why}");
+        }
+        if let Some((_, why)) = budget
+            .agents
+            .iter()
+            .find(|b| b.agent == crate::budget::agent_name(e.actual))
+            .and_then(|b| hard_limit(b, budget.at_ms))
+        {
+            anyhow::bail!("{} is still out of usage. {why}", label(e.actual));
+        }
+        match &e.target {
+            Target::Session(launch) => {
+                let device = launch.device.as_str();
+                if device != "cli" && !device.starts_with(crate::peers::AGENT_DEVICE_PREFIX) {
+                    let (person, _) = self
+                        .check_phone_targets(device, [(crate::api::Need::Start, None)], &launch.cwd)
+                        .map_err(|(_, _, reason)| anyhow::anyhow!("{reason}"))?;
+                    ensure!(
+                        person.as_ref().map(|p| p.id.as_str()) == launch.owner.as_deref(),
+                        "The device no longer has access."
+                    );
+                }
+                self.launch_usage_session(launch.clone(), Some((e.actual, &e.start.reason)))
+            }
+            Target::Job {
+                repo,
+                name,
+                trigger,
+                files,
+                actor,
+                config,
+            } => self.launch_deferred_job(
+                repo,
+                name,
+                *trigger,
+                files.clone(),
+                actor.as_deref(),
+                config,
+                e.actual,
+                &e.start.reason,
+            ),
+            Target::Night { .. } => unreachable!("night runner owns its attempts"),
+        }
+    }
+
+    pub(crate) fn complete_usage_start(
+        &self,
+        id: &str,
+        now: i64,
+        result: Result<SessionId>,
+    ) -> Result<()> {
+        self.edit_starts(|queue| {
+            let e = queue.get_mut(id).context("No such queued start.")?;
+            match result {
+                Ok(session) => {
+                    e.start.session = Some(session);
+                    e.start.state = StartState::Started;
+                    if e.actual != e.start.agent {
+                        let switched = format!(
+                            "Requested {}. Started {} because {}.",
+                            label(e.start.agent),
+                            label(e.actual),
+                            e.start.reason
+                        );
+                        let note = e.start.note.get_or_insert_with(String::new);
+                        if !note.is_empty() {
+                            note.push(' ');
+                        }
+                        note.push_str(&switched);
+                    }
+                }
+                Err(error) => {
+                    e.start.state = StartState::Failed;
+                    let note = e.start.note.get_or_insert_with(String::new);
+                    if !note.is_empty() {
+                        note.push(' ');
+                    }
+                    note.push_str(&format!("Start failed. {error:#}"));
+                }
+            }
+            e.updated_ms = now;
+            Ok(())
+        })?;
+        self.usage_queue_changed();
+        Ok(())
+    }
+
+    pub(crate) fn claim_night_start(&self, id: &str) -> Result<Option<(AgentKind, String)>> {
+        let claimed = self.edit_starts(|queue| {
+            let e = queue.get_mut(id).context("No such queued start.")?;
+            if e.start.state != StartState::Ready {
+                return Ok(None);
+            }
+            e.start.state = StartState::Launching;
+            Ok(Some((e.actual, e.start.reason.clone())))
+        })?;
+        if claimed.is_some() {
+            self.usage_queue_changed();
+        }
+        Ok(claimed)
+    }
+
+    pub(crate) fn recover_usage_queue(&self) -> Result<()> {
+        self.edit_starts(|queue| {
+            for e in queue
+                .values_mut()
+                .filter(|e| e.start.state == StartState::Launching)
+            {
+                e.start.state = StartState::Failed;
+                e.start.note = Some(
+                    "The daemon restarted during launch. Check existing sessions before retrying."
+                        .into(),
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn choice_for_substitute(
+    requested: AgentKind,
+    actual: AgentKind,
+    mut choice: Option<SizeChoice>,
+    reason: &str,
+) -> Option<SizeChoice> {
+    if actual != requested {
+        choice
+            .get_or_insert_with(|| SizeChoice::explicit(actual, None, None))
+            .record_substitution(requested, actual, reason);
+    }
+    choice
+}
+
+pub(crate) async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = stop.wait_for(|v| *v) => return,
+            _ = tick.tick() => {}
+        }
+        let d = daemon.clone();
+        if let Ok(Err(error)) =
+            tokio::task::spawn_blocking(move || d.tick_usage_queue(now_ms())).await
+        {
+            tracing::warn!(%error, "could not process queued usage starts");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use std::cell::Cell;
+    use styr_core::budget::BudgetOut;
+
+    fn queue(d: &Arc<Daemon>, now: i64, reset_ms: Option<i64>, wait_ok: bool) -> QueuedStart {
+        let mut agent = AgentBudget::new("codex");
+        agent.out = Some(BudgetOut {
+            until_ms: reset_ms,
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "agent error".into(),
+        });
+        d.defer_start(
+            "start-1".into(),
+            "fixture".into(),
+            AgentKind::Codex,
+            Target::Session(SessionLaunch {
+                agent: AgentKind::Codex,
+                cwd: "/tmp".into(),
+                prompt: Some("example".into()),
+                parent: None,
+                workspace: None,
+                worktree: false,
+                base: None,
+                size: sizes::SizeRequest::default(),
+                size_prompt: None,
+                device: DeviceId::from("cli"),
+                owner: None,
+                goal: false,
+                compare: None,
+            }),
+            false,
+            wait_ok,
+            true,
+            &Budget {
+                at_ms: now,
+                agents: vec![agent],
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn wait_survives_restart_and_launches_once_at_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let open = || Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        let now = 1_000_000;
+        let reset = now + 60_000;
+        let d = open();
+        assert_eq!(queue(&d, now, Some(reset), true).state, StartState::Waiting);
+        drop(d);
+
+        let d = open();
+        d.recover_usage_queue().unwrap();
+        d.tick_usage_queue_with(reset - 1, |_| panic!("started before reset"))
+            .unwrap();
+        let launches = Cell::new(0);
+        d.tick_usage_queue_with(reset, |entry| {
+            assert_eq!(entry.actual, AgentKind::Codex);
+            launches.set(launches.get() + 1);
+            Ok("fake-session".into())
+        })
+        .unwrap();
+        d.tick_usage_queue_with(reset + 1, |_| panic!("started twice"))
+            .unwrap();
+        assert_eq!(launches.get(), 1);
+        assert_eq!(
+            d.usage_start("start-1", None).unwrap().session,
+            Some("fake-session".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_timeout_picks_suggested_agent_and_records_it() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = 1_000_000;
+        let start = queue(&d, now, None, false);
+        assert_eq!(start.state, StartState::Asking);
+        d.edit_starts(|queue| {
+            let start = &mut queue.get_mut(&start.id).unwrap().start;
+            start.substitute = Some(AgentKind::Antigravity);
+            start.suggested = StartChoice::Substitute;
+            Ok(())
+        })
+        .unwrap();
+        let deadline = start.deadline_ms.unwrap();
+        d.tick_usage_queue_with(deadline - 1, |_| panic!("started before answer deadline"))
+            .unwrap();
+        d.tick_usage_queue_with(deadline, |entry| {
+            assert_eq!(entry.actual, AgentKind::Antigravity);
+            Ok("fake-agy".into())
+        })
+        .unwrap();
+        let start = d.usage_start(&start.id, None).unwrap();
+        assert_eq!(start.state, StartState::Started);
+        assert!(
+            start
+                .note
+                .unwrap()
+                .starts_with("Decision timed out. Styrman chose to use agy.")
+        );
+    }
+
+    #[tokio::test]
+    async fn canceled_wait_stays_canceled() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = 1_000_000;
+        let reset = now + 60_000;
+        let start = queue(&d, now, Some(reset), true);
+        d.decide_start(&start.id, None, StartChoice::Cancel, now + 1)
+            .unwrap();
+        d.tick_usage_queue_with(reset, |_| panic!("started despite cancellation"))
+            .unwrap();
+        assert_eq!(
+            d.usage_start(&start.id, None).unwrap().state,
+            StartState::Canceled
+        );
+    }
+}

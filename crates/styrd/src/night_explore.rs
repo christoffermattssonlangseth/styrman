@@ -2522,13 +2522,60 @@ impl Daemon {
         }
     }
 
+    fn usage_for_attempt(
+        self: &Arc<Self>,
+        id: &str,
+        title: &str,
+        a: &AttemptRecord,
+    ) -> Result<Option<styr_core::usage::QueuedStart>> {
+        if self.explore.launcher.get().is_some() {
+            return Ok(None);
+        }
+        let index = a.a.index;
+        let key = format!("night-{id}-{index}");
+        if let Ok(start) = self.usage_start(&key, None) {
+            return Ok(Some(start));
+        }
+        let budget = self.budget_for_start(a.a.agent, true);
+        self.defer_start(
+            key,
+            format!("night {title}, attempt {}", index + 1),
+            a.a.agent,
+            super::super::usage_queue::Target::Night {
+                id: id.into(),
+                index,
+            },
+            true,
+            true,
+            false,
+            &budget,
+        )
+    }
+
     /// Start one attempt's agent in its own worktree (blocking: git).
     fn launch_attempt(
         self: &Arc<Self>,
         n: &NightRow,
         plan: &Plan,
         a: &AttemptRecord,
+        substitute: Option<(AgentKind, &str)>,
     ) -> Result<(SessionId, String, PathBuf, String)> {
+        let actual = substitute.map_or(a.a.agent, |(agent, _)| agent);
+        if self.explore.launcher.get().is_none() {
+            let budget = self.budget_for_start(actual, true);
+            if let Some(reason) = self.reserve_reason(actual, &budget) {
+                bail!("{reason}");
+            }
+            if let Some(reason) = self.usage_limit_reason(actual, &budget) {
+                bail!("{reason}");
+            }
+        }
+        let size = super::super::usage_queue::choice_for_substitute(
+            a.a.agent,
+            actual,
+            None,
+            substitute.map_or("", |(_, why)| why),
+        );
         let folder = Path::new(&n.folder);
         let prompt = attempt_prompt(
             &n.name,
@@ -2546,52 +2593,54 @@ impl Daemon {
             "night/{}/{}-{}",
             file_safe(&n.name),
             a.a.index + 1,
-            crate::budget::agent_name(a.a.agent)
+            crate::budget::agent_name(actual)
         );
-        let launcher = self.explore.launcher.get().cloned().unwrap_or_else(|| {
-            Arc::new(
-                |d: &Arc<Daemon>, agent, repo: &Path, base: &str, commit: &str, stem, prompt| {
-                    if !crate::launcher::launchable_agents().contains(&agent) {
-                        bail!("{agent} isn't set up on the machine (run `styr setup`)");
-                    }
-                    // Started restricted, with the agent's own flags, or not at all.
-                    let r = restriction(agent, d.explore.help(agent).as_deref())
-                        .map_err(|e| anyhow::anyhow!("not started unattended: {e}"))?;
-                    let plugin = match agent {
-                        AgentKind::Claude => Some(write_night_plugin(&d.nights_dir()?.join("plugin"))?),
-                        _ => None,
-                    };
-                    d.launch_worktree(
-                        agent,
-                        repo,
-                        Some(base),
-                        Some(commit),
-                        Some(prompt),
-                        DeviceId::from(DEVICE),
-                        None,
-                        None,
-                        None,
-                        Some(stem),
-                        move |title: &str, cwd: &Path, command: &str, launch: &str, ws: Option<&str>| {
-                            let g = d.prepare_store(cwd)?;
-                            let (env, args) = launch_args(&r, &g, plugin.as_deref());
-                            let q = super::shell_quote;
-                            let env: Vec<String> =
-                                env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect();
-                            let args: Vec<String> = args.iter().map(|a| q(a)).collect();
-                            crate::launcher::open_terminal(
-                                title,
-                                cwd,
-                                &format!("{} {command} {}", env.join(" "), args.join(" ")),
-                                launch,
-                                ws,
-                            )
-                        },
+        let session = if let Some(launcher) = self.explore.launcher.get() {
+            launcher(self, actual, folder, &a.base, &a.base_commit, stem, prompt)?
+        } else {
+            let d = self;
+            let agent = actual;
+            let repo = folder;
+            let base = a.base.as_str();
+            let commit = a.base_commit.as_str();
+            if !crate::launcher::launchable_agents().contains(&agent) {
+                bail!("{agent} isn't set up on the machine (run `styr setup`)");
+            }
+            // Started restricted, with the agent's own flags, or not at all.
+            let r = restriction(agent, d.explore.help(agent).as_deref())
+                .map_err(|e| anyhow::anyhow!("not started unattended: {e}"))?;
+            let plugin = match agent {
+                AgentKind::Claude => Some(write_night_plugin(&d.nights_dir()?.join("plugin"))?),
+                _ => None,
+            };
+            d.launch_worktree(
+                agent,
+                repo,
+                Some(base),
+                Some(commit),
+                Some(prompt),
+                DeviceId::from(DEVICE),
+                None,
+                None,
+                size,
+                Some(stem),
+                move |title: &str, cwd: &Path, command: &str, launch: &str, ws: Option<&str>| {
+                    let g = d.prepare_store(cwd)?;
+                    let (env, args) = launch_args(&r, &g, plugin.as_deref());
+                    let q = super::shell_quote;
+                    let env: Vec<String> =
+                        env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect();
+                    let args: Vec<String> = args.iter().map(|a| q(a)).collect();
+                    crate::launcher::open_terminal(
+                        title,
+                        cwd,
+                        &format!("{} {command} {}", env.join(" "), args.join(" ")),
+                        launch,
+                        ws,
                     )
                 },
-            )
-        });
-        let session = launcher(self, a.a.agent, folder, &a.base, &a.base_commit, stem, prompt)?;
+            )?
+        };
         let record = self
             .session_branch_record(&session)?
             .context("the attempt's session has no own branch")?;
@@ -2889,13 +2938,48 @@ impl Daemon {
                 let index = a.a.index;
                 match a.a.state.as_str() {
                     "waiting" => {
-                        let skip = if stop_now {
-                            Some("the night stopped before it started".to_owned())
-                        } else if out_of_total {
-                            Some("the night's total budget was used up".to_owned())
+                        use styr_core::usage::{StartChoice, StartState};
+                        let mut queued = None;
+                        let mut substitute = None;
+                        let skip = if stop_now || out_of_total {
+                            let key = format!("night-{id}-{index}");
+                            let _ = self.decide_start(&key, None, StartChoice::Cancel, now);
+                            Some(if stop_now {
+                                "the night stopped before it started".to_owned()
+                            } else {
+                                "the night's total budget was used up".to_owned()
+                            })
                         } else {
-                            self.agent_near(a.a.agent, share, true)
-                                .map(|w| format!("skipped: {w}"))
+                            let (d, id, title, rec) =
+                                (self.clone(), id.to_owned(), n.title.clone(), a.clone());
+                            queued = tokio::task::spawn_blocking(move || {
+                                d.usage_for_attempt(&id, &title, &rec)
+                            })
+                            .await??;
+                            match queued.as_ref() {
+                                Some(start) if start.state == StartState::Ready => {
+                                    substitute = self.claim_night_start(&start.id)?;
+                                    if substitute.is_none() {
+                                        continue;
+                                    }
+                                    None
+                                }
+                                Some(start)
+                                    if start.state.pending()
+                                        || start.state == StartState::Launching =>
+                                {
+                                    continue;
+                                }
+                                Some(start) => Some(
+                                    start
+                                        .note
+                                        .clone()
+                                        .unwrap_or_else(|| "queued start ended".into()),
+                                ),
+                                None => self
+                                    .agent_near(a.a.agent, share, true)
+                                    .map(|w| format!("skipped: {w}")),
+                            }
                         };
                         if let Some(why) = skip {
                             self.update_attempt(id, index, |a| {
@@ -2907,14 +2991,31 @@ impl Daemon {
                             continue;
                         }
                         let (d, row, p, rec) = (self.clone(), n.clone(), plan.clone(), a.clone());
-                        let launched =
-                            tokio::task::spawn_blocking(move || d.launch_attempt(&row, &p, &rec))
-                                .await?;
+                        let actual = substitute.as_ref().map_or(a.a.agent, |(agent, _)| *agent);
+                        let launched = tokio::task::spawn_blocking(move || {
+                            d.launch_attempt(
+                                &row,
+                                &p,
+                                &rec,
+                                substitute
+                                    .as_ref()
+                                    .map(|(agent, why)| (*agent, why.as_str())),
+                            )
+                        })
+                        .await?;
+                        if let Some(start) = queued.as_ref() {
+                            let result = launched
+                                .as_ref()
+                                .map(|(session, ..)| session.clone())
+                                .map_err(|error| anyhow::anyhow!("{error:#}"));
+                            self.complete_usage_start(&start.id, now_ms(), result)?;
+                        }
                         match launched {
                             Ok((session, branch, tree, base_commit)) => {
                                 let at = now_ms();
                                 self.update_attempt(id, index, |a| {
                                     a.a.state = "running".into();
+                                    a.a.agent = actual;
                                     a.a.session = Some(session.to_string());
                                     a.a.branch = Some(branch);
                                     a.a.started_ms = Some(at);

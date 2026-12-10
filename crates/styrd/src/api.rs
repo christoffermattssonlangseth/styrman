@@ -395,6 +395,12 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             "/v1/resume/continued",
             post(resume_record).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/v1/usage/starts/{id}",
+            get(usage_start_get)
+                .post(usage_start_post)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/v1/live", get(live_snapshot))
         .route("/v1/brief/{session}", get(session_brief))
         .route(
@@ -772,6 +778,40 @@ async fn admin_submit(
         st.daemon.push_to_devices(&n, true).await;
     });
     (StatusCode::ACCEPTED, Json(request)).into_response()
+}
+
+async fn usage_start_get(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match st.daemon.usage_start(&id, Some(&device)) {
+        Ok(start) => Json(start).into_response(),
+        Err(e) => error(StatusCode::NOT_FOUND, &e.to_string()),
+    }
+}
+
+async fn usage_start_post(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(choice): Json<styr_core::usage::StartChoice>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match st
+        .daemon
+        .decide_start(&id, Some(&device), choice, styr_core::event::now_ms())
+    {
+        Ok(start) => Json(start).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
+    }
 }
 
 async fn admin_decide(
@@ -1636,6 +1676,11 @@ impl Connection {
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
                     Ok(BusMsg::NotesChanged) => send(tx, &self.daemon.notes_message()?).await?,
+                    Ok(BusMsg::UsageQueueChanged) => {
+                        if let Ok(starts) = self.daemon.starts_for(Some(self.device.as_str())) {
+                            send(tx, &ServerMsg::UsageQueue { starts }).await?;
+                        }
+                    }
                     Ok(BusMsg::JobsChanged) => {
                         let (d, device) = (self.daemon.clone(), self.device.as_str().to_owned());
                         self.spawn_job(move || match d.check(&device, Need::Read, None) {
@@ -2209,6 +2254,27 @@ impl Connection {
                 tracing::info!(device = %self.device, %kind, set = token.is_some(), "Live Activity token");
                 Ok(())
             }
+            ClientMsg::GetUsageQueue => {
+                self.orchestration_reply(
+                    tx,
+                    self.daemon
+                        .starts_for(Some(self.device.as_str()))
+                        .map(|starts| ServerMsg::UsageQueue { starts }),
+                )
+                .await
+            }
+            ClientMsg::DecideStart { id, choice } => {
+                let result = self
+                    .daemon
+                    .decide_start(
+                        &id,
+                        Some(self.device.as_str()),
+                        choice,
+                        styr_core::event::now_ms(),
+                    )
+                    .map(|_| ());
+                action_reply(tx, result).await
+            }
             ClientMsg::GetUsage => {
                 let daemon = self.daemon.clone();
                 self.spawn_job(move || {
@@ -2350,97 +2416,60 @@ impl Connection {
                 model,
                 effort,
             } => {
-                let first = prompt
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_owned);
-                let sized = crate::daemon::sizes::SizeRequest {
-                    size,
-                    model,
-                    effort,
+                let cwd = if worktree {
+                    match self.daemon.job_repo_for(actor, &cwd, false) {
+                        Ok(path) => path.to_string_lossy().into_owned(),
+                        Err(error) => {
+                            return send(
+                                tx,
+                                &ServerMsg::Error {
+                                    message: format!("{error:#}"),
+                                    id: None,
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    cwd
                 };
-                let first_agent = agent;
-                let start = |agent, prompt: Option<String>| {
-                    let device = self.device.as_str().into();
-                    // A model named for the first agent isn't one for the one it's
-                    // compared with: that one gets the size alone.
-                    let sized = match agent == first_agent {
-                        true => sized.clone(),
-                        false => crate::daemon::sizes::SizeRequest {
-                            model: None,
-                            ..sized.clone()
+                let daemon = self.daemon.clone();
+                let device = self.device.as_str().into();
+                let owner = person.map(str::to_owned);
+                self.spawn_job(move || {
+                    let result = daemon.submit_usage_session(
+                        crate::daemon::usage_queue::SessionLaunch {
+                            agent,
+                            cwd,
+                            prompt,
+                            device,
+                            owner,
+                            worktree,
+                            parent: None,
+                            workspace: None,
+                            base: None,
+                            size: crate::daemon::sizes::SizeRequest {
+                                size,
+                                model,
+                                effort,
+                            },
+                            goal,
+                            compare,
+                            size_prompt: None,
                         },
-                    };
-                    let (agent, size) =
-                        self.daemon
-                            .choose_size(agent, &sized, prompt.as_deref())?;
-                    if worktree {
-                        let repo = self.daemon.job_repo_for(actor, &cwd, false)?;
-                        self.daemon.start_worktree_session(
-                            agent,
-                            &repo.to_string_lossy(),
-                            None,
-                            prompt,
-                            device,
-                            None,
-                            person.as_deref(),
-                            size,
-                        )
-                    } else {
-                        self.daemon.start_session(
-                            agent,
-                            &cwd,
-                            prompt,
-                            device,
-                            person.as_deref(),
-                            size,
-                        )
-                    }
-                };
-                match start(agent, prompt.clone()) {
-                    Ok(session) => {
-                        send(
-                            tx,
-                            &ServerMsg::SessionStarting {
-                                session: session.clone(),
-                            },
-                        )
-                        .await?;
-                        let mut members = vec![session.clone()];
-                        let mut problem = None;
-                        if let Some(other) = compare.filter(|_| first.is_some()) {
-                            match start(other, first.clone()) {
-                                Ok(s) => members.push(s),
-                                Err(e) => {
-                                    problem = Some(format!("{other} couldn't be started: {e:#}"))
-                                }
-                            }
-                        }
-                        if let Some(text) = first.filter(|_| goal || compare.is_some()) {
-                            if let Err(e) = self.daemon.brief_from_start(&session, &text, &members)
-                            {
-                                problem.get_or_insert(format!("The goal wasn't saved: {e:#}"));
-                            }
-                        }
-                        match problem {
-                            Some(message) => {
-                                send(tx, &ServerMsg::Error { message, id: None }).await
-                            }
-                            None => Ok(()),
-                        }
-                    }
-                    Err(e) => {
-                        send(
-                            tx,
-                            &ServerMsg::Error {
-                                message: format!("{e:#}"),
-                                id: None,
-                            },
-                        )
-                        .await
-                    }
-                }
+                        false,
+                        false,
+                    );
+                    vec![match result {
+                        Ok(Ok(session)) => ServerMsg::SessionStarting { session },
+                        Ok(Err(start)) => ServerMsg::StartQueued { start },
+                        Err(e) => ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    }]
+                });
+                Ok(())
             }
             ClientMsg::Unsubscribe { session } => {
                 self.subs.remove(&session);
@@ -2917,6 +2946,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
     match msg {
         ClientMsg::ListSessions
         | ClientMsg::GetUsage
+        | ClientMsg::GetUsageQueue
+        | ClientMsg::DecideStart { .. }
         | ClientMsg::GetRules
         | ClientMsg::GetNotes
         | ClientMsg::GetAllowRules

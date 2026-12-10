@@ -203,6 +203,14 @@ impl AgentBudget {
         }
     }
 
+    pub fn probe_confirms_availability(&self, window: &BudgetWindow, now: i64) -> bool {
+        self.probe_ok_ms.is_some_and(|at| {
+            window.uncertain(now)
+                && at >= window.observed_at_ms
+                && now.saturating_sub(at) < 30 * 60_000
+        })
+    }
+
     /// Room left (0..=1) at `now`: the tightest window; None when nothing is known.
     pub fn room(&self, now: i64) -> Option<f64> {
         if self.out.as_ref().is_some_and(|o| o.active(now)) {
@@ -210,6 +218,7 @@ impl AgentBudget {
         }
         self.windows
             .iter()
+            .filter(|w| w.used_fraction < 1.0 || !self.probe_confirms_availability(w, now))
             .map(|w| 1.0 - Self::used(w, now))
             .reduce(f64::min)
             .map(|r| r.clamp(0.0, 1.0))

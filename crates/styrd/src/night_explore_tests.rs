@@ -1261,7 +1261,7 @@ async fn a_restarted_daemon_picks_the_night_up_and_skips_agents_near_their_limit
     let rec = d.explore_row(&id).unwrap().attempts[0].clone();
     let n = d.night_row(&id).unwrap();
     let plan = Plan::parse(&n.plan_yaml).unwrap();
-    let (session, branch, tree, _) = d.launch_attempt(&n, &plan, &rec).unwrap();
+    let (session, branch, tree, _) = d.launch_attempt(&n, &plan, &rec, None).unwrap();
     d.update_attempt(&id, 0, |a| {
         a.a.state = "running".into();
         a.a.session = Some(session.to_string());
@@ -1318,7 +1318,7 @@ async fn night_with_a_running_attempt(
     let rec = d.explore_row(&id).unwrap().attempts[0].clone();
     let n = d.night_row(&id).unwrap();
     let plan = Plan::parse(&n.plan_yaml).unwrap();
-    let (session, branch, tree, _) = d.launch_attempt(&n, &plan, &rec).unwrap();
+    let (session, branch, tree, _) = d.launch_attempt(&n, &plan, &rec, None).unwrap();
     d.update_attempt(&id, 0, |a| {
         a.a.state = "running".into();
         a.a.session = Some(session.to_string());

@@ -536,6 +536,8 @@ enum ServerMsg: Decodable, Sendable {
     case error(String, id: String? = nil)
     case folders(FolderListing)
     case sessionStarting(session: String)
+    case usageQueue([UsageStart])
+    case startQueued(UsageStart)
     /// The reply being written right now (nil: none), read off the agent's terminal.
     case preview(session: String, text: String?, status: WorkStatus?)
     /// The session's terminal screen, while this phone watches it.
@@ -597,6 +599,7 @@ enum ServerMsg: Decodable, Sendable {
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
+        case starts, start
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs, brief, notes, table
@@ -623,6 +626,8 @@ enum ServerMsg: Decodable, Sendable {
                               cert: try? c.decodeIfPresent(String.self, forKey: .lanCert)),
                 resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false,
                 shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false)
+        case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
+        case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
         case "session_updated": self = .sessionUpdated(try c.decode(SessionSummary.self, forKey: .session))
@@ -730,6 +735,8 @@ enum ServerMsg: Decodable, Sendable {
 enum ClientMsg: Encodable, Sendable {
     case listSessions
     case getUsage
+    case getUsageQueue
+    case decideStart(id: String, choice: UsageStartChoice)
     case subscribe(session: String, sinceSeq: UInt64)
     case unsubscribe(session: String)
     case resolvePermission(session: String, request: String, option: String)
@@ -841,12 +848,18 @@ enum ClientMsg: Encodable, Sendable {
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
         case repo, key, pinned, job, run, sha256, worktree, action
-        case miles, coins, size
+        case miles, coins, size, choice
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: K.self)
         switch self {
+        case .getUsageQueue:
+            try c.encode("get_usage_queue", forKey: .type)
+        case .decideStart(let id, let choice):
+            try c.encode("decide_start", forKey: .type)
+            try c.encode(id, forKey: .id)
+            try c.encode(choice, forKey: .choice)
         case .getUsage:
             try c.encode("get_usage", forKey: .type)
         case .setNotifications(let on, let finished):

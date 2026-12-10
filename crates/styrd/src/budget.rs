@@ -372,11 +372,13 @@ pub fn one_line(s: &str) -> String {
     crate::push::shorten(l, 160)
 }
 
+#[cfg(not(test))]
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
 /// Read every source now.
+#[cfg(not(test))]
 pub fn read(seen: &Seen, now: i64) -> Budget {
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -584,7 +586,7 @@ impl crate::daemon::Daemon {
     }
 
     pub(crate) fn probe_if_unsure(&self, reading: &AgentBudget, now: i64) -> bool {
-        if reading.out.is_some() || !reading.verified {
+        if reading.out.is_some() || !(reading.verified || reading.installed) {
             return false;
         }
         if !reading.windows.is_empty() && !reading.windows.iter().any(|w| w.uncertain(now)) {
@@ -675,7 +677,10 @@ impl crate::daemon::Daemon {
             return b;
         }
         let now = styr_core::event::now_ms();
+        #[cfg(not(test))]
         let mut b = read(&self.budget_seen(), now);
+        #[cfg(test)]
+        let mut b = assemble(&[], None, None, &self.budget_seen(), now);
         for v in self.agent_versions() {
             let name = agent_name(v.agent);
             if let Some(a) = b.agents.iter_mut().find(|a| a.agent == name) {

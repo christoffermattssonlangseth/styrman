@@ -211,6 +211,11 @@ impl PushPlatform {
 pub enum ClientMsg {
     ListSessions,
     GetUsage,
+    GetUsageQueue,
+    DecideStart {
+        id: String,
+        choice: crate::usage::StartChoice,
+    },
     GetRules,
     SetRule {
         scope: String,
@@ -646,8 +651,18 @@ pub struct UsagePace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
-    SessionBranches { branches: Vec<crate::branches::SessionBranch> },
-    SessionBranchReviewed { result: crate::branches::BranchResult },
+    SessionBranches {
+        branches: Vec<crate::branches::SessionBranch>,
+    },
+    UsageQueue {
+        starts: Vec<crate::usage::QueuedStart>,
+    },
+    StartQueued {
+        start: crate::usage::QueuedStart,
+    },
+    SessionBranchReviewed {
+        result: crate::branches::BranchResult,
+    },
     Rules {
         rules: Vec<Rule>,
     },

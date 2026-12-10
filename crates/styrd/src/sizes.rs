@@ -114,6 +114,13 @@ pub(crate) fn task_size(
     })
 }
 
+fn same_launch_model(agent: AgentKind, chosen: &str, actual: &str) -> bool {
+    chosen.eq_ignore_ascii_case(actual)
+        || (agent == AgentKind::Claude
+            && matches!(chosen, "haiku" | "sonnet" | "opus")
+            && actual.starts_with(&format!("claude-{chosen}-")))
+}
+
 /// `~/work/app` for a path in the home directory.
 fn tilde(p: &str) -> String {
     match std::env::var("HOME") {
@@ -390,6 +397,7 @@ impl Daemon {
             session: session.clone(),
             agent,
             choice: choice.clone(),
+            reported_model: None,
             repo,
             started_ms: now,
             asker: asker.cloned(),
@@ -412,6 +420,35 @@ impl Daemon {
         if let Err(error) = g.store.save_size_record(&record) {
             tracing::warn!(%error, %session, "couldn't save the session's size");
         }
+    }
+
+    pub(crate) fn record_reported_launch_model(
+        &self,
+        session: &SessionId,
+        actual: &str,
+    ) -> Result<()> {
+        let mut g = self.lock();
+        let Some(mut record) = g.store.size_record(session)? else {
+            return Ok(());
+        };
+        if record.reported_model.is_some() {
+            return Ok(());
+        }
+        record.reported_model = Some(actual.into());
+        if let Some(chosen) = record.choice.model.as_deref()
+            && !same_launch_model(record.agent, chosen, actual)
+        {
+            let mismatch = format!(
+                "Requested model {chosen}. {} reported starting on {actual}.",
+                crate::budget::display_name(crate::budget::agent_name(record.agent)),
+            );
+            let note = record.choice.substitution.get_or_insert_with(String::new);
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(&mismatch);
+        }
+        g.store.save_size_record(&record)
     }
 
     pub fn size_of(&self, session: &SessionId) -> Option<SizeChoice> {
@@ -635,6 +672,17 @@ mod tests {
             d.size_of(&"s1".into()).unwrap().model.as_deref(),
             Some("haiku")
         );
+        d.record_reported_launch_model(&"s1".into(), "claude-sonnet-4-6")
+            .unwrap();
+        assert_eq!(
+            d.size_of(&"s1".into()).unwrap().substitution.as_deref(),
+            Some("Requested model haiku. Claude reported starting on claude-sonnet-4-6.")
+        );
+        assert!(same_launch_model(
+            AgentKind::Claude,
+            "sonnet",
+            "claude-sonnet-4-6"
+        ));
 
         let o = |turns, error, checks| Outcome {
             turns,

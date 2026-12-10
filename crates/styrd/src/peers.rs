@@ -50,6 +50,7 @@ pub enum AskOutcome {
     Reply(String),
     /// Delivered or queued; not waiting for a reply.
     Sent,
+    Queued(Box<styr_core::usage::QueuedStart>),
     /// No reply within the time limit (the message was delivered).
     TimedOut,
     /// A helper started for the question never took it.
@@ -183,19 +184,38 @@ impl Daemon {
                 self.count_send(&key, true)?;
                 let message = labelled(from.as_ref(), text);
                 let mut bus = self.subscribe();
-                // The size (if any) is judged on the question itself, not its label.
-                let (agent, size) = self.choose_size_for(agent, size, Some(text), true)?;
-                let id = self.start_session_in(
+                let launch = crate::daemon::usage_queue::SessionLaunch {
                     agent,
-                    &cwd.to_string_lossy(),
-                    Some(message.clone()),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    prompt: Some(message.clone()),
+                    parent: from.as_ref().map(|s| s.id.clone()),
+                    workspace: workspace.map(str::to_owned),
+                    worktree: false,
+                    base: None,
+                    size: size.clone(),
+                    size_prompt: Some(text.into()),
                     device,
-                    workspace,
-                    size,
-                )?;
-                if let Some(f) = &from {
-                    self.remember_helper(&f.id, agent, &id);
-                }
+                    owner: None,
+                    goal: false,
+                    compare: None,
+                };
+                let daemon = self.clone();
+                let id = match tokio::task::spawn_blocking(move || {
+                    daemon.submit_usage_session(launch, false, false)
+                })
+                .await??
+                {
+                    Ok(id) => id,
+                    Err(start) => {
+                        if let Some(from) = &from {
+                            self.note(
+                                from,
+                                format!("Helper start queued as {}. {}", start.id, start.reason),
+                            );
+                        }
+                        return Ok(AskOutcome::Queued(Box::new(start)));
+                    }
+                };
                 let target = self.summary(&id)?.context("the new session vanished")?;
                 if let Some(f) = &from {
                     self.note(
@@ -341,7 +361,7 @@ impl Daemon {
                         None => format!("{} stopped with an error", who(target)),
                     },
                 ),
-                AskOutcome::Sent => {}
+                AskOutcome::Sent | AskOutcome::Queued(_) => {}
             }
         }
         outcome
@@ -357,50 +377,57 @@ impl Daemon {
         }
     }
 
-    /// `styr new`. Run by an agent (`launch` is its terminal), the new session is
-    /// that agent's helper, as if it had asked it: its first prompt comes from the
-    /// agent and phones show it under the agent's session.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_from_cli(
+    pub(crate) async fn start_cli_request(
         self: &Arc<Self>,
         agent: AgentKind,
-        cwd: &str,
+        cwd: std::path::PathBuf,
         prompt: Option<String>,
-        launch: Option<&str>,
-        workspace: Option<&str>,
-        worktree: Option<Option<&str>>,
-        size: &crate::daemon::sizes::SizeRequest,
-    ) -> Result<SessionId> {
-        let from = launch.and_then(|l| self.session_of_launch(l));
-        let (agent, size) = self.choose_size_for(agent, size, prompt.as_deref(), from.is_some())?;
-        let device = match &from {
-            Some(f) => DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", f.id).as_str()),
-            None => "cli".into(),
-        };
-        let id = if let Some(base) = worktree {
-            let owner = self.job_owner(None)?;
-            self.start_worktree_session(
+        launch: Option<String>,
+        workspace: Option<String>,
+        worktree: bool,
+        base: Option<String>,
+        size: crate::daemon::sizes::SizeRequest,
+        wait_ok: bool,
+        terminal: bool,
+    ) -> Result<styr_core::ipc::Response> {
+        let d = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let parent = launch
+                .as_deref()
+                .and_then(|l| d.session_of_launch(l))
+                .map(|s| s.id);
+            let device = parent.as_ref().map_or_else(
+                || DeviceId::from("cli"),
+                |id| DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{id}").as_str()),
+            );
+            let owner = if worktree { d.job_owner(None)? } else { None };
+            let launch = crate::daemon::usage_queue::SessionLaunch {
                 agent,
-                cwd,
-                base,
+                cwd: cwd.to_string_lossy().into_owned(),
                 prompt,
-                device,
+                parent,
                 workspace,
-                owner.as_deref(),
+                worktree,
+                base,
                 size,
-            )?
-        } else {
-            self.start_session_in(agent, cwd, prompt, device, workspace, size)?
-        };
-        if let Some(f) = &from {
-            self.remember_helper(&f.id, agent, &id);
-        }
-        Ok(id)
+                size_prompt: None,
+                device,
+                owner,
+                goal: false,
+                compare: None,
+            };
+            Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
+                Ok(session) => d.session_start_response(session),
+                Err(start) => styr_core::ipc::Response::QueuedStart { start },
+            })
+        })
+        .await?
     }
 
     /// `asker` started `helper` to ask it something: kept on disk, so the helper
     /// stays under it after a restart, and after you talk to the helper yourself.
-    fn remember_helper(&self, asker: &SessionId, agent: AgentKind, helper: &SessionId) {
+    pub(crate) fn remember_helper(&self, asker: &SessionId, agent: AgentKind, helper: &SessionId) {
         self.peer_state
             .helpers
             .lock()

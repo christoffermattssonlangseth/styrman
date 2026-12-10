@@ -19,6 +19,7 @@ mod results;
 mod service;
 mod setup;
 mod unread_menus;
+mod usage_cli;
 mod voice;
 
 use anyhow::{Context, Result, bail};
@@ -213,6 +214,12 @@ enum Cmd {
     },
     /// List sessions known to styrd.
     Status {
+        /// Show queued starts and recent routing decisions.
+        #[arg(long)]
+        queued: bool,
+        /// Cancel a queued start by ID.
+        #[arg(long)]
+        cancel_start: Option<String>,
         /// Include sessions that are not shared with the phone.
         #[arg(short, long)]
         all: bool,
@@ -278,6 +285,9 @@ enum Cmd {
     /// Start an agent in a folder in a new cmux tab (in this workspace when run inside cmux), shared with the phone
     /// (what the phone's New session does).
     New {
+        /// Allow a large task to wait for a nearby quota reset.
+        #[arg(long)]
+        wait_ok: bool,
         #[arg(long)]
         worktree: bool,
         /// Local base branch (defaults to the current branch).
@@ -1099,7 +1109,19 @@ fn main() -> Result<()> {
                 on: state == "on",
             })?;
         }
-        Cmd::Status { all, json } => {
+        Cmd::Status {
+            cancel_start: Some(id),
+            ..
+        } => {
+            usage_cli::print_start(&usage_cli::decide(
+                &id,
+                styr_core::usage::StartChoice::Cancel,
+            )?);
+        }
+        Cmd::Status {
+            queued: true, json, ..
+        } => usage_cli::show(json)?,
+        Cmd::Status { all, json, .. } => {
             let Response::Sessions { sessions } = call(Request::ListSessions {
                 include_unshared: all,
             })?
@@ -1110,6 +1132,7 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&sessions)?);
             } else {
                 print_sessions(&sessions, all);
+                let _ = usage_cli::show(false);
                 if let Ok(Response::Diagnostics { warnings, .. }) =
                     client().call(&Request::Diagnostics)
                 {
@@ -1312,6 +1335,7 @@ fn main() -> Result<()> {
                     )
                 }
                 Response::AskReply { .. } => println!("sent"),
+                Response::QueuedStart { start } => usage_cli::print_start(&start),
                 other => bail!("unexpected response: {other:?}"),
             }
         }
@@ -1426,9 +1450,33 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::New { agent, dir, prompt, worktree, base, sized } => {
+        Cmd::New {
+            agent,
+            dir,
+            prompt,
+            worktree,
+            base,
+            sized,
+            wait_ok,
+        } => {
+            let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
             let agent = if agent == "auto" {
-                let Response::Picked { agent, why } = call(Request::PickAgent)? else {
+                use styr_core::size::TaskSize;
+                let probe = sized.size.is_some_and(|ask| {
+                    ask.size().unwrap_or_else(|| {
+                        prompt
+                            .as_deref()
+                            .map_or(TaskSize::Medium, |text| styr_core::size::infer(text).0)
+                    }) >= TaskSize::Medium
+                });
+                let pick = if probe {
+                    client()
+                        .with_timeout(Some(std::time::Duration::from_secs(30)))
+                        .call(&Request::PickAgentWithProbe)?
+                } else {
+                    call(Request::PickAgent)?
+                };
+                let Response::Picked { agent, why } = pick else {
                     bail!("unexpected reply from styrd (is it older than this styr?)");
                 };
                 println!("picked {why}");
@@ -1437,19 +1485,46 @@ fn main() -> Result<()> {
                 parse_agent(&agent)?
             };
             let cwd = std::fs::canonicalize(dir.unwrap_or(std::env::current_dir()?))?;
-            let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
             let cmux_workspace = std::env::var("CMUX_WORKSPACE_ID").ok();
             let here = cmux_workspace.is_some();
             // Opening the tab can take longer than the usual 5 s (no cmux: tmux or
             // Terminal instead); timing out here said "failed" for a session that started.
-            let launch_id = std::env::var("STYR_LAUNCH_ID").ok().filter(|s| !s.is_empty());
-            let SizeArgs { size, model, effort } = sized;
+            let launch_id = std::env::var("STYR_LAUNCH_ID")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let SizeArgs {
+                size,
+                model,
+                effort,
+            } = sized;
+            let terminal = usage_cli::terminal();
             let request = if worktree {
                 Request::StartWorktreeSession {
-                    agent, cwd, prompt, base, cmux_workspace, launch_id, size, model, effort,
+                    agent,
+                    cwd,
+                    prompt,
+                    base,
+                    cmux_workspace,
+                    launch_id,
+                    size,
+                    model,
+                    effort,
+                    wait_ok,
+                    terminal,
                 }
             } else {
-                Request::StartSession { agent, cwd, prompt, cmux_workspace, launch_id, size, model, effort }
+                Request::StartSession {
+                    agent,
+                    cwd,
+                    prompt,
+                    cmux_workspace,
+                    launch_id,
+                    size,
+                    model,
+                    effort,
+                    wait_ok,
+                    terminal,
+                }
             };
             let started = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
                 .with_timeout(Some(std::time::Duration::from_secs(60)))
@@ -1474,6 +1549,7 @@ fn main() -> Result<()> {
                         println!("started {session} in a new cmux tab (shared with your phone)");
                     }
                 }
+                Response::QueuedStart { start } => usage_cli::resolve(start, terminal)?,
                 other => bail!("unexpected response: {other:?}"),
             }
         }
@@ -2483,6 +2559,7 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             };
             println!("Claude weekly reserve threshold {}%\nWait limit {} min\nDecision timeout {} min",
                 settings.reserve_percent, settings.wait_minutes, settings.timeout_minutes);
+            Ok(())
         }
 
         "sizes" => {
@@ -2548,7 +2625,7 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
         other => anyhow::bail!(
-            "unknown setting '{other}' (known: agent-watch, brief-time, sizes, size)"
+            "unknown setting '{other}' (known: agent-watch, brief-time, sizes, size, usage)"
         ),
     }
 }
