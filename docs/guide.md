@@ -40,6 +40,8 @@ Without a terminal to answer in, `--fix` skips the questions; `styr doctor --fix
 
 The iPhone and Mac apps: `cd ios && xcodegen && open Styrman.xcodeproj`, then Run on your iPhone, or choose scheme **Styrman** and destination **My Mac (Mac Catalyst)** to run the Mac app (session list on the left, open session on the right; Return sends, Shift-Return starts a new line, `⌘N` new session, `⌘,` settings). To build under your own Apple developer account, put your team and bundle id in `ios/Signing.local.xcconfig` (see `ios/Signing.xcconfig`). Releasing to TestFlight: [`docs/testflight.md`](testflight.md).
 
+With a hardware keyboard, opening or switching conversations puts the cursor in the message composer. Use `⌘←` / `⌘→` to move to the previous or next agent in the same folder when the composer is empty; with a draft they move the text caret instead. `⌘⌥←` / `⌘⌥→` always switch agents. These commands are also in the Mac's **Go** menu and the Workbench command palette.
+
 **Claude Code updates.** Styrman records the Claude Code version each session runs. If it's a version Styrman hasn't been checked with, `styr status`, `styr doctor` and the phone tell you. `styr doctor --live` then checks it end to end with one small Haiku call, and marks the version verified if everything works.
 
 ### Routing `claude`, `agy` and `codex` through Styrman

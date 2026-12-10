@@ -201,6 +201,9 @@ struct MacMainView: View {
                 let activeSessions = conn.sessions.filter { $0.status != .done }
                 let leads = activeSessions.filter { $0.helperOf == nil }
                 Section {
+                    ForEach(conn.usageStarts.filter { $0.state.pending || $0.state == .launching }) { start in
+                        UsageStartRow(start: start) { conn.decideUsageStart(start.id, choice: $0) }
+                    }
                     ForEach(leads) { lead in
                         let helpers = activeSessions
                             .filter { $0.helperOf == lead.id }

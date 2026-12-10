@@ -346,32 +346,64 @@ struct MacUsageSheet: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let providers = connection.usage, !providers.isEmpty {
-                        ForEach(providers) { p in
-                            GroupBox(p.name) {
+                    if !connection.usageStarts.isEmpty {
+                        GroupBox("Queued starts and decisions") {
+                            ForEach(connection.usageStarts) { start in
+                                UsageStartRow(start: start) { connection.decideUsageStart(start.id, choice: $0) }
+                            }
+                        }
+                    }
+                    if let budget = connection.budget {
+                        ForEach(budget.agents) { agent in
+                            GroupBox(agent.name) {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    ForEach(p.windows, id: \.title) { w in
+                                    if let out = agent.out {
+                                        Text(out.message).foregroundStyle(.red)
+                                        Text(readingNote(out.source, at: out.seenAtMs)).font(.caption)
+                                    }
+                                    if let probe = agent.probeOkMs {
+                                        Text(readingNote("Probe succeeded", at: probe)).font(.caption)
+                                    }
+                                    ForEach(agent.windows, id: \.kind) { window in
+                                        let reset = window.resetsAtMs
+                                        let expired = reset.map { $0 <= Int64(Date.now.timeIntervalSince1970 * 1000) && window.observedAtMs < $0 } ?? false
+                                        let used = expired ? 0.0 : window.usedFraction
                                         HStack {
-                                            Text(w.title).font(.callout)
+                                            Text(window.kind)
                                             Spacer()
-                                            Text("\(Int((w.usedFraction * 100).rounded()))% used")
-                                                .font(.caption)
-                                                .monospacedDigit()
-                                                .foregroundStyle(.secondary)
+                                            Text("\(Int((used * 100).rounded()))% used").monospacedDigit()
                                         }
-                                        ProgressView(value: min(max(w.usedFraction, 0), 1))
+                                        ProgressView(value: min(max(used, 0), 1))
+                                        Text(readingNote(expired ? "assumed" : window.source,
+                                                         at: expired ? (reset ?? window.observedAtMs) : window.observedAtMs))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    if agent.out == nil && agent.windows.isEmpty && agent.probeOkMs == nil {
+                                        Text("Usage unknown").foregroundStyle(.secondary)
                                     }
                                 }
                                 .padding(4)
                             }
                         }
+                    } else if let providers = connection.usage, !providers.isEmpty {
+                        ForEach(providers) { provider in
+                            GroupBox(provider.name) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(provider.windows, id: \.title) { window in
+                                        HStack {
+                                            Text(window.title)
+                                            Spacer()
+                                            Text("\(Int((window.usedFraction * 100).rounded()))% used").monospacedDigit()
+                                        }
+                                        ProgressView(value: min(max(window.usedFraction, 0), 1))
+                                    }
+                                    Text(readingNote("Karv", at: provider.observedAtMs)).font(.caption)
+                                }
+                            }
+                        }
                     } else {
-                        ContentUnavailableView(
-                            "No Usage Data",
-                            systemImage: "chart.bar",
-                            description: Text("Usage headroom from Karv appears here when available.")
-                        )
-                        .padding(.top, 40)
+                        ContentUnavailableView("No Usage Data", systemImage: "chart.bar")
+                            .padding(.top, 40)
                     }
                 }
                 .padding()
@@ -379,6 +411,11 @@ struct MacUsageSheet: View {
         }
         .frame(width: 460, height: 420)
         .onAppear { connection.refreshUsage() }
+    }
+
+    private func readingNote(_ source: String, at ms: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+        return "\(source) · \(date.formatted(.relative(presentation: .named)))"
     }
 }
 

@@ -27,3 +27,24 @@ final class FamilyHostTests: XCTestCase {
         XCTAssertEqual(FamilyHost.neighbourEdge(from: "b", to: "a", in: s, crewPosition: { _, _ in (0, 1) }), .trailing)
     }
 }
+
+extension FamilyHostTests {
+    func testKeyboardSwitchOrCaret() {
+        XCTAssertTrue(AgentNavigation.shouldSwitch(text: "", forced: false))
+        XCTAssertFalse(AgentNavigation.shouldSwitch(text: "draft", forced: false))
+        XCTAssertFalse(AgentNavigation.shouldSwitch(text: " ", forced: false))
+        XCTAssertTrue(AgentNavigation.shouldSwitch(text: "draft", forced: true))
+    }
+
+    func testKeyboardNeighbourTargets() {
+        let sessions = [session("new", cwd: "/r", created: 3), session("old", cwd: "/r", created: 1),
+                        session("mid", cwd: "/r", created: 2), session("elsewhere", cwd: "/other", created: 2)]
+        XCTAssertEqual(AgentNavigation.target(from: "mid", direction: -1, sessions: sessions, position: { _ in nil }), "old")
+        XCTAssertEqual(AgentNavigation.target(from: "mid", direction: 1, sessions: sessions, position: { _ in nil }), "new")
+        XCTAssertNil(AgentNavigation.target(from: "old", direction: -1, sessions: sessions, position: { _ in nil }))
+        let positions = ["new": 0, "mid": 1, "old": 2, "elsewhere": 3]
+        XCTAssertEqual(AgentNavigation.target(from: "mid", direction: -1, sessions: sessions, position: { positions[$0] }), "new")
+        XCTAssertEqual(AgentNavigation.target(from: "mid", direction: 1, sessions: sessions, position: { positions[$0] }), "old")
+        XCTAssertNil(AgentNavigation.target(from: "old", direction: 1, sessions: sessions, position: { positions[$0] }))
+    }
+}

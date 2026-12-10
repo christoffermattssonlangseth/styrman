@@ -49,14 +49,14 @@ struct CrewGraph: Equatable {
 
     /// The most helpers the strip draws; the rest are a "+N" at the end, so a big
     /// crew never makes the strip wider than a phone.
-    static let maxShownHelpers = 4
+    static let maxShownHelpers = 12
 
     /// The helpers the strip draws, in their usual order: anyone waiting for you
     /// first, then those working, then the rest; finished ones are left out first.
     var shownHelpers: [CrewMember] {
-        let limit = askedBy == nil ? Self.maxShownHelpers : Self.maxShownHelpers - 1
+        let limit = Self.maxShownHelpers
         guard helpers.count > limit else { return helpers }
-        let rank: (CrewMember) -> Int = { $0.isWaitingForUser ? 0 : $0.isWorking ? 1 : $0.isDone ? 3 : 2 }
+        let rank: (CrewMember) -> Int = { $0.isCurrent ? -1 : $0.isWaitingForUser ? 0 : $0.isWorking ? 1 : $0.isDone ? 3 : 2 }
         let keep = Set(
             helpers.enumerated()
                 .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
@@ -80,12 +80,16 @@ struct CrewGraph: Equatable {
         return Array(shown.dropFirst(shown.count / 2))
     }
 
-    /// Where a member sits in the strip, left to right: the asker, the left helpers,
-    /// the lead, the right helpers. Nil for one not drawn (past the "+n").
+    /// Keep the conversation glide in the original neighbour order, even when
+    /// a helper is hidden by the compact web or reached from the expanded web.
     func position(of id: String) -> Int? {
-        let row = (askedBy.map { [$0] } ?? []) + leftHelpers + [lead] + rightHelpers
+        let split = helpers.count / 2
+        let row = (askedBy.map { [$0] } ?? []) + Array(helpers.prefix(split)) + [lead] + Array(helpers.dropFirst(split))
         return row.firstIndex { $0.id == id }
     }
+
+    /// A node keeps its session ID as the navigation target in either web.
+    var members: [CrewMember] { [lead] + helpers + (askedBy.map { [$0] } ?? []) }
 
     /// True when the session belongs to a crew (has helpers or an `askedBy` peer).
     var shouldShowStrip: Bool {
@@ -210,6 +214,165 @@ struct CrewGraph: Equatable {
             return .inbound
         }
         return .none
+    }
+}
+
+// MARK: - Web geometry
+
+/// Geometry is independent of the animation clock. A wide ellipse has very
+/// uneven spacing at equal angles, so sample by arc length instead.
+struct CrewWebLayout {
+    struct Node: Identifiable {
+        let member: CrewMember
+        let center: CGPoint
+        let avatarSize: CGFloat
+        var id: String { member.id }
+        var frame: CGRect {
+            let side = avatarSize + 10
+            return CGRect(x: center.x - side / 2, y: center.y - side / 2,
+                          width: side, height: side)
+        }
+    }
+
+    let nodes: [Node]
+    let center: CGPoint
+    let radii: CGSize
+    let bounds: CGRect
+    let expanded: Bool
+
+    init(graph: CrewGraph, size: CGSize, expanded: Bool = false, helpers: [CrewMember]? = nil) {
+        self.expanded = expanded
+        let helpers = helpers ?? graph.shownHelpers
+        let left: CGFloat = graph.askedBy == nil ? 4 : (expanded ? 68 : 50)
+        let right: CGFloat = expanded ? 4 : 36
+        let area = CGRect(x: left, y: 0, width: max(1, size.width - left - right), height: size.height)
+        bounds = area
+        let center = CGPoint(x: area.midX, y: area.midY)
+        self.center = center
+        let count = helpers.count
+        let initialSize: CGFloat = expanded ? 30 : count <= 6 ? 20 : count <= 10 ? 17 : 14
+        let leadSize: CGFloat = expanded ? 42 : 26
+        var helperSize = initialSize
+        var bestNodes: [Node] = []
+        var bestRadii = CGSize.zero
+
+        // Try a handful of rotations to keep the tips of the ellipse clear.
+        // At very narrow widths, reduce avatars rather than discarding nodes.
+        while helperSize >= 10 {
+            let margin = (helperSize + 10) / 2 + 3
+            let rx = max(1, area.width / 2 - margin - (expanded ? 26 : 0))
+            let ry = max(1, area.height / 2 - margin - (expanded ? 26 : 0))
+            let radius = CGSize(width: rx, height: ry)
+            var samples = [CGPoint(x: rx, y: 0)]
+            var lengths: [CGFloat] = [0]
+            for i in 1...240 {
+                let a = Double(i) * 2 * .pi / 240
+                let p = CGPoint(x: rx * cos(a), y: ry * sin(a))
+                let prev = samples.last!
+                lengths.append(lengths.last! + hypot(p.x - prev.x, p.y - prev.y))
+                samples.append(p)
+            }
+            let length = lengths.last!
+            var bestClearance = -CGFloat.infinity
+            func consider(_ points: [CGPoint]) {
+                var candidate = [Node(member: graph.lead, center: center, avatarSize: leadSize)]
+                for (member, p) in zip(helpers, points) {
+                    let radial: CGFloat = member.isDone ? 1 : member.isWaitingForUser ? 0.86 : 0.94
+                    candidate.append(Node(member: member,
+                                          center: CGPoint(x: center.x + radial * p.x,
+                                                          y: center.y + radial * p.y),
+                                          avatarSize: helperSize))
+                }
+                var clearance = CGFloat.infinity
+                for i in candidate.indices {
+                    for j in candidate.indices where j > i {
+                        let a = candidate[i].frame
+                        let b = candidate[j].frame
+                        clearance = min(clearance, max(abs(a.midX - b.midX) - (a.width + b.width) / 2,
+                                                       abs(a.midY - b.midY) - (a.height + b.height) / 2))
+                    }
+                }
+                if clearance > bestClearance {
+                    bestClearance = clearance
+                    bestNodes = candidate
+                    bestRadii = radius
+                }
+            }
+            for rotation in 0..<max(1, count == 2 ? 1 : 24) {
+                let points = helpers.indices.map { index in
+                    let fraction = (CGFloat(index) + CGFloat(rotation) / 24) / CGFloat(max(1, count))
+                    let distance = (length * (0.5 + fraction)).truncatingRemainder(dividingBy: length)
+                    let sample = lengths.firstIndex(where: { $0 >= distance }) ?? 0
+                    return samples[sample]
+                }
+                consider(points)
+            }
+            // In the shallow phone header, make room on either side of the
+            // spider instead of crowding the top and bottom of its avatar.
+            if !expanded, count >= 3 {
+                for endpoints in 0...2 {
+                    let remaining = count - endpoints
+                    for inner in [0.27, 0.34, 0.41] {
+                        for outer in [0.72, 0.82, 0.91] {
+                            var points: [CGPoint] = []
+                            if endpoints >= 1 { points.append(CGPoint(x: -rx, y: 0)) }
+                            if endpoints == 2 { points.append(CGPoint(x: rx, y: 0)) }
+                            for row in 0...1 {
+                                let rowCount = row == 0 ? (remaining + 1) / 2 : remaining / 2
+                                for side in 0...1 {
+                                    let onSide = side == row ? (rowCount + 1) / 2 : rowCount / 2
+                                    for i in 0..<onSide {
+                                        let fraction = onSide == 1 ? (inner + outer) / 2
+                                            : inner + (outer - inner) * Double(i) / Double(onSide - 1)
+                                        let x = rx * fraction * (side == 0 ? -1 : 1)
+                                        let y = ry * sqrt(1 - fraction * fraction) * (row == 0 ? -1 : 1)
+                                        points.append(CGPoint(x: x, y: y))
+                                    }
+                                }
+                            }
+                            // Begin at the left tip and follow the threads clockwise.
+                            points.sort {
+                                atan2($0.y / ry, $0.x / rx) < atan2($1.y / ry, $1.x / rx)
+                            }
+                            consider(points)
+                        }
+                    }
+                }
+            }
+            if bestClearance >= 2 || helperSize == 10 { break }
+            helperSize -= 1
+        }
+        if let asker = graph.askedBy {
+            bestNodes.append(Node(member: asker, center: CGPoint(x: left / 2, y: center.y),
+                                  avatarSize: expanded ? 26 : 18))
+        }
+        nodes = bestNodes
+        radii = bestRadii
+    }
+
+    /// Place the current agent's name beside its avatar, choosing the nearby
+    /// space with least interference. The pill itself never covers a node.
+    func markerCenter(for node: Node, size: CGSize) -> CGPoint {
+        let gap: CGFloat = 2
+        let dx = node.frame.width / 2 + size.width / 2 + gap
+        let dy = node.frame.height / 2 + size.height / 2 + gap
+        let p = node.center
+        let candidates = [
+            CGPoint(x: p.x + dx, y: p.y), CGPoint(x: p.x - dx, y: p.y),
+            CGPoint(x: p.x, y: p.y + dy), CGPoint(x: p.x, y: p.y - dy)
+        ].map { point in
+            CGPoint(x: min(max(point.x, size.width / 2 + 2), bounds.maxX - size.width / 2 - 2),
+                    y: min(max(point.y, size.height / 2 + 2), bounds.maxY - size.height / 2 - 2))
+        }
+        func overlap(_ point: CGPoint) -> CGFloat {
+            let rect = CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
+                              width: size.width, height: size.height)
+            return nodes.reduce(0) { total, other in
+                let intersection = rect.intersection(other.frame)
+                return total + (intersection.isNull ? 0 : intersection.width * intersection.height)
+            }
+        }
+        return candidates.min { overlap($0) < overlap($1) } ?? p
     }
 }
 

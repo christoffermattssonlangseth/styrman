@@ -57,6 +57,58 @@ struct CrewModelTests {
         #expect(graph?.hasWaitingMember == true)
     }
 
+    @Test func webFitsAllTwelveHelpersIncludingCrossProjectPeer() {
+        for count in 0...12 {
+            let lead = makeSession(id: "lead", askedBy: "asker")
+            let asker = makeSession(id: "asker", cwd: "/elsewhere")
+            let helpers = (0..<count).map { i in
+                makeSession(id: "h\(i)", status: i == 0 ? "needs_approval" : i == 1 ? "done" : "working",
+                            helperOf: "lead", createdMs: Int64(i))
+            }
+            let graph = CrewGraph.build(for: "lead", in: [lead, asker] + helpers, timelineFor: { _ in nil })!
+            for size in [CGSize(width: 320, height: 88), CGSize(width: 393, height: 88),
+                         CGSize(width: 720, height: 132)] {
+                let layout = CrewWebLayout(graph: graph, size: size)
+                #expect(layout.nodes.count == count + 2)
+                #expect(Set(layout.nodes.map(\.id)) == Set(graph.members.map(\.id)))
+                for (i, node) in layout.nodes.enumerated() {
+                    #expect(CGRect(origin: .zero, size: size).contains(node.frame))
+                    for other in layout.nodes.dropFirst(i + 1) {
+                        #expect(!node.frame.intersects(other.frame), "\(count) helpers, \(size), \(node.id) and \(other.id)")
+                    }
+                }
+                if count >= 2 {
+                    let waiting = layout.nodes.first { $0.member.isWaitingForUser }!
+                    let done = layout.nodes.first { $0.member.isDone }!
+                    func radial(_ node: CrewWebLayout.Node) -> CGFloat {
+                        hypot((node.center.x - layout.center.x) / layout.radii.width,
+                              (node.center.y - layout.center.y) / layout.radii.height)
+                    }
+                    #expect(radial(waiting) < radial(done))
+                }
+            }
+        }
+    }
+
+    @Test func switchingKeepsEveryTargetAndNeighbourOrder() {
+        let sessions = [makeSession(id: "lead", askedBy: "asker"),
+                        makeSession(id: "asker", cwd: "/elsewhere")] + (0..<15).map {
+            makeSession(id: "h\($0)", status: $0 == 14 ? "done" : "working",
+                        helperOf: "lead", createdMs: Int64($0))
+        }
+        let lead = CrewGraph.build(for: "lead", in: sessions, timelineFor: { _ in nil })!
+        let helper = CrewGraph.build(for: "h14", in: sessions, timelineFor: { _ in nil })!
+        #expect(lead.hiddenHelperCount == 3)
+        #expect(helper.shownHelpers.contains(where: { $0.id == "h14" }))
+        for id in lead.members.map(\.id) {
+            #expect(lead.position(of: id) != nil)
+            #expect(lead.position(of: id) == helper.position(of: id))
+        }
+        #expect(lead.position(of: "asker") == 0)
+        #expect(lead.position(of: "h0")! < lead.position(of: "lead")!)
+        #expect(lead.position(of: "h14")! > lead.position(of: "lead")!)
+    }
+
     @Test func crewGraphCollapsesWhenNoHelpersOrAskedBy() {
         let solo = makeSession(id: "solo", agent: "claude", status: "working")
         let graph = CrewGraph.build(for: "solo", in: [solo], timelineFor: { _ in nil }, nowMs: 5_000)

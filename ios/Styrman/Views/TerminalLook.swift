@@ -180,6 +180,9 @@ struct TerminalReplyRow: View {
 
 struct TerminalToolRow: View {
     @Environment(\.terminalFont) private var terminalFont
+    #if !os(macOS)
+    @Environment(\.restoreConversationFocus) private var restoreFocus
+    #endif
     let item: ToolItem
     let cwd: String?
     let agent: AgentKind
@@ -242,7 +245,7 @@ struct TerminalToolRow: View {
         .font(terminalFont)
         .frame(maxWidth: .infinity, alignment: .leading)
         #if !os(macOS)
-        .sheet(isPresented: $open) { ToolDetailView(item: item, title: title) }
+        .sheet(isPresented: $open, onDismiss: restoreFocus) { ToolDetailView(item: item, title: title) }
         #endif
     }
 }

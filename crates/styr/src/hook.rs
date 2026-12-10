@@ -21,6 +21,9 @@ const WAIT_EVENTS: &[&str] = &["StopWait"];
 const RECONNECT_FOR: Duration = Duration::from_secs(3600);
 
 pub fn main(args: &[String]) -> ! {
+    if std::env::var("STYR_PROBE").as_deref() == Ok("1") {
+        std::process::exit(0);
+    }
     let debug = std::env::var_os("STYR_DEBUG").is_some();
     let out = std::panic::catch_unwind(|| run(args));
     let mut code = 0;

@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use styr_core::budget::{
-    AGENTS, AgentBudget, Budget, BudgetOut, BudgetWindow, limit_hit, parse_rfc3339_utc, window_kind,
+    AGENTS, AgentBudget, Budget, BudgetOut, BudgetWindow, Confidence, limit_hit, parse_rfc3339_utc,
+    window_kind,
 };
 use styr_core::phone::UsageProvider;
 
@@ -17,12 +18,22 @@ const STATE_FILE: &str = "budget.json";
 const WEEK_MS: i64 = 7 * 86_400_000;
 
 /// Limit messages Styrman saw in sessions: kept on disk, so a restart remembers.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Seen {
     #[serde(default)]
     pub agents: BTreeMap<String, BudgetOut>,
     #[serde(default)]
     pub sessions: BTreeMap<String, BudgetOut>,
+    #[serde(default)]
+    succeeded: BTreeMap<String, i64>,
+    #[serde(default)]
+    probe_ok: BTreeMap<String, i64>,
+    #[serde(default)]
+    probes: BTreeMap<String, i64>,
+    #[serde(default)]
+    probe_unknown: BTreeMap<String, i64>,
+    #[serde(default)]
+    session_agents: BTreeMap<String, String>,
 }
 
 impl Seen {
@@ -46,6 +57,7 @@ impl Seen {
         let now = out.seen_at_ms;
         let fresh = self.sessions.get(session).is_none_or(|o| !o.active(now));
         self.sessions.insert(session.into(), out.clone());
+        self.session_agents.insert(session.into(), agent.into());
         let a = self
             .agents
             .entry(agent.into())
@@ -55,12 +67,35 @@ impl Seen {
         }
         // Old entries go.
         self.sessions.retain(|_, o| now - o.seen_at_ms < WEEK_MS);
+        self.session_agents
+            .retain(|id, _| self.sessions.contains_key(id));
         fresh
     }
 
     /// The agent worked again: the session's mark goes. True when there was one.
     pub fn clear_session(&mut self, session: &str) -> bool {
+        self.session_agents.remove(session);
         self.sessions.remove(session).is_some()
+    }
+
+    fn success(&mut self, agent: &str, at: i64) -> bool {
+        // An earlier reply can arrive late, and must not undo a subsequent limit.
+        let prior = self.succeeded.entry(agent.into()).or_default();
+        if *prior >= at {
+            return false;
+        }
+        *prior = at;
+        self.sessions.retain(|id, out| {
+            !(self
+                .session_agents
+                .get(id)
+                .is_some_and(|name| name == agent)
+                && out.until_ms.is_none()
+                && out.seen_at_ms < at)
+        });
+        self.session_agents
+            .retain(|id, _| self.sessions.contains_key(id));
+        true
     }
 
     /// The session's mark, while it lasts.
@@ -104,18 +139,24 @@ pub fn assemble(
     let get = |agents: &mut Vec<AgentBudget>, name: &str| -> usize {
         agents.iter().position(|a| a.agent == name).unwrap_or(0)
     };
-    for p in karv {
+    for p in crate::usage::filter_windows(karv.to_vec(), codex.as_deref(), now) {
         let Some(name) = karv_agent(&p.id) else {
             continue;
         };
         let i = get(&mut agents, name);
         for w in &p.windows {
+            let kind = window_kind(w.window_seconds, &w.title);
             agents[i].add(BudgetWindow {
-                kind: window_kind(w.window_seconds, &w.title),
+                kind,
                 used_fraction: w.used_fraction,
                 resets_at_ms: (w.resets_at_ms > 0).then_some(w.resets_at_ms),
                 source: "karv".into(),
                 observed_at_ms: p.observed_at_ms,
+                confidence: if p.estimated {
+                    Confidence::Low
+                } else {
+                    Confidence::Medium
+                },
             });
         }
     }
@@ -135,8 +176,32 @@ pub fn assemble(
         }
     }
     for a in &mut agents {
-        if a.out.as_ref().is_some_and(|o| !o.active(now)) {
+        a.probe_ok_ms = seen.probe_ok.get(&a.agent).copied();
+        let recovered = a.out.as_ref().and_then(|out| {
+            seen.succeeded
+                .get(&a.agent)
+                .copied()
+                .filter(|at| *at > out.seen_at_ms && out.until_ms.is_none_or(|reset| *at >= reset))
+        });
+        if recovered.is_some() || a.out.as_ref().is_some_and(|o| !o.active(now)) {
             a.out = None;
+        }
+        for w in &mut a.windows {
+            *w = w.at(now);
+            // A successful post-reset run supersedes a meter that still says out.
+            if let Some(at) = recovered
+                && w.source == "karv"
+                && w.observed_at_ms <= at
+                && w.used_fraction >= 1.0
+            {
+                *w = BudgetWindow {
+                    used_fraction: 0.0,
+                    source: "assumed".into(),
+                    observed_at_ms: at,
+                    confidence: Confidence::Low,
+                    ..w.clone()
+                };
+            }
         }
     }
     Budget { at_ms: now, agents }
@@ -217,10 +282,12 @@ pub fn codex_windows(codex_home: &Path) -> Option<Vec<BudgetWindow>> {
     let mut best: Option<(i64, Vec<BudgetWindow>)> = None;
     for log in logs {
         let Some(text) = tail(&log) else { continue };
-        let Some(line) = text.lines().rev().find(|l| l.contains("\"rate_limits\"")) else {
-            continue;
-        };
-        let Some((at, ws)) = codex_line(line) else {
+        let Some((at, ws)) = text
+            .lines()
+            .rev()
+            .filter(|l| l.contains("\"rate_limits\""))
+            .find_map(codex_line)
+        else {
             continue;
         };
         if best.as_ref().is_none_or(|(b, _)| at > *b) {
@@ -246,15 +313,21 @@ fn codex_line(line: &str) -> Option<(i64, Vec<BudgetWindow>)> {
                 .map(|s| s * 1000)
                 .or_else(|| w["resets_in_seconds"].as_i64().map(|s| at + s * 1000));
             Some(BudgetWindow {
-                kind: window_kind(minutes.map(|m| m * 60.0), k),
+                kind: window_kind(Some(minutes? * 60.0), k),
                 used_fraction: used.clamp(0.0, 1.0),
                 resets_at_ms: resets,
-                source: "codex-log".into(),
+                source: "agent log".into(),
                 observed_at_ms: at,
+                confidence: Confidence::High,
             })
         })
         .collect();
-    (!ws.is_empty()).then_some((at, ws))
+    // A partially parsed snapshot isn't evidence that a window is absent.
+    let reported = ["primary", "secondary"]
+        .iter()
+        .filter(|k| !rl[*k].is_null())
+        .count();
+    (!ws.is_empty() && ws.len() == reported).then_some((at, ws))
 }
 
 /// The latest limit message in Claude Code's recent transcripts
@@ -325,21 +398,30 @@ pub fn one_line(s: &str) -> String {
     crate::push::shorten(l, 160)
 }
 
+#[cfg(not(test))]
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Read every source now.
-pub fn read(seen: &Seen, now: i64) -> Budget {
-    let codex_home = std::env::var_os("CODEX_HOME")
+#[cfg(not(test))]
+pub(crate) fn local_codex_windows() -> Option<Vec<BudgetWindow>> {
+    std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| home().map(|h| h.join(".codex")));
+        .or_else(|| home().map(|h| h.join(".codex")))
+        .as_deref()
+        .and_then(codex_windows)
+}
+
+/// Read every source now.
+#[cfg(not(test))]
+pub fn read(seen: &Seen, now: i64) -> Budget {
+    let codex = local_codex_windows();
     let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| home().map(|h| h.join(".claude")));
     assemble(
-        &crate::usage::read(),
-        codex_home.as_deref().and_then(codex_windows),
+        &crate::usage::read_raw(),
+        codex,
         claude_home.as_deref().and_then(claude_log_out),
         seen,
         now,
@@ -351,6 +433,10 @@ pub fn read(seen: &Seen, now: i64) -> Budget {
 pub struct BudgetMem {
     seen: Option<Seen>,
     unpushed: std::collections::HashSet<styr_core::ids::SessionId>,
+    #[cfg(test)]
+    probe: Option<std::sync::Arc<crate::usage_probe::Probe>>,
+    #[cfg(test)]
+    pub(crate) fixture: Option<Budget>,
 }
 
 /// "15:00" today, else "Sat 09:00" (local time).
@@ -395,10 +481,7 @@ impl crate::daemon::Daemon {
     pub(crate) fn budget_seen(&self) -> Seen {
         let g = self.budget_mem();
         let s = g.seen.as_ref().expect("loaded");
-        Seen {
-            agents: s.agents.clone(),
-            sessions: s.sessions.clone(),
-        }
+        s.clone()
     }
 
     /// The session is out of budget now: until when, from what message.
@@ -420,7 +503,14 @@ impl crate::daemon::Daemon {
         kind: &styr_core::event::EventKind,
         at: i64,
     ) -> bool {
-        let reply = matches!(kind, styr_core::event::EventKind::AssistantMessage { .. });
+        use styr_core::event::{EventKind, TextMode};
+        let reply = matches!(
+            kind,
+            EventKind::AssistantMessage {
+                mode: TextMode::Final,
+                ..
+            }
+        );
         let text = styr_core::budget::limit_text(kind);
         if text.is_none() && !reply {
             return false;
@@ -432,8 +522,10 @@ impl crate::daemon::Daemon {
         let mut g = self.budget_mem();
         let mem = &mut *g;
         let seen = mem.seen.as_mut().expect("loaded");
+        let mut persist = false;
         let changed = match hit {
             Some(hit) => {
+                persist = true;
                 let fresh = seen.mark(
                     session.as_str(),
                     agent_name(agent),
@@ -449,10 +541,14 @@ impl crate::daemon::Daemon {
                 }
                 fresh
             }
-            None if reply => seen.clear_session(session.as_str()),
+            None if reply => {
+                let cleared = seen.clear_session(session.as_str());
+                persist = seen.success(agent_name(agent), at);
+                cleared
+            }
             None => false,
         };
-        if changed
+        if (changed || persist)
             && let Some(dir) = self.data_dir_path()
             && let Err(error) = seen.save(&dir)
         {
@@ -511,10 +607,140 @@ impl crate::daemon::Daemon {
             .collect()
     }
 
+    pub(crate) fn reserve_reason(
+        &self,
+        agent: styr_core::ids::AgentKind,
+        b: &Budget,
+    ) -> Option<String> {
+        if agent != styr_core::ids::AgentKind::Claude {
+            return None;
+        }
+        self.usage_settings()
+            .reserve_reason(b.agents.iter().find(|a| a.agent == "claude")?)
+    }
+
+    pub(crate) fn probe_if_unsure(&self, reading: &AgentBudget, now: i64) -> bool {
+        if reading
+            .out
+            .as_ref()
+            .is_some_and(|out| out.until_ms.is_some())
+            || !(reading.verified || reading.installed)
+        {
+            return false;
+        }
+        if reading.out.is_none()
+            && !reading.windows.is_empty()
+            && !reading.windows.iter().any(|w| w.uncertain(now))
+        {
+            return false;
+        }
+        let Ok(agent) = reading.agent.parse() else {
+            return false;
+        };
+        #[cfg(not(test))]
+        if crate::usage_probe::disabled(self.data_dir_path().as_deref()) {
+            return false;
+        }
+        #[cfg(not(test))]
+        let probe: &crate::usage_probe::Probe = &crate::usage_probe::run;
+        #[cfg(test)]
+        let Some(fake) = self.budget_mem().probe.clone() else {
+            return false;
+        };
+        #[cfg(test)]
+        let probe: &crate::usage_probe::Probe = fake.as_ref();
+        self.check_usage(agent, now, probe)
+    }
+
+    fn check_usage(
+        &self,
+        agent: styr_core::ids::AgentKind,
+        now: i64,
+        probe: &crate::usage_probe::Probe,
+    ) -> bool {
+        let name = agent_name(agent);
+        {
+            let mut g = self.budget_mem();
+            let seen = g.seen.as_mut().expect("loaded");
+            if seen.probes.get(name).is_some_and(|at| {
+                let interval = if seen.probe_unknown.get(name) == Some(at) {
+                    crate::usage_probe::RETRY_MS
+                } else {
+                    crate::usage_probe::INTERVAL_MS
+                };
+                now.saturating_sub(*at) < interval
+            }) {
+                return false;
+            }
+            seen.probes.insert(name.into(), now);
+            seen.probe_unknown.remove(name);
+            self.save_budget_seen(seen);
+        }
+        let result = probe(agent, now);
+        let mut g = self.budget_mem();
+        let seen = g.seen.as_mut().expect("loaded");
+        match result {
+            crate::usage_probe::Result::Available => {
+                seen.probe_ok.insert(name.into(), now);
+                seen.success(name, now);
+            }
+            crate::usage_probe::Result::Limited(out) => {
+                if seen
+                    .agents
+                    .get(name)
+                    .is_none_or(|o| o.seen_at_ms <= out.seen_at_ms)
+                {
+                    seen.agents.insert(name.into(), out);
+                }
+            }
+            crate::usage_probe::Result::Unknown => {
+                if seen.probes.get(name) == Some(&now) {
+                    seen.probe_unknown.insert(name.into(), now);
+                    self.save_budget_seen(seen);
+                }
+                return false;
+            }
+        }
+        self.save_budget_seen(seen);
+        true
+    }
+
+    fn save_budget_seen(&self, seen: &Seen) {
+        if let Some(dir) = self.data_dir_path()
+            && let Err(error) = seen.save(&dir)
+        {
+            tracing::warn!(%error, "couldn't save budget.json");
+        }
+    }
+
+    pub(crate) fn budget_for_start(&self, agent: styr_core::ids::AgentKind, probe: bool) -> Budget {
+        let mut b = self.budget();
+        if probe
+            && b.agents
+                .iter()
+                .find(|a| a.agent == agent_name(agent))
+                .is_some_and(|a| self.probe_if_unsure(a, b.at_ms))
+        {
+            b = self.budget();
+        }
+        b
+    }
+
     /// Each agent's budget now, with whether it's installed and verified.
     pub fn budget(&self) -> Budget {
+        #[cfg(test)]
+        if let Some(b) = self.budget_mem().fixture.clone() {
+            return b;
+        }
         let now = styr_core::event::now_ms();
-        let mut b = read(&self.budget_seen(), now);
+        #[cfg(not(test))]
+        let mut b = if crate::usage_probe::isolated(self.data_dir_path().as_deref()) {
+            assemble(&[], None, None, &self.budget_seen(), now)
+        } else {
+            read(&self.budget_seen(), now)
+        };
+        #[cfg(test)]
+        let mut b = assemble(&[], None, None, &self.budget_seen(), now);
         for v in self.agent_versions() {
             let name = agent_name(v.agent);
             if let Some(a) = b.agents.iter_mut().find(|a| a.agent == name) {
@@ -547,7 +773,7 @@ pub fn agent_name(a: styr_core::ids::AgentKind) -> &'static str {
 mod tests {
     use super::*;
 
-    const LINE: &str = r#"{"timestamp":"2026-12-08T22:11:07.865Z","ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":13.0,"window_minutes":300,"resets_at":1796772044},"secondary":{"used_percent":94.0,"window_minutes":10080,"resets_at":1796889184},"credits":{"has_credits":false}}}}"#;
+    const LINE: &str = include_str!("../tests/fixtures/codex-rate-limits-dual.jsonl");
 
     #[test]
     fn reads_codexs_newest_rate_limits() {
@@ -568,8 +794,59 @@ mod tests {
         assert_eq!((ws[0].kind.as_str(), ws[0].used_fraction), ("5h", 0.13));
         assert_eq!((ws[1].kind.as_str(), ws[1].used_fraction), ("weekly", 0.94));
         assert_eq!(ws[1].resets_at_ms, Some(1_796_889_184_000));
-        assert_eq!(ws[0].source, "codex-log");
+        assert_eq!(ws[0].source, "agent log");
         assert!(codex_windows(&home.path().join("none")).is_none());
+    }
+
+    #[test]
+    fn weekly_only_codex_suppresses_karv_short_window() {
+        let line = include_str!("../tests/fixtures/codex-rate-limits-weekly.jsonl");
+        let (now, _) = codex_line(line).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/12/08");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-a.jsonl"), format!("{LINE}{line}")).unwrap();
+        let windows = codex_windows(home.path()).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            (windows[0].kind.as_str(), windows[0].used_fraction),
+            ("weekly", 0.01)
+        );
+        let provider = |reset| {
+            serde_json::from_value::<UsageProvider>(serde_json::json!({
+            "id":"codex", "estimated":false, "observed_at_ms":now,
+            "windows":[{"title":"5h Window","used_fraction":1.0,"resets_at_ms":reset,"rolling":false}]
+        })).unwrap()
+        };
+        let plausible = provider(now + 3_600_000);
+        let invalid = provider(now + WEEK_MS);
+        let reading = |p, log, at| {
+            assemble(&[p], log, None, &Seen::default(), at)
+                .agents
+                .remove(1)
+        };
+        // The raw provider payload sent to the app and used by the pipeline
+        // must agree with the consolidated routing budget.
+        assert!(
+            crate::usage::filter_windows(vec![plausible.clone()], Some(&windows), now).is_empty()
+        );
+        assert!(crate::usage::filter_windows(vec![invalid.clone()], None, now).is_empty());
+        let (_, dual) = codex_line(LINE).unwrap();
+        assert_eq!(
+            crate::usage::filter_windows(vec![plausible.clone()], Some(&dual), now).len(),
+            1
+        );
+        let a = reading(plausible.clone(), Some(windows.clone()), now);
+        assert_eq!(a.windows.len(), 1);
+        assert_eq!(a.room(now), Some(0.99));
+        assert_eq!(reading(invalid, None, now).room(now), None);
+        assert_eq!(reading(plausible.clone(), None, now).room(now), Some(0.0));
+        assert_eq!(
+            reading(plausible, Some(windows), now + 7_200_001)
+                .windows
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -627,7 +904,7 @@ mod tests {
         assert_eq!(b.agents[0].room(now), Some(0.0), "claude out");
         let codex = &b.agents[1];
         let weekly = codex.windows.iter().find(|w| w.kind == "weekly").unwrap();
-        assert_eq!(weekly.source, "codex-log", "fresher than Karv's");
+        assert_eq!(weekly.source, "agent log", "fresher than Karv's");
         assert_eq!(b.agents[2].windows[0].kind, "Daily");
         // Saved and loaded.
         let dir = tempfile::tempdir().unwrap();
@@ -638,6 +915,153 @@ mod tests {
                 .session_out("S1", now + 7_200_000)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fake_probe_runs_once_per_agent_per_half_hour() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let d =
+            crate::Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        d.budget_mem().probe = Some(Arc::new(move |_, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            crate::usage_probe::Result::Available
+        }));
+        let mut reading = AgentBudget::new("agy");
+        reading.verified = true;
+        let now = 100_000_000;
+        assert!(d.probe_if_unsure(&reading, now));
+        assert!(!d.probe_if_unsure(&reading, now + 29 * 60_000));
+        assert!(d.probe_if_unsure(&reading, now + 30 * 60_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(d.budget_seen().probe_ok["agy"], now + 30 * 60_000);
+    }
+
+    #[test]
+    fn unknown_reset_clears_on_reply_or_probe_and_unknown_probe_retries() {
+        use crate::usage_probe::Result;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let d =
+            crate::Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = 100_000_000;
+        let mark = BudgetOut {
+            until_ms: None,
+            seen_at_ms: now,
+            message: "quota reached".into(),
+            source: "session".into(),
+        };
+        let mut seen = Seen::default();
+        seen.mark("s", "agy", mark.clone());
+        seen.success("agy", now - 1);
+        assert!(
+            assemble(&[], None, None, &seen, now).agents[2]
+                .out
+                .is_some()
+        );
+        seen.success("agy", now + 1);
+        assert!(
+            assemble(&[], None, None, &seen, now + 1).agents[2]
+                .out
+                .is_none()
+        );
+        assert!(seen.session_out("s", now + 1).is_none());
+
+        seen.mark(
+            "s",
+            "agy",
+            BudgetOut {
+                seen_at_ms: now + 2,
+                ..mark
+            },
+        );
+        let mut reading = assemble(&[], None, None, &seen, now + 2).agents.remove(2);
+        reading.verified = true;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        {
+            let mut mem = d.budget_mem();
+            mem.seen = Some(seen);
+            mem.probe = Some(Arc::new(move |_, _| {
+                if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Result::Unknown
+                } else {
+                    Result::Available
+                }
+            }));
+        }
+        let start = now + 3;
+        assert!(!d.probe_if_unsure(&reading, start));
+        assert!(!d.probe_if_unsure(&reading, start + 299_999));
+        assert!(d.probe_if_unsure(&reading, start + 300_000));
+        assert!(!d.probe_if_unsure(&reading, start + 600_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let seen = d.budget_seen();
+        assert!(
+            assemble(&[], None, None, &seen, start + 300_000).agents[2]
+                .out
+                .is_none()
+        );
+        assert!(seen.session_out("s", start + 300_000).is_none());
+    }
+
+    #[test]
+    fn expired_reading_becomes_assumed_until_newer_window() {
+        let (_, windows) = codex_line(LINE).unwrap();
+        let reset = windows[1].resets_at_ms.unwrap();
+        let mut newer = windows[1].clone();
+        let budget = assemble(&[], Some(windows), None, &Seen::default(), reset);
+        let weekly = &budget.agents[1].windows[1];
+        assert_eq!(
+            (weekly.source.as_str(), weekly.used_fraction),
+            ("assumed", 0.0)
+        );
+        assert_eq!(weekly.observed_at_ms, reset);
+        assert!(weekly.uncertain(reset));
+        newer.observed_at_ms = reset + 1;
+        newer.resets_at_ms = Some(reset + WEEK_MS);
+        let budget = assemble(&[], Some(vec![newer]), None, &Seen::default(), reset + 1);
+        assert_eq!(budget.agents[1].windows[0].used_fraction, 0.94);
+    }
+
+    #[test]
+    fn agent_quota_and_post_reset_success_outrank_karv() {
+        let at = 100_000;
+        let hit = limit_hit("HTTP 429: Individual quota reached. Resets in 64h", at, 0).unwrap();
+        let reset = at + 64 * 3_600_000;
+        assert_eq!(hit.until_ms, Some(reset));
+        let provider = |fraction| {
+            serde_json::from_value(serde_json::json!({
+                "id": "gemini", "estimated": false, "observed_at_ms": at + 1,
+                "windows": [{"title": "Weekly", "used_fraction": fraction,
+                             "resets_at_ms": reset + WEEK_MS, "rolling": false}]
+            }))
+            .unwrap()
+        };
+        let mut seen = Seen::default();
+        seen.mark(
+            "agy-session",
+            "agy",
+            BudgetOut {
+                until_ms: hit.until_ms,
+                seen_at_ms: at,
+                message: "Individual quota reached".into(),
+                source: "agent error".into(),
+            },
+        );
+        seen.success("agy", reset - 1);
+        let b = assemble(&[provider(0.30)], None, None, &seen, reset - 1);
+        assert_eq!(b.agents[2].room(reset - 1), Some(0.0));
+        seen.success("agy", reset + 1);
+        let b = assemble(&[provider(1.0)], None, None, &seen, reset + 1);
+        assert!(b.agents[2].out.is_none());
+        assert_eq!(b.agents[2].room(reset + 1), Some(1.0));
     }
 
     /// A shared session's agent hits its limit: the session is marked out until

@@ -198,6 +198,14 @@ impl Daemon {
     /// The agent with the most room among those installed (launchable) and
     /// verified, other than `except`, and why.
     pub fn pick_agent(&self, except: Option<&str>) -> Result<(AgentKind, String)> {
+        self.pick_agent_for_size(except, false)
+    }
+
+    pub(crate) fn pick_agent_for_size(
+        &self,
+        except: Option<&str>,
+        probe: bool,
+    ) -> Result<(AgentKind, String)> {
         let launchable = crate::launcher::launchable_agents();
         let candidates: Vec<String> = self
             .handoff_candidates(except)
@@ -214,7 +222,21 @@ impl Daemon {
             );
         }
         let names: Vec<&str> = candidates.iter().map(String::as_str).collect();
-        let (name, why) = styr_core::budget::pick(&self.budget(), &names, now_ms())
+        let mut budget = self.budget();
+        if probe {
+            let mut changed = false;
+            for reading in budget
+                .agents
+                .iter()
+                .filter(|r| names.contains(&r.agent.as_str()))
+            {
+                changed |= self.probe_if_unsure(reading, budget.at_ms);
+            }
+            if changed {
+                budget = self.budget();
+            }
+        }
+        let (name, why) = styr_core::budget::pick(&budget, &names, budget.at_ms)
             .context("every installed agent is out of budget (see `styr usage`)")?;
         let agent = match name.as_str() {
             "agy" => AgentKind::Antigravity,

@@ -111,6 +111,7 @@ final class DaemonConnection {
     private(set) var usage: [UsageProvider]?
     /// Every source per agent (newer Macs); nil from older ones.
     private(set) var budget: Budget?
+    private(set) var usageStarts: [UsageStart] = []
     /// Card decks on this Mac (open ones first).
     var decks: [DeckSummary] = []
     var openDecks: [DeckSummary] { decks.filter { $0.state == .open } }
@@ -599,6 +600,8 @@ final class DaemonConnection {
             self.resumeSupported = resumeSupported
             remember(lan)
             self.usageSupported = usageSupported
+            usageStarts = []
+            send(.getUsageQueue)
             self.host = host
             self.warnings = warnings
             state = .connected
@@ -841,6 +844,12 @@ final class DaemonConnection {
         case .preview(let sid, let text, let status):
             timelines[sid]?.showPreview(text)
             timelines[sid]?.showStatus(status)
+        case .usageQueue(let starts):
+            usageStarts = starts
+        case .startQueued(let start):
+            startPrompt = nil
+            usageStarts.removeAll { $0.id == start.id }
+            usageStarts.insert(start, at: 0)
         case .sessionStarting(let sid):
             // Open it right away; it fills in as the agent starts.
             if let p = startPrompt { timeline(for: sid).addPending(p); startPrompt = nil }
@@ -857,7 +866,7 @@ final class DaemonConnection {
                 break
             }
             // A daemon from before sizes: no Size picker, no Settings editor.
-            if message.contains("unknown variant `get_sizes`") { break }
+            if message.contains("unknown variant `get_sizes`") || message.contains("unknown variant `get_usage_queue`") { break }
             if message.contains("unknown variant `get_session_branches`") {
                 sessionBranchesUnavailable = true
                 sessionBranchesSupported = false
@@ -945,6 +954,10 @@ final class DaemonConnection {
 
     func refreshUsage() {
         if state == .connected && usageSupported { send(.getUsage) }
+    }
+
+    func decideUsageStart(_ id: String, choice: UsageStartChoice) {
+        if state == .connected { send(.decideStart(id: id, choice: choice)) }
     }
 
     // MARK: Rules & Pipeline

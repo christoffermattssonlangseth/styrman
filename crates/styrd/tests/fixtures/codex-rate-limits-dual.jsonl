@@ -1,0 +1,1 @@
+{"timestamp":"2026-12-08T22:11:07.865Z","ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":13.0,"window_minutes":300,"resets_at":1796772044},"secondary":{"used_percent":94.0,"window_minutes":10080,"resets_at":1796889184},"credits":{"has_credits":false}}}}

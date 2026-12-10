@@ -1,10 +1,13 @@
 import SwiftUI
+import GameController
 #if canImport(UIKit)
 import UIKit
 #endif
 
 /// A message box that grows with its text: a vertical `TextField` on the phone and
-/// iPad. In the Mac app it's its own text view, because there SwiftUI's can lock up
+/// iPad without a hardware keyboard. With a hardware keyboard its own text view
+/// handles agent shortcuts before the normal caret movement. On the Mac, SwiftUI
+/// text fields can also lock up
 /// the app: when the app changes the text itself (Return sends and takes the line
 /// break back out, sending clears the box) and the box had scrolled, the text view
 /// re-hit-tests the pointer in the middle of SwiftUI's update, and the update starts
@@ -20,10 +23,41 @@ struct MessageField: View {
     var focus: FocusState<Bool>.Binding? = nil
     /// The Mac: Return without Shift or Option calls this instead of starting a line.
     var onReturn: (() -> Void)? = nil
+    var autoFocusRequest = 0
+    var isComposer = false
+    var inputFocused: Binding<Bool>? = nil
+    var previousAgent: (() -> Void)? = nil
+    var nextAgent: (() -> Void)? = nil
+    @State private var hardwareKeyboard = GCKeyboard.coalesced != nil
+
+    static var otherTextInputFocused: Bool {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).filter(\.isKeyWindow)
+            .contains { window in
+                guard let responder = firstResponder(in: window) else { return false }
+                return responder is UITextInput && (responder as? AgentMessageTextView)?.isComposer != true
+            }
+    }
+
+    private static func firstResponder(in view: UIView) -> UIView? {
+        if view.isFirstResponder { return view }
+        return view.subviews.lazy.compactMap { firstResponder(in: $0) }.first
+    }
 
     var body: some View {
         #if targetEnvironment(macCatalyst)
-        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, focus: focus, onReturn: onReturn)
+        nativeField
+        #else
+        Group {
+            if isComposer && hardwareKeyboard { nativeField } else { swiftUIField }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in hardwareKeyboard = true }
+        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in hardwareKeyboard = GCKeyboard.coalesced != nil }
+        #endif
+    }
+
+    private var nativeField: some View {
+        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, previousAgent: previousAgent, nextAgent: nextAgent)
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
                     Text(placeholder)
@@ -33,18 +67,53 @@ struct MessageField: View {
                         .allowsHitTesting(false)
                 }
             }
-        #else
+    }
+
+    @ViewBuilder private var swiftUIField: some View {
         let field = TextField(placeholder, text: $text, axis: .vertical)
             .textFieldStyle(.plain)
             .font(terminal ? terminalFont : .system(style))
             .foregroundStyle(Theme.textPrimary)
             .lineLimit(lines)
-        if let focus { field.focused(focus) } else { field }
-        #endif
+        if let focus {
+            field.focused(focus)
+                .onKeyPress(keys: [.leftArrow, .rightArrow], phases: .down) { press in
+                    guard press.modifiers == .command || press.modifiers == [.command, .option],
+                          AgentNavigation.shouldSwitch(text: text, forced: press.modifiers.contains(.option)),
+                          let action = press.key == .leftArrow ? previousAgent : nextAgent else { return .ignored }
+                    action()
+                    return .handled
+                }
+        } else { field }
     }
 }
 
-#if targetEnvironment(macCatalyst)
+private final class AgentMessageTextView: UITextView {
+    var previousAgent: (() -> Void)?
+    var nextAgent: (() -> Void)?
+    var isComposer = false
+
+    override var keyCommands: [UIKeyCommand]? {
+        var commands: [UIKeyCommand] = []
+        for (input, action) in [(UIKeyCommand.inputLeftArrow, previousAgent), (UIKeyCommand.inputRightArrow, nextAgent)] {
+            guard action != nil else { continue }
+            for flags in [UIKeyModifierFlags.command, [.command, .alternate]] {
+                guard AgentNavigation.shouldSwitch(text: text ?? "", forced: flags.contains(.alternate)) else { continue }
+                let command = UIKeyCommand(input: input, modifierFlags: flags, action: #selector(switchAgent(_:)))
+                command.discoverabilityTitle = input == UIKeyCommand.inputLeftArrow ? "Previous Agent" : "Next Agent"
+                command.wantsPriorityOverSystemBehavior = true
+                commands.append(command)
+            }
+        }
+        return commands + (super.keyCommands ?? [])
+    }
+
+    @objc private func switchAgent(_ command: UIKeyCommand) {
+        guard AgentNavigation.shouldSwitch(text: text ?? "", forced: command.modifierFlags.contains(.alternate)) else { return }
+        (command.input == UIKeyCommand.inputLeftArrow ? previousAgent : nextAgent)?()
+    }
+}
+
 private struct MacMessageText: UIViewRepresentable {
     @Binding var text: String
     let lines: ClosedRange<Int>
@@ -52,6 +121,11 @@ private struct MacMessageText: UIViewRepresentable {
     let terminal: Bool
     let focus: FocusState<Bool>.Binding?
     let onReturn: (() -> Void)?
+    let autoFocusRequest: Int
+    let isComposer: Bool
+    let inputFocused: Binding<Bool>?
+    let previousAgent: (() -> Void)?
+    let nextAgent: (() -> Void)?
 
     private var uiStyle: UIFont.TextStyle {
         switch style {
@@ -77,7 +151,7 @@ private struct MacMessageText: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+        let view = AgentMessageTextView()
         view.delegate = context.coordinator
         view.backgroundColor = .clear
         view.font = inputFont
@@ -96,6 +170,23 @@ private struct MacMessageText: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
         if view.font != inputFont { view.font = inputFont }
+        if let agentView = view as? AgentMessageTextView {
+            agentView.previousAgent = previousAgent
+            agentView.nextAgent = nextAgent
+            agentView.isComposer = isComposer
+        }
+        if autoFocusRequest != coordinator.autoFocusRequest {
+            coordinator.autoFocusRequest = autoFocusRequest
+            coordinator.later { coordinator in
+                guard coordinator.parent.autoFocusRequest == autoFocusRequest, view.window?.isKeyWindow == true,
+                      view.isEditable, !MessageField.otherTextInputFocused else { return }
+                // A sheet can keep the underlying conversation mounted.
+                var top = view.window?.rootViewController
+                while let presented = top?.presentedViewController, !presented.isBeingDismissed { top = presented }
+                if let top, let topView = top.viewIfLoaded, !view.isDescendant(of: topView) { return }
+                view.becomeFirstResponder()
+            }
+        }
         view.isEditable = context.environment.isEnabled
         view.isSelectable = context.environment.isEnabled
         // Never inside SwiftUI's update: see MessageField.
@@ -129,6 +220,7 @@ private struct MacMessageText: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: MacMessageText
         var wantedFocus = false
+        var autoFocusRequest = 0
         init(_ parent: MacMessageText) { self.parent = parent }
 
         func later(_ work: @escaping (Coordinator) -> Void) {
@@ -145,15 +237,26 @@ private struct MacMessageText: UIViewRepresentable {
             view.scrollRangeToVisible(end)
         }
 
+        func textViewDidBeginEditing(_ view: UITextView) {
+            later { $0.parent.inputFocused?.wrappedValue = true }
+        }
+
+        func textViewDidEndEditing(_ view: UITextView) {
+            later { $0.parent.inputFocused?.wrappedValue = false }
+        }
+
         func textViewDidChange(_ view: UITextView) {
             if parent.text != view.text { parent.text = view.text }
         }
 
         func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText typed: String) -> Bool {
+            #if targetEnvironment(macCatalyst)
             guard typed == "\n", let onReturn = parent.onReturn, !ReturnKey.newLineHeld else { return true }
             onReturn()
             return false
+            #else
+            return true
+            #endif
         }
     }
 }
-#endif

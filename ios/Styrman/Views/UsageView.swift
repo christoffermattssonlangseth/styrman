@@ -9,6 +9,16 @@ struct UsageView: View {
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 ScrollView {
                     VStack(spacing: Theme.Spacing.md) {
+                        if !connection.usageStarts.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("Queued starts and decisions").font(.headline)
+                                ForEach(connection.usageStarts) { start in
+                                    UsageStartRow(start: start) { connection.decideUsageStart(start.id, choice: $0) }
+                                }
+                            }
+                            .padding(Theme.Spacing.lg)
+                            .styrmanCard()
+                        }
                         if connection.state != .connected {
                             ContentUnavailableView(
                                 "Disconnected from Mac",

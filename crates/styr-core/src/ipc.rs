@@ -208,6 +208,15 @@ pub enum Request {
     Agents,
     /// Each agent's budget: usage windows and limit messages (`styr usage`).
     Budget,
+    UsageHistory,
+    UsageQueue,
+    DecideStart {
+        id: String,
+        choice: crate::usage::StartChoice,
+    },
+    UsageConfig {
+        set: Option<(String, u32)>,
+    },
     /// Continue a session's work with another agent in its folder (`styr handoff`);
     /// `to: None` picks the agent with the most room.
     Handoff {
@@ -217,6 +226,7 @@ pub enum Request {
     },
     /// The installed, verified agent with the most room (`styr new auto`).
     PickAgent,
+    PickAgentWithProbe,
     /// Turn the automatic check of new agent versions on, off or loud.
     SetAgentWatch {
         mode: AgentWatchMode,
@@ -392,6 +402,10 @@ pub enum Request {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wait_ok: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminal: bool,
     },
     /// Start `agent` in `cwd` in a new cmux tab, shared with the phone (`styr new`).
     StartSession {
@@ -415,6 +429,10 @@ pub enum Request {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wait_ok: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminal: bool,
     },
     /// `/styr` caught by a `styr <agent>` terminal wrapper (Codex rejects unknown
     /// slash commands before any hook sees them).
@@ -531,7 +549,9 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
-    Branch { review: crate::branches::BranchResult },
+    Branch {
+        review: crate::branches::BranchResult,
+    },
     Checks {
         report: crate::checks::ChecksReport,
     },
@@ -643,6 +663,18 @@ pub enum Response {
     Budget {
         budget: crate::budget::Budget,
     },
+    UsageHistory {
+        averages: Vec<crate::usage::UsageAverage>,
+    },
+    UsageQueue {
+        starts: Vec<crate::usage::QueuedStart>,
+    },
+    QueuedStart {
+        start: crate::usage::QueuedStart,
+    },
+    UsageConfig {
+        settings: crate::budget::UsageSettings,
+    },
     HandedOff {
         session: SessionId,
         agent: AgentKind,
@@ -719,6 +751,8 @@ pub enum Response {
     Ok,
     SessionStarting {
         session: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        substitution: Option<String>,
     },
     Peers {
         /// The asking terminal's own session, if any.

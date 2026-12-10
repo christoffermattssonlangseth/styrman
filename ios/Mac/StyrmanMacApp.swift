@@ -123,6 +123,8 @@ struct StyrmanMacApp: App {
             }
 
             CommandMenu("Go") {
+                AgentNavigationCommands()
+                Divider()
                 if familyIds.count > 1, let activeConn {
                     ForEach(Array(familyIds.prefix(9).enumerated()), id: \.element) { i, id in
                         let label: String = {

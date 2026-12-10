@@ -212,6 +212,11 @@ pub enum ClientMsg {
     Forms { id: String, request: crate::forms::PhoneFormRequest },
     ListSessions,
     GetUsage,
+    GetUsageQueue,
+    DecideStart {
+        id: String,
+        choice: crate::usage::StartChoice,
+    },
     GetRules,
     SetRule {
         scope: String,
@@ -648,8 +653,18 @@ pub struct UsagePace {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Forms { id: String, reply: crate::forms::FormsResponse },
-    SessionBranches { branches: Vec<crate::branches::SessionBranch> },
-    SessionBranchReviewed { result: crate::branches::BranchResult },
+    SessionBranches {
+        branches: Vec<crate::branches::SessionBranch>,
+    },
+    UsageQueue {
+        starts: Vec<crate::usage::QueuedStart>,
+    },
+    StartQueued {
+        start: crate::usage::QueuedStart,
+    },
+    SessionBranchReviewed {
+        result: crate::branches::BranchResult,
+    },
     Rules {
         rules: Vec<Rule>,
     },

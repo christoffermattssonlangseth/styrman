@@ -7,7 +7,7 @@ import Testing
 @MainActor
 struct StyrmanMacTests {
     @Test func macHelpersFamilyOrdersLeadThenHelpers() {
-        let machines = Machines.fixture()
+        let machines = fixtureMachines()
         let sessions = machines.current.sessions
         let family = MacHelpers.family(of: "sess-harbor-claude", in: sessions)
         #expect(family.first == "sess-harbor-claude")
@@ -57,7 +57,7 @@ struct StyrmanMacTests {
         ]
 
         for (suffix, appearanceName, scheme) in appearances {
-            let machines = Machines.fixture()
+            let machines = fixtureMachines()
             let appState = MacAppState()
             appState.selection = .session("sess-harbor-claude")
 
@@ -120,6 +120,41 @@ struct StyrmanMacTests {
                     .environment(machines.current)
             }
         }
+    }
+
+    @Test func decodesWaitingStart() throws {
+        let data = Data("""
+        {"id":"q","title":"night smoke","agent":"codex","reset_ms":1764000000000,
+         "state":"waiting","suggested":"wait","reason":"Usage limit reached"}
+        """.utf8)
+        let start = try JSONDecoder().decode(UsageStart.self, from: data)
+        #expect(start.status.hasPrefix("Queued for Codex"))
+        #expect(start.state.pending)
+        #expect(start.title(for: .cancel) == "Cancel")
+    }
+
+    private func fixtureMachines() -> Machines {
+        let credentials = Credentials(
+            wsURL: URL(string: "ws://localhost:4719/v1/ws")!,
+            token: "sd1.fixture.token", deviceId: "fixture", host: "studio"
+        )
+        let connection = DaemonConnection(fixtureCredentials: credentials)
+        let sessions = try! JSONDecoder().decode([SessionSummary].self, from: Data("""
+        [
+          {"id":"sess-harbor-claude","agent":"claude","native_id":"n1","shared":true,
+           "name":"Retry queue","cwd":"/Users/me/work/harbor","status":"working",
+           "created_ms":1,"updated_ms":2,"last_seq":0},
+          {"id":"sess-harbor-codex","agent":"codex","native_id":"n2","shared":true,
+           "helper_of":"sess-harbor-claude","cwd":"/Users/me/work/harbor","status":"working",
+           "created_ms":2,"updated_ms":3,"last_seq":0},
+          {"id":"sess-lint","agent":"codex","native_id":"n3","shared":true,
+           "cwd":"/Users/me/work/lint","status":"idle","created_ms":1,"updated_ms":3,"last_seq":0},
+          {"id":"sess-checks","agent":"claude","native_id":"n4","shared":true,
+           "cwd":"/Users/me/work/checks","status":"idle","created_ms":1,"updated_ms":3,"last_seq":0}
+        ]
+        """.utf8))
+        connection.applyFixture(sessions: sessions)
+        return Machines(fixture: [connection])
     }
 
     private func capture<V: View>(

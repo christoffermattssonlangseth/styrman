@@ -129,6 +129,7 @@ impl RunTrigger {
 #[serde(rename_all = "snake_case")]
 pub enum JobOutcome {
     Running,
+    Queued,
     /// Commits ahead of base, checks pass: waiting for you.
     Ready,
     /// The agent failed, ran past its budget, or the checks failed. Reviewable
@@ -144,6 +145,7 @@ impl JobOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Queued => "queued",
             Self::Ready => "ready",
             Self::Failed => "failed",
             Self::NoChange => "no_change",
@@ -154,6 +156,7 @@ impl JobOutcome {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "running" => Self::Running,
+            "queued" => Self::Queued,
             "ready" => Self::Ready,
             "failed" => Self::Failed,
             "no_change" => Self::NoChange,

@@ -208,6 +208,7 @@ impl Store {
             "INSERT INTO job_runs (id, repo, job, outcome, started_ms, finished_ms, session, worktree, budget_min, data, tip)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET outcome = excluded.outcome,
+                 started_ms = excluded.started_ms,
                  finished_ms = excluded.finished_ms, session = excluded.session,
                  worktree = excluded.worktree, budget_min = excluded.budget_min,
                  data = excluded.data, tip = excluded.tip",
@@ -362,7 +363,10 @@ impl Store {
             .job_runs(Some(repo), Some(job))?
             .into_iter()
             .skip(keep)
-            .filter(|r| r.run.outcome != JobOutcome::Running && !r.run.waiting())
+            .filter(|r| {
+                !matches!(r.run.outcome, JobOutcome::Running | JobOutcome::Queued)
+                    && !r.run.waiting()
+            })
             .collect();
         for r in &old {
             self.conn
