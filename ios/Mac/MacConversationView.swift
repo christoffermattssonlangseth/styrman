@@ -48,6 +48,9 @@ struct MacConversationView: View {
                     .padding(12)
                     .background(.bar)
             }
+            if let title = sum?.formTitle {
+                SessionFormBanner(title: title, session: sessionId, connection: connection)
+            }
             // Goal brief strip if active
             if let brief = connection.briefs[briefLead], !brief.text.isEmpty {
                 Button {

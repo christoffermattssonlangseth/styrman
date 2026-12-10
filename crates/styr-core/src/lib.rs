@@ -13,6 +13,7 @@ pub mod diagnostics;
 pub mod event;
 pub mod ids;
 pub mod ipc;
+pub mod forms;
 pub mod jobs;
 pub mod branches;
 pub mod morning;

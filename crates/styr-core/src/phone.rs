@@ -209,6 +209,7 @@ impl PushPlatform {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    Forms { id: String, request: crate::forms::PhoneFormRequest },
     ListSessions,
     GetUsage,
     GetUsageQueue,
@@ -651,6 +652,7 @@ pub struct UsagePace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Forms { id: String, reply: crate::forms::FormsResponse },
     SessionBranches {
         branches: Vec<crate::branches::SessionBranch>,
     },

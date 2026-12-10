@@ -136,6 +136,29 @@ pub(crate) fn random_hex() -> String {
     hex::encode(b)
 }
 
+pub(crate) fn folder_entries(dir: &Path, hide_library: bool) -> Result<Vec<FolderEntry>> {
+        let mut entries: Vec<FolderEntry> = std::fs::read_dir(dir)?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                // Hidden folders and macOS's own (Library) are noise in a picker.
+                if name.starts_with('.') || (hide_library && name == "Library") {
+                    return None;
+                }
+                let path = e.path();
+                Some(FolderEntry {
+                    is_repo: path.join(".git").exists(),
+                    path: path.to_string_lossy().into_owned(),
+                    name,
+                })
+            })
+            .collect();
+        entries.sort_by_key(|e| e.name.to_lowercase());
+        entries.truncate(MAX_ENTRIES);
+        Ok(entries)
+}
+
 impl Daemon {
     /// Folders for the phone's picker: subfolders of `path` (default: home), plus the
     /// folders recent sessions ran in.
@@ -154,25 +177,7 @@ impl Daemon {
         files.sort_by_key(|n| n.to_lowercase());
         let more_files = files.len() > MAX_FILES;
         files.truncate(MAX_FILES);
-        let mut entries: Vec<FolderEntry> = std::fs::read_dir(&dir)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                // Hidden folders and macOS's own (Library) are noise in a picker.
-                if name.starts_with('.') || (dir == home && name == "Library") {
-                    return None;
-                }
-                let path = e.path();
-                Some(FolderEntry {
-                    is_repo: path.join(".git").exists(),
-                    path: path.to_string_lossy().into_owned(),
-                    name,
-                })
-            })
-            .collect();
-        entries.sort_by_key(|e| e.name.to_lowercase());
-        entries.truncate(MAX_ENTRIES);
+        let entries = folder_entries(&dir, dir == home)?;
         let mut recent: Vec<String> = Vec::new();
         for s in self.summaries(true)? {
             let Some(cwd) = s.cwd else { continue };
@@ -316,6 +321,7 @@ impl Daemon {
             started_by,
             random_hex(),
             size,
+            None,
             open,
         )
     }
@@ -330,6 +336,7 @@ impl Daemon {
         started_by: Option<&str>,
         launch: String,
         size: Option<SizeChoice>,
+        form: Option<styr_core::forms::FormSubmission>,
         open: F,
     ) -> Result<SessionId>
     where
@@ -359,7 +366,19 @@ impl Daemon {
             let _ = self.forget_session(&session);
             return Err(e);
         }
-        self.set_sharing(&native, true)?;
+        if let Some(run) = &form {
+            let saved = self.save_form_submission(&session, run);
+            if let Err(error) = saved {
+                let _ = self.forget_session(&session);
+                return Err(error.context("saving form run before launch"));
+            }
+        }
+        if let Err(error) = self.set_sharing(&native, true) {
+            if form.is_some() {
+                self.remove_form_submission(&session)?;
+            }
+            return Err(error);
+        }
         self.terminals.link(&session, &launch);
         if let Some(c) = &size {
             // Shown as the session's model and effort until the agent reports its own.
@@ -396,7 +415,13 @@ impl Daemon {
         let opened = match open(&title, &cwd, &command, &launch, workspace) {
             Ok(w) => w,
             Err(e) => {
+                let removed = if form.is_some() {
+                    self.remove_form_submission(&session)
+                } else {
+                    Ok(())
+                };
                 self.end_unstarted(&session, &format!("{e:#}"));
+                removed.context("removing form run after launch failed")?;
                 return Err(e);
             }
         };

@@ -222,7 +222,7 @@ struct RootView: View {
             if showPairing || !machines.paired {
                 PairingView(onBack: machines.paired ? { showPairing = false } : nil)
             } else {
-                SessionListView()
+                SessionLayoutView()
             }
         }
         .onChange(of: machines.all.map(\.credentials?.deviceId)) {
@@ -259,7 +259,7 @@ struct DemoSessionList: View {
     let onPair: () -> Void
 
     var body: some View {
-        SessionListView()
+        SessionLayoutView()
             .modifier(DemoBanner())
             .environment(\.pairFromDemo, onPair)
     }

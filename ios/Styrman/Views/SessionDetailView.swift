@@ -193,6 +193,11 @@ struct SessionDetailView: View {
                     }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let title = summary?.formTitle {
+                SessionFormBanner(title: title, session: sessionId, connection: connection)
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             bottomBar(timeline, summary: summary, permission: permission)
             .animation(.snappy, value: permission?.request)

@@ -148,6 +148,7 @@ final class DaemonConnection {
     private(set) var rulesLoaded = false
     /// The size → model table, once asked for (nil: not yet, or a daemon from before sizes).
     private(set) var sizeTable: SizeTable?
+    @ObservationIgnored private var formRequests: [String: CheckedContinuation<RunFormReply, Error>] = [:]
     private(set) var jobs: JobsSnapshot?
     private(set) var sessionBranches: [SessionBranch] = []
     private(set) var sessionBranchesSupported = false
@@ -559,6 +560,32 @@ final class DaemonConnection {
         }
     }
 
+    func formRequest(_ request: RunFormRequest) async throws -> RunFormReply {
+        guard state == .connected else { throw RunFormError(message: "Not connected to your Mac.") }
+        let id = "form-" + UUID().uuidString
+        let timeout = Task { [weak self] in
+            do { try await Task.sleep(for: request.timeout) } catch { return }
+            self?.failForm(id, "No reply from the Mac. Check the session list before trying to start again.")
+        }
+        defer { timeout.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                formRequests[id] = continuation
+                send(.forms(id: id, request: request)) { [weak self] in
+                    self?.failForm(id, "The form request didn't reach the Mac.")
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.formRequests.removeValue(forKey: id)?.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    private func failForm(_ id: String, _ message: String) {
+        formRequests.removeValue(forKey: id)?.resume(throwing: RunFormError(message: message))
+    }
+
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
         case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported):
@@ -740,6 +767,9 @@ final class DaemonConnection {
             } else {
                 changes.removeValue(forKey: session)
             }
+        case .forms(let id, let reply):
+            if case .started = reply { send(.listSessions) }
+            formRequests.removeValue(forKey: id)?.resume(returning: reply)
         case .jobs(let snapshot):
             jobs = snapshot
             jobsSupported = true
@@ -826,6 +856,15 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            if let id, id.hasPrefix("form-") {
+                failForm(id, message)
+                if TeamAPIError.isReauthMessage(message) { needsReauth = true }
+                break
+            }
+            if message.contains("unknown variant `forms`") {
+                for id in Array(formRequests.keys) { failForm(id, "Update Styrman on this Mac to use saved forms.") }
+                break
+            }
             // A daemon from before sizes: no Size picker, no Settings editor.
             if message.contains("unknown variant `get_sizes`") || message.contains("unknown variant `get_usage_queue`") { break }
             if message.contains("unknown variant `get_session_branches`") {

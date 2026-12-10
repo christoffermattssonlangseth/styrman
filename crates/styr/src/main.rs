@@ -12,6 +12,7 @@ pub(crate) mod launch;
 mod menu_probe;
 mod net;
 mod jobs;
+mod forms;
 mod night;
 mod pty;
 mod restart;
@@ -169,6 +170,11 @@ enum Cmd {
     Ideas {
         #[command(subcommand)]
         action: Option<IdeasCmd>,
+    },
+    /// Saved run forms published in a repository.
+    Forms {
+        #[command(subcommand)]
+        action: Option<forms::FormsCmd>,
     },
     /// Recurring jobs: standing orders for an agent (.styrman/jobs.toml), each run a change to approve or discard.
     Jobs {
@@ -1039,6 +1045,7 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Night { action } => night::run(action)?,
+        Cmd::Forms { action } => forms::run(action)?,
         Cmd::Jobs { action } => jobs::run(action)?,
         Cmd::Results {
             action,

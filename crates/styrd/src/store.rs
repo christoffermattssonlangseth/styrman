@@ -435,6 +435,7 @@ impl Store {
         // The sailing game's board (sail_store.rs): a new table, created if missing.
         conn.execute_batch(sail_store::SCHEMA)?;
         // Recurring jobs (jobs_store.rs): new tables, created if missing.
+        conn.execute_batch(forms_store::SCHEMA)?;
         conn.execute_batch(jobs_store::SCHEMA)?;
         jobs_store::upgrade(&conn)?;
         // Explore nights' attempts and unattended answers: new tables, created if missing.
@@ -1724,6 +1725,9 @@ mod branch_store;
 pub(crate) mod size_store;
 #[path = "usage_store.rs"]
 mod usage_store;
+
+#[path = "forms_store.rs"]
+pub(crate) mod forms_store;
 
 #[path = "jobs_store.rs"]
 pub(crate) mod jobs_store;

@@ -36,6 +36,7 @@ struct SettingsView: View {
 
     private var form: some View {
         Form {
+            WorkbenchLayoutSetting()
             ForEach(machines.all, id: \.credentials?.deviceId) { connection in
                 MachineSettings(
                     connection: connection,

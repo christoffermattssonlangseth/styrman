@@ -843,6 +843,7 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
                 None,
                 None,
                 Some(stem),
+                None,
                 |_, _, _, _, _| Ok("fake"),
             )?;
             let tree = d.session_branch_record(&session)?.unwrap().tree;
