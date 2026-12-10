@@ -254,6 +254,7 @@ pub struct DecideAdminRequest {
 pub enum ClaimKind {
     Session,
     Deck,
+    Task,
     AdminRequest,
 }
 
@@ -262,6 +263,7 @@ impl ClaimKind {
         match self {
             Self::Session => "session",
             Self::Deck => "deck",
+            Self::Task => "task",
             Self::AdminRequest => "admin_request",
         }
     }
@@ -280,9 +282,10 @@ impl FromStr for ClaimKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "session" => Ok(Self::Session),
             "deck" => Ok(Self::Deck),
+            "task" => Ok(Self::Task),
             "admin_request" | "admin" => Ok(Self::AdminRequest),
             other => Err(format!(
-                "unknown claim kind '{other}' (expected session, deck, or admin_request)"
+                "unknown claim kind '{other}' (expected session, deck, task, or admin_request)"
             )),
         }
     }

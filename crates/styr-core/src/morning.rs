@@ -29,6 +29,9 @@ pub struct MorningBrief {
     /// Night runs that finished in the span, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nights: Vec<BriefNight>,
+    /// Open human tasks other than legacy decks, in due order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<crate::task::TaskSummary>,
 }
 
 /// A night run that finished: its notebook or report in one line.
@@ -119,6 +122,7 @@ impl MorningBrief {
             && self.broke.is_empty()
             && self.jobs.is_empty()
             && self.nights.is_empty()
+            && self.tasks.is_empty()
     }
 
     /// "3 jobs ran: 2 changes to review, 1 failed", or None without runs.
@@ -175,8 +179,8 @@ impl MorningBrief {
             1 => parts.push("1 session worked".to_owned()),
             n => parts.push(format!("{n} sessions worked")),
         }
-        if !self.waiting.is_empty() {
-            parts.push(format!("{} waiting for you", self.waiting.len()));
+        if !self.waiting.is_empty() || !self.tasks.is_empty() {
+            parts.push(format!("{} waiting for you", self.waiting.len() + self.tasks.len()));
         }
         if !self.broke.is_empty() {
             parts.push(format!("{} broke", self.broke.len()));

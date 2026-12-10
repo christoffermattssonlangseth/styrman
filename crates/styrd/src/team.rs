@@ -798,6 +798,8 @@ impl Daemon {
         let g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
         let mut claims = g.store.list_claims()?;
+        // Task claims travel with TaskSummary so old clients never see a new claim kind.
+        claims.retain(|c| c.item_kind != ClaimKind::Task);
         // Admin requests are owners' business.
         if actor.role != Role::Owner {
             claims.retain(|c| c.item_kind != ClaimKind::AdminRequest);
@@ -830,6 +832,7 @@ impl Daemon {
                 })
             }
             ClaimKind::AdminRequest => !inner.store.pending_admin(Some(item_id))?.is_empty(),
+            ClaimKind::Task => true, // checked against the actor below
             ClaimKind::Deck => self
                 .deck_summary(item_id)
                 .is_ok_and(|deck| deck.state == DeckState::Open),
@@ -856,6 +859,11 @@ impl Daemon {
         let actor = team_actor(&g.store, device, false)?;
         Self::check_claim_role(&actor, req.item_kind, "claim items")?;
         self.check_claim_target(&g, req.item_kind, item_id)?;
+        if req.item_kind == ClaimKind::Task
+            && !self.task_claim_allowed(&g.store, item_id, &actor, None).unwrap_or(false)
+        {
+            return Err(TeamError(StatusCode::NOT_FOUND, "open task not found".into()));
+        }
         if let Some(existing) = g.store.get_claim(req.item_kind, item_id)?
             && existing.claimed_by != actor.id
         {
@@ -887,6 +895,9 @@ impl Daemon {
         let g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
         Self::check_claim_role(&actor, req.item_kind, "unclaim items")?;
+        if req.item_kind == ClaimKind::Task && !self.task_claim_visible(&g.store, item_id, &actor) {
+            return Err(TeamError(StatusCode::NOT_FOUND, "task not found".into()));
+        }
         let Some(existing) = g.store.get_claim(req.item_kind, item_id)? else {
             return Ok(false);
         };
@@ -911,6 +922,11 @@ impl Daemon {
         let actor = team_actor(&g.store, device, false)?;
         Self::check_claim_role(&actor, req.item_kind, "add notes")?;
         self.check_claim_target(&g, req.item_kind, item_id)?;
+        if req.item_kind == ClaimKind::Task
+            && !self.task_claim_allowed(&g.store, item_id, &actor, None).unwrap_or(false)
+        {
+            return Err(TeamError(StatusCode::NOT_FOUND, "open task not found".into()));
+        }
         let text = validate_note(&req.text).map_err(|e| invalid(e.to_string()))?;
         let now = now_ms();
         Ok(g.store.atomic_team(|store| {
@@ -943,10 +959,18 @@ impl Daemon {
         let actor = team_actor(&g.store, device, false)?;
         Self::check_claim_role(&actor, req.item_kind, "hand off items")?;
         self.check_claim_target(&g, req.item_kind, item_id)?;
+        if req.item_kind == ClaimKind::Task
+            && !self.task_claim_allowed(&g.store, item_id, &actor, None).unwrap_or(false)
+        {
+            return Err(TeamError(StatusCode::NOT_FOUND, "open task not found".into()));
+        }
         let target = g
             .store
             .person(req.to_person_id.trim())?
             .ok_or_else(|| TeamError(StatusCode::NOT_FOUND, "teammate not found".into()))?;
+        if req.item_kind == ClaimKind::Task && !self.task_claim_allowed(&g.store, item_id, &actor, Some(&target)).unwrap_or(false) {
+            return Err(denied("target is not eligible for this task"));
+        }
         if target.role < Role::Member {
             return Err(invalid("cannot hand off an item to a viewer"));
         }

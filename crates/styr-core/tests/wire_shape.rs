@@ -490,3 +490,23 @@ fn optional_shell_reuse_is_additive() {
     let msg: ClientMsg = serde_json::from_value(new.clone()).unwrap();
     assert_eq!(serde_json::to_value(msg).unwrap(), new);
 }
+
+#[test]
+fn human_task_wire_shapes() {
+    use styr_core::task::*;
+    let spec = json!({"id":"pick","prompt":"Which?","type":"pick","multiple":true,"options":[{"id":"a","text":"A","image":null},{"id":"b","text":null,"image":"b.png"}]});
+    let item: TaskItem = serde_json::from_value(spec.clone()).unwrap();
+    assert_eq!(serde_json::to_value(item).unwrap(),spec);
+    let a = json!({"id":"pick","answer":["a","b"],"at":"2026-12-10T00:00:00.000Z","by":"Pat"});
+    let line: TaskAnswerLine = serde_json::from_value(a.clone()).unwrap();
+    assert_eq!(serde_json::to_value(line).unwrap(),a);
+    let request = json!({"op":"human_task_create","folder":"/batch","options":{"type":"form","route":{"kind":"team","id":"workspace"},"due_ms":100,"notify":null},"labels":{"right":"yes","left":"no"}});
+    let parsed: Request = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(),request);
+    let summary = json!({"id":"task","title":"Form","source":"App","state":"open","answered":0,"total":1,"created_ms":0,"type":"form","route":{"kind":"team","id":"workspace"},"due_ms":100,"claim":null,"labels":null});
+    let wire = json!({"result":"human_task","task":summary});
+    let response: Response = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(response).unwrap(),wire);
+    let claim: styr_core::team::ClaimKind = serde_json::from_value(json!("task")).unwrap();
+    assert_eq!(claim.as_str(),"task");
+}

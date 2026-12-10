@@ -602,7 +602,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
         None => true,
         Some(
             "PERMISSION" | "PERMISSION_REMINDER" | "QUESTION" | "TURN_FAILED" | "ADMIN"
-            | "AGENT_UPDATE" | "DECK" | "HANDOFF" | "BRIEF" | "BUDGET" | "JOB"
+            | "AGENT_UPDATE" | "DECK" | "TASK" | "HANDOFF" | "BRIEF" | "BUDGET" | "JOB"
             | "USAGE_DECISION" | "USAGE_RESULT",
         ) => d.notify,
         Some(_) => d.notify && d.notify_finished,

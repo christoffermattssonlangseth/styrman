@@ -270,6 +270,25 @@ mod tests {
     }
 
     #[test]
+    fn migration_v18_preserves_existing_claims_and_notes() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("old.sqlite");
+        drop(Store::open(&db).unwrap());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TABLE claim_notes; DROP TABLE inbox_claims;").unwrap();
+        conn.execute_batch(SCHEMA_V15).unwrap();
+        conn.execute_batch("INSERT INTO inbox_claims VALUES ('deck','old','p','Pat',1,NULL,NULL);
+            INSERT INTO claim_notes VALUES ('note','deck','old','p','Pat','Review',2);
+            PRAGMA user_version=17;").unwrap();
+        drop(conn);
+        let store = Store::open(&db).unwrap();
+        let claim = store.get_claim(ClaimKind::Deck,"old").unwrap().unwrap();
+        assert_eq!(claim.notes[0].text,"Review");
+        store.upsert_claim(ClaimKind::Task,"new","p","Pat",3,None).unwrap();
+        assert!(store.get_claim(ClaimKind::Task,"new").unwrap().is_some());
+    }
+
+    #[test]
     fn claim_notes_handoff_and_cascade_clear() {
         let dir = tempdir().unwrap();
         let store = Store::open(&dir.path().join("styrman.db")).unwrap();

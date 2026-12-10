@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn the_tables_appear_in_any_store_without_a_schema_version_of_their_own() {
         // An older store (v17), and one where another change already took the next
-        // version: either way the tables are made, and the version isn't touched.
+        // version: either way the tables are made, and the version follows the normal migrations.
         for version in [17, super::super::SCHEMA_VERSION] {
             let store = Store::open_in_memory().unwrap();
             store
@@ -186,7 +186,7 @@ mod tests {
                 .conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            assert_eq!(after, version.max(17));
+            assert_eq!(after, super::super::SCHEMA_VERSION);
             store
                 .record_decision("/r", "execute", "cargo test", true, 1)
                 .unwrap();

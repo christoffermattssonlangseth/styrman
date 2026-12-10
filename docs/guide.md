@@ -132,7 +132,7 @@ To turn one into a regression test:
 
 One card a day: what every agent did since you last looked, what waits for you, and what broke. Open it from the session list's **More** menu (on the Mac, the sidebar or the toolbar), or tap its push.
 
-- **Waiting for you:** open approvals and questions, and card decks still to review, oldest first.
+- **Waiting for you:** open approvals and questions, and card decks still to review, oldest first. The daemon and CLI also include due-ordered [human tasks](card-deck.md#tasks-for-people); generic app screens are phase 2.
 - **Broke:** failed turns, sessions that died in the middle of a turn or on a fatal error, sessions whose latest checks fail ("Claims done, tests fail", see [Done, checked](#done-checked)), agent update checks that failed, and the daemon's standing warnings.
 - **Worked:** each shared session that finished turns: agent, folder, title, turns, its last line, the files it edited, and whether it's still running.
 - **Jobs:** the [recurring jobs](#recurring-jobs) that ran ("3 jobs ran: 2 changes to review, 1 failed"), each a row to open.

@@ -6,6 +6,7 @@ mod checks;
 mod cmux_access;
 mod codex_hooks;
 mod deck;
+mod human_task;
 mod fixes;
 pub(crate) mod hook;
 pub(crate) mod launch;
@@ -212,10 +213,26 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Add, inspect, or finish a pipeline task.
+    /// Post a human task, wait for answers, or manage the agent pipeline.
+    #[command(args_conflicts_with_subcommands = true)]
     Task {
         #[command(subcommand)]
-        action: TaskCmd,
+        action: Option<TaskCmd>,
+        folder: Option<std::path::PathBuf>,
+        #[arg(long = "type", value_parser = ["pick","compare","form","approve","swipe"])]
+        kind: Option<String>,
+        #[arg(long, conflicts_with = "team")]
+        to: Option<String>,
+        #[arg(long)]
+        team: Option<String>,
+        #[arg(long)]
+        due: Option<String>,
+        #[arg(long)]
+        notify: Option<String>,
+        #[arg(long)]
+        labels: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Pause the pipeline (no new tasks handed out) or resume it.
     Pipeline {
@@ -567,6 +584,14 @@ enum IdeasCmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
+    /// Wait for a human task (default timeout: 3600 seconds).
+    Wait {
+        id: String,
+        #[arg(long, default_value_t = 3600)]
+        timeout: u64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Queue a task for a folder (the current folder by default).
     Add {
         #[arg(long)]
@@ -1063,8 +1088,11 @@ fn main() -> Result<()> {
             labels,
             json,
         } => deck::run(action, folder, labels, json)?,
-        Cmd::Task { action } => match action {
-            TaskCmd::Add { folder, text } => {
+        Cmd::Task { action, folder, kind, to, team, due, notify, labels, json } => match action {
+            None => human_task::create(folder, kind, to, team, due, notify, labels, json)?,
+            Some(TaskCmd::Wait { id, timeout, json }) => human_task::wait(id, timeout, json)?,
+
+            Some(TaskCmd::Add { folder, text }) => {
                 let folder = absolute_folder(folder)?.to_string_lossy().into_owned();
                 let Response::TaskAdded { id } = call(Request::AddTask {
                     folder,
@@ -1076,7 +1104,7 @@ fn main() -> Result<()> {
                 };
                 println!("{id}");
             }
-            TaskCmd::List => {
+            Some(TaskCmd::List) => {
                 let Response::Tasks { tasks, paused } = call(Request::ListTasks)? else {
                     bail!("unexpected response");
                 };
@@ -1093,7 +1121,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            TaskCmd::Done { id, summary } => {
+            Some(TaskCmd::Done { id, summary }) => {
                 call(Request::FinishTask {
                     id,
                     failed: false,
@@ -1101,7 +1129,7 @@ fn main() -> Result<()> {
                     launch_id: launch_id(),
                 })?;
             }
-            TaskCmd::Fail { id, why } => {
+            Some(TaskCmd::Fail { id, why }) => {
                 call(Request::FinishTask {
                     id,
                     failed: true,
@@ -2394,6 +2422,13 @@ fn brief_text(b: &styr_core::morning::MorningBrief, now_ms: i64) -> String {
             );
         }
     }
+    if !b.tasks.is_empty() {
+        let _ = writeln!(out, "\nHuman tasks");
+        for task in &b.tasks {
+            let overdue = if task.due_ms.is_some_and(|due| due <= now_ms) { " (overdue)" } else { "" };
+            let _ = writeln!(out, "  {}  {} ({}/{} answered){overdue}", task.id, task.title, task.answered, task.total);
+        }
+    }
     if !b.jobs.is_empty() {
         let _ = writeln!(out, "\nJobs");
         for r in &b.jobs {
@@ -2781,6 +2816,7 @@ mod tests {
             broke: vec![],
             jobs: vec![],
             nights: vec![],
+            tasks: vec![],
         };
         let text = brief_text(&b, now);
         assert!(

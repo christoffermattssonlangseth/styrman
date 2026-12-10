@@ -10,7 +10,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -429,6 +429,26 @@ impl Store {
                 tx.execute_batch("ALTER TABLE sessions ADD COLUMN current_cwd TEXT;")?;
             }
             tx.pragma_update(None, "user_version", 17)?;
+            tx.commit()?;
+        }
+
+        // v18: extend the claim kind constraint without losing claims or notes.
+        if version < 18 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch("
+                ALTER TABLE claim_notes RENAME TO old_claim_notes;
+                ALTER TABLE inbox_claims RENAME TO old_inbox_claims;
+                DROP INDEX inbox_claims_person;
+                DROP INDEX claim_notes_item;
+            ")?;
+            tx.execute_batch(&claim_store::SCHEMA_V15.replace("'deck',", "'deck', 'task',"))?;
+            tx.execute_batch("
+                INSERT INTO inbox_claims SELECT * FROM old_inbox_claims;
+                INSERT INTO claim_notes SELECT * FROM old_claim_notes;
+                DROP TABLE old_claim_notes;
+                DROP TABLE old_inbox_claims;
+            ")?;
+            tx.pragma_update(None, "user_version", 18)?;
             tx.commit()?;
         }
 

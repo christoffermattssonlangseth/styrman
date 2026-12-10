@@ -354,6 +354,15 @@ pub enum Request {
     Jobs {
         jobs: crate::jobs::JobsRequest,
     },
+    /// Post a folder-backed human task (`styr task`).
+    HumanTaskCreate {
+        folder: std::path::PathBuf,
+        options: crate::task::TaskOptions,
+        labels: crate::deck::DeckLabels,
+    },
+    HumanTaskStatus {
+        id: String,
+    },
     /// Open a card deck from a folder with `items.json` (`styr deck`).
     DeckCreate {
         folder: std::path::PathBuf,
@@ -554,6 +563,9 @@ pub enum Response {
     },
     Checks {
         report: crate::checks::ChecksReport,
+    },
+    HumanTask {
+        task: crate::task::TaskSummary,
     },
     Deck {
         deck: crate::deck::DeckSummary,

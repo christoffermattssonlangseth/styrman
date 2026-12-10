@@ -91,6 +91,8 @@ pub(crate) mod resume;
 pub(crate) mod checks;
 #[path = "deck.rs"]
 pub(crate) mod deck;
+#[path = "task.rs"]
+pub(crate) mod task;
 #[path = "forms.rs"]
 pub(crate) mod forms;
 #[path = "jobs.rs"]
@@ -3458,6 +3460,18 @@ impl Daemon {
                 .jobs_ipc(jobs)
                 .await
                 .map(|jobs| Response::Jobs { jobs }),
+            Request::HumanTaskCreate { folder, options, labels } => {
+                self.create_task(&folder, options, labels).map(|task| {
+                    let me = self.clone();
+                    let summary = task.clone();
+                    tokio::spawn(async move {
+                        me.push_task(&summary).await;
+                        me.notify_task(&summary.id);
+                    });
+                    Response::HumanTask { task }
+                })
+            }
+            Request::HumanTaskStatus { id } => self.task_status(&id).map(|task| Response::HumanTask { task }),
             Request::DeckCreate { folder, labels } => {
                 self.create_deck(&folder, labels).map(|deck| {
                     // Only "<source> · <n> to review": no title, folder or names leave the

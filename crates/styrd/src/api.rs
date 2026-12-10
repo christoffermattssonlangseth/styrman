@@ -443,6 +443,13 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             "/v1/nights/{id}/dead_ends/{n}/{action}",
             post(night_api::dead_end),
         )
+        .route("/v1/tasks", get(task_api::list))
+        .route("/v1/tasks/{id}", get(task_api::detail))
+        .route("/v1/tasks/{id}/items/{n}/image", get(task_api::asset))
+        .route("/v1/tasks/{id}/answers", post(task_api::answer).layer(axum::extract::DefaultBodyLimit::max(65536)))
+        .route("/v1/tasks/{id}/claim", post(task_api::claim))
+        .route("/v1/tasks/{id}/unclaim", post(task_api::unclaim))
+        .route("/v1/tasks/{id}/handoff", post(task_api::handoff))
         .route("/v1/decks", get(deck_api::list))
         .route("/v1/decks/{id}", get(deck_api::detail))
         .route("/v1/decks/{id}/items/{n}/image", get(deck_api::image))
@@ -891,7 +898,7 @@ async fn claims_handoff(
     if target_id != actor_id {
         let n = crate::push::Notification {
             title: "Styrman".into(),
-            body: format!("{actor_name} handed you an item"),
+            body: if claim.item_kind == styr_core::team::ClaimKind::Task { "A task was handed to you".into() } else { format!("{actor_name} handed you an item") },
             session: None,
             category: Some("HANDOFF"),
             collapse_id: None,
@@ -2168,7 +2175,7 @@ impl Connection {
                     .await
             }
             ClientMsg::GetDigest { since_ms } => {
-                self.orchestration_reply(tx, self.daemon.digest_message(since_ms))
+                self.orchestration_reply(tx, self.daemon.digest_message(since_ms, self.device.as_str()))
                     .await
             }
             ClientMsg::GetMorningBrief { since_ms } => {
@@ -3206,6 +3213,8 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
 
 #[path = "deck_api.rs"]
 mod deck_api;
+#[path = "task_api.rs"]
+mod task_api;
 
 #[cfg(test)]
 mod page_tests {
