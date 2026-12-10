@@ -483,10 +483,44 @@ fn optional_shell_reuse_is_additive() {
     use styr_core::phone::ClientMsg;
     let old = json!({"type": "open_shell", "cwd": "/repo", "cols": 0, "rows": 0});
     let msg: ClientMsg = serde_json::from_value(old.clone()).unwrap();
-    assert!(matches!(msg, ClientMsg::OpenShell { reuse_except: None, .. }));
+    assert!(matches!(
+        msg,
+        ClientMsg::OpenShell {
+            reuse_except: None,
+            ..
+        }
+    ));
     assert_eq!(serde_json::to_value(msg).unwrap(), old);
 
     let new = json!({"type": "open_shell", "cwd": "/repo", "cols": 0, "rows": 0, "reuse_except": ["sh-busy"]});
     let msg: ClientMsg = serde_json::from_value(new.clone()).unwrap();
     assert_eq!(serde_json::to_value(msg).unwrap(), new);
+}
+
+#[test]
+fn cli_start_context_fields_are_additive() {
+    let old: Request = serde_json::from_value(json!({
+        "op": "start_session", "agent": "claude", "cwd": "/repo", "prompt": "fix"
+    }))
+    .unwrap();
+    assert!(matches!(
+        &old,
+        Request::StartSession {
+            area: None,
+            pack: false,
+            ..
+        }
+    ));
+    let old_json = serde_json::to_value(old).unwrap();
+    assert!(old_json.get("area").is_none());
+    assert!(old_json.get("pack").is_none());
+    let new: Request = serde_json::from_value(json!({
+        "op": "start_session", "agent": "claude", "cwd": "/repo",
+        "prompt": "fix", "area": "src", "pack": true
+    }))
+    .unwrap();
+    assert!(matches!(&new, Request::StartSession { area: Some(a), pack: true, .. } if a == "src"));
+    let encoded = serde_json::to_value(new).unwrap();
+    assert_eq!(encoded["area"], "src");
+    assert_eq!(encoded["pack"], true);
 }

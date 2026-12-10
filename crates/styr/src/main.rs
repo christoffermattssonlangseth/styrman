@@ -1257,7 +1257,9 @@ fn main() -> Result<()> {
                 targets.push(resolve_session(id)?);
             }
             let n = targets.len();
-            client().with_timeout(None).call(&Request::EndSessions { ids: targets })?;
+            client()
+                .with_timeout(None)
+                .call(&Request::EndSessions { ids: targets })?;
             println!("ended {n} session{}", if n == 1 { "" } else { "s" });
         }
         Cmd::Forget { ids, ended } => {
@@ -2817,6 +2819,29 @@ mod tests {
         assert_eq!(sized.size, Some(styr_core::size::SizeAsk::Auto));
         assert_eq!(sized.model.as_deref(), Some("gpt-x"));
         assert!(Cli::try_parse_from(["styr", "new", "claude", "--size", "huge"]).is_err());
+    }
+
+    #[test]
+    fn context_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "styr", "new", "claude", "--pack", "--area", "src", "fix", "it",
+        ])
+        .unwrap();
+        let Cmd::New {
+            pack, area, prompt, ..
+        } = cli.cmd
+        else {
+            panic!()
+        };
+        assert!(pack);
+        assert_eq!(area.as_deref(), Some("src"));
+        assert_eq!(prompt, ["fix", "it"]);
+        let cli = Cli::try_parse_from(["styr", "pack", ".", "--area", "daemon"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Pack { area: Some(a), .. } if a == "daemon"));
+        let cli = Cli::try_parse_from(["styr", "notes", "handoff", "session"]).unwrap();
+        assert!(
+            matches!(cli.cmd, Cmd::Notes { action: Some(NotesCmd::Handoff { session }) } if session == "session")
+        );
     }
 
     #[test]

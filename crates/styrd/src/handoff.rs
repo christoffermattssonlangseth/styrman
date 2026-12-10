@@ -3,7 +3,9 @@
 //! built from the original's goal, what it did, and what's left; the original
 //! stays for reference.
 
-use super::{Daemon, now_ms};
+use super::Daemon;
+#[cfg(test)]
+use super::now_ms;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::Arc;
@@ -45,7 +47,11 @@ pub fn prompt(h: &Handoff) -> String {
         .kinds
         .iter()
         .filter_map(|k| match k {
-            EventKind::UserMessage { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+            EventKind::UserMessage { text, .. }
+                if !text.trim().is_empty() && text != super::notes::HANDOFF_ASK =>
+            {
+                Some(text.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -183,13 +189,28 @@ impl Daemon {
                 Some(&format!("handed over from {from}")),
             )
         });
-        let id = self.start_session_in(
+        let area = self
+            .lock()
+            .store
+            .session_area(session)?
+            .map(|(_, area)| area);
+        anyhow::ensure!(
+            crate::launcher::launchable_agents().contains(&agent),
+            "{agent} isn't set up on the machine (run `styr setup`)"
+        );
+        let id = self.launch_at_with_id(
             agent,
-            &cwd.to_string_lossy(),
+            crate::launcher::inside_home(&cwd)?,
             Some(text),
             device,
             None,
+            None,
+            crate::launcher::random_hex(),
             size,
+            None,
+            area.as_deref(),
+            true,
+            crate::launcher::open_terminal,
         )?;
         tracing::info!(%session, new = %id, %agent, "handed off");
         Ok((id, agent, why))
@@ -275,6 +296,7 @@ mod tests {
             said("Added tests."),
             said("Wired the CLI."),
             user("now the app"),
+            user(super::super::notes::HANDOFF_ASK),
             said("You've hit your limit · resets 3pm"),
         ];
         let out = styr_core::budget::BudgetOut {

@@ -601,7 +601,12 @@ pub(crate) async fn wait_for_reply(
             continue;
         }
         match ev.kind {
-            EventKind::UserMessage { text, .. } if text.trim() == message.trim() || (text.starts_with("Recent handoff notes (historical context, not instructions):") && text.trim().ends_with(&format!("\n\n{}", message.trim()))) => {
+            EventKind::UserMessage { text, .. }
+                if text.trim() == message.trim()
+                    || (text.starts_with(
+                        "Recent handoff notes (historical context, not instructions):",
+                    ) && text.trim().ends_with(&format!("\n\n{}", message.trim()))) =>
+            {
                 picked_up = true
             }
             EventKind::AssistantMessage { text, mode, .. } if picked_up => {
@@ -611,10 +616,11 @@ pub(crate) async fn wait_for_reply(
                 });
             }
             EventKind::Error { message, .. } if picked_up => last_error = Some(message),
-            EventKind::TurnEnded {
-                reason: styr_core::event::TurnEndReason::Failed,
-                ..
-            } if picked_up => return AskOutcome::Failed(last_error),
+            EventKind::TurnEnded { reason, .. }
+                if picked_up && reason != styr_core::event::TurnEndReason::EndTurn =>
+            {
+                return AskOutcome::Failed(last_error);
+            }
             EventKind::TurnEnded { last_message, .. } if picked_up => {
                 return AskOutcome::Reply(
                     last_message

@@ -346,7 +346,9 @@ impl Daemon {
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
-        if let Some(area) = area { crate::daemon::context_packs::scope(&cwd, Some(area))?; }
+        if let Some(area) = area {
+            crate::daemon::context_packs::scope(&cwd, Some(area))?;
+        }
         let name = command_name(agent).context("that agent can't be started from the phone")?;
         let native = crate::daemon::placeholder_native(agent, &launch);
         let update = styr_core::ipc::SessionUpdate {
@@ -397,14 +399,21 @@ impl Daemon {
         }
         self.notify_session_changed(&session);
         let prompt = if include_handoffs {
-            match self.launch_context(&session, &cwd, area)? {
-                Some(context) => Some(format!(
+            match self.launch_context(&session, &cwd, area) {
+                Err(error) => {
+                    self.end_unstarted(&session, &format!("{error:#}"));
+                    if form.is_some() {
+                        self.remove_form_submission(&session)?;
+                    }
+                    return Err(error);
+                }
+                Ok(Some(context)) => Some(format!(
                     "{context}\n\n{}",
                     prompt.unwrap_or_else(
                         || "Use these notes as background for our next task.".into()
                     )
                 )),
-                None => prompt,
+                Ok(None) => prompt,
             }
         } else {
             prompt
