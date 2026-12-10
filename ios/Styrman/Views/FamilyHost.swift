@@ -57,21 +57,7 @@ struct FamilyHost: View {
     @ViewBuilder
     private func header(for id: String) -> some View {
         if let summary = connection.sessions.first(where: { $0.id == id }) {
-            let crew = CrewGraph.build(for: id, in: connection.sessions,
-                                       timelineFor: { connection.timeline(for: $0) })
-            // The boat sails while anyone aboard works.
-            let underWay = summary.status == .working
-                || (crew.map { ([$0.lead] + $0.helpers).contains(where: \.isWorking) } ?? false)
-            VStack(spacing: 0) {
-                SailingStrip(working: underWay, session: summary.id)
-                    .padding(.horizontal, Theme.Spacing.lg)
-                    .frame(maxWidth: Theme.readingWidth)
-                    .frame(maxWidth: .infinity)
-                if let crew, crew.shouldShowStrip {
-                    CrewStripView(graph: crew)
-                }
-            }
-            .background(Theme.canvas)
+            SessionCrewHeader(summary: summary)
         }
     }
 
@@ -108,4 +94,32 @@ struct FamilyHost: View {
 
     /// Pure: which side the next session comes in from, by strip positions.
     nonisolated static func edge(from a: Int, to b: Int) -> Edge { b > a ? .trailing : .leading }
+}
+
+
+// Shared by standalone conversations and the family host. Compact width drops
+// the decorative wake and keeps the crew controls to a single row.
+struct SessionCrewHeader: View {
+    let summary: SessionSummary
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    var body: some View {
+        let crew = CrewGraph.build(for: summary.id, in: connection.sessions,
+                                   timelineFor: { connection.timeline(for: $0) })
+        let underWay = summary.status == .working
+            || (crew.map { ([$0.lead] + $0.helpers).contains(where: \.isWorking) } ?? false)
+        VStack(spacing: 0) {
+            if sizeClass != .compact {
+                SailingStrip(working: underWay, session: summary.id)
+                    .padding(.horizontal, Theme.Spacing.lg)
+                    .frame(maxWidth: Theme.readingWidth)
+                    .frame(maxWidth: .infinity)
+            }
+            if let crew, crew.shouldShowStrip {
+                CrewStripView(graph: crew)
+            }
+        }
+        .background(Theme.canvas)
+    }
 }

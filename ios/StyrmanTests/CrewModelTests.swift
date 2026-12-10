@@ -57,7 +57,7 @@ struct CrewModelTests {
         #expect(graph?.hasWaitingMember == true)
     }
 
-    @Test func webFitsAllTwelveHelpersIncludingCrossProjectPeer() {
+    @Test func webFitsEightActiveHelpersIncludingCrossProjectPeer() {
         for count in 0...12 {
             let lead = makeSession(id: "lead", askedBy: "asker")
             let asker = makeSession(id: "asker", cwd: "/elsewhere")
@@ -69,23 +69,15 @@ struct CrewModelTests {
             for size in [CGSize(width: 320, height: 88), CGSize(width: 393, height: 88),
                          CGSize(width: 720, height: 132)] {
                 let layout = CrewWebLayout(graph: graph, size: size)
-                #expect(layout.nodes.count == count + 2)
-                #expect(Set(layout.nodes.map(\.id)) == Set(graph.members.map(\.id)))
+                #expect(layout.nodes.count == min(8, count - (count >= 2 ? 1 : 0)) + 2)
+                #expect(Set(layout.nodes.map(\.id)) == Set(([graph.lead] + graph.shownHelpers + [graph.askedBy!]).map(\.id)))
                 for (i, node) in layout.nodes.enumerated() {
                     #expect(CGRect(origin: .zero, size: size).contains(node.frame))
                     for other in layout.nodes.dropFirst(i + 1) {
                         #expect(!node.frame.intersects(other.frame), "\(count) helpers, \(size), \(node.id) and \(other.id)")
                     }
                 }
-                if count >= 2 {
-                    let waiting = layout.nodes.first { $0.member.isWaitingForUser }!
-                    let done = layout.nodes.first { $0.member.isDone }!
-                    func radial(_ node: CrewWebLayout.Node) -> CGFloat {
-                        hypot((node.center.x - layout.center.x) / layout.radii.width,
-                              (node.center.y - layout.center.y) / layout.radii.height)
-                    }
-                    #expect(radial(waiting) < radial(done))
-                }
+
             }
         }
     }
@@ -98,8 +90,9 @@ struct CrewModelTests {
         }
         let lead = CrewGraph.build(for: "lead", in: sessions, timelineFor: { _ in nil })!
         let helper = CrewGraph.build(for: "h14", in: sessions, timelineFor: { _ in nil })!
-        #expect(lead.hiddenHelperCount == 3)
-        #expect(helper.shownHelpers.contains(where: { $0.id == "h14" }))
+        #expect(lead.hiddenHelperCount == 7)
+        #expect(!helper.shownHelpers.contains(where: { $0.id == "h14" }))
+        #expect(helper.currentMember.id == "h14")
         for id in lead.members.map(\.id) {
             #expect(lead.position(of: id) != nil)
             #expect(lead.position(of: id) == helper.position(of: id))
@@ -107,6 +100,25 @@ struct CrewModelTests {
         #expect(lead.position(of: "asker") == 0)
         #expect(lead.position(of: "h0")! < lead.position(of: "lead")!)
         #expect(lead.position(of: "h14")! > lead.position(of: "lead")!)
+    }
+
+    @Test func compactHelpersPrioritizeAttentionAndKeepFinishedInCounts() {
+        let statuses = ["working", "done", "working", "needs_approval", "working",
+                        "needs_approval", "waiting", "working", "done", "needs_approval", "working"]
+        let sessions = [makeSession(id: "lead")] + statuses.enumerated().map { i, status in
+            makeSession(id: "h\(i)", status: status, helperOf: "lead", createdMs: Int64(i))
+        }
+        let graph = CrewGraph.build(for: "lead", in: sessions, timelineFor: { _ in nil })!
+        #expect(graph.compactHelpers.map(\.id) == ["h3", "h5", "h9", "h0", "h2"])
+        #expect(graph.waitingHelperCount == 3)
+        #expect(graph.workingHelperCount == 5)
+        #expect(graph.doneHelperCount == 2)
+        #expect(graph.shownHelpers.count == 8)
+        #expect(graph.hiddenHelperCount == 3)
+        #expect(graph.shownHelpers.allSatisfy { !$0.isDone })
+        let helper = CrewGraph.build(for: "h3", in: sessions, timelineFor: { _ in nil })!
+        #expect(helper.currentMember.id == "h3")
+        #expect(helper.compactHelpers.map(\.id) == ["h5", "h9", "h0", "h2", "h4"])
     }
 
     @Test func crewGraphCollapsesWhenNoHelpersOrAskedBy() {

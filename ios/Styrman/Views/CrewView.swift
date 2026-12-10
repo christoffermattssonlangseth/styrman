@@ -8,6 +8,7 @@
 //    finished work settled and faded.
 
 import SwiftUI
+import UIKit
 
 // MARK: - Shared Animated Avatar Node
 
@@ -162,11 +163,26 @@ struct CrewStripView: View {
     @State private var destination: String?
     @State private var coverTarget: String?
 
+    @State private var keyboardVisible = false
+
     var body: some View {
         VStack(spacing: 0) {
-            CrewWeb(graph: graph, fixturePhase: fixturePhase, onExpand: { expanded = true })
-                .frame(height: sizeClass == .regular ? 132 : 88)
-            Divider().overlay(Theme.hairline)
+            if sizeClass == .compact {
+                if !keyboardVisible {
+                    compactRow
+                    Divider().overlay(Theme.hairline)
+                }
+            } else {
+                CrewWeb(graph: graph, fixturePhase: fixturePhase, onExpand: { expanded = true })
+                    .frame(height: 132)
+                Divider().overlay(Theme.hairline)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardVisible = false
         }
         .frame(maxWidth: Theme.readingWidth)
         .frame(maxWidth: .infinity)
@@ -190,6 +206,62 @@ struct CrewStripView: View {
             FamilyHost(start: id, elsewhere: { destination = $0 })
         }
     }
+
+    private var compactRow: some View {
+        HStack(spacing: 6) {
+            CrewNodeAvatar(member: graph.currentMember, size: 22, reduceMotion: true)
+                .accessibilityLabel("Current session, \(graph.currentMember.shortLabel)")
+            HStack(spacing: 8) {
+                count(graph.waitingHelperCount, icon: "hand.raised.fill", label: "Needs you", color: Theme.attention)
+                count(graph.workingHelperCount, icon: "bolt.fill", label: "Working", color: Theme.textPrimary)
+                count(graph.doneHelperCount, icon: "checkmark", label: "Done", color: Theme.textSecondary)
+            }
+            Spacer(minLength: 2)
+            ViewThatFits(in: .horizontal) {
+                compactAvatars(limit: 5)
+                compactAvatars(limit: 3)
+                compactAvatars(limit: 1)
+                Color.clear.frame(width: 0, height: 0)
+            }
+            Button { expanded = true } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 32, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Expand crew")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 36)
+    }
+
+    private func compactAvatars(limit: Int) -> some View {
+        HStack(spacing: 0) {
+            ForEach(graph.compactHelpers.prefix(limit)) { member in
+                Button {
+                    if let openInFamily { openInFamily(member.id) }
+                    else { destination = member.id }
+                } label: {
+                    CrewNodeAvatar(member: member, size: 16, reduceMotion: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(member.shortLabel)
+                .accessibilityHint(member.isWaitingForUser ? "Needs you; switch to session" : "Switch to session")
+            }
+        }
+        .fixedSize()
+    }
+
+    private func count(_ number: Int, icon: String, label: String, color: Color) -> some View {
+        Label("\(number)", systemImage: icon)
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(color)
+            .fixedSize()
+            .accessibilityLabel("\(number) helpers: \(label)")
+    }
+
 }
 
 /// Both sizes use the same geometry, ink threads, and accessible, real buttons.
