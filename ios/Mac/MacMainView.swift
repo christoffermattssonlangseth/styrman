@@ -5,6 +5,8 @@ import SwiftUI
 struct MacMainView: View {
     @Environment(Machines.self) private var machines
     @Environment(MacAppState.self) private var appState
+    /// Offline night runs used by the native window snapshot tests.
+    var nightFixture: [NightDetail]?
     @State private var expandedLeads: Set<String> = []
     @State private var showDone = false
     @State private var showMorningBrief = false
@@ -15,6 +17,10 @@ struct MacMainView: View {
     @State private var terminal = MacShellTabs()
     @State private var showTerminal = false
     @State private var newSessionAfterTerminal = false
+
+    init(nightFixture: [NightDetail]? = nil) {
+        self.nightFixture = nightFixture
+    }
 
     private var activeSessionId: String? { appState.selection?.sessionId }
     private var activeConnection: DaemonConnection? {
@@ -35,6 +41,7 @@ struct MacMainView: View {
         case .inbox: return "Inbox"
         case .command: return "Command"
         case .pipeline: return "Pipeline"
+        case .nights: return "Night runs"
         case .session: return activeSummary.map { $0.name ?? $0.repoName } ?? "Styrman"
         case nil: return "Styrman"
         }
@@ -216,6 +223,8 @@ struct MacMainView: View {
                     .tag(MacSelection.command)
                 Label("Pipeline", systemImage: "checklist")
                     .tag(MacSelection.pipeline)
+                Label("Night runs", systemImage: "moon.stars")
+                    .tag(MacSelection.nights)
             }
 
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
@@ -360,6 +369,8 @@ struct MacMainView: View {
             MacCommandView()
         case .pipeline:
             MacPipelineView()
+        case .nights:
+            NightsView(fixture: nightFixture)
         case .session(let id):
             MacConversationView(sessionId: id)
                 .environment(machines.connection(for: id))

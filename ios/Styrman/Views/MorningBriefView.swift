@@ -90,16 +90,12 @@ struct MorningBriefView: View {
         if !brief.nights.isEmpty {
             Section("Nights") {
                 ForEach(brief.nights) { n in
-                    #if os(macOS)
-                    nightLabel(n)
-                    #else
                     NavigationLink {
                         NightDetailView(id: n.id, title: n.title)
                             .environment(c)
                     } label: {
                         nightLabel(n)
                     }
-                    #endif
                 }
             }
         }

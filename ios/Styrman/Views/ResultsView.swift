@@ -4,7 +4,11 @@
 
 import QuickLook
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
+#if !os(macOS)
 /// A result and the Mac it lives on.
 private struct MachineResult: Identifiable, Hashable {
     let result: ResultSummary
@@ -186,6 +190,8 @@ struct ResultThumbnail: View {
     }
 }
 
+#endif
+
 enum ResultFileKind {
     static func symbol(_ mime: String) -> String {
         if mime == "application/pdf" { return "doc.richtext" }
@@ -242,7 +248,9 @@ struct ResultDetailView: View {
         }
         .background(Theme.canvas)
         .navigationTitle(title)
+        #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             if let detail, detail.versions.filter(\.isImage).count > 1 {
                 ToolbarItem(placement: .primaryAction) {
@@ -261,14 +269,23 @@ struct ResultDetailView: View {
         }
         .waitingSheet(isPresented: $showProvenance) {
             if let detail, let v = current {
-                ProvenanceSheet(detail: detail, version: v).macSheet(width: 560, height: 620)
+                ProvenanceSheet(detail: detail, version: v)
+                    #if os(macOS)
+                    .frame(minWidth: 460, idealWidth: 560, minHeight: 420, idealHeight: 620)
+                    #else
+                    .macSheet(width: 560, height: 620)
+                    #endif
             }
         }
         .waitingSheet(isPresented: $comparing) {
             if let detail {
                 CompareView(detail: detail, left: older(than: current, in: detail), right: current?.version ?? 1)
                     .environment(connection)
+                    #if os(macOS)
+                    .frame(minWidth: 640, idealWidth: 980, minHeight: 420, idealHeight: 680)
+                    #else
                     .macSheet(width: 980, height: 680)
+                    #endif
             }
         }
         .quickLookPreview($preview)
@@ -337,15 +354,24 @@ private struct ResultPreview: View {
     let id: String
     let version: ResultVersion
     let open: (URL) -> Void
+    #if os(macOS)
+    @State private var image: NSImage?
+    #else
     @State private var image: UIImage?
+    #endif
     @State private var failed: String?
 
     var body: some View {
         Button { Task { await openFull() } } label: {
             Group {
                 if let image {
+                    #if os(macOS)
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: 460)
+                    #else
                     Image(uiImage: image).resizable().scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: 460)
+                    #endif
                 } else if version.isImage, failed == nil {
                     ProgressView().frame(maxWidth: .infinity).frame(height: 260)
                 } else {
@@ -376,7 +402,11 @@ private struct ResultPreview: View {
         guard version.isImage else { return }
         do {
             let data = try await connection.resultFile(id, version: version.version)
+            #if os(macOS)
+            image = NSImage(data: data)
+            #else
             image = UIImage(data: data)
+            #endif
         } catch { failed = error.localizedDescription }
     }
 
@@ -521,7 +551,9 @@ struct ProvenanceSheet: View {
                 }
             }
             .navigationTitle("Version \(version.version)")
+            #if !os(macOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -540,7 +572,9 @@ struct ProvenanceSheet: View {
 /// Two image versions side by side (stacked on a narrow phone), each with its picker.
 struct CompareView: View {
     @Environment(\.dismiss) private var dismiss
+    #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
     let detail: ResultDetail
     @State var left: Int
     @State var right: Int
@@ -550,16 +584,22 @@ struct CompareView: View {
     var body: some View {
         NavigationStack {
             Group {
+                #if os(macOS)
+                HStack(alignment: .top, spacing: Theme.Spacing.md) { side($left); side($right) }
+                #else
                 if sizeClass == .compact {
                     VStack(spacing: Theme.Spacing.md) { side($left); side($right) }
                 } else {
                     HStack(alignment: .top, spacing: Theme.Spacing.md) { side($left); side($right) }
                 }
+                #endif
             }
             .padding()
             .background(Theme.canvas)
             .navigationTitle("Compare")
+            #if !os(macOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -594,18 +634,34 @@ private struct CompareImage: View {
     @Environment(DaemonConnection.self) private var connection
     let id: String
     let version: Int
+    #if os(macOS)
+    @State private var image: NSImage?
+    #else
     @State private var image: UIImage?
+    #endif
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.codeFill)
-            if let image { Image(uiImage: image).resizable().scaledToFit() } else { ProgressView() }
+            if let image {
+                #if os(macOS)
+                Image(nsImage: image).resizable().scaledToFit()
+                #else
+                Image(uiImage: image).resizable().scaledToFit()
+                #endif
+            } else { ProgressView() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .task(id: version) {
             image = nil
-            if let data = try? await connection.resultFile(id, version: version) { image = UIImage(data: data) }
+            if let data = try? await connection.resultFile(id, version: version) {
+                #if os(macOS)
+                image = NSImage(data: data)
+                #else
+                image = UIImage(data: data)
+                #endif
+            }
         }
     }
 }

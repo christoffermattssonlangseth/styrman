@@ -43,6 +43,60 @@ struct StyrmanMacTests {
         #expect(state.familyPath == ["sess-harbor-claude"])
     }
 
+    @Test func nightRunTabsAndSidebarSelection() {
+        let nights = DaemonConnection.fixtureNights
+        let evaluating = nights[0]
+        let reported = nights[1]
+        let explore = nights[2]
+        #expect(NightDetailTab.preferred(for: evaluating) == .tonight)
+        #expect(NightDetailTab.preferred(for: reported) == .verdict)
+        #expect(NightDetailTab.preferred(for: explore) == .notebook)
+        #expect(NightDetailTab.available(for: explore) == [.notebook, .tonight, .plan])
+        #expect(NightDetailTab.preferred(for: explore, initialTab: .tonight) == .tonight)
+        #expect(NightDetailTab.preferred(for: explore, initialTab: .verdict) == .notebook)
+        #expect(MacSelection.nights.sessionId == nil)
+    }
+
+    @Test func renderNightRunsSnapshots() async throws {
+        guard ProcessInfo.processInfo.environment["STYR_SNAPSHOTS"] == "1" else { return }
+        let dir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["STYR_SNAPSHOT_DIR"]
+                      ?? "/private/tmp/codex-macnights-shots", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let nights = DaemonConnection.fixtureNights
+        let appearances: [(String, NSAppearance.Name, ColorScheme)] = [
+            ("light", .aqua, .light), ("dark", .darkAqua, .dark)
+        ]
+        for (suffix, appearance, scheme) in appearances {
+            let machines = fixtureMachines()
+            let state = MacAppState()
+            state.selection = .nights
+            try await capture(name: "mac-nights-\(suffix)", size: CGSize(width: 1120, height: 740),
+                              appearanceName: appearance, scheme: scheme, dir: dir,
+                              verifyWindow: { window in
+                                  #expect(window.title == "Night runs")
+                              }) {
+                MacMainView(nightFixture: nights)
+                    .environment(machines)
+                    .environment(machines.current)
+                    .environment(state)
+            }
+            for (index, tab) in [(0, NightDetailTab.tonight), (1, .verdict), (2, .notebook), (2, .tonight), (0, .plan)] {
+                let night = nights[index]
+                let now = Date(timeIntervalSince1970: TimeInterval((night.startAtMs ?? 0) + 27_000_000) / 1000)
+                try await capture(name: "mac-night-\(index)-\(tab.rawValue)-\(suffix)",
+                                  size: CGSize(width: 850, height: 740),
+                                  appearanceName: appearance, scheme: scheme, dir: dir) {
+                    NavigationStack {
+                        NightDetailView(id: night.id, title: night.title, fixture: night,
+                                        fixtureNow: now, initialTab: tab)
+                            .environment(machines.current)
+                    }
+                    .environment(machines)
+                }
+            }
+        }
+    }
+
     @Test func renderMacMainWindowSnapshots() async throws {
         guard ProcessInfo.processInfo.environment["STYR_SNAPSHOTS"] == "1" else { return }
 

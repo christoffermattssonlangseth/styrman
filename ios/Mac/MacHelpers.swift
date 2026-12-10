@@ -7,6 +7,7 @@ enum MacSelection: Hashable {
     case inbox
     case command
     case pipeline
+    case nights
     case session(String)
 
     var sessionId: String? {
