@@ -67,7 +67,8 @@ added, removed or changed, every setting that differs, and a line diff of each p
 changed.
 
 - `styr jobs` shows a waiting file and what changed; `styr jobs accept` shows it again and
-  accepts exactly that version.
+  asks for confirmation before accepting exactly that version. Both stdin and stdout must be a
+  terminal; `--yes` skips confirmation only in a terminal.
 - `styr jobs new` writes the example file and accepts it (you wrote it, here).
 - In the app: a banner on the Jobs screen with what changed and an **Accept** button, and an
   Inbox item while a file waits.

@@ -132,13 +132,13 @@ private struct SavedRunFormView: View {
                     if let problem = form.validationError(values) {
                         Text(problem).font(.footnote).foregroundStyle(Theme.textSecondary)
                     }
-                    Button("Preview instructions") { perform(.preview(form.reference, inputs: values)) }
+                    Button("Preview instructions") { perform(.preview(form.reference, inputs: submittedValues)) }
                         .disabled(form.validationError(values) != nil || busy || connection.state != .connected)
                 }
                 if let error { Text(error).foregroundStyle(Theme.error) }
                 Button("Run", systemImage: "play.fill") {
                     let edits = form.allowEdit && draft != preview ? draft : nil
-                    perform(.run(form.reference, inputs: values, instructions: edits))
+                    perform(.run(form.reference, inputs: submittedValues, instructions: edits))
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(preview == nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -182,35 +182,42 @@ private struct SavedRunFormView: View {
         }
     }
 
+    private var submittedValues: [String: String] {
+        values.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
     @ViewBuilder private func control(_ field: RunFormField) -> some View {
         let binding = Binding(get: { values[field.name] ?? "" }, set: { values[field.name] = $0 })
         switch field.kind {
         case .text:
             VStack(alignment: .leading) {
                 Text(field.label)
-                TextField("Enter text", text: binding, axis: .vertical)
+                TextField(field.defaultValue ?? "Enter text", text: binding, axis: .vertical)
                     .accessibilityLabel(field.label)
             }
         case .number:
             LabeledContent(field.label) {
-                TextField("Number", text: binding)
+                TextField(field.defaultValue ?? "Number", text: binding)
                     .accessibilityLabel(field.label)
             }
         case .choice:
             Picker(field.label, selection: binding) {
-                Text("Choose").tag("")
+                Text(field.defaultValue.map { "Default: \($0)" } ?? "Choose").tag("")
                 ForEach(field.choices ?? [], id: \.self) { Text($0).tag($0) }
             }
         case .boolean:
             Toggle(field.label, isOn: Binding(
-                get: { binding.wrappedValue == "true" },
+                get: { (values[field.name] ?? field.defaultValue ?? "false") == "true" },
                 set: { binding.wrappedValue = $0 ? "true" : "false" }
             ))
         case .folder:
             Button {
                 folderField = field
             } label: {
-                LabeledContent(field.label, value: values[field.name] ?? "Choose folder")
+                LabeledContent(field.label, value: values[field.name] ?? field.defaultValue ?? "Choose folder")
+            }
+            if (!field.isRequired || field.defaultValue != nil) && values[field.name] != nil {
+                Button("Clear \(field.label)") { values.removeValue(forKey: field.name) }
             }
         }
     }
