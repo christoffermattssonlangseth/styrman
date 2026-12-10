@@ -347,6 +347,7 @@ struct SnapshotTests {
             NavigationStack {
                 VStack(spacing: 0) {
                     CrewStripView(graph: crewGraph, fixturePhase: 0.42)
+                        .environment(\.horizontalSizeClass, .compact)
                     ScrollView {
                         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                             Text("I asked Codex to verify the backoff jitter bounds and agy to audit the Prometheus metrics exporter.")
