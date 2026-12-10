@@ -142,6 +142,7 @@
 		7EE4FD00555935D371B63621 /* Budget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CE0CD04F38C153B1937EAD2 /* Budget.swift */; };
 		814A0BB007EB775EB9C4F90F /* CodeReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB1C2A791B8E84363105DE5A /* CodeReview.swift */; };
 		819C0C4CF5B8CBADDBF409B9 /* Credentials.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00AE6AE82221B500B2447089 /* Credentials.swift */; };
+		81E8E0A22C03FA7F354E340D /* QuestionCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = D95CAE56BF07FC430D45799F /* QuestionCard.swift */; };
 		84518D86A08668139E769A5A /* TextFirst.swift in Sources */ = {isa = PBXBuildFile; fileRef = 041370500228E327329A0A86 /* TextFirst.swift */; };
 		855997F1E0F2B0131BC537D6 /* LiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56426288A6A544796DA60352 /* LiveActivity.swift */; };
 		860C839AAF2175515A50B0B9 /* TextFirst.swift in Sources */ = {isa = PBXBuildFile; fileRef = 041370500228E327329A0A86 /* TextFirst.swift */; };
@@ -1101,6 +1102,7 @@
 				1DADACE9F609082AE482FA79 /* NotificationCard.swift in Sources */,
 				E883CBDDD6687EC53F491E0B /* Pairing.swift in Sources */,
 				70C354DE63955D64D44CDDDA /* Protocol.swift in Sources */,
+				81E8E0A22C03FA7F354E340D /* QuestionCard.swift in Sources */,
 				BBDA58BBE30FF728BBC71560 /* ReplyMarkdown.swift in Sources */,
 				06BB397D370D19E0C7EDA02C /* ReplyText.swift in Sources */,
 				0278028DC4FEFB3F5F9D835E /* ResultsAPI.swift in Sources */,

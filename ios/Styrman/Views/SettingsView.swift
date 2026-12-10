@@ -6,7 +6,8 @@ struct SettingsView: View {
     @State private var showRules = false
     @State private var peopleMachine: DaemonConnection?
     @State private var reauthMachine: DaemonConnection?
-    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(ConversationStyle.workbenchKey) private var workbenchTerminalDefault = false
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
@@ -104,14 +105,19 @@ struct SettingsView: View {
                 Text("Your messages and the agents' answers, large. What an agent did in between (files read, edits, commands, its notes along the way) folds into one line under your message: tap it for every step.")
             }
             Section {
-                Toggle("Terminal look", isOn: $terminalLook)
-                if terminalLook {
+                Picker("Conversation style", selection: $conversationStyle) {
+                    ForEach(ConversationStyle.allCases) { Text($0.rawValue).tag($0) }
+                }
+                if SessionLayoutView.desktop {
+                    Toggle("Terminal by default in Workbench", isOn: $workbenchTerminalDefault)
+                }
+                if conversationStyle == .terminal || (SessionLayoutView.desktop && workbenchTerminalDefault) {
                     Picker("Text size", selection: $terminalSize) {
                         ForEach(TerminalLook.Size.allCases) { Text($0.label).tag($0) }
                     }
                 }
             } footer: {
-                Text("Conversations look like the agents' own terminals: monospaced, each tool call on its own line, with each CLI's markers.")
+                Text("Terminal uses monospaced prompts, plain replies, and shell-style tool output.")
             }
             VoiceSettings()
             #if !targetEnvironment(macCatalyst)

@@ -1,21 +1,28 @@
-// The conversation drawn the way the agents' own terminals draw it: monospaced, no
-// bubbles, each CLI's markers (Claude's ❯ ● ⎿, Codex's › • └, agy's > ✦ ✓).
+// The optional terminal conversation: monospaced prompts, plain replies, and
+// shell-style tool lines and folded output.
 
 import SwiftUI
 
 extension EnvironmentValues {
-    /// The conversation is drawn as a terminal (Settings → Terminal look).
+    /// The conversation is drawn as a terminal (Settings → Conversation style).
     @Entry var terminalLook = false
     /// Its text, at the size chosen in Settings.
     @Entry var terminalFont = TerminalLook.Size.standard.font
 }
 
+enum ConversationStyle: String, CaseIterable, Identifiable {
+    case chat = "Chat", terminal = "Terminal"
+    static let key = "conversationStyle"
+    static let workbenchKey = "workbenchTerminalDefault"
+    var id: String { rawValue }
+}
+
+extension EnvironmentValues {
+    @Entry var inWorkbench = false
+    @Entry var terminalAccent = Theme.textPrimary
+}
+
 enum TerminalLook {
-    static let key = "terminalLook"
-
-    /// On unless turned off in Settings.
-    static let defaultOn = true
-
     static let sizeKey = "terminalTextSize"
 
     /// The text sizes Settings offers, each following the system's text size.
@@ -25,7 +32,7 @@ enum TerminalLook {
 
         /// The phone has less room: smaller text by default.
         static var standard: Size {
-            #if targetEnvironment(macCatalyst)
+            #if targetEnvironment(macCatalyst) || os(macOS)
             .large
             #else
             .small
@@ -52,71 +59,85 @@ enum TerminalLook {
         }
     }
 
-    /// What the CLI puts before your message.
-    static func prompt(_ agent: AgentKind) -> String {
-        switch agent {
-        case .claude: "❯"
-        case .codex: "›"
-        case .antigravity: ">"
-        case .pty, .unknown: "$"
+    static func prompt(_ agent: AgentKind) -> String { "❯" }
+
+    static func toolLine(_ tool: ToolInfo, title: String, counts: (Int, Int)? = nil) -> String {
+        let path = tool.input["file_path"]?.string ?? tool.input["path"]?.string
+        // Keep the title's relative path when it has already been shortened by cwd.
+        let stripped = ["Read ", "Edit ", "Write "].first { title.hasPrefix($0) }
+            .map { String(title.dropFirst($0.count)) } ?? title
+        let target = stripped.isEmpty ? (path ?? title) : stripped
+        switch tool.kind {
+        case .execute: return "$ " + title
+        case .edit:
+            let suffix = counts.map { " (+\($0.0) −\($0.1))" } ?? ""
+            return "✎ edit " + target + suffix
+        case .read: return "↳ read " + target
+        default: return "↳ " + tool.kind.rawValue + " " + title
         }
     }
 
-    /// What the CLI puts before its reply.
-    static func reply(_ agent: AgentKind) -> String {
-        switch agent {
-        case .claude: "●"
-        case .codex: "•"
-        case .antigravity: "✦"
-        case .pty, .unknown: "•"
-        }
-    }
+    struct Fold: Equatable {
+        let head: String
+        let tail: String
+        let hidden: Int
 
-    /// What it puts before a tool's result.
-    static func result(_ agent: AgentKind) -> String {
-        agent == .claude ? "⎿" : "└"
-    }
-
-    /// A tool call's line: `Bash(cargo test)` in Claude, `Ran cargo test` in Codex.
-    static func toolLine(_ tool: ToolInfo, title: String, agent: AgentKind) -> (name: String, rest: String) {
-        if agent == .claude {
-            return (tool.name.isEmpty ? verb(tool.kind) : tool.name, "(\(title))")
-        }
-        return (verb(tool.kind), " \(title)")
-    }
-
-    private static func verb(_ kind: ToolKind) -> String {
-        switch kind {
-        case .execute: "Ran"
-        case .read: "Read"
-        case .edit: "Edited"
-        case .delete: "Deleted"
-        case .move: "Moved"
-        case .search: "Searched"
-        case .fetch: "Fetched"
-        case .think: "Updated Plan"
-        case .mcp, .other: "Called"
-        }
-    }
-
-    /// The result's first line and how many more, as the CLIs fold it.
-    static func summary(_ output: ToolOutput?) -> String? {
-        switch output {
-        case .text(let s, _):
-            let lines = s.split(separator: "\n", omittingEmptySubsequences: true)
-            guard let first = lines.first else { return nil }
-            let more = lines.count - 1
-            return more > 0 ? "\(first)\n… +\(more) line\(more == 1 ? "" : "s")" : String(first)
-        case .diff(let path, _):
-            return "Updated \((path as NSString).lastPathComponent)"
-        case .json, nil:
-            return nil
+        init(_ text: String, edge: Int = 3) {
+            var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+            // A final newline terminates the last line; internal empty lines matter.
+            if lines.last == "" { lines.removeLast() }
+            let edge = max(1, edge)
+            hidden = max(0, lines.count - edge * 2)
+            head = (hidden > 0 ? Array(lines.prefix(edge)) : lines).joined(separator: "\n")
+            tail = hidden > 0 ? lines.suffix(edge).joined(separator: "\n") : ""
         }
     }
 }
 
-/// Your message, as the CLI echoes it: its prompt marker and the text, on a quiet band.
-#if !os(macOS)
+/// A thin rule and a timestamp at the beginning of each prompt/turn.
+struct TerminalTurn: View {
+    let at: Date
+    @Environment(\.terminalFont) private var font
+    var body: some View {
+        HStack(spacing: 8) {
+            Rectangle().fill(Theme.hairline).frame(height: 1)
+            Text(at, format: .dateTime.hour().minute())
+                .foregroundStyle(Theme.textSecondary)
+        }
+        .font(font)
+        .padding(.top, 6)
+    }
+}
+
+struct TerminalCursor: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.terminalFont) private var font
+    let agent: AgentKind
+    var body: some View {
+        Text("▌")
+            .font(font)
+            .foregroundStyle(Theme.color(for: agent))
+            .modifier(Blink(enabled: !reduceMotion))
+            .accessibilityLabel("Agent working")
+    }
+
+    private struct Blink: ViewModifier {
+        let enabled: Bool
+        @State private var visible = true
+        func body(content: Content) -> some View {
+            content.opacity(visible ? 1 : 0)
+                .task(id: enabled) {
+                    visible = true
+                    guard enabled else { return }
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .milliseconds(650)) } catch { break }
+                        visible.toggle()
+                    }
+                }
+        }
+    }
+}
+
 struct TerminalUserRow: View {
     @Environment(\.terminalFont) private var terminalFont
     let text: String
@@ -125,98 +146,106 @@ struct TerminalUserRow: View {
     let agent: AgentKind
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let files, !files.isEmpty { AttachedFilesRow(files: files) }
-            if !text.isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(TerminalLook.prompt(agent)).foregroundStyle(Theme.color(for: agent))
-                    Text(text).textSelection(.enabled).foregroundStyle(Theme.textPrimary)
-                    Spacer(minLength: 0)
-                    if fromPhone {
-                        Image(systemName: "iphone").font(.caption2).foregroundStyle(.tertiary)
-                            .accessibilityLabel("From the phone")
-                    }
-                }
-                .font(terminalFont)
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: 4))
+        VStack(alignment: .leading, spacing: 3) {
+            if let files, !files.isEmpty {
+                #if os(macOS)
+                ForEach(files, id: \.self) { Text("↳ " + $0).foregroundStyle(Theme.textSecondary) }
+                #else
+                AttachedFilesRow(files: files)
+                #endif
             }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("❯").bold()
+                Text(text).textSelection(.enabled)
+            }
+            .foregroundStyle(Theme.color(for: agent))
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .font(terminalFont)
     }
 }
 
-/// The agent's reply after its marker.
+#if !os(macOS)
 struct TerminalReplyRow: View {
-    @Environment(\.terminalFont) private var terminalFont
     let id: String
     let raw: String
     let agent: AgentKind
     let isLatest: Bool
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(TerminalLook.reply(agent)).font(terminalFont).foregroundStyle(Theme.textPrimary)
-            ReplyView(id: id, raw: raw, agent: agent, isLatest: isLatest)
-        }
+        ReplyView(id: id, raw: raw, agent: agent, isLatest: isLatest)
     }
 }
+#endif
 
-/// One tool call: its marker coloured by how it went, the call, and the result's
-/// first line under it. Tap for the full command and output.
 struct TerminalToolRow: View {
     @Environment(\.terminalFont) private var terminalFont
     let item: ToolItem
     let cwd: String?
     let agent: AgentKind
+    @State private var expanded = false
     @State private var open = false
 
+    private var title: String {
+        #if os(macOS)
+        MacHelpers.displayTitle(item.tool, cwd: cwd)
+        #else
+        displayTitle(item.tool, cwd: cwd)
+        #endif
+    }
+
     var body: some View {
-        let title = displayTitle(item.tool, cwd: cwd)
-        let line = TerminalLook.toolLine(item.tool, title: title, agent: agent)
-        Button { open = true } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    marker
-                    (Text(line.name).bold().foregroundStyle(Theme.textPrimary)
-                     + Text(line.rest).foregroundStyle(Theme.textSecondary))
-                        .lineLimit(2).truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    if item.tool.kind == .edit, let diffs = FileDiff.from(item.tool) { DiffCounts(diffs: diffs) }
-                }
-                if let result = TerminalLook.summary(item.output) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("  \(TerminalLook.result(agent))").foregroundStyle(.tertiary)
-                        Text(result).foregroundStyle(Theme.textSecondary).lineLimit(2)
+        let diffs: [FileDiff]? = {
+            guard item.tool.kind == .edit else { return nil }
+            if let parsed = FileDiff.from(item.tool) { return parsed }
+            if case .diff(let path, let diff) = item.output {
+                return [FileDiff(path: path, lines: FileDiff.unified(diff))]
+            }
+            return nil
+        }()
+        let counts = diffs.map { ($0.reduce(0) { $0 + $1.added }, $0.reduce(0) { $0 + $1.removed }) }
+        let target = diffs.flatMap { $0.isEmpty ? nil : $0.map(\.path).joined(separator: ", ") }
+            .map { path in cwd.map { path.replacingOccurrences(of: $0 + "/", with: "") } ?? path } ?? title
+        VStack(alignment: .leading, spacing: 2) {
+            Text(TerminalLook.toolLine(item.tool, title: target, counts: counts))
+                .fontWeight(.semibold)
+                .foregroundStyle(item.status == .failed ? Theme.error : Theme.textPrimary)
+                .textSelection(.enabled)
+                #if !os(macOS)
+                .contextMenu { Button("Open details") { open = true } }
+                #endif
+            if let output = item.output {
+                let text = output.displayText
+                let folded = TerminalLook.Fold(text)
+                VStack(alignment: .leading, spacing: 2) {
+                    if expanded { Text(text).textSelection(.enabled) }
+                    else {
+                        Text(folded.head).textSelection(.enabled)
+                        if folded.hidden > 0 {
+                            Button("… \(folded.hidden) lines") { expanded = true }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(Theme.textSecondary)
+                                .accessibilityHint("Expand output")
+                            Text(folded.tail).textSelection(.enabled)
+                        }
+                    }
+                    if expanded && folded.hidden > 0 {
+                        Button("Collapse output") { expanded = false }
+                            .buttonStyle(.plain).foregroundStyle(Theme.textSecondary)
                     }
                 }
+                .padding(.leading, 8)
+                .overlay(alignment: .leading) { Rectangle().fill(Theme.hairline).frame(width: 1) }
+                .foregroundStyle(item.status == .failed ? Theme.error : Theme.textSecondary)
             }
-            .font(terminalFont)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityHint("Shows the full command and its output")
+        .font(terminalFont)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        #if !os(macOS)
         .sheet(isPresented: $open) { ToolDetailView(item: item, title: title) }
-    }
-
-    @ViewBuilder private var marker: some View {
-        let symbol = agent == .antigravity
-            ? (item.status == .failed ? "✗" : item.status == .completed ? "✓" : "⊷")
-            : TerminalLook.reply(agent)
-        switch item.status {
-        case .pending, .running:
-            Text(symbol).foregroundStyle(.secondary)
-                .phaseAnimator([1.0, 0.3]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 0.6) }
-        case .completed: Text(symbol).foregroundStyle(Theme.live)
-        case .failed: Text(symbol).foregroundStyle(.red)
-        }
+        #endif
     }
 }
-
-/// The text-first conversation: your messages and the agents' answers large, the work
-/// between them folded into one line (see TextFirst.swift).
-#endif
 
 enum TextFirst {
     static let key = "textFirst"

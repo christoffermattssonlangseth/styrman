@@ -7,7 +7,7 @@ struct StyrmanMacApp: App {
     @State private var machines = Machines()
     @State private var appState = MacAppState()
     @State private var pendingLink: PairingLink?
-    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
     @Environment(\.openWindow) private var openWindow
 
     private var waitingSessions: [(DaemonConnection, SessionSummary, PermissionItem?)] {
@@ -88,7 +88,9 @@ struct StyrmanMacApp: App {
                 Button("Usage") { machines.perform(.showUsage) }
                     .disabled(!machines.paired)
                 Divider()
-                Toggle("Terminal Look", isOn: $terminalLook)
+                Picker("Conversation style", selection: $conversationStyle) {
+                    ForEach(ConversationStyle.allCases) { Text($0.rawValue).tag($0) }
+                }
             }
 
             CommandMenu("Session") {

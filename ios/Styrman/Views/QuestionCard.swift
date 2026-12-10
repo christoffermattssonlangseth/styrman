@@ -54,6 +54,8 @@ extension PermissionItem {
 }
 
 struct QuestionCard: View {
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
     @Environment(DaemonConnection.self) private var connection
     let item: PermissionItem
     let sessionId: String
@@ -77,9 +79,11 @@ struct QuestionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
-                Image(systemName: "questionmark.bubble.fill").font(.caption).foregroundStyle(Theme.attention)
-                Text(item.isOpen ? "Claude asks" : "Question")
-                    .font(.subheadline.weight(.semibold))
+                if !terminal {
+                    Image(systemName: "questionmark.bubble.fill").font(.caption).foregroundStyle(Theme.attention)
+                }
+                Text(terminal ? "? Question" : item.isOpen ? "Claude asks" : "Question")
+                    .font(terminal ? terminalFont.weight(.semibold) : .subheadline.weight(.semibold))
                     .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
                 Spacer()
                 if pinned && item.isOpen {
@@ -111,18 +115,20 @@ struct QuestionCard: View {
                 answered
             }
         }
-        .padding(14)
+        .padding(terminal ? 0 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(item.isOpen ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline))
+        .background(item.isOpen && !terminal ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: terminal ? 0 : 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: terminal ? 0 : 16, style: .continuous).strokeBorder(terminal ? Color.clear : Theme.hairline))
         .overlay(alignment: .leading) {
-            if item.isOpen {
+            if item.isOpen && !terminal {
                 UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, style: .continuous)
                     .fill(Theme.attention).frame(width: 3)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: terminal ? 0 : 16, style: .continuous))
+        #if !os(macOS)
         .sensoryFeedback(.impact(weight: .medium), trigger: sending) { _, new in new }
+        #endif
     }
 
     private var allQuestions: some View {
@@ -136,7 +142,7 @@ struct QuestionCard: View {
             if let h = q.header, !h.isEmpty {
                 Text(h.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             }
-            Text(q.question).font(.callout).foregroundStyle(Theme.textPrimary).textSelection(.enabled)
+            Text((terminal ? "? " : "") + q.question).font(terminal ? terminalFont : .callout).foregroundStyle(Theme.textPrimary).textSelection(.enabled)
             if q.multiSelect { Text("Pick any").font(.caption).foregroundStyle(.secondary) }
             ForEach(Array(q.options.enumerated()), id: \.offset) { j, o in
                 let on = picked[i, default: []].contains(j)
@@ -144,31 +150,36 @@ struct QuestionCard: View {
                     toggle(i, j, multi: q.multiSelect)
                 } label: {
                     HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: q.multiSelect ? (on ? "checkmark.square.fill" : "square")
-                                                        : (on ? "largecircle.fill.circle" : "circle"))
-                            .font(.callout).foregroundStyle(on ? Theme.accent : .secondary)
-                            .frame(width: 20)
+                        if terminal {
+                            Text(on ? "[x]" : "[\(j + 1)]").font(terminalFont)
+                                .foregroundStyle(on ? Theme.textPrimary : Theme.textSecondary)
+                        } else {
+                            Image(systemName: q.multiSelect ? (on ? "checkmark.square.fill" : "square")
+                                                            : (on ? "largecircle.fill.circle" : "circle"))
+                                .font(.callout).foregroundStyle(on ? Theme.accent : .secondary)
+                                .frame(width: 20)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(o.label).font(.callout.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+                            Text(o.label).font(terminal ? terminalFont : .callout.weight(.semibold)).foregroundStyle(Theme.textPrimary)
                             if let d = o.description, !d.isEmpty {
-                                Text(d).font(.footnote).foregroundStyle(Theme.textSecondary)
+                                Text(d).font(terminal ? terminalFont : .footnote).foregroundStyle(Theme.textSecondary)
                             }
                         }
                         Spacer(minLength: 0)
                         if sending && on && oneTap { ProgressView().controlSize(.small) }
                     }
                     .multilineTextAlignment(.leading)
-                    .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background(on ? Theme.accent.opacity(0.12) : Theme.bubble,
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, terminal ? 0 : 12).padding(.vertical, terminal ? 3 : 10)
+                    .background(terminal ? Color.clear : (on ? Theme.accent.opacity(0.12) : Theme.bubble),
+                                in: RoundedRectangle(cornerRadius: terminal ? 0 : 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canAnswer || sending)
             }
             TextField("Something else…", text: Binding(get: { other[i] ?? "" }, set: { other[i] = $0 }), axis: .vertical)
-                .font(.callout)
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .font(terminal ? terminalFont : .callout)
+                .padding(.horizontal, terminal ? 0 : 12).padding(.vertical, terminal ? 3 : 10)
+                .background(terminal ? Color.clear : Theme.bubble, in: RoundedRectangle(cornerRadius: terminal ? 0 : 12, style: .continuous))
                 .disabled(!canAnswer || sending)
                 .submitLabel(.send)
                 .onSubmit { if oneTap, !(other[i] ?? "").isEmpty { send() } }

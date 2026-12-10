@@ -17,7 +17,7 @@ struct SessionLayoutView: View {
 
     var body: some View {
         if layout == .workbench && Self.desktop && (width == .regular || Self.isCatalyst) {
-            WorkbenchView()
+            WorkbenchView().environment(\.inWorkbench, true)
         } else {
             SessionListView()
         }

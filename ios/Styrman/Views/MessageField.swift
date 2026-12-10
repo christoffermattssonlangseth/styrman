@@ -11,6 +11,8 @@ import UIKit
 /// over forever (an AttributeGraph cycle; the app hung for a minute at a time).
 /// Here the app's changes reach the text view after the update instead.
 struct MessageField: View {
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
     let placeholder: String
     @Binding var text: String
     var lines: ClosedRange<Int> = 1...5
@@ -21,11 +23,11 @@ struct MessageField: View {
 
     var body: some View {
         #if targetEnvironment(macCatalyst)
-        MacMessageText(text: $text, lines: lines, style: style, focus: focus, onReturn: onReturn)
+        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, focus: focus, onReturn: onReturn)
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
                     Text(placeholder)
-                        .font(.system(style))
+                        .font(terminal ? terminalFont : .system(style))
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
                         .allowsHitTesting(false)
@@ -34,7 +36,7 @@ struct MessageField: View {
         #else
         let field = TextField(placeholder, text: $text, axis: .vertical)
             .textFieldStyle(.plain)
-            .font(.system(style))
+            .font(terminal ? terminalFont : .system(style))
             .foregroundStyle(Theme.textPrimary)
             .lineLimit(lines)
         if let focus { field.focused(focus) } else { field }
@@ -47,6 +49,7 @@ private struct MacMessageText: UIViewRepresentable {
     @Binding var text: String
     let lines: ClosedRange<Int>
     let style: Font.TextStyle
+    let terminal: Bool
     let focus: FocusState<Bool>.Binding?
     let onReturn: (() -> Void)?
 
@@ -66,13 +69,18 @@ private struct MacMessageText: UIViewRepresentable {
         }
     }
 
+    private var inputFont: UIFont {
+        let base = UIFont.preferredFont(forTextStyle: uiStyle)
+        return terminal ? UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular) : base
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
         view.delegate = context.coordinator
         view.backgroundColor = .clear
-        view.font = UIFont.preferredFont(forTextStyle: uiStyle)
+        view.font = inputFont
         view.adjustsFontForContentSizeCategory = true
         view.textColor = UIColor(Theme.textPrimary)
         view.textContainerInset = .zero
@@ -87,6 +95,7 @@ private struct MacMessageText: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
+        if view.font != inputFont { view.font = inputFont }
         view.isEditable = context.environment.isEnabled
         view.isSelectable = context.environment.isEnabled
         // Never inside SwiftUI's update: see MessageField.

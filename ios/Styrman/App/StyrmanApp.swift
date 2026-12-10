@@ -10,7 +10,7 @@ struct StyrmanApp: App {
     @Environment(\.scenePhase) private var scenePhase
     #if targetEnvironment(macCatalyst)
     @Environment(\.openWindow) private var openWindow
-    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
     #endif
 
     private var connection: DaemonConnection { machines.current }
@@ -84,7 +84,9 @@ struct StyrmanApp: App {
                 Button("Usage") { machines.perform(.showUsage) }
                     .disabled(!machines.paired)
                 Divider()
-                Toggle("Terminal Look", isOn: $terminalLook)
+                Picker("Conversation style", selection: $conversationStyle) {
+                    ForEach(ConversationStyle.allCases) { Text($0.rawValue).tag($0) }
+                }
             }
             CommandMenu("Session") {
                 // ⌘↓/⌘↑ walk the list, as in Mail and Messages.

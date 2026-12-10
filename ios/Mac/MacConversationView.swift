@@ -12,7 +12,9 @@ struct MacConversationView: View {
     let sessionId: String
 
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
-    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
+    @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
+    private var terminalLook: Bool { conversationStyle == .terminal }
     @State private var shown = 40
     @State private var atBottom = true
     @State private var watchedTarget: (id: String, connection: DaemonConnection)?
@@ -36,7 +38,7 @@ struct MacConversationView: View {
         let sum = summary
         let busy = sum?.status == .working || sum?.status == .needsApproval
         let history = tl.conversationHistory
-        let textRows = textFirst ? TextRow.rows(history.items, working: busy) : nil
+        let textRows = textFirst && !terminalLook ? TextRow.rows(history.items, working: busy) : nil
         let displayRows: [DisplayRow] = textRows == nil ? history.rows : []
         let totalCount = textRows?.count ?? displayRows.count
 
@@ -74,7 +76,7 @@ struct MacConversationView: View {
             // Conversation scroll area
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: terminalLook ? 5 : 12) {
                         if totalCount > shown {
                             HStack {
                                 Spacer()
@@ -115,6 +117,10 @@ struct MacConversationView: View {
                                 case .item(let item):
                                     MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent)
                                         .id(item.id)
+                                case .tools(let id, let tools) where terminalLook:
+                                    LazyVStack(alignment: .leading, spacing: 4) {
+                                        ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: sum?.cwd, agent: agent) }
+                                    }.id(id)
                                 case .tools(let id, let tools):
                                     MacWorkFoldRow(
                                         items: tools.map { .tool(id: $0.call, $0) },
@@ -134,23 +140,30 @@ struct MacConversationView: View {
                         }
 
                         ForEach(tl.pending) { p in
-                            HStack {
-                                Spacer(minLength: 60)
-                                VStack(alignment: .trailing, spacing: 4) {
-                                    Text(p.text)
-                                        .font(.body)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    Text("Sending…")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                            if terminalLook {
+                                TerminalUserRow(text: p.text, files: nil, fromPhone: false, agent: agent).opacity(0.7)
+                            } else {
+                                HStack {
+                                    Spacer(minLength: 60)
+                                    VStack(alignment: .trailing, spacing: 4) {
+                                        Text(p.text)
+                                            .font(.body)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        Text("Sending…")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }
 
                         // Working indicator + latest in-between remark
-                        if sum?.status == .working {
+                        if sum?.status == .working && terminalLook {
+                            if let preview = tl.preview { ReplyText(raw: preview) }
+                            TerminalCursor(agent: agent)
+                        } else if sum?.status == .working {
                             HStack(alignment: .top, spacing: 8) {
                                 ProgressView()
                                     .controlSize(.small)
@@ -182,7 +195,7 @@ struct MacConversationView: View {
                     }
                     .padding(.horizontal, 20)
                     .padding(.vertical, 16)
-                    .frame(maxWidth: 820, alignment: .leading)
+                    .frame(maxWidth: terminalLook ? .infinity : 820, alignment: .leading)
                     .frame(maxWidth: .infinity)
                 }
                 .onChange(of: sessionId) { _, _ in
@@ -229,7 +242,7 @@ struct MacConversationView: View {
             }
 
             // Open approval(s) pinned above composer (session's own, or a helper's on the lead)
-            if let perm = tl.openPermissions.last {
+            if !terminalLook, let perm = tl.openPermissions.last {
                 Divider()
                 MacApprovalCard(
                     item: perm,
@@ -239,10 +252,10 @@ struct MacConversationView: View {
                 )
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
-                .frame(maxWidth: 820)
+                .frame(maxWidth: terminalLook ? .infinity : 820)
                 .frame(maxWidth: .infinity)
                 .background(.background)
-            } else if let (helper, perm) = helperAsking {
+            } else if tl.openPermissions.isEmpty, let (helper, perm) = helperAsking {
                 Divider()
                 MacApprovalCard(
                     item: perm,
@@ -252,7 +265,7 @@ struct MacConversationView: View {
                 )
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
-                .frame(maxWidth: 820)
+                .frame(maxWidth: terminalLook ? .infinity : 820)
                 .frame(maxWidth: .infinity)
                 .background(.background)
             }
@@ -281,7 +294,9 @@ struct MacConversationView: View {
                 .background(.bar)
             }
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(terminalLook ? Theme.canvas : Color(nsColor: .textBackgroundColor))
+        .environment(\.terminalLook, terminalLook)
+        .environment(\.terminalFont, terminalSize.font)
         .onAppear { syncWatch() }
         .onChange(of: sessionId) { _, _ in syncWatch() }
         .onDisappear {
@@ -343,9 +358,24 @@ private struct MacTimelineRow: View {
     let sessionId: String
     let agent: AgentKind
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.terminalLook) private var terminal
 
     var body: some View {
         switch item {
+        case .user(_, let text, let fromPhone, let at) where terminal:
+            VStack(alignment: .leading, spacing: 3) {
+                TerminalTurn(at: at)
+                TerminalUserRow(text: text, files: nil, fromPhone: fromPhone, agent: agent)
+            }
+        case .tool(_, let t) where terminal:
+            TerminalToolRow(item: t, cwd: cwd, agent: agent)
+        case .assistant(_, let text, _) where terminal:
+            ReplyText(raw: text, selectable: true)
+        case .permission(_, let p) where terminal && p.isQuestion:
+            QuestionCard(item: p, sessionId: sessionId)
+        case .permission(_, let p) where terminal && p.isOpen:
+            MacApprovalCard(item: p, sessionId: sessionId, cwd: cwd, helperBanner: nil)
+                .id(p.request)
         case .user(_, let text, _, _):
             HStack {
                 Spacer(minLength: 60)
@@ -534,6 +564,10 @@ private struct MacWorkDetailSheet: View {
 
 /// Native macOS approval card with Allow ⌘⏎, Deny ⌘⌫, More menu, and optional workspace rule sheet.
 struct MacApprovalCard: View {
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
+    @State private var showTerminalDetails = false
+    @FocusState private var terminalPromptFocused: Bool
     @Environment(DaemonConnection.self) private var connection
     let item: PermissionItem
     let sessionId: String
@@ -549,6 +583,66 @@ struct MacApprovalCard: View {
     }
 
     var body: some View {
+        let title = MacHelpers.displayTitle(item.tool, cwd: cwd)
+        let approverOnly = connection.isApproverOnlyForCurrentUser(tool: item.tool, cwd: cwd)
+        if terminal && item.isQuestion {
+            QuestionCard(item: item, sessionId: sessionId)
+        } else if terminal {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("? Allow: " + title)
+                    .foregroundStyle(Theme.attention)
+                    .textSelection(.enabled)
+                if let helper = helperBanner {
+                    Text("From " + helper.agent.displayName).foregroundStyle(Theme.textSecondary)
+                }
+                if approverOnly {
+                    Text("Waiting for an approver").foregroundStyle(Theme.textSecondary)
+                } else {
+                    let approve = item.options.first { $0.kind == .allowOnce }
+                    let deny = item.options.first { $0.kind == .rejectOnce }
+                    HStack(spacing: 12) {
+                        if let opt = approve {
+                            Button("[y] approve") { send(opt) }
+                                .disabled(sent != nil || !canAnswer)
+                        }
+                        if let opt = deny {
+                            Button("[n] deny") { send(opt) }
+                                .disabled(sent != nil || !canAnswer)
+                        }
+                        Button("[o] open") { showTerminalDetails = true }
+                        if sent != nil { Text("Sending…") }
+                    }
+                    .buttonStyle(.plain)
+                    .focusable()
+                    .focused($terminalPromptFocused)
+                    .onKeyPress("y") {
+                        guard canAnswer, sent == nil, let approve else { return .ignored }
+                        send(approve)
+                        return .handled
+                    }
+                    .onKeyPress("n") {
+                        guard canAnswer, sent == nil, let deny else { return .ignored }
+                        send(deny)
+                        return .handled
+                    }
+                    .onKeyPress("o") { showTerminalDetails = true; return .handled }
+                }
+            }
+            .font(terminalFont)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .sheet(isPresented: $showTerminalDetails) {
+                VStack {
+                    MacApprovalCard(item: item, sessionId: sessionId, cwd: cwd, helperBanner: helperBanner)
+                        .environment(\.terminalLook, false)
+                    Button("Done") { showTerminalDetails = false }
+                }
+                .padding()
+                .frame(minWidth: 420)
+            }
+        } else { chatCard }
+    }
+
+    @ViewBuilder private var chatCard: some View {
         let title = MacHelpers.displayTitle(item.tool, cwd: cwd)
         let reason = item.tool.kind == .execute ? item.tool.input["description"]?.string : nil
         let approverOnly = connection.isApproverOnlyForCurrentUser(tool: item.tool, cwd: cwd)
@@ -772,6 +866,8 @@ struct MacAlwaysAllowRuleSheet: View {
 
 /// Native macOS composer: Return sends, Shift+Return inserts newline, ⌘V pastes images.
 struct MacComposerView: View {
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
     @Environment(DaemonConnection.self) private var connection
     let sessionId: String
     let agent: AgentKind
@@ -819,9 +915,13 @@ struct MacComposerView: View {
             let lineCount = max(1, text.components(separatedBy: "\n").count)
             let composerHeight = min(max(36, CGFloat(lineCount) * 18 + 18), 110)
             HStack(alignment: .bottom, spacing: 10) {
+                if terminal {
+                    Text("❯").font(terminalFont).foregroundStyle(Theme.color(for: agent)).padding(.bottom, 12)
+                }
                 MacComposerTextView(
                     text: $text,
                     placeholder: "Reply to \(agent.displayName)… (⏎ to send, ⇧⏎ for new line)",
+                    terminal: terminal,
                     onSend: { send() },
                     onPasteImages: { imgs in
                         for img in imgs {
@@ -832,9 +932,9 @@ struct MacComposerView: View {
                 .frame(height: composerHeight)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(terminal ? Theme.canvas : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: terminal ? 0 : 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: terminal ? 0 : 8, style: .continuous)
                         .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
                 )
 
@@ -861,7 +961,7 @@ struct MacComposerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
-        .background(.bar)
+        .background(terminal ? AnyShapeStyle(Theme.canvas) : AnyShapeStyle(.bar))
     }
 
     private func send() {
@@ -906,6 +1006,7 @@ private struct MacPastedImage: Identifiable {
 private struct MacComposerTextView: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
+    let terminal: Bool
     let onSend: () -> Void
     let onPasteImages: ([NSImage]) -> Void
 
@@ -929,7 +1030,7 @@ private struct MacComposerTextView: NSViewRepresentable {
         tv.allowsUndo = true
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
-        tv.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        tv.font = terminal ? NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular) : NSFont.systemFont(ofSize: NSFont.systemFontSize)
         tv.textColor = .labelColor
         tv.drawsBackground = false
         tv.isVerticallyResizable = true
@@ -949,6 +1050,8 @@ private struct MacComposerTextView: NSViewRepresentable {
         tv.onSend = onSend
         tv.onPasteImages = onPasteImages
         tv.placeholderText = placeholder
+        let font = terminal ? NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular) : NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        if tv.font != font { tv.font = font }
         if tv.string != text {
             tv.string = text
             tv.needsDisplay = true
