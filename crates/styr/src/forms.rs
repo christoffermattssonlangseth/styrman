@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -16,7 +16,11 @@ pub(crate) enum FormsCmd {
     /// Show a form in this checkout, its acceptance status, and recent runs.
     Show { slug: String },
     /// Review and accept new or changed forms in this checkout.
-    Accept { slug: Option<String> },
+    Accept {
+        slug: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Start a session from an accepted form in this checkout.
     Run {
         slug: String,
@@ -67,7 +71,7 @@ fn review(slug: Option<String>, include_source: bool) -> Result<Vec<FormReview>>
 }
 
 // Configuration and run history can contain terminal control characters.
-fn terminal_safe(text: &str) -> String {
+pub(crate) fn terminal_safe(text: &str) -> String {
     text.chars()
         .flat_map(|ch| {
             if ch.is_control() && !matches!(ch, '\n' | '\t') {
@@ -77,6 +81,29 @@ fn terminal_safe(text: &str) -> String {
             }
         })
         .collect()
+}
+
+pub(crate) fn require_accept_terminal(kind: &str) -> Result<()> {
+    ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "accept {kind} yourself in a terminal"
+    );
+    Ok(())
+}
+
+pub(crate) fn confirm_accept(yes: bool) -> Result<bool> {
+    if yes {
+        io::stdout().flush()?;
+        return Ok(true);
+    }
+    print!("Accept? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 fn inputs(values: Vec<String>) -> Result<Inputs> {
@@ -196,15 +223,20 @@ pub(crate) fn run(action: Option<FormsCmd>) -> Result<()> {
                 println!("Open the form in the app to browse earlier runs.");
             }
         }
-        Some(FormsCmd::Accept { slug }) => {
+        Some(FormsCmd::Accept { slug, yes }) => {
+            require_accept_terminal("forms")?;
             let specific = slug.is_some();
             let pending = review(slug, false)?;
             ensure!(!specific || !pending.is_empty(), "no valid form to accept");
-            let mut changed = false;
+            let mut waiting = false;
             for review in pending.into_iter().filter(|review| !review.accepted) {
+                waiting = true;
                 let form = review.form.reference;
                 println!("{}\n{}", form.slug, terminal_safe(&review.diff));
-                io::stdout().flush()?;
+                if !confirm_accept(yes)? {
+                    println!("Not accepted.");
+                    continue;
+                }
                 ensure!(
                     matches!(
                         call(FormsRequest::Accept { form: form.clone() })?,
@@ -213,9 +245,8 @@ pub(crate) fn run(action: Option<FormsCmd>) -> Result<()> {
                     "unexpected accept response"
                 );
                 println!("Accepted {}.", form.slug);
-                changed = true;
             }
-            if !changed {
+            if !waiting {
                 println!("No forms waiting for acceptance.");
             }
         }
@@ -263,6 +294,40 @@ pub(crate) fn run(action: Option<FormsCmd>) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn non_terminal_accept_refused_even_with_yes() {
+        // Test the actual command paths with redirected stdin and stdout,
+        // even when the test runner was launched from a terminal.
+        const CHILD: &str = "STYR_TEST_ACCEPT_WITHOUT_TTY";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "forms::tests::non_terminal_accept_refused_even_with_yes",
+                ])
+                .env(CHILD, "1")
+                .env("STYR_HOME", home.path())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        for yes in [false, true] {
+            let err = run(Some(FormsCmd::Accept { slug: None, yes })).unwrap_err();
+            assert_eq!(err.to_string(), "accept forms yourself in a terminal");
+            let err = super::super::jobs::run(Some(super::super::jobs::JobsCmd::Accept { yes }))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "accept jobs yourself in a terminal");
+        }
+    }
 
     #[test]
     fn run_flags_and_input_pairs() {

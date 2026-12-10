@@ -70,6 +70,12 @@ fn roots(file: &FormFile) -> String {
             f.roots
                 .iter()
                 .map(|root| format!("{} = {:?}", f.name, root))
+                .chain(
+                    f.default
+                        .iter()
+                        .filter(|_| f.kind == styr_core::forms::FieldKind::Folder)
+                        .map(|default| format!("{} default = {:?}", f.name, default)),
+                )
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -159,6 +165,11 @@ impl Daemon {
     fn active_form(&self, reference: &FormRef, caller: Caller<'_>) -> Result<(FormFile, Runner)> {
         let person = self.form_person(caller, Need::Start, &reference.repo)?;
         let repo = self.form_repo(&reference.repo, person.as_ref(), true)?;
+        ensure!(
+            reference.repo == path_string(&repo)?,
+            "reference.repo must be the canonical repository top: {}",
+            repo.display()
+        );
         let file = FormFile::read(&repo, &reference.slug)?;
         ensure!(
             file.form.reference == *reference,
@@ -178,9 +189,11 @@ impl Daemon {
         let runner = if g.store.team_mode()? == Mode::Team {
             let person = person.context("team mode requires a person to run a form")?;
             ensure!(
-                file.runners
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&person.id)),
+                person.role == Role::Owner
+                    || file
+                        .runners
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&person.id)),
                 "you aren't on this form's runners list"
             );
             Runner {
@@ -259,10 +272,11 @@ impl Daemon {
                 let g = self.lock();
                 let team = g.store.team_mode()? == Mode::Team;
                 if team
-                    && file
-                        .runners
-                        .as_ref()
-                        .is_some_and(|ids| person.as_ref().is_none_or(|p| !ids.contains(&p.id)))
+                    && file.runners.as_ref().is_some_and(|ids| {
+                        person
+                            .as_ref()
+                            .is_none_or(|p| p.role != Role::Owner && !ids.contains(&p.id))
+                    })
                 {
                     continue;
                 }
@@ -353,6 +367,11 @@ impl Daemon {
             "only an owner may accept forms"
         );
         let repo = self.form_repo(&reference.repo, person.as_ref(), false)?;
+        ensure!(
+            reference.repo == path_string(&repo)?,
+            "reference.repo must be the canonical repository top: {}",
+            repo.display()
+        );
         let file = FormFile::read(&repo, &reference.slug)?;
         ensure!(
             file.form.reference == *reference,
@@ -747,7 +766,7 @@ mod tests {
             panic!()
         };
         assert_eq!(forms.len(), 1);
-        for denied in ["sam", "viv", "approver", "owner"] {
+        for denied in ["sam", "viv", "approver"] {
             assert!(
                 d.active_form(&form, Caller::Phone(denied)).is_err(),
                 "{denied}"
@@ -757,6 +776,20 @@ mod tests {
             };
             assert!(forms.is_empty());
         }
+        assert!(d.active_form(&form, Caller::Phone("owner")).is_ok());
+        let FormsResponse::List { forms } = listing("owner").unwrap() else {
+            panic!()
+        };
+        assert_eq!(forms.len(), 1);
+        let mut noncanonical = form.clone();
+        noncanonical.repo.push_str("/.");
+        assert!(
+            d.active_form(&noncanonical, Caller::Phone("owner"))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("canonical repository top")
+        );
         let browse = |path: &str| {
             d.phone_forms(
                 "ada",

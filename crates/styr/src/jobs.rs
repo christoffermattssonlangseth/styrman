@@ -34,7 +34,10 @@ pub(crate) enum JobsCmd {
     /// Remove a run's worktree and branch.
     Discard { run: String },
     /// Accept this repo's new or changed .styrman/jobs.toml (shows what changed first).
-    Accept,
+    Accept {
+        #[arg(long)]
+        yes: bool,
+    },
     /// Measure a run's branch again and rerun the checks (after it moved).
     Recheck { run: String },
 }
@@ -254,7 +257,8 @@ pub(crate) fn run(cmd: Option<JobsCmd>) -> Result<()> {
         Some(JobsCmd::Approve { run }) => review(JobsRequest::Approve { run })?,
         Some(JobsCmd::Discard { run }) => review(JobsRequest::Discard { run })?,
         Some(JobsCmd::Recheck { run }) => review(JobsRequest::Recheck { run })?,
-        Some(JobsCmd::Accept) => {
+        Some(JobsCmd::Accept { yes }) => {
+            super::forms::require_accept_terminal("jobs")?;
             let repo = here()?;
             let JobsResponse::List { pending, errors, .. } =
                 call(JobsRequest::List { repo: repo.clone() })?
@@ -268,7 +272,11 @@ pub(crate) fn run(cmd: Option<JobsCmd>) -> Result<()> {
                 println!("Nothing to accept: {CONFIG_PATH} is accepted as it is (or there's none).");
                 return Ok(());
             };
-            print!("{}", pending_text(&p));
+            print!("{}", super::forms::terminal_safe(&pending_text(&p)));
+            if !super::forms::confirm_accept(yes)? {
+                println!("Not accepted.");
+                return Ok(());
+            }
             // Exactly the version just shown.
             let JobsResponse::Accepted { message } = call(JobsRequest::Accept {
                 repo,

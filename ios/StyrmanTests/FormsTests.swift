@@ -43,6 +43,18 @@ struct FormsTests {
         }
     }
 
+    @Test func optionalFieldsAndDefaults() throws {
+        let data = Data("""
+        {"name":"limit","label":"Limit","kind":"number","min":1,"required":false,"default":"2"}
+        """.utf8)
+        let field = try JSONDecoder().decode(RunFormField.self, from: data)
+        #expect(!field.isRequired)
+        #expect(field.defaultValue == "2")
+        #expect(field.validationError(nil) == nil)
+        #expect(field.validationError("") == nil)
+        #expect(field.validationError("0") != nil)
+    }
+
     @Test func runRequestAndSessionProvenance() throws {
         let form = RunFormRef(repo: "/work/lab", slug: "microscopy", sha256: "abc")
         let data = try JSONEncoder().encode(ClientMsg.forms(id: "form-2", request: .run(
