@@ -1493,7 +1493,7 @@ fn main() -> Result<()> {
                 });
                 let pick = if probe {
                     client()
-                        .with_timeout(Some(std::time::Duration::from_secs(30)))
+                        .with_timeout(Some(std::time::Duration::from_secs(120)))
                         .call(&Request::PickAgentWithProbe)?
                 } else {
                     call(Request::PickAgent)?
@@ -1549,7 +1549,7 @@ fn main() -> Result<()> {
                 }
             };
             let started = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
-                .with_timeout(Some(std::time::Duration::from_secs(60)))
+                .with_timeout(Some(std::time::Duration::from_secs(150)))
                 .call(&request)
                 .map_err(|e| {
                     if e.is_not_running() {

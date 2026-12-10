@@ -115,10 +115,43 @@ pub(crate) fn task_size(
 }
 
 fn same_launch_model(agent: AgentKind, chosen: &str, actual: &str) -> bool {
-    chosen.eq_ignore_ascii_case(actual)
-        || (agent == AgentKind::Claude
-            && matches!(chosen, "haiku" | "sonnet" | "opus")
-            && actual.starts_with(&format!("claude-{chosen}-")))
+    fn family(model: &str) -> &str {
+        model
+            .trim_start_matches("models/")
+            .trim_start_matches("claude-")
+            .trim_end_matches("-latest")
+            .trim_end_matches("-preview")
+    }
+    let normalize = |model: &str| {
+        model
+            .to_ascii_lowercase()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+    };
+    let chosen = normalize(chosen.trim_start_matches("models/"));
+    let actual = normalize(actual.trim_start_matches("models/"));
+    let (chosen, actual) = (family(&chosen), family(&actual));
+    if chosen == actual {
+        return true;
+    }
+    match agent {
+        AgentKind::Claude => ["haiku", "sonnet", "opus"].iter().any(|name| {
+            chosen.split('-').any(|part| part == *name)
+                && actual.split('-').any(|part| part == *name)
+        }),
+        AgentKind::Codex | AgentKind::Antigravity => {
+            // Provider aliases may expand to a dated or preview variant.
+            [(chosen, actual), (actual, chosen)]
+                .iter()
+                .any(|(short, long)| {
+                    long.strip_prefix(short)
+                        .is_some_and(|suffix| suffix.starts_with('-'))
+                })
+        }
+        _ => false,
+    }
 }
 
 /// `~/work/app` for a path in the home directory.
@@ -494,6 +527,31 @@ mod tests {
 
     fn req(size: &str) -> SizeRequest {
         SizeRequest::sized(Some(size.parse().unwrap()))
+    }
+
+    #[test]
+    fn model_aliases_do_not_report_substitutions() {
+        assert!(same_launch_model(
+            AgentKind::Codex,
+            "gpt-5.4",
+            "gpt-5.4-2026-03-05"
+        ));
+        assert!(same_launch_model(
+            AgentKind::Antigravity,
+            "gemini-3-pro",
+            "models/gemini-3-pro-preview"
+        ));
+        assert!(same_launch_model(
+            AgentKind::Antigravity,
+            "gemini-4-neon-high",
+            "Gemini 4 Neon (High)"
+        ));
+        assert!(!same_launch_model(AgentKind::Codex, "gpt-5.4", "gpt-5.3"));
+        assert!(!same_launch_model(
+            AgentKind::Antigravity,
+            "gemini-3-pro",
+            "gemini-3-flash"
+        ));
     }
 
     #[test]

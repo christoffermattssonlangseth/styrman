@@ -72,8 +72,53 @@ pub fn show(json: bool) -> Result<()> {
     Ok(())
 }
 
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn interrupt_ask(_: libc::c_int) {
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+struct AskSignals {
+    previous: [(libc::c_int, libc::sigaction); 2],
+}
+
+impl AskSignals {
+    fn install() -> Self {
+        INTERRUPTED.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Only the atomic flag is touched from the signal handler.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupt_ask as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            let previous = [libc::SIGINT, libc::SIGHUP].map(|sig| {
+                let mut old = std::mem::zeroed();
+                libc::sigaction(sig, &action, &mut old);
+                (sig, old)
+            });
+            Self { previous }
+        }
+    }
+}
+
+impl Drop for AskSignals {
+    fn drop(&mut self) {
+        for (sig, action) in &self.previous {
+            unsafe { libc::sigaction(*sig, action, std::ptr::null_mut()) };
+        }
+    }
+}
+
+fn interrupted() -> bool {
+    INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn closed_input(events: libc::c_short) -> bool {
+    events & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
 pub fn resolve(mut start: QueuedStart, terminal: bool) -> Result<()> {
     if terminal && start.state == StartState::Asking {
+        let signals = AskSignals::install();
         let mut options = Vec::new();
         if let Some(reset) = start.reset_ms {
             options.push((
@@ -85,17 +130,29 @@ pub fn resolve(mut start: QueuedStart, terminal: bool) -> Result<()> {
             options.push((StartChoice::Substitute, format!("Use {} now", label(sub))));
         }
         options.push((StartChoice::Cancel, "Cancel".into()));
-        eprintln!("{} is out of usage. {}", label(start.agent), start.reason);
-        for (i, (choice, title)) in options.iter().enumerate() {
-            let suffix = if *choice == start.suggested {
-                " (suggested)"
-            } else {
-                ""
-            };
-            eprintln!("  {}. {title}{suffix}", i + 1);
+        let prompt = (|| -> std::io::Result<()> {
+            let mut err = std::io::stderr().lock();
+            writeln!(
+                err,
+                "{} is out of usage. {}",
+                label(start.agent),
+                start.reason
+            )?;
+            for (i, (choice, title)) in options.iter().enumerate() {
+                let suffix = if *choice == start.suggested {
+                    " (suggested)"
+                } else {
+                    ""
+                };
+                writeln!(err, "  {}. {title}{suffix}", i + 1)?;
+            }
+            write!(err, "Choice (Enter for suggested): ")?;
+            err.flush()
+        })();
+        if prompt.is_err() {
+            decide(&start.id, StartChoice::Cancel)?;
+            return Ok(());
         }
-        eprint!("Choice (Enter for suggested): ");
-        std::io::stderr().flush()?;
         let deadline = start.deadline_ms.unwrap_or_else(styr_core::event::now_ms);
         let mut poll_fd = libc::pollfd {
             fd: libc::STDIN_FILENO,
@@ -103,22 +160,31 @@ pub fn resolve(mut start: QueuedStart, terminal: bool) -> Result<()> {
             revents: 0,
         };
         let choice = loop {
-            let remaining = (deadline - styr_core::event::now_ms()).clamp(0, i64::from(i32::MAX));
-            // SAFETY: poll_fd is one initialized pollfd for the lifetime of poll.
-            let ready = unsafe { libc::poll(&mut poll_fd, 1, remaining as i32) };
-            if ready == 0 {
+            if interrupted() {
+                break Some(StartChoice::Cancel);
+            }
+            let remaining = deadline - styr_core::event::now_ms();
+            if remaining <= 0 {
                 break None;
+            }
+            // SAFETY: poll_fd is one initialized pollfd for the lifetime of poll.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, remaining.min(250) as i32) };
+            if interrupted() || closed_input(poll_fd.revents) {
+                break Some(StartChoice::Cancel);
+            }
+            if ready == 0 {
+                continue;
             }
             if ready < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(error.into());
+                break Some(StartChoice::Cancel);
             }
             let mut line = String::new();
-            if std::io::stdin().read_line(&mut line)? == 0 {
-                break None;
+            if !matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) || interrupted() {
+                break Some(StartChoice::Cancel);
             }
             if line.trim().is_empty() {
                 break Some(start.suggested);
@@ -132,11 +198,22 @@ pub fn resolve(mut start: QueuedStart, terminal: bool) -> Result<()> {
             {
                 break Some(*choice);
             }
-            eprint!("Choose a listed number: ");
-            std::io::stderr().flush()?;
+            let mut err = std::io::stderr().lock();
+            if write!(err, "Choose a listed number: ")
+                .and_then(|()| err.flush())
+                .is_err()
+            {
+                break Some(StartChoice::Cancel);
+            }
+        };
+        let choice = if interrupted() {
+            Some(StartChoice::Cancel)
+        } else {
+            choice
         };
         if let Some(choice) = choice {
             start = decide(&start.id, choice)?;
+            drop(signals);
             if choice == StartChoice::Substitute {
                 println!(
                     "Requested {}. Using {} because {}.",
@@ -160,9 +237,7 @@ pub fn resolve(mut start: QueuedStart, terminal: bool) -> Result<()> {
                 }
             }
         } else {
-            eprintln!(
-                "Terminal input ended. Styrman will use the suggested choice at the deadline."
-            );
+            eprintln!("Decision timed out. Styrman will wait or cancel at the deadline.");
         }
     }
     print_start(&start);
@@ -207,4 +282,20 @@ pub fn history(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn terminal_interrupt_and_hangup_cancel_input() {
+        let signals = AskSignals::install();
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        assert!(interrupted());
+        drop(signals);
+        assert!(closed_input(libc::POLLHUP));
+        assert!(closed_input(libc::POLLERR));
+        assert!(!closed_input(libc::POLLIN));
+        INTERRUPTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }

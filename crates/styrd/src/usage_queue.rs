@@ -72,6 +72,8 @@ struct Entry {
     updated_ms: i64,
     actual: AgentKind,
     unattended: bool,
+    #[serde(default)]
+    terminal: bool,
 }
 
 impl Entry {
@@ -121,14 +123,15 @@ fn hard_limit(budget: &AgentBudget, now: i64) -> Option<(Option<i64>, String)> {
         .iter()
         .filter(|w| {
             w.used_fraction >= 1.0
-                && w.resets_at_ms.is_none_or(|at| at > now)
+                && w.resets_at_ms
+                    .is_none_or(|at| at > now || w.observed_at_ms >= at)
                 && !budget.probe_confirms_availability(w, now)
         })
         .collect();
     let first = full.first()?;
     let reset = full
         .iter()
-        .map(|w| w.resets_at_ms)
+        .map(|w| w.resets_at_ms.filter(|at| *at > now))
         .collect::<Option<Vec<_>>>()
         .and_then(|times| times.into_iter().max());
     Some((
@@ -254,6 +257,7 @@ impl Daemon {
             row.choose(choice, now, false)?;
             Ok(row.start.clone())
         })?;
+        self.sync_queued_job_history(&start, now)?;
         self.usage_queue_changed();
         Ok(start)
     }
@@ -295,7 +299,7 @@ impl Daemon {
             .flatten();
         let suggested = if wait_now {
             StartChoice::Wait
-        } else if substitute.is_some() {
+        } else if !terminal && substitute.is_some() {
             StartChoice::Substitute
         } else if reset_ms.is_some() {
             StartChoice::Wait
@@ -321,6 +325,7 @@ impl Daemon {
             target,
             updated_ms: now,
             unattended,
+            terminal,
         };
         if wait_now {
             row.choose(StartChoice::Wait, now, false)?;
@@ -545,7 +550,16 @@ impl Daemon {
                 if e.start.state == StartState::Asking
                     && e.start.deadline_ms.is_some_and(|t| t <= now)
                 {
-                    e.choose(e.start.suggested, now, true)?;
+                    let choice = if e.terminal && e.start.suggested == StartChoice::Substitute {
+                        if e.start.reset_ms.is_some() {
+                            StartChoice::Wait
+                        } else {
+                            StartChoice::Cancel
+                        }
+                    } else {
+                        e.start.suggested
+                    };
+                    e.choose(choice, now, true)?;
                     timed_out.push(e.start.clone());
                     changed = true;
                 }
@@ -569,6 +583,7 @@ impl Daemon {
             self.usage_queue_changed();
         }
         for start in timed_out {
+            self.sync_queued_job_history(&start, now)?;
             let note = crate::push::Notification {
                 title: format!("Usage decision · {}", start.title),
                 body: start.note.unwrap_or_default(),
@@ -592,6 +607,13 @@ impl Daemon {
     fn perform_queued(self: &Arc<Self>, e: &Entry) -> Result<SessionId> {
         let budget = self.budget_for_start(e.actual, true);
         if e.unattended
+            && !matches!(
+                e.target,
+                Target::Job {
+                    trigger: RunTrigger::Manual,
+                    ..
+                }
+            )
             && let Some(why) = self.reserve_reason(e.actual, &budget)
         {
             anyhow::bail!("{why}");
@@ -626,6 +648,7 @@ impl Daemon {
                 actor,
                 config,
             } => self.launch_deferred_job(
+                &e.start.id,
                 repo,
                 name,
                 *trigger,
@@ -645,7 +668,7 @@ impl Daemon {
         now: i64,
         result: Result<SessionId>,
     ) -> Result<()> {
-        self.edit_starts(|queue| {
+        let start = self.edit_starts(|queue| {
             let e = queue.get_mut(id).context("No such queued start.")?;
             match result {
                 Ok(session) => {
@@ -675,8 +698,9 @@ impl Daemon {
                 }
             }
             e.updated_ms = now;
-            Ok(())
+            Ok(e.start.clone())
         })?;
+        self.sync_queued_job_history(&start, now)?;
         self.usage_queue_changed();
         Ok(())
     }
@@ -697,7 +721,7 @@ impl Daemon {
     }
 
     pub(crate) fn recover_usage_queue(&self) -> Result<()> {
-        self.edit_starts(|queue| {
+        let starts = self.edit_starts(|queue| {
             for e in queue
                 .values_mut()
                 .filter(|e| e.start.state == StartState::Launching)
@@ -708,8 +732,12 @@ impl Daemon {
                         .into(),
                 );
             }
-            Ok(())
-        })
+            Ok(queue.values().map(|e| e.start.clone()).collect::<Vec<_>>())
+        })?;
+        for start in starts {
+            self.sync_queued_job_history(&start, now_ms())?;
+        }
+        Ok(())
     }
 }
 
@@ -751,7 +779,13 @@ mod tests {
     use std::cell::Cell;
     use styr_core::budget::BudgetOut;
 
-    fn queue(d: &Arc<Daemon>, now: i64, reset_ms: Option<i64>, wait_ok: bool) -> QueuedStart {
+    fn queue(
+        d: &Arc<Daemon>,
+        now: i64,
+        reset_ms: Option<i64>,
+        wait_ok: bool,
+        terminal: bool,
+    ) -> QueuedStart {
         let mut agent = AgentBudget::new("codex");
         agent.out = Some(BudgetOut {
             until_ms: reset_ms,
@@ -780,7 +814,7 @@ mod tests {
             }),
             false,
             wait_ok,
-            true,
+            terminal,
             &Budget {
                 at_ms: now,
                 agents: vec![agent],
@@ -798,7 +832,10 @@ mod tests {
         let now = 1_000_000;
         let reset = now + 60_000;
         let d = open();
-        assert_eq!(queue(&d, now, Some(reset), true).state, StartState::Waiting);
+        assert_eq!(
+            queue(&d, now, Some(reset), true, true).state,
+            StartState::Waiting
+        );
         drop(d);
 
         let d = open();
@@ -825,7 +862,7 @@ mod tests {
     async fn phone_timeout_picks_suggested_agent_and_records_it() {
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         let now = 1_000_000;
-        let start = queue(&d, now, None, false);
+        let start = queue(&d, now, None, false, false);
         assert_eq!(start.state, StartState::Asking);
         d.edit_starts(|queue| {
             let start = &mut queue.get_mut(&start.id).unwrap().start;
@@ -853,11 +890,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_timeout_never_substitutes() {
+        for reset in [None, Some(10_000_000)] {
+            let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+            let start = queue(&d, 1_000_000, reset, false, true);
+            assert_eq!(
+                start.suggested,
+                if reset.is_some() {
+                    StartChoice::Wait
+                } else {
+                    StartChoice::Cancel
+                }
+            );
+            d.edit_starts(|queue| {
+                let start = &mut queue.get_mut(&start.id).unwrap().start;
+                start.substitute = Some(AgentKind::Antigravity);
+                start.suggested = StartChoice::Substitute;
+                Ok(())
+            })
+            .unwrap();
+            d.tick_usage_queue_with(start.deadline_ms.unwrap(), |_| {
+                panic!("unexpected terminal launch")
+            })
+            .unwrap();
+            assert_eq!(
+                d.usage_start(&start.id, None).unwrap().state,
+                if reset.is_some() {
+                    StartState::Waiting
+                } else {
+                    StartState::Canceled
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_push_only_reaches_devices_that_can_see_start() {
+        let f = crate::daemon::team::tests::fixture();
+        let now = 1_000_000;
+        let start = queue(&f.d, now, Some(now + 60_000), true, true);
+        f.d.edit_starts(|queue| {
+            let entry = queue.get_mut(&start.id).unwrap();
+            if let Target::Session(launch) = &mut entry.target {
+                launch.owner = Some(f.sam.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(f.d.can_receive_usage(&f.ada_dev, Some(&start.id)));
+        assert!(f.d.can_receive_usage(&f.sam_dev, Some(&start.id)));
+        assert!(!f.d.can_receive_usage(&f.pat_dev, Some(&start.id)));
+        assert!(!f.d.can_receive_usage(&f.ada_dev, None));
+    }
+
+    #[tokio::test]
     async fn canceled_wait_stays_canceled() {
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         let now = 1_000_000;
         let reset = now + 60_000;
-        let start = queue(&d, now, Some(reset), true);
+        let start = queue(&d, now, Some(reset), true, true);
         d.decide_start(&start.id, None, StartChoice::Cancel, now + 1)
             .unwrap();
         d.tick_usage_queue_with(reset, |_| panic!("started despite cancellation"))
