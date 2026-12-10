@@ -41,6 +41,28 @@ impl Daemon {
             crate::launcher::launchable_agents().contains(&agent),
             "{agent} isn't set up on the machine (run `styr setup`)"
         );
+        self.start_worktree_session_with(
+            agent, cwd, base, prompt, device, workspace, owner, size, None,
+            crate::launcher::open_terminal,
+        )
+    }
+
+    pub(crate) fn start_worktree_session_with<F>(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: &str,
+        base: Option<&str>,
+        prompt: Option<String>,
+        device: DeviceId,
+        workspace: Option<&str>,
+        owner: Option<&str>,
+        size: Option<styr_core::size::SizeChoice>,
+        form: Option<styr_core::forms::FormSubmission>,
+        open: F,
+    ) -> Result<SessionId>
+    where
+        F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
+    {
         let cwd = crate::launcher::inside_home(Path::new(cwd))?;
         let repo = crate::launcher::inside_home(&repo_top(&cwd)?)?;
         let common = git(
@@ -59,7 +81,8 @@ impl Daemon {
             owner,
             size,
             None,
-            crate::launcher::open_terminal,
+            form,
+            open,
         )
     }
 
@@ -77,6 +100,7 @@ impl Daemon {
         owner: Option<&str>,
         size: Option<styr_core::size::SizeChoice>,
         stem: Option<String>,
+        form: Option<styr_core::forms::FormSubmission>,
         open: F,
     ) -> Result<SessionId>
     where
@@ -156,6 +180,7 @@ impl Daemon {
                 owner,
                 launch,
                 size,
+                form,
                 open,
             )
         })();
@@ -494,6 +519,7 @@ mod tests {
                 None,
                 None,
                 "test".into(),
+                None,
                 None,
                 None,
                 None,

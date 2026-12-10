@@ -9,6 +9,7 @@ struct MacMainView: View {
     @State private var showDone = false
     @State private var showMorningBrief = false
     @State private var showJobs = false
+    @State private var showForms = false
     @State private var pushedJob: Machines.RequestedJob?
     @State private var renameText = ""
 
@@ -96,6 +97,12 @@ struct MacMainView: View {
             guard let request else { return }
             machines.requestedJob = nil
             pushedJob = request
+        }
+        .sheet(isPresented: $showForms) {
+            FormsView { id, connection in
+                showForms = false
+                machines.request(id, on: connection)
+            }
         }
         .sheet(isPresented: $showJobs) {
             JobsView { id, connection in
@@ -349,6 +356,9 @@ struct MacMainView: View {
     private var mainToolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
             Button("Jobs", systemImage: "clock.arrow.circlepath") { showJobs = true }
+        }
+        ToolbarItem(placement: .navigation) {
+            Button("Forms", systemImage: "list.bullet.rectangle") { showForms = true }
         }
         ToolbarItem(placement: .navigation) {
             Button {

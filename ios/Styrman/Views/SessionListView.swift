@@ -45,6 +45,7 @@ struct SessionListView: View {
     @State private var showNights = false
     @State private var showMorningBrief = false
     @State private var showJobs = false
+    @State private var showForms = false
     @State private var pushedJob: Machines.RequestedJob?
     @State private var showTerminals = false
     @State private var showFileBrowser = false
@@ -234,6 +235,12 @@ struct SessionListView: View {
                 .sheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
                 .sheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
                 .sheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
+                .sheet(isPresented: $showForms) {
+                    FormsView { id, conn in
+                        showForms = false
+                        machines.request(id, on: conn)
+                    }
+                }
                 .sheet(isPresented: $showJobs) {
                     JobsView { id, conn in
                         showJobs = false
@@ -375,6 +382,7 @@ struct SessionListView: View {
                     MacSidebarPlace(title: "Inbox", symbol: inboxCount == 0 ? "tray" : "tray.full",
                                     badge: inboxCount) { showInbox = true }
                     MacSidebarPlace(title: "Jobs", symbol: "clock.arrow.circlepath") { showJobs = true }
+                    MacSidebarPlace(title: "Forms", symbol: "list.bullet.rectangle") { showForms = true }
                     MacSidebarPlace(title: "Morning brief", symbol: "sun.horizon") { showMorningBrief = true }
                     MacSidebarPlace(title: "Command", symbol: "sparkles") { commandMode = true }
                     MacSidebarPlace(title: "Pipeline", symbol: "checklist") { showPipeline = true }
@@ -531,6 +539,7 @@ struct SessionListView: View {
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Button { showJobs = true } label: { Label("Jobs", systemImage: "clock.arrow.circlepath") }
+                Button { showForms = true } label: { Label("Forms", systemImage: "list.bullet.rectangle") }
                 Button { showMorningBrief = true } label: { Label("Morning brief", systemImage: "sun.horizon") }
                 Button { showResults = true } label: { Label("Results", systemImage: "photo.on.rectangle.angled") }
                 Button { showTerminals = true } label: { Label("Terminal", systemImage: "apple.terminal") }

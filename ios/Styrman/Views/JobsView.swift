@@ -26,7 +26,7 @@ struct JobsView: View {
             }
         }
         .onAppear { machines.all.forEach { $0.getJobs() } }
-        .macJobSheetSize()
+        .macRunSheetSize()
     }
 
     @ViewBuilder private func repos(on connection: DaemonConnection) -> some View {
@@ -264,7 +264,7 @@ struct JobRunSheet: View {
                     }
                 }
         }
-        .macJobSheetSize()
+        .macRunSheetSize()
     }
 }
 
@@ -439,7 +439,7 @@ struct PushedJobSheet: View {
                 Button("Done") { dismiss() }
             }
             .padding(Theme.Spacing.lg)
-            .macJobSheetSize()
+            .macRunSheetSize()
         }
     }
 }
@@ -459,8 +459,10 @@ private extension View {
             Text(connection.lastError ?? "")
         }
     }
+}
 
-    func macJobSheetSize() -> some View {
+extension View {
+    func macRunSheetSize() -> some View {
         #if targetEnvironment(macCatalyst)
         macSheet(width: 650, height: 650)
         #elseif os(macOS)

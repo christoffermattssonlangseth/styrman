@@ -38,6 +38,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 
 tempfile = "3.27.0"
 serde_yaml = "0.9"
+toml = "0.8.23"
 png = "0.18"
 
 [dev-dependencies]

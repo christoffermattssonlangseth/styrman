@@ -340,6 +340,7 @@ pub enum Request {
         night: crate::night::NightRequest,
     },
     /// Recurring jobs (`styr jobs …`), see docs/jobs.md.
+    Forms { forms: crate::forms::FormsRequest },
     Jobs {
         jobs: crate::jobs::JobsRequest,
     },
@@ -559,6 +560,7 @@ pub enum Response {
     Night {
         night: crate::night::NightResponse,
     },
+    Forms { forms: crate::forms::FormsResponse },
     Jobs {
         jobs: crate::jobs::JobsResponse,
     },
@@ -903,6 +905,8 @@ pub struct SessionSummary {
     /// The size it was started with, the model and effort that gave, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<crate::size::SizeChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_title: Option<String>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

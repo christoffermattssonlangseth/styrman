@@ -13,6 +13,7 @@ struct RulesView: View {
     @State private var noteEditing: NoteEditing?
     @State private var addingRepoNote = false
     @State private var showJobs = false
+    @State private var showForms = false
 
     private var connection: DaemonConnection { machine ?? machines.current }
 
@@ -59,6 +60,7 @@ struct RulesView: View {
 
                 Section {
                     Button("Jobs", systemImage: "clock.arrow.circlepath") { showJobs = true }
+                    Button("Forms", systemImage: "list.bullet.rectangle") { showForms = true }
                 }
 
                 // Personal mode: always-allow rules learned from your approvals.
@@ -86,6 +88,13 @@ struct RulesView: View {
             .onAppear {
                 connection.getNotes()
                 if !connection.notesSupported { connection.getRules() }
+            }
+            .sheet(isPresented: $showForms) {
+                FormsView { id, connection in
+                    showForms = false
+                    dismiss()
+                    machines.request(id, on: connection)
+                }
             }
             .sheet(isPresented: $showJobs) {
                 JobsView { id, connection in
