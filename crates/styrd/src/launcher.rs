@@ -391,6 +391,7 @@ impl Daemon {
             self.record_size(&session, agent, c, &cwd, asker.as_ref());
         }
         self.notify_session_changed(&session);
+        let prompt = checks_prompt(&cwd, prompt);
         if let Some(text) = prompt
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
@@ -943,4 +944,25 @@ mod tests {
         );
         assert_eq!(d.session_owner(&session).as_deref(), Some("alice"));
     }
+}
+
+/// Include the repo's quiet check interface in the initial message only.
+fn checks_prompt(cwd: &Path, prompt: Option<String>) -> Option<String> {
+    let Some(root) = crate::daemon::checks::repo_root(cwd) else {
+        return prompt;
+    };
+    let Ok(text) = std::fs::read_to_string(root.join(styr_core::checks::CONFIG_PATH)) else {
+        return prompt;
+    };
+    let Ok(cfg) = styr_core::checks::parse_config(&text) else {
+        return prompt;
+    };
+    if cfg.enabled == Some(false) || cfg.checks.is_empty() {
+        return prompt;
+    }
+    let hint = "This repository has configured checks. Run `styr check` to see failures and summaries; full logs are saved to disk.";
+    Some(match prompt {
+        Some(p) if !p.trim().is_empty() => format!("{p}\n\n{hint}"),
+        _ => hint.to_owned(),
+    })
 }

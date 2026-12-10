@@ -63,3 +63,39 @@ counts for each usage window. A sample requires comparable readings from the
 same source and reset period, close to the session's start and end. Concurrent
 usage can contribute to the change, and sessions without comparable readings
 still count toward the group total.
+
+## Transcript token accounting
+
+`styr usage sessions --today` lists sessions ranked by estimated equivalent API
+cost since midnight UTC; `--week` (the default) covers the past seven days.
+Use `--json` for the counters and per-model breakdown. Input excludes cache reads
+and writes, and output includes reasoning tokens when the agent includes them
+in its output counter. Unknown prices are reported as unpriced, not zero.
+These costs are estimates, **not subscription charges**. `styr usage history`
+also reports averages from completed sessions with transcript measurements
+alongside the older approximate usage-window deltas.
+
+Styrman reads only the transcript paths reported for its known sessions, never
+the entire agent history directory. Claude assistant message IDs are deduplicated,
+Codex cumulative token snapshots are differenced, and agy planner response
+counters are read when available. SQLite keeps the file cursor and token records
+with turn and model numbers. Missing transcripts or token counters do not imply
+zero usage. Subagent transcripts not reported as separate sessions are not counted.
+
+Edit `token-prices.toml` in Styrman's data directory (under `STYR_HOME` when set).
+The daemon creates it with estimated USD rates per million tokens. Each table
+uses a model ID (or a model prefix) with `input`, `output`, `cache_read`, and
+`cache_write` fields. More specific model IDs override generic prefixes. Prices
+are applied when viewing records, so changing a price also changes past estimates.
+Session summaries include optional transcript totals for future app consumers.
+
+## Quiet repository checks
+
+In a repository with `.styrman/checks.toml`, run `styr check` from any
+subdirectory. It executes the configured checks from the repository root,
+honors their shared timeout and prints only failure diagnostics and one
+summary per check. The exit code is nonzero if any check fails or times out.
+Full stdout/stderr logs live under `check-logs` in Styrman's data directory;
+each summary includes its log path. Unlike automatic checks, this explicit
+command uses the invoking shell's environment. Styrman adds a short hint to
+the initial prompt of sessions it launches in repositories with enabled checks.

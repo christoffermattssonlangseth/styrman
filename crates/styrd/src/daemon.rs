@@ -103,6 +103,8 @@ pub(crate) mod results;
 pub(crate) mod session_branches;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
+#[path = "tokens.rs"]
+pub(crate) mod tokens;
 #[path = "usage_history.rs"]
 pub(crate) mod usage_history;
 #[path = "usage_queue.rs"]
@@ -823,6 +825,7 @@ impl Daemon {
         let mut budget_events = Vec::new();
         let mut usage_started = false;
         let mut usage_ended = false;
+        let mut token_refresh = false;
         let mut started_model = None;
         let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
@@ -830,6 +833,12 @@ impl Daemon {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                 continue;
             }
+            token_refresh |= matches!(
+                kind,
+                EventKind::SessionStarted { .. }
+                    | EventKind::TurnEnded { .. }
+                    | EventKind::SessionEnded { .. }
+            );
             match &kind {
                 EventKind::SessionStarted { model, start, .. } => {
                     usage_started = true;
@@ -932,6 +941,9 @@ impl Daemon {
             && let Err(error) = self.record_reported_launch_model(&rec.id, &model)
         {
             tracing::warn!(%error, session = %rec.id, "could not record reported launch model");
+        }
+        if token_refresh {
+            self.refresh_tokens(&rec);
         }
         self.usage_lifecycle(
             &rec.id,
@@ -1053,6 +1065,7 @@ impl Daemon {
             own_branch: own_branch.as_ref().map(|b| b.info.branch.clone()),
             own_branch_repo: own_branch.map(|b| b.info.repo),
             form_title: inner.store.session_form_title(&rec.id).ok().flatten(),
+            token_usage: None,
             size: inner
                 .store
                 .size_record(&rec.id)
@@ -1064,6 +1077,7 @@ impl Daemon {
 
     fn with_capabilities(&self, mut s: SessionSummary) -> SessionSummary {
         s.out_of_budget = self.session_out(&s.id);
+        s.token_usage = self.session_token_usage(&s.id);
         s.in_terminal_wrapper = self.terminals.is_live(&s.id);
         s.mode = s
             .in_terminal_wrapper
@@ -3655,6 +3669,9 @@ impl Daemon {
             Request::PickAgent => self
                 .pick_agent(None)
                 .map(|(agent, why)| Response::Picked { agent, why }),
+            Request::UsageSessions { days } => self
+                .usage_sessions(days)
+                .map(|sessions| Response::UsageSessions { sessions }),
             Request::UsageHistory => self
                 .usage_history()
                 .map(|averages| Response::UsageHistory { averages }),

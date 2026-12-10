@@ -131,3 +131,204 @@ fn line(run: &ChecksRun) -> String {
         .unwrap_or_default();
     format!("{mark} {}{took}", b.summary)
 }
+
+/// Explicit, quiet check runner. Unlike the automatic daemon checks this
+/// inherits the invoking agent's environment (notably CARGO_TARGET_DIR).
+pub fn quiet() -> Result<()> {
+    use std::process::Command;
+    let cwd = std::env::current_dir()?;
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(&cwd)
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "styr check must run inside a git repository"
+    );
+    let root = std::path::PathBuf::from(String::from_utf8(out.stdout)?.trim());
+    let path = root.join(styr_core::checks::CONFIG_PATH);
+    let config = styr_core::checks::parse_config(&std::fs::read_to_string(&path)?)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    anyhow::ensure!(
+        config.enabled != Some(false),
+        "checks disabled in {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        !config.checks.is_empty(),
+        "no checks configured in {}",
+        path.display()
+    );
+    let logs = styr_core::paths::Paths::resolve()
+        .data_dir
+        .join("check-logs");
+    std::fs::create_dir_all(&logs)?;
+    let log_dir = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(logs)?
+        .keep();
+    let mut out = std::io::stdout().lock();
+    if !quiet_run(&root, &config, &log_dir, &mut out)? {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn quiet_run(
+    root: &std::path::Path,
+    config: &styr_core::checks::Config,
+    log_dir: &std::path::Path,
+    out: &mut impl std::io::Write,
+) -> Result<bool> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(config.timeout_secs.unwrap_or(600));
+    let mut all_pass = true;
+    for (i, check) in config.checks.iter().enumerate() {
+        let started = Instant::now();
+        let log = log_dir.join(format!("{}.log", i + 1));
+        let file = std::fs::File::create(&log)?;
+        let mut status = "SKIPPED (timeout)".to_owned();
+        let mut ok = false;
+        if started < deadline {
+            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+            let child = Command::new(shell)
+                .arg("-c")
+                .arg(&check.run)
+                .current_dir(root)
+                .stdin(Stdio::null())
+                .stdout(file.try_clone()?)
+                .stderr(file)
+                .env("CI", "true")
+                .env("NO_COLOR", "1")
+                .env("CARGO_TERM_COLOR", "never")
+                .process_group(0)
+                .spawn();
+            match child {
+                Ok(mut child) => {
+                    loop {
+                        if let Some(result) = child.try_wait()? {
+                            ok = result.success();
+                            status = if ok {
+                                "ok".into()
+                            } else {
+                                format!("FAILED ({result})")
+                            };
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            // Kill the process group, including descendants.
+                            unsafe {
+                                libc::kill(-(child.id() as i32), libc::SIGKILL);
+                            }
+                            child.wait()?;
+                            status = "FAILED (timeout)".into();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                Err(e) => {
+                    status = format!("FAILED (could not start: {e})");
+                }
+            }
+        }
+        if !ok {
+            all_pass = false;
+            print_failures(&log, out)?;
+        }
+        writeln!(
+            out,
+            "[{}] {} ({}s) · log: {}",
+            check.name,
+            status,
+            started.elapsed().as_secs(),
+            log.display()
+        )?;
+    }
+    Ok(all_pass)
+}
+
+/// Retain actual failure lines rather than successful test/build chatter.
+/// If the runner uses an unknown format, give a small diagnostic tail.
+fn print_failures(log: &std::path::Path, out: &mut impl std::io::Write) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let mut tail = std::collections::VecDeque::new();
+    let mut found = false;
+    let mut panic_block = false;
+    for bytes in BufReader::new(std::fs::File::open(log)?).split(b'\n') {
+        let bytes = bytes?;
+        let line = String::from_utf8_lossy(&bytes);
+        let line = line.trim_end();
+        let trimmed = line.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if line.starts_with("---- ") || line.contains("panicked at ") {
+            panic_block = true;
+        }
+        if trimmed == "failures:" || line.is_empty() {
+            panic_block = false;
+        }
+        if panic_block
+            || line.contains("... FAILED")
+            || trimmed.starts_with("FAILED ")
+            || trimmed.starts_with("--- FAIL:")
+            || trimmed.starts_with("FAIL ")
+            || lower.starts_with("error:")
+            || lower.starts_with("error[")
+            || lower.contains(": error")
+            || trimmed.starts_with("--> ")
+            || lower.contains("assertion")
+            || lower.starts_with("assert ")
+            || trimmed.starts_with("E ")
+            || trimmed.starts_with("AssertionError")
+        {
+            writeln!(out, "{}", line.chars().take(500).collect::<String>())?;
+            found = true;
+        }
+        if tail.len() == 8 {
+            tail.pop_front();
+        }
+        tail.push_back(line.chars().take(500).collect::<String>());
+    }
+    if !found {
+        for line in tail {
+            if !line.is_empty() {
+                writeln!(out, "{line}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::*;
+    #[test]
+    fn quiet_output_keeps_failures_and_full_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = styr_core::checks::parse_config(r#"
+[[check]]
+name = "pass"
+run = "echo successful chatter"
+[[check]]
+name = "fail"
+run = "printf 'test a ... ok\ntest example ... FAILED\nthread panicked at src/lib.rs:42:\nassertion failed\n'; exit 3"
+"#).unwrap();
+        let mut out = Vec::new();
+        assert!(!quiet_run(dir.path(), &cfg, dir.path(), &mut out).unwrap());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("[pass] ok") && out.contains("[fail] FAILED"));
+        assert!(
+            out.contains("test example ... FAILED")
+                && out.contains("src/lib.rs:42")
+                && out.contains("assertion failed")
+        );
+        assert!(!out.contains("successful chatter") && !out.contains("test a ... ok"));
+        assert!(
+            std::fs::read_to_string(dir.path().join("1.log"))
+                .unwrap()
+                .contains("successful chatter")
+        );
+    }
+}

@@ -49,6 +49,10 @@ pub struct UsageAverage {
     pub sessions: usize,
     pub approximate: bool,
     pub windows: Vec<UsageWindowAverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_average: Option<TokenUsage>,
+    #[serde(default)]
+    pub token_samples: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,4 +60,53 @@ pub struct UsageWindowAverage {
     pub window: String,
     pub samples: usize,
     pub percentage_points: f64,
+}
+
+/// Actual transcript counters (input excludes cached tokens).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+impl Tokens {
+    pub fn accumulate(&mut self, other: Self) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
+    pub fn delta(self, previous: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(previous.input),
+            output: self.output.saturating_sub(previous.output),
+            cache_read: self.cache_read.saturating_sub(previous.cache_read),
+            cache_write: self.cache_write.saturating_sub(previous.cache_write),
+        }
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub tokens: Tokens,
+    /// Estimated equivalent USD at configured API rates, not a subscription bill.
+    /// None when any model in the total has no price.
+    pub estimated_usd: Option<f64>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsage {
+    pub session: SessionId,
+    pub agent: AgentKind,
+    pub model: Option<String>,
+    pub size: Option<crate::size::TaskSize>,
+    pub title: Option<String>,
+    pub usage: TokenUsage,
+    #[serde(default)]
+    pub models: Vec<ModelUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub model: Option<String>,
+    pub usage: TokenUsage,
 }

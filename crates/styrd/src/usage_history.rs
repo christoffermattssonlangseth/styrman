@@ -128,6 +128,10 @@ impl Daemon {
         struct Group {
             sessions: usize,
             windows: BTreeMap<String, (usize, f64)>,
+            token_samples: usize,
+            tokens: styr_core::usage::Tokens,
+            dollar_samples: usize,
+            dollars: f64,
         }
         let mut groups: BTreeMap<(&str, Option<TaskSize>), Group> = BTreeMap::new();
         for r in &rows {
@@ -135,6 +139,18 @@ impl Daemon {
                 .entry((crate::budget::agent_name(r.agent), r.size))
                 .or_default();
             group.sessions += 1;
+            let rec = self.lock().store.session(&r.session)?;
+            if let Some(rec) = rec {
+                self.refresh_tokens(&rec);
+            }
+            if let Some(usage) = self.session_token_usage(&r.session) {
+                group.token_samples += 1;
+                group.tokens.accumulate(usage.tokens);
+                if let Some(dollars) = usage.estimated_usd {
+                    group.dollar_samples += 1;
+                    group.dollars += dollars;
+                }
+            }
             for (window, change) in &r.changes {
                 let (count, sum) = group.windows.entry(window.clone()).or_default();
                 *count += 1;
@@ -148,6 +164,20 @@ impl Daemon {
                 size,
                 sessions: g.sessions,
                 approximate: true,
+                token_samples: g.token_samples,
+                token_average: (g.token_samples > 0).then(|| {
+                    let n = g.token_samples as u64;
+                    styr_core::usage::TokenUsage {
+                        tokens: styr_core::usage::Tokens {
+                            input: g.tokens.input / n,
+                            output: g.tokens.output / n,
+                            cache_read: g.tokens.cache_read / n,
+                            cache_write: g.tokens.cache_write / n,
+                        },
+                        estimated_usd: (g.dollar_samples == g.token_samples)
+                            .then(|| g.dollars / n as f64),
+                    }
+                }),
                 windows: g
                     .windows
                     .into_iter()
