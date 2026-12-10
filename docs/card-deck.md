@@ -77,7 +77,9 @@ The existing agent-pipeline commands `styr task add|list|done|fail` also remain 
 ### Post and wait
 
 ```sh
-styr task <folder> --type pick|compare|form|approve|swipe     [--to <person> | --team <workspace>] [--due <time>]     [--notify <session>] [--json]
+styr task <folder> --type pick|compare|form|approve|swipe \
+    [--to <person> | --team <workspace>] [--due <time>] \
+    [--notify <session>] [--json]
 styr task wait <id> [--timeout <seconds>] [--json]
 ```
 
@@ -91,8 +93,8 @@ it, and images are PNG/JPEG, at most 2 MB each. The type is supplied by the CLI
 (an explicit item `type`, if present, must match).
 
 The new task command accepts `--labels` for swipe only; the same directions and
-default labels as `styr deck` apply. A personal swipe posted without routing, due time, notification, or
-`task.json` is also a legacy deck and works with the existing swipe screen.
+default labels as `styr deck` apply. A personal swipe posted without routing, due time, notification,
+item prompts or `task.json` is also a legacy deck and works with the existing swipe screen.
 Use `styr deck` to always post a legacy deck.
 
 A due time is RFC 3339 including the timezone (e.g. `2026-12-12T09:00:00+01:00`),
@@ -204,11 +206,13 @@ A named task can be handed to another team member; a workspace task can only
 be handed to an eligible member of that workspace. Unclaim returns the task to
 its original route. Claim before handing off (or use an approver/owner with
 access). Legacy decks retain their original team visibility and claim kind.
+If a claimant loses workspace membership or becomes a viewer, the claim no
+longer restricts the original queue; an eligible member can claim the task again.
 
 The queue puts open tasks first, ordered by earliest due time (overdue first),
 then creation time; tasks without a due time follow dated ones. The latest 20 completed/cancelled tasks in your queue
 remain available for reference. The morning brief and digest include tasks for
-the authenticated person's queue; the CLI brief shows the owner's queue.
+the authenticated person's queue; the CLI brief shows the sole or first owner's queue.
 Task notifications contain only a generic "Styrman" title, an item count
 ("12 to review") or generic handoff text and the opaque task id (`TASK` category,
 `request` = id). The morning push contains counts, not task content.

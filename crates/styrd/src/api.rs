@@ -896,13 +896,17 @@ async fn claims_handoff(
         Err(crate::daemon::team::TeamError(status, message)) => return error(status, &message),
     };
     if target_id != actor_id {
-        let n = crate::push::Notification {
-            title: "Styrman".into(),
-            body: if claim.item_kind == styr_core::team::ClaimKind::Task { "A task was handed to you".into() } else { format!("{actor_name} handed you an item") },
-            session: None,
-            category: Some("HANDOFF"),
-            collapse_id: None,
-            request: None,
+        let n = if claim.item_kind == styr_core::team::ClaimKind::Task {
+            crate::daemon::task::task_handoff_notification(&claim.item_id)
+        } else {
+            crate::push::Notification {
+                title: "Styrman".into(),
+                body: format!("{actor_name} handed you an item"),
+                session: None,
+                category: Some("HANDOFF"),
+                collapse_id: None,
+                request: None,
+            }
         };
         tokio::spawn(async move {
             st.daemon.push_to_person(&target_id, &n).await;

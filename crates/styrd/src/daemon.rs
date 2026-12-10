@@ -3465,8 +3465,8 @@ impl Daemon {
                     let me = self.clone();
                     let summary = task.clone();
                     tokio::spawn(async move {
-                        me.push_task(&summary).await;
                         me.notify_task(&summary.id);
+                        me.push_task(&summary).await;
                     });
                     Response::HumanTask { task }
                 })

@@ -158,14 +158,7 @@ pub(super) async fn handoff(
         Err(crate::daemon::team::TeamError(status, message)) => return error(status, &message),
     };
     if target != actor {
-        let n = crate::push::Notification {
-            title: "Styrman".into(),
-            body: "A task was handed to you".into(),
-            session: None,
-            category: Some("TASK"),
-            collapse_id: None,
-            request: Some(id),
-        };
+        let n = crate::daemon::task::task_handoff_notification(&id);
         tokio::spawn(async move {
             st.daemon.push_to_person(&target, &n).await;
         });

@@ -660,10 +660,16 @@ impl Daemon {
                 continue;
             }
             // An agent update is about this Mac: for its owner's phones, like admin news.
-            let can_receive = if matches!(n.category, Some("ADMIN" | "AGENT_UPDATE" | "BRIEF")) {
+            let can_receive = if n.category == Some("BRIEF") {
+                self.can_receive_brief_push(&d.id).unwrap_or(false)
+            } else if matches!(n.category, Some("ADMIN" | "AGENT_UPDATE")) {
                 self.can_receive_admin(&d.id)
             } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
                 self.can_receive_usage(&d.id, n.request.as_deref())
+            } else if n.category == Some("TASK") {
+                n.request.as_deref().is_some_and(|id| {
+                    self.can_receive_task_push(&d.id, id).unwrap_or(false)
+                })
             } else if n.category == Some("JOB") {
                 // A job run is for those who see its repository's jobs, with or
                 // without a session (a run that couldn't start has none).
@@ -703,6 +709,15 @@ impl Daemon {
         person_id: &str,
         n: &Notification,
     ) -> Vec<(String, SendResult)> {
+        self.push_to_person_filtered(person_id, n, true).await
+    }
+
+    pub(crate) async fn push_to_person_filtered(
+        self: &Arc<Self>,
+        person_id: &str,
+        n: &Notification,
+        include_connected: bool,
+    ) -> Vec<(String, SendResult)> {
         let Some(pusher) = self.pusher() else {
             return vec![];
         };
@@ -715,10 +730,18 @@ impl Daemon {
         };
         let mut results = vec![];
         for d in devices {
+            if !include_connected && self.is_device_live(&d.id) {
+                continue;
+            }
             let (Some(token), false) = (d.push_token.clone(), d.revoked) else {
                 continue;
             };
             if !wants(&d, n.category) || !self.device_belongs_to_person(&d.id, person_id) {
+                continue;
+            }
+            if n.category == Some("TASK") && !n.request.as_deref().is_some_and(|id| {
+                self.can_receive_task_push(&d.id, id).unwrap_or(false)
+            }) {
                 continue;
             }
             let r = pusher.send_to_device(&d, &token, n, None).await;

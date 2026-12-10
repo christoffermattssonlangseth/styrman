@@ -864,6 +864,9 @@ impl Daemon {
         {
             return Err(TeamError(StatusCode::NOT_FOUND, "open task not found".into()));
         }
+        if req.item_kind == ClaimKind::Task {
+            self.clear_stale_task_claim(&g.store, item_id)?;
+        }
         if let Some(existing) = g.store.get_claim(req.item_kind, item_id)?
             && existing.claimed_by != actor.id
         {
@@ -898,6 +901,9 @@ impl Daemon {
         if req.item_kind == ClaimKind::Task && !self.task_claim_visible(&g.store, item_id, &actor) {
             return Err(TeamError(StatusCode::NOT_FOUND, "task not found".into()));
         }
+        if req.item_kind == ClaimKind::Task {
+            self.clear_stale_task_claim(&g.store, item_id)?;
+        }
         let Some(existing) = g.store.get_claim(req.item_kind, item_id)? else {
             return Ok(false);
         };
@@ -928,6 +934,9 @@ impl Daemon {
             return Err(TeamError(StatusCode::NOT_FOUND, "open task not found".into()));
         }
         let text = validate_note(&req.text).map_err(|e| invalid(e.to_string()))?;
+        if req.item_kind == ClaimKind::Task {
+            self.clear_stale_task_claim(&g.store, item_id)?;
+        }
         let now = now_ms();
         Ok(g.store.atomic_team(|store| {
             if store.get_claim(req.item_kind, item_id)?.is_none() {
@@ -976,6 +985,9 @@ impl Daemon {
         }
         if req.item_kind == ClaimKind::AdminRequest && target.role != Role::Owner {
             return Err(invalid("admin requests can only be handed to an owner"));
+        }
+        if req.item_kind == ClaimKind::Task {
+            self.clear_stale_task_claim(&g.store, item_id)?;
         }
         let existing = g.store.get_claim(req.item_kind, item_id)?;
         match &existing {

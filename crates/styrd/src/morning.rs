@@ -161,7 +161,12 @@ pub fn compute(store: &Store, since_ms: i64, now_ms: i64, x: &Extras) -> Result<
         broke,
         jobs: store.job_runs_since(since_ms)?,
         nights: store.brief_nights(since_ms)?,
-        tasks: x.tasks.iter().filter(|t| t.state == DeckState::Open).cloned().collect(),
+        tasks: x
+            .tasks
+            .iter()
+            .filter(|t| t.state == DeckState::Open)
+            .cloned()
+            .collect(),
     })
 }
 
@@ -336,30 +341,44 @@ pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::R
     loop {
         daemon.notify_completed_tasks();
         if daemon.take_brief_slot(super::now_ms()) {
-            if let Ok(b) = daemon.morning_brief(None, None)
-                && worth_pushing(&b)
-            {
-                daemon.push_to_devices(&notification(&b), false).await;
-            }
-            // The existing brief push goes to owners. Members get only a count
-            // of their own human tasks, not the owner's work or task details.
-            let members = {
-                let g = daemon.lock();
-                if g.store.team_mode().ok() == Some(crate::policy::Mode::Team) {
-                    g.store.people().unwrap_or_default().into_iter()
-                        .filter(|p| p.role >= crate::policy::Role::Member && p.role != crate::policy::Role::Owner)
-                        .collect::<Vec<_>>()
-                } else { vec![] }
-            };
-            for person in members {
-                let count = daemon.task_queue(Some(&person), false).unwrap_or_default()
-                    .into_iter().filter(|t| t.state == DeckState::Open).count();
-                if count > 0 {
-                    let n = crate::push::Notification {
-                        title: "Morning brief".into(), body: format!("{count} waiting for you"),
-                        session: None, category: Some("BRIEF"), collapse_id: Some("morning-brief".into()), request: None,
-                    };
-                    daemon.push_to_person(&person.id, &n).await;
+            if let Ok(base) = daemon.morning_brief(None, None) {
+                let mode = daemon.lock().store.team_mode().ok();
+                if mode == Some(crate::policy::Mode::Personal) {
+                    if worth_pushing(&base) {
+                        daemon.push_to_devices(&notification(&base), false).await;
+                    }
+                } else if mode == Some(crate::policy::Mode::Team) {
+                    let people = daemon.lock().store.people().unwrap_or_default();
+                    for person in people
+                        .into_iter()
+                        .filter(|p| p.role >= crate::policy::Role::Member)
+                    {
+                        let Ok(queue) = daemon.task_queue(Some(&person), false) else {
+                            continue;
+                        };
+                        let mut brief = base.clone();
+                        // Preserve legacy decks in the owner's waiting list. All other
+                        // human work is per recipient, including when there are two owners.
+                        brief.tasks = queue
+                            .into_iter()
+                            .filter(|t| {
+                                t.state == DeckState::Open
+                                    && daemon.task_claim_kind(&t.id).ok()
+                                        == Some(styr_core::team::ClaimKind::Task)
+                            })
+                            .collect();
+                        if person.role != crate::policy::Role::Owner {
+                            brief = MorningBrief {
+                                tasks: brief.tasks,
+                                ..Default::default()
+                            };
+                        }
+                        if worth_pushing(&brief) {
+                            daemon
+                                .push_to_person_filtered(&person.id, &notification(&brief), false)
+                                .await;
+                        }
+                    }
                 }
             }
         }
@@ -371,6 +390,18 @@ pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::R
 }
 
 impl Daemon {
+    pub(crate) fn can_receive_brief_push(&self, device: &str) -> Result<bool> {
+        let g = self.lock();
+        let Some(person) = g.store.active_phone_person(device)? else {
+            return Ok(false);
+        };
+        if g.store.team_mode()? == crate::policy::Mode::Personal {
+            return Ok(true);
+        }
+        Ok(!g.store.reauth_required(device)?
+            && person.is_some_and(|p| p.role == crate::policy::Role::Owner))
+    }
+
     pub fn brief_time(&self) -> Result<Option<String>> {
         self.lock().store.meta(TIME_KEY)
     }
@@ -414,7 +445,9 @@ impl Daemon {
 
     #[cfg(test)]
     pub fn brief_push_now(&self, now_ms: i64) -> Option<crate::push::Notification> {
-        if !self.take_brief_slot(now_ms) { return None; }
+        if !self.take_brief_slot(now_ms) {
+            return None;
+        }
         match self.morning_brief(None, None) {
             Ok(b) if worth_pushing(&b) => Some(notification(&b)),
             Ok(_) => None,
@@ -459,8 +492,12 @@ impl Daemon {
         };
         let person = device.and_then(|id| self.lock().store.person_for_device(id).ok().flatten());
         let decks = self.list_decks().unwrap_or_default();
-        let tasks = self.task_queue(person.as_ref(), device.is_none()).unwrap_or_default()
-            .into_iter().filter(|t| !decks.iter().any(|d| d.id == t.id)).collect();
+        let tasks = self
+            .task_queue(person.as_ref(), device.is_none())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !decks.iter().any(|d| d.id == t.id))
+            .collect();
         let extras = Extras {
             pending,
             decks,
