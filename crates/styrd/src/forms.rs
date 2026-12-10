@@ -468,6 +468,8 @@ impl Daemon {
                 random_hex(),
                 size,
                 Some(submission),
+                None,
+                true,
                 open,
             )?
         };

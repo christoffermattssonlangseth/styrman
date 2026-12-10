@@ -2009,7 +2009,10 @@ impl Connection {
                 self.spawn_job(move || {
                     vec![match daemon.phone_forms(&device, request) {
                         Ok(reply) => ServerMsg::Forms { id, reply },
-                        Err(error) => ServerMsg::Error { id: Some(id), message: format!("{error:#}") },
+                        Err(error) => ServerMsg::Error {
+                            id: Some(id),
+                            message: format!("{error:#}"),
+                        },
                     }]
                 });
                 Ok(())
@@ -2403,7 +2406,10 @@ impl Connection {
             ClientMsg::Handoff { session, to } => {
                 let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
                 let device: styr_core::ids::DeviceId = self.device.as_str().into();
-                tokio::task::spawn_blocking(move || {
+                tokio::spawn(async move {
+                    if daemon.summary(&session).ok().flatten().is_some_and(|s| to != Some(s.agent)) {
+                        daemon.try_handoff(&session).await;
+                    }
                     let reply = match daemon.handoff(&session, to, device) {
                         Ok((session, _, _)) => ServerMsg::SessionStarting { session },
                         Err(e) => ServerMsg::Error {
@@ -2480,6 +2486,7 @@ impl Connection {
                             goal,
                             compare,
                             size_prompt: None,
+                            area: None,
                         },
                         false,
                         false,
@@ -2856,7 +2863,9 @@ impl Connection {
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::EndSession,
-            } => match self.daemon.end_session(&session) {
+            } => {
+                self.daemon.try_handoff(&session).await;
+                match self.daemon.end_session(&session) {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     send(
@@ -2867,6 +2876,7 @@ impl Connection {
                         },
                     )
                     .await
+                }
                 }
             },
             ClientMsg::Command {

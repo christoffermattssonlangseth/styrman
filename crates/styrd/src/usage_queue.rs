@@ -28,6 +28,8 @@ pub(crate) struct SessionLaunch {
     pub owner: Option<String>,
     pub goal: bool,
     pub compare: Option<AgentKind>,
+    #[serde(default)]
+    pub area: Option<String>,
 }
 
 impl SessionLaunch {
@@ -480,6 +482,21 @@ impl Daemon {
                 launch.owner.as_deref(),
                 size,
             )?
+        } else if launch.area.is_some() {
+            self.launch_at_with_id(
+                agent,
+                crate::launcher::inside_home(Path::new(&launch.cwd))?,
+                launch.prompt,
+                launch.device,
+                launch.workspace.as_deref(),
+                launch.owner.as_deref(),
+                crate::launcher::random_hex(),
+                size,
+                None,
+                launch.area.as_deref(),
+                true,
+                crate::launcher::open_terminal,
+            )?
         } else if launch.owner.is_some() {
             self.start_session(
                 agent,
@@ -811,6 +828,7 @@ mod tests {
                 owner: None,
                 goal: false,
                 compare: None,
+                area: None,
             }),
             false,
             wait_ok,

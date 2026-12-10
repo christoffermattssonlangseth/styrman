@@ -57,6 +57,8 @@ pub mod agent_watch;
 pub mod audit;
 #[path = "briefs.rs"]
 mod briefs;
+#[path = "context_packs.rs"]
+pub(crate) mod context_packs;
 #[path = "digest.rs"]
 pub(crate) mod digest;
 #[path = "handoff.rs"]
@@ -924,6 +926,9 @@ impl Daemon {
                 .map(|cwd| (rec.id.clone(), cwd, seq, now, label))
         });
         drop(g);
+        if usage_ended && let Err(error) = self.handoff_after_exit(&rec.id, rec.native.agent) {
+            tracing::warn!(%error, session=%rec.id, "could not save final context");
+        }
         // Before the events reach the bus: the notifier then sees the mark.
         for (kind, at) in budget_events {
             self.budget_event(&rec.id, rec.native.agent, &kind, at);
@@ -2979,6 +2984,17 @@ impl Daemon {
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
             Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::HandoffNote { session } => self
+                .request_handoff(&session)
+                .await
+                .map(|text| Response::ContextText { text }),
+            Request::ListHandoffs { cwd, area } => self
+                .list_handoffs(&cwd, area.as_deref())
+                .map(|text| Response::ContextText { text }),
+            Request::ContextPack { cwd, area } => self
+                .context_pack(&cwd, area.as_deref())
+                .await
+                .map(|text| Response::ContextText { text }),
             Request::NotesFor { cwd } => {
                 self.notes_for(&cwd).map(|notes| Response::Notes { notes })
             }
@@ -3272,10 +3288,14 @@ impl Daemon {
                     },
                     wait_ok,
                     terminal,
+                    None,
+                    None,
                 )
                 .await
             }
             Request::StartSession {
+                area,
+                pack,
                 agent,
                 cwd,
                 prompt,
@@ -3287,6 +3307,22 @@ impl Daemon {
                 wait_ok,
                 terminal,
             } => {
+                let size_prompt = prompt.clone();
+                let prompt = if pack {
+                    match self.context_pack(&cwd, area.as_deref()).await {
+                        Ok(context) => Some(format!(
+                            "Context pack (background):\n{context}\n\n{}",
+                            prompt.unwrap_or_default()
+                        )),
+                        Err(error) => {
+                            return Response::Error {
+                                message: format!("{error:#}"),
+                            };
+                        }
+                    }
+                } else {
+                    prompt
+                };
                 self.start_cli_request(
                     agent,
                     cwd,
@@ -3296,12 +3332,14 @@ impl Daemon {
                     false,
                     None,
                     sizes::SizeRequest {
-                        size,
+                        size: if pack && size.is_none() && model.is_none() && effort.is_none() { Some(styr_core::size::SizeAsk::Small) } else { size },
                         model,
                         effort,
                     },
                     wait_ok,
                     terminal,
+                    area,
+                    size_prompt,
                 )
                 .await
             }
@@ -3638,6 +3676,9 @@ impl Daemon {
                 self.record_check(agent, &check).map(|()| Response::Ok)
             }
             Request::Handoff { session, to } => {
+                if self.summary(&session).ok().flatten().is_some_and(|s| to != Some(s.agent)) {
+                    self.try_handoff(&session).await;
+                }
                 self.handoff(&session, to, "cli".into())
                     .map(|(session, agent, why)| Response::HandedOff {
                         session,
@@ -3715,10 +3756,11 @@ impl Daemon {
             }
             Request::EndSessions { ids } => {
                 // Every one of them, even if one fails; then say which failed.
-                let failed: Vec<String> = ids
-                    .iter()
-                    .filter_map(|id| self.end_session(id).err().map(|e| format!("{id}: {e:#}")))
-                    .collect();
+                let mut failed = Vec::new();
+                for id in &ids {
+                    self.try_handoff(id).await;
+                    if let Err(e) = self.end_session(id) { failed.push(format!("{id}: {e:#}")); }
+                }
                 if failed.is_empty() {
                     Ok(Response::Ok)
                 } else {

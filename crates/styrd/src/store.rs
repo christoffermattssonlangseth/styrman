@@ -442,6 +442,7 @@ impl Store {
         // Shared notes (what rules became), see notes_store.rs: created if missing,
         // and each scope's rule copied into one note once.
         conn.execute_batch(notes_store::SCHEMA)?;
+        conn.execute_batch(notes_store::CONTEXT_SCHEMA)?;
         // The sailing game's board (sail_store.rs): a new table, created if missing.
         conn.execute_batch(sail_store::SCHEMA)?;
         // Recurring jobs (jobs_store.rs): new tables, created if missing.

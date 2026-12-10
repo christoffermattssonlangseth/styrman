@@ -49,6 +49,17 @@ pub enum Request {
         scope: String,
         text: String,
     },
+    HandoffNote {
+        session: SessionId,
+    },
+    ListHandoffs {
+        cwd: std::path::PathBuf,
+        area: Option<String>,
+    },
+    ContextPack {
+        cwd: std::path::PathBuf,
+        area: Option<String>,
+    },
     /// The notes (and proposals) that apply in `cwd` (`Response::Notes`).
     NotesFor {
         cwd: PathBuf,
@@ -350,7 +361,9 @@ pub enum Request {
         night: crate::night::NightRequest,
     },
     /// Recurring jobs (`styr jobs …`), see docs/jobs.md.
-    Forms { forms: crate::forms::FormsRequest },
+    Forms {
+        forms: crate::forms::FormsRequest,
+    },
     Jobs {
         jobs: crate::jobs::JobsRequest,
     },
@@ -409,6 +422,10 @@ pub enum Request {
     },
     /// Start `agent` in `cwd` in a new cmux tab, shared with the phone (`styr new`).
     StartSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pack: bool,
         agent: AgentKind,
         cwd: std::path::PathBuf,
         #[serde(default)]
@@ -564,6 +581,9 @@ pub enum Response {
     Rules {
         text: Option<String>,
     },
+    ContextText {
+        text: String,
+    },
     Notes {
         notes: Vec<crate::phone::Note>,
     },
@@ -580,7 +600,9 @@ pub enum Response {
     Night {
         night: crate::night::NightResponse,
     },
-    Forms { forms: crate::forms::FormsResponse },
+    Forms {
+        forms: crate::forms::FormsResponse,
+    },
     Jobs {
         jobs: crate::jobs::JobsResponse,
     },

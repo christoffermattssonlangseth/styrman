@@ -137,26 +137,26 @@ pub(crate) fn random_hex() -> String {
 }
 
 pub(crate) fn folder_entries(dir: &Path, hide_library: bool) -> Result<Vec<FolderEntry>> {
-        let mut entries: Vec<FolderEntry> = std::fs::read_dir(dir)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                // Hidden folders and macOS's own (Library) are noise in a picker.
-                if name.starts_with('.') || (hide_library && name == "Library") {
-                    return None;
-                }
-                let path = e.path();
-                Some(FolderEntry {
-                    is_repo: path.join(".git").exists(),
-                    path: path.to_string_lossy().into_owned(),
-                    name,
-                })
+    let mut entries: Vec<FolderEntry> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // Hidden folders and macOS's own (Library) are noise in a picker.
+            if name.starts_with('.') || (hide_library && name == "Library") {
+                return None;
+            }
+            let path = e.path();
+            Some(FolderEntry {
+                is_repo: path.join(".git").exists(),
+                path: path.to_string_lossy().into_owned(),
+                name,
             })
-            .collect();
-        entries.sort_by_key(|e| e.name.to_lowercase());
-        entries.truncate(MAX_ENTRIES);
-        Ok(entries)
+        })
+        .collect();
+    entries.sort_by_key(|e| e.name.to_lowercase());
+    entries.truncate(MAX_ENTRIES);
+    Ok(entries)
 }
 
 impl Daemon {
@@ -322,6 +322,8 @@ impl Daemon {
             random_hex(),
             size,
             None,
+            None,
+            true,
             open,
         )
     }
@@ -337,11 +339,14 @@ impl Daemon {
         launch: String,
         size: Option<SizeChoice>,
         form: Option<styr_core::forms::FormSubmission>,
+        area: Option<&str>,
+        include_handoffs: bool,
         open: F,
     ) -> Result<SessionId>
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
+        if let Some(area) = area { crate::daemon::context_packs::scope(&cwd, Some(area))?; }
         let name = command_name(agent).context("that agent can't be started from the phone")?;
         let native = crate::daemon::placeholder_native(agent, &launch);
         let update = styr_core::ipc::SessionUpdate {
@@ -391,6 +396,19 @@ impl Daemon {
             self.record_size(&session, agent, c, &cwd, asker.as_ref());
         }
         self.notify_session_changed(&session);
+        let prompt = if include_handoffs {
+            match self.launch_context(&session, &cwd, area)? {
+                Some(context) => Some(format!(
+                    "{context}\n\n{}",
+                    prompt.unwrap_or_else(
+                        || "Use these notes as background for our next task.".into()
+                    )
+                )),
+                None => prompt,
+            }
+        } else {
+            prompt
+        };
         if let Some(text) = prompt
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())

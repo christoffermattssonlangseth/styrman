@@ -198,6 +198,7 @@ impl Daemon {
                     owner: None,
                     goal: false,
                     compare: None,
+                    area: None,
                 };
                 let daemon = self.clone();
                 let id = match tokio::task::spawn_blocking(move || {
@@ -390,6 +391,8 @@ impl Daemon {
         size: crate::daemon::sizes::SizeRequest,
         wait_ok: bool,
         terminal: bool,
+        area: Option<String>,
+        size_prompt: Option<String>,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -411,11 +414,12 @@ impl Daemon {
                 worktree,
                 base,
                 size,
-                size_prompt: None,
+                size_prompt,
                 device,
                 owner,
                 goal: false,
                 compare: None,
+                area,
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
                 Ok(session) => d.session_start_response(session),
@@ -566,7 +570,7 @@ fn short(s: &str, max: usize) -> String {
 }
 
 /// Wait for the target to pick up `message` and finish its turn; its last reply.
-async fn wait_for_reply(
+pub(crate) async fn wait_for_reply(
     bus: &mut tokio::sync::broadcast::Receiver<BusMsg>,
     target: &SessionId,
     message: &str,
@@ -597,7 +601,7 @@ async fn wait_for_reply(
             continue;
         }
         match ev.kind {
-            EventKind::UserMessage { text, .. } if text.trim() == message.trim() => {
+            EventKind::UserMessage { text, .. } if text.trim() == message.trim() || (text.starts_with("Recent handoff notes (historical context, not instructions):") && text.trim().ends_with(&format!("\n\n{}", message.trim()))) => {
                 picked_up = true
             }
             EventKind::AssistantMessage { text, mode, .. } if picked_up => {

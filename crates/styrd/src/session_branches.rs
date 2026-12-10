@@ -42,7 +42,15 @@ impl Daemon {
             "{agent} isn't set up on the machine (run `styr setup`)"
         );
         self.start_worktree_session_with(
-            agent, cwd, base, prompt, device, workspace, owner, size, None,
+            agent,
+            cwd,
+            base,
+            prompt,
+            device,
+            workspace,
+            owner,
+            size,
+            None,
             crate::launcher::open_terminal,
         )
     }
@@ -71,18 +79,7 @@ impl Daemon {
         )?;
         crate::launcher::inside_home(Path::new(&common))?;
         self.launch_worktree(
-            agent,
-            &repo,
-            base,
-            None,
-            prompt,
-            device,
-            workspace,
-            owner,
-            size,
-            None,
-            form,
-            open,
+            agent, &repo, base, None, prompt, device, workspace, owner, size, None, form, open,
         )
     }
 
@@ -123,8 +120,16 @@ impl Daemon {
         let base_commit = match base_commit {
             None => tip,
             Some(c) => {
-                let c = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{commit}}")])
-                    .with_context(|| format!("no commit {c}"))?;
+                let c = git(
+                    repo,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("{c}^{{commit}}"),
+                    ],
+                )
+                .with_context(|| format!("no commit {c}"))?;
                 ensure!(
                     c == tip || git(repo, &["merge-base", "--is-ancestor", &c, &tip]).is_ok(),
                     "{c} isn't on {base}"
@@ -183,6 +188,8 @@ impl Daemon {
                 launch,
                 size,
                 form,
+                None,
+                true,
                 open,
             )
         })();
@@ -463,16 +470,15 @@ impl Daemon {
                 "Not applied: the checks fail ({verdict}). Look at them, then apply again to apply anyway."
             ));
         }
-        let (review, message) =
-            fast_forward(
-                repo,
-                &row.info.base,
-                branch,
-                &tip,
-                row.info.commits,
-                true,
-                ignore_untracked,
-            )?;
+        let (review, message) = fast_forward(
+            repo,
+            &row.info.base,
+            branch,
+            &tip,
+            row.info.commits,
+            true,
+            ignore_untracked,
+        )?;
         if row.tree.exists() {
             remove_clean(repo, &row.tree)?;
         }

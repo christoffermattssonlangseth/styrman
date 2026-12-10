@@ -297,3 +297,98 @@ mod tests {
         assert_eq!(store.proposals_since(&s, 0).unwrap(), 1);
     }
 }
+
+// Handoffs are task context, not standing instructions. Keep them separate
+// from the notes/rules migration and from proposed user instructions.
+pub(crate) const CONTEXT_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS session_areas (
+    session TEXT PRIMARY KEY, repo TEXT NOT NULL, area TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS handoff_notes (
+    session TEXT PRIMARY KEY, repo TEXT NOT NULL, area TEXT NOT NULL,
+    source TEXT NOT NULL, text TEXT NOT NULL, created_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS handoff_area ON handoff_notes(repo, area, created_ms);
+CREATE TABLE IF NOT EXISTS context_packs (
+    repo TEXT NOT NULL, area TEXT NOT NULL, commit_id TEXT NOT NULL,
+    text TEXT NOT NULL, PRIMARY KEY(repo, area)
+);
+";
+
+impl Store {
+    pub(crate) fn set_session_area(
+        &self,
+        session: &SessionId,
+        repo: &str,
+        area: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO session_areas VALUES (?1,?2,?3)",
+            params![session.as_str(), repo, area],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn session_area(&self, session: &SessionId) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT repo,area FROM session_areas WHERE session=?1",
+                [session.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn has_handoff(&self, session: &SessionId) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT 1 FROM handoff_notes WHERE session=?1", [session.as_str()], |_| Ok(())).optional()?.is_some())
+    }
+
+    pub(crate) fn save_handoff(
+        &self,
+        session: &SessionId,
+        repo: &str,
+        area: &str,
+        source: &str,
+        text: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO handoff_notes VALUES (?1,?2,?3,?4,?5,?6)",
+            params![session.as_str(), repo, area, source, text, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn handoffs(
+        &self,
+        repo: &str,
+        area: &str,
+    ) -> Result<Vec<(String, String, String, i64)>> {
+        let mut stmt = self.conn.prepare("SELECT session,source,text,created_ms FROM handoff_notes WHERE repo=?1 AND area=?2 ORDER BY created_ms DESC,session DESC LIMIT 20")?;
+        Ok(stmt
+            .query_map(params![repo, area], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn save_pack(&self, repo: &str, area: &str, commit: &str, text: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO context_packs VALUES (?1,?2,?3,?4)",
+            params![repo, area, commit, text],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn pack(&self, repo: &str, area: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT commit_id,text FROM context_packs WHERE repo=?1 AND area=?2",
+                params![repo, area],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+}
