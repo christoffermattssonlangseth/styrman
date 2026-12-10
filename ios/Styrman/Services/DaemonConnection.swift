@@ -432,6 +432,7 @@ final class DaemonConnection {
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         subscriptions.removeAll()
+        openingShell = false
         queueCacheWork { await $0.flushAll() }
         sessionsLoaded = false
         timelines.values.forEach { $0.isLive = false }
@@ -822,9 +823,11 @@ final class DaemonConnection {
         case .screen(let sid, let text, let cols):
             screens[sid] = (text, cols)
         case .shellOpened(let info):
-            if !shells.contains(where: { $0.id == info.id }) { shells.append(info) }
+            if let index = shells.firstIndex(where: { $0.id == info.id }) { shells[index] = info }
+            else { shells.append(info) }
             if openingShell {
                 openingShell = false
+                lastTerminalFolder = info.cwd
                 openedShell = info
             }
         case .shells(let list):
@@ -1538,9 +1541,23 @@ final class DaemonConnection {
 
     // MARK: Terminals of your own
 
+    var lastTerminalFolder: String? {
+        get { TerminalShortcut.defaults.string(forKey: "terminal.folder." + (credentials?.deviceId ?? host)) }
+        set {
+            TerminalShortcut.defaults.set(newValue, forKey: "terminal.folder." + (credentials?.deviceId ?? host))
+            if let id = credentials?.deviceId { TerminalShortcut.defaults.set(id, forKey: "terminal.lastMachine") }
+        }
+    }
+
+    func reuseExclusions(forceNew: Bool, excluding: Set<String>) -> [String]? {
+        TerminalShortcut.reuseExcept(forceNew: forceNew, openTabs: excluding,
+                                     attached: Set(shellSinks.keys).union(closedShells.keys))
+    }
+
     /// Open a terminal of your own: in `session`'s folder, else `cwd`, else home.
     /// `openedShell` (or `shellError`) answers.
-    func openShell(session: String? = nil, cwd: String? = nil, cols: Int = 0, rows: Int = 0) {
+    func openShell(session: String? = nil, cwd: String? = nil, cols: Int = 0, rows: Int = 0, reuseExcept: [String]? = nil) {
+        guard !openingShell else { return }
         openedShell = nil
         shellError = nil
         guard state == .connected else { shellError = "Not connected to \(host)."; return }
@@ -1549,7 +1566,7 @@ final class DaemonConnection {
             return
         }
         openingShell = true
-        send(.openShell(session: session, cwd: cwd, cols: cols, rows: rows), failed: { [weak self] in
+        send(.openShell(session: session, cwd: cwd, cols: cols, rows: rows, reuseExcept: reuseExcept), failed: { [weak self] in
             self?.openingShell = false
             self?.shellError = "Couldn't reach \(self?.host ?? "the machine")."
         })

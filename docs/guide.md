@@ -415,6 +415,10 @@ It's a login shell (your `$SHELL`, with your profile) in a full terminal that fo
 
 It isn't an agent session. It isn't shared with peers or other people, and it doesn't appear in the session list. The login shell keeps its normal command history according to your shell configuration. Because a shell can do anything you can, only the machine's owner may open one. In team mode, approvers may too once the owner allows it (`styr team terminals allow`; `deny` takes it back). Members and viewers never may, and nobody sees anyone else's terminals. The audit log (`styr audit`) records that a terminal was opened (where) and why it closed. Typed input is excluded from the Styrman audit log.
 
+On Mac, **⌘T** opens or focuses a personal terminal in the selected agent's folder (including its worktree), falling back to the last terminal folder and then home. It reuses an existing tab or asks styrd for an idle shell in that folder (a shell at its prompt, not a foreground job); pressing ⌘T while typing in a terminal creates another tab. **Ctrl-backtick** shows or hides the terminal, and **⌘N** opens New Session with the current folder preselected. In Workbench, the personal terminals live in the bottom Terminal panel; in Classic, they open in a sheet. These commands are also in the menus and the Workbench command palette.
+
+While the native Mac app is running, **⌥Space** brings it forward and opens a personal terminal in the last used folder. Change or disable this system-wide shortcut in the native app's General settings. It uses macOS hotkey registration, so it doesn't require Accessibility or Input Monitoring permission.
+
 It works the same on a Linux server ([Server mode](#server-mode-linux)), where it's the quickest way to get a shell on the server from your phone.
 
 ## Browse your files

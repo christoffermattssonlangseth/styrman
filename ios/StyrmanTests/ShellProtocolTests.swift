@@ -55,6 +55,9 @@ struct ShellProtocolTests {
         let home = try encode(.openShell(session: nil, cwd: "~", cols: 0, rows: 0))
         #expect(home["session"] == nil)
         #expect(home["cwd"] as? String == "~")
+        #expect(home["reuse_except"] == nil)
+        let reuse = try encode(.openShell(session: nil, cwd: "/work", cols: 0, rows: 0, reuseExcept: ["sh-busy"]))
+        #expect(reuse["reuse_except"] as? [String] == ["sh-busy"])
 
         let input = try encode(.shellInput(shell: "sh-1", data: "ZWNobyBoaQ0="))
         #expect(input["type"] as? String == "shell_input")

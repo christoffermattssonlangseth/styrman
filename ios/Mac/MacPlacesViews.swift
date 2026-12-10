@@ -273,10 +273,10 @@ struct MacNewSessionSheet: View {
                         .controlSize(.small)
                 }
 
-                if let listing, !listing.recent.isEmpty {
+                if let listing {
                     Picker("Folder", selection: $folder) {
                         Text("Choose a folder…").tag(Optional<String>.none)
-                        ForEach(listing.recent, id: \.self) { path in
+                        ForEach(Array(Set(listing.recent + [folder].compactMap { $0 })).sorted(), id: \.self) { path in
                             Text(listing.display(path)).tag(Optional(path))
                         }
                     }
@@ -315,16 +315,19 @@ struct MacNewSessionSheet: View {
         .padding(20)
         .frame(width: 460, height: 360)
         .onAppear {
-            conn.listFolders(nil)
+            selectedMachine = machines.shortcutConnection
+            folder = machines.shortcutFolder
+            if folder == "~" { folder = conn.folders?.home }
+            conn.listFolders(folder)
             conn.getSizes()
             if agent == nil { agent = conn.folders?.agents.first }
-            if folder == nil { folder = conn.folders?.recent.first }
+            if folder == nil { folder = conn.folders?.home }
         }
         .onChange(of: listing?.agents) { _, agents in
             if agent == nil { agent = agents?.first }
         }
-        .onChange(of: listing?.recent) { _, recent in
-            if folder == nil { folder = recent?.first }
+        .onChange(of: listing?.home) { _, home in
+            if folder == nil { folder = home }
         }
     }
 }

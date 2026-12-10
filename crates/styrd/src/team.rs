@@ -2112,6 +2112,7 @@ pub(crate) mod tests {
                 Some(&f.dir.path().to_string_lossy()),
                 80,
                 24,
+                None,
                 Default::default(),
             )
             .unwrap();
@@ -2127,6 +2128,7 @@ pub(crate) mod tests {
             Some(&f.dir.path().to_string_lossy()),
             80,
             24,
+            None,
             Default::default(),
         )
         .unwrap();

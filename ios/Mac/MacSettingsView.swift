@@ -3,6 +3,7 @@ import SwiftUI
 /// Native macOS Settings window (⌘,) with standard tabs.
 struct MacSettingsView: View {
     @Environment(Machines.self) private var machines
+    @AppStorage("globalTerminalHotKey") private var hotkeyChoice = GlobalTerminalHotKey.Choice.optionSpace.rawValue
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
     @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
@@ -19,6 +20,13 @@ struct MacSettingsView: View {
                     Text("Fixed").tag(SessionOrder.Mode.fixed)
                 }
                 Toggle("Text first (fold tool steps)", isOn: $textFirst)
+                Picker("Global terminal shortcut", selection: $hotkeyChoice) {
+                    ForEach(GlobalTerminalHotKey.Choice.allCases, id: \.rawValue) { choice in
+                        Text(choice.rawValue).tag(choice.rawValue)
+                    }
+                }
+                Text("Works while Styrman for Mac is running. No Accessibility permission required.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             .formStyle(.grouped)
             .tabItem {

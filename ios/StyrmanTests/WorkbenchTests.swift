@@ -3,6 +3,19 @@ import Testing
 
 @MainActor
 struct WorkbenchTests {
+    @Test func terminalFolderPrecedence() {
+        #expect(TerminalShortcut.folder(session: "/worktree", last: "/last", home: "/home") == "/worktree")
+        #expect(TerminalShortcut.folder(session: nil, last: "/last", home: "/home") == "/last")
+        #expect(TerminalShortcut.folder(session: "", last: nil, home: "/home") == "/home")
+        #expect(TerminalShortcut.folder(session: nil, last: nil, home: nil) == "~")
+    }
+
+    @Test func terminalReuseExcludesAttachedAndOpenTabs() {
+        #expect(TerminalShortcut.reuseExcept(forceNew: false, openTabs: ["one", "two"], attached: ["two", "three"]) == ["one", "three", "two"])
+        #expect(TerminalShortcut.reuseExcept(forceNew: false, openTabs: [], attached: []) == [])
+        #expect(TerminalShortcut.reuseExcept(forceNew: true, openTabs: [], attached: []) == nil)
+    }
+
     @Test func explorerGroupsAndCollapses() {
         let c = DaemonConnection.fixture()
         let machine = WorkbenchTree.Machine(id: "studio", name: "Studio", sessions: c.sessions,

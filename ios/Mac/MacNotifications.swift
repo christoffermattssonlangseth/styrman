@@ -8,6 +8,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
     var machines: Machines?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = false
         Diagnostics.shared.start()
         let center = UNUserNotificationCenter.current()
         center.delegate = self

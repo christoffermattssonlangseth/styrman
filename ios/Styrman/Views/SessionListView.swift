@@ -52,6 +52,10 @@ struct SessionListView: View {
     @State private var showFleet = false
     #if targetEnvironment(macCatalyst)
     @State private var sidebarNavigation = SidebarNavigation()
+    @State private var shortcutTerminals = ShortcutTerminals()
+    @State private var showShortcutTerminal = false
+    @State private var newSessionAfterTerminal = false
+    @State private var composerFocusGeneration = 0
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     private var path: [String] {
         get { sidebarNavigation.path }
@@ -158,6 +162,25 @@ struct SessionListView: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) { macBar }
         } detail: {
             CatalystSessionDetail(navigation: sidebarNavigation)
+                .environment(\.conversationFocusBlocked, showShortcutTerminal)
+                .environment(\.conversationFocusGeneration, composerFocusGeneration)
+        }
+        .sheet(isPresented: $showShortcutTerminal, onDismiss: {
+            composerFocusGeneration += 1
+            if newSessionAfterTerminal { newSessionAfterTerminal = false; showNewSession = true }
+        }) {
+            ShortcutTerminalTabs(model: shortcutTerminals, hide: { showShortcutTerminal = false })
+                .macSheet(width: 860, height: 520)
+                .background {
+                    VStack {
+                        Button("Open Terminal") { openShortcutTerminal() }
+                            .keyboardShortcut("t")
+                        Button("Toggle Terminal") { showShortcutTerminal = false }
+                            .keyboardShortcut("`", modifiers: .control)
+                        Button("New Session") { newSessionAfterTerminal = true; showShortcutTerminal = false }
+                            .keyboardShortcut("n")
+                    }.opacity(0)
+                }
         }
         .onChange(of: sidebarNavigation.selected, initial: true) { _, selected in
             machines.activeSessionId = selected
@@ -277,7 +300,7 @@ struct SessionListView: View {
                 }
                 .sheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
                 .sheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
-                .sheet(isPresented: $showNewSession) { NewSessionView().macSheet(width: 520, height: 580) }
+                .sheet(isPresented: $showNewSession) { NewSessionView(prefillCurrentFolder: isMacSidebar).macSheet(width: 520, height: 580) }
                 .sheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
                 .refreshable {
                     machines.retryAll()
@@ -625,7 +648,14 @@ struct SessionListView: View {
         // Menu-bar commands for the session list and window navigation.
         .onChange(of: machines.macCommand?.id) { _, _ in
             switch machines.macCommand?.command {
-            case .newSession: showNewSession = true
+            case .newSession:
+                if showShortcutTerminal { newSessionAfterTerminal = true; showShortcutTerminal = false }
+                else { showNewSession = true }
+            case .openTerminal: openShortcutTerminal()
+            case .globalTerminal: openShortcutTerminal(global: true)
+            case .toggleTerminal:
+                if showShortcutTerminal { showShortcutTerminal = false }
+                else { openShortcutTerminal() }
             case .toggleSidebar:
                 withAnimation(Theme.Motion.snappy) {
                     columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
@@ -645,6 +675,12 @@ struct SessionListView: View {
             default: break
             }
         }
+    }
+    private func openShortcutTerminal(global: Bool = false) {
+        let conn = global ? machines.lastTerminalConnection : machines.shortcutConnection
+        let folder = global ? TerminalShortcut.folder(session: nil, last: conn.lastTerminalFolder, home: conn.folders?.home) : machines.shortcutFolder
+        shortcutTerminals.open(on: conn, folder: folder, forceNew: !global && showShortcutTerminal && shortcutTerminals.focused)
+        showShortcutTerminal = true
     }
     #endif
 

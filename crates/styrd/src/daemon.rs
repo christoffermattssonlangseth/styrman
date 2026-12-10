@@ -2334,6 +2334,7 @@ impl Daemon {
         cwd: Option<&str>,
         cols: u16,
         rows: u16,
+        reuse_except: Option<&[String]>,
         actor: crate::shells::ShellActor,
     ) -> Result<styr_core::phone::ShellInfo> {
         let home = std::env::var_os("HOME")
@@ -2352,6 +2353,11 @@ impl Daemon {
         };
         let folder = std::fs::canonicalize(&folder)
             .with_context(|| format!("{} doesn't exist", folder.display()))?;
+        if let Some(except) = reuse_except {
+            if let Some(info) = self.shells.reuse(owner, &folder, except) {
+                return Ok(info);
+            }
+        }
         let daemon = Arc::downgrade(self);
         self.shells.open(
             self.bus.clone(),

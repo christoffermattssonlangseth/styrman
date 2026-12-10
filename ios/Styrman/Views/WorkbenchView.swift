@@ -10,6 +10,9 @@ struct WorkbenchView: View {
     @State private var sidebar = true
     @State private var panel = true
     @State private var panelMode = "Checks"
+    #if targetEnvironment(macCatalyst)
+    @State private var terminalTabs = ShortcutTerminals()
+    #endif
     @State private var palette = false
     @State private var conversationFocusGeneration = 0
     @State private var query = ""
@@ -95,7 +98,7 @@ struct WorkbenchView: View {
             for c in machines.all { c.refreshUsage(); c.getSessionBranches() }
         }
         .onChange(of: palette) { _, visible in
-            if !visible { paletteFocused = false; conversationFocusGeneration += 1 }
+            if !visible { paletteFocused = false; if !(panel && panelMode == "Terminal") { conversationFocusGeneration += 1 } }
         }
         .onChange(of: tabs) { _, new in savedTabs = new.saved() }
         .onChange(of: tabs.selected?.session, initial: true) { _, id in
@@ -126,6 +129,11 @@ struct WorkbenchView: View {
                 switch command {
                 case .open(let n): tabs.select(n - 1)
                 case .newSession: sheet = .newSession
+                #if targetEnvironment(macCatalyst)
+                case .openTerminal: openTerminal()
+                case .toggleTerminal: toggleTerminal()
+                case .globalTerminal: openTerminal(global: true)
+                #endif
                 case .showInbox: sheet = .inbox
                 case .showJobs: sheet = .jobs
                 case .showUsage: sheet = .usage
@@ -330,7 +338,7 @@ struct WorkbenchView: View {
             switch tab.kind {
             case .conversation:
                 NavigationStack { FamilyHost(start: s.id, elsewhere: { open($0) }, onShow: { open($0) }, showsHeader: false) }
-                    .environment(\.conversationFocusBlocked, palette || sheet != nil || approveDialog)
+                    .environment(\.conversationFocusBlocked, palette || sheet != nil || approveDialog || (panel && panelMode == "Terminal"))
                     .environment(\.conversationFocusGeneration, conversationFocusGeneration)
                     .environment(owner(s.id)).id(ObjectIdentifier(owner(s.id)))
             case .file:
@@ -357,7 +365,12 @@ struct WorkbenchView: View {
         VStack(spacing: 0) {
             HStack(spacing: 16) {
                 ForEach(["Terminal", "Checks", "Problems"], id: \.self) { mode in
-                    Button { panelMode = mode } label: {
+                    Button {
+                        #if targetEnvironment(macCatalyst)
+                        if mode == "Terminal" { openTerminal(newWhenFocused: false); return }
+                        #endif
+                        panelMode = mode
+                    } label: {
                         Text(mode.uppercased()).font(.system(size: 10, weight: panelMode == mode ? .semibold : .regular))
                             .foregroundStyle(panelMode == mode ? Theme.textPrimary : Theme.textSecondary)
                             .frame(height: 30)
@@ -370,13 +383,43 @@ struct WorkbenchView: View {
                 icon("xmark", label: "Hide panel") { panel = false }
             }.padding(.horizontal, 12)
             Divider()
+            #if targetEnvironment(macCatalyst)
+            if panelMode == "Terminal" {
+                ShortcutTerminalTabs(model: terminalTabs, hide: hideTerminal)
+            } else { sessionPanel }
+            #else
+            sessionPanel
+            #endif
+        }.background(Theme.surface)
+    }
+
+    @ViewBuilder private var sessionPanel: some View {
             if let s = session {
                 WorkbenchPanelContent(session: s, mode: panelMode, sampleOutput: sampleOutput) { path in
                     open(s.id, kind: .file, path: path)
                 }.environment(owner(s.id)).id(s.id)
             } else { Spacer(); Text("No session selected").foregroundStyle(Theme.textSecondary); Spacer() }
-        }.background(Theme.surface)
     }
+
+    #if targetEnvironment(macCatalyst)
+    private func openTerminal(global: Bool = false, newWhenFocused: Bool = true) {
+        let connection = global ? machines.lastTerminalConnection : machines.shortcutConnection
+        let folder = global ? TerminalShortcut.folder(session: nil, last: connection.lastTerminalFolder, home: connection.folders?.home) : machines.shortcutFolder
+        terminalTabs.open(on: connection, folder: folder, forceNew: !global && newWhenFocused && panel && panelMode == "Terminal" && terminalTabs.focused)
+        panelMode = "Terminal"
+        panel = true
+    }
+
+    private func hideTerminal() {
+        panel = false
+        conversationFocusGeneration += 1
+    }
+
+    private func toggleTerminal() {
+        if panel && panelMode == "Terminal" { hideTerminal() }
+        else { openTerminal(newWhenFocused: false) }
+    }
+    #endif
 
     private var statusBar: some View {
         HStack(spacing: 12) {
@@ -420,7 +463,7 @@ struct WorkbenchView: View {
     }
     private var actions: [Action] {
         var result: [Action] = [
-            .init(title: "New Session", symbol: "plus") { sheet = .newSession },
+            .init(title: "New Session (⌘N)", symbol: "plus") { sheet = .newSession },
             .init(title: "Run Form", symbol: "list.bullet.rectangle") { sheet = .forms },
             .init(title: "Open Inbox", symbol: "bell") { sheet = .inbox },
             .init(title: "Approve oldest waiting", symbol: "checkmark.circle") {
@@ -435,6 +478,10 @@ struct WorkbenchView: View {
             .init(title: "Toggle Bottom Panel", symbol: "rectangle.bottomthird.inset.filled") { panel.toggle() },
             .init(title: "Settings", symbol: "gearshape") { sheet = .settings }
         ]
+        #if targetEnvironment(macCatalyst)
+        result.append(.init(title: "Open Terminal (⌘T)", symbol: "terminal") { openTerminal() })
+        result.append(.init(title: "Toggle Terminal (⌃`)", symbol: "terminal") { toggleTerminal() })
+        #endif
         for s in machines.sessions {
             result.append(.init(title: "Switch Agent: \(s.name ?? s.title ?? s.id) · \(s.agent.displayName)", symbol: "bubble.left") { open(s.id) })
         }
@@ -530,7 +577,7 @@ struct WorkbenchView: View {
 
     @ViewBuilder private func sheetView(_ item: Sheet) -> some View {
         switch item {
-        case .newSession: NewSessionView().macSheet()
+        case .newSession: NewSessionView(prefillCurrentFolder: true).macSheet()
         case .settings: SettingsView().macSheet()
         case .usage: UsageView().macSheet()
         case .forms: FormsView { id, conn in sheet = nil; machines.request(id, on: conn) }

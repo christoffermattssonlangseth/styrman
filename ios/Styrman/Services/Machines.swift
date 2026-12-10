@@ -81,6 +81,9 @@ final class Machines {
     /// Menu-bar command for the session list and detail pane on the Mac (bumping `id` so repeats fire).
     enum MacCommand: Equatable, Sendable {
         case newSession
+        case openTerminal
+        case toggleTerminal
+        case globalTerminal
         case open(Int)
         /// The session above (-1) or below (+1) the open one in the list.
         case step(Int)
@@ -103,6 +106,22 @@ final class Machines {
         macCommandSeq &+= 1
         macCommand = (macCommandSeq, command)
     }
+    /// Folder paths belong to the daemon, not the client filesystem.
+    var shortcutConnection: DaemonConnection {
+        activeSessionId.map { connection(for: $0) } ?? lastTerminalConnection
+    }
+
+    var lastTerminalConnection: DaemonConnection {
+        let id = TerminalShortcut.defaults.string(forKey: "terminal.lastMachine")
+        return all.first { $0.credentials?.deviceId == id && id != nil } ?? current
+    }
+
+    var shortcutFolder: String {
+        let conn = shortcutConnection
+        return TerminalShortcut.folder(session: activeSessionId.flatMap { conn.session($0)?.cwd },
+                                       last: conn.lastTerminalFolder, home: conn.folders?.home)
+    }
+
     /// Whether the app is in front (only then are the machines connected).
     @ObservationIgnored private var active = false
     /// Sessions whose machine is known before its list arrives (opened from a
@@ -387,5 +406,27 @@ final class Machines {
         for c in all {
             c.preload(byMachine[ObjectIdentifier(c)] ?? [])
         }
+    }
+}
+
+/// Shared shortcut policy, independent of the UI and remote filesystem.
+enum TerminalShortcut {
+    /// Catalyst and the native Mac app share their app group, so the native
+    /// global hotkey can reopen the directory last used in Workbench.
+    static var defaults: UserDefaults {
+        if let group = Bundle.main.object(forInfoDictionaryKey: "StyrmanAppGroup") as? String,
+           !group.isEmpty, !group.hasPrefix("$("),
+           let defaults = UserDefaults(suiteName: group) {
+            return defaults
+        }
+        return .standard
+    }
+
+    static func folder(session: String?, last: String?, home: String?) -> String {
+        [session, last, home].compactMap { $0 }.first { !$0.isEmpty } ?? "~"
+    }
+
+    static func reuseExcept(forceNew: Bool, openTabs: Set<String>, attached: Set<String>) -> [String]? {
+        forceNew ? nil : openTabs.union(attached).sorted()
     }
 }

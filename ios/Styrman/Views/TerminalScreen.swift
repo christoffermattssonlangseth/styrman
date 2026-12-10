@@ -13,6 +13,7 @@ enum TerminalPlace: Equatable {
     case session(id: String, folder: String?)
     /// In the machine's home folder.
     case home
+    case folder(String, reuseExcept: [String]? = nil)
     /// One already open.
     case open(ShellInfo)
 }
@@ -111,6 +112,14 @@ enum TerminalKey: String, CaseIterable, Identifiable {
 /// SwiftTerm's view, with Copy filled in (its own is empty on iOS) and without its
 /// own key bar (`TerminalKeyRow` stands in, on the phone and the Mac alike).
 final class OwnTerminalView: TerminalView {
+    var autofocus = false
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if autofocus, window != nil {
+            DispatchQueue.main.async { [weak self] in _ = self?.becomeFirstResponder() }
+        }
+    }
+
     override func copy(_ sender: Any?) {
         if let text = getSelection(), !text.isEmpty { UIPasteboard.general.string = text }
         selectNone()
@@ -133,6 +142,9 @@ struct OwnTerminal: UIViewRepresentable {
 
     func makeUIView(context: Context) -> OwnTerminalView {
         let view = OwnTerminalView(frame: .zero, font: Self.font(fontSize))
+        #if targetEnvironment(macCatalyst)
+        view.autofocus = fixtureScreen == nil
+        #endif
         view.inputAccessoryView = nil
         view.terminalDelegate = context.coordinator
         view.optionAsMetaKey = true
@@ -305,6 +317,13 @@ struct TerminalScreen: View {
     /// Snapshots: show this screen for this terminal without a machine.
     var fixture: (shell: ShellInfo, screen: String)?
 
+    var embedded = false
+    var onOpened: ((ShellInfo) -> Void)? = nil
+    var focusGeneration = 0
+    #if targetEnvironment(macCatalyst)
+    var terminalModel: ShortcutTerminals? = nil
+    #endif
+
     @State private var shell: ShellInfo?
     @State private var handle = TerminalHandle()
     @State private var confirmClose = false
@@ -325,7 +344,7 @@ struct TerminalScreen: View {
         .background(Theme.canvas)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { toolbar }
+        .toolbar { if !embedded { toolbar } }
         .confirmationDialog("Close this terminal?", isPresented: $confirmClose, titleVisibility: .visible) {
             Button("Close terminal", role: .destructive) {
                 if let shell { connection.closeShell(shell.id) }
@@ -335,9 +354,13 @@ struct TerminalScreen: View {
             Text("Its shell and anything running in it stop.")
         }
         .onAppear(perform: start)
-        .onChange(of: connection.openedShell) { _, opened in
+        .onChange(of: connection.state) { _, state in
+            if state == .connected, embedded, shell == nil { start() }
+        }
+        .onChange(of: connection.openedShell, initial: embedded) { _, opened in
             if shell == nil, let opened {
                 shell = opened
+                onOpened?(opened)
                 connection.takeOpenedShell()
             }
         }
@@ -371,14 +394,23 @@ struct TerminalScreen: View {
             OwnTerminal(connection: connection, shellId: shell.id, handle: handle,
                         fontSize: fontSize, fixtureScreen: screen)
                 .padding(.horizontal, 4)
+                .onChange(of: focusGeneration) { _, _ in handle.focus() }
                 .onAppear {
                     #if DEBUG
                     // Screenshots (simulator): STYR_NO_KEYBOARD=1 leaves the keyboard down.
                     if ProcessInfo.processInfo.environment["STYR_NO_KEYBOARD"] == "1" { return }
                     #endif
-                    if screen == nil { handle.focus() }
+                    if screen == nil {
+                        Task { @MainActor in
+                            await Task.yield()
+                            handle.focus()
+                            #if targetEnvironment(macCatalyst)
+                            terminalModel?.selectedView = handle.view
+                            #endif
+                        }
+                    }
                 }
-            TerminalKeyRow(handle: handle)
+            if !embedded { TerminalKeyRow(handle: handle) }
         }
     }
 
@@ -422,10 +454,13 @@ struct TerminalScreen: View {
 
     private func start() {
         guard fixture == nil, shell == nil else { return }
+        if embedded, case .folder = place, connection.openedShell != nil { return }
+        if embedded, connection.state != .connected { return }
         switch place {
-        case .open(let info): shell = info
+        case .open(let info): shell = info; onOpened?(info)
         case .session(let id, _): connection.openShell(session: id)
         case .home: connection.openShell(cwd: "~")
+        case .folder(let path, let reuseExcept): connection.openShell(cwd: path, reuseExcept: reuseExcept)
         }
     }
 }
@@ -499,3 +534,105 @@ struct TerminalsSheet: View {
         }
     }
 }
+
+#if targetEnvironment(macCatalyst)
+/// A group of personal terminal tabs, independent of the agent editor tabs.
+@MainActor @Observable final class ShortcutTerminals {
+    struct Tab: Identifiable {
+        let id = UUID()
+        let connection: DaemonConnection
+        var place: TerminalPlace
+        var folder: String
+        var shell: ShellInfo? {
+            if case .open(let info) = place { return info }
+            return nil
+        }
+    }
+    var tabs: [Tab] = []
+    var selected: UUID?
+    var focusGeneration = 0
+    var focused: Bool {
+        guard let view = selectedView else { return false }
+        return view.isFirstResponder
+    }
+    @ObservationIgnored weak var selectedView: TerminalView?
+
+    func open(on connection: DaemonConnection, folder: String, forceNew: Bool) {
+        guard !connection.openingShell else { return }
+        if !forceNew, let existing = tabs.last(where: {
+            $0.connection === connection && $0.folder == folder &&
+            ($0.shell.map { connection.closedShells[$0.id] == nil } ?? true)
+        }) {
+            select(existing)
+        } else {
+            let excluded = Set(tabs.compactMap { $0.shell?.id })
+            let reuseExcept = connection.reuseExclusions(forceNew: forceNew, excluding: excluded)
+            let tab = Tab(connection: connection, place: .folder(folder, reuseExcept: reuseExcept), folder: folder)
+            tabs.append(tab)
+            select(tab)
+        }
+        focusGeneration += 1
+    }
+
+    func select(_ tab: Tab) {
+        selected = tab.id
+        if let shell = tab.shell { tab.connection.lastTerminalFolder = shell.cwd }
+    }
+
+    func opened(_ shell: ShellInfo, tab id: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        tabs[index].place = .open(shell)
+        tabs[index].folder = shell.cwd
+        tabs[index].connection.lastTerminalFolder = shell.cwd
+    }
+}
+
+struct ShortcutTerminalTabs: View {
+    let model: ShortcutTerminals
+    let hide: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                ForEach(model.tabs) { tab in
+                    HStack(spacing: 4) {
+                        Button {
+                            model.select(tab)
+                            model.focusGeneration += 1
+                        } label: {
+                            Text((tab.folder as NSString).lastPathComponent)
+                                .fontWeight(model.selected == tab.id ? .semibold : .regular)
+                        }
+                        Button {
+                            model.tabs.removeAll { $0.id == tab.id }
+                            if model.selected == tab.id {
+                                model.selected = model.tabs.last?.id
+                            }
+                            if model.tabs.isEmpty { hide() }
+                        } label: { Image(systemName: "xmark") }
+                        .help("Remove tab (leave shell running)")
+                        .disabled(tab.connection.openingShell)
+                    }.buttonStyle(.plain)
+                    .disabled(model.tabs.contains { $0.connection.openingShell })
+                }
+                Spacer()
+                Button("New terminal", systemImage: "plus") {
+                    if let tab = model.tabs.first(where: { $0.id == model.selected }) {
+                        model.open(on: tab.connection, folder: tab.folder, forceNew: true)
+                    }
+                }.labelStyle(.iconOnly)
+                Button("Hide terminal", systemImage: "xmark", action: hide).labelStyle(.iconOnly)
+            }.padding(6)
+            Divider()
+            if let tab = model.tabs.first(where: { $0.id == model.selected }) {
+                TerminalScreen(place: tab.place, embedded: true,
+                               onOpened: { model.opened($0, tab: tab.id) },
+                               focusGeneration: model.focusGeneration,
+                               terminalModel: model)
+                    .environment(tab.connection)
+                    .id(tab.id)
+            }
+        }
+    }
+}
+#endif

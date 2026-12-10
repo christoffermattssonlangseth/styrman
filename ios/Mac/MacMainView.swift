@@ -12,6 +12,9 @@ struct MacMainView: View {
     @State private var showForms = false
     @State private var pushedJob: Machines.RequestedJob?
     @State private var renameText = ""
+    @State private var terminal = MacShellTabs()
+    @State private var showTerminal = false
+    @State private var newSessionAfterTerminal = false
 
     private var activeSessionId: String? { appState.selection?.sessionId }
     private var activeConnection: DaemonConnection? {
@@ -125,9 +128,22 @@ struct MacMainView: View {
             }
             .frame(minWidth: 460, idealWidth: 560, minHeight: 420, idealHeight: 620)
         }
-        .onChange(of: machines.macCommand?.id) { _, _ in
-            guard let cmd = machines.macCommand?.command else { return }
+        .onChange(of: machines.macCommand?.id, initial: true) { previous, current in
+            guard let cmd = machines.macCommand?.command,
+                  previous != current || cmd == .globalTerminal else { return }
             handleCommand(cmd)
+            if cmd == .globalTerminal { machines.macCommand = nil }
+        }
+        .sheet(isPresented: $showTerminal, onDismiss: {
+            if newSessionAfterTerminal {
+                newSessionAfterTerminal = false
+                appState.showNewSession = true
+            }
+        }) {
+            MacShellSheet(model: terminal, hide: { showTerminal = false }, newSession: {
+                newSessionAfterTerminal = true
+                showTerminal = false
+            })
         }
         .sheet(isPresented: $state.showNewSession) {
             MacNewSessionSheet()
@@ -457,10 +473,27 @@ struct MacMainView: View {
         return ids
     }
 
+    private func openTerminal(global: Bool) {
+        let conn = global ? machines.lastTerminalConnection : machines.shortcutConnection
+        let folder = global ? TerminalShortcut.folder(session: nil, last: conn.lastTerminalFolder, home: conn.folders?.home) : machines.shortcutFolder
+        terminal.open(connection: conn, folder: folder, force: !global && showTerminal && terminal.focused)
+        showTerminal = true
+    }
+
     private func handleCommand(_ cmd: Machines.MacCommand) {
         switch cmd {
         case .newSession:
-            appState.showNewSession = true
+            if showTerminal {
+                newSessionAfterTerminal = true
+                showTerminal = false
+            } else { appState.showNewSession = true }
+        case .openTerminal:
+            openTerminal(global: false)
+        case .globalTerminal:
+            openTerminal(global: true)
+        case .toggleTerminal:
+            if showTerminal { showTerminal = false }
+            else { openTerminal(global: false) }
         case .toggleSidebar:
             withAnimation {
                 appState.columnVisibility = appState.columnVisibility == .detailOnly ? .all : .detailOnly

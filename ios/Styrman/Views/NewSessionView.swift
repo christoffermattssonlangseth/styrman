@@ -21,6 +21,10 @@ struct NewSessionView: View {
     /// Select the folder that the next listing is about (just created).
     @State private var selectNext = false
 
+    var prefillCurrentFolder = false
+
+    init(prefillCurrentFolder: Bool = false) { self.prefillCurrentFolder = prefillCurrentFolder }
+
     private var connection: DaemonConnection { machine ?? machines.current }
 
     /// What the chosen size means for the chosen agent ("Claude starts on haiku, low effort").
@@ -248,7 +252,12 @@ struct NewSessionView: View {
                 }
             }
             .onAppear {
-                connection.listFolders(nil)
+                if prefillCurrentFolder {
+                    machine = machines.shortcutConnection
+                    folder = machines.shortcutFolder
+                    if folder == "~" { folder = connection.folders?.home }
+                }
+                connection.listFolders(folder)
                 connection.getSizes()
             }
             // A machine still connecting drops the request: ask again once it's there.
@@ -258,6 +267,7 @@ struct NewSessionView: View {
             .onChange(of: listing?.path) { _, path in
                 showFiles = false
                 if selectNext, let path { folder = path; selectNext = false }
+                if prefillCurrentFolder, folder == nil { folder = listing?.home }
             }
             .alert("New folder", isPresented: $askNewFolder) {
                 TextField("Name", text: $newFolderName)
