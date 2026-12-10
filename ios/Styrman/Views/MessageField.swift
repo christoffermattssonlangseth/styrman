@@ -14,6 +14,8 @@ import UIKit
 /// over forever (an AttributeGraph cycle; the app hung for a minute at a time).
 /// Here the app's changes reach the text view after the update instead.
 struct MessageField: View {
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
     let placeholder: String
     @Binding var text: String
     var lines: ClosedRange<Int> = 1...5
@@ -55,11 +57,11 @@ struct MessageField: View {
     }
 
     private var nativeField: some View {
-        MacMessageText(text: $text, lines: lines, style: style, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, previousAgent: previousAgent, nextAgent: nextAgent)
+        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, previousAgent: previousAgent, nextAgent: nextAgent)
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
                     Text(placeholder)
-                        .font(.system(style))
+                        .font(terminal ? terminalFont : .system(style))
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
                         .allowsHitTesting(false)
@@ -70,7 +72,7 @@ struct MessageField: View {
     @ViewBuilder private var swiftUIField: some View {
         let field = TextField(placeholder, text: $text, axis: .vertical)
             .textFieldStyle(.plain)
-            .font(.system(style))
+            .font(terminal ? terminalFont : .system(style))
             .foregroundStyle(Theme.textPrimary)
             .lineLimit(lines)
         if let focus {
@@ -116,6 +118,7 @@ private struct MacMessageText: UIViewRepresentable {
     @Binding var text: String
     let lines: ClosedRange<Int>
     let style: Font.TextStyle
+    let terminal: Bool
     let focus: FocusState<Bool>.Binding?
     let onReturn: (() -> Void)?
     let autoFocusRequest: Int
@@ -140,13 +143,18 @@ private struct MacMessageText: UIViewRepresentable {
         }
     }
 
+    private var inputFont: UIFont {
+        let base = UIFont.preferredFont(forTextStyle: uiStyle)
+        return terminal ? UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular) : base
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UITextView {
         let view = AgentMessageTextView()
         view.delegate = context.coordinator
         view.backgroundColor = .clear
-        view.font = UIFont.preferredFont(forTextStyle: uiStyle)
+        view.font = inputFont
         view.adjustsFontForContentSizeCategory = true
         view.textColor = UIColor(Theme.textPrimary)
         view.textContainerInset = .zero
@@ -161,6 +169,7 @@ private struct MacMessageText: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
+        if view.font != inputFont { view.font = inputFont }
         if let agentView = view as? AgentMessageTextView {
             agentView.previousAgent = previousAgent
             agentView.nextAgent = nextAgent

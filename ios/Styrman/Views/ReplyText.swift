@@ -26,13 +26,13 @@ struct ReplyText: View {
     }
 
     var body: some View {
-        let prepared = preview ?? Self.prepared(raw)
+        let prepared = preview ?? Self.prepared(raw, terminal: terminal)
         let blocks = revealed.map(prepared.prefix) ?? prepared.blocks
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: terminal ? 3 : 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .text(let text) where terminal:
-                    Text(text).font(terminalFont).lineSpacing(2)
+                    Text(text).font(terminalFont).lineSpacing(0)
                         .foregroundStyle(Theme.textPrimary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -59,10 +59,12 @@ struct ReplyText: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #endif
                 case .code(let code) where terminal:
-                    Text(code).font(terminalFont).lineSpacing(2)
+                    Text(code).font(terminalFont).lineSpacing(0)
                         .foregroundStyle(Theme.textPrimary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 8)
+                        .overlay(alignment: .leading) { Rectangle().fill(Theme.hairline).frame(width: 1) }
                 case .code(let code):
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(code)
@@ -136,8 +138,8 @@ struct ReplyText: View {
         return cache
     }()
 
-    private static func prepared(_ raw: String) -> Prepared {
-        let key = raw as NSString
+    private static func prepared(_ raw: String, terminal: Bool = false) -> Prepared {
+        let key = ((terminal ? "terminal:" : "chat:") + raw) as NSString
         if let cached = cache.object(forKey: key) { return cached }
         let parsed = ReplyMarkdown.blocks(raw)
         var lengths: [Int] = []
@@ -151,7 +153,7 @@ struct ReplyText: View {
                         case .prose(let p):
                             let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !trimmed.isEmpty else { continue }
-                            let formatted = inlineProse(trimmed)
+                            let formatted = inlineProse(terminal ? terminalProse(trimmed) : trimmed)
                             lengths.append(formatted.characters.count)
                             blocks.append(.text(formatted))
                         case .code(let c):
@@ -160,7 +162,7 @@ struct ReplyText: View {
                         }
                     }
                 } else {
-                    let formatted = inlineProse(text)
+                    let formatted = inlineProse(terminal ? terminalProse(text) : text)
                     lengths.append(formatted.characters.count)
                     blocks.append(.text(formatted))
                 }
@@ -209,6 +211,20 @@ struct ReplyText: View {
             }
         }
         return out
+    }
+
+    private static func terminalProse(_ text: String) -> String {
+        text.components(separatedBy: "\n").map { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let hashes = trimmed.prefix { $0 == "#" }
+            if (1...6).contains(hashes.count), trimmed.dropFirst(hashes.count).hasPrefix(" ") {
+                return "**" + trimmed.dropFirst(hashes.count + 1) + "**"
+            }
+            if trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
+                return String(line.prefix { $0.isWhitespace }) + "- " + trimmed.dropFirst(2)
+            }
+            return line
+        }.joined(separator: "\n")
     }
 
     private static func inlineProse(_ s: String) -> AttributedString {
@@ -316,6 +332,8 @@ enum FileMention {
 
 /// A Markdown table: header in bold, lines between rows, wide ones scroll sideways.
 struct TableBlock: View {
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
     let header: [AttributedString]
     let rows: [[AttributedString]]
     let widths: [Int]
@@ -326,8 +344,8 @@ struct TableBlock: View {
             grid
             ScrollView(.horizontal, showsIndicators: false) { grid }
         }
-        .font(.subheadline)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+        .font(terminal ? terminalFont : .subheadline)
+        .background(terminal ? AnyShapeStyle(Color.clear) : AnyShapeStyle(.quaternary.opacity(0.5)), in: RoundedRectangle(cornerRadius: terminal ? 0 : 10))
     }
 
     private var grid: some View {

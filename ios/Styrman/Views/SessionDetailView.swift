@@ -19,7 +19,10 @@ struct SessionDetailView: View {
     /// after it are read aloud automatically.
     @State private var baseline: String??
     @State private var showReadOnlyHelp = false
-    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
+    @AppStorage(ConversationStyle.workbenchKey) private var workbenchTerminalDefault = false
+    @Environment(\.inWorkbench) private var inWorkbench
+    private var terminalLook: Bool { conversationStyle == .terminal || (inWorkbench && workbenchTerminalDefault) }
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
     @State private var confirmEnd = false
@@ -225,6 +228,9 @@ struct SessionDetailView: View {
         }
         .safeAreaInset(edge: .bottom) {
             bottomBar(timeline, summary: summary, permission: permission)
+            .environment(\.terminalLook, terminalLook)
+            .environment(\.terminalFont, terminalSize.font)
+            .environment(\.terminalAccent, Theme.color(for: agent))
             .animation(.snappy, value: permission?.request)
         }
 
@@ -332,7 +338,7 @@ struct SessionDetailView: View {
                     messages(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId)
                         .padding(.horizontal, Theme.Spacing.lg)
                         .padding(.vertical, Theme.Spacing.md)
-                        .frame(maxWidth: Theme.readingWidth, alignment: .leading)
+                        .frame(maxWidth: terminalLook ? .infinity : Theme.readingWidth, alignment: .leading)
                         .frame(maxWidth: .infinity)
                         .transition(.opacity)
                 }
@@ -478,17 +484,15 @@ struct SessionDetailView: View {
     }
 
     private func messages(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind, latestReplyId: String?) -> some View {
-            // A plain (not lazy) stack: a lazy one anchored to the bottom sometimes
-            // left its scroll position past the content, a blank screen until you
-            // scrolled. Only the latest rows are drawn, so long sessions stay quick.
-            VStack(alignment: .leading, spacing: 12) {
+            // Keep history paginated and materialize only visible rows.
+            conversationStack {
                 // The actions under the latest reply wait until the turn is over: moving them
                 // from reply to reply while it works would shift everything each time.
                 let busy = summary?.status == .working || summary?.status == .needsApproval
                 let latest = busy ? nil : latestReplyId
                 let history = timeline.conversationHistory
                 // Text first: your message and the agent's answer, the work between them one line.
-                let textRows = textFirst ? TextRow.rows(history.items, working: busy) : nil
+                let textRows = textFirst && !terminalLook ? TextRow.rows(history.items, working: busy) : nil
                 let rows: [DisplayRow] = textRows == nil ? history.rows : []
                 let count = textRows?.count ?? rows.count
                 if count > shown {
@@ -523,7 +527,7 @@ struct SessionDetailView: View {
                                     latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
                     case .tools(let id, let tools) where terminalLook:
                         // A terminal shows every call, not a summary of the run.
-                        VStack(alignment: .leading, spacing: 8) {
+                        LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: summary?.cwd, agent: agent) }
                         }
                         .id(id)
@@ -538,8 +542,13 @@ struct SessionDetailView: View {
                     }
                 }
                 if summary?.status == .working {
-                    LiveConversationTail(timeline: timeline, agent: agent,
-                                         lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
+                    if terminalLook {
+                        if let preview = timeline.preview { ReplyText(raw: preview) }
+                        TerminalCursor(agent: agent)
+                    } else {
+                        LiveConversationTail(timeline: timeline, agent: agent,
+                                             lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
+                    }
                 }
                 if !timeline.runningTasks.isEmpty {
                     RunningTasksLink(timeline: timeline, cwd: summary?.cwd).id("tasks")
@@ -557,6 +566,16 @@ struct SessionDetailView: View {
             }
             .environment(\.terminalLook, terminalLook)
             .environment(\.terminalFont, terminalSize.font)
+    }
+
+    @ViewBuilder
+    private func conversationStack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if terminalLook {
+            LazyVStack(alignment: .leading, spacing: 5, content: content)
+        } else {
+            // The original chat stack avoids a bottom-anchor jump after expanding rows.
+            VStack(alignment: .leading, spacing: 12, content: content)
+        }
     }
 
     /// The session whose goal brief this one shares: its asker, if it's a helper.
@@ -1008,7 +1027,7 @@ struct SessionDetailView: View {
                         .macSheet(width: 500, height: 560)
                     }
                 }
-                if let p = permission {
+                if let p = permission, !terminalLook {
                     Group {
                         if p.isQuestion {
                             QuestionCard(item: p, sessionId: sessionId, pinned: true)
@@ -1020,7 +1039,7 @@ struct SessionDetailView: View {
                     }
                         // A new request is a new card: "sending" mustn't carry over.
                         .id(p.request)
-                        .frame(maxWidth: 560)
+                        .frame(maxWidth: terminalLook ? .infinity : 560)
                         .padding(.horizontal, Theme.Spacing.md).padding(.top, Theme.Spacing.sm).padding(.bottom, Theme.Spacing.xs)
                         .frame(maxWidth: .infinity)
                         .background(Theme.canvas)
@@ -1135,11 +1154,14 @@ struct TimelineRow: View {
                 line
             }
             .padding(.vertical, 2)
-        case .user(_, let text, _, _) where AgentMessage(text) != nil:
+        case .user(_, let text, _, _) where !terminal && AgentMessage(text) != nil:
             AgentMessageRow(message: AgentMessage(text)!)
-        case .user(_, let raw, let fromPhone, _) where terminal:
+        case .user(_, let raw, let fromPhone, let at) where terminal:
             let parts = AttachedFiles.split(raw)
-            TerminalUserRow(text: parts?.text ?? raw, files: parts?.files, fromPhone: fromPhone, agent: agent)
+            VStack(alignment: .leading, spacing: 3) {
+                TerminalTurn(at: at)
+                TerminalUserRow(text: parts?.text ?? raw, files: parts?.files, fromPhone: fromPhone, agent: agent)
+            }
         case .user(_, let raw, let fromPhone, _):
             let parts = AttachedFiles.split(raw)
             let text = parts?.text ?? raw
@@ -1175,10 +1197,13 @@ struct TimelineRow: View {
             // Runs of tool calls sit close together (the list's spacing is 12).
             ToolCallRow(item: tool, title: displayTitle(tool.tool, cwd: cwd))
                 .padding(.vertical, -4)
-        case .permission(_, let p) where p.isQuestion && !p.isOpen:
+        case .permission(_, let p) where p.isQuestion && (terminal || !p.isOpen):
             QuestionCard(item: p, sessionId: sessionId)
-        case .permission(_, let p) where p.isTerminalWait && !p.isOpen:
+        case .permission(_, let p) where p.isTerminalWait && (terminal || !p.isOpen):
             TerminalWaitingCard(item: p, sessionId: sessionId, agent: agent)
+        case .permission(_, let p) where terminal:
+            PermissionCard(item: p, title: displayTitle(p.tool, cwd: cwd), sessionId: sessionId, cwd: cwd)
+                .id(p.request)
         case .permission(_, let p) where p.isOpen:
             // The card itself is pinned above the message box.
             Label("Waiting for your answer below", systemImage: "hand.raised.fill")
@@ -1235,6 +1260,7 @@ struct ReplyView: View {
     @State private var speaker = Speaker.shared
     @State private var copied = false
     @State private var pickedFor: String? = nil
+    @Environment(\.terminalLook) private var terminal
 
     var body: some View {
         let playing = speaker.speakingId == id
@@ -1250,28 +1276,40 @@ struct ReplyView: View {
             && (summary?.acceptsPrompts ?? false)
 
         VStack(alignment: .leading, spacing: 6) {
-            ReplyText(raw: displayText, selectable: true)
-            // Under every reply, as in the Claude app (a long-press selects text).
-            HStack(spacing: 2) {
-                ActionIcon(
-                    symbol: copied ? "checkmark" : "doc.on.doc",
-                    label: copied ? "Copied" : "Copy",
-                    tint: copied ? tint : .secondary
-                ) {
-                    UIPasteboard.general.string = displayText
-                    copied = true
-                    Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
-                }
-                ActionIcon(
-                    symbol: playing ? "stop.fill" : "speaker.wave.2",
-                    label: playing ? "Stop reading" : "Read aloud",
-                    tint: playing ? tint : .secondary,
-                    animating: playing
-                ) {
-                    speaker.toggle(displayText, id: id, agent: agent)
-                }
+            if terminal {
+                ReplyText(raw: displayText, selectable: true)
+                    .contextMenu {
+                        Button("Copy") { UIPasteboard.general.string = displayText }
+                        Button(playing ? "Stop reading" : "Read aloud") {
+                            speaker.toggle(displayText, id: id, agent: agent)
+                        }
+                    }
+            } else {
+                ReplyText(raw: displayText, selectable: true)
             }
-            .padding(.leading, -8)
+            // Under every reply, as in the Claude app (a long-press selects text).
+            if !terminal {
+                HStack(spacing: 2) {
+                    ActionIcon(
+                        symbol: copied ? "checkmark" : "doc.on.doc",
+                        label: copied ? "Copied" : "Copy",
+                        tint: copied ? tint : .secondary
+                    ) {
+                        UIPasteboard.general.string = displayText
+                        copied = true
+                        Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+                    }
+                    ActionIcon(
+                        symbol: playing ? "stop.fill" : "speaker.wave.2",
+                        label: playing ? "Stop reading" : "Read aloud",
+                        tint: playing ? tint : .secondary,
+                        animating: playing
+                    ) {
+                        speaker.toggle(displayText, id: id, agent: agent)
+                    }
+                }
+                .padding(.leading, -8)
+            }
 
             if showSteps {
                 NextStepsBar(steps: parsed.steps, agent: agent) { step in
@@ -1422,6 +1460,10 @@ struct ToolCallRow: View {
 }
 
 struct PermissionCard: View {
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
+    @State private var showTerminalDetails = false
+    @FocusState private var terminalPromptFocused: Bool
     @Environment(DaemonConnection.self) private var connection
     let item: PermissionItem
     let title: String
@@ -1455,6 +1497,66 @@ struct PermissionCard: View {
     }
 
     var body: some View {
+        if terminal {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("? Allow: " + title).foregroundStyle(Theme.attention).textSelection(.enabled)
+                if let reason { Text(reason).foregroundStyle(Theme.textSecondary) }
+                if !item.isOpen {
+                    Text(item.resolutionText ?? "").foregroundStyle(Theme.textSecondary)
+                } else if connection.isApproverOnlyForCurrentUser(tool: item.tool, cwd: cwd) {
+                    Text("Waiting for an approver").foregroundStyle(Theme.textSecondary)
+                } else {
+                    let approve = item.options.first { $0.kind == .allowOnce }
+                    let deny = item.options.first { $0.kind == .rejectOnce }
+                    HStack(spacing: 12) {
+                        if let approve {
+                            Button("[y] approve") { sendOption(approve) }
+                                .disabled(!canAnswer || sent != nil)
+                        }
+                        if let deny {
+                            Button("[n] deny") { sendOption(deny) }
+                                .disabled(!canAnswer || sent != nil)
+                        }
+                        Button("[o] open") { showTerminalDetails = true }
+                        if sent != nil { Text("Sending…").foregroundStyle(Theme.textSecondary) }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.textPrimary)
+                    .focusable()
+                    .focused($terminalPromptFocused)
+                    .onKeyPress("y") {
+                        guard canAnswer, sent == nil, let approve else { return .ignored }
+                        sendOption(approve)
+                        return .handled
+                    }
+                    .onKeyPress("n") {
+                        guard canAnswer, sent == nil, let deny else { return .ignored }
+                        sendOption(deny)
+                        return .handled
+                    }
+                    .onKeyPress("o") {
+                        showTerminalDetails = true
+                        return .handled
+                    }
+                    .accessibilityHint("Focus this prompt to use y, n or o on a keyboard")
+                    if !canAnswer { Text("Waiting for connection…").foregroundStyle(Theme.textSecondary) }
+                }
+            }
+            .font(terminalFont)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 5)
+            .conversationSheet(isPresented: $showTerminalDetails) {
+                ScrollView {
+                    PermissionCard(item: item, title: title, sessionId: sessionId, cwd: cwd)
+                        .environment(\.terminalLook, false)
+                        .padding()
+                }
+                .presentationDetents([.medium, .large])
+            }
+        } else { chatCard }
+    }
+
+    private var chatCard: some View {
         VStack(alignment: .leading, spacing: pinned ? Theme.Spacing.sm : Theme.Spacing.md) {
             HStack {
                 HStack(spacing: 6) {
@@ -1988,6 +2090,9 @@ enum ComposerStop {
 
 /// Message box at the bottom of a session.
 struct Composer: View {
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalFont) private var terminalFont
+    @Environment(\.terminalAccent) private var terminalAccent
     @Environment(DaemonConnection.self) private var connection
     let sessionId: String
     let status: SessionStatus
@@ -2299,6 +2404,10 @@ struct Composer: View {
                 // (and side by side the buttons squeezed the text into a column).
                 HStack(alignment: .bottom, spacing: 4) {
                     // The Mac: Return sends; Shift-Return (or Option-Return) starts a new line.
+                    if terminal {
+                        Text("❯").font(terminalFont).foregroundStyle(terminalAccent)
+                            .padding(.vertical, 7)
+                    }
                     MessageField(placeholder: "Reply to \(agent)…", text: $text, lines: 1...8,
                                  focus: $focused, onReturn: { if canSend { send() } },
                                  autoFocusRequest: focusRequest, isComposer: true, inputFocused: $inputFocused,
@@ -2370,9 +2479,9 @@ struct Composer: View {
             // A tap anywhere in the box that isn't a control goes to the text field.
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
             .onTapGesture { if status != .done { focused = true } }
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 1))
-            .frame(maxWidth: Theme.readingWidth)
+            .background(terminal ? Theme.canvas : Theme.surface, in: RoundedRectangle(cornerRadius: terminal ? 0 : Theme.Radius.composer, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: terminal ? 0 : Theme.Radius.composer, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 1))
+            .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, Theme.Spacing.md).padding(.top, 4).padding(.bottom, 8)
@@ -2986,9 +3095,7 @@ struct LivePreviewRow: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             // Drawn as the reply will be once it's done, so it doesn't change look.
-            if terminal, chunk != nil {
-                Text(TerminalLook.reply(agent)).font(terminalFont)
-            }
+
             VStack(alignment: .leading, spacing: 0) {
                 if let chunk {
                     if let table = chunk.table {

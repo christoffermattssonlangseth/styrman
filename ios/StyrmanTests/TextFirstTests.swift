@@ -279,3 +279,25 @@ final class TextFirstTests: XCTestCase {
         XCTAssertNil(TextRow.lastRemark([user("u1"), assistant("a1", "Old answer"), user("u2"), tool("t1")]))
     }
 }
+
+final class TerminalConversationTests: XCTestCase {
+    private func tool(_ kind: ToolKind, title: String) -> ToolInfo {
+        ToolInfo(name: kind.rawValue, kind: kind, title: title, input: .object([:]), locations: nil)
+    }
+
+    func testShellStyleToolLines() {
+        XCTAssertEqual(TerminalLook.toolLine(tool(.execute, title: "cargo test -p styrd"), title: "cargo test -p styrd"), "$ cargo test -p styrd")
+        XCTAssertEqual(TerminalLook.toolLine(tool(.edit, title: "Edit src/x.rs"), title: "Edit src/x.rs", counts: (12, 3)), "✎ edit src/x.rs (+12 −3)")
+        XCTAssertEqual(TerminalLook.toolLine(tool(.read, title: "Read src/y.rs"), title: "Read src/y.rs"), "↳ read src/y.rs")
+    }
+
+    func testOutputFoldsEdgesAndPreservesBlankLines() {
+        let fold = TerminalLook.Fold("one\n\nthree\nfour\nfive\nsix\nseven\neight\n")
+        XCTAssertEqual(fold.head, "one\n\nthree")
+        XCTAssertEqual(fold.tail, "six\nseven\neight")
+        XCTAssertEqual(fold.hidden, 2)
+        XCTAssertEqual(TerminalLook.Fold("one\r\ntwo\r\n").head, "one\ntwo")
+        XCTAssertEqual(TerminalLook.Fold("one\ntwo").hidden, 0)
+        XCTAssertEqual(TerminalLook.Fold("").head, "")
+    }
+}

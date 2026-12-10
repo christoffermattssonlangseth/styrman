@@ -6,7 +6,7 @@ struct MacSettingsView: View {
     @AppStorage("approvalReminderMinutes") private var reminderMinutes = 3
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
-    @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
+    @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
     @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
 
     var body: some View {
@@ -34,8 +34,10 @@ struct MacSettingsView: View {
                 Picker("Reply font", selection: $replyFont) {
                     ForEach(ReplyFont.allCases) { Text($0.label).tag($0) }
                 }
-                Toggle("Terminal look", isOn: $terminalLook)
-                if terminalLook {
+                Picker("Conversation style", selection: $conversationStyle) {
+                    ForEach(ConversationStyle.allCases) { Text($0.rawValue).tag($0) }
+                }
+                if conversationStyle == .terminal {
                     Picker("Terminal text size", selection: $terminalSize) {
                         ForEach(TerminalLook.Size.allCases) { Text($0.label).tag($0) }
                     }

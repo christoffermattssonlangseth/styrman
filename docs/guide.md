@@ -293,6 +293,7 @@ On the phone:
 
 - **Sessions** are listed with the one that last answered or asked you something on top (a session with its helpers, as one card), finished ones under *Done*. Each row shows the repo and your first prompt. Swipe left to stop sharing a session or remove a finished one.
 - **The timeline** shows your prompts, Claude's replies, the plan, and every tool call. Tap a tool call to see its full output.
+- **Conversation style:** choose *Chat* (the default) or *Terminal* in Settings. Terminal displays monospace prompts, Markdown replies, individual tool calls with expandable output, and inline approvals; focus an approval prompt to answer with **y** or **n** on a hardware keyboard. On iPad and Mac Catalyst there is also a Workbench-only Terminal default.
 - **Permission cards** offer *Allow once*, *Always allow* (Claude's own "don't ask again" rule) and *Deny*. Claude shows its own prompt in the terminal at the same time, and the first answer wins. Nothing is approved automatically unless you made a rule for it (see [Approvals that learn](#approvals-that-learn)). The phone can answer for 9 minutes (`STYR_PERMISSION_TIMEOUT` on `styrd`).
 - **The message box:** with the alias, your message is typed into the terminal and shows there as a normal prompt; Claude queues it if it's busy.
   - It's never typed while a permission prompt is open, or while you're halfway through a line in the terminal.

@@ -240,6 +240,7 @@ targets:
       - path: Styrman/Views/DiffView.swift
       - path: Styrman/Views/NextSteps.swift
       - path: Styrman/Views/TerminalLook.swift
+      - path: Styrman/Views/QuestionCard.swift
       - path: Styrman/Views/Ideas.swift
       - path: Styrman/Views/RevertSheet.swift
       - path: Styrman/Views/MorningBriefView.swift
