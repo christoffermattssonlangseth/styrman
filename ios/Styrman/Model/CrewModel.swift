@@ -47,23 +47,32 @@ struct CrewGraph: Equatable {
     let helpers: [CrewMember]
     let askedBy: CrewMember?
 
-    /// The most helpers the strip draws; the rest are a "+N" at the end, so a big
-    /// crew never makes the strip wider than a phone.
-    static let maxShownHelpers = 12
+    /// The collapsed web never draws finished helpers. They remain available
+    /// in the expanded web and in the original conversation-switching order.
+    static let maxShownHelpers = 8
+    static let maxCompactHelpers = 5
 
-    /// The helpers the strip draws, in their usual order: anyone waiting for you
-    /// first, then those working, then the rest; finished ones are left out first.
+    var currentMember: CrewMember { members.first(where: \.isCurrent) ?? lead }
+    var workingHelperCount: Int { helpers.filter(\.isWorking).count }
+    var waitingHelperCount: Int { helpers.filter(\.isWaitingForUser).count }
+    var doneHelperCount: Int { helpers.filter(\.isDone).count }
+
     var shownHelpers: [CrewMember] {
-        let limit = Self.maxShownHelpers
-        guard helpers.count > limit else { return helpers }
-        let rank: (CrewMember) -> Int = { $0.isCurrent ? -1 : $0.isWaitingForUser ? 0 : $0.isWorking ? 1 : $0.isDone ? 3 : 2 }
-        let keep = Set(
-            helpers.enumerated()
-                .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
-                .prefix(limit)
-                .map(\.offset)
-        )
-        return helpers.enumerated().filter { keep.contains($0.offset) }.map(\.element)
+        let active = helpers.filter { !$0.isDone }
+        let rank: (CrewMember) -> Int = { $0.isCurrent ? -1 : $0.isWaitingForUser ? 0 : $0.isWorking ? 1 : 2 }
+        let keep = Set(active.enumerated()
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+            .prefix(Self.maxShownHelpers).map(\.offset))
+        return active.enumerated().filter { keep.contains($0.offset) }.map(\.element)
+    }
+
+    /// The current agent has its own avatar; use the remaining slots for
+    /// actionable helpers, in priority order without changing navigation order.
+    var compactHelpers: [CrewMember] {
+        let others = helpers.filter { !$0.isCurrent && !$0.isDone }
+        return Array((others.filter(\.isWaitingForUser) + others.filter(\.isWorking)
+                      + others.filter { !$0.isWaitingForUser && !$0.isWorking })
+            .prefix(Self.maxCompactHelpers))
     }
 
     /// Helpers not drawn in the strip.
