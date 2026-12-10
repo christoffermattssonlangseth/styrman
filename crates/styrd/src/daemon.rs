@@ -3216,7 +3216,7 @@ impl Daemon {
                         effort,
                     },
                 )
-                .map(|session| Response::SessionStarting { session }),
+                .map(|session| self.session_start_response(session)),
             Request::StartSession {
                 agent,
                 cwd,
@@ -3240,7 +3240,7 @@ impl Daemon {
                         effort,
                     },
                 )
-                .map(|session| Response::SessionStarting { session }),
+                .map(|session| self.session_start_response(session)),
             Request::ShareLaunch {
                 launch_id,
                 shared,
@@ -3575,6 +3575,11 @@ impl Daemon {
             Request::PickAgent => self
                 .pick_agent(None)
                 .map(|(agent, why)| Response::Picked { agent, why }),
+            Request::UsageConfig { set } => set
+                .map_or(Ok(()), |(key, value)| self.set_usage_setting(&key, value))
+                .map(|()| Response::UsageConfig {
+                    settings: self.usage_settings(),
+                }),
             Request::Budget => Ok(Response::Budget {
                 budget: self.budget(),
             }),
@@ -3604,9 +3609,7 @@ impl Daemon {
                     table: self.size_table(),
                 })
             })(),
-            Request::SizeStats => self
-                .size_stats()
-                .map(|stats| Response::SizeStats { stats }),
+            Request::SizeStats => self.size_stats().map(|stats| Response::SizeStats { stats }),
             Request::BriefTime { time } => time
                 .map_or(Ok(()), |t| self.set_brief_time(&t))
                 .and_then(|()| self.brief_time())

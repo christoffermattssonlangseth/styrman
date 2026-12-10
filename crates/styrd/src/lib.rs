@@ -30,6 +30,7 @@ pub mod store;
 pub mod terminals;
 pub mod uploads;
 mod usage;
+mod usage_probe;
 
 use anyhow::{Context, Result, bail};
 use std::fs::File;

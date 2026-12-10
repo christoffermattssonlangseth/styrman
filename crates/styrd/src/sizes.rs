@@ -22,7 +22,7 @@ const STATS_DAYS: i64 = 90;
 const STATS_MAX: usize = 500;
 
 /// What a start asked for: a size and/or a model and effort by name.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SizeRequest {
     pub size: Option<SizeAsk>,
     pub model: Option<String>,
@@ -57,7 +57,7 @@ pub(crate) fn choose(
         safe(&req.model) && safe(&req.effort),
         "that isn't a model or effort name"
     );
-    let Some(ask) = req.size else {
+    let Some((size, guessed)) = task_size(req, prompt) else {
         if req.model.is_none() && req.effort.is_none() {
             return Ok((agent, None));
         }
@@ -70,7 +70,39 @@ pub(crate) fn choose(
             )),
         ));
     };
-    let (size, guessed) = match ask.size() {
+    // Budget routing still applies: an agent near its limit hands the work to
+    // the one with most room, and the size maps through that agent's table. A
+    // model asked for by name belongs to the agent asked for: no switch then.
+    let route = if req.model.is_none() {
+        near(agent).and_then(|why| other(agent).map(|to| (to, why)))
+    } else {
+        None
+    };
+    let actual = route.as_ref().map_or(agent, |(to, _)| *to);
+    let routed = route
+        .as_ref()
+        .map(|(to, why)| format!("{why}, so {}", styr_core::size::short_agent(*to)));
+    let mut choice = resolve(
+        table,
+        actual,
+        size,
+        guessed.as_deref(),
+        req.model.as_deref(),
+        req.effort.as_deref(),
+        routed.as_deref(),
+    );
+    if let Some((_, why)) = route {
+        choice.record_substitution(agent, actual, &why);
+    }
+    Ok((actual, Some(choice)))
+}
+
+pub(crate) fn task_size(
+    req: &SizeRequest,
+    prompt: Option<&str>,
+) -> Option<(TaskSize, Option<String>)> {
+    let ask = req.size?;
+    Some(match ask.size() {
         Some(s) => (s, None),
         None => match prompt.map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) => {
@@ -79,31 +111,7 @@ pub(crate) fn choose(
             }
             None => (TaskSize::Medium, Some("no prompt to judge".to_owned())),
         },
-    };
-    // Budget routing still applies: an agent near its limit hands the work to
-    // the one with most room, and the size maps through that agent's table. A
-    // model asked for by name belongs to the agent asked for: no switch then.
-    let mut agent = agent;
-    let mut routed = None;
-    if req.model.is_none()
-        && let Some(why) = near(agent)
-        && let Some(to) = other(agent)
-    {
-        routed = Some(format!("{why}, so {}", styr_core::size::short_agent(to)));
-        agent = to;
-    }
-    Ok((
-        agent,
-        Some(resolve(
-            table,
-            agent,
-            size,
-            guessed.as_deref(),
-            req.model.as_deref(),
-            req.effort.as_deref(),
-            routed.as_deref(),
-        )),
-    ))
+    })
 }
 
 /// `~/work/app` for a path in the home directory.
@@ -213,6 +221,35 @@ pub(crate) fn outcome(kinds: &[EventKind], checks: Option<ChecksState>) -> Outco
 }
 
 impl Daemon {
+    pub fn usage_settings(&self) -> styr_core::budget::UsageSettings {
+        self.lock()
+            .store
+            .meta("usage_settings")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_usage_setting(&self, key: &str, value: u32) -> anyhow::Result<()> {
+        let mut g = self.lock();
+        let mut settings: styr_core::budget::UsageSettings = g
+            .store
+            .meta("usage_settings")?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        match key {
+            "reserve" if value <= 100 => settings.reserve_percent = value as u8,
+            "wait-minutes" if value <= 7 * 24 * 60 => settings.wait_minutes = value,
+            "timeout-minutes" if (1..=1440).contains(&value) => settings.timeout_minutes = value,
+            _ => anyhow::bail!(
+                "usage settings: reserve 0–100, wait-minutes 0–10080, timeout-minutes 1–1440"
+            ),
+        }
+        g.store
+            .set_meta("usage_settings", &serde_json::to_string(&settings)?)
+    }
+
     pub fn size_table(&self) -> SizeTable {
         let json = self.lock().store.meta(TABLE_KEY).ok().flatten();
         SizeTable::from_stored(json.as_deref())
@@ -255,21 +292,83 @@ impl Daemon {
         req: &SizeRequest,
         prompt: Option<&str>,
     ) -> Result<(AgentKind, Option<SizeChoice>)> {
-        if req.is_empty() {
+        self.choose_size_for(agent, req, prompt, false)
+    }
+
+    pub(crate) fn choose_size_for(
+        &self,
+        agent: AgentKind,
+        req: &SizeRequest,
+        prompt: Option<&str>,
+        helper: bool,
+    ) -> Result<(AgentKind, Option<SizeChoice>)> {
+        if req.is_empty() && !helper {
             return Ok((agent, None));
         }
-        choose(
-            &self.size_table(),
-            agent,
-            req,
-            prompt,
-            |a| self.agent_near_limit(a),
-            |a| {
-                self.pick_agent(Some(crate::budget::agent_name(a)))
-                    .ok()
-                    .map(|(to, _)| to)
-            },
-        )
+        let probe = task_size(req, prompt).is_some_and(|(s, _)| s >= TaskSize::Medium);
+        let budget = self.budget_for_start(agent, probe);
+        let near = |a| {
+            let reserve = helper.then(|| self.reserve_reason(a, &budget)).flatten();
+            reserve.or_else(|| {
+                budget
+                    .agents
+                    .iter()
+                    .find(|r| r.agent == crate::budget::agent_name(a))
+                    .and_then(|r| super::jobs::near_limit_at(r, budget.at_ms, 0.90))
+            })
+        };
+        let other = |a| self.pick_for_start(a, helper, probe, &budget);
+        let (actual, choice) = choose(&self.size_table(), agent, req, prompt, near, other)?;
+        if helper && let Some(reason) = self.reserve_reason(actual, &budget) {
+            anyhow::bail!("Cannot start a helper. {reason}.");
+        }
+        Ok((actual, choice))
+    }
+
+    pub(crate) fn pick_for_start(
+        &self,
+        requested: AgentKind,
+        unattended: bool,
+        probe: bool,
+        budget: &styr_core::budget::Budget,
+    ) -> Option<AgentKind> {
+        let launchable = crate::launcher::launchable_agents();
+        let mut budget = budget.clone();
+        let candidates: Vec<_> = launchable
+            .iter()
+            .copied()
+            .filter(|a| {
+                *a != requested && (!unattended || self.reserve_reason(*a, &budget).is_none())
+            })
+            .map(crate::budget::agent_name)
+            .collect();
+        if probe {
+            let mut changed = false;
+            for reading in budget
+                .agents
+                .iter()
+                .filter(|r| candidates.contains(&r.agent.as_str()))
+            {
+                changed |= self.probe_if_unsure(reading, budget.at_ms);
+            }
+            if changed {
+                budget = self.budget();
+            }
+        }
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|name| {
+                budget.agents.iter().any(|r| {
+                    r.agent == *name
+                        && r.verified
+                        && (!unattended || self.usage_settings().reserve_reason(r).is_none())
+                })
+            })
+            .collect();
+        styr_core::budget::pick(&budget, &candidates, budget.at_ms)?
+            .0
+            .parse()
+            .ok()
     }
 
     /// Keep what `session` was started with. A bigger size from the same asker in
@@ -398,6 +497,12 @@ mod tests {
             "{}",
             c.why
         );
+        assert_eq!(
+            c.substitution.as_deref(),
+            Some(
+                "Requested claude. Started codex (default model) because claude near its limit (5h 95%)."
+            )
+        );
         // …unless a model was named (it belongs to the agent asked for).
         let (a, _) = choose(&t, AgentKind::Claude, &r, None, near, codex).unwrap();
         assert_eq!(a, AgentKind::Claude);
@@ -434,6 +539,45 @@ mod tests {
             ..Default::default()
         };
         assert!(choose(&t, AgentKind::Claude, &bad, None, fine, none).is_err());
+    }
+
+    #[test]
+    fn reserve_blocks_claude_helpers_but_allows_user_sessions() {
+        use styr_core::budget::{AgentBudget, Budget, BudgetWindow};
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let mut claude = AgentBudget::new("claude");
+        let now = now_ms();
+        claude.add(BudgetWindow {
+            kind: "weekly".into(),
+            used_fraction: 0.71,
+            resets_at_ms: None,
+            source: "karv".into(),
+            observed_at_ms: now,
+            confidence: Default::default(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![claude],
+        });
+        let model = SizeRequest {
+            model: Some("sonnet".into()),
+            ..SizeRequest::default()
+        };
+        assert!(
+            d.choose_size_for(AgentKind::Claude, &model, None, true)
+                .is_err()
+        );
+        assert_eq!(
+            d.choose_size_for(AgentKind::Claude, &model, None, false)
+                .unwrap()
+                .0,
+            AgentKind::Claude
+        );
+        d.set_usage_setting("reserve", 75).unwrap();
+        assert!(
+            d.choose_size_for(AgentKind::Claude, &model, None, true)
+                .is_ok()
+        );
     }
 
     #[test]

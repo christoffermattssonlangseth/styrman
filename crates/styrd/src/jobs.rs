@@ -368,6 +368,7 @@ pub(crate) fn prompt(
 }
 
 /// Why `agent` shouldn't start now: a window over 90% used, or it said it's out.
+#[cfg(test)]
 fn near_limit(b: &styr_core::budget::AgentBudget, now: i64) -> Option<String> {
     near_limit_at(b, now, NEAR_LIMIT)
 }
@@ -386,7 +387,14 @@ pub(crate) fn near_limit_at(
         .iter()
         .filter(|w| w.kind == "5h" || w.kind == "weekly")
         .filter(|w| w.resets_at_ms.is_none_or(|r| r > now))
-        .find(|w| w.used_fraction > share)
+        .find(|w| {
+            w.used_fraction > share
+                && !b.probe_ok_ms.is_some_and(|at| {
+                    at >= w.observed_at_ms
+                        && now - at < crate::usage_probe::INTERVAL_MS
+                        && w.uncertain(now)
+                })
+        })
         .map(|w| {
             format!(
                 "{} near its limit ({} {:.0}%)",
@@ -973,23 +981,25 @@ impl Daemon {
                     .into(),
             ));
         }
-        if check_usage && let Some(why) = self.agent_near_limit(def.agent) {
+        if check_usage && let Some(why) = self.job_usage_block(def.agent) {
             return Ok(Some(why));
         }
         Ok(None)
     }
 
     /// Why `agent` shouldn't take new work now (near or out of its limit), if so.
-    pub(crate) fn agent_near_limit(&self, agent: AgentKind) -> Option<String> {
+    fn job_usage_block(&self, agent: AgentKind) -> Option<String> {
         match self.jobs.near_limit.get() {
             Some(f) => f(agent),
             None => {
                 let name = crate::budget::agent_name(agent);
-                self.budget()
-                    .agents
-                    .iter()
-                    .find(|a| a.agent == name)
-                    .and_then(|a| near_limit(a, now_ms()))
+                let b = self.budget_for_start(agent, self.jobs.launcher.get().is_none());
+                self.reserve_reason(agent, &b).or_else(|| {
+                    b.agents
+                        .iter()
+                        .find(|a| a.agent == name)
+                        .and_then(|a| near_limit_at(a, b.at_ms, NEAR_LIMIT))
+                })
             }
         }
     }
@@ -1023,6 +1033,12 @@ impl Daemon {
         actor: Option<&str>,
     ) -> Result<RunRow> {
         let key = repo.to_string_lossy().into_owned();
+        if self.jobs.launcher.get().is_none() {
+            let b = self.budget_for_start(def.agent, true);
+            if let Some(why) = self.reserve_reason(def.agent, &b) {
+                bail!("{} can't run now: {why}", def.name);
+            }
+        }
         let mut row = {
             // Checked and recorded under one lock: no second run slips in between.
             let _one = locked(&self.jobs.starting);
@@ -1574,7 +1590,8 @@ impl Daemon {
         self.end_job_session(&row);
         self.remove_worktree(&row);
         row.worktree = None;
-        let (review, message) = fast_forward(&repo, &base, &branch, &tip, row.run.commits, false, &[])?;
+        let (review, message) =
+            fast_forward(&repo, &base, &branch, &tip, row.run.commits, false, &[])?;
         if review == JobReview::Merged {
             let _ = delete_branch(&repo, &branch);
             // What the run changed: once merged, not new files for a watch job.

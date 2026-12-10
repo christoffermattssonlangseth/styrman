@@ -360,6 +360,13 @@ struct SessionDetailView: View {
             .animation(.easeOut(duration: 0.2), value: timeline.loaded)
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
+                if let substitution = summary?.size?.substitution {
+                    Label(substitution, systemImage: "arrow.triangle.swap")
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        .background(.regularMaterial)
+                }
                 if let summary, let out = summary.outOfBudget {
                     OutOfBudgetBanner(summary: summary, out: out)
                 }

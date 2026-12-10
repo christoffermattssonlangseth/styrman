@@ -208,6 +208,9 @@ pub enum Request {
     Agents,
     /// Each agent's budget: usage windows and limit messages (`styr usage`).
     Budget,
+    UsageConfig {
+        set: Option<(String, u32)>,
+    },
     /// Continue a session's work with another agent in its folder (`styr handoff`);
     /// `to: None` picks the agent with the most room.
     Handoff {
@@ -530,7 +533,9 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
-    Branch { review: crate::branches::BranchResult },
+    Branch {
+        review: crate::branches::BranchResult,
+    },
     Checks {
         report: crate::checks::ChecksReport,
     },
@@ -641,6 +646,9 @@ pub enum Response {
     Budget {
         budget: crate::budget::Budget,
     },
+    UsageConfig {
+        settings: crate::budget::UsageSettings,
+    },
     HandedOff {
         session: SessionId,
         agent: AgentKind,
@@ -717,6 +725,8 @@ pub enum Response {
     Ok,
     SessionStarting {
         session: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        substitution: Option<String>,
     },
     Peers {
         /// The asking terminal's own session, if any.

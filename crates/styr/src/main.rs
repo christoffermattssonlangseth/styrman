@@ -1464,13 +1464,15 @@ fn main() -> Result<()> {
                     }
                 })?;
             match started {
-                Response::SessionStarting { session } if here => {
-                    println!(
-                        "started {session} in a new tab in this cmux workspace (shared with your phone)"
-                    )
-                }
-                Response::SessionStarting { session } => {
-                    println!("started {session} in a new cmux tab (shared with your phone)")
+                Response::SessionStarting { session, substitution } => {
+                    if let Some(message) = substitution {
+                        println!("{message}");
+                    }
+                    if here {
+                        println!("started {session} in a new tab in this cmux workspace (shared with your phone)");
+                    } else {
+                        println!("started {session} in a new cmux tab (shared with your phone)");
+                    }
                 }
                 other => bail!("unexpected response: {other:?}"),
             }
@@ -1854,7 +1856,7 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
             cwd
         );
         if let Some(c) = &s.size {
-            println!("{:<10} ({})", "", c.why);
+            println!("{:<10} {}", "", c.substitution.as_deref().unwrap_or(&c.why));
         }
     }
 }
@@ -2470,6 +2472,19 @@ fn ago_at(at_ms: i64) -> String {
 /// `styr config <key> [value]`.
 fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Result<()> {
     match key {
+        "usage" => {
+            let set = match (value, rest) {
+                (None, []) => None,
+                (Some(name), [value]) => Some((name.to_owned(), value.parse()?)),
+                _ => bail!("expected `styr config usage [reserve|wait-minutes|timeout-minutes VALUE]`"),
+            };
+            let Response::UsageConfig { settings } = call(Request::UsageConfig { set })? else {
+                bail!("unexpected response");
+            };
+            println!("Claude weekly reserve threshold {}%\nWait limit {} min\nDecision timeout {} min",
+                settings.reserve_percent, settings.wait_minutes, settings.timeout_minutes);
+        }
+
         "sizes" => {
             if stats {
                 let Response::SizeStats { stats } = call(Request::SizeStats)? else {

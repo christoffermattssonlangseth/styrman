@@ -2288,16 +2288,23 @@ impl Daemon {
         }
     }
 
-    fn agent_near(&self, agent: AgentKind, share: f64) -> Option<String> {
+    fn agent_near(&self, agent: AgentKind, share: f64, starting: bool) -> Option<String> {
         if let Some(f) = self.explore.near_limit.get() {
             return f(agent);
         }
         let name = crate::budget::agent_name(agent);
-        self.budget()
-            .agents
-            .iter()
-            .find(|a| a.agent == name)
-            .and_then(|a| super::super::jobs::near_limit_at(a, now_ms(), share))
+        let budget =
+            self.budget_for_start(agent, starting && self.explore.launcher.get().is_none());
+        starting
+            .then(|| self.reserve_reason(agent, &budget))
+            .flatten()
+            .or_else(|| {
+                budget
+                    .agents
+                    .iter()
+                    .find(|a| a.agent == name)
+                    .and_then(|a| super::super::jobs::near_limit_at(a, budget.at_ms, share))
+            })
     }
 
     fn register(&self, n: &NightRow, plan: &Plan, a: &AttemptRecord) {
@@ -2887,7 +2894,7 @@ impl Daemon {
                         } else if out_of_total {
                             Some("the night's total budget was used up".to_owned())
                         } else {
-                            self.agent_near(a.a.agent, share)
+                            self.agent_near(a.a.agent, share, true)
                                 .map(|w| format!("skipped: {w}"))
                         };
                         if let Some(why) = skip {
@@ -2976,7 +2983,7 @@ impl Daemon {
                         }
                         if end.is_none()
                             && check_usage
-                            && let Some(w) = self.agent_near(a.a.agent, share)
+                            && let Some(w) = self.agent_near(a.a.agent, share, false)
                         {
                             end = Some(End::Budget);
                             note = Some(format!("stopped: {w}"));

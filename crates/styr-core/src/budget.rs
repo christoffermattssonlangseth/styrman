@@ -8,6 +8,40 @@ use serde::{Deserialize, Serialize};
 /// The agents budgets are kept for, as `styr` names them.
 pub const AGENTS: [&str; 3] = ["claude", "codex", "agy"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageSettings {
+    pub reserve_percent: u8,
+    pub wait_minutes: u32,
+    pub timeout_minutes: u32,
+}
+
+impl Default for UsageSettings {
+    fn default() -> Self {
+        Self {
+            reserve_percent: 70,
+            wait_minutes: 180,
+            timeout_minutes: 10,
+        }
+    }
+}
+
+impl UsageSettings {
+    pub fn reserve_reason(&self, budget: &AgentBudget) -> Option<String> {
+        if budget.agent != "claude" {
+            return None;
+        }
+        let weekly = budget.windows.iter().find(|w| w.kind == "weekly")?;
+        let used = weekly.used_fraction * 100.0;
+        (used > f64::from(self.reserve_percent)).then(|| {
+            format!(
+                "Claude weekly usage is {used:.0}% (reserve threshold {}%)",
+                self.reserve_percent
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Budget {
     pub at_ms: i64,

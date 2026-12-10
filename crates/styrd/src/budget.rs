@@ -28,6 +28,8 @@ pub struct Seen {
     succeeded: BTreeMap<String, i64>,
     #[serde(default)]
     probe_ok: BTreeMap<String, i64>,
+    #[serde(default)]
+    probes: BTreeMap<String, i64>,
 }
 
 impl Seen {
@@ -396,6 +398,10 @@ pub fn read(seen: &Seen, now: i64) -> Budget {
 pub struct BudgetMem {
     seen: Option<Seen>,
     unpushed: std::collections::HashSet<styr_core::ids::SessionId>,
+    #[cfg(test)]
+    probe: Option<std::sync::Arc<crate::usage_probe::Probe>>,
+    #[cfg(test)]
+    pub(crate) fixture: Option<Budget>,
 }
 
 /// "15:00" today, else "Sat 09:00" (local time).
@@ -565,8 +571,109 @@ impl crate::daemon::Daemon {
             .collect()
     }
 
+    pub(crate) fn reserve_reason(
+        &self,
+        agent: styr_core::ids::AgentKind,
+        b: &Budget,
+    ) -> Option<String> {
+        if agent != styr_core::ids::AgentKind::Claude {
+            return None;
+        }
+        self.usage_settings()
+            .reserve_reason(b.agents.iter().find(|a| a.agent == "claude")?)
+    }
+
+    pub(crate) fn probe_if_unsure(&self, reading: &AgentBudget, now: i64) -> bool {
+        if reading.out.is_some() || !reading.verified {
+            return false;
+        }
+        if !reading.windows.is_empty() && !reading.windows.iter().any(|w| w.uncertain(now)) {
+            return false;
+        }
+        let Ok(agent) = reading.agent.parse() else {
+            return false;
+        };
+        #[cfg(not(test))]
+        let probe: &crate::usage_probe::Probe = &crate::usage_probe::run;
+        #[cfg(test)]
+        let Some(fake) = self.budget_mem().probe.clone() else {
+            return false;
+        };
+        #[cfg(test)]
+        let probe: &crate::usage_probe::Probe = fake.as_ref();
+        self.check_usage(agent, now, probe)
+    }
+
+    fn check_usage(
+        &self,
+        agent: styr_core::ids::AgentKind,
+        now: i64,
+        probe: &crate::usage_probe::Probe,
+    ) -> bool {
+        let name = agent_name(agent);
+        {
+            let mut g = self.budget_mem();
+            let seen = g.seen.as_mut().expect("loaded");
+            if seen
+                .probes
+                .get(name)
+                .is_some_and(|at| now.saturating_sub(*at) < crate::usage_probe::INTERVAL_MS)
+            {
+                return false;
+            }
+            seen.probes.insert(name.into(), now);
+            self.save_budget_seen(seen);
+        }
+        let result = probe(agent, now);
+        let mut g = self.budget_mem();
+        let seen = g.seen.as_mut().expect("loaded");
+        match result {
+            crate::usage_probe::Result::Available => {
+                seen.probe_ok.insert(name.into(), now);
+                seen.success(name, now);
+            }
+            crate::usage_probe::Result::Limited(out) => {
+                if seen
+                    .agents
+                    .get(name)
+                    .is_none_or(|o| o.seen_at_ms <= out.seen_at_ms)
+                {
+                    seen.agents.insert(name.into(), out);
+                }
+            }
+            crate::usage_probe::Result::Unknown => return false,
+        }
+        self.save_budget_seen(seen);
+        true
+    }
+
+    fn save_budget_seen(&self, seen: &Seen) {
+        if let Some(dir) = self.data_dir_path()
+            && let Err(error) = seen.save(&dir)
+        {
+            tracing::warn!(%error, "couldn't save budget.json");
+        }
+    }
+
+    pub(crate) fn budget_for_start(&self, agent: styr_core::ids::AgentKind, probe: bool) -> Budget {
+        let mut b = self.budget();
+        if probe
+            && b.agents
+                .iter()
+                .find(|a| a.agent == agent_name(agent))
+                .is_some_and(|a| self.probe_if_unsure(a, b.at_ms))
+        {
+            b = self.budget();
+        }
+        b
+    }
+
     /// Each agent's budget now, with whether it's installed and verified.
     pub fn budget(&self) -> Budget {
+        #[cfg(test)]
+        if let Some(b) = self.budget_mem().fixture.clone() {
+            return b;
+        }
         let now = styr_core::event::now_ms();
         let mut b = read(&self.budget_seen(), now);
         for v in self.agent_versions() {
@@ -692,6 +799,30 @@ mod tests {
                 .session_out("S1", now + 7_200_000)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fake_probe_runs_once_per_agent_per_half_hour() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let d =
+            crate::Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        d.budget_mem().probe = Some(Arc::new(move |_, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            crate::usage_probe::Result::Available
+        }));
+        let mut reading = AgentBudget::new("agy");
+        reading.verified = true;
+        let now = 100_000_000;
+        assert!(d.probe_if_unsure(&reading, now));
+        assert!(!d.probe_if_unsure(&reading, now + 29 * 60_000));
+        assert!(d.probe_if_unsure(&reading, now + 30 * 60_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(d.budget_seen().probe_ok["agy"], now + 30 * 60_000);
     }
 
     #[test]

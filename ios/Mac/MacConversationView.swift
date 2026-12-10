@@ -41,6 +41,13 @@ struct MacConversationView: View {
         let totalCount = textRows?.count ?? displayRows.count
 
         VStack(spacing: 0) {
+            if let substitution = sum?.size?.substitution {
+                Label(substitution, systemImage: "arrow.triangle.swap")
+                    .font(.subheadline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(.bar)
+            }
             // Goal brief strip if active
             if let brief = connection.briefs[briefLead], !brief.text.isEmpty {
                 Button {

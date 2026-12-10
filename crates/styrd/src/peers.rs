@@ -184,7 +184,7 @@ impl Daemon {
                 let message = labelled(from.as_ref(), text);
                 let mut bus = self.subscribe();
                 // The size (if any) is judged on the question itself, not its label.
-                let (agent, size) = self.choose_size(agent, size, Some(text))?;
+                let (agent, size) = self.choose_size_for(agent, size, Some(text), true)?;
                 let id = self.start_session_in(
                     agent,
                     &cwd.to_string_lossy(),
@@ -347,6 +347,16 @@ impl Daemon {
         outcome
     }
 
+    pub(crate) fn session_start_response(&self, session: SessionId) -> styr_core::ipc::Response {
+        let substitution = self
+            .size_of(&session)
+            .and_then(|choice| choice.substitution);
+        styr_core::ipc::Response::SessionStarting {
+            session,
+            substitution,
+        }
+    }
+
     /// `styr new`. Run by an agent (`launch` is its terminal), the new session is
     /// that agent's helper, as if it had asked it: its first prompt comes from the
     /// agent and phones show it under the agent's session.
@@ -362,7 +372,7 @@ impl Daemon {
         size: &crate::daemon::sizes::SizeRequest,
     ) -> Result<SessionId> {
         let from = launch.and_then(|l| self.session_of_launch(l));
-        let (agent, size) = self.choose_size(agent, size, prompt.as_deref())?;
+        let (agent, size) = self.choose_size_for(agent, size, prompt.as_deref(), from.is_some())?;
         let device = match &from {
             Some(f) => DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", f.id).as_str()),
             None => "cli".into(),

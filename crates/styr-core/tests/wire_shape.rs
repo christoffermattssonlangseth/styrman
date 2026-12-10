@@ -265,7 +265,13 @@ fn new_session_shapes() {
     let m: ClientMsg = serde_json::from_value(json!({"type": "set_size", "agent": "claude",
         "size": "small", "model": "sonnet", "effort": "low"}))
     .unwrap();
-    assert!(matches!(m, ClientMsg::SetSize { size: styr_core::size::TaskSize::Small, .. }));
+    assert!(matches!(
+        m,
+        ClientMsg::SetSize {
+            size: styr_core::size::TaskSize::Small,
+            ..
+        }
+    ));
     let m: ClientMsg = serde_json::from_value(json!({"type": "reset_sizes"})).unwrap();
     assert_eq!(m, ClientMsg::ResetSizes { agent: None });
     let table = serde_json::to_value(ServerMsg::Sizes {
@@ -279,7 +285,10 @@ fn new_session_shapes() {
             "medium": {"model": "sonnet", "effort": "medium"},
             "large": {"model": "opus", "effort": "high"}})
     );
-    assert_eq!(table["table"]["agents"][1]["small"], json!({"effort": "low"}));
+    assert_eq!(
+        table["table"]["agents"][1]["small"],
+        json!({"effort": "low"})
+    );
     // A sized session tells the app what it got and why.
     let c = styr_core::size::SizeChoice {
         size: Some(styr_core::size::TaskSize::Small),
@@ -287,6 +296,7 @@ fn new_session_shapes() {
         model: Some("haiku".into()),
         effort: Some("low".into()),
         why: "guessed small task (4 words) → haiku (low effort)".into(),
+        substitution: None,
     };
     assert_eq!(
         serde_json::to_value(&c).unwrap(),

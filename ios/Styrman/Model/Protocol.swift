@@ -1580,8 +1580,9 @@ struct SizeChoice: Codable, Hashable, Sendable {
     var model: String?
     var effort: String?
     var why: String
+    var substitution: String?
 
-    private enum K: String, CodingKey { case size, inferred, model, effort, why }
+    private enum K: String, CodingKey { case size, inferred, model, effort, why, substitution }
 
     init(size: TaskSize?, inferred: Bool = false, model: String?, effort: String?, why: String) {
         self.size = size; self.inferred = inferred; self.model = model; self.effort = effort; self.why = why
@@ -1594,6 +1595,7 @@ struct SizeChoice: Codable, Hashable, Sendable {
         model = try c.decodeIfPresent(String.self, forKey: .model)
         effort = try c.decodeIfPresent(String.self, forKey: .effort)
         why = (try? c.decodeIfPresent(String.self, forKey: .why)) ?? ""
+        substitution = try c.decodeIfPresent(String.self, forKey: .substitution)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1603,6 +1605,7 @@ struct SizeChoice: Codable, Hashable, Sendable {
         try c.encodeIfPresent(model, forKey: .model)
         try c.encodeIfPresent(effort, forKey: .effort)
         try c.encode(why, forKey: .why)
+        try c.encodeIfPresent(substitution, forKey: .substitution)
     }
 
     /// "Small · haiku · low", for a header chip.

@@ -1,0 +1,104 @@
+use std::io::{Read, Seek};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use styr_core::budget::{BudgetOut, limit_hit};
+use styr_core::ids::AgentKind;
+
+pub(crate) const INTERVAL_MS: i64 = 30 * 60_000;
+
+#[derive(Debug)]
+pub(crate) enum Result {
+    Available,
+    Limited(BudgetOut),
+    Unknown,
+}
+
+pub(crate) type Probe = dyn Fn(AgentKind, i64) -> Result + Send + Sync;
+
+pub(crate) fn run(agent: AgentKind, now: i64) -> Result {
+    let args: &[&str] = match agent {
+        AgentKind::Claude => &[
+            "-p",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--model",
+            "haiku",
+        ],
+        AgentKind::Codex => &[
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+        ],
+        AgentKind::Antigravity => &["-p"],
+        _ => return Result::Unknown,
+    };
+    let Some(program) = crate::gatekeeper::real_bin(crate::budget::agent_name(agent)) else {
+        return Result::Unknown;
+    };
+    run_command(&program, args, now).unwrap_or(Result::Unknown)
+}
+
+fn run_command(program: &std::path::Path, args: &[&str], now: i64) -> std::io::Result<Result> {
+    let scratch = tempfile::tempdir()?;
+    let mut output = tempfile::tempfile_in(scratch.path())?;
+    let mut child = Command::new(program)
+        .args(args)
+        .arg("Reply OK.")
+        .current_dir(scratch.path())
+        .env_remove("STYR_LAUNCH_ID")
+        .env_remove("CLAUDECODE")
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?)
+        .process_group(0)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                // A provider CLI can spawn helpers. Reap the whole process group.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                return Ok(Result::Unknown);
+            }
+        }
+    };
+    let len = output.metadata()?.len();
+    output.seek(std::io::SeekFrom::Start(len.saturating_sub(32_768)))?;
+    let mut bytes = Vec::new();
+    output.take(32_768).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // Look at individual diagnostics so a stack trace cannot hide a limit error.
+    if let Some((line, until_ms)) = text
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            limit_hit(line, now, crate::budget::local_offset(now)).map(|hit| (line, hit.until_ms))
+        })
+        .max_by_key(|(_, until)| until.is_some())
+    {
+        return Ok(Result::Limited(BudgetOut {
+            until_ms,
+            seen_at_ms: now,
+            message: crate::budget::one_line(line),
+            source: "probe".into(),
+        }));
+    }
+    Ok(
+        if status.success()
+            && text
+                .lines()
+                .any(|line| line.trim().eq_ignore_ascii_case("ok"))
+        {
+            Result::Available
+        } else {
+            Result::Unknown
+        },
+    )
+}
