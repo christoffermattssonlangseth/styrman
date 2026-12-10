@@ -22,6 +22,14 @@ struct MacConversationView: View {
     private var summary: SessionSummary? { connection.session(sessionId) }
     private var agent: AgentKind { summary?.agent ?? .unknown }
 
+    private func agentAction(_ direction: Int) -> (() -> Void)? {
+        let crew = CrewGraph.build(for: sessionId, in: connection.sessions,
+                                   timelineFor: { connection.timeline(for: $0) })
+        guard let target = AgentNavigation.target(from: sessionId, direction: direction, sessions: connection.sessions,
+                                                  position: { crew?.position(of: $0) }) else { return nil }
+        return { if let openInFamily { openInFamily(target) } else { appState.selection = .session(target) } }
+    }
+
     private var helperAsking: (SessionSummary, PermissionItem)? {
         guard summary?.helperOf == nil else { return nil }
         let helpers = connection.sessions.filter { $0.helperOf == sessionId && $0.status == .needsApproval }
@@ -272,7 +280,8 @@ struct MacConversationView: View {
                     sessionId: sessionId,
                     agent: agent,
                     status: sum?.status ?? .unknown,
-                    canStop: (sum?.status == .working || sum?.status == .needsApproval) && sum?.hasLiveControls == true
+                    canStop: (sum?.status == .working || sum?.status == .needsApproval) && sum?.hasLiveControls == true,
+                    previousAgent: agentAction(-1), nextAgent: agentAction(1)
                 )
             } else {
                 HStack {
@@ -286,6 +295,8 @@ struct MacConversationView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(.bar)
+                .focusedSceneValue(\.agentKeyboardCommands, AgentKeyboardCommands(
+                    plain: false, previous: agentAction(-1), next: agentAction(1)))
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
@@ -784,8 +795,10 @@ struct MacComposerView: View {
     let agent: AgentKind
     let status: SessionStatus
     let canStop: Bool
-
+    var previousAgent: (() -> Void)? = nil
+    var nextAgent: (() -> Void)? = nil
     @State private var text = ""
+    @State private var inputFocused = false
     @State private var attachments: [MacPastedImage] = []
     @State private var sending = false
 
@@ -830,6 +843,7 @@ struct MacComposerView: View {
                     text: $text,
                     placeholder: "Reply to \(agent.displayName)… (⏎ to send, ⇧⏎ for new line)",
                     onSend: { send() },
+                    previousAgent: previousAgent, nextAgent: nextAgent, canFocus: status != .done, inputFocused: $inputFocused,
                     onPasteImages: { imgs in
                         for img in imgs {
                             attachments.append(MacPastedImage(image: img))
@@ -868,6 +882,9 @@ struct MacComposerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
+        .focusedSceneValue(\.agentKeyboardCommands, AgentKeyboardCommands(
+            plain: inputFocused && AgentNavigation.shouldSwitch(text: text, forced: false),
+            previous: previousAgent, next: nextAgent))
         .background(.bar)
     }
 
@@ -914,6 +931,10 @@ private struct MacComposerTextView: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
     let onSend: () -> Void
+    let previousAgent: (() -> Void)?
+    let nextAgent: (() -> Void)?
+    let canFocus: Bool
+    @Binding var inputFocused: Bool
     let onPasteImages: ([NSImage]) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -929,6 +950,12 @@ private struct MacComposerTextView: NSViewRepresentable {
 
         let tv = ComposerNSTextView()
         tv.delegate = context.coordinator
+        tv.previousAgent = previousAgent
+        tv.nextAgent = nextAgent
+        tv.canFocus = canFocus
+        tv.onFocusChanged = { [weak coordinator = context.coordinator] focused in
+            DispatchQueue.main.async { coordinator?.parent.inputFocused = focused }
+        }
         tv.onSend = onSend
         tv.onPasteImages = onPasteImages
         tv.placeholderText = placeholder
@@ -953,6 +980,12 @@ private struct MacComposerTextView: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let tv = scroll.documentView as? ComposerNSTextView else { return }
+        tv.previousAgent = previousAgent
+        tv.nextAgent = nextAgent
+        tv.canFocus = canFocus
+        tv.onFocusChanged = { [weak coordinator = context.coordinator] focused in
+            DispatchQueue.main.async { coordinator?.parent.inputFocused = focused }
+        }
         tv.onSend = onSend
         tv.onPasteImages = onPasteImages
         tv.placeholderText = placeholder
@@ -974,11 +1007,66 @@ private struct MacComposerTextView: NSViewRepresentable {
     }
 
     final class ComposerNSTextView: NSTextView {
+        var previousAgent: (() -> Void)?
+        var nextAgent: (() -> Void)?
+        var canFocus = true
+        var onFocusChanged: ((Bool) -> Void)?
+
+        override func becomeFirstResponder() -> Bool {
+            let accepted = super.becomeFirstResponder()
+            if accepted { onFocusChanged?(true) }
+            return accepted
+        }
+
+        override func resignFirstResponder() -> Bool {
+            let accepted = super.resignFirstResponder()
+            if accepted { onFocusChanged?(false) }
+            return accepted
+        }
         var onSend: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+            guard let window else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(windowBecameKey(_:)),
+                                                   name: NSWindow.didBecomeKeyNotification, object: window)
+            restoreFocus()
+        }
+
+        @objc private func windowBecameKey(_ notification: Notification) {
+            restoreFocus()
+        }
+
+        private func restoreFocus() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, canFocus, let window, window.isKeyWindow, window.attachedSheet == nil,
+                      !isHiddenOrHasHiddenAncestor else { return }
+                if let responder = window.firstResponder as? NSTextView,
+                   !(responder is ComposerNSTextView) { return }
+                window.makeFirstResponder(self)
+            }
+        }
+
+        private func handleAgentShortcut(_ event: NSEvent) -> Bool {
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if (flags == .command || flags == [.command, .option]),
+               AgentNavigation.shouldSwitch(text: string, forced: flags.contains(.option)),
+               let action = event.keyCode == 123 ? previousAgent : event.keyCode == 124 ? nextAgent : nil {
+                action()
+                return true
+            }
+            return false
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            (window?.firstResponder === self && handleAgentShortcut(event)) || super.performKeyEquivalent(with: event)
+        }
         var onPasteImages: (([NSImage]) -> Void)?
         var placeholderText: String = ""
 
         override func keyDown(with event: NSEvent) {
+            if handleAgentShortcut(event) { return }
             // Return / Enter without Shift or Option sends.
             if (event.keyCode == 36 || event.keyCode == 76) {
                 let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)

@@ -1,3 +1,4 @@
+import GameController
 import PhotosUI
 import QuickLook
 import SwiftUI
@@ -5,6 +6,8 @@ import SwiftUI
 struct SessionDetailView: View {
     @Environment(DaemonConnection.self) private var connection
     @Environment(Machines.self) private var machines
+    @Environment(\.openInFamily) private var openInFamily
+    @Environment(\.conversationFocusBlocked) private var focusBlocked
     let sessionId: String
     /// The boat and crew strip over the conversation: off when a FamilyHost draws
     /// them itself (so they stay still while the conversation changes).
@@ -32,6 +35,7 @@ struct SessionDetailView: View {
     @State private var showUsage = false
     @State private var showClaimSheet = false
     @State private var composerPrefill: String?
+    @State private var composerFocusGeneration = 0
     @State private var renaming: SessionSummary?
     /// A file a reply names, fetched from the Mac, open in Quick Look.
     @State private var mentioned: URL?
@@ -60,6 +64,27 @@ struct SessionDetailView: View {
     /// destroying the view unsubscribes the right pair.
     @State private var watchedTarget: (id: String, connection: DaemonConnection)?
     @Environment(\.dismiss) private var dismiss
+
+    private var composerBlocked: Bool {
+        focusBlocked || showTerminal || showBrief || showAskPeers || showChanges || showResume ||
+        showOwnTerminal || showFiles || showModel || showUsage || showClaimSheet ||
+        confirmEnd || renaming != nil || mentioned != nil
+    }
+
+    private func agentTarget(_ direction: Int) -> String? {
+        let crew = CrewGraph.build(for: sessionId, in: connection.sessions,
+                                   timelineFor: { connection.timeline(for: $0) })
+        return AgentNavigation.target(from: sessionId, direction: direction, sessions: connection.sessions,
+                                      position: { crew?.position(of: $0) })
+    }
+
+    private func agentAction(_ direction: Int) -> (() -> Void)? {
+        guard let target = agentTarget(direction) else { return nil }
+        return {
+            if let openInFamily { openInFamily(target) }
+            else { machines.open(session: target) }
+        }
+    }
 
     private func latestReply(_ timeline: SessionTimeline) -> (id: String, text: String)? {
         for item in timeline.items.reversed() {
@@ -256,6 +281,7 @@ struct SessionDetailView: View {
             if speaker.autoRead, walk?.isOn != true { speaker.speak(latest.text, id: id, agent: agent) }
         }
         .modifier(walkTriggers(summary: summary, reply: latest, permission: permission))
+        .environment(\.restoreConversationFocus) { composerFocusGeneration += 1 }
     }
 
     private func syncWatch() {
@@ -541,26 +567,26 @@ struct SessionDetailView: View {
     @ViewBuilder
     private func withSessionSheets<Content: View>(_ content: Content, agent: AgentKind, summary: SessionSummary?) -> some View {
         content
-            .sheet(isPresented: $showTerminal) {
+            .conversationSheet(isPresented: $showTerminal) {
                 TerminalSheet(sessionId: sessionId, agent: agent)
                     .macSheet(width: 760, height: 540)
             }
-            .sheet(isPresented: $showModel) {
+            .conversationSheet(isPresented: $showModel) {
                 ModelSheet(sessionId: sessionId, agent: agent)
                     .macSheet(width: 440, height: 380)
             }
-            .sheet(isPresented: $showUsage) {
+            .conversationSheet(isPresented: $showUsage) {
                 UsageView()
                     .macSheet(width: 520, height: 560)
             }
             #if !targetEnvironment(macCatalyst)
             .background { familyShortcuts }
             #endif
-            .sheet(isPresented: $showAskPeers) {
+            .conversationSheet(isPresented: $showAskPeers) {
                 AskPeersSheet(sessionId: sessionId) { prefix in composerPrefill = prefix }
                     .macSheet(width: 480, height: 480)
             }
-            .sheet(isPresented: $showBrief) {
+            .conversationSheet(isPresented: $showBrief) {
                 NavigationStack {
                     BriefView(session: briefLead, open: { id in
                         showBrief = false
@@ -582,22 +608,22 @@ struct SessionDetailView: View {
                     do { try await Task.sleep(for: .seconds(120)) } catch { return }
                 }
             }
-            .sheet(isPresented: $showOwnTerminal) {
+            .conversationSheet(isPresented: $showOwnTerminal) {
                 NavigationStack {
                     TerminalScreen(place: .session(id: sessionId, folder: summary?.cwd))
                 }
                 .environment(connection)
                 .macSheet(width: 860, height: 600)
             }
-            .sheet(isPresented: $showResume) {
+            .conversationSheet(isPresented: $showResume) {
                 ResumeSheet(session: sessionId, agent: agent, canStop: summary?.canEnd == true)
                     .macSheet(width: 560, height: 580)
             }
-            .sheet(isPresented: $showChanges) {
+            .conversationSheet(isPresented: $showChanges) {
                 ChangesSheet(sessionId: sessionId, agent: agent, cwd: summary?.cwd)
                     .macSheet(width: 720, height: 600)
             }
-            .sheet(isPresented: $showFiles) {
+            .conversationSheet(isPresented: $showFiles) {
                 FilesSheet(sessionId: sessionId, cwd: summary?.cwd) { mention in
                     showFiles = false
                     composerPrefill = mention
@@ -972,7 +998,7 @@ struct SessionDetailView: View {
                     .frame(maxWidth: Theme.readingWidth + 2 * Theme.Spacing.md)
                     .frame(maxWidth: .infinity)
                     .background(Theme.canvas)
-                    .sheet(isPresented: $showClaimSheet) {
+                    .conversationSheet(isPresented: $showClaimSheet) {
                         ClaimDetailSheet(
                             kind: .session,
                             itemId: sessionId,
@@ -1021,7 +1047,8 @@ struct SessionDetailView: View {
                              model: summary.hasLiveControls && summary.status != .done
                                  ? ModelText.current(summary, in: connection.models[sessionId] ?? []) : nil,
                              chooseModel: { showModel = true },
-                             prefill: $composerPrefill)
+                             prefill: $composerPrefill,
+                             focusBlocked: composerBlocked, focusGeneration: composerFocusGeneration, previousAgent: agentAction(-1), nextAgent: agentAction(1))
                         .onChange(of: speaker.autoRead) { _, on in
                             // Turning it on reads the latest reply, so you hear where things are.
                             if on, let r = latestReply(timeline) { speaker.speak(r.text, id: r.id, agent: summary.agent) }
@@ -1045,6 +1072,9 @@ struct SessionDetailView: View {
                     .font(.footnote).foregroundStyle(.secondary)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading).background(Theme.canvas)
+                    .focusedSceneValue(\.agentKeyboardCommands, AgentKeyboardCommands(
+                        plain: false, previous: composerBlocked ? nil : agentAction(-1),
+                        next: composerBlocked ? nil : agentAction(1)))
                 }
             }
         }
@@ -1379,7 +1409,7 @@ struct ToolCallRow: View {
         .accessibilityHint("Shows the full command and its output")
         // Output opens in a sheet: expanding rows inline inside a bottom-anchored
         // LazyVStack made SwiftUI lose its scroll position (blank screen).
-        .sheet(isPresented: $showDetail) { ToolDetailView(item: item, title: title) }
+        .conversationSheet(isPresented: $showDetail) { ToolDetailView(item: item, title: title) }
     }
 
     @ViewBuilder private var statusIcon: some View {
@@ -1571,7 +1601,7 @@ struct PermissionCard: View {
         .modifier(OptionalCardChrome(enabled: !embedded, accentBar: item.isOpen ? Theme.attention : nil, filled: item.isOpen))
         .sensoryFeedback(.success, trigger: item.isOpen) { wasOpen, isOpen in wasOpen && !isOpen && sent != nil }
         .sensoryFeedback(.impact(weight: .medium), trigger: sent) { _, new in new != nil }
-        .sheet(isPresented: $showWorkspaceRule) {
+        .conversationSheet(isPresented: $showWorkspaceRule) {
             if let ws = connection.workspace(for: cwd) {
                 let cmd = ["command", "CommandLine", "Command"].compactMap { item.tool.input[$0]?.string }.first
                 AlwaysAllowWorkspaceSheet(workspace: ws, tool: item.tool, command: cmd) { toolKind, prefix in
@@ -1975,8 +2005,25 @@ struct Composer: View {
     var chooseModel: () -> Void = {}
     /// One-shot text to place in the composer and focus (e.g. "Ask…" from the session menu).
     @Binding var prefill: String?
+    var focusBlocked = false
+    var focusGeneration = 0
+    @Environment(\.conversationFocusGeneration) private var outerFocusGeneration
+    var previousAgent: (() -> Void)? = nil
+    var nextAgent: (() -> Void)? = nil
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var focusRequest = 0
+    @State private var inputFocused = false
     @State private var text = ""
     @FocusState private var focused: Bool
+    private func requestKeyboardFocus() async {
+        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        guard !focusBlocked, !pickingPhotos, !pickingFiles, scenePhase == .active, status != .done else { return }
+        #if !targetEnvironment(macCatalyst)
+        guard GCKeyboard.coalesced != nil else { return }
+        #endif
+        focusRequest += 1
+    }
+
     /// Shared with walk mode, so the words it listens for land in this box.
     private var dictation: Dictation? { walk?.dictation }
     private var isDictating: Bool { dictation?.isListening == true }
@@ -2193,7 +2240,37 @@ struct Composer: View {
             }
     }
 
-    var body: some View {
+    var body: some View { keyboardBehavior(composerContent) }
+
+    private func keyboardBehavior<Content: View>(_ content: Content) -> some View {
+        content
+            .task(id: sessionId) { await requestKeyboardFocus() }
+            .onChange(of: focusGeneration) { _, _ in Task { await requestKeyboardFocus() } }
+            .onChange(of: outerFocusGeneration) { _, _ in Task { await requestKeyboardFocus() } }
+            .onChange(of: focusBlocked) { _, blocked in
+                if !blocked { Task { await requestKeyboardFocus() } }
+            }
+            .onChange(of: pickingPhotos) { _, open in
+                if !open { Task { await requestKeyboardFocus() } }
+            }
+            .onChange(of: pickingFiles) { _, open in
+                if !open { Task { await requestKeyboardFocus() } }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { Task { await requestKeyboardFocus() } }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in
+                Task { await requestKeyboardFocus() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIWindow.didBecomeKeyNotification)) { _ in
+                Task { await requestKeyboardFocus() }
+            }
+            .focusedSceneValue(\.agentKeyboardCommands, AgentKeyboardCommands(
+                plain: !focusBlocked && (focused || inputFocused) && AgentNavigation.shouldSwitch(text: text, forced: false),
+                previous: focusBlocked ? nil : previousAgent, next: focusBlocked ? nil : nextAgent))
+    }
+
+    private var composerContent: some View {
         VStack(alignment: .leading, spacing: 6) {
             if status == .done {
                 Text("This session has ended.").font(.caption).foregroundStyle(.secondary)
@@ -2223,7 +2300,9 @@ struct Composer: View {
                 HStack(alignment: .bottom, spacing: 4) {
                     // The Mac: Return sends; Shift-Return (or Option-Return) starts a new line.
                     MessageField(placeholder: "Reply to \(agent)…", text: $text, lines: 1...8,
-                                 focus: $focused, onReturn: { if canSend { send() } })
+                                 focus: $focused, onReturn: { if canSend { send() } },
+                                 autoFocusRequest: focusRequest, isComposer: true, inputFocused: $inputFocused,
+                                 previousAgent: focusBlocked ? nil : previousAgent, nextAgent: focusBlocked ? nil : nextAgent)
                         .padding(.vertical, 7)
                         .disabled(status == .done)
                         .onAppear {
@@ -2339,12 +2418,6 @@ struct Composer: View {
             #endif
         }
         #if targetEnvironment(macCatalyst)
-        // The Mac: a session you switch to is ready to type into (the box is reused
-        // from session to session, so this runs on each switch).
-        .task(id: sessionId) {
-            try? await Task.sleep(for: .milliseconds(50))
-            if status != .done { focused = true }
-        }
         // ⌘V with an image on the pasteboard attaches it as PNG (text still goes to the TextField).
         .onAppear { syncImagePaste() }
         .onChange(of: status) { _, _ in syncImagePaste() }
@@ -2366,15 +2439,17 @@ struct Composer: View {
                 }
             }
         }
-        .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            for url in urls.prefix(5) {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                guard let data = try? Data(contentsOf: url) else { continue }
-                let image = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(url.pathExtension.lowercased())
-                attachments.append(Attachment(name: Self.unique(url.lastPathComponent, in: attachments), data: data, isImage: image))
-            }
+        .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true, onCompletion: importFiles)
+    }
+
+    private func importFiles(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result else { return }
+        for url in urls.prefix(5) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url) else { continue }
+            let image = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(url.pathExtension.lowercased())
+            attachments.append(Attachment(name: Self.unique(url.lastPathComponent, in: attachments), data: data, isImage: image))
         }
     }
 }
@@ -2649,7 +2724,7 @@ struct StepsRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows the steps, their commands and output")
-        .sheet(isPresented: $open) {
+        .conversationSheet(isPresented: $open) {
             if tools.count == 1 {
                 ToolDetailView(item: tools[0], title: displayTitle(tools[0].tool, cwd: cwd))
             } else {
@@ -3284,6 +3359,18 @@ extension SessionDetailView {
     /// from the keyboard (the Mac, an iPad with a keyboard).
     @ViewBuilder
     var familyShortcuts: some View {
+        if !composerBlocked {
+            if let previous = agentAction(-1) {
+                Button("Previous Agent", action: previous)
+                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                    .opacity(0).accessibilityHidden(true)
+            }
+            if let next = agentAction(1) {
+                Button("Next Agent", action: next)
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    .opacity(0).accessibilityHidden(true)
+            }
+        }
         let family = Self.family(of: sessionId, in: connection.sessions)
         if family.count > 1 {
             ForEach(Array(family.prefix(9).enumerated()), id: \.element) { i, id in
@@ -3402,6 +3489,9 @@ struct HelperLinks: View {
 extension EnvironmentValues {
     /// Opens a session of the open one's family (its lead or a helper) in the
     /// navigation stack: back to it if it's already open below, else on top.
+    @Entry var conversationFocusBlocked = false
+    @Entry var conversationFocusGeneration = 0
+    @Entry var restoreConversationFocus: () -> Void = {}
     @Entry var openInFamily: ((String) -> Void)? = nil
 }
 
@@ -3422,7 +3512,7 @@ struct RunningTasksLink: View {
         .foregroundStyle(.blue)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 4)
-        .sheet(isPresented: $open) { BackgroundTasksSheet(timeline: timeline, cwd: cwd) }
+        .conversationSheet(isPresented: $open) { BackgroundTasksSheet(timeline: timeline, cwd: cwd) }
     }
 }
 
@@ -3525,7 +3615,7 @@ struct TaskCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sheet(isPresented: $open) {
+        .conversationSheet(isPresented: $open) {
             ToolDetailView(item: ToolItem(call: task.id, tool: task.tool,
                                           status: task.ended == nil ? .running : .completed, output: nil),
                            title: displayTitle(task.tool, cwd: cwd))
@@ -3846,7 +3936,7 @@ struct ExchangeCard: View {
         // The buttons inside win over this.
         .onTapGesture { open = true }
         .accessibilityAction(named: "Show the whole conversation") { open = true }
-        .sheet(isPresented: $open) {
+        .conversationSheet(isPresented: $open) {
             ExchangeThread(asker: asker, agent: exchange.agent, repo: exchange.repo, sessionId: sessionId,
                            exchanges: thread.filter { $0.agent == exchange.agent && $0.repo == exchange.repo })
         }
@@ -3994,7 +4084,6 @@ struct BubbleShape: Shape {
 }
 
 #if targetEnvironment(macCatalyst)
-import GameController
 
 /// Receives ⌘V / Edit → Paste from the Mac responder chain when the pasteboard holds
 /// images that `UITextView` doesn't handle (text pastes still go straight to `TextField`).
@@ -4175,5 +4264,24 @@ struct AskPeersSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
         }
+    }
+}
+
+
+/// SwiftUI leaves the conversation mounted under a sheet. Ask for focus only
+/// after the sheet has actually dismissed, not just when its binding flips.
+private struct ConversationSheet<Sheet: View>: ViewModifier {
+    @Environment(\.restoreConversationFocus) private var restoreFocus
+    @Binding var isPresented: Bool
+    @ViewBuilder let sheetContent: () -> Sheet
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: $isPresented, onDismiss: restoreFocus, content: sheetContent)
+    }
+}
+
+private extension View {
+    func conversationSheet<Sheet: View>(isPresented: Binding<Bool>, @ViewBuilder content: @escaping () -> Sheet) -> some View {
+        modifier(ConversationSheet(isPresented: isPresented, sheetContent: content))
     }
 }

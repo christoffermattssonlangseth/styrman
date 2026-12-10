@@ -11,6 +11,7 @@ struct WorkbenchView: View {
     @State private var panel = true
     @State private var panelMode = "Checks"
     @State private var palette = false
+    @State private var conversationFocusGeneration = 0
     @State private var query = ""
     @State private var sheet: Sheet?
     @State private var dragging: WorkbenchTab?
@@ -76,7 +77,7 @@ struct WorkbenchView: View {
             if palette { paletteOverlay }
         }
         .background { shortcuts }
-        .sheet(item: $sheet) { item in sheetView(item) }
+        .sheet(item: $sheet, onDismiss: { conversationFocusGeneration += 1 }) { item in sheetView(item) }
         .confirmationDialog("Approve this request once?", isPresented: $approveDialog, titleVisibility: .visible) {
             Button("Approve Once") { approveOldest() }
             Button("Cancel", role: .cancel) { oldestApproval = nil }
@@ -92,6 +93,9 @@ struct WorkbenchView: View {
                 restored = true
             }
             for c in machines.all { c.refreshUsage(); c.getSessionBranches() }
+        }
+        .onChange(of: palette) { _, visible in
+            if !visible { paletteFocused = false; conversationFocusGeneration += 1 }
         }
         .onChange(of: tabs) { _, new in savedTabs = new.saved() }
         .onChange(of: tabs.selected?.session, initial: true) { _, id in
@@ -325,8 +329,10 @@ struct WorkbenchView: View {
         if let tab = tabs.selected, let s = session {
             switch tab.kind {
             case .conversation:
-                NavigationStack { SessionDetailView(sessionId: s.id, familyHeader: false) }
-                    .environment(owner(s.id)).id(tab)
+                NavigationStack { FamilyHost(start: s.id, elsewhere: { open($0) }, onShow: { open($0) }, showsHeader: false) }
+                    .environment(\.conversationFocusBlocked, palette || sheet != nil || approveDialog)
+                    .environment(\.conversationFocusGeneration, conversationFocusGeneration)
+                    .environment(owner(s.id)).id(ObjectIdentifier(owner(s.id)))
             case .file:
                 NavigationStack { FileViewer(path: absolute(tab.path, session: s), sessionFolder: s.cwd) }
                     .environment(owner(s.id)).id(tab)
@@ -433,6 +439,15 @@ struct WorkbenchView: View {
             result.append(.init(title: "Switch Agent: \(s.name ?? s.title ?? s.id) · \(s.agent.displayName)", symbol: "bubble.left") { open(s.id) })
         }
         if let s = session {
+            let conn = owner(s.id)
+            let crew = CrewGraph.build(for: s.id, in: conn.sessions, timelineFor: { conn.timeline(for: $0) })
+            for direction in [-1, 1] {
+                if let target = AgentNavigation.target(from: s.id, direction: direction, sessions: conn.sessions,
+                                                       position: { crew?.position(of: $0) }) {
+                    result.append(.init(title: direction < 0 ? "Previous Agent" : "Next Agent",
+                                        symbol: direction < 0 ? "arrow.left" : "arrow.right") { open(target) })
+                }
+            }
             for f in changes {
                 result.append(.init(title: "Open Diff: \(f.path)", symbol: "arrow.left.arrow.right") { open(s.id, kind: .diff, path: f.path) })
                 result.append(.init(title: "Open File: \(f.path)", symbol: "doc.text") { open(s.id, kind: .file, path: f.path) })
