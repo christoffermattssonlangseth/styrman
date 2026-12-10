@@ -368,6 +368,7 @@ pub(crate) fn prompt(
 }
 
 /// Why `agent` shouldn't start now: a window over 90% used, or it said it's out.
+#[cfg(test)]
 fn near_limit(b: &styr_core::budget::AgentBudget, now: i64) -> Option<String> {
     near_limit_at(b, now, NEAR_LIMIT)
 }
@@ -385,8 +386,11 @@ pub(crate) fn near_limit_at(
     b.windows
         .iter()
         .filter(|w| w.kind == "5h" || w.kind == "weekly")
-        .filter(|w| w.resets_at_ms.is_none_or(|r| r > now))
-        .find(|w| w.used_fraction > share)
+        .filter(|w| {
+            w.resets_at_ms
+                .is_none_or(|r| r > now || w.observed_at_ms >= r)
+        })
+        .find(|w| w.used_fraction > share && !b.probe_confirms_availability(w, now))
         .map(|w| {
             format!(
                 "{} near its limit ({} {:.0}%)",
@@ -973,23 +977,25 @@ impl Daemon {
                     .into(),
             ));
         }
-        if check_usage && let Some(why) = self.agent_near_limit(def.agent) {
+        if check_usage && let Some(why) = self.job_usage_block(def.agent) {
             return Ok(Some(why));
         }
         Ok(None)
     }
 
     /// Why `agent` shouldn't take new work now (near or out of its limit), if so.
-    pub(crate) fn agent_near_limit(&self, agent: AgentKind) -> Option<String> {
+    fn job_usage_block(&self, agent: AgentKind) -> Option<String> {
         match self.jobs.near_limit.get() {
             Some(f) => f(agent),
             None => {
                 let name = crate::budget::agent_name(agent);
-                self.budget()
-                    .agents
-                    .iter()
-                    .find(|a| a.agent == name)
-                    .and_then(|a| near_limit(a, now_ms()))
+                let b = self.budget_for_start(agent, self.jobs.launcher.get().is_none());
+                self.reserve_reason(agent, &b).or_else(|| {
+                    b.agents
+                        .iter()
+                        .find(|a| a.agent == name)
+                        .and_then(|a| near_limit_at(a, b.at_ms, NEAR_LIMIT))
+                })
             }
         }
     }
@@ -1012,6 +1018,134 @@ impl Daemon {
         Ok(r)
     }
 
+    fn maybe_queue_job(
+        self: &Arc<Self>,
+        repo: &Path,
+        def: &JobDef,
+        trigger: RunTrigger,
+        files: &[String],
+        actor: Option<&str>,
+    ) -> Result<Option<RunRow>> {
+        if self.jobs.launcher.get().is_some() {
+            return Ok(None);
+        }
+        let repo_key = repo.to_string_lossy();
+        if self.job_blocked(&repo_key, def, false)?.is_some() {
+            return Ok(None);
+        }
+        let budget = self.budget_for_start(def.agent, true);
+        let target = super::usage_queue::Target::Job {
+            repo: repo_key.to_string(),
+            name: def.name.clone(),
+            trigger,
+            files: files.to_vec(),
+            actor: actor.map(str::to_owned),
+            config: self.file_status(repo)?.sha256,
+        };
+        let Some(start) = self.defer_start(
+            ulid::Ulid::generate().to_string(),
+            format!("job {}", def.name),
+            def.agent,
+            target,
+            trigger != RunTrigger::Manual,
+            true,
+            false,
+            &budget,
+        )?
+        else {
+            return Ok(None);
+        };
+        {
+            let g = self.lock();
+            if g.store.job_run(&start.id)?.is_none() {
+                let mut row = Self::new_run(&repo_key, def, trigger, budget.at_ms);
+                row.run.id = start.id.clone();
+                row.run.new_files = files.to_vec();
+                row.run.outcome = JobOutcome::Queued;
+                row.run.reason = Some(format!("Queued start {}", start.id));
+                g.store.save_job_run(&row)?;
+            }
+        }
+        // The queue worker or a phone may have decided the start during insertion.
+        let current = self.usage_start(&start.id, None)?;
+        self.sync_queued_job_history(&current, now_ms())?;
+        self.jobs_changed();
+        Ok(Some(self.job_run_row(&start.id)?))
+    }
+
+    pub(crate) fn sync_queued_job_history(
+        &self,
+        start: &styr_core::usage::QueuedStart,
+        now: i64,
+    ) -> Result<()> {
+        use styr_core::usage::StartState;
+        let g = self.lock();
+        if let Some(mut row) = g.store.job_run(&start.id)?
+            && row.run.outcome == JobOutcome::Queued
+        {
+            row.run.reason = start.note.clone().or_else(|| Some(start.reason.clone()));
+            match start.state {
+                StartState::Canceled => {
+                    row.run.outcome = JobOutcome::Skipped;
+                    row.run.finished_ms = Some(now);
+                }
+                StartState::Failed => {
+                    row.run.outcome = JobOutcome::Failed;
+                    row.run.finished_ms = Some(now);
+                }
+                _ => {}
+            }
+            g.store.save_job_run(&row)?;
+            drop(g);
+            self.jobs_changed();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_deferred_job(
+        self: &Arc<Self>,
+        id: &str,
+        repo: &str,
+        name: &str,
+        trigger: RunTrigger,
+        files: Vec<String>,
+        actor: Option<&str>,
+        config: &str,
+        actual: AgentKind,
+        reason: &str,
+    ) -> Result<SessionId> {
+        let path = Path::new(repo);
+        let status = self.file_status(path)?;
+        ensure!(
+            status.is_accepted() && status.sha256 == config,
+            "The job configuration changed."
+        );
+        if let Some(actor) = actor {
+            let person = self
+                .lock()
+                .store
+                .people()?
+                .into_iter()
+                .find(|p| p.id == actor);
+            self.may_act_on_jobs(person.as_ref(), repo)?;
+        }
+        let def = Self::job_def(path, name)?;
+        if trigger != RunTrigger::Manual {
+            ensure!(
+                def.enabled && !self.lock().store.job_state(repo, name)?.paused,
+                "The job is paused or disabled."
+            );
+        }
+        let route = (def.agent != actual).then_some((actual, reason));
+        let row = self.start_job_run_with(path, &def, trigger, files, actor, route, Some(id))?;
+        row.run.session.context(
+            row.run
+                .reason
+                .unwrap_or_else(|| "The job couldn't start.".into()),
+        )
+    }
+
     /// Start a run of `def` now: its branch, worktree and agent session. Fails
     /// (recording nothing) when it can't start for a reason the caller reports.
     pub(crate) fn start_job_run(
@@ -1022,7 +1156,27 @@ impl Daemon {
         files: Vec<String>,
         actor: Option<&str>,
     ) -> Result<RunRow> {
+        self.start_job_run_with(repo, def, trigger, files, actor, None, None)
+    }
+
+    fn start_job_run_with(
+        self: &Arc<Self>,
+        repo: &Path,
+        def: &JobDef,
+        trigger: RunTrigger,
+        files: Vec<String>,
+        actor: Option<&str>,
+        route: Option<(AgentKind, &str)>,
+        queued_id: Option<&str>,
+    ) -> Result<RunRow> {
+        let actual = route.map_or(def.agent, |(actual, _)| actual);
         let key = repo.to_string_lossy().into_owned();
+        if trigger != RunTrigger::Manual {
+            let b = self.budget_for_start(actual, self.jobs.launcher.get().is_none());
+            if let Some(why) = self.reserve_reason(actual, &b) {
+                bail!("{} can't run now: {why}", def.name);
+            }
+        }
         let mut row = {
             // Checked and recorded under one lock: no second run slips in between.
             let _one = locked(&self.jobs.starting);
@@ -1030,11 +1184,15 @@ impl Daemon {
                 bail!("{} can't run now: {why}", def.name);
             }
             let mut row = Self::new_run(&key, def, trigger, now_ms());
+            if let Some(id) = queued_id {
+                row.run.id = id.to_owned();
+            }
+            row.run.agent = actual;
             row.run.new_files = files.clone();
             self.save_run(&row)?;
             row
         };
-        match self.prepare_and_launch(repo, def, &mut row, &files, actor) {
+        match self.prepare_and_launch(repo, def, &mut row, &files, actor, route) {
             Ok(()) => {
                 self.save_run(&row)?;
                 self.spawn_job_waiter(&row.run.id, false);
@@ -1060,6 +1218,7 @@ impl Daemon {
         row: &mut RunRow,
         files: &[String],
         actor: Option<&str>,
+        route: Option<(AgentKind, &str)>,
     ) -> Result<()> {
         let base = match &def.base {
             Some(b) => b.clone(),
@@ -1085,17 +1244,22 @@ impl Daemon {
         self.save_run(row)?;
         let text = prompt(def, repo, &branch, &base, files);
         let owner = self.job_owner(actor)?;
-        // A job's size picks its model; its agent stays (a job near its agent's
-        // limit is skipped instead, see `job_blocked`).
+        let actual = row.run.agent;
         let (_, size) = super::sizes::choose(
             &self.size_table(),
-            def.agent,
+            actual,
             &super::sizes::SizeRequest::sized(def.size),
             Some(&def.prompt),
             |_| None,
             |_| None,
         )?;
-        let session = (self.launcher())(self, def.agent, &tree, text, owner.as_deref(), size)?;
+        let size = super::usage_queue::choice_for_substitute(
+            def.agent,
+            actual,
+            size,
+            route.map_or("", |(_, why)| why),
+        );
+        let session = (self.launcher())(self, actual, &tree, text, owner.as_deref(), size)?;
         row.run.session = Some(session.clone());
         // Kept before anything else: a crash now still finds the live agent.
         self.save_run(row)?;
@@ -1574,7 +1738,8 @@ impl Daemon {
         self.end_job_session(&row);
         self.remove_worktree(&row);
         row.worktree = None;
-        let (review, message) = fast_forward(&repo, &base, &branch, &tip, row.run.commits, false, &[])?;
+        let (review, message) =
+            fast_forward(&repo, &base, &branch, &tip, row.run.commits, false, &[])?;
         if review == JobReview::Merged {
             let _ = delete_branch(&repo, &branch);
             // What the run changed: once merged, not new files for a watch job.
@@ -1763,6 +1928,13 @@ impl Daemon {
             "{CONFIG_PATH} is new or changed and nobody has accepted it yet; look at it (`styr jobs`) and accept it (`styr jobs accept`) first"
         );
         let def = Self::job_def(repo, name)?;
+        if let Some(row) = self.maybe_queue_job(repo, &def, RunTrigger::Manual, &[], actor)? {
+            return Ok(row);
+        }
+        ensure!(
+            !self.job_start_pending(&repo.to_string_lossy(), name)?,
+            "This job already has a queued start."
+        );
         self.start_job_run(repo, &def, RunTrigger::Manual, vec![], actor)
     }
 
@@ -1911,6 +2083,15 @@ impl Daemon {
                     self.watch_consumed(&id, &mut st)?;
                     return Ok(());
                 }
+                if self
+                    .maybe_queue_job(repo, def, RunTrigger::Watch, &files, None)?
+                    .is_some()
+                {
+                    self.watch_consumed(&id, &mut st)?;
+                    st.last_fire_ms = Some(now);
+                    self.lock().store.save_job_state(&st)?;
+                    return Ok(());
+                }
                 if let Some(why) = self.job_blocked(key, def, true)? {
                     // Held until it can run; said once.
                     let mut held = self.jobs.held.lock().unwrap_or_else(|p| p.into_inner());
@@ -1954,6 +2135,16 @@ impl Daemon {
         files: Vec<String>,
         check_blocked: bool,
     ) -> Result<()> {
+        if check_blocked
+            && self
+                .maybe_queue_job(repo, def, trigger, &files, None)?
+                .is_some()
+        {
+            return Ok(());
+        }
+        if self.job_start_pending(key, &def.name)? {
+            return Ok(());
+        }
         if check_blocked && let Some(why) = self.job_blocked(key, def, true)? {
             self.record_skip(key, def, trigger, &why)?;
             return Ok(());
@@ -2213,6 +2404,79 @@ mod tests {
             }));
         d.jobs.use_near_limit(Arc::new(|_| None));
         d
+    }
+
+    #[tokio::test]
+    async fn manual_job_crosses_reserve_and_scheduled_job_does_not() {
+        use styr_core::budget::{AgentBudget, Budget, BudgetWindow};
+        let dir = tempfile::tempdir().unwrap();
+        let r = repo(dir.path());
+        write_jobs(&r, "");
+        let d = daemon(Arc::new(|_| {}), Some("done"));
+        let mut claude = AgentBudget::new("claude");
+        claude.add(BudgetWindow {
+            kind: "weekly".into(),
+            used_fraction: 0.8,
+            resets_at_ms: None,
+            source: "fixture".into(),
+            observed_at_ms: now_ms(),
+            confidence: Default::default(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now_ms(),
+            agents: vec![claude],
+        });
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        assert_eq!(def.agent, AgentKind::Claude);
+        assert!(
+            d.start_job_run(&r, &def, RunTrigger::Schedule, vec![], None)
+                .is_err()
+        );
+        let run = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap();
+        assert!(run.run.session.is_some());
+        settle(&d, &run.run.id).await;
+    }
+
+    #[tokio::test]
+    async fn queued_job_appears_in_history_and_cancellation_updates_it() {
+        use styr_core::budget::{AgentBudget, Budget, BudgetOut};
+        use styr_core::usage::StartChoice;
+        let dir = tempfile::tempdir().unwrap();
+        let r = repo(dir.path());
+        write_jobs(&r, "");
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        let mut claude = AgentBudget::new("claude");
+        claude.out = Some(BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            source: "fixture".into(),
+            message: "quota reached".into(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![claude],
+        });
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let row = d
+            .maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None)
+            .unwrap()
+            .unwrap();
+        let id = row.run.id;
+        assert_eq!(d.job_run_row(&id).unwrap().run.outcome, JobOutcome::Queued);
+        assert_eq!(
+            d.maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None)
+                .unwrap()
+                .unwrap()
+                .run
+                .id,
+            id
+        );
+        d.decide_start(&id, None, StartChoice::Cancel, now + 1)
+            .unwrap();
+        assert_eq!(d.job_run_row(&id).unwrap().run.outcome, JobOutcome::Skipped);
     }
 
     async fn settle(d: &Arc<Daemon>, id: &str) -> JobRun {
@@ -2480,7 +2744,8 @@ mod tests {
             now_ms() - 1000,
         );
         d.save_run(&row).unwrap();
-        d.prepare_and_launch(&r, &def, &mut row, &[], None).unwrap();
+        d.prepare_and_launch(&r, &def, &mut row, &[], None, None)
+            .unwrap();
         d.save_run(&row).unwrap();
         d.resume_job_runs();
         let run = settle(&d, &row.run.id).await;
@@ -2590,6 +2855,7 @@ mod tests {
             resets_at_ms: resets,
             source: "karv".into(),
             observed_at_ms: 0,
+            confidence: Default::default(),
         };
         let mut b = AgentBudget::new("claude");
         b.add(w("5h", 0.5, None));
@@ -2955,7 +3221,8 @@ mod tests {
         let def = Daemon::job_def(&r, "deps").unwrap();
         let mut row = Daemon::new_run(&r.to_string_lossy(), &def, RunTrigger::Schedule, now_ms());
         d.save_run(&row).unwrap();
-        d.prepare_and_launch(&r, &def, &mut row, &[], None).unwrap();
+        d.prepare_and_launch(&r, &def, &mut row, &[], None, None)
+            .unwrap();
         // The session was saved on the run right after launch.
         assert!(d.job_run_row(&row.run.id).unwrap().run.session.is_some());
         assert_eq!(d.wait_job_run(&row.run.id, true).await, End::Gone);

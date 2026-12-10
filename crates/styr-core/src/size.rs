@@ -323,6 +323,19 @@ pub struct SizeChoice {
     pub effort: Option<String>,
     /// One line: "small task → haiku (low effort)".
     pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substitution: Option<String>,
+}
+
+impl SizeChoice {
+    pub fn record_substitution(&mut self, asked: AgentKind, started: AgentKind, reason: &str) {
+        let model = self.model.as_deref().unwrap_or("default model");
+        self.substitution = Some(format!(
+            "Requested {}. Started {} ({model}) because {reason}.",
+            short_agent(asked),
+            short_agent(started),
+        ));
+    }
 }
 
 impl SizeChoice {
@@ -341,6 +354,7 @@ impl SizeChoice {
             model: model.map(Into::into),
             effort: effort.map(Into::into),
             why,
+            substitution: None,
         }
     }
 }
@@ -387,6 +401,7 @@ pub fn resolve(
         model,
         effort,
         why,
+        substitution: None,
     }
 }
 

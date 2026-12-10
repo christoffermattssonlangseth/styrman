@@ -2,6 +2,7 @@ use serde::Deserialize;
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
+use styr_core::budget::{BudgetWindow, valid_karv_window, weekly_only, window_kind};
 use styr_core::phone::UsageProvider;
 
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024;
@@ -12,7 +13,39 @@ struct Snapshot {
     providers: Vec<UsageProvider>,
 }
 
-pub(crate) fn read() -> Vec<UsageProvider> {
+pub(crate) fn read(_data_dir: Option<&std::path::Path>) -> Vec<UsageProvider> {
+    #[cfg(not(test))]
+    let codex = if crate::usage_probe::isolated(_data_dir) {
+        None
+    } else {
+        crate::budget::local_codex_windows()
+    };
+    #[cfg(test)]
+    let codex: Option<Vec<BudgetWindow>> = None;
+    filter_windows(read_raw(), codex.as_deref(), styr_core::event::now_ms())
+}
+
+pub(crate) fn filter_windows(
+    mut providers: Vec<UsageProvider>,
+    codex: Option<&[BudgetWindow]>,
+    now: i64,
+) -> Vec<UsageProvider> {
+    let no_short = codex.is_some_and(|ws| weekly_only(ws, now));
+    for p in &mut providers {
+        p.windows.retain(|w| {
+            let kind = window_kind(w.window_seconds, &w.title);
+            // The raw title also matters: the app displays it verbatim.
+            let short = kind == "5h" || window_kind(None, &w.title) == "5h";
+            !short
+                || (valid_karv_window("5h", w.resets_at_ms, p.observed_at_ms, now)
+                    && !(p.id == "codex" && no_short))
+        });
+    }
+    providers.retain(|p| !p.windows.is_empty());
+    providers
+}
+
+pub(crate) fn read_raw() -> Vec<UsageProvider> {
     let Some(home) = std::env::var_os("HOME") else {
         return Vec::new();
     };
@@ -46,8 +79,10 @@ fn decode(bytes: &[u8]) -> Vec<UsageProvider> {
     providers
         .into_iter()
         .filter(|provider| {
-            matches!(provider.id.as_str(), "claude" | "codex" | "gemini")
-                && !provider.windows.is_empty()
+            matches!(
+                provider.id.as_str(),
+                "claude" | "codex" | "gemini" | "agy" | "antigravity"
+            ) && !provider.windows.is_empty()
                 && provider
                     .windows
                     .iter()

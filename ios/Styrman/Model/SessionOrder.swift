@@ -127,3 +127,72 @@ final class SessionOrder {
         ids = next
     }
 }
+
+/// Keyboard navigation uses the crew's displayed positions when both agents
+/// are on the crew, otherwise the same chronological order as FamilyHost.
+enum AgentNavigation {
+    static func shouldSwitch(text: String, forced: Bool) -> Bool {
+        forced || text.isEmpty
+    }
+
+    /// Pairwise ordering used by the conversation transition as well as navigation.
+    static func neighbourDirection(from a: String, to b: String, sessions: [SessionSummary],
+                                   crewPosition: (String, String) -> (Int, Int)?) -> Int? {
+        if let (pa, pb) = crewPosition(a, b) { return pb > pa ? 1 : -1 }
+        guard let sa = sessions.first(where: { $0.id == a }),
+              let sb = sessions.first(where: { $0.id == b }),
+              let cwd = sa.cwd, cwd == sb.cwd else { return nil }
+        return (sb.createdMs, sb.id) > (sa.createdMs, sa.id) ? 1 : -1
+    }
+
+    static func target(from id: String, direction: Int, sessions: [SessionSummary],
+                       position: (String) -> Int?) -> String? {
+        guard let current = sessions.first(where: { $0.id == id }), let cwd = current.cwd else { return nil }
+        let peers = sessions.filter { candidate in
+            candidate.cwd == cwd && candidate.id != id &&
+                neighbourDirection(from: id, to: candidate.id, sessions: sessions, crewPosition: { a, b in
+                    guard let pa = position(a), let pb = position(b) else { return nil }
+                    return (pa, pb)
+                }) == direction
+        }
+        if let here = position(id) {
+            let crew = peers.compactMap { s in position(s.id).map { (s.id, $0) } }
+            if let closest = crew.min(by: { abs($0.1 - here) < abs($1.1 - here) }) { return closest.0 }
+        }
+        let ordered = peers.sorted { ($0.createdMs, $0.id) < ($1.createdMs, $1.id) }
+        return direction < 0 ? ordered.last?.id : ordered.first?.id
+    }
+}
+
+/// The visible conversation supplies these commands to the Go menu.
+struct AgentKeyboardCommands {
+    let plain: Bool
+    let previous: (() -> Void)?
+    let next: (() -> Void)?
+}
+
+extension FocusedValues {
+    @Entry var agentKeyboardCommands: AgentKeyboardCommands?
+}
+
+struct AgentNavigationCommands: View {
+    @FocusedValue(\.agentKeyboardCommands) private var navigation
+
+    var body: some View {
+        Group {
+            Button("Previous Agent") { navigation?.previous?() }
+                .keyboardShortcut(.leftArrow, modifiers: .command)
+                .disabled(navigation?.plain != true || navigation?.previous == nil)
+            Button("Next Agent") { navigation?.next?() }
+                .keyboardShortcut(.rightArrow, modifiers: .command)
+                .disabled(navigation?.plain != true || navigation?.next == nil)
+            Divider()
+            Button("Previous Agent (Always)") { navigation?.previous?() }
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                .disabled(navigation?.previous == nil)
+            Button("Next Agent (Always)") { navigation?.next?() }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                .disabled(navigation?.next == nil)
+        }
+    }
+}

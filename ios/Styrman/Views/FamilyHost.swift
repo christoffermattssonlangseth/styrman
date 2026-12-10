@@ -13,6 +13,7 @@ struct FamilyHost: View {
     /// Told which session is showing after a swap from inside (the Mac's sidebar
     /// highlights it).
     var onShow: ((String) -> Void)? = nil
+    var showsHeader = true
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var current: String?
@@ -25,7 +26,7 @@ struct FamilyHost: View {
     var body: some View {
         let id = current ?? start
         VStack(spacing: 0) {
-            header(for: id)
+            if showsHeader { header(for: id) }
             ZStack {
                 SessionDetailView(sessionId: id, familyHeader: false)
                     .id(id)
@@ -101,10 +102,8 @@ struct FamilyHost: View {
     /// folder, older to the left.
     nonisolated static func neighbourEdge(from a: String, to b: String, in sessions: [SessionSummary],
                                           crewPosition: (String, String) -> (Int, Int)?) -> Edge? {
-        if let (pa, pb) = crewPosition(a, b) { return edge(from: pa, to: pb) }
-        guard let sa = sessions.first(where: { $0.id == a }), let sb = sessions.first(where: { $0.id == b }),
-              let ca = sa.cwd, ca == sb.cwd else { return nil }
-        return (sb.createdMs, sb.id) > (sa.createdMs, sa.id) ? .trailing : .leading
+        AgentNavigation.neighbourDirection(from: a, to: b, sessions: sessions, crewPosition: crewPosition)
+            .map { $0 > 0 ? .trailing : .leading }
     }
 
     /// Pure: which side the next session comes in from, by strip positions.

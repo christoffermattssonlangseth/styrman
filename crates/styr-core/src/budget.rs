@@ -8,6 +8,40 @@ use serde::{Deserialize, Serialize};
 /// The agents budgets are kept for, as `styr` names them.
 pub const AGENTS: [&str; 3] = ["claude", "codex", "agy"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageSettings {
+    pub reserve_percent: u8,
+    pub wait_minutes: u32,
+    pub timeout_minutes: u32,
+}
+
+impl Default for UsageSettings {
+    fn default() -> Self {
+        Self {
+            reserve_percent: 70,
+            wait_minutes: 180,
+            timeout_minutes: 10,
+        }
+    }
+}
+
+impl UsageSettings {
+    pub fn reserve_reason(&self, budget: &AgentBudget) -> Option<String> {
+        if budget.agent != "claude" {
+            return None;
+        }
+        let weekly = budget.windows.iter().find(|w| w.kind == "weekly")?;
+        let used = weekly.used_fraction * 100.0;
+        (used > f64::from(self.reserve_percent)).then(|| {
+            format!(
+                "Claude weekly usage is {used:.0}% (reserve threshold {}%)",
+                self.reserve_percent
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Budget {
     pub at_ms: i64,
@@ -24,6 +58,10 @@ pub struct AgentBudget {
     /// The agent said it hit its limit; this is when it said it resets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<BudgetOut>,
+    /// Most recent successful check. A print-mode success establishes availability,
+    /// but does not measure a percentage in any usage window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_ok_ms: Option<i64>,
     /// Installed and checked by Styrman (`styr agents`).
     #[serde(default)]
     pub installed: bool,
@@ -38,9 +76,40 @@ pub struct BudgetWindow {
     pub used_fraction: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_ms: Option<i64>,
-    /// "karv", "codex-log".
+    /// "karv", "agent log", "agent error", "probe" or "assumed".
     pub source: String,
     pub observed_at_ms: i64,
+    #[serde(default)]
+    pub confidence: Confidence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl BudgetWindow {
+    /// Effective reading after a known reset, until a fresh measurement arrives.
+    pub fn at(&self, now: i64) -> Self {
+        match self.resets_at_ms {
+            Some(reset) if reset <= now && self.observed_at_ms < reset => Self {
+                used_fraction: 0.0,
+                source: "assumed".into(),
+                observed_at_ms: reset,
+                confidence: Confidence::Low,
+                ..self.clone()
+            },
+            _ => self.clone(),
+        }
+    }
+
+    pub fn uncertain(&self, now: i64) -> bool {
+        self.source == "assumed" || now.saturating_sub(self.observed_at_ms) > 7_200_000
+    }
 }
 
 /// An agent out of budget: from its own message.
@@ -64,6 +133,21 @@ impl BudgetOut {
             None => now - self.seen_at_ms < 5 * 3_600_000,
         }
     }
+}
+
+/// A fresh agent snapshot containing only the weekly window is evidence that
+/// the plan has no five-hour window (rather than a missing Karv reading).
+pub fn weekly_only(windows: &[BudgetWindow], now: i64) -> bool {
+    !windows.is_empty()
+        && windows
+            .iter()
+            .all(|w| w.kind == "weekly" && !w.uncertain(now))
+}
+
+/// Reject a mislabeled five-hour meter even if time has passed since Karv
+/// observed it.
+pub fn valid_karv_window(kind: &str, reset: i64, observed: i64, now: i64) -> bool {
+    kind != "5h" || reset <= observed.min(now).saturating_add(5 * 3_600_000)
 }
 
 /// A window's kind from its length.
@@ -94,6 +178,7 @@ impl AgentBudget {
             agent: agent.into(),
             windows: Vec::new(),
             out: None,
+            probe_ok_ms: None,
             installed: false,
             verified: false,
         }
@@ -126,11 +211,21 @@ impl AgentBudget {
 
     /// Share used in a window at `now`: none once it has reset.
     fn used(w: &BudgetWindow, now: i64) -> f64 {
-        if w.resets_at_ms.is_some_and(|r| r <= now) {
+        if w.resets_at_ms
+            .is_some_and(|r| r <= now && w.observed_at_ms < r)
+        {
             0.0
         } else {
             w.used_fraction
         }
+    }
+
+    pub fn probe_confirms_availability(&self, window: &BudgetWindow, now: i64) -> bool {
+        self.probe_ok_ms.is_some_and(|at| {
+            window.uncertain(now)
+                && at >= window.observed_at_ms
+                && now.saturating_sub(at) < 30 * 60_000
+        })
     }
 
     /// Room left (0..=1) at `now`: the tightest window; None when nothing is known.
@@ -140,6 +235,7 @@ impl AgentBudget {
         }
         self.windows
             .iter()
+            .filter(|w| w.used_fraction < 1.0 || !self.probe_confirms_availability(w, now))
             .map(|w| 1.0 - Self::used(w, now))
             .reduce(f64::min)
             .map(|r| r.clamp(0.0, 1.0))
@@ -149,14 +245,19 @@ impl AgentBudget {
     pub fn line(&self, now: i64, clock: impl Fn(i64) -> String) -> String {
         let mut parts = Vec::new();
         if let Some(o) = self.out.as_ref().filter(|o| o.active(now)) {
-            parts.push(match o.until_ms {
+            let out = match o.until_ms {
                 Some(t) => format!("OUT until {}", clock(t)),
                 None => "OUT (reset time not given)".into(),
-            });
+            };
+            parts.push(format!("{out} [{}, {}]", o.source, age(now - o.seen_at_ms)));
+        }
+        if let Some(at) = self.probe_ok_ms {
+            parts.push(format!("probe succeeded {}", age(now - at)));
         }
         for w in &self.windows {
+            let w = w.at(now);
             let reset = w.resets_at_ms.filter(|r| *r > now);
-            let pct = (Self::used(w, now) * 100.0).round();
+            let pct = (w.used_fraction * 100.0).round();
             let mut s = format!("{} {pct}%", w.kind);
             if let Some(r) = reset {
                 s.push_str(&format!(" (resets {})", clock(r)));
@@ -279,15 +380,23 @@ pub fn limit_text(kind: &crate::event::EventKind) -> Option<&str> {
     }
 }
 
+fn quota_429(low: &str) -> bool {
+    low.contains("http 429")
+        && low
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word, "quota" | "limit" | "limits"))
+}
+
 /// A reply that opens with a limit phrase, as agents' own notices do ("You've hit
 /// your limit · resets 3pm", "Claude AI usage limit reached|…").
 fn leads_with_limit(text: &str) -> bool {
     let low = text.to_lowercase();
-    LIMIT_PHRASES
-        .iter()
-        .filter_map(|p| low.find(p))
-        // In the opening words, with no sentence before it ("I stopped there: …").
-        .any(|at| at < 40 && !low[..at].contains([':', '.', '!', '?', '\n']))
+    (low.trim_start().starts_with("http 429") && quota_429(&low))
+        || LIMIT_PHRASES
+            .iter()
+            .filter_map(|p| low.find(p))
+            // In the opening words, with no sentence before it ("I stopped there: …").
+            .any(|at| at < 40 && !low[..at].contains([':', '.', '!', '?', '\n']))
 }
 
 /// Whether `text` is an agent saying it ran out, and until when. `now_ms` and
@@ -298,7 +407,7 @@ pub fn limit_hit(text: &str, now_ms: i64, offset_secs: i64) -> Option<LimitHit> 
         return None;
     }
     let low = text.to_lowercase();
-    if !LIMIT_PHRASES.iter().any(|p| low.contains(p)) {
+    if !quota_429(&low) && !LIMIT_PHRASES.iter().any(|p| low.contains(p)) {
         return None;
     }
     // Claude Code's old form: "Claude AI usage limit reached|1796772044".
@@ -342,7 +451,8 @@ fn reset_time(low: &str, now_ms: i64, offset: i64) -> Option<i64> {
         .trim()
         .trim_end_matches('.');
     if key.ends_with("in ") || key == "reset after " || rest.starts_with("in ") {
-        return duration(rest.trim_start_matches("in ")).map(|d| now_ms + d * 1000);
+        return duration(rest.trim_start_matches("in "))
+            .and_then(|d| now_ms.checked_add(d.checked_mul(1000)?));
     }
     clock_time(rest, now_ms, offset)
 }
@@ -392,7 +502,7 @@ fn duration(s: &str) -> Option<i64> {
             "s" | "sec" | "secs" | "second" | "seconds" => 1,
             _ => return None,
         };
-        total += n * unit;
+        total = total.checked_add(n.checked_mul(unit)?)?;
         any = true;
     }
     any.then_some(total)
@@ -651,6 +761,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn http_429_requires_quota_evidence() {
+        assert!(limit_hit("WebFetch failed: HTTP 429 from example.com", 1, 0).is_none());
+        assert!(limit_hit("HTTP 429 Too Many Requests", 1, 0).is_none());
+        assert!(limit_hit("HTTP 429: Individual quota reached", 1, 0).is_some());
+        assert!(limit_hit("HTTP 429: usage limit", 1, 0).is_some());
+    }
+
+    #[test]
+    fn post_reset_observation_keeps_actual_usage() {
+        let mut w = win("weekly", 0.45);
+        let reset = w.resets_at_ms.unwrap();
+        assert_eq!(w.at(reset).used_fraction, 0.0);
+        w.observed_at_ms = reset;
+        assert_eq!(w.at(reset).used_fraction, 0.45);
+        w.observed_at_ms += 1;
+        let mut a = AgentBudget::new("codex");
+        a.add(w.clone());
+        assert_eq!(w.at(reset + 1), w);
+        assert_eq!(a.room(reset + 1), Some(0.55));
+    }
+
     fn win(kind: &str, used: f64) -> BudgetWindow {
         BudgetWindow {
             kind: kind.into(),
@@ -658,6 +790,7 @@ mod tests {
             resets_at_ms: Some(now() + 3_600_000),
             source: "karv".into(),
             observed_at_ms: now() - 60_000,
+            confidence: Confidence::Medium,
         }
     }
 

@@ -53,6 +53,14 @@ pub struct Field {
     pub name: String,
     pub label: String,
     pub kind: FieldKind,
+    #[serde(default = "required_by_default")]
+    pub required: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "field_default"
+    )]
+    pub default: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -61,6 +69,29 @@ pub struct Field {
     pub min: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+}
+
+fn required_by_default() -> bool {
+    true
+}
+
+// Accept natural TOML scalar defaults, but keep the wire format and all
+// rendered inputs as strings.
+fn field_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scalar {
+        Text(String),
+        Boolean(bool),
+        Integer(i64),
+        Number(f64),
+    }
+    Ok(Option::<Scalar>::deserialize(d)?.map(|value| match value {
+        Scalar::Text(s) => s,
+        Scalar::Boolean(b) => b.to_string(),
+        Scalar::Integer(n) => n.to_string(),
+        Scalar::Number(n) => n.to_string(),
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -79,7 +79,7 @@ impl Notification {
         if let Some(c) = self.category {
             aps["category"] = c.into();
         }
-        if self.session.is_some() {
+        if self.session.is_some() || self.category == Some("USAGE_DECISION") {
             aps["mutable-content"] = 1.into();
         }
         let mut p = serde_json::json!({ "aps": aps });
@@ -601,8 +601,9 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
     match category {
         None => true,
         Some(
-            "PERMISSION" | "PERMISSION_REMINDER" | "QUESTION" | "TURN_FAILED" | "ADMIN" | "AGENT_UPDATE" | "DECK"
-            | "HANDOFF" | "BRIEF" | "BUDGET" | "JOB",
+            "PERMISSION" | "PERMISSION_REMINDER" | "QUESTION" | "TURN_FAILED" | "ADMIN"
+            | "AGENT_UPDATE" | "DECK" | "HANDOFF" | "BRIEF" | "BUDGET" | "JOB"
+            | "USAGE_DECISION" | "USAGE_RESULT",
         ) => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
@@ -661,6 +662,8 @@ impl Daemon {
             // An agent update is about this Mac: for its owner's phones, like admin news.
             let can_receive = if matches!(n.category, Some("ADMIN" | "AGENT_UPDATE" | "BRIEF")) {
                 self.can_receive_admin(&d.id)
+            } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
+                self.can_receive_usage(&d.id, n.request.as_deref())
             } else if n.category == Some("JOB") {
                 // A job run is for those who see its repository's jobs, with or
                 // without a session (a run that couldn't start has none).

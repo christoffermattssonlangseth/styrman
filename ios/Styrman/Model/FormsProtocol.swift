@@ -25,7 +25,7 @@ struct SavedRunForm: Decodable, Identifiable, Sendable {
     }
 
     var initialValues: [String: String] {
-        Dictionary(uniqueKeysWithValues: fields.filter { $0.kind == .boolean }.map { ($0.name, "false") })
+        Dictionary(uniqueKeysWithValues: fields.filter { $0.kind == .boolean && $0.defaultValue == nil }.map { ($0.name, "false") })
     }
 
     func validationError(_ values: [String: String]) -> String? {
@@ -43,11 +43,19 @@ struct RunFormField: Decodable, Identifiable, Sendable {
     let choices: [String]?
     let min: Double?
     let max: Double?
+    private let required: Bool?
+    let defaultValue: String?
+    var isRequired: Bool { required ?? true }
     var id: String { name }
+
+    enum CodingKeys: String, CodingKey {
+        case name, label, kind, roots, choices, min, max, required
+        case defaultValue = "default"
+    }
 
     func validationError(_ value: String?) -> String? {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return "Fill in \(label)."
+            return isRequired && defaultValue == nil && kind != .boolean ? "Fill in \(label)." : nil
         }
         guard value.utf8.count <= 4096 else { return "\(label) is too long." }
         switch kind {

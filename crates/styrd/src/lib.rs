@@ -30,6 +30,7 @@ pub mod store;
 pub mod terminals;
 pub mod uploads;
 mod usage;
+mod usage_probe;
 
 use anyhow::{Context, Result, bail};
 use std::fs::File;
@@ -133,6 +134,9 @@ pub async fn run_with(
         Ok(false) => tracing::info!("push notifications off (run `styr push setup`)"),
         Err(e) => tracing::warn!("push notifications off: {e:#}"),
     }
+    if let Err(error) = daemon.recover_usage_queue() {
+        tracing::warn!(%error, "could not recover queued usage starts");
+    }
     daemon.resume_nights();
     let dispatcher = tokio::spawn(daemon::pipeline::run(daemon.clone(), stop_rx.clone()));
     let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
@@ -140,6 +144,7 @@ pub async fn run_with(
     let follower = tokio::spawn(follow::run(daemon.clone(), stop_rx.clone()));
     let agent_watch = tokio::spawn(daemon::agent_watch::run(daemon.clone(), stop_rx.clone()));
     let brief_push = tokio::spawn(daemon::morning::run(daemon.clone(), stop_rx.clone()));
+    let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
     let jobs = tokio::spawn(daemon::jobs::run(daemon.clone(), stop_rx.clone()));
     let reaper = {
         let d = daemon.clone();
@@ -169,6 +174,7 @@ pub async fn run_with(
     let _ = agent_watch.await;
     let _ = brief_push.await;
     let _ = jobs.await;
+    let _ = usage.await;
     let _ = reaper.await;
     // Every change to the prompt queues is in the store before stopping.
     keeper.flush_queues();

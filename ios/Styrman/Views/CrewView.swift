@@ -1,5 +1,5 @@
 // Crew view (idea 10):
-// 1. CrewStripView: compact ~64 pt strip at the top of a session with helpers
+// 1. CrewStripView: compact web at the top of a session with helpers
 //    or an `askedBy` peer — lead in the middle, helpers around it, thin lines
 //    with travelling dots for `styr ask` & replies, slow pulse while working,
 //    amber glow when waiting for you, dashed line for cross-project `askedBy`.
@@ -149,164 +149,318 @@ struct CrewEdgeLine: View {
     }
 }
 
-// MARK: - 1. Compact Crew Strip (Top of Session)
+// MARK: - 1. Crew web
 
 struct CrewStripView: View {
     let graph: CrewGraph
     /// Optional fixed phase (0...1) for deterministic snapshot rendering.
     var fixturePhase: Double? = nil
 
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.openInFamily) private var openInFamily
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    /// The "you are here" pill glides from one agent to the next when you switch.
-    @Namespace private var here
+    @State private var expanded = false
+    @State private var destination: String?
+    @State private var coverTarget: String?
 
     var body: some View {
         VStack(spacing: 0) {
-            if let fixturePhase {
-                stripContent(phase: fixturePhase)
-            } else if reduceMotion {
-                stripContent(phase: 0.5)
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                    let t = timeline.date.timeIntervalSinceReferenceDate
-                    let phase = (t / 2.2).truncatingRemainder(dividingBy: 1.0)
-                    stripContent(phase: phase)
-                }
-            }
+            CrewWeb(graph: graph, fixturePhase: fixturePhase, onExpand: { expanded = true })
+                .frame(height: sizeClass == .regular ? 132 : 88)
             Divider().overlay(Theme.hairline)
         }
+        .frame(maxWidth: Theme.readingWidth)
+        .frame(maxWidth: .infinity)
         .background(Theme.canvas)
+        .fullScreenCover(isPresented: $expanded, onDismiss: {
+            if let target = coverTarget {
+                coverTarget = nil
+                if let openInFamily { openInFamily(target) } else { destination = target }
+            }
+        }) {
+            ExpandedCrewWeb(graph: graph, fixturePhase: fixturePhase) { target in
+                coverTarget = target
+                expanded = false
+            } onClose: {
+                expanded = false
+            }
+            .waitingPresentation(presented: true)
+        }
+        // The standalone detail uses the same destination as the original strip.
+        .navigationDestination(item: $destination) { id in
+            FamilyHost(start: id, elsewhere: { destination = $0 })
+        }
     }
+}
 
-    private func stripContent(phase: Double) -> some View {
-        let edgeWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 16 : 18
+/// Both sizes use the same geometry, ink threads, and accessible, real buttons.
+/// Only the single clock drives the ink and the node halos.
+private struct CrewWeb: View {
+    let graph: CrewGraph
+    var fixturePhase: Double? = nil
+    var expanded = false
+    var helpers: [CrewMember]? = nil
+    var onSelect: ((String) -> Void)? = nil
+    var onExpand: (() -> Void)? = nil
 
-        // A fixed row (not a scroller), so long names shorten and every agent stays in view.
-        return Group {
-            HStack(spacing: 0) {
-                // Cross-project "Asked by" peer hanging off a dashed line on the left.
-                if let askedBy = graph.askedBy {
-                    nodeButton(askedBy, subtitle: askedBy.session.repoName, phase: phase)
-                    CrewEdgeLine(
-                        kind: .askedBy,
-                        traffic: askedBy.traffic,
-                        color: Theme.color(for: askedBy.session.agent),
-                        phase: phase,
-                        leadOnRight: true,
-                        reduceMotion: reduceMotion
-                    )
-                    .frame(width: edgeWidth)
-                }
+    @Environment(\.openInFamily) private var openInFamily
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var inspected: CrewMember?
 
-                // Helpers on the left of the centred lead.
-                ForEach(graph.leftHelpers) { helper in
-                    nodeButton(helper, subtitle: helper.shortLabel, phase: phase)
-                    CrewEdgeLine(
-                        kind: .helper,
-                        traffic: helper.traffic,
-                        color: helper.isWaitingForUser ? Theme.attention : Theme.color(for: helper.session.agent),
-                        phase: phase,
-                        leadOnRight: true,
-                        reduceMotion: reduceMotion
-                    )
-                    .frame(width: edgeWidth)
-                }
-
-                // Lead avatar in the middle.
-                nodeButton(graph.lead, subtitle: graph.lead.shortLabel, isLead: true, phase: phase)
-
-                // Helpers on the right of the centred lead.
-                ForEach(graph.rightHelpers) { helper in
-                    CrewEdgeLine(
-                        kind: .helper,
-                        traffic: helper.traffic,
-                        color: helper.isWaitingForUser ? Theme.attention : Theme.color(for: helper.session.agent),
-                        phase: phase,
-                        leadOnRight: false,
-                        reduceMotion: reduceMotion
-                    )
-                    .frame(width: edgeWidth)
-                    nodeButton(helper, subtitle: helper.shortLabel, phase: phase)
-                }
-
-                // More helpers than fit: a count, never a wider strip.
-                if graph.hiddenHelperCount > 0 {
-                    Text("+\(graph.hiddenHelperCount)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Theme.textSecondary)
-                        .padding(.leading, 6)
-                        .fixedSize()
-                        .accessibilityLabel("\(graph.hiddenHelperCount) more helpers")
+    var body: some View {
+        GeometryReader { geometry in
+            let layout = CrewWebLayout(graph: graph, size: geometry.size, expanded: expanded, helpers: helpers)
+            Group {
+                if let fixturePhase {
+                    content(layout, phase: fixturePhase)
+                } else if reduceMotion || !layout.nodes.contains(where: {
+                    $0.member.isWaitingForUser || $0.member.isWorking || $0.member.traffic != .none
+                }) {
+                    content(layout, phase: 0.5)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { tick in
+                        let phase = (tick.date.timeIntervalSinceReferenceDate / 2.2)
+                            .truncatingRemainder(dividingBy: 1)
+                        content(layout, phase: phase)
+                    }
                 }
             }
-            .padding(.horizontal, Theme.Spacing.lg)
-            .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 30 : 24)
-            .frame(maxWidth: .infinity, alignment: .center)
+            .overlay(alignment: .trailing) {
+                if let onExpand {
+                    Button(action: onExpand) {
+                        VStack(spacing: 3) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 13, weight: .medium))
+                            if graph.hiddenHelperCount > 0 {
+                                Text("+\(graph.hiddenHelperCount)")
+                                    .font(.caption2.monospacedDigit())
+                            }
+                        }
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(graph.hiddenHelperCount > 0
+                        ? "Expand crew, \(graph.hiddenHelperCount) more helpers" : "Expand crew")
+                }
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .clipped()
+        .popover(item: $inspected) { member in
+            VStack(alignment: .leading, spacing: 8) {
+                Text(member.shortLabel).font(.headline)
+                Text(statusDescription(member.session.status))
+                    .foregroundStyle(member.isWaitingForUser ? Theme.attention : Theme.textSecondary)
+                Text(member.session.activity ?? member.session.title ?? "No task reported")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            .padding(20)
+            .frame(idealWidth: 260)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func content(_ layout: CrewWebLayout, phase: Double) -> some View {
+        ZStack(alignment: .topLeading) {
+            CrewWebInk(layout: layout, phase: phase, reduceMotion: reduceMotion)
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+
+            if !expanded, let current = layout.nodes.first(where: { $0.member.isCurrent }) {
+                let label = current.member.shortLabel
+                let width = min(CGFloat(100), max(44, CGFloat(label.count) * 6 + 12))
+                let size = CGSize(width: width, height: 17)
+                Text(label)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 5)
+                    .frame(width: size.width, height: size.height)
+                    .foregroundStyle(Theme.textPrimary)
+                    .background {
+                        Capsule().fill(Theme.canvas)
+                        Capsule().fill(Theme.color(for: current.member.session.agent).opacity(0.12))
+                        Capsule().strokeBorder(Theme.color(for: current.member.session.agent).opacity(0.45), lineWidth: 0.75)
+                    }
+                    .position(layout.markerCenter(for: current, size: size))
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: current.id)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+            }
+
+            ForEach(layout.nodes) { node in
+                nodeButton(node, phase: phase)
+                    .position(node.center)
+                    .accessibilitySortPriority(node.member.role == .lead ? 3 : node.member.role == .helper ? 2 : 1)
+
+                if expanded || node.member.role == .askedBy {
+                    Text(node.member.role == .askedBy
+                         ? "Asked by" + (expanded ? " · \(node.member.shortLabel)" : "")
+                         : node.member.shortLabel)
+                        .font(.system(size: expanded ? 12 : 9, weight: node.member.isCurrent ? .semibold : .regular))
+                        .foregroundStyle(node.member.isWaitingForUser ? Theme.attention : Theme.textSecondary)
+                        .lineLimit(1)
+                        .frame(width: expanded ? 82 : 48)
+                        .padding(.vertical, 2)
+                        .background(Theme.canvas, in: Capsule())
+                        .position(x: node.center.x, y: node.center.y + node.frame.height / 2 + 8)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
     }
 
     @ViewBuilder
-    private func nodeButton(_ member: CrewMember, subtitle: String, isLead: Bool = false, phase: Double) -> some View {
-        // The one you're in is plain to see: its name beside it, on a pill in its
-        // agent's colour. The others are icons, a little faded (one waiting for
-        // you keeps its full amber).
-        let color = Theme.color(for: member.session.agent)
-        let content = HStack(spacing: 4) {
-            CrewNodeAvatar(
-                member: member,
-                size: isLead ? 18 : 15,
-                phase: phase,
-                reduceMotion: reduceMotion
-            )
-            if member.isCurrent {
-                // Short, so the pill hugs it: a long session name is cut.
-                Text(subtitle.count > 16 ? subtitle.prefix(15) + "…" : subtitle)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-        }
-        .padding(.vertical, member.isCurrent ? 1 : 2)
-        .padding(.leading, member.isCurrent ? 3 : 4)
-        .padding(.trailing, member.isCurrent ? 7 : 4)
-        .background {
-            if member.isCurrent {
-                Capsule().fill(color.opacity(0.12))
-                    .overlay(Capsule().strokeBorder(color.opacity(0.4), lineWidth: 0.75))
-                    .matchedGeometryEffect(id: "here", in: here)
-            }
-        }
-        .opacity(member.isCurrent || member.isWaitingForUser ? 1 : 0.55)
-        .contentShape(Rectangle())
+    private func nodeButton(_ node: CrewWebLayout.Node, phase: Double) -> some View {
+        let member = node.member
+        let content = CrewNodeAvatar(member: member, size: node.avatarSize,
+                                     phase: phase, reduceMotion: reduceMotion)
+            .dynamicTypeSize(.large)
+            .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        let label = "\(member.shortLabel), \(statusDescription(member.session.status))"
+            + (member.isCurrent ? ", current session" : "")
+            + (member.role == .askedBy ? ", asked by" : "")
 
-        if member.isCurrent {
-            content
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(subtitle), current session, \(statusDescription(member.session.status))")
-        } else if let openInFamily {
-            Button { openInFamily(member.id) } label: { content }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open \(subtitle), \(statusDescription(member.session.status))")
-        } else {
-            NavigationLink(value: member.id) { content }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open \(subtitle), \(statusDescription(member.session.status))")
+        Group {
+            if member.isCurrent {
+                Button {
+                    if member.role == .lead, let onExpand { onExpand() }
+                    else { inspected = member }
+                } label: { content }
+                .accessibilityHint(member.role == .lead && onExpand != nil ? "Expand crew" : "Show details")
+            } else if let select = onSelect ?? openInFamily {
+                Button { select(member.id) } label: { content }
+                    .accessibilityHint("Switch to \(member.shortLabel)")
+            } else {
+                NavigationLink(value: member.id) { content }
+                    .accessibilityHint("Switch to \(member.shortLabel)")
+            }
         }
+        .buttonStyle(.plain)
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+            inspected = member
+        })
+        .accessibilityLabel(label)
+        .accessibilityAction(named: Text("Show details")) { inspected = member }
     }
 
     private func statusDescription(_ status: SessionStatus) -> String {
         switch status {
-        case .needsApproval: "waiting for approval"
-        case .working: "working"
-        case .waiting: "waiting"
-        case .error: "stopped with an error"
-        case .done: "finished"
-        default: "idle"
+        case .needsApproval: "Waiting for your approval"
+        case .working: "Working"
+        case .waiting: "Waiting"
+        case .error: "Stopped with an error"
+        case .done: "Finished"
+        default: "Idle"
+        }
+    }
+}
+
+private struct CrewWebInk: View {
+    let layout: CrewWebLayout
+    let phase: Double
+    let reduceMotion: Bool
+
+    var body: some View {
+        Canvas { ctx, _ in
+            let c = layout.center
+            let rx = layout.radii.width
+            let ry = layout.radii.height
+            // Three subtly asymmetric loops, like silk caught in an ink sketch.
+            for (index, scale) in [0.38, 0.68, 1.0].enumerated() {
+                var ring = Path()
+                for i in 0...96 {
+                    let angle = Double(i) * 2 * .pi / 96
+                    let irregularity = 1 + 0.026 * sin(5 * angle + Double(index)) + 0.02 * cos(3 * angle)
+                    let p = CGPoint(x: c.x + rx * scale * irregularity * cos(angle),
+                                    y: c.y + ry * scale * irregularity * sin(angle))
+                    if i == 0 { ring.move(to: p) } else { ring.addLine(to: p) }
+                }
+                ring.closeSubpath()
+                ctx.stroke(ring, with: .color(Theme.textSecondary.opacity(0.20)),
+                           style: StrokeStyle(lineWidth: 0.65, lineCap: .round, lineJoin: .round))
+            }
+            for node in layout.nodes where node.member.role != .lead {
+                let m = node.member
+                let end = node.center
+                let start = m.role == .askedBy ? CGPoint(x: c.x - rx, y: c.y) : c
+                let dx = end.x - start.x, dy = end.y - start.y
+                let length = max(1, hypot(dx, dy))
+                let wobble = m.isWorking && !reduceMotion ? 2.2 * sin(phase * 4 * .pi) : 0.5
+                func point(_ t: CGFloat) -> CGPoint {
+                    let bend = wobble * sin(t * .pi)
+                    return CGPoint(x: start.x + dx * t - dy / length * bend,
+                                   y: start.y + dy * t + dx / length * bend)
+                }
+                var thread = Path()
+                thread.move(to: start)
+                for i in 1...16 { thread.addLine(to: point(CGFloat(i) / 16)) }
+                let color = m.isWaitingForUser ? Theme.attention : Theme.color(for: m.session.agent)
+                let opacity: Double = m.isDone ? 0.18 : m.isWaitingForUser ? 0.85 : 0.48
+                ctx.stroke(thread, with: .color((m.isWaitingForUser ? color : Theme.textSecondary).opacity(opacity)),
+                           style: StrokeStyle(lineWidth: m.isWaitingForUser ? 1.3 : 0.85, lineCap: .round,
+                                              dash: m.role == .askedBy ? [4, 3] : []))
+                if m.traffic != .none {
+                    // Asked-by traffic is measured from the external asker, so reverse it.
+                    let outward = (m.traffic == .outbound) != (m.role == .askedBy)
+                    let progress = reduceMotion ? 0.5 : (outward ? phase : 1 - phase)
+                    let p = point(0.14 + 0.72 * progress)
+                    ctx.fill(Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)),
+                             with: .color(color.opacity(0.2)))
+                    ctx.fill(Path(ellipseIn: CGRect(x: p.x - 1.8, y: p.y - 1.8, width: 3.6, height: 3.6)),
+                             with: .color(color))
+                }
+            }
+        }
+    }
+}
+
+private struct ExpandedCrewWeb: View {
+    let graph: CrewGraph
+    var fixturePhase: Double?
+    let onSelect: (String) -> Void
+    let onClose: () -> Void
+    @State private var page = 0
+
+    private let pageSize = 8
+    private var pageCount: Int { max(1, (graph.helpers.count + pageSize - 1) / pageSize) }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Crew").font(.title2.weight(.semibold))
+                    Text("\(graph.helpers.count) helpers · \(graph.lead.shortLabel)")
+                        .font(.subheadline).foregroundStyle(Theme.textSecondary)
+                }
+                Spacer()
+                Button("Close", action: onClose)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding()
+            CrewWeb(graph: graph, fixturePhase: fixturePhase, expanded: true,
+                    helpers: Array(graph.helpers.dropFirst(page * pageSize).prefix(pageSize)),
+                    onSelect: onSelect)
+                .frame(maxWidth: 900, maxHeight: 560)
+            if pageCount > 1 {
+                HStack(spacing: 20) {
+                    Button("Previous", systemImage: "chevron.left") { page -= 1 }
+                        .disabled(page == 0)
+                    Text("\(page + 1) / \(pageCount)").monospacedDigit()
+                    Button("Next", systemImage: "chevron.right") { page += 1 }
+                        .disabled(page + 1 == pageCount)
+                }
+                .font(.subheadline)
+            }
+            Text("Tap an agent to switch · Hold for details")
+                .font(.footnote).foregroundStyle(Theme.textSecondary)
+                .padding(.bottom, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.canvas)
+        .onAppear {
+            if let index = graph.helpers.firstIndex(where: \.isCurrent) { page = index / pageSize }
         }
     }
 }

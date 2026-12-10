@@ -37,6 +37,7 @@ struct SettingsView: View {
 
     private var form: some View {
         Form {
+            WorkbenchLayoutSetting()
             Stepper("Approval reminder: \(reminderMinutes) min", value: $reminderMinutes, in: 1...30)
                 .onChange(of: reminderMinutes) { _, minutes in
                     for connection in machines.all { connection.reminderMinutes = minutes }

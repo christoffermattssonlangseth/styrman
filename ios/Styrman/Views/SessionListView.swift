@@ -299,6 +299,12 @@ struct SessionListView: View {
                         showInbox = true
                     }
                 }
+                .onChange(of: machines.requestedUsage, initial: true) { _, open in
+                    if open {
+                        showUsage = true
+                        machines.requestedUsage = false
+                    }
+                }
                 .onChange(of: machines.requestedMorningBrief, initial: true) { _, open in
                     if open {
                         machines.requestedMorningBrief = false
@@ -399,6 +405,12 @@ struct SessionListView: View {
             #endif
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
+            ForEach(machines.all, id: \.credentials?.deviceId) { conn in
+                ForEach(conn.usageStarts.filter { $0.state.pending || $0.state == .launching }) { start in
+                    UsageStartRow(start: start) { conn.decideUsageStart(start.id, choice: $0) }
+                        .plainRow(top: 4, bottom: 4)
+                }
+            }
             let shownDecks = machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
             if shownDecks.count > 1 {
                 DeckGroupHeader(

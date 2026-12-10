@@ -35,6 +35,16 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             }
             return
         }
+        if category == "USAGE_DECISION", let id = info["request"] as? String {
+            let box = Box(service: self, content: mutable, unchanged: request.content)
+            Task.detached {
+                guard let (creds, start) = await UsageStartAPI.machine(for: id) else {
+                    return box.finishUsage(nil, machine: nil)
+                }
+                box.finishUsage(start, machine: creds.deviceId)
+            }
+            return
+        }
         guard let session = info["session"] as? String else {
             contentHandler(request.content)
             return
@@ -88,6 +98,18 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             self.service = service
             self.content = content
             self.unchanged = unchanged
+        }
+
+        func finishUsage(_ start: UsageStart?, machine: String?) {
+            if let machine { content.userInfo["machine"] = machine }
+            if let start, start.state == .asking {
+                content.body = "\(start.title) · \(start.reason)"
+                if let suggested = start.title(for: start.suggested) {
+                    content.subtitle = "Suggested · \(suggested)"
+                }
+                content.categoryIdentifier = UsageDecisionCategories.add(start)
+            }
+            service.finish(content)
         }
 
         func finishAdmin(_ req: AdminRequest?, machine: String?) {
@@ -188,6 +210,32 @@ enum NextStepCategories {
             } + [reply]
             let category = UNNotificationCategory(identifier: id, actions: actions, intentIdentifiers: [],
                                                   hiddenPreviewsBodyPlaceholder: "Finished", options: [])
+            center.setNotificationCategories(kept.union(recent).union([category]))
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 2)
+        return id
+    }
+}
+
+
+enum UsageDecisionCategories {
+    static func add(_ start: UsageStart) -> String {
+        let prefix = "USAGE_DECISION_"
+        let id = prefix + start.id
+        let center = UNUserNotificationCenter.current()
+        let done = DispatchSemaphore(value: 0)
+        center.getNotificationCategories { existing in
+            let kept = existing.filter { !$0.identifier.hasPrefix(prefix) }
+            let recent = existing.filter { $0.identifier.hasPrefix(prefix) && $0.identifier != id }.suffix(15)
+            let actions = [UsageStartChoice.wait, .substitute, .cancel].compactMap { choice in
+                start.title(for: choice).map { title in
+                    UNNotificationAction(identifier: "USAGE_\(choice.rawValue)", title: title,
+                                         options: choice == .cancel ? [.authenticationRequired, .destructive] : [.authenticationRequired])
+                }
+            }
+            let category = UNNotificationCategory(identifier: id, actions: actions, intentIdentifiers: [],
+                                                  hiddenPreviewsBodyPlaceholder: "Usage decision", options: [])
             center.setNotificationCategories(kept.union(recent).union([category]))
             done.signal()
         }

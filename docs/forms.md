@@ -12,7 +12,7 @@ styr forms show microscopy
 styr forms accept microscopy
 ```
 
-The example is also available in [microscopy-form.toml](examples/microscopy-form.toml). Use `styr forms accept` without a slug to review and accept all valid new or changed forms in the current checkout. Acceptance is stored by the daemon for that checkout and slug. The command displays the file changes and any changes to the resolved folder roots. If the file changes again before acceptance, review the new version and rerun the command.
+The example is also available in [microscopy-form.toml](examples/microscopy-form.toml). Use `styr forms accept` without a slug to review and accept all valid new or changed forms in the current checkout. Acceptance is stored by the daemon for that checkout and slug. The command requires an interactive terminal, displays the file changes and any changes to the resolved folder roots, and asks for confirmation. Use `--yes` to skip the question in a terminal; it does not work non-interactively. If the file changes again before acceptance, review the new version and rerun the command.
 
 A form is a single `.styrman/forms/<slug>.toml` file. Use 1–40 letters, digits, hyphens, or underscores for slugs and field names. The file takes these settings.
 
@@ -24,9 +24,9 @@ A form is a single `.styrman/forms/<slug>.toml` file. Use 1–40 letters, digits
 | `worktree` | Set to `true` for the same isolated Git worktree as `styr new --worktree`, starting from the checkout's branch. Defaults to `false`. |
 | `instructions` | Template containing placeholders such as `{{dataset}}`. Each placeholder must name a declared field. Values appear as quoted string literals, with line breaks and markup delimiters escaped. |
 | `allow_edit` | Set to `true` to let the runner edit the rendered instructions before launch. Defaults to `false`. |
-| `runners` | Optional team-mode list of person IDs. Get the IDs with `styr people --json`. An empty list grants no one access to run the form. |
+| `runners` | Optional team-mode list of person IDs. Get the IDs with `styr people --json`. Owners are always allowed; an empty list grants no other person access to run the form. |
 
-Each `[[fields]]` entry has a unique `name`, a `label` for the runner, and a `kind`. All declared fields require a value.
+Each `[[fields]]` entry has a unique `name`, a `label` for the runner, and a `kind`. Fields are required by default. Set `required = false` to allow omission, optionally with a `default` (for example, `default = "DAPI"`, `default = 20`, or `default = true`). The daemon validates and fills defaults; an omitted optional field without a default becomes an empty string, and an omitted boolean defaults to false.
 
 | Kind | Value and settings |
 | --- | --- |
@@ -38,7 +38,7 @@ Each `[[fields]]` entry has a unique `name`, a `label` for the runner, and a `ki
 
 Unknown TOML keys and invalid values are rejected. Changes to the file, including comments, require acceptance before the form can run. A changed symlink target for a picker root also requires acceptance.
 
-In team mode the owner publishes and accepts forms. Running requires workspace access and the same role and session permissions as starting a normal session. When `runners` is set, the runner must also be on that list. Personal mode uses the machine user's existing paired-device or local CLI access.
+In team mode the owner publishes and accepts forms. Running requires workspace access and the same role and session permissions as starting a normal session. When `runners` is set, non-owners must also be on that list. Picker roots only constrain the folder text chosen for the prompt, not the agent’s working directory. The agent runs in the repository or its worktree; owners should choose narrow picker roots. Personal mode uses the machine user's existing paired-device or local CLI access.
 
 ## Run a form
 
@@ -59,4 +59,4 @@ Add `--edit` to edit the rendered text in `$VISUAL` or `$EDITOR` when the form a
 
 ## Find a run
 
-The form's **Runs of this form** page lists earlier runs. From a session, tap **Started from form** to see its inputs, final instructions, runner, and start time. The daemon stores these details with the session ID, so a later edit to the form leaves the run's record intact. `styr forms show <slug>` shows the current definition, acceptance status, and recent runs.
+The form's **Runs of this form** page lists earlier runs. From a session, tap **Started from form** to see its inputs, final instructions, runner, and start time. Members of a workspace can see the history (including inputs and instructions) of runs of its forms; do not put secrets in form inputs or instructions. The daemon stores these details with the session ID, so a later edit to the form leaves the run's record intact. `styr forms show <slug>` shows the current definition, acceptance status, and recent runs.

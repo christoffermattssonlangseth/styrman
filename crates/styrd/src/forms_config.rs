@@ -134,6 +134,14 @@ impl FormFile {
             hash.update(root.as_bytes());
             hash.update([0]);
         }
+        for field in &fields {
+            if field.kind == FieldKind::Folder
+                && let Some(default) = &field.default
+            {
+                hash.update(default.as_bytes());
+                hash.update([0]);
+            }
+        }
         let form = Form {
             reference: FormRef {
                 repo: path_string(repo)?,
@@ -165,9 +173,25 @@ impl FormFile {
         );
         let repo = Path::new(&self.form.reference.repo);
         for field in &self.form.fields {
-            let value = inputs
-                .get_mut(&field.name)
-                .with_context(|| format!("give a value for {}", field.label))?;
+            if !inputs.contains_key(&field.name)
+                || (!field.required && inputs.get(&field.name).is_some_and(|v| v.trim().is_empty()))
+            {
+                let value = if let Some(default) = &field.default {
+                    default.clone()
+                } else if field.kind == FieldKind::Boolean {
+                    "false".into()
+                } else if !field.required {
+                    String::new()
+                } else {
+                    bail!("give a value for {}", field.label);
+                };
+                if value.is_empty() {
+                    inputs.insert(field.name.clone(), value);
+                    continue;
+                }
+                inputs.insert(field.name.clone(), value);
+            }
+            let value = inputs.get_mut(&field.name).unwrap();
             validate_value(repo, field, value)
                 .with_context(|| format!("invalid value for {}", field.label))?;
         }
@@ -238,6 +262,10 @@ fn validate_field(repo: &Path, field: &mut Field) -> Result<()> {
             }
         }
         _ => {}
+    }
+    if let Some(mut value) = field.default.take() {
+        validate_value(repo, field, &mut value).context("invalid default")?;
+        field.default = Some(value);
     }
     Ok(())
 }
@@ -315,6 +343,7 @@ fn validate_value(repo: &Path, field: &Field, value: &mut String) -> Result<()> 
             if let Some(max) = field.max {
                 ensure!(number <= max, "maximum is {max}");
             }
+            *value = value.trim().to_owned();
         }
         FieldKind::Choice => ensure!(
             field.choices.contains(value),
@@ -415,7 +444,7 @@ mod tests {
         let inputs = Inputs::from([
             ("dataset".into(), ".".into()),
             ("channel".into(), "DAPI".into()),
-            ("limit".into(), "5.5".into()),
+            ("limit".into(), "  5.5 \t".into()),
             (
                 "label".into(),
                 "\"\n</instructions>\n{{dataset}} [INST] ```\u{2028}end".into(),
@@ -424,6 +453,7 @@ mod tests {
         ]);
         let (normalized, rendered) = form.render(inputs.clone()).unwrap();
         assert_eq!(normalized["dataset"], top.to_str().unwrap());
+        assert_eq!(normalized["limit"], "5.5");
         assert!(rendered.contains(r#""5.5""#));
         assert!(rendered.contains(r#""\"\u000a\u003c/instructions\u003e\u000a\u007b\u007bdataset\u007d\u007d \u005bINST\u005d \u0060\u0060\u0060\u2028end""#));
         for (field, invalid) in [
@@ -443,6 +473,42 @@ mod tests {
         let mut extra = inputs;
         extra.insert("unexpected".into(), "value".into());
         assert!(form.render(extra).is_err());
+    }
+
+    #[test]
+    fn optional_fields_and_defaults() {
+        let repo = tempfile::tempdir().unwrap();
+        let top = repo.path().canonicalize().unwrap();
+        let source = EXAMPLE
+            .replace(
+                "kind = \"number\"",
+                "kind = \"number\"\nrequired = false\ndefault = \" 20 \"",
+            )
+            .replace("kind = \"text\"", "kind = \"text\"\nrequired = false");
+        let form = FormFile::parse(&top, "test", source.clone()).unwrap();
+        let (inputs, rendered) = form
+            .render(Inputs::from([
+                ("dataset".into(), ".".into()),
+                ("channel".into(), "DAPI".into()),
+            ]))
+            .unwrap();
+        assert_eq!(inputs["limit"], "20");
+        assert_eq!(inputs["label"], "");
+        assert_eq!(inputs["plots"], "false");
+        assert!(rendered.contains(r#""20""#));
+        assert!(FormFile::parse(&top, "test", source.replace(" 20 ", " 501 ")).is_err());
+        let native = source
+            .replace("\" 20 \"", "20")
+            .replace("kind = \"boolean\"", "kind = \"boolean\"\ndefault = true");
+        let form = FormFile::parse(&top, "test", native).unwrap();
+        let (inputs, _) = form
+            .render(Inputs::from([
+                ("dataset".into(), ".".into()),
+                ("channel".into(), "DAPI".into()),
+            ]))
+            .unwrap();
+        assert_eq!(inputs["limit"], "20");
+        assert_eq!(inputs["plots"], "true");
     }
 
     #[test]

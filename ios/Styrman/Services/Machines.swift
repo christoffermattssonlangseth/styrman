@@ -24,6 +24,7 @@ final class Machines {
     var requestedInbox = false
     /// Open the morning brief (from tapping its daily push).
     var requestedMorningBrief = false
+    var requestedUsage = false
     /// Open a card deck straight away (e.g. from tapping a DECK push notification).
     struct RequestedDeck: Identifiable, Equatable, Sendable {
         let id: String

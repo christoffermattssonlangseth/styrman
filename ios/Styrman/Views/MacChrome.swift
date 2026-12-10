@@ -145,6 +145,7 @@ struct WaitingPresentation: ViewModifier {
     @Environment(Machines.self) private var machines
     var sessionId: String? = nil
     var presented = false
+    var onDismiss: (() -> Void)? = nil
     @State private var review: WaitingRequest?
     @State private var showInbox = false
     @State private var inboxPath: [String] = []
@@ -152,7 +153,7 @@ struct WaitingPresentation: ViewModifier {
     func body(content: Content) -> some View {
         content
             .safeAreaInset(edge: .bottom, spacing: 0) { bar }
-            .sheet(item: $review) { item in
+            .sheet(item: $review, onDismiss: onDismiss) { item in
                 NavigationStack {
                     SessionDetailView(sessionId: item.session.id)
                         .environment(item.connection)
@@ -163,7 +164,7 @@ struct WaitingPresentation: ViewModifier {
                         }
                 }
             }
-            .sheet(isPresented: $showInbox) {
+            .sheet(isPresented: $showInbox, onDismiss: onDismiss) {
                 NavigationStack(path: $inboxPath) {
                     InboxView(open: { inboxPath.append($0) })
                     .navigationDestination(for: String.self) { id in
@@ -193,7 +194,7 @@ struct WaitingPresentation: ViewModifier {
 }
 
 extension View {
-    func waitingPresentation(sessionId: String? = nil, presented: Bool = false) -> some View {
-        modifier(WaitingPresentation(sessionId: sessionId, presented: presented))
+    func waitingPresentation(sessionId: String? = nil, presented: Bool = false, onDismiss: (() -> Void)? = nil) -> some View {
+        modifier(WaitingPresentation(sessionId: sessionId, presented: presented, onDismiss: onDismiss))
     }
 }

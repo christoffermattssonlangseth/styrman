@@ -26,6 +26,7 @@ pub mod size;
 pub mod status;
 pub mod tailscale;
 pub mod team;
+pub mod usage;
 pub mod voice;
 
 pub use command::Command;

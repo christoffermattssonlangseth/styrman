@@ -167,6 +167,44 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         let session = info["session"] as? String
         let machine = info["machine"] as? String
         let action = response.actionIdentifier
+        if content.categoryIdentifier.hasPrefix("USAGE_") {
+            if action.hasPrefix("USAGE_"),
+               let choice = UsageStartChoice(rawValue: String(action.dropFirst(6))),
+               let id = info["request"] as? String {
+                do {
+                    guard let (creds, _) = await UsageStartAPI.machine(for: id, named: machine) else {
+                        throw URLError(.resourceUnavailable)
+                    }
+                    _ = try await UsageStartAPI.request(creds, id: id, choice: choice)
+                    return
+                } catch {
+                    let failure = UNMutableNotificationContent()
+                    failure.title = content.title
+                    failure.body = "Couldn't save usage decision. \(error.localizedDescription)"
+                    failure.categoryIdentifier = "USAGE_RESULT"
+                    failure.userInfo = info
+                    try? await center.add(UNNotificationRequest(identifier: "usage-failed-\(id)", content: failure, trigger: nil))
+                    return
+                }
+            }
+            let destination: String?
+            if let machine {
+                destination = machine
+            } else if let id = info["request"] as? String {
+                destination = await UsageStartAPI.machine(for: id)?.0.deviceId
+            } else {
+                destination = nil
+            }
+            await MainActor.run {
+                if let machines = self.machines {
+                    if let destination, let conn = machines.all.first(where: { $0.credentials?.deviceId == destination }) {
+                        machines.select(conn)
+                    }
+                    machines.requestedUsage = true
+                }
+            }
+            return
+        }
         // Reply, or one of the options its answer ended with (see NextStepCategories).
         let typed = action == "REPLY" ? (response as? UNTextInputNotificationResponse)?.userText : nil
         let picked = action.hasPrefix("STEP_")

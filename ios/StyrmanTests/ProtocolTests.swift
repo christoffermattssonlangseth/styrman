@@ -311,18 +311,55 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
                 == "Claude starts on opus, high effort (Settings › Model by task size).")
     }
 
+    @Test func jobOutcomeDecodesQueuedAndFutureValues() throws {
+        #expect(try JSONDecoder().decode(JobOutcome.self, from: Data(#""queued""#.utf8)) == .queued)
+        #expect(try JSONDecoder().decode(JobOutcome.self, from: Data(#""future""#.utf8)) == .unknown)
+    }
+
+    @Test func usageQueueAndAssumedReadingDecode() throws {
+        let queued = """
+        {"type":"usage_queue","starts":[
+          {"id":"q1","title":"job lint","agent":"codex","substitute":"antigravity",
+           "reset_ms":1764000000000,"deadline_ms":null,"state":"waiting","suggested":"wait",
+           "reason":"Usage limit reached","note":"Decision saved.","session":null}]}
+        """
+        guard case .usageQueue(let starts) = try decode(ServerMsg.self, queued) else {
+            Issue.record("Expected queued starts")
+            return
+        }
+        let start = try #require(starts.first)
+        #expect(start.state.pending)
+        #expect(start.status.hasPrefix("Queued for Codex"))
+        #expect(start.title(for: .substitute) == "Use agy now")
+        let command = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.decideStart(id: start.id, choice: .cancel)
+        )) as? [String: String]
+        #expect(command == ["type": "decide_start", "id": "q1", "choice": "cancel"])
+
+        let budget = try decode(Budget.self, """
+        {"at_ms":2000,"agents":[{"agent":"codex","probe_ok_ms":2000,"windows":[
+        {"kind":"weekly","used_fraction":0,"observed_at_ms":1000,"source":"assumed","confidence":"low"}]}]}
+        """)
+        #expect(budget.agents.first?.windows.first?.source == "assumed")
+        #expect(budget.agents.first?.windows.first?.observedAtMs == 1000)
+        #expect(budget.agents.first?.windows.first?.confidence == "low")
+        #expect(budget.agents.first?.probeOkMs == 2000)
+    }
+
     @Test func aSizedSessionSaysWhatItGotAndWhy() throws {
         let json = """
         {"id": "S", "agent": "claude", "native_id": "n", "cwd": "/r", "title": null, "model": "haiku",
          "shared": true, "status": "waiting", "created_ms": 1, "updated_ms": 2, "last_seq": 3,
          "size": {"size": "small", "inferred": true, "model": "haiku", "effort": "low",
-                  "why": "guessed small task (4 words) → haiku (low effort)"}}
+                  "why": "guessed small task (4 words) → haiku (low effort)",
+                  "substitution": "Requested codex. Started claude (haiku) because codex is out."}}
         """
         let s = try decode(SessionSummary.self, json)
         #expect(s.size?.size == .small)
         #expect(s.size?.inferred == true)
         #expect(s.size?.why == "guessed small task (4 words) → haiku (low effort)")
         #expect(s.size?.short == "Small · haiku · low")
+        #expect(s.size?.substitution == "Requested codex. Started claude (haiku) because codex is out.")
         // Only a model asked for: no size. A shape this app doesn't know doesn't break the session.
         let named = try decode(SessionSummary.self, json.replacingOccurrences(
             of: #""size": "small", "inferred": true, "#, with: ""))

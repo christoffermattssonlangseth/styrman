@@ -20,6 +20,8 @@ pub struct SizeRecord {
     pub session: SessionId,
     pub agent: AgentKind,
     pub choice: SizeChoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
     /// The repository (its main checkout, for a worktree), else the folder.
     pub repo: String,
     pub started_ms: i64,
