@@ -446,12 +446,22 @@ async fn screen_permission_reaches_a_watching_phone_live() {
         json!({"type": "subscribe", "session": sid, "since_seq": 0}),
     )
     .await;
-    let ServerMsg::Events { .. } = recv(&mut ws).await else {
-        panic!()
-    };
-    let ServerMsg::Subscribed { .. } = recv(&mut ws).await else {
-        panic!()
-    };
+    // The asynchronously attaching terminal may broadcast a SessionUpdated
+    // before the subscribe response. Wait for this session's backfill and ack.
+    let mut backfilled = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match recv(&mut ws).await {
+                ServerMsg::SessionUpdated { .. } => {}
+                ServerMsg::Events { .. } => backfilled = true,
+                ServerMsg::Subscribed { session, .. } if session == sid => break,
+                other => panic!("unexpected subscription message: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("session subscribed");
+    assert!(backfilled, "subscription backfilled history");
 
     // Codex shows its approval menu; the wrapper reports it.
     let prompt = styr_core::ipc::TerminalPrompt {
@@ -2209,8 +2219,9 @@ async fn phone_reviews_a_saved_session_branch_without_launching_an_agent() {
         json!({"type": "review_session_branch", "session": sid, "action": "apply"}),
     )
     .await;
-    let ServerMsg::SessionBranchReviewed { result } = not_jobs(&mut ws).await else {
-        panic!()
+    let reviewed = not_jobs(&mut ws).await;
+    let ServerMsg::SessionBranchReviewed { result } = reviewed else {
+        panic!("expected branch review, got {reviewed:?}")
     };
     assert_eq!(
         result.branch.review,

@@ -1,0 +1,22 @@
+
+running 2 tests
+
+thread 'bar' (9405541) panicked at /private/tmp/check-sample.rs:2:19:
+oops
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'foo' (9405542) panicked at /private/tmp/check-sample.rs:1:19:
+assertion `left == right` failed
+  left: 1
+ right: 2
+test bar ... FAILED
+test foo ... FAILED
+
+failures:
+
+failures:
+    bar
+    foo
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

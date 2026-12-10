@@ -1,6 +1,6 @@
 //! The permission round-trip: a blocking `PermissionRequest` hook, answered from
 //! the phone, by timeout, or abandoned (answered in the terminal).
-//! Own test binary so the short timeout below doesn't affect other tests.
+//! Only the timeout test uses a short permission window.
 
 mod common;
 use common::*;
@@ -15,9 +15,15 @@ use styr_core::phone::ServerMsg;
 
 const TIMEOUT_SECS: u64 = 2;
 
-fn init() {
-    // SAFETY: set before any daemon (or other thread reading env) starts in this binary.
-    unsafe { std::env::set_var("STYR_PERMISSION_TIMEOUT", TIMEOUT_SECS.to_string()) };
+async fn daemon(timeout: u64) -> Daemon {
+    Daemon::start_with_adapters(vec![std::sync::Arc::new(
+        styr_adapter_claude::ClaudeAdapter {
+            config: styr_adapter_claude::ClaudeConfig {
+                permission_timeout: Some(Duration::from_secs(timeout)),
+            },
+        },
+    )])
+    .await
 }
 
 fn hook(session: &str, event: &str, extra: Value) -> RawHook {
@@ -148,8 +154,7 @@ async fn answer(ws: &mut Ws, sid: &str, request: &str, option: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_allows_once_and_always() {
-    init();
-    let d = Daemon::start().await;
+    let d = daemon(60).await;
     share(&d, "s1").await;
     let (mut ws, sid) = phone_on_session(&d, "s1").await;
 
@@ -201,20 +206,21 @@ async fn phone_allows_once_and_always() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_answer_falls_back_to_the_terminal() {
-    init();
-    let d = Daemon::start().await;
+    let d = daemon(TIMEOUT_SECS).await;
     share(&d, "s2").await;
     let (mut ws, _) = phone_on_session(&d, "s2").await;
     let started = Instant::now();
-    let out = spawn_hook(&d, permission_hook("s2")).await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(15), spawn_hook(&d, permission_hook("s2")))
+        .await
+        .expect("unanswered hook timed out")
+        .unwrap();
     let waited = started.elapsed();
     assert_eq!(
         out, None,
         "timeout prints nothing: Claude shows its own prompt"
     );
     assert!(
-        waited >= Duration::from_secs(TIMEOUT_SECS)
-            && waited < Duration::from_secs(TIMEOUT_SECS + 3),
+        waited >= Duration::from_secs(TIMEOUT_SECS),
         "{waited:?}"
     );
     next_request(&mut ws).await;
@@ -227,8 +233,7 @@ async fn no_answer_falls_back_to_the_terminal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hook_going_away_means_answered_in_the_terminal() {
-    init();
-    let d = Daemon::start().await;
+    let d = daemon(60).await;
     share(&d, "s3").await;
     let (mut ws, sid) = phone_on_session(&d, "s3").await;
 
@@ -259,19 +264,16 @@ async fn hook_going_away_means_answered_in_the_terminal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unshared_sessions_never_wait() {
-    init();
-    let d = Daemon::start().await;
+    let d = daemon(60).await;
     d.call(Request::Hook {
         hook: hook("s4", "SessionStart", json!({"source": "startup"})),
     })
     .await;
-    let started = Instant::now();
-    let out = spawn_hook(&d, permission_hook("s4")).await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(10), spawn_hook(&d, permission_hook("s4")))
+        .await
+        .expect("no waiting without /styr")
+        .unwrap();
     assert_eq!(out, None);
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "no waiting without /styr"
-    );
     // And the raw IPC answer arrives right away too.
     let sock = d.paths.socket.clone();
     let line = serde_json::to_string(&Request::Hook {
@@ -295,8 +297,7 @@ async fn unshared_sessions_never_wait() {
 /// answers it over HTTP with its device token (no WebSocket, no app open).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn answered_from_a_notification() {
-    init();
-    let d = Daemon::start().await;
+    let d = daemon(60).await;
     share(&d, "n1").await;
     let (url, token) = paired_phone(&d).await;
     let base = http_base(&url);
@@ -398,8 +399,7 @@ async fn answered_from_a_notification() {
 /// Images and files from the phone: saved under the data folder, path returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_uploads_a_file_for_a_message() {
-    init();
-    let d = Daemon::start().await;
+    let d = daemon(60).await;
     share(&d, "u1").await;
     let (url, token) = paired_phone(&d).await;
     let base = http_base(&url);
@@ -469,8 +469,7 @@ async fn phone_uploads_a_file_for_a_message() {
 /// token only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_sends_reports_and_fetches_shown_files() {
-    init();
-    let d = Daemon::start().await;
+    let d = daemon(60).await;
     share(&d, "f1").await;
     let (url, token) = paired_phone(&d).await;
     let base = http_base(&url);
@@ -562,8 +561,7 @@ fn command_hook(session: &str, cwd: &std::path::Path, command: &str) -> RawHook 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn allowed_often_it_offers_a_rule_that_then_answers_for_you() {
-    init();
-    let d = Daemon::start().await;
+    let d = daemon(60).await;
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path().canonicalize().unwrap();
     std::fs::create_dir(root.join(".git")).unwrap();

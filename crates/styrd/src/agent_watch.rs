@@ -339,6 +339,8 @@ pub async fn run_check_process(agent: AgentKind) -> Result<()> {
             agent.as_str()
         ))
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .context("starting the check")?;

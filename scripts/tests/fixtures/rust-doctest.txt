@@ -1,0 +1,24 @@
+
+running 1 test
+test /private/tmp/check-doc-sample.rs - example (line 1) ... FAILED
+
+failures:
+
+---- /private/tmp/check-doc-sample.rs - example (line 1) stdout ----
+Test executable failed (exit status: 101).
+
+stderr:
+
+thread 'main' (9786686) panicked at /private/tmp/check-doc-sample.rs:3:1:
+assertion `left == right` failed
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+
+failures:
+    /private/tmp/check-doc-sample.rs - example (line 1)
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+

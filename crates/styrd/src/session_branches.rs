@@ -106,8 +106,10 @@ impl Daemon {
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
+        // Reviews can spend minutes checking an existing branch. Creating a new
+        // branch only needs to serialize name allocation against other creations.
         let _operation = self
-            .branch_operation
+            .branch_creation
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let base = match base {
@@ -546,6 +548,60 @@ mod tests {
         )
         .unwrap();
         row
+    }
+
+    #[tokio::test]
+    async fn new_worktree_does_not_wait_for_or_run_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        let project = path.join("repo");
+        std::fs::create_dir(&project).unwrap();
+        repo(&project);
+        let started = path.join("check-started");
+        let release = path.join("release-check");
+        std::fs::write(
+            project.join(".styrman/checks.toml"),
+            format!(
+                "timeout = 30\n[[check]]\nrun = \"touch '{}'; while test ! -f '{}'; do sleep 0.05; done\"\n",
+                started.display(), release.display()
+            ),
+        ).unwrap();
+        commit_left_over(&project, "Blocking check").unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.checks.use_shell(super::super::checks::Shell {
+            program: "/bin/sh".into(),
+            ..Default::default()
+        });
+        let first = start(&d, &project);
+        assert!(!started.exists(), "launch ran checks");
+        std::fs::write(first.tree.join("tracked"), "changed").unwrap();
+        let review = {
+            let d = d.clone();
+            tokio::task::spawn_blocking(move || {
+                d.review_session_branch(&first.info.session, BranchAction::Recheck, None)
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("review never started checks");
+
+        let launch = {
+            let d = d.clone();
+            let project = project.clone();
+            tokio::task::spawn_blocking(move || start(&d, &project))
+        };
+        let second = tokio::time::timeout(Duration::from_secs(10), launch).await;
+        // Always let the review finish, even when the regression is present.
+        std::fs::write(release, "").unwrap();
+        review.await.unwrap().unwrap();
+        let second = second
+            .expect("new worktree waited for unrelated checks")
+            .unwrap();
+        assert!(second.tree.exists());
     }
 
     #[tokio::test]

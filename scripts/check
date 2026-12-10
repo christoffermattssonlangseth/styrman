@@ -29,7 +29,17 @@ trim() { cut -c1-220; }
 cargo_suite() {
   local label=$1; shift
   local log="$tmp/$label.log" start=$SECONDS
-  STYR_NO_PROBE=1 cargo "$@" --message-format short >"$log" 2>&1
+  # macOS often starts shells with a soft limit of 256, too few for
+  # concurrent daemon tests. Raise it in this process only, if permitted.
+  if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 4096 ]; then
+    ulimit -Sn 4096 2>/dev/null || true
+  fi
+  # Explicit pretty output keeps test status lines intact even with cargo -q.
+  if [ "$mode" != build ]; then
+    STYR_NO_PROBE=1 CARGO_TERM_COLOR=never cargo --color never "$@" --message-format short -- --format pretty --color never >"$log" 2>&1
+  else
+    STYR_NO_PROBE=1 CARGO_TERM_COLOR=never cargo --color never "$@" --message-format short >"$log" 2>&1
+  fi
   local rc=$?
   local secs=$((SECONDS - start))
   # Compiler errors: "path:line:col: error[E…]: message".
@@ -42,13 +52,16 @@ cargo_suite() {
       echo "[$label] build FAILED (${secs}s)"; fail=1; fi
     return
   fi
-  # Failing tests: "---- name stdout ----" blocks, keep the panic location and message.
-  awk '
-    /^---- .* stdout ----$/ { name=$2; shown=0; want=0; next }
-    name != "" && /panicked at/ { print "FAIL " name; print "    " $0; want=1; next }
-    name != "" && want { print "    " $0; want=0; next }
-    /^failures:$/ { name="" }
-  ' "$log" | trim
+  # libtest's terse progress can share a line with other dots; a failed
+  # test may also have no panic block (e.g. uncaptured output or a harness error).
+  # Keep the status/list names independently of the panic details.
+  local report="$tmp/$label.failures"
+  awk -f scripts/check-rust-failures.awk "$log" >"$report"
+  trim <"$report"
+  if grep -q 'WARNING: incomplete failure output' "$report"; then
+    # Never silently discard a failure just because the harness changed format.
+    cat "$log"
+  fi
   local p f
   p=$(sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed.*/\1/p' "$log" | paste -sd+ - | bc 2>/dev/null)
   f=$(sed -n 's/^test result: [a-zA-Z]*\. [0-9]* passed; \([0-9]*\) failed.*/\1/p' "$log" | paste -sd+ - | bc 2>/dev/null)

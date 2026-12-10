@@ -3,7 +3,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use styr_core::event::*;
 use styr_core::ids::*;
 use styr_core::ipc::{Client, Request, Response, SessionUpdate};
@@ -11,6 +11,8 @@ use styr_core::paths::Paths;
 use styr_core::phone::{PairResponse, ServerMsg};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+mod limits;
 
 pub struct Daemon {
     pub paths: Paths,
@@ -21,23 +23,37 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start() -> Self {
+        Self::start_with_adapters(styrd::default_adapters()).await
+    }
+
+    pub async fn start_with_adapters(
+        adapters: Vec<std::sync::Arc<dyn styr_core::adapter::AgentAdapter>>,
+    ) -> Self {
+        limits::allow_parallel_test_files();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::in_dir(dir.path());
         let (stop, rx) = oneshot::channel::<()>();
         let p = paths.clone();
         let task = tokio::spawn(async move {
-            styrd::run_with(p, styrd::api::ApiConfig::loopback_ephemeral(), async {
-                let _ = rx.await;
-            })
+            styrd::run_with_adapters(
+                p,
+                styrd::api::ApiConfig::loopback_ephemeral(),
+                adapters,
+                async { let _ = rx.await; },
+            )
             .await
         });
-        let d = Self {
+        let mut d = Self {
             paths,
             _dir: dir,
             stop: Some(stop),
             task: Some(task),
         };
-        for _ in 0..300 {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if d.task.as_ref().unwrap().is_finished() {
+                panic!("daemon exited during startup: {:?}", d.task.take().unwrap().await);
+            }
             if d.paths.socket.exists() && d.ready().await {
                 return d;
             }

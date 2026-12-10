@@ -32,6 +32,10 @@ pub mod uploads;
 mod usage;
 mod usage_probe;
 
+#[cfg(test)]
+#[path = "../tests/common/limits.rs"]
+mod test_limits;
+
 use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::future::Future;
@@ -121,10 +125,21 @@ pub async fn run_with(
     api_cfg: api::ApiConfig,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    run_with_adapters(paths, api_cfg, default_adapters(), shutdown).await
+}
+
+/// Run with explicitly configured adapters, so in-process tests can choose
+/// their own permission timeouts without modifying the process environment.
+pub async fn run_with_adapters(
+    paths: Paths,
+    api_cfg: api::ApiConfig,
+    adapters: Vec<Arc<dyn styr_core::adapter::AgentAdapter>>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     let _lock = lock_instance(&paths)?;
     let store = store::Store::open(&paths.db)?;
     restrict_permissions(&paths);
-    let daemon: Arc<Daemon> = Daemon::open(store, default_adapters())?;
+    let daemon: Arc<Daemon> = Daemon::open(store, adapters)?;
     let listener = ipc::bind(&paths.socket)?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     uploads::prune(&paths.data_dir);

@@ -148,6 +148,7 @@ pub struct Daemon {
     pub(crate) jobs: jobs::Jobs,
     /// Explore nights' running sessions and their unattended rules (`night_explore.rs`).
     pub(crate) explore: night::explore::Explore,
+    branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
 }
 
@@ -242,6 +243,8 @@ impl Daemon {
     /// Load state from the store. Permission requests left open by a previous
     /// daemon are resolved as cancelled: their hook processes saw EOF and failed open.
     pub fn open(store: Store, adapters: Vec<Arc<dyn AgentAdapter>>) -> Result<Arc<Self>> {
+        #[cfg(test)]
+        crate::test_limits::allow_parallel_test_files();
         let mut inner = Inner {
             store,
             trackers: HashMap::new(),
@@ -307,6 +310,7 @@ impl Daemon {
             checks: Default::default(),
             jobs: Default::default(),
             explore: Default::default(),
+            branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
         });
         daemon.checks_attach();
