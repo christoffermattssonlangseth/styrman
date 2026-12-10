@@ -77,6 +77,7 @@ pub(crate) fn routed_choice(
     );
     if req.size.is_none() && req.model.is_some() {
         let mut choice = SizeChoice::explicit(picked, req.model.as_deref(), req.effort.as_deref());
+        choice.routing_kind = Some(kind);
         choice.routing_reason = Some(format!(
             "{} → {} (explicit model: {})",
             kind.name(),
@@ -115,6 +116,7 @@ pub(crate) fn routed_choice(
         effort: choice.effort.clone(),
     }
     .describe();
+    choice.routing_kind = Some(kind);
     choice.routing_reason = Some(format!(
         "{} → {} {}",
         kind.name(),
@@ -134,7 +136,11 @@ pub(crate) fn substitute_choice(
     reason: &str,
 ) -> SizeChoice {
     if actual != requested {
-        let entry = table.entry(actual, choice.size.unwrap_or(TaskSize::Medium));
+        let entry = if choice.routing_kind.is_some_and(WorkKind::judgment) {
+            table.judgment(actual)
+        } else {
+            table.entry(actual, choice.size.unwrap_or(TaskSize::Medium))
+        };
         choice.model = entry.model;
         choice.effort = entry.effort;
         choice.why = format!(
@@ -143,7 +149,11 @@ pub(crate) fn substitute_choice(
             styr_core::size::short_agent(actual),
             entry_description(&choice)
         );
+        let earlier = choice.substitution.take();
         choice.record_substitution(requested, actual, reason);
+        if let Some(earlier) = earlier {
+            choice.substitution = Some(format!("{earlier} {}", choice.substitution.unwrap()));
+        }
     }
     choice
 }
@@ -354,6 +364,9 @@ impl Daemon {
             .meta("routing_table")?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+        if !reset && set.is_none() && bias.is_none() {
+            return Ok(routing);
+        }
         if reset {
             routing.overrides.clear();
         }
@@ -742,8 +755,168 @@ mod tests {
     }
 
     #[test]
-    fn routing_edits_are_persisted_and_reset() {
+    fn near_limit_balances_the_rule_provider_not_the_original_request() {
+        use styr_core::budget::{AgentBudget, Budget, BudgetWindow};
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.configure_routing(
+            Some((
+                WorkKind::HandsOnCode,
+                AgentKind::Codex,
+                "fixture-model".into(),
+                "medium".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let now = now_ms();
+        let reading = |name, fraction| {
+            let mut agent = AgentBudget::new(name);
+            agent.verified = true;
+            agent.add(BudgetWindow {
+                kind: "5h".into(),
+                used_fraction: fraction,
+                resets_at_ms: Some(now + 60_000),
+                source: "fixture".into(),
+                observed_at_ms: now,
+                confidence: Default::default(),
+            });
+            agent
+        };
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![reading("codex", 0.95), reading("claude", 0.1)],
+        });
+        let (actual, choice) = d
+            .choose_size(
+                AgentKind::Claude,
+                &SizeRequest::default(),
+                Some("Implement a parser option"),
+            )
+            .unwrap();
+        assert_eq!(actual, AgentKind::Claude);
+        let choice = choice.unwrap();
+        assert_eq!(choice.model.as_deref(), Some("sonnet"));
+        assert_eq!(choice.routing_kind, Some(WorkKind::HandsOnCode));
+        assert!(
+            choice
+                .routing_reason
+                .unwrap()
+                .contains("codex fixture-model")
+        );
+        let note = choice.substitution.unwrap();
+        assert!(note.contains("Requested codex") && note.contains("near its limit"));
+    }
+
+    #[test]
+    fn judgment_rung_survives_provider_changes_and_old_tables() {
+        let mut sizes = SizeTable::default();
+        // Simulate user settings saved before judgment was added.
+        for agent in &mut sizes.agents {
+            agent.judgment = None;
+        }
+        let sizes = SizeTable::from_stored(Some(&serde_json::to_string(&sizes).unwrap()));
+        let mut rules = RoutingTable::default();
+        rules
+            .set(WorkKind::Drive, AgentKind::Codex, "default", "medium")
+            .unwrap();
+        let (agent, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &SizeRequest::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(agent, AgentKind::Codex);
+        assert_eq!(choice.routing_kind, Some(WorkKind::Drive));
+        let original = choice.routing_reason.clone();
+        let fallback = substitute_choice(&sizes, agent, AgentKind::Claude, choice, "usage limit");
+        assert_eq!(fallback.model.as_deref(), Some("opus"));
+        assert_eq!(fallback.effort.as_deref(), Some("medium"));
+        assert_eq!(fallback.routing_reason, original);
+        let again = substitute_choice(
+            &sizes,
+            AgentKind::Claude,
+            AgentKind::Antigravity,
+            fallback,
+            "second limit",
+        );
+        assert_eq!(again.routing_reason, original);
+        let note = again.substitution.unwrap();
+        assert!(note.contains("usage limit") && note.contains("second limit"));
+    }
+
+    #[test]
+    fn explicit_size_model_and_comparison_are_respected() {
+        let sizes = SizeTable::default();
+        let mut rules = RoutingTable::default();
+        rules
+            .set(
+                WorkKind::DocsTestsSmallFix,
+                AgentKind::Codex,
+                "fixture",
+                "low",
+            )
+            .unwrap();
+        let (picked, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &req("small"),
+            Some("Design a new architecture"),
+        )
+        .unwrap();
+        assert_eq!(picked, AgentKind::Codex);
+        assert_eq!(choice.routing_kind, Some(WorkKind::DocsTestsSmallFix));
+        assert!(!choice.inferred);
+        let (picked, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &SizeRequest {
+                pin_agent: true,
+                size: Some(SizeAsk::Small),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("haiku"));
+        let (picked, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &SizeRequest {
+                size: Some(SizeAsk::Small),
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("sonnet"));
+        assert_eq!(choice.effort.as_deref(), Some("high"));
+        assert!(
+            rules
+                .set(WorkKind::Drive, AgentKind::Pty, "default", "low")
+                .is_err()
+        );
+        assert!(
+            rules
+                .set(WorkKind::Drive, AgentKind::Claude, "bad name", "low")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn routing_edits_are_persisted_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let d = Daemon::open(Store::open(&path).unwrap(), vec![]).unwrap();
         d.configure_routing(
             Some((
                 WorkKind::DocsTestsSmallFix,
@@ -755,6 +928,8 @@ mod tests {
             Some(SizeBias::Strong),
         )
         .unwrap();
+        drop(d);
+        let d = Daemon::open(Store::open(&path).unwrap(), vec![]).unwrap();
         let rules = d.routing_table();
         assert_eq!(rules.bias, SizeBias::Strong);
         assert_eq!(
@@ -765,6 +940,15 @@ mod tests {
         );
         d.configure_routing(None, true, None).unwrap();
         assert!(d.routing_table().overrides.is_empty());
+        assert_eq!(d.routing_table().bias, SizeBias::Strong);
+        assert_eq!(
+            d.routing_table()
+                .rule(WorkKind::DocsTestsSmallFix, &d.size_table())
+                .choice
+                .model
+                .as_deref(),
+            Some("haiku")
+        );
     }
 
     #[test]

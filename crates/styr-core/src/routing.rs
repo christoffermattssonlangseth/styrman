@@ -186,26 +186,39 @@ pub fn classify(prompt: Option<&str>, bias: SizeBias) -> (WorkKind, String) {
     let has = |w| words.contains(&w);
     let phrase = |s| lower.contains(s);
     let (old, signals) = infer(p);
-    let kind = if has("security") && (has("review") || has("audit") || has("design")) {
+    // Classify the requested work, not every incidental noun in a brief.
+    // A clear implementation request can mention an existing plan or design.
+    let implementation = words.first().is_some_and(|w| {
+        [
+            "implement",
+            "add",
+            "fix",
+            "update",
+            "change",
+            "follow",
+            "apply",
+        ]
+        .contains(w)
+    });
+    let design = !implementation
+        && (has("architecture")
+            || has("architect")
+            || has("redesign")
+            || has("design")
+            || has("plan"));
+    let kind = if has("security") && (has("review") || has("audit")) {
         WorkKind::SecurityReview
-    } else if words.len() > 180
-        || has("architecture")
-        || has("architect")
-        || has("redesign")
-        || has("design")
-        || has("plan")
-        || has("security")
-    {
-        WorkKind::PlanDesign
-    } else if phrase("context pack") {
+    } else if phrase("context pack") && !implementation {
         WorkKind::ContextPack
     } else if has("re-review") || phrase("review findings") || phrase("verify fixes") {
         WorkKind::ReReview
-    } else if has("review") {
+    } else if has("security") || design || words.len() > 180 || p.len() > 8_000 {
+        WorkKind::PlanDesign
+    } else if has("review") && !implementation {
         WorkKind::FirstPassReview
-    } else if phrase("classify") || phrase("route this") {
+    } else if !implementation && (has("classify") || phrase("route this")) {
         WorkKind::ClassifyRoute
-    } else if phrase("lead session") || phrase("coordinate agents") {
+    } else if !implementation && (phrase("lead session") || phrase("coordinate agents")) {
         WorkKind::Drive
     } else {
         let small = (old == TaskSize::Small && !has("implement") && !has("feature"))
@@ -257,10 +270,31 @@ mod tests {
             assert_eq!(rule.choice.model.as_deref(), Some(model));
             assert_eq!(rule.choice.effort.as_deref(), Some(effort));
         }
-        let kind = |text, bias| classify(Some(text), bias).0;
+        let kind = |text: &str, bias| classify(Some(text), bias).0;
         assert_eq!(
             kind("fix typo in README.md", SizeBias::Light),
             WorkKind::DocsTestsSmallFix
+        );
+        for (brief, expected) in [
+            (
+                "Implement the existing design from the plan",
+                WorkKind::HandsOnCode,
+            ),
+            ("Implement a parser option", WorkKind::HandsOnCode),
+            ("Review the changes", WorkKind::FirstPassReview),
+            ("Re-review the fixes", WorkKind::ReReview),
+            (
+                "Prepare a context pack for architecture work",
+                WorkKind::ContextPack,
+            ),
+            ("Classify this task", WorkKind::ClassifyRoute),
+        ] {
+            assert_eq!(kind(brief, SizeBias::Light), expected, "{brief}");
+        }
+        assert_eq!(classify(None, SizeBias::Light).0, WorkKind::Drive);
+        assert_eq!(
+            kind(&"x".repeat(8_001), SizeBias::Light),
+            WorkKind::PlanDesign
         );
         let refactor = "Refactor the session store across daemon.rs, store.rs, api.rs and peers.rs";
         assert_eq!(kind(refactor, SizeBias::Light), WorkKind::HandsOnCode);

@@ -656,9 +656,19 @@ mod tests {
             d.run_form_with(&before, values(), None, Caller::Local, |_| Ok(()), never)
                 .is_err()
         );
-        d.configure_routing(Some((styr_core::routing::WorkKind::DocsTestsSmallFix, styr_core::ids::AgentKind::Codex, "fixture-model".into(), "low".into())), false, None).unwrap();
+        d.configure_routing(
+            Some((
+                styr_core::routing::WorkKind::DocsTestsSmallFix,
+                styr_core::ids::AgentKind::Codex,
+                "fixture-model".into(),
+                "low".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
         let approved = EXAMPLE
-            .replace("size = \"medium\"", "size = \"small\"")
+            .replace("size = \"medium\"", "")
             .replace("allow_edit = false", "allow_edit = true");
         let form = write(&repo, &approved);
         assert!(d.accept_run_form(&before, Caller::Local).is_err());
@@ -672,7 +682,7 @@ mod tests {
             .run_form_with(
                 &form,
                 values(),
-                Some("  Edited instructions  ".into()),
+                Some("  Fix typo in README.md  ".into()),
                 Caller::Local,
                 |_| Ok(()),
                 |_, tree, command, launch, _| {
@@ -682,7 +692,12 @@ mod tests {
                     let choice = session.size.unwrap();
                     assert_eq!(choice.size, Some(TaskSize::Small));
                     assert_eq!(choice.model.as_deref(), Some("fixture-model"));
-                    assert!(choice.routing_reason.unwrap().contains("docs-tests-small-fix"));
+                    assert!(
+                        choice
+                            .routing_reason
+                            .unwrap()
+                            .contains("docs-tests-small-fix")
+                    );
                     assert!(command.contains("fixture-model"));
                     assert!(
                         d.lock()
@@ -707,7 +722,7 @@ mod tests {
         assert_eq!(persisted.submission.form, form);
         assert_eq!(persisted.submission.inputs["limit"], "2");
         assert_eq!(persisted.submission.inputs["dataset"], form.repo);
-        assert_eq!(persisted.submission.instructions, "Edited instructions");
+        assert_eq!(persisted.submission.instructions, "Fix typo in README.md");
         assert!(!persisted.submission.runner.is_empty());
         assert!(persisted.submission.started_ms > 0);
         assert_eq!(

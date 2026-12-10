@@ -1441,6 +1441,72 @@ async fn ws(State(st): State<AppState>, headers: HeaderMap, upgrade: WebSocketUp
         })
 }
 
+/// The phone's new-session worker, using the same routed/queued path as the CLI.
+pub(crate) fn submit_phone_start(
+    daemon: &Arc<Daemon>,
+    msg: ClientMsg,
+    device: &str,
+    actor: Option<&Person>,
+) -> ServerMsg {
+    let result = (|| {
+        let ClientMsg::StartSession {
+            agent,
+            cwd,
+            prompt,
+            compare,
+            goal,
+            worktree,
+            size,
+            model,
+            effort,
+        } = msg
+        else {
+            anyhow::bail!("expected start_session");
+        };
+        let cwd = if worktree {
+            daemon
+                .job_repo_for(actor, &cwd, false)?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            cwd
+        };
+        daemon.submit_usage_session(
+            crate::daemon::usage_queue::SessionLaunch {
+                agent,
+                cwd,
+                prompt,
+                device: device.into(),
+                owner: actor.map(|p| p.id.clone()),
+                worktree,
+                parent: None,
+                workspace: None,
+                base: None,
+                size: crate::daemon::sizes::SizeRequest {
+                    size,
+                    model,
+                    effort,
+                    ..Default::default()
+                },
+                goal,
+                compare,
+                size_prompt: None,
+                routed: None,
+            },
+            false,
+            false,
+        )
+    })();
+    match result {
+        Ok(Ok(session)) => ServerMsg::SessionStarting { session },
+        Ok(Err(start)) => ServerMsg::StartQueued { start },
+        Err(e) => ServerMsg::Error {
+            message: format!("{e:#}"),
+            id: None,
+        },
+    }
+}
+
 struct Connection {
     daemon: Arc<Daemon>,
     stop: watch::Receiver<bool>,
@@ -2432,71 +2498,12 @@ impl Connection {
                 });
                 Ok(())
             }
-            ClientMsg::StartSession {
-                agent,
-                cwd,
-                prompt,
-                compare,
-                goal,
-                worktree,
-                size,
-                model,
-                effort,
-            } => {
-                let cwd = if worktree {
-                    match self.daemon.job_repo_for(actor, &cwd, false) {
-                        Ok(path) => path.to_string_lossy().into_owned(),
-                        Err(error) => {
-                            return send(
-                                tx,
-                                &ServerMsg::Error {
-                                    message: format!("{error:#}"),
-                                    id: None,
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                } else {
-                    cwd
-                };
+            msg @ ClientMsg::StartSession { .. } => {
                 let daemon = self.daemon.clone();
-                let device = self.device.as_str().into();
-                let owner = person.map(str::to_owned);
+                let device = self.device.clone();
+                let actor = actor.cloned();
                 self.spawn_job(move || {
-                    let result = daemon.submit_usage_session(
-                        crate::daemon::usage_queue::SessionLaunch {
-                            agent,
-                            cwd,
-                            prompt,
-                            device,
-                            owner,
-                            worktree,
-                            parent: None,
-                            workspace: None,
-                            base: None,
-                            size: crate::daemon::sizes::SizeRequest {
-                                size,
-                                model,
-                                effort,
-                                ..Default::default()
-                            },
-                            goal,
-                            compare,
-                            size_prompt: None,
-                            routed: None,
-                        },
-                        false,
-                        false,
-                    );
-                    vec![match result {
-                        Ok(Ok(session)) => ServerMsg::SessionStarting { session },
-                        Ok(Err(start)) => ServerMsg::StartQueued { start },
-                        Err(e) => ServerMsg::Error {
-                            message: format!("{e:#}"),
-                            id: None,
-                        },
-                    }]
+                    vec![submit_phone_start(&daemon, msg, &device, actor.as_ref())]
                 });
                 Ok(())
             }

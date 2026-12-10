@@ -130,7 +130,9 @@ enum Cmd {
     /// (a daily morning-brief push); `styr config sizes [--stats]` (the model each
     /// task size gets, per agent, and how sized runs went); `styr config size
     /// <agent> <small|medium|large> <model|default> [effort]` (change one; `styr
-    /// config size <agent|all> reset` puts the defaults back).
+    /// config size <agent|all> reset` puts the defaults back); `styr config routing
+    /// [show|set KIND AGENT MODEL EFFORT|reset]` edits work-kind rules;
+    /// `styr config sizes bias [light|balanced|strong]` controls automatic sizing.
     Config {
         key: String,
         value: Option<String>,
@@ -2600,11 +2602,16 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
                 bail!("unexpected response")
             };
             print!("{}", routing.text(&sizes));
+            println!("Size bias: {}", routing.bias);
             Ok(())
         }
         "sizes" => {
             if value == Some("bias") {
-                let bias = match rest { [] => None, [bias] => Some(bias.parse().map_err(anyhow::Error::msg)?), _ => bail!("usage: styr config sizes bias [light|balanced|strong]") };
+                let bias = match rest {
+                    [] => None,
+                    [bias] => Some(bias.parse().map_err(anyhow::Error::msg)?),
+                    _ => bail!("usage: styr config sizes bias [light|balanced|strong]"),
+                };
                 let Response::Routing { routing, .. } = call(Request::Routing {
                     set: None,
                     reset: false,
@@ -2761,6 +2768,28 @@ mod tests {
         assert!(size_edit(Some("claude"), &v(&["huge", "opus"])).is_err());
         assert!(size_edit(Some("claude"), &v(&["small"])).is_err());
         assert!(size_edit(Some("claude"), &v(&["small", "a", "b", "c"])).is_err());
+    }
+
+    #[test]
+    fn routing_config_arguments_and_auto_provider() {
+        for (args, key, value, rest) in [
+            (vec!["styr", "config", "routing"], "routing", None, vec![]),
+            (vec!["styr", "config", "routing", "set", "drive", "claude", "opus", "medium"], "routing", Some("set"), vec!["drive", "claude", "opus", "medium"]),
+            (vec!["styr", "config", "routing", "reset"], "routing", Some("reset"), vec![]),
+            (vec!["styr", "config", "sizes", "bias", "light"], "sizes", Some("bias"), vec!["light"]),
+        ] {
+            let Cmd::Config { key: k, value: v, rest: r, .. } = Cli::try_parse_from(args).unwrap().cmd else {
+                panic!("expected config");
+            };
+            assert_eq!(k, key);
+            assert_eq!(v.as_deref(), value);
+            assert_eq!(r, rest);
+        }
+        let Cmd::New { agent, sized, .. } = Cli::try_parse_from(["styr", "new", "auto", "--size", "auto", "fix typo"]).unwrap().cmd else {
+            panic!("expected new");
+        };
+        assert_eq!(agent, "auto");
+        assert_eq!(sized.size, Some(styr_core::size::SizeAsk::Auto));
     }
 
     #[test]

@@ -847,37 +847,78 @@ mod tests {
             None,
         )
         .unwrap();
-        for device in ["cli", "phone-fixture"] {
-            let start = d
-                .submit_usage_session(
-                    SessionLaunch {
-                        agent: AgentKind::Claude,
-                        cwd: env!("CARGO_MANIFEST_DIR").into(),
-                        prompt: Some("Design a new architecture".into()),
-                        parent: None,
-                        workspace: None,
-                        worktree: false,
-                        base: None,
-                        size: sizes::SizeRequest::default(),
-                        size_prompt: None,
-                        routed: None,
-                        device: DeviceId::from(device),
-                        owner: None,
-                        goal: false,
-                        compare: None,
-                    },
-                    true,
-                    false,
-                )
-                .unwrap()
-                .unwrap_err();
+        use styr_core::ipc::{Request, Response};
+        use styr_core::phone::{ClientMsg, ServerMsg};
+        let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let prompt = Some("Design a new architecture".into());
+        let mut ids = vec![];
+        for request in [
+            Request::StartSession {
+                agent: AgentKind::Claude,
+                auto_agent: false,
+                cwd: cwd.clone(),
+                prompt: prompt.clone(),
+                cmux_workspace: None,
+                launch_id: None,
+                size: None,
+                model: None,
+                effort: None,
+                wait_ok: true,
+                terminal: false,
+            },
+            Request::StartWorktreeSession {
+                agent: AgentKind::Claude,
+                auto_agent: false,
+                cwd: cwd.clone(),
+                prompt: prompt.clone(),
+                cmux_workspace: None,
+                launch_id: None,
+                base: None,
+                size: Some(styr_core::size::SizeAsk::Auto),
+                model: None,
+                effort: None,
+                wait_ok: true,
+                terminal: false,
+            },
+        ] {
+            let Response::QueuedStart { start } = d.handle(request).await else {
+                panic!("CLI start must be queued before it launches");
+            };
             assert_eq!(start.agent, AgentKind::Codex);
-            let entries = d.starts().unwrap();
-            let Target::Session(launch) = &entries[&start.id].target else {
+            ids.push(start.id);
+        }
+        let reply = crate::api::submit_phone_start(
+            &d,
+            ClientMsg::StartSession {
+                agent: AgentKind::Claude,
+                cwd: cwd.to_string_lossy().into_owned(),
+                prompt,
+                compare: None,
+                goal: false,
+                worktree: false,
+                size: None,
+                model: None,
+                effort: None,
+            },
+            "phone-fixture",
+            None,
+        );
+        let ServerMsg::StartQueued { start } = reply else {
+            panic!("phone start must be queued before it launches: {reply:?}");
+        };
+        assert_eq!(start.agent, AgentKind::Codex);
+        ids.push(start.id);
+        // Already queued decisions survive edits/reset and retain their original rule.
+        d.configure_routing(None, true, None).unwrap();
+        let entries = d.starts().unwrap();
+        for id in ids {
+            let Target::Session(launch) = &entries[&id].target else {
                 panic!()
             };
-            let (_, choice) = launch.routed.as_ref().unwrap();
+            let (agent, choice) = launch.routed.as_ref().unwrap();
+            assert_eq!(*agent, AgentKind::Codex);
             assert_eq!(choice.model.as_deref(), Some("fixture-model"));
+            assert_eq!(choice.routing_kind, Some(WorkKind::PlanDesign));
             assert!(
                 choice
                     .routing_reason

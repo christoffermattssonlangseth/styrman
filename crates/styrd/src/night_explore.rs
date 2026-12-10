@@ -2535,6 +2535,7 @@ impl Daemon {
         id: &str,
         title: &str,
         a: &AttemptRecord,
+        routed: &(AgentKind, styr_core::size::SizeChoice),
     ) -> Result<Option<styr_core::usage::QueuedStart>> {
         if self.explore.launcher.get().is_some() {
             return Ok(None);
@@ -2544,7 +2545,7 @@ impl Daemon {
         if let Ok(start) = self.usage_start(&key, None) {
             return Ok(Some(start));
         }
-        let (picked, choice) = self.attempt_route(a)?;
+        let (picked, choice) = routed.clone();
         let budget = self.budget_for_start(picked, true);
         self.defer_start(
             key,
@@ -2970,10 +2971,11 @@ impl Daemon {
                                 "the night's total budget was used up".to_owned()
                             })
                         } else {
-                            let (d, id, title, rec) =
-                                (self.clone(), id.to_owned(), n.title.clone(), a.clone());
+                            let routed = self.attempt_route(a)?;
+                            let (d, id, title, rec, queue_route) =
+                                (self.clone(), id.to_owned(), n.title.clone(), a.clone(), routed.clone());
                             queued = tokio::task::spawn_blocking(move || {
-                                d.usage_for_attempt(&id, &title, &rec)
+                                d.usage_for_attempt(&id, &title, &rec, &queue_route)
                             })
                             .await??;
                             match queued.as_ref() {
@@ -2996,9 +2998,13 @@ impl Daemon {
                                         .clone()
                                         .unwrap_or_else(|| "queued start ended".into()),
                                 ),
-                                None => self
-                                    .agent_near(self.attempt_route(a)?.0, share, true)
-                                    .map(|w| format!("skipped: {w}")),
+                                None => {
+                                    let why = self.agent_near(routed.0, share, true)
+                                        .map(|w| format!("skipped: {w}"));
+                                    // Use the same rule for checking usage and launching.
+                                    substitute = Some((routed.0, String::new(), Some(routed)));
+                                    why
+                                }
                             }
                         };
                         if let Some(why) = skip {
@@ -3011,9 +3017,9 @@ impl Daemon {
                             continue;
                         }
                         let (d, row, p, rec) = (self.clone(), n.clone(), plan.clone(), a.clone());
-                        let actual = substitute
-                            .as_ref()
-                            .map_or(self.attempt_route(a)?.0, |(agent, _, _)| *agent);
+                        // Waiting attempts either claimed a queued decision or made
+                        // a fresh decision above. Do not consult an edited rule again.
+                        let actual = substitute.as_ref().context("no routing decision")?.0;
                         let launched = tokio::task::spawn_blocking(move || {
                             d.launch_attempt(
                                 &row,

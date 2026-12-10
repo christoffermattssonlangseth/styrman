@@ -64,6 +64,10 @@ fn git_branch(dir: &Path) -> Option<String> {
 
 /// The agents `styr setup` routed through Styrman (it only does so when installed).
 pub fn launchable_agents() -> Vec<AgentKind> {
+    // Unit tests use fake launchers; never inspect the real Styrman bin directory.
+    if cfg!(test) {
+        return styr_core::size::SIZED_AGENTS.to_vec();
+    }
     let Ok(home) = home() else { return vec![] };
     [
         (AgentKind::Claude, "claude"),
@@ -474,6 +478,10 @@ pub(crate) fn open_terminal(
     launch: &str,
     workspace: Option<&str>,
 ) -> Result<&'static str> {
+    // A regression in a routing/queue unit test must not open a real agent.
+    if cfg!(test) {
+        bail!("unit tests must use a fake terminal opener");
+    }
     let mut why = vec![];
     if let Some(cmux) = cmux_bin() {
         let cmux_cmd = || {

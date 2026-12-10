@@ -1243,6 +1243,59 @@ async fn only_the_nights_own_sessions_get_unattended_answers() {
 }
 
 #[tokio::test]
+async fn night_attempt_uses_edited_rule_and_keeps_it_after_substitution() {
+    use styr_core::routing::WorkKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| Some("Done.".into())));
+    write_plan(
+        &r,
+        "routed",
+        "kind: explore\ndirection: Fix typo in README.md.\nagents: { claude: 1 }\n",
+    );
+    d.configure_routing(
+        Some((
+            WorkKind::DocsTestsSmallFix,
+            AgentKind::Codex,
+            "fixture-model".into(),
+            "low".into(),
+        )),
+        false,
+        None,
+    )
+    .unwrap();
+    let id = d.night_lock(Some(&r), "routed").unwrap().summary.id;
+    let rec = d.explore_row(&id).unwrap().attempts[0].clone();
+    let n = d.night_row(&id).unwrap();
+    let plan = Plan::parse(&n.plan_yaml).unwrap();
+    let routed = d.attempt_route(&rec).unwrap();
+    assert_eq!(routed.0, AgentKind::Codex);
+    assert_eq!(routed.1.model.as_deref(), Some("fixture-model"));
+    let (session, ..) = d.launch_attempt(&n, &plan, &rec, None).unwrap();
+    let summary = d.summary(&session).unwrap().unwrap();
+    assert_eq!(summary.agent, AgentKind::Codex);
+    assert_eq!(summary.size.unwrap(), routed.1);
+    // A previously deferred attempt retains its original rule even if it changed.
+    d.configure_routing(None, true, None).unwrap();
+    let (session, ..) = d
+        .launch_attempt(
+            &n,
+            &plan,
+            &rec,
+            Some((AgentKind::Claude, "usage limit", Some(&routed))),
+        )
+        .unwrap();
+    let summary = d.summary(&session).unwrap().unwrap();
+    assert_eq!(summary.agent, AgentKind::Claude);
+    let choice = summary.size.unwrap();
+    assert_eq!(choice.model.as_deref(), Some("haiku"));
+    assert_eq!(choice.routing_reason, routed.1.routing_reason);
+    assert!(choice.substitution.unwrap().contains("usage limit"));
+}
+
+#[tokio::test]
 async fn a_restarted_daemon_picks_the_night_up_and_skips_agents_near_their_limit() {
     let tmp = tempfile::tempdir().unwrap();
     let r = repo(tmp.path());

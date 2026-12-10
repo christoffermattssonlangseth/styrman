@@ -224,8 +224,11 @@ impl SizeTable {
         let stored: Option<SizeTable> = json.and_then(|j| serde_json::from_str(j).ok());
         let mut t = Self::default();
         if let Some(stored) = stored {
-            for a in stored.agents {
+            for mut a in stored.agents {
                 if let Some(slot) = t.agents.iter_mut().find(|x| x.agent == a.agent) {
+                    if a.judgment.is_none() {
+                        a.judgment = slot.judgment.clone();
+                    }
                     *slot = a;
                 }
             }
@@ -348,6 +351,10 @@ pub struct SizeChoice {
     pub substitution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_reason: Option<String>,
+    /// Structured rule identity, also useful for selecting an equivalent rung
+    /// when usage balancing substitutes another provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_kind: Option<crate::routing::WorkKind>,
 }
 
 impl SizeChoice {
@@ -379,6 +386,7 @@ impl SizeChoice {
             why,
             substitution: None,
             routing_reason: None,
+            routing_kind: None,
         }
     }
 }
@@ -427,6 +435,7 @@ pub fn resolve(
         why,
         substitution: None,
         routing_reason: None,
+        routing_kind: None,
     }
 }
 

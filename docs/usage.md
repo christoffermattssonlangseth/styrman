@@ -98,8 +98,15 @@ requested providers before usage balancing. `styr new auto` lets the rule
 choose the provider first. The older size table remains the mapping for
 provider substitutions and the default rule rungs.
 
+`balanced` uses the previous size heuristics for routine work; `strong` leans
+towards medium or large. The named design, review and judgment rules still
+apply. Resetting routing removes overrides without changing the bias. Existing
+queued starts retain the rule and model they were created with even if the
+routing settings are edited before launch.
+
 The session's size record carries the original routing reason separately from
 any usage substitution, so a quota fallback does not erase the rule's choice.
+A fallback for a judgment rule uses the receiving provider's judgment rung.
 The same record is surfaced in `styr status` and the session summary. The
 rules have no effect on already running agent sessions or the user's own
 agent settings; the model and effort are passed only as native launch flags.

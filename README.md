@@ -68,6 +68,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 - **📊 Check your headroom.** With Karv on your Mac, see how much of each plan is left and when it resets.
 - **🔀 Route work by budget.** `styr usage` shows each agent's 5-hour and weekly room (from Karv, Codex's logs and limit messages). When an agent runs out mid-session you get one push and a **Continue with Codex** button; `styr handoff` and `styr new auto` hand work to whoever has room.
 - **Usage balancing.** Check reading freshness, reserve Claude for your own work, defer large starts until reset, and see approximate cost by task size. See the [usage guide](docs/usage.md).
+- **Work-kind routing.** Styrman uses one editable routing policy for new sessions, helpers, jobs, nights and forms. Unsized and auto-sized starts lean light; design and security work use stronger models. See `styr config routing` and `styr config sizes bias light|balanced|strong`. Usage balancing runs after routing and records any substitution separately.
 - **📏 Pick the model by task size.** `styr new claude --size small "rename …"` starts Claude on haiku at low effort, `--size large` on opus at high; agents starting helpers judge the size themselves, `auto` guesses it from the prompt, jobs take `size = "…"`, and the app's New session has a Size picker. The model goes in through the agent's own launch flags (never `/model`); `styr config sizes` shows and changes the table and `--stats` how each size's runs went.
 
 ## Nothing changes at your desk

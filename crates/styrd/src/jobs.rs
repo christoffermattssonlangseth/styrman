@@ -1070,6 +1070,7 @@ impl Daemon {
             if g.store.job_run(&start.id)?.is_none() {
                 let mut row = Self::new_run(&repo_key, def, trigger, budget.at_ms);
                 row.run.id = start.id.clone();
+                row.run.agent = picked;
                 row.run.new_files = files.to_vec();
                 row.run.outcome = JobOutcome::Queued;
                 row.run.reason = Some(format!("Queued start {}", start.id));
@@ -2411,18 +2412,24 @@ mod tests {
 
     #[tokio::test]
     async fn job_uses_the_routing_rule_and_records_it() {
+        use styr_core::routing::WorkKind;
         let dir = tempfile::tempdir().unwrap();
         let r = repo(dir.path());
         write_jobs(&r, "");
         let d = daemon(Arc::new(|_| {}), Some("done"));
-        let mut def = Daemon::job_def(&r, "deps").unwrap();
-        def.size = None;
-        def.prompt = "Fix the typo in README.md".into();
-        d.configure_routing(Some((styr_core::routing::WorkKind::DocsTestsSmallFix, AgentKind::Codex, "fixture-model".into(), "low".into())), false, None).unwrap();
-        let row = d.start_job_run(&r, &def, RunTrigger::Manual, vec![], None).unwrap();
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        assert_eq!(def.size, None);
+        d.accept_jobs_file(&r, None, None).unwrap();
+        d.configure_routing(
+            Some((WorkKind::DocsTestsSmallFix, AgentKind::Codex, "fixture-model".into(), "low".into())),
+            false,
+            None,
+        ).unwrap();
+        let row = d.run_job_now(&r, "deps", None).unwrap();
         assert_eq!(row.run.agent, AgentKind::Codex);
         let choice = d.size_of(row.run.session.as_ref().unwrap()).unwrap();
         assert_eq!(choice.model.as_deref(), Some("fixture-model"));
+        assert_eq!(choice.routing_kind, Some(WorkKind::DocsTestsSmallFix));
         assert!(choice.routing_reason.unwrap().contains("docs-tests-small-fix"));
         settle(&d, &row.run.id).await;
     }
@@ -2469,8 +2476,9 @@ mod tests {
         write_jobs(&r, "");
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         let now = now_ms();
-        let mut claude = AgentBudget::new("claude");
-        claude.out = Some(BudgetOut {
+        d.configure_routing(Some((styr_core::routing::WorkKind::DocsTestsSmallFix, AgentKind::Codex, "fixture-model".into(), "low".into())), false, None).unwrap();
+        let mut codex = AgentBudget::new("codex");
+        codex.out = Some(BudgetOut {
             until_ms: Some(now + 60_000),
             seen_at_ms: now,
             source: "fixture".into(),
@@ -2478,14 +2486,16 @@ mod tests {
         });
         d.budget.lock().unwrap().fixture = Some(Budget {
             at_ms: now,
-            agents: vec![claude],
+            agents: vec![codex],
         });
         let def = Daemon::job_def(&r, "deps").unwrap();
         let row = d
             .maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None)
             .unwrap()
             .unwrap();
+        assert_eq!(row.run.agent, AgentKind::Codex);
         let id = row.run.id;
+        assert_eq!(d.usage_start(&id, None).unwrap().agent, AgentKind::Codex);
         assert_eq!(d.job_run_row(&id).unwrap().run.outcome, JobOutcome::Queued);
         assert_eq!(
             d.maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None)
