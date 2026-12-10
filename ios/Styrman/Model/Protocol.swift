@@ -838,7 +838,7 @@ enum ClientMsg: Encodable, Sendable {
     /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
     case terminalResize(session: String, cols: Int, rows: Int)
     /// Open a terminal of your own: in a session's folder, else `cwd` ("~" or nil: home).
-    case openShell(session: String?, cwd: String?, cols: Int, rows: Int)
+    case openShell(session: String?, cwd: String?, cols: Int, rows: Int, reuseExcept: [String]? = nil)
     case listShells
     /// Show a terminal again (after a reconnect): a whole frame follows.
     case attachShell(shell: String)
@@ -854,6 +854,7 @@ enum ClientMsg: Encodable, Sendable {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
+        case reuseExcept = "reuse_except"
         case repo, key, pinned, job, run, sha256, worktree, action
         case miles, coins, size, choice
         case reminderMinutes = "reminder_minutes"
@@ -911,11 +912,12 @@ enum ClientMsg: Encodable, Sendable {
         case .terminalResize(let s, let cols, let rows):
             try c.encode("terminal_resize", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(cols, forKey: .cols); try c.encode(rows, forKey: .rows)
-        case .openShell(let session, let cwd, let cols, let rows):
+        case .openShell(let session, let cwd, let cols, let rows, let reuseExcept):
             try c.encode("open_shell", forKey: .type)
             try c.encodeIfPresent(session, forKey: .session)
             try c.encodeIfPresent(cwd, forKey: .cwd)
             try c.encode(cols, forKey: .cols); try c.encode(rows, forKey: .rows)
+            try c.encodeIfPresent(reuseExcept, forKey: .reuseExcept)
         case .listShells:
             try c.encode("list_shells", forKey: .type)
         case .attachShell(let shell):

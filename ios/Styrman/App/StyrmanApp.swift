@@ -78,6 +78,13 @@ struct StyrmanApp: App {
                     .disabled(!machines.paired)
             }
             CommandGroup(after: .sidebar) {
+                Button("Open Terminal") { machines.perform(.openTerminal) }
+                    .keyboardShortcut("t")
+                    .disabled(!machines.paired)
+                Button("Toggle Terminal") { machines.perform(.toggleTerminal) }
+                    .keyboardShortcut("`", modifiers: .control)
+                    .disabled(!machines.paired)
+                Divider()
                 Button("Inbox") { machines.perform(.showInbox) }
                     .keyboardShortcut("i", modifiers: .command)
                     .disabled(!machines.paired)

@@ -2747,6 +2747,7 @@ impl Connection {
                 cwd,
                 cols,
                 rows,
+                reuse_except,
             } => {
                 let owner = Self::shell_owner(actor, mode);
                 match self.daemon.open_shell(
@@ -2755,10 +2756,11 @@ impl Connection {
                     cwd.as_deref(),
                     cols,
                     rows,
+                    reuse_except.as_deref(),
                     self.shell_actor(actor),
                 ) {
                     Ok(shell) => {
-                        tracing::info!(device = %self.device, shell = %shell.id, cwd = %shell.cwd, "terminal opened");
+                        tracing::info!(device = %self.device, shell = %shell.id, cwd = %shell.cwd, "terminal opened or reused");
                         self.shells.insert(shell.id.clone(), owner);
                         send(tx, &ServerMsg::ShellOpened { shell }).await
                     }

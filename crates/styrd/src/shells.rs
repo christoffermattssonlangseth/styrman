@@ -70,6 +70,7 @@ pub struct Shell {
     /// Whose it is: the person's id in team mode, else "" (you).
     owner: String,
     master: std::fs::File,
+    pid: libc::pid_t,
     input: mpsc::SyncSender<Vec<u8>>,
     closing: Mutex<Option<CloseReason>>,
     parser: Mutex<vt100::Parser>,
@@ -161,6 +162,7 @@ impl Shells {
             info: info.clone(),
             owner: owner.to_owned(),
             master,
+            pid: child.id() as libc::pid_t,
             input,
             closing: Mutex::default(),
             parser: Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 0)),
@@ -194,6 +196,28 @@ impl Shells {
             .collect();
         out.sort_by_key(|i| i.opened_ms);
         out
+    }
+
+    /// Reattach only to your own shell at its prompt, in the requested
+    /// directory. If the foreground job or cwd cannot be checked, start fresh.
+    pub(crate) fn reuse(&self, owner: &str, folder: &Path, except: &[String]) -> Option<ShellInfo> {
+        let map = lock(&self.map);
+        let shell = map
+            .values()
+            .filter(|s| {
+                s.owner == owner
+                    && !except.contains(&s.info.id)
+                    && !s.closed.load(Ordering::SeqCst)
+                    && lock(&s.closing).is_none()
+                    && s.at_prompt_in(folder)
+            })
+            .max_by_key(|s| s.info.opened_ms)?;
+        shell.touch();
+        shell.revision.fetch_add(1, Ordering::SeqCst);
+        shell.dirty.store(true, Ordering::SeqCst);
+        let mut info = shell.info.clone();
+        info.cwd = folder.display().to_string();
+        Some(info)
     }
 
     /// Send a whole screen next (a new viewer, or one that missed frames).
@@ -329,6 +353,57 @@ impl Shell {
             rows.get(),
         ))
     }
+}
+
+impl Shell {
+    fn at_prompt_in(&self, folder: &Path) -> bool {
+        // The login shell is the session/process-group leader. A foreground
+        // program normally owns a different group; do not disrupt that job.
+        let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        foreground == self.pid && process_cwd(self.pid).as_deref() == Some(folder)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: info is a zero-initialized, correctly sized writable struct.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|&c| c as u8)
+        .take_while(|&c| c != 0)
+        .collect();
+    if path.is_empty() {
+        return None;
+    }
+    Some(std::ffi::OsStr::from_bytes(&path).into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_cwd(_pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    None
 }
 
 fn winsize(cols: u16, rows: u16) -> libc::winsize {
@@ -591,6 +666,42 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("never saw {text:?} in:\n{}", shells.contents(id));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn reuses_only_idle_shells_in_the_current_folder() {
+        let (bus, _) = broadcast::channel(1024);
+        let shells = Shells::default();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(dir.path()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let other_folder = std::fs::canonicalize(other.path()).unwrap();
+        let info = test_open(&shells, bus, &folder, 80, 24).unwrap();
+        let shell = shells.get(&info.id, "").unwrap();
+        for _ in 0..100 {
+            if shell.at_prompt_in(&folder) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(shells.reuse("", &folder, &[]).unwrap().id, info.id);
+        assert!(shells.reuse("other owner", &folder, &[]).is_none());
+        assert!(shells.reuse("", &other_folder, &[]).is_none());
+        assert!(
+            shells
+                .reuse("", &folder, std::slice::from_ref(&info.id))
+                .is_none()
+        );
+        shells.input(&info.id, "", b"sleep 10\r".to_vec()).unwrap();
+        for _ in 0..100 {
+            if !shell.at_prompt_in(&folder) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shells.reuse("", &folder, &[]).is_none());
+        shells.close(&info.id, "", ShellActor::default()).unwrap();
     }
 
     #[test]

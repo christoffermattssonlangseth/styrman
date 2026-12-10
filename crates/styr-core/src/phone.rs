@@ -485,6 +485,10 @@ pub enum ClientMsg {
         cols: u16,
         #[serde(default)]
         rows: u16,
+        /// Opt in to reusing an idle shell, excluding terminals already in use
+        /// by the requesting client's other views. Absent means always start fresh.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reuse_except: Option<Vec<String>>,
     },
     /// Your open terminals on this machine (`Shells`).
     ListShells,

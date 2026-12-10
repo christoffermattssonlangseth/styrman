@@ -120,7 +120,7 @@ final class DemoConnection: LocalDaemon {
             default: "Got it. I’ll use that timing for the offline banner."
             }
             reply(response, session: id, on: connection)
-        case .openShell(let session, let cwd, _, _):
+        case .openShell(let session, let cwd, _, _, _):
             let id = UUID().uuidString
             terminalBuffers[id] = Self.terminalIntro
             connection.receiveLocal(.shellOpened(ShellInfo(id: id,

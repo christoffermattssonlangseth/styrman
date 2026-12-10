@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 
 @main
@@ -6,12 +7,31 @@ struct StyrmanMacApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: MacAppDelegate
     @State private var machines = Machines()
     @State private var appState = MacAppState()
+    @State private var hotkey = GlobalTerminalHotKey()
+    @AppStorage("globalTerminalHotKey") private var hotkeyChoice = GlobalTerminalHotKey.Choice.optionSpace.rawValue
     @State private var pendingLink: PairingLink?
     @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.chat
     @Environment(\.openWindow) private var openWindow
 
     private var waitingSessions: [WaitingRequest] { WaitingRequest.all(in: machines) }
     private var approvalCount: Int { waitingSessions.count }
+
+    private func configureHotkey() {
+        hotkey.register(GlobalTerminalHotKey.Choice(rawValue: hotkeyChoice) ?? .off) {
+            NSApp.activate(ignoringOtherApps: true)
+            if let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.isVisible }) {
+                window.makeKeyAndOrderFront(nil)
+            } else {
+                openWindow(id: "main")
+            }
+            machines.setActive(true)
+            Task { @MainActor in
+                // The window can have been closed or its connection asleep.
+                await Task.yield()
+                machines.perform(.globalTerminal)
+            }
+        }
+    }
 
     var body: some Scene {
         WindowGroup(id: "main") {
@@ -24,11 +44,13 @@ struct StyrmanMacApp: App {
                     NSApp.dockTile.badgeLabel = count == 0 ? nil : String(count)
                 }
                 .onAppear {
+                    configureHotkey()
                     appDelegate.machines = machines
                     IdeasStore.shared.machines = machines
                     machines.setActive(true)
                     Task { await MacAppDelegate.enableNotifications() }
                 }
+                .onChange(of: hotkeyChoice) { _, _ in configureHotkey() }
                 .onOpenURL { url in
                     if url.scheme == "styrman", url.host() == "session",
                        let id = url.pathComponents.dropFirst().first {
@@ -68,6 +90,13 @@ struct StyrmanMacApp: App {
             }
 
             CommandGroup(after: .sidebar) {
+                Button("Open Terminal") { machines.perform(.openTerminal) }
+                    .keyboardShortcut("t", modifiers: .command)
+                    .disabled(!machines.paired)
+                Button("Toggle Terminal") { machines.perform(.toggleTerminal) }
+                    .keyboardShortcut("`", modifiers: .control)
+                    .disabled(!machines.paired)
+                Divider()
                 Button("Inbox") { machines.perform(.showInbox) }
                     .keyboardShortcut("i", modifiers: .command)
                     .disabled(!machines.paired)
@@ -148,6 +177,7 @@ struct StyrmanMacApp: App {
                 }
                 .environment(machines)
                 .environment(machines.current)
+                .onChange(of: hotkeyChoice) { _, _ in configureHotkey() }
         }
 
         MenuBarExtra {
@@ -285,5 +315,58 @@ struct MacMenuBarContent: View {
         }
         .padding(12)
         .frame(width: 300)
+    }
+}
+
+/// Carbon registers just this shortcut, not a keyboard-event monitor. No Input
+/// Monitoring or Accessibility consent is needed.
+@MainActor final class GlobalTerminalHotKey {
+    enum Choice: String, CaseIterable {
+        case optionSpace = "⌥Space"
+        case controlOptionSpace = "⌃⌥Space"
+        case commandOptionSpace = "⌘⌥Space"
+        case off = "Off"
+        var modifiers: UInt32 {
+            switch self {
+            case .optionSpace: UInt32(optionKey)
+            case .controlOptionSpace: UInt32(controlKey | optionKey)
+            case .commandOptionSpace: UInt32(cmdKey | optionKey)
+            case .off: 0
+            }
+        }
+    }
+    private var registration: EventHotKeyRef?
+    private var handler: EventHandlerRef?
+    private var action: (() -> Void)?
+
+    func register(_ choice: Choice, action: @escaping () -> Void) {
+        if let registration { UnregisterEventHotKey(registration); self.registration = nil }
+        if let handler { RemoveEventHandler(handler); self.handler = nil }
+        self.action = action
+        guard choice != .off else { return }
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+            guard let context, let event else { return OSStatus(eventNotHandledErr) }
+            var pressed = EventHotKeyID()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                    EventParamType(typeEventHotKeyID), nil,
+                                    MemoryLayout<EventHotKeyID>.size, nil, &pressed) == noErr,
+                  pressed.signature == 0x53545952, pressed.id == 1 else {
+                return OSStatus(eventNotHandledErr)
+            }
+            let owner = Unmanaged<GlobalTerminalHotKey>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated { owner.action?() }
+            return noErr
+        }, 1, &spec, context, &handler)
+        guard result == noErr else { return }
+        let id = EventHotKeyID(signature: 0x53545952, id: 1)
+        let status = RegisterEventHotKey(UInt32(kVK_Space), choice.modifiers, id,
+                                        GetApplicationEventTarget(), 0, &registration)
+        if status != noErr {
+            if let handler { RemoveEventHandler(handler) }
+            handler = nil
+            NSLog("Styrman terminal shortcut could not be registered: %d", status)
+        }
     }
 }

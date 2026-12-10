@@ -221,6 +221,8 @@ targets:
   StyrmanMac:
     type: application
     platform: macOS
+    dependencies:
+      - package: SwiftTerm
     sources:
       - path: Mac
       - path: Shared
