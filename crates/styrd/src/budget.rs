@@ -30,6 +30,10 @@ pub struct Seen {
     probe_ok: BTreeMap<String, i64>,
     #[serde(default)]
     probes: BTreeMap<String, i64>,
+    #[serde(default)]
+    probe_unknown: BTreeMap<String, i64>,
+    #[serde(default)]
+    session_agents: BTreeMap<String, String>,
 }
 
 impl Seen {
@@ -53,6 +57,7 @@ impl Seen {
         let now = out.seen_at_ms;
         let fresh = self.sessions.get(session).is_none_or(|o| !o.active(now));
         self.sessions.insert(session.into(), out.clone());
+        self.session_agents.insert(session.into(), agent.into());
         let a = self
             .agents
             .entry(agent.into())
@@ -62,11 +67,14 @@ impl Seen {
         }
         // Old entries go.
         self.sessions.retain(|_, o| now - o.seen_at_ms < WEEK_MS);
+        self.session_agents
+            .retain(|id, _| self.sessions.contains_key(id));
         fresh
     }
 
     /// The agent worked again: the session's mark goes. True when there was one.
     pub fn clear_session(&mut self, session: &str) -> bool {
+        self.session_agents.remove(session);
         self.sessions.remove(session).is_some()
     }
 
@@ -77,6 +85,16 @@ impl Seen {
             return false;
         }
         *prior = at;
+        self.sessions.retain(|id, out| {
+            !(self
+                .session_agents
+                .get(id)
+                .is_some_and(|name| name == agent)
+                && out.until_ms.is_none()
+                && out.seen_at_ms < at)
+        });
+        self.session_agents
+            .retain(|id, _| self.sessions.contains_key(id));
         true
     }
 
@@ -162,9 +180,9 @@ pub fn assemble(
             seen.succeeded
                 .get(&a.agent)
                 .copied()
-                .filter(|at| *at > out.seen_at_ms && !out.active(*at))
+                .filter(|at| *at > out.seen_at_ms && out.until_ms.is_none_or(|reset| *at >= reset))
         });
-        if a.out.as_ref().is_some_and(|o| !o.active(now)) {
+        if recovered.is_some() || a.out.as_ref().is_some_and(|o| !o.active(now)) {
             a.out = None;
         }
         for w in &mut a.windows {
@@ -509,8 +527,9 @@ impl crate::daemon::Daemon {
                 fresh
             }
             None if reply => {
+                let cleared = seen.clear_session(session.as_str());
                 persist = seen.success(agent_name(agent), at);
-                seen.clear_session(session.as_str())
+                cleared
             }
             None => false,
         };
@@ -586,15 +605,27 @@ impl crate::daemon::Daemon {
     }
 
     pub(crate) fn probe_if_unsure(&self, reading: &AgentBudget, now: i64) -> bool {
-        if reading.out.is_some() || !(reading.verified || reading.installed) {
+        if reading
+            .out
+            .as_ref()
+            .is_some_and(|out| out.until_ms.is_some())
+            || !(reading.verified || reading.installed)
+        {
             return false;
         }
-        if !reading.windows.is_empty() && !reading.windows.iter().any(|w| w.uncertain(now)) {
+        if reading.out.is_none()
+            && !reading.windows.is_empty()
+            && !reading.windows.iter().any(|w| w.uncertain(now))
+        {
             return false;
         }
         let Ok(agent) = reading.agent.parse() else {
             return false;
         };
+        #[cfg(not(test))]
+        if crate::usage_probe::disabled(self.data_dir_path().as_deref()) {
+            return false;
+        }
         #[cfg(not(test))]
         let probe: &crate::usage_probe::Probe = &crate::usage_probe::run;
         #[cfg(test)]
@@ -616,14 +647,18 @@ impl crate::daemon::Daemon {
         {
             let mut g = self.budget_mem();
             let seen = g.seen.as_mut().expect("loaded");
-            if seen
-                .probes
-                .get(name)
-                .is_some_and(|at| now.saturating_sub(*at) < crate::usage_probe::INTERVAL_MS)
-            {
+            if seen.probes.get(name).is_some_and(|at| {
+                let interval = if seen.probe_unknown.get(name) == Some(at) {
+                    crate::usage_probe::RETRY_MS
+                } else {
+                    crate::usage_probe::INTERVAL_MS
+                };
+                now.saturating_sub(*at) < interval
+            }) {
                 return false;
             }
             seen.probes.insert(name.into(), now);
+            seen.probe_unknown.remove(name);
             self.save_budget_seen(seen);
         }
         let result = probe(agent, now);
@@ -643,7 +678,13 @@ impl crate::daemon::Daemon {
                     seen.agents.insert(name.into(), out);
                 }
             }
-            crate::usage_probe::Result::Unknown => return false,
+            crate::usage_probe::Result::Unknown => {
+                if seen.probes.get(name) == Some(&now) {
+                    seen.probe_unknown.insert(name.into(), now);
+                    self.save_budget_seen(seen);
+                }
+                return false;
+            }
         }
         self.save_budget_seen(seen);
         true
@@ -678,7 +719,11 @@ impl crate::daemon::Daemon {
         }
         let now = styr_core::event::now_ms();
         #[cfg(not(test))]
-        let mut b = read(&self.budget_seen(), now);
+        let mut b = if crate::usage_probe::isolated(self.data_dir_path().as_deref()) {
+            assemble(&[], None, None, &self.budget_seen(), now)
+        } else {
+            read(&self.budget_seen(), now)
+        };
         #[cfg(test)]
         let mut b = assemble(&[], None, None, &self.budget_seen(), now);
         for v in self.agent_versions() {
@@ -828,6 +873,76 @@ mod tests {
         assert!(d.probe_if_unsure(&reading, now + 30 * 60_000));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(d.budget_seen().probe_ok["agy"], now + 30 * 60_000);
+    }
+
+    #[test]
+    fn unknown_reset_clears_on_reply_or_probe_and_unknown_probe_retries() {
+        use crate::usage_probe::Result;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let d =
+            crate::Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = 100_000_000;
+        let mark = BudgetOut {
+            until_ms: None,
+            seen_at_ms: now,
+            message: "quota reached".into(),
+            source: "session".into(),
+        };
+        let mut seen = Seen::default();
+        seen.mark("s", "agy", mark.clone());
+        seen.success("agy", now - 1);
+        assert!(
+            assemble(&[], None, None, &seen, now).agents[2]
+                .out
+                .is_some()
+        );
+        seen.success("agy", now + 1);
+        assert!(
+            assemble(&[], None, None, &seen, now + 1).agents[2]
+                .out
+                .is_none()
+        );
+        assert!(seen.session_out("s", now + 1).is_none());
+
+        seen.mark(
+            "s",
+            "agy",
+            BudgetOut {
+                seen_at_ms: now + 2,
+                ..mark
+            },
+        );
+        let mut reading = assemble(&[], None, None, &seen, now + 2).agents.remove(2);
+        reading.verified = true;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        {
+            let mut mem = d.budget_mem();
+            mem.seen = Some(seen);
+            mem.probe = Some(Arc::new(move |_, _| {
+                if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Result::Unknown
+                } else {
+                    Result::Available
+                }
+            }));
+        }
+        let start = now + 3;
+        assert!(!d.probe_if_unsure(&reading, start));
+        assert!(!d.probe_if_unsure(&reading, start + 299_999));
+        assert!(d.probe_if_unsure(&reading, start + 300_000));
+        assert!(!d.probe_if_unsure(&reading, start + 600_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let seen = d.budget_seen();
+        assert!(
+            assemble(&[], None, None, &seen, start + 300_000).agents[2]
+                .out
+                .is_none()
+        );
+        assert!(seen.session_out("s", start + 300_000).is_none());
     }
 
     #[test]

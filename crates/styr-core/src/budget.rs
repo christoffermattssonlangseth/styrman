@@ -96,7 +96,7 @@ impl BudgetWindow {
     /// Effective reading after a known reset, until a fresh measurement arrives.
     pub fn at(&self, now: i64) -> Self {
         match self.resets_at_ms {
-            Some(reset) if reset <= now => Self {
+            Some(reset) if reset <= now && self.observed_at_ms < reset => Self {
                 used_fraction: 0.0,
                 source: "assumed".into(),
                 observed_at_ms: reset,
@@ -196,7 +196,9 @@ impl AgentBudget {
 
     /// Share used in a window at `now`: none once it has reset.
     fn used(w: &BudgetWindow, now: i64) -> f64 {
-        if w.resets_at_ms.is_some_and(|r| r <= now) {
+        if w.resets_at_ms
+            .is_some_and(|r| r <= now && w.observed_at_ms < r)
+        {
             0.0
         } else {
             w.used_fraction
@@ -327,7 +329,7 @@ pub struct LimitHit {
     pub until_ms: Option<i64>,
 }
 
-const LIMIT_PHRASES: [&str; 11] = [
+const LIMIT_PHRASES: [&str; 10] = [
     "quota reached",
     "usage limit reached",
     "hit your usage limit",
@@ -338,7 +340,6 @@ const LIMIT_PHRASES: [&str; 11] = [
     "exhausted your quota",
     "quota will reset",
     "resource_exhausted",
-    "http 429",
 ];
 
 /// The text in an event that could be an agent saying it ran out: errors, notices,
@@ -364,15 +365,23 @@ pub fn limit_text(kind: &crate::event::EventKind) -> Option<&str> {
     }
 }
 
+fn quota_429(low: &str) -> bool {
+    low.contains("http 429")
+        && low
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word, "quota" | "limit" | "limits"))
+}
+
 /// A reply that opens with a limit phrase, as agents' own notices do ("You've hit
 /// your limit · resets 3pm", "Claude AI usage limit reached|…").
 fn leads_with_limit(text: &str) -> bool {
     let low = text.to_lowercase();
-    LIMIT_PHRASES
-        .iter()
-        .filter_map(|p| low.find(p))
-        // In the opening words, with no sentence before it ("I stopped there: …").
-        .any(|at| at < 40 && !low[..at].contains([':', '.', '!', '?', '\n']))
+    (low.trim_start().starts_with("http 429") && quota_429(&low))
+        || LIMIT_PHRASES
+            .iter()
+            .filter_map(|p| low.find(p))
+            // In the opening words, with no sentence before it ("I stopped there: …").
+            .any(|at| at < 40 && !low[..at].contains([':', '.', '!', '?', '\n']))
 }
 
 /// Whether `text` is an agent saying it ran out, and until when. `now_ms` and
@@ -383,7 +392,7 @@ pub fn limit_hit(text: &str, now_ms: i64, offset_secs: i64) -> Option<LimitHit> 
         return None;
     }
     let low = text.to_lowercase();
-    if !LIMIT_PHRASES.iter().any(|p| low.contains(p)) {
+    if !quota_429(&low) && !LIMIT_PHRASES.iter().any(|p| low.contains(p)) {
         return None;
     }
     // Claude Code's old form: "Claude AI usage limit reached|1796772044".
@@ -735,6 +744,28 @@ mod tests {
             parse_rfc3339_utc("2026-12-08T22:11:07.865Z"),
             Some((days_from_civil(2026, 12, 8) * 86_400 + 22 * 3600 + 11 * 60 + 7) * 1000 + 865)
         );
+    }
+
+    #[test]
+    fn http_429_requires_quota_evidence() {
+        assert!(limit_hit("WebFetch failed: HTTP 429 from example.com", 1, 0).is_none());
+        assert!(limit_hit("HTTP 429 Too Many Requests", 1, 0).is_none());
+        assert!(limit_hit("HTTP 429: Individual quota reached", 1, 0).is_some());
+        assert!(limit_hit("HTTP 429: usage limit", 1, 0).is_some());
+    }
+
+    #[test]
+    fn post_reset_observation_keeps_actual_usage() {
+        let mut w = win("weekly", 0.45);
+        let reset = w.resets_at_ms.unwrap();
+        assert_eq!(w.at(reset).used_fraction, 0.0);
+        w.observed_at_ms = reset;
+        assert_eq!(w.at(reset).used_fraction, 0.45);
+        w.observed_at_ms += 1;
+        let mut a = AgentBudget::new("codex");
+        a.add(w.clone());
+        assert_eq!(w.at(reset + 1), w);
+        assert_eq!(a.room(reset + 1), Some(0.55));
     }
 
     fn win(kind: &str, used: f64) -> BudgetWindow {

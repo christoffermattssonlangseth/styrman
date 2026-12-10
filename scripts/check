@@ -29,7 +29,7 @@ trim() { cut -c1-220; }
 cargo_suite() {
   local label=$1; shift
   local log="$tmp/$label.log" start=$SECONDS
-  cargo "$@" --message-format short >"$log" 2>&1
+  STYR_NO_PROBE=1 cargo "$@" --message-format short >"$log" 2>&1
   local rc=$?
   local secs=$((SECONDS - start))
   # Compiler errors: "path:line:col: error[E…]: message".

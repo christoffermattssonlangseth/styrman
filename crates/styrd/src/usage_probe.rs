@@ -6,6 +6,30 @@ use styr_core::budget::{BudgetOut, limit_hit};
 use styr_core::ids::AgentKind;
 
 pub(crate) const INTERVAL_MS: i64 = 30 * 60_000;
+pub(crate) const RETRY_MS: i64 = 5 * 60_000;
+
+fn temporary(path: &std::path::Path) -> bool {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    [
+        std::env::temp_dir(),
+        "/tmp".into(),
+        "/private/tmp".into(),
+        "/private/var/folders".into(),
+    ]
+    .iter()
+    .any(|root| path.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone())))
+}
+
+#[cfg(not(test))]
+pub(crate) fn isolated(data_dir: Option<&std::path::Path>) -> bool {
+    std::env::var_os("STYR_HOME").is_some_and(|path| temporary(std::path::Path::new(&path)))
+        || data_dir.is_none_or(temporary)
+}
+
+#[cfg(not(test))]
+pub(crate) fn disabled(data_dir: Option<&std::path::Path>) -> bool {
+    std::env::var("STYR_NO_PROBE").as_deref() == Ok("1") || isolated(data_dir)
+}
 
 #[derive(Debug)]
 pub(crate) enum Result {
@@ -50,6 +74,7 @@ fn run_command(program: &std::path::Path, args: &[&str], now: i64) -> std::io::R
         .args(args)
         .arg("Reply OK.")
         .current_dir(scratch.path())
+        .env("STYR_PROBE", "1")
         .env_remove("STYR_LAUNCH_ID")
         .env_remove("CLAUDECODE")
         .stdin(Stdio::null())
@@ -57,7 +82,7 @@ fn run_command(program: &std::path::Path, args: &[&str], now: i64) -> std::io::R
         .stderr(output.try_clone()?)
         .process_group(0)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -93,9 +118,10 @@ fn run_command(program: &std::path::Path, args: &[&str], now: i64) -> std::io::R
     }
     Ok(
         if status.success()
-            && text
-                .lines()
-                .any(|line| line.trim().eq_ignore_ascii_case("ok"))
+            && text.lines().any(|line| {
+                let line = line.trim().to_ascii_lowercase();
+                !line.is_empty() && !line.starts_with("error:") && !line.starts_with("fatal:")
+            })
         {
             Result::Available
         } else {
@@ -110,11 +136,33 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn temp_data_directories_disable_real_probes() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(temporary(temp.path()));
+        assert!(temporary(Path::new("/private/tmp")));
+    }
+
+    #[test]
     fn probe_classifies_fake_process_output() {
         let fake = Path::new("/bin/sh");
         let at = 100_000;
         assert!(matches!(
             run_command(fake, &["-c", "echo OK"], at).unwrap(),
+            Result::Available
+        ));
+        for reply in ["OK.", "OK!", "Ok", "Yes, ready."] {
+            let script = format!("echo '{reply}'");
+            assert!(matches!(
+                run_command(fake, &["-c", &script], at).unwrap(),
+                Result::Available
+            ));
+        }
+        assert!(matches!(
+            run_command(fake, &["-c", "echo 'Error: failed'"], at).unwrap(),
+            Result::Unknown
+        ));
+        assert!(matches!(
+            run_command(fake, &["-c", "test \"$STYR_PROBE\" = 1 && echo OK"], at).unwrap(),
             Result::Available
         ));
         assert!(matches!(
