@@ -1,0 +1,106 @@
+#!/bin/bash
+# Run Styrman's tests and print only what matters: failing tests with their panic
+# lines, compiler errors with file:line, and one summary line per suite.
+#   scripts/check          Rust tests (workspace minus the styr crate, then styr's unit tests)
+#   scripts/check build    compile only (add `app` to also build the iOS app)
+#   scripts/check app      iOS unit tests on an available iPhone simulator
+# Honors CARGO_TARGET_DIR and DERIVED_DATA. Never runs styr's integration tests (hook_e2e hangs).
+set -u
+cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 2
+
+mode=rust; with_app=0
+for a in "$@"; do
+  case "$a" in
+    build) mode=build ;;
+    app) if [ "$mode" = build ]; then with_app=1; else mode=app; fi ;;
+    rust) mode=rust ;;
+    -h|--help) sed -n 2,7p "$0"; exit 0 ;;
+    *) echo "usage: scripts/check [build] [app]" >&2; exit 2 ;;
+  esac
+done
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/styr-check.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+
+trim() { cut -c1-220; }
+
+# cargo_suite <label> <cargo args...>: runs cargo, prints the trimmed report.
+cargo_suite() {
+  local label=$1; shift
+  local log="$tmp/$label.log" start=$SECONDS
+  cargo "$@" --message-format short >"$log" 2>&1
+  local rc=$?
+  local secs=$((SECONDS - start))
+  # Compiler errors: "path:line:col: error[E…]: message".
+  local errs
+  errs=$(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$log" | sort -u | trim)
+  if [ -n "$errs" ]; then echo "$errs"; fi
+  if [ "$mode" = build ]; then
+    if [ $rc -eq 0 ]; then echo "[$label] build ok (${secs}s)"; else
+      [ -z "$errs" ] && grep -E '^error' "$log" | head -5 | trim
+      echo "[$label] build FAILED (${secs}s)"; fail=1; fi
+    return
+  fi
+  # Failing tests: "---- name stdout ----" blocks, keep the panic location and message.
+  awk '
+    /^---- .* stdout ----$/ { name=$2; shown=0; want=0; next }
+    name != "" && /panicked at/ { print "FAIL " name; print "    " $0; want=1; next }
+    name != "" && want { print "    " $0; want=0; next }
+    /^failures:$/ { name="" }
+  ' "$log" | trim
+  local p f
+  p=$(sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed.*/\1/p' "$log" | paste -sd+ - | bc 2>/dev/null)
+  f=$(sed -n 's/^test result: [a-zA-Z]*\. [0-9]* passed; \([0-9]*\) failed.*/\1/p' "$log" | paste -sd+ - | bc 2>/dev/null)
+  p=${p:-0}; f=${f:-0}
+  if [ $rc -ne 0 ] && [ "$f" = 0 ] && [ -z "$errs" ]; then
+    # Neither failures nor compiler errors parsed: show the tail so the cause is visible.
+    tail -8 "$log" | trim
+  fi
+  if [ $rc -eq 0 ]; then echo "[$label] ok: $p passed, $f failed (${secs}s)"
+  else echo "[$label] FAILED: $p passed, $f failed (${secs}s)"; fail=1; fi
+}
+
+run_rust() {
+  if [ "$mode" = build ]; then
+    cargo_suite workspace test --no-run -q --workspace --exclude styr
+    cargo_suite styr test --no-run -q -p styr --bins
+  else
+    cargo_suite workspace test -q --no-fail-fast --workspace --exclude styr
+    cargo_suite styr test -q --no-fail-fast -p styr --bins
+  fi
+}
+
+run_app() {
+  local start=$SECONDS dd="${DERIVED_DATA:-$tmp/derived}" log="$tmp/app.log"
+  if ! command -v xcodebuild >/dev/null; then echo "[app] xcodebuild not found"; fail=1; return; fi
+  if [ ! -d ios/Styrman.xcodeproj ] || [ ios/project.yml -nt ios/Styrman.xcodeproj/project.pbxproj ]; then
+    command -v xcodegen >/dev/null && (cd ios && xcodegen -q >/dev/null 2>&1)
+  fi
+  # First available iPhone simulator, by name (newest names sort last).
+  local sim
+  sim=$(xcrun simctl list devices available 2>/dev/null | sed -n 's/^ *\(iPhone [^(]*[^( ]\) (.*/\1/p' | grep -v -i 'duo\|shots' | tail -1)
+  if [ -z "$sim" ]; then echo "[app] no iPhone simulator available"; fail=1; return; fi
+  local action=test
+  [ "$mode" = build ] && action=build-for-testing
+  xcodebuild -project ios/Styrman.xcodeproj -scheme Styrman -destination "platform=iOS Simulator,name=$sim" \
+    -derivedDataPath "$dd" "$action" >"$log" 2>&1
+  local rc=$? secs
+  secs=$((SECONDS - start))
+  grep -E '\.swift:[0-9]+:[0-9]+: error' "$log" | sed "s#$PWD/##" | sort -u | trim
+  grep -iE "Test Case .* failed|error: -\[|: error: .*(XCTAssert|#expect)|✘|Issue recorded" "$log" | sort -u | head -40 | trim
+  local n
+  n=$(grep -ciE "Test Case .* passed|✔ Test .* passed" "$log")
+  if [ $rc -eq 0 ]; then echo "[app] ok on $sim: ${n:-0} passed (${secs}s)"
+  else
+    [ -z "$(grep -E 'error:|failed' "$log")" ] && tail -8 "$log" | trim
+    echo "[app] FAILED on $sim (${secs}s)"; fail=1
+  fi
+}
+
+case "$mode" in
+  rust) run_rust ;;
+  build) run_rust; [ $with_app = 1 ] && run_app ;;
+  app) run_app ;;
+esac
+exit $fail
