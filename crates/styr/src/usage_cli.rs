@@ -260,9 +260,7 @@ pub fn history(json: bool) -> Result<()> {
                     "  Transcript average ({} samples): {:?}, {}",
                     group.token_samples,
                     usage.tokens,
-                    usage
-                        .estimated_usd
-                        .map_or("unpriced".into(), |v| format!("~${v:.4}"))
+                    estimated_cost(usage)
                 );
             }
             let size = group
@@ -326,9 +324,7 @@ pub fn sessions(days: u32, json: bool) -> Result<()> {
                 s.agent.as_str(),
                 s.model.as_deref().unwrap_or("unknown model"),
                 s.size.map_or("unsized".into(), |v| v.to_string()),
-                s.usage
-                    .estimated_usd
-                    .map_or("unpriced".into(), |v| format!("~${v:.4}")),
+                estimated_cost(&s.usage),
                 t.input,
                 t.output,
                 t.cache_read,
@@ -338,4 +334,14 @@ pub fn sessions(days: u32, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn estimated_cost(usage: &styr_core::usage::TokenUsage) -> String {
+    match usage.estimated_usd {
+        Some(v) if usage.has_unpriced_models => {
+            format!("estimated ${v:.4} (priced portion; unpriced models)")
+        }
+        Some(v) => format!("estimated ${v:.4}"),
+        None => "unpriced".into(),
+    }
 }

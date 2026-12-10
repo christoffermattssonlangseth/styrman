@@ -1,7 +1,9 @@
-use super::{OptionalExtension, Store, params};
+use super::{OptionalExtension, SessionRecord, Store, params};
 use crate::daemon::usage_history::CostRecord;
 use anyhow::Result;
+use std::collections::HashMap;
 use styr_core::ids::SessionId;
+use styr_core::size::TaskSize;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS session_usage (
@@ -44,20 +46,60 @@ impl Store {
         Ok(row.map(|json| serde_json::from_str(&json)).transpose()?)
     }
 
-    pub(crate) fn completed_cost_records(&self) -> Result<Vec<CostRecord>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT data FROM session_usage WHERE ended_ms IS NOT NULL")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows
-            .filter_map(Result::ok)
-            .filter_map(|json| serde_json::from_str(&json).ok())
-            .collect())
+    /// Include completed records with no transcript measurements, in the same
+    /// grouped query as measured ones.
+    pub(crate) fn completed_usage(&self) -> Result<Vec<(CostRecord, ModelTotals)>> {
+        let sql = format!(
+            "{TOTALS_CTE}
+            SELECT u.session, u.data, t.session AS measured, t.model AS token_model,
+                   t.input, t.output, t.cache_read, t.cache_write
+            FROM session_usage u LEFT JOIN totals t ON t.session=u.session
+            WHERE u.ended_ms IS NOT NULL"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([i64::MIN])?;
+        let mut results = HashMap::<SessionId, (CostRecord, ModelTotals)>::new();
+        while let Some(r) = rows.next()? {
+            let id = SessionId::from(r.get::<_, String>("session")?);
+            let entry = match results.entry(id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let data: String = r.get("data")?;
+                    let Ok(record) = serde_json::from_str(&data) else {
+                        continue;
+                    };
+                    e.insert((record, vec![]))
+                }
+            };
+            if r.get::<_, Option<String>>("measured")?.is_some() {
+                entry.1.push(model_total(r)?);
+            }
+        }
+        Ok(results.into_values().collect())
     }
 }
 
 use crate::daemon::tokens::{Cursor, Sample};
 use styr_core::usage::Tokens;
+type ModelTotals = Vec<(Option<String>, Tokens)>;
+const TOTALS_CTE: &str = "WITH totals AS (
+    SELECT session,model,SUM(input) AS input,SUM(output) AS output,
+           SUM(cache_read) AS cache_read,SUM(cache_write) AS cache_write
+    FROM token_samples WHERE at>=?1 GROUP BY session,model
+)";
+
+fn model_total(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Option<String>, Tokens)> {
+    Ok((
+        r.get("token_model")?,
+        Tokens {
+            input: r.get::<_, i64>("input")? as u64,
+            output: r.get::<_, i64>("output")? as u64,
+            cache_read: r.get::<_, i64>("cache_read")? as u64,
+            cache_write: r.get::<_, i64>("cache_write")? as u64,
+        },
+    ))
+}
+
 impl Store {
     pub(crate) fn token_cursor(&self, id: &SessionId) -> Result<Option<Cursor>> {
         let data: Option<String> = self
@@ -75,20 +117,94 @@ impl Store {
         id: &SessionId,
         c: &Cursor,
         samples: &[Sample],
-        reset: bool,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        if reset {
-            tx.execute("DELETE FROM token_samples WHERE session=?1", [id.as_str()])?;
-        }
-        for s in samples {
-            tx.execute("INSERT INTO token_samples(session,key,turn,model,at,input,output,cache_read,cache_write) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-              ON CONFLICT(session,key) DO UPDATE SET input=MAX(input,excluded.input), output=MAX(output,excluded.output), cache_read=MAX(cache_read,excluded.cache_read), cache_write=MAX(cache_write,excluded.cache_write)",params![id.as_str(),s.key,i64::try_from(s.turn)?,s.model,s.at,i64::try_from(s.tokens.input)?,i64::try_from(s.tokens.output)?,i64::try_from(s.tokens.cache_read)?,i64::try_from(s.tokens.cache_write)?])?;
+        {
+            // Prepare just once per batch; large historical transcripts may
+            // contain thousands of samples to commit under the daemon lock.
+            let mut insert = tx.prepare_cached("INSERT INTO token_samples(session,key,turn,model,at,input,output,cache_read,cache_write) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+              ON CONFLICT(session,key) DO UPDATE SET input=MAX(input,excluded.input), output=MAX(output,excluded.output), cache_read=MAX(cache_read,excluded.cache_read), cache_write=MAX(cache_write,excluded.cache_write)")?;
+            for s in samples {
+                insert.execute(params![
+                    id.as_str(),
+                    s.key,
+                    i64::try_from(s.turn)?,
+                    s.model,
+                    s.at,
+                    i64::try_from(s.tokens.input)?,
+                    i64::try_from(s.tokens.output)?,
+                    i64::try_from(s.tokens.cache_read)?,
+                    i64::try_from(s.tokens.cache_write)?
+                ])?;
+            }
         }
         tx.execute("INSERT INTO token_cursor(session,data) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET data=excluded.data",params![id.as_str(),serde_json::to_string(c)?])?;
         tx.commit()?;
         Ok(())
     }
+    /// One grouped scan for list/history requests, rather than a query per session.
+    pub(crate) fn all_token_totals(
+        &self,
+        since: i64,
+    ) -> Result<std::collections::HashMap<SessionId, Vec<(Option<String>, Tokens)>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session,model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
+             FROM token_samples WHERE at>=?1 GROUP BY session,model",
+        )?;
+        let mut totals = std::collections::HashMap::<_, Vec<_>>::new();
+        let mut rows = stmt.query([since])?;
+        while let Some(r) = rows.next()? {
+            totals
+                .entry(SessionId::from(r.get::<_, String>(0)?))
+                .or_default()
+                .push((
+                    r.get(1)?,
+                    Tokens {
+                        input: r.get::<_, i64>(2)? as u64,
+                        output: r.get::<_, i64>(3)? as u64,
+                        cache_read: r.get::<_, i64>(4)? as u64,
+                        cache_write: r.get::<_, i64>(5)? as u64,
+                    },
+                ));
+        }
+        Ok(totals)
+    }
+
+    pub(crate) fn measured_sessions(
+        &self,
+        since: i64,
+    ) -> Result<Vec<(SessionRecord, Option<TaskSize>, ModelTotals)>> {
+        let sql = format!(
+            "{TOTALS_CTE}
+            SELECT s.*, sz.data AS sizing, t.model AS token_model,
+                   t.input, t.output, t.cache_read, t.cache_write
+            FROM totals t JOIN sessions s ON s.id=t.session
+            LEFT JOIN session_sizes sz ON sz.session=s.id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([since])?;
+        let mut results =
+            HashMap::<SessionId, (SessionRecord, Option<TaskSize>, ModelTotals)>::new();
+        while let Some(r) = rows.next()? {
+            let id = SessionId::from(r.get::<_, String>("id")?);
+            let entry = match results.entry(id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let rec = Self::row_to_session(r)?;
+                    let size = r
+                        .get::<_, Option<String>>("sizing")?
+                        .and_then(|s| {
+                            serde_json::from_str::<super::size_store::SizeRecord>(&s).ok()
+                        })
+                        .and_then(|s| s.choice.size);
+                    e.insert((rec, size, vec![]))
+                }
+            };
+            entry.2.push(model_total(r)?);
+        }
+        Ok(results.into_values().collect())
+    }
+
     pub(crate) fn token_totals(
         &self,
         id: &SessionId,

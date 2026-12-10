@@ -1,12 +1,16 @@
 //! Incremental read-only transcript accounting. Only paths supplied by adapters
 //! for known sessions are opened; no agent-directory discovery.
 use super::Daemon;
-use crate::store::{SessionRecord, Store};
+use crate::store::SessionRecord;
+#[cfg(test)]
+use crate::store::Store;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::sync::Arc;
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::usage::{ModelUsage, SessionUsage, TokenUsage, Tokens};
 
@@ -19,6 +23,20 @@ pub(crate) struct Cursor {
     pub turn: u64,
     pub model: Option<String>,
     pub cumulative: Tokens,
+    #[serde(default)]
+    pub first_line_hash: Option<String>,
+    #[serde(default)]
+    pub first_count_hash: Option<String>,
+    /// The initial file retains legacy offset keys. New Codex rollouts use a
+    /// file-content namespace so their offsets cannot overwrite earlier usage.
+    #[serde(default)]
+    pub key_prefix: String,
+    #[serde(default)]
+    pub rollout_baseline: Tokens,
+    #[serde(default)]
+    pub rollout_turn_baseline: u64,
+    #[serde(default)]
+    pub modified: Option<std::time::SystemTime>,
 }
 #[derive(Debug)]
 pub(crate) struct Sample {
@@ -97,11 +115,9 @@ fn sample(
             let total = &info["total_token_usage"];
             let tokens = if total["input_tokens"].is_number() {
                 let current = codex_counts(total);
-                let delta = if current.input + current.cache_read
-                    < c.cumulative.input + c.cumulative.cache_read
-                    || current.output < c.cumulative.output
-                {
-                    current // a new counter epoch after a restart
+                let total = |t: Tokens| t.input as u128 + t.cache_read as u128 + t.output as u128;
+                let delta = if total(current) * 2 < total(c.cumulative) {
+                    current // a new counter epoch after a substantial reset
                 } else {
                     current.delta(c.cumulative)
                 };
@@ -113,7 +129,7 @@ fn sample(
             if tokens == Tokens::default() {
                 return None;
             }
-            (offset.to_string(), tokens)
+            (format!("{}{offset}", c.key_prefix), tokens)
         }
         AgentKind::Antigravity => {
             if kind == "USER_INPUT" {
@@ -149,44 +165,131 @@ fn sample(
     })
 }
 
-pub(crate) fn read_incremental(store: &mut Store, rec: &SessionRecord) -> Result<bool> {
+fn is_codex_snapshot(v: &Value) -> bool {
+    v["type"] == "event_msg"
+        && v["payload"]["type"] == "token_count"
+        && v["payload"]["info"]["total_token_usage"]["input_tokens"].is_number()
+}
+
+/// A copied session header alone does not identify a Codex rollout. Check its
+/// first accounting record on path/inode changes, not on every normal append.
+fn first_codex_count(reader: &mut (impl BufRead + Seek)) -> Result<Option<String>> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        if serde_json::from_slice::<Value>(&line).is_ok_and(|v| is_codex_snapshot(&v)) {
+            return Ok(Some(hex::encode(Sha256::digest(&line))));
+        }
+    }
+}
+
+/// Read/parse without holding the store or daemon lock. The caller serializes
+/// refreshes and commits the cursor and samples in one transaction.
+fn parse_incremental(
+    rec: &SessionRecord,
+    mut c: Cursor,
+    ended: bool,
+) -> Result<Option<(Cursor, Vec<Sample>)>> {
     use std::os::unix::fs::MetadataExt;
     let Some(mut path) = rec.transcript_path.clone() else {
-        return Ok(false);
+        return Ok(None);
     };
     if rec.native.agent == AgentKind::Antigravity && !path.exists() {
         path = path.with_file_name("transcript.jsonl");
     }
-    let Ok(mut file) = std::fs::File::open(&path) else {
-        return Ok(false);
+    // Stat first, both to avoid opening non-files and to avoid reopening
+    // fully consumed ended transcripts. A rewrite of the same length still
+    // needs the first-line check if the modification time changed.
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Ok(None);
+    };
+    if !meta.is_file()
+        || (ended
+            && c.path == path.to_string_lossy()
+            && c.device == meta.dev()
+            && c.inode == meta.ino()
+            && c.offset == meta.len()
+            && c.first_line_hash.is_some()
+            && c.modified == meta.modified().ok())
+    {
+        return Ok(None);
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
+        return Ok(None);
     };
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Ok(false);
+        return Ok(None);
     }
-    let mut c = store.token_cursor(&rec.id)?.unwrap_or_default();
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line)?;
+    let hash = (line.last() == Some(&b'\n')).then(|| hex::encode(Sha256::digest(&line)));
+    // A writer may be between truncate and regrow. Do not lose the previous
+    // identity/baseline while the first line is incomplete.
+    if hash.is_none() {
+        return Ok(None);
+    }
+    let different_first = c.first_line_hash.is_some() && c.first_line_hash != hash;
     let changed = c.path != path.to_string_lossy()
         || c.device != meta.dev()
         || c.inode != meta.ino()
-        || c.offset > meta.len();
-    if changed {
-        c = Cursor {
-            path: path.to_string_lossy().into_owned(),
-            device: meta.dev(),
-            inode: meta.ino(),
-            model: rec.model.clone(),
-            ..Default::default()
-        };
+        || c.offset > meta.len()
+        || different_first;
+    let hash_changed = c.first_line_hash != hash;
+    let mut replay = c.first_line_hash.is_some() && !different_first;
+    if rec.native.agent == AgentKind::Codex {
+        if changed && (c.first_count_hash.is_some() || c.offset > 0) {
+            let Some(first_count) = first_codex_count(&mut reader)? else {
+                // A resumed rollout may exist before its first counter arrives.
+                // Keep the previous baseline/identity until we can tell.
+                return Ok(None);
+            };
+            if different_first || c.first_count_hash.as_ref() != Some(&first_count) {
+                // A new rollout may begin with the previous cumulative snapshot.
+                // Preserve the baseline, but use distinct sample keys, even
+                // if its header was copied from the original rollout.
+                c.key_prefix = format!("{}:{first_count}:", hash.as_deref().unwrap_or_default());
+                c.rollout_baseline = c.cumulative;
+                replay = false;
+            } else {
+                // Replaying the same rollout: reconstruct deltas for the same keys.
+                c.cumulative = c.rollout_baseline;
+            }
+            c.first_count_hash = Some(first_count);
+        } else if !changed && c.first_line_hash.is_none() && c.offset > 0 {
+            // Upgrade a persisted pre-hash cursor without recounting its samples.
+            c.first_count_hash = first_codex_count(&mut reader)?;
+        }
     }
-    if c.offset == meta.len() && !changed {
-        return Ok(false);
+    if changed {
+        // A fresh rollout continues turn numbering; a copied/replayed rollout
+        // starts at its saved baseline so its existing sample keys still agree.
+        if replay {
+            c.turn = c.rollout_turn_baseline;
+        } else {
+            c.rollout_turn_baseline = c.turn;
+        }
+        c.offset = 0;
+        c.path = path.to_string_lossy().into_owned();
+        c.device = meta.dev();
+        c.inode = meta.ino();
+    }
+    c.first_line_hash = hash;
+    let modified = meta.modified().ok();
+    let mtime_changed = c.modified != modified;
+    c.modified = modified;
+    if c.offset == meta.len() && !changed && !hash_changed && !mtime_changed {
+        return Ok(None);
     }
     if c.model.is_none() {
         c.model = rec.model.clone();
     }
-    file.seek(SeekFrom::Start(c.offset))?;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
+    reader.seek(SeekFrom::Start(c.offset))?;
     let mut samples = Vec::new();
     loop {
         line.clear();
@@ -197,23 +300,38 @@ pub(crate) fn read_incremental(store: &mut Store, rec: &SessionRecord) -> Result
         let offset = c.offset;
         c.offset += n as u64;
         if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+            if rec.native.agent == AgentKind::Codex
+                && c.first_count_hash.is_none()
+                && is_codex_snapshot(&v)
+            {
+                c.first_count_hash = Some(hex::encode(Sha256::digest(&line)));
+            }
             if let Some(s) = sample(&v, rec.native.agent, &mut c, offset, rec.updated_ms) {
                 samples.push(s);
             }
         }
     }
-    store.save_token_samples(&rec.id, &c, &samples, changed)?;
-    Ok(changed || !samples.is_empty())
+    Ok(Some((c, samples)))
+}
+
+#[cfg(test)]
+fn read_incremental(store: &mut Store, rec: &SessionRecord) -> Result<bool> {
+    let c = store.token_cursor(&rec.id)?.unwrap_or_default();
+    let Some((c, samples)) = parse_incremental(rec, c, false)? else {
+        return Ok(false);
+    };
+    store.save_token_samples(&rec.id, &c, &samples)?;
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
-struct Price {
+pub(super) struct Price {
     input: f64,
     output: f64,
     cache_read: f64,
     cache_write: f64,
 }
-type Prices = BTreeMap<String, Price>;
+pub(super) type Prices = BTreeMap<String, Price>;
 const DEFAULT_PRICES: &str = include_str!("token_prices.toml");
 
 pub(crate) fn ensure_price_config(dir: &std::path::Path) -> Result<()> {
@@ -231,18 +349,48 @@ pub(crate) fn ensure_price_config(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn prices(daemon: &Daemon) -> Prices {
-    let mut prices: Prices = toml::from_str(DEFAULT_PRICES).expect("valid bundled prices");
-    if let Some(dir) = daemon.data_dir() {
-        let path = dir.join("token-prices.toml");
-        if let Ok(text) = std::fs::read_to_string(&path) {
+#[derive(Default)]
+pub(super) struct PriceCache {
+    source: Option<(std::path::PathBuf, std::time::SystemTime)>,
+    prices: Option<Arc<Prices>>,
+}
+
+impl PriceCache {
+    fn load(&mut self, dir: Option<&std::path::Path>) -> Arc<Prices> {
+        let source = dir.and_then(|dir| {
+            let path = dir.join("token-prices.toml");
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            Some((path, modified))
+        });
+        if let Some(prices) = &self.prices
+            && self.source == source
+        {
+            return prices.clone();
+        }
+        let mut prices: Prices = toml::from_str(DEFAULT_PRICES).expect("valid bundled prices");
+        if let Some((path, _)) = &source
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
             match toml::from_str::<Prices>(&text) {
                 Ok(overrides) => prices.extend(overrides),
                 Err(e) => tracing::warn!(%e, "invalid token-prices.toml; using defaults"),
             }
         }
+        let prices = Arc::new(prices);
+        self.source = source;
+        self.prices = Some(prices.clone());
+        prices
     }
-    prices
+}
+
+impl Daemon {
+    pub(super) fn token_prices(&self) -> Arc<Prices> {
+        let dir = self.data_dir();
+        self.token_prices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .load(dir.as_deref())
+    }
 }
 fn cost(prices: &Prices, model: Option<&str>, t: Tokens) -> Option<f64> {
     let m = model?;
@@ -265,52 +413,107 @@ fn cost(prices: &Prices, model: Option<&str>, t: Tokens) -> Option<f64> {
             / 1_000_000.0,
     )
 }
-pub(crate) fn total(daemon: &Daemon, id: &SessionId, since: i64) -> Result<Option<TokenUsage>> {
-    let (usage, _) = breakdown(daemon, id, since)?;
-    Ok(usage)
-}
-
-fn breakdown(
-    daemon: &Daemon,
-    id: &SessionId,
-    since: i64,
-) -> Result<(Option<TokenUsage>, Vec<ModelUsage>)> {
-    let rows = daemon.lock().store.token_totals(id, since)?;
-    if rows.is_empty() {
-        return Ok((None, vec![]));
-    }
-    let prices = prices(daemon);
+pub(super) fn breakdown(
+    prices: &Prices,
+    rows: Vec<(Option<String>, Tokens)>,
+) -> (Option<TokenUsage>, Vec<ModelUsage>) {
     let mut models = vec![];
-    let mut usage = TokenUsage {
-        tokens: Tokens::default(),
-        estimated_usd: Some(0.),
-    };
+    let mut usage = TokenUsage::default();
     for (model, tokens) in rows {
-        let estimated_usd = cost(&prices, model.as_deref(), tokens);
+        if tokens == Tokens::default() {
+            continue;
+        }
+        let estimated_usd = cost(prices, model.as_deref(), tokens);
         usage.tokens.accumulate(tokens);
-        usage.estimated_usd = usage.estimated_usd.zip(estimated_usd).map(|(a, b)| a + b);
+        if let Some(usd) = estimated_usd {
+            *usage.estimated_usd.get_or_insert(0.) += usd;
+        } else {
+            usage.has_unpriced_models = true;
+        }
         models.push(ModelUsage {
             model,
             usage: TokenUsage {
                 tokens,
                 estimated_usd,
+                has_unpriced_models: estimated_usd.is_none(),
             },
         });
     }
-    Ok((Some(usage), models))
+    ((!models.is_empty()).then_some(usage), models)
 }
+/// At most one parse per session. A concurrent hook or poll may skip a refresh;
+/// the next poll catches any further appended data. No blocking workers queue
+/// behind a long historical transcript.
+struct RefreshGuard<'a> {
+    daemon: &'a Daemon,
+    id: &'a SessionId,
+}
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        self.daemon
+            .token_refresh
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(self.id);
+    }
+}
+
 impl Daemon {
-    pub(crate) fn refresh_tokens(&self, rec: &SessionRecord) {
-        let result = read_incremental(&mut self.lock().store, rec);
+    /// Called only on blocking workers. Serialize cursor updates independently
+    /// of the daemon lock, including hook-triggered and timer-triggered reads.
+    pub(super) fn refresh_tokens(&self, id: &SessionId) {
+        self.refresh_tokens_with(id, parse_incremental);
+    }
+
+    fn refresh_tokens_with(
+        &self,
+        id: &SessionId,
+        parse: impl FnOnce(&SessionRecord, Cursor, bool) -> Result<Option<(Cursor, Vec<Sample>)>>,
+    ) {
+        if !self
+            .token_refresh
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone())
+        {
+            return;
+        }
+        let _guard = RefreshGuard { daemon: self, id };
+        let result = (|| -> Result<bool> {
+            let (rec, cursor, ended) = {
+                let g = self.lock();
+                let Some(rec) = g.store.session(id)? else {
+                    return Ok(false);
+                };
+                let cursor = g.store.token_cursor(id)?.unwrap_or_default();
+                let ended = g
+                    .trackers
+                    .get(id)
+                    .is_some_and(|t| t.status() == styr_core::SessionStatus::Done);
+                (rec, cursor, ended)
+            };
+            let Some((cursor, samples)) = parse(&rec, cursor, ended)? else {
+                return Ok(false);
+            };
+            let mut g = self.lock();
+            // The session can be forgotten or its path changed during parsing.
+            let Some(current) = g.store.session(id)? else {
+                return Ok(false);
+            };
+            if current.transcript_path != rec.transcript_path || current.native != rec.native {
+                return Ok(false);
+            }
+            g.store.save_token_samples(id, &cursor, &samples)?;
+            Ok(current.shared && !samples.is_empty())
+        })();
         match result {
-            Ok(true) if rec.shared => self.notify_session_changed(&rec.id),
-            Err(e) => tracing::warn!(session=%rec.id, %e, "accounting transcript"),
+            Ok(true) => self.notify_session_changed(id),
+            Err(e) => tracing::warn!(session=%id, %e, "accounting transcript"),
             _ => {}
         }
     }
-    pub(crate) fn session_token_usage(&self, id: &SessionId) -> Option<TokenUsage> {
-        total(self, id, i64::MIN).ok().flatten()
-    }
+
     pub(crate) fn usage_sessions(&self, days: u32) -> Result<Vec<SessionUsage>> {
         let now = styr_core::event::now_ms();
         let since = if days == 1 {
@@ -318,17 +521,12 @@ impl Daemon {
         } else {
             now - 7 * 86_400_000
         };
-        let records = self.lock().store.sessions()?;
+        let prices = self.token_prices();
+        let records = self.lock().store.measured_sessions(since)?;
         let mut rows = vec![];
-        for rec in records {
-            self.refresh_tokens(&rec);
-            let (usage, models) = breakdown(self, &rec.id, since)?;
+        for (rec, size, counts) in records {
+            let (usage, models) = breakdown(&prices, counts);
             if let Some(usage) = usage {
-                let size = self
-                    .lock()
-                    .store
-                    .size_record(&rec.id)?
-                    .and_then(|s| s.choice.size);
                 rows.push(SessionUsage {
                     session: rec.id,
                     agent: rec.native.agent,
@@ -427,6 +625,240 @@ mod tests {
         );
     }
 
+    fn session(store: &mut Store, agent: AgentKind, path: &std::path::Path) -> SessionRecord {
+        let mut update = SessionUpdate::for_native(NativeSessionRef::new(agent, "fixture"));
+        update.transcript_path = Some(path.to_owned());
+        store.upsert_session(&update, 1).unwrap().0
+    }
+
+    #[test]
+    fn parsing_does_not_hold_daemon_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let mut store = Store::open_in_memory().unwrap();
+        let rec = session(&mut store, AgentKind::Claude, &path);
+        let daemon = Daemon::open(store, vec![]).unwrap();
+        let d = daemon.clone();
+        let id = rec.id.clone();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            d.refresh_tokens_with(&id, |_, _, _| {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+                Ok(None)
+            });
+        });
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let daemon_lock_available = daemon.inner.try_lock().is_ok();
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(daemon_lock_available);
+    }
+
+    #[test]
+    fn preserves_samples_on_inode_path_and_first_line_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let mut store = Store::open_in_memory().unwrap();
+        let mut rec = session(&mut store, AgentKind::Claude, &path);
+        let bytes = include_bytes!("../tests/fixtures/claude-token-usage.jsonl");
+        std::fs::write(&path, bytes).unwrap();
+        read_incremental(&mut store, &rec).unwrap();
+        let original = store.token_totals(&rec.id, i64::MIN).unwrap();
+
+        let copy = dir.path().join("copy.jsonl");
+        std::fs::write(&copy, bytes).unwrap();
+        rec.transcript_path = Some(copy.clone());
+        read_incremental(&mut store, &rec).unwrap();
+        assert_eq!(store.token_totals(&rec.id, i64::MIN).unwrap(), original);
+
+        // Same inode, truncated then regrown beyond the old cursor.
+        let mut next = br#"{"type":"assistant","message":{"id":"new","model":"claude-sonnet-4-6","usage":{"input_tokens":17}}}"#.to_vec();
+        next.push(b'\n');
+        next.extend(std::iter::repeat_n(b' ', bytes.len()));
+        next.push(b'\n');
+        std::fs::write(&copy, next).unwrap();
+        read_incremental(&mut store, &rec).unwrap();
+        let totals = store.token_totals(&rec.id, i64::MIN).unwrap();
+        assert_eq!(
+            totals.iter().map(|r| r.1.input).sum::<u64>(),
+            original.iter().map(|r| r.1.input).sum::<u64>() + 17
+        );
+        assert_eq!(store.all_token_totals(i64::MIN).unwrap()[&rec.id], totals);
+        let measured = store.measured_sessions(i64::MIN).unwrap();
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0].0.id, rec.id);
+        assert_eq!(measured[0].2, totals);
+        assert!(store.measured_sessions(i64::MAX).unwrap().is_empty());
+        let cursor = store.token_cursor(&rec.id).unwrap().unwrap();
+        assert!(parse_incremental(&rec, cursor, true).unwrap().is_none());
+    }
+
+    fn codex_line(input: u64) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": input}}}
+            })
+        )
+    }
+
+    #[test]
+    fn codex_resume_uses_old_baseline_and_small_decreases_are_not_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.jsonl");
+        let mut store = Store::open_in_memory().unwrap();
+        let mut rec = session(&mut store, AgentKind::Codex, &path);
+        std::fs::write(&path, format!("{}{}", codex_line(100), codex_line(200))).unwrap();
+        read_incremental(&mut store, &rec).unwrap();
+
+        let resumed = dir.path().join("resumed.jsonl");
+        rec.transcript_path = Some(resumed.clone());
+        std::fs::write(
+            &resumed,
+            format!(
+                "{}{}{}{}",
+                codex_line(200),
+                codex_line(180),
+                codex_line(220),
+                codex_line(50)
+            ),
+        )
+        .unwrap();
+        read_incremental(&mut store, &rec).unwrap();
+        // Repeated 200 adds nothing, small decrease adds nothing, 220 adds
+        // the saturating 40 delta, and 50 marks a new counter epoch.
+        let expected = 290;
+        assert_eq!(
+            store.token_totals(&rec.id, i64::MIN).unwrap()[0].1.input,
+            expected
+        );
+        let replacement = dir.path().join("replacement.jsonl");
+        std::fs::copy(&resumed, &replacement).unwrap();
+        rec.transcript_path = Some(replacement);
+        read_incremental(&mut store, &rec).unwrap();
+        assert_eq!(
+            store.token_totals(&rec.id, i64::MIN).unwrap()[0].1.input,
+            expected
+        );
+    }
+
+    #[test]
+    fn codex_resume_with_same_header_waits_for_new_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.jsonl");
+        let mut store = Store::open_in_memory().unwrap();
+        let mut rec = session(&mut store, AgentKind::Codex, &path);
+        let header = "{\"type\":\"session_meta\"}\n";
+        std::fs::write(
+            &path,
+            format!("{header}{}{}", codex_line(100), codex_line(200)),
+        )
+        .unwrap();
+        read_incremental(&mut store, &rec).unwrap();
+
+        // Different rollout, identical metadata, initially no token snapshots.
+        let next = dir.path().join("next.jsonl");
+        rec.transcript_path = Some(next.clone());
+        std::fs::write(&next, header).unwrap();
+        assert!(!read_incremental(&mut store, &rec).unwrap());
+        std::fs::write(
+            &next,
+            format!("{header}{}{}", codex_line(200), codex_line(230)),
+        )
+        .unwrap();
+        read_incremental(&mut store, &rec).unwrap();
+        assert_eq!(
+            store.token_totals(&rec.id, i64::MIN).unwrap()[0].1.input,
+            230
+        );
+    }
+
+    #[test]
+    fn only_live_or_recent_sessions_are_polled_after_initial_backfill() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut rec = session(
+            &mut store,
+            AgentKind::Codex,
+            std::path::Path::new("fixture.jsonl"),
+        );
+        assert!(should_poll(&rec, true, true, 10));
+        assert!(!should_poll(&rec, true, false, 10));
+        assert!(should_poll(&rec, false, false, 10));
+        rec.updated_ms = 10;
+        assert!(should_poll(&rec, true, false, 10));
+        rec.transcript_path = None;
+        assert!(!should_poll(&rec, false, true, 10));
+    }
+
+    #[test]
+    fn cache_reloads_on_price_file_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = PriceCache::default();
+        let p = cache.load(Some(dir.path()));
+        assert!(Arc::ptr_eq(&p, &cache.load(Some(dir.path()))));
+        let path = dir.path().join("token-prices.toml");
+        let write = |rate: u64| {
+            std::fs::write(
+                &path,
+                format!("[custom]\ninput={rate}.0\noutput=0.0\ncache_read=0.0\ncache_write=0.0\n"),
+            )
+            .unwrap()
+        };
+        let tokens = Tokens {
+            input: 1_000_000,
+            ..Default::default()
+        };
+        write(1);
+        let p = cache.load(Some(dir.path()));
+        assert_eq!(cost(&p, Some("custom"), tokens), Some(1.));
+        assert!(Arc::ptr_eq(&p, &cache.load(Some(dir.path()))));
+        write(2);
+        // Explicitly set a different mtime, including on coarse filesystems.
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            cost(&cache.load(Some(dir.path())), Some("custom"), tokens),
+            Some(2.)
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            cost(&cache.load(Some(dir.path())), Some("custom"), tokens),
+            None
+        );
+    }
+
+    #[test]
+    fn cost_keeps_priced_portion_and_ignores_zero_token_models() {
+        let prices: Prices = toml::from_str(DEFAULT_PRICES).unwrap();
+        let tokens = Tokens {
+            input: 1_000_000,
+            ..Default::default()
+        };
+        let rows = vec![
+            (Some("claude-sonnet".into()), tokens),
+            (Some("<synthetic>".into()), Tokens::default()),
+        ];
+        let (usage, models) = breakdown(&prices, rows.clone());
+        let usage = usage.unwrap();
+        assert_eq!(usage.estimated_usd, Some(3.));
+        assert!(!usage.has_unpriced_models);
+        assert_eq!(models.len(), 1);
+        let mut rows = rows;
+        rows.push((None, tokens));
+        let (usage, _) = breakdown(&prices, rows);
+        let usage = usage.unwrap();
+        assert_eq!(usage.estimated_usd, Some(3.));
+        assert!(usage.has_unpriced_models);
+        assert_eq!(usage.tokens.input, 2_000_000);
+    }
+
     #[test]
     fn prices_separate_cache_and_unpriced_models() {
         let prices: Prices = toml::from_str(DEFAULT_PRICES).unwrap();
@@ -441,23 +873,50 @@ mod tests {
     }
 }
 
+fn should_poll(rec: &SessionRecord, ended: bool, initial: bool, cutoff: i64) -> bool {
+    rec.transcript_path.is_some() && (initial || !ended || rec.updated_ms >= cutoff)
+}
+
 /// Refresh only known transcript paths, including ended sessions whose final
 /// counters may have arrived after the stop hook. SQLite cursors survive restarts.
 pub(crate) async fn run(
     daemon: std::sync::Arc<Daemon>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut initial = true;
     loop {
         let d = daemon.clone();
+        let stopped = stop.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let records = d.lock().store.sessions();
-            if let Ok(records) = records {
-                for rec in records {
-                    d.refresh_tokens(&rec);
+            let ids = {
+                let g = d.lock();
+                let cutoff = styr_core::event::now_ms() - 5 * 60_000;
+                g.store
+                    .sessions()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| {
+                        should_poll(
+                            r,
+                            g.trackers
+                                .get(&r.id)
+                                .is_some_and(|t| t.status() == styr_core::SessionStatus::Done),
+                            initial,
+                            cutoff,
+                        )
+                    })
+                    .map(|r| r.id)
+                    .collect::<Vec<_>>()
+            };
+            for id in ids {
+                if *stopped.borrow() {
+                    break;
                 }
+                d.refresh_tokens(&id);
             }
         })
         .await;
+        initial = false;
         tokio::select! {
             _ = stop.wait_for(|v| *v) => return,
             _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}

@@ -70,7 +70,9 @@ still count toward the group total.
 cost since midnight UTC; `--week` (the default) covers the past seven days.
 Use `--json` for the counters and per-model breakdown. Input excludes cache reads
 and writes, and output includes reasoning tokens when the agent includes them
-in its output counter. Unknown prices are reported as unpriced, not zero.
+in its output counter. Unknown prices are reported as unpriced, not zero. Mixed-price
+sessions show the estimated priced portion and flag unpriced models; all-zero
+models are ignored.
 These costs are estimates, **not subscription charges**. `styr usage history`
 also reports averages from completed sessions with transcript measurements
 alongside the older approximate usage-window deltas.
@@ -79,14 +81,15 @@ Styrman reads only the transcript paths reported for its known sessions, never
 the entire agent history directory. Claude assistant message IDs are deduplicated,
 Codex cumulative token snapshots are differenced, and agy planner response
 counters are read when available. SQLite keeps the file cursor and token records
-with turn and model numbers. Missing transcripts or token counters do not imply
-zero usage. Subagent transcripts not reported as separate sessions are not counted.
+with turn and model numbers. A background pass imports known historical transcripts;
+after that, live and recently ended sessions are refreshed about every 15 seconds.
+Missing transcripts or token counters do not imply zero usage. Subagent transcripts not reported as separate sessions are not counted.
 
 Edit `token-prices.toml` in Styrman's data directory (under `STYR_HOME` when set).
 The daemon creates it with estimated USD rates per million tokens. Each table
 uses a model ID (or a model prefix) with `input`, `output`, `cache_read`, and
 `cache_write` fields. More specific model IDs override generic prefixes. Prices
-are applied when viewing records, so changing a price also changes past estimates.
+are cached and reloaded when the file changes, and applied when viewing records, so changing a price also changes past estimates.
 Session summaries include optional transcript totals for future app consumers.
 
 ## Quiet repository checks
@@ -94,8 +97,11 @@ Session summaries include optional transcript totals for future app consumers.
 In a repository with `.styrman/checks.toml`, run `styr check` from any
 subdirectory. It executes the configured checks from the repository root,
 honors their shared timeout and prints only failure diagnostics and one
-summary per check. The exit code is nonzero if any check fails or times out.
+summary per check. Exit status is 1 if any check fails or times out, and 2 for
+missing or invalid configuration (including disabled checks or running outside a repo).
 Full stdout/stderr logs live under `check-logs` in Styrman's data directory;
-each summary includes its log path. Unlike automatic checks, this explicit
-command uses the invoking shell's environment. Styrman adds a short hint to
+each summary includes its log path. The newest 50 runs are retained, and long
+panic diagnostics are truncated in the summary, not the full log. Unlike
+automatic checks, this explicit command uses the invoking shell's environment. Styrman adds a short hint to
 the initial prompt of sessions it launches in repositories with enabled checks.
+The hint is labelled as a Styrman note and shown separately from the user message.

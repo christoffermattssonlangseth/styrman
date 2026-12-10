@@ -946,6 +946,8 @@ mod tests {
     }
 }
 
+pub(super) const CHECKS_NOTE: &str = "[Styrman note: This repository has configured checks. Run `styr check` to see failures and summaries; full logs are saved to disk.]";
+
 /// Include the repo's quiet check interface in the initial message only.
 fn checks_prompt(cwd: &Path, prompt: Option<String>) -> Option<String> {
     let Some(root) = crate::daemon::checks::repo_root(cwd) else {
@@ -960,9 +962,112 @@ fn checks_prompt(cwd: &Path, prompt: Option<String>) -> Option<String> {
     if cfg.enabled == Some(false) || cfg.checks.is_empty() {
         return prompt;
     }
-    let hint = "This repository has configured checks. Run `styr check` to see failures and summaries; full logs are saved to disk.";
+    let hint = CHECKS_NOTE;
     Some(match prompt {
         Some(p) if !p.trim().is_empty() => format!("{p}\n\n{hint}"),
         _ => hint.to_owned(),
     })
+}
+
+/// Preserve the actual prompt as a user message and show the appended system
+/// guidance independently using the existing notice event (compatible with old apps).
+pub(super) fn split_checks_note(kind: EventKind) -> Vec<EventKind> {
+    let EventKind::UserMessage {
+        text,
+        origin,
+        prompt_id,
+    } = kind
+    else {
+        return vec![kind];
+    };
+    let user = if text.trim() == CHECKS_NOTE {
+        Some("")
+    } else {
+        text.trim_end()
+            .strip_suffix(CHECKS_NOTE)
+            .and_then(|prefix| prefix.strip_suffix("\n\n"))
+    };
+    let Some(user) = user else {
+        return vec![EventKind::UserMessage {
+            text,
+            origin,
+            prompt_id,
+        }];
+    };
+    let mut events = Vec::new();
+    if user.trim().is_empty() {
+        events.push(EventKind::TurnStarted { turn: None });
+    } else {
+        events.push(EventKind::UserMessage {
+            text: user.trim_end().to_owned(),
+            origin,
+            prompt_id,
+        });
+    }
+    events.push(EventKind::Notice {
+        level: styr_core::event::Level::Info,
+        text: CHECKS_NOTE.to_owned(),
+    });
+    events
+}
+
+#[cfg(test)]
+mod checks_note_tests {
+    use super::*;
+    use styr_core::event::Origin;
+
+    #[test]
+    fn checks_note_is_not_part_of_the_stored_user_message() {
+        let events = split_checks_note(EventKind::UserMessage {
+            text: format!("Fix the bug\n\n{CHECKS_NOTE}"),
+            origin: Origin::Remote("phone".into()),
+            prompt_id: Some("prompt-1".into()),
+        });
+        assert!(
+            matches!(&events[0], EventKind::UserMessage { text, origin: Origin::Remote(device), prompt_id: Some(id) }
+            if text == "Fix the bug" && device.as_str() == "phone" && id == "prompt-1")
+        );
+        assert!(matches!(&events[1], EventKind::Notice { text, .. } if text == CHECKS_NOTE));
+        let events = split_checks_note(EventKind::UserMessage {
+            text: CHECKS_NOTE.into(),
+            origin: Origin::Terminal,
+            prompt_id: None,
+        });
+        assert!(matches!(&events[0], EventKind::TurnStarted { .. }));
+        assert!(matches!(&events[1], EventKind::Notice { .. }));
+    }
+    #[test]
+    fn ingest_persists_checks_hint_as_a_notice() {
+        use crate::store::Store;
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+        let mut store = Store::open_in_memory().unwrap();
+        let update =
+            SessionUpdate::for_native(NativeSessionRef::new(AgentKind::Claude, "check-note"));
+        let rec = store.upsert_session(&update, 1).unwrap().0;
+        store.set_shared(&rec.id, true, 1).unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text: format!("My actual prompt\n\n{CHECKS_NOTE}"),
+                origin: Origin::Remote("phone".into()),
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+        let events = d.events(&rec.id, 0, 10).unwrap();
+        assert!(events.iter().any(
+            |e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text == "My actual prompt")
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Notice { text, .. } if text == CHECKS_NOTE))
+        );
+        assert!(!events.iter().any(
+            |e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text.contains(CHECKS_NOTE))
+        ));
+    }
 }

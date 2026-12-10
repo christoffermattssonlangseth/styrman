@@ -90,8 +90,11 @@ impl Tokens {
 pub struct TokenUsage {
     pub tokens: Tokens,
     /// Estimated equivalent USD at configured API rates, not a subscription bill.
-    /// None when any model in the total has no price.
+    /// Priced portion only; None when no nonzero usage has a price.
     pub estimated_usd: Option<f64>,
+    /// Some nonzero transcript counters have no configured price.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_unpriced_models: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionUsage {
@@ -109,4 +112,24 @@ pub struct SessionUsage {
 pub struct ModelUsage {
     pub model: Option<String>,
     pub usage: TokenUsage,
+}
+
+#[cfg(test)]
+mod token_usage_tests {
+    use super::*;
+
+    #[test]
+    fn partial_price_flag_is_additive_on_wire() {
+        let old = serde_json::json!({
+            "tokens": {"input": 1, "output": 2, "cache_read": 0, "cache_write": 0},
+            "estimated_usd": 0.01
+        });
+        let mut usage: TokenUsage = serde_json::from_value(old.clone()).unwrap();
+        assert!(!usage.has_unpriced_models);
+        assert_eq!(serde_json::to_value(&usage).unwrap(), old);
+        usage.has_unpriced_models = true;
+        let new = serde_json::to_value(&usage).unwrap();
+        assert_eq!(new["has_unpriced_models"], true);
+        assert_eq!(new["estimated_usd"], old["estimated_usd"]);
+    }
 }

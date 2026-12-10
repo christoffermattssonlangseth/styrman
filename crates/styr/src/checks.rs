@@ -135,6 +135,30 @@ fn line(run: &ChecksRun) -> String {
 /// Explicit, quiet check runner. Unlike the automatic daemon checks this
 /// inherits the invoking agent's environment (notably CARGO_TARGET_DIR).
 pub fn quiet() -> Result<()> {
+    let (root, config) = match quiet_config() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{error:#}");
+            std::process::exit(2);
+        }
+    };
+    let logs = styr_core::paths::Paths::resolve()
+        .data_dir
+        .join("check-logs");
+    std::fs::create_dir_all(&logs)?;
+    let log_dir = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&logs)?
+        .keep();
+    prune_logs(&logs, &log_dir, 50)?;
+    let mut out = std::io::stdout().lock();
+    if !quiet_run(&root, &config, &log_dir, &mut out)? {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn quiet_config() -> Result<(std::path::PathBuf, styr_core::checks::Config)> {
     use std::process::Command;
     let cwd = std::env::current_dir()?;
     let out = Command::new("git")
@@ -147,7 +171,9 @@ pub fn quiet() -> Result<()> {
     );
     let root = std::path::PathBuf::from(String::from_utf8(out.stdout)?.trim());
     let path = root.join(styr_core::checks::CONFIG_PATH);
-    let config = styr_core::checks::parse_config(&std::fs::read_to_string(&path)?)
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let config = styr_core::checks::parse_config(&text)
         .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     anyhow::ensure!(
         config.enabled != Some(false),
@@ -159,19 +185,48 @@ pub fn quiet() -> Result<()> {
         "no checks configured in {}",
         path.display()
     );
-    let logs = styr_core::paths::Paths::resolve()
-        .data_dir
-        .join("check-logs");
-    std::fs::create_dir_all(&logs)?;
-    let log_dir = tempfile::Builder::new()
-        .prefix("run-")
-        .tempdir_in(logs)?
-        .keep();
-    let mut out = std::io::stdout().lock();
-    if !quiet_run(&root, &config, &log_dir, &mut out)? {
-        std::process::exit(1);
+    Ok((root, config))
+}
+
+/// Keep the current run and the most recent previous runs. Ignore other files
+/// or directories in the log folder, and tolerate concurrent cleanup.
+fn prune_logs(logs: &std::path::Path, current: &std::path::Path, keep: usize) -> Result<()> {
+    let mut runs = Vec::new();
+    for entry in std::fs::read_dir(logs)? {
+        let entry = entry?;
+        if entry.path() == current
+            || !entry.file_name().to_string_lossy().starts_with("run-")
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let modified = entry.metadata()?.modified()?;
+        runs.push((modified, entry.path()));
+    }
+    runs.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in runs.into_iter().skip(keep.saturating_sub(1)) {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
+}
+
+/// Own a child process group until it has been reaped. Early returns (including
+/// a failed try_wait) must not leave check subprocesses running.
+struct CheckChild(std::process::Child, bool);
+
+impl Drop for CheckChild {
+    fn drop(&mut self) {
+        if self.1 {
+            unsafe {
+                libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.0.wait();
+        }
+    }
 }
 
 fn quiet_run(
@@ -206,9 +261,11 @@ fn quiet_run(
                 .process_group(0)
                 .spawn();
             match child {
-                Ok(mut child) => {
+                Ok(child) => {
+                    let mut child = CheckChild(child, true);
                     loop {
-                        if let Some(result) = child.try_wait()? {
+                        if let Some(result) = child.0.try_wait()? {
+                            child.1 = false;
                             ok = result.success();
                             status = if ok {
                                 "ok".into()
@@ -220,9 +277,10 @@ fn quiet_run(
                         if Instant::now() >= deadline {
                             // Kill the process group, including descendants.
                             unsafe {
-                                libc::kill(-(child.id() as i32), libc::SIGKILL);
+                                libc::kill(-(child.0.id() as i32), libc::SIGKILL);
                             }
-                            child.wait()?;
+                            child.0.wait()?;
+                            child.1 = false;
                             status = "FAILED (timeout)".into();
                             break;
                         }
@@ -257,6 +315,7 @@ fn print_failures(log: &std::path::Path, out: &mut impl std::io::Write) -> Resul
     let mut tail = std::collections::VecDeque::new();
     let mut found = false;
     let mut panic_block = false;
+    let mut panic_lines = 0;
     for bytes in BufReader::new(std::fs::File::open(log)?).split(b'\n') {
         let bytes = bytes?;
         let line = String::from_utf8_lossy(&bytes);
@@ -264,24 +323,34 @@ fn print_failures(log: &std::path::Path, out: &mut impl std::io::Write) -> Resul
         let trimmed = line.trim_start();
         let lower = trimmed.to_ascii_lowercase();
         if line.starts_with("---- ") || line.contains("panicked at ") {
+            if !panic_block {
+                panic_lines = 0;
+            }
             panic_block = true;
         }
         if trimmed == "failures:" || line.is_empty() {
             panic_block = false;
         }
-        if panic_block
-            || line.contains("... FAILED")
-            || trimmed.starts_with("FAILED ")
-            || trimmed.starts_with("--- FAIL:")
-            || trimmed.starts_with("FAIL ")
-            || lower.starts_with("error:")
-            || lower.starts_with("error[")
-            || lower.contains(": error")
-            || trimmed.starts_with("--> ")
-            || lower.contains("assertion")
-            || lower.starts_with("assert ")
-            || trimmed.starts_with("E ")
-            || trimmed.starts_with("AssertionError")
+        if panic_block {
+            panic_lines += 1;
+            if panic_lines == 201 {
+                writeln!(out, "… panic output truncated; see full log")?;
+            }
+        }
+        if panic_block && panic_lines <= 200
+            || !panic_block
+                && (line.contains("... FAILED")
+                    || trimmed.starts_with("FAILED ")
+                    || trimmed.starts_with("--- FAIL:")
+                    || trimmed.starts_with("FAIL ")
+                    || lower.starts_with("error:")
+                    || lower.starts_with("error[")
+                    || lower.contains(": error")
+                    || trimmed.starts_with("--> ")
+                    || lower.contains("assertion")
+                    || lower.starts_with("assert ")
+                    || trimmed.starts_with("E ")
+                    || trimmed.starts_with("AssertionError"))
         {
             writeln!(out, "{}", line.chars().take(500).collect::<String>())?;
             found = true;
@@ -304,6 +373,67 @@ fn print_failures(log: &std::path::Path, out: &mut impl std::io::Write) -> Resul
 #[cfg(test)]
 mod quiet_tests {
     use super::*;
+    #[test]
+    fn panic_output_is_bounded_but_later_failures_are_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("test.log");
+        let text = format!(
+            "thread panicked at src/lib.rs:42:\n{}\n\nerror: another failure\n",
+            (0..500)
+                .map(|n| format!("backtrace frame {n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        std::fs::write(&log, &text).unwrap();
+        let mut out = Vec::new();
+        print_failures(&log, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.lines().count() <= 202);
+        assert!(out.contains("truncated"));
+        assert!(out.contains("error: another failure"));
+        assert_eq!(std::fs::read_to_string(log).unwrap(), text);
+    }
+
+    #[test]
+    fn prune_keeps_newest_runs_and_current_and_ignores_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        for i in 0..55 {
+            let run = dir.path().join(format!("run-{i:02}"));
+            std::fs::create_dir(&run).unwrap();
+            std::fs::File::open(&run)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(60 - i))
+                .unwrap();
+        }
+        let current = dir.path().join("run-current");
+        std::fs::create_dir(&current).unwrap();
+        let other = dir.path().join("keep-me");
+        std::fs::create_dir(&other).unwrap();
+        prune_logs(dir.path(), &current, 50).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 51);
+        assert!(!dir.path().join("run-05").exists());
+        assert!(dir.path().join("run-06").exists());
+        assert!(current.exists() && other.exists());
+    }
+
+    #[test]
+    fn child_guard_reaps_process_on_early_drop() {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        drop(CheckChild(child, true));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
     #[test]
     fn quiet_output_keeps_failures_and_full_logs() {
         let dir = tempfile::tempdir().unwrap();
