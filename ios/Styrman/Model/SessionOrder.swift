@@ -175,6 +175,30 @@ extension FocusedValues {
     @Entry var agentKeyboardCommands: AgentKeyboardCommands?
 }
 
+/// Publishes agent keyboard commands without a redraw loop. The commands hold
+/// closures, which differ on every render; handing a fresh value to
+/// `focusedSceneValue` each time re-rendered the view that published it,
+/// forever (on the iPhone, a session froze as it opened). The value is kept in
+/// state and replaced only when `key` (what it would do) changes.
+private struct StableAgentCommands: ViewModifier {
+    let key: [String]
+    let make: () -> AgentKeyboardCommands
+    @State private var commands: AgentKeyboardCommands?
+
+    func body(content: Content) -> some View {
+        content
+            .focusedSceneValue(\.agentKeyboardCommands, commands)
+            .onChange(of: key, initial: true) { _, _ in commands = make() }
+    }
+}
+
+extension View {
+    /// `key` must change whenever the commands' targets or flags do.
+    func agentKeyboardCommands(key: [String], _ make: @escaping () -> AgentKeyboardCommands) -> some View {
+        modifier(StableAgentCommands(key: key, make: make))
+    }
+}
+
 struct AgentNavigationCommands: View {
     @FocusedValue(\.agentKeyboardCommands) private var navigation
 

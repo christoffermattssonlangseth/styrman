@@ -1067,7 +1067,8 @@ struct SessionDetailView: View {
                                  ? ModelText.current(summary, in: connection.models[sessionId] ?? []) : nil,
                              chooseModel: { showModel = true },
                              prefill: $composerPrefill,
-                             focusBlocked: composerBlocked, focusGeneration: composerFocusGeneration, previousAgent: agentAction(-1), nextAgent: agentAction(1))
+                             focusBlocked: composerBlocked, focusGeneration: composerFocusGeneration, previousAgent: agentAction(-1), nextAgent: agentAction(1),
+                             agentTargets: [agentTarget(-1) ?? "", agentTarget(1) ?? ""])
                         .onChange(of: speaker.autoRead) { _, on in
                             // Turning it on reads the latest reply, so you hear where things are.
                             if on, let r = latestReply(timeline) { speaker.speak(r.text, id: r.id, agent: summary.agent) }
@@ -1091,9 +1092,11 @@ struct SessionDetailView: View {
                     .font(.footnote).foregroundStyle(.secondary)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading).background(Theme.canvas)
-                    .focusedSceneValue(\.agentKeyboardCommands, AgentKeyboardCommands(
-                        plain: false, previous: composerBlocked ? nil : agentAction(-1),
-                        next: composerBlocked ? nil : agentAction(1)))
+                    .agentKeyboardCommands(key: [sessionId, composerBlocked ? "blocked" : "",
+                                                 agentTarget(-1) ?? "", agentTarget(1) ?? ""]) {
+                        AgentKeyboardCommands(plain: false, previous: composerBlocked ? nil : agentAction(-1),
+                                              next: composerBlocked ? nil : agentAction(1))
+                    }
                 }
             }
         }
@@ -2115,6 +2118,9 @@ struct Composer: View {
     @Environment(\.conversationFocusGeneration) private var outerFocusGeneration
     var previousAgent: (() -> Void)? = nil
     var nextAgent: (() -> Void)? = nil
+    /// Where `previousAgent` and `nextAgent` go (empty for none): when these
+    /// change, the keyboard commands are replaced.
+    var agentTargets: [String] = []
     @Environment(\.scenePhase) private var scenePhase
     @State private var focusRequest = 0
     @State private var inputFocused = false
@@ -2370,9 +2376,14 @@ struct Composer: View {
             .onReceive(NotificationCenter.default.publisher(for: UIWindow.didBecomeKeyNotification)) { _ in
                 Task { await requestKeyboardFocus() }
             }
-            .focusedSceneValue(\.agentKeyboardCommands, AgentKeyboardCommands(
-                plain: !focusBlocked && (focused || inputFocused) && AgentNavigation.shouldSwitch(text: text, forced: false),
-                previous: focusBlocked ? nil : previousAgent, next: focusBlocked ? nil : nextAgent))
+            .agentKeyboardCommands(key: [sessionId, focusBlocked ? "blocked" : "", plainAgentKeys ? "plain" : ""] + agentTargets) {
+                AgentKeyboardCommands(plain: plainAgentKeys,
+                                      previous: focusBlocked ? nil : previousAgent, next: focusBlocked ? nil : nextAgent)
+            }
+    }
+
+    private var plainAgentKeys: Bool {
+        !focusBlocked && (focused || inputFocused) && AgentNavigation.shouldSwitch(text: text, forced: false)
     }
 
     private var composerContent: some View {

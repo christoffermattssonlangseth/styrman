@@ -24,11 +24,15 @@ struct MacConversationView: View {
     private var summary: SessionSummary? { connection.session(sessionId) }
     private var agent: AgentKind { summary?.agent ?? .unknown }
 
-    private func agentAction(_ direction: Int) -> (() -> Void)? {
+    private func agentTarget(_ direction: Int) -> String? {
         let crew = CrewGraph.build(for: sessionId, in: connection.sessions,
                                    timelineFor: { connection.timeline(for: $0) })
-        guard let target = AgentNavigation.target(from: sessionId, direction: direction, sessions: connection.sessions,
-                                                  position: { crew?.position(of: $0) }) else { return nil }
+        return AgentNavigation.target(from: sessionId, direction: direction, sessions: connection.sessions,
+                                      position: { crew?.position(of: $0) })
+    }
+
+    private func agentAction(_ direction: Int) -> (() -> Void)? {
+        guard let target = agentTarget(direction) else { return nil }
         return { if let openInFamily { openInFamily(target) } else { appState.selection = .session(target) } }
     }
 
@@ -294,7 +298,8 @@ struct MacConversationView: View {
                     agent: agent,
                     status: sum?.status ?? .unknown,
                     canStop: (sum?.status == .working || sum?.status == .needsApproval) && sum?.hasLiveControls == true,
-                    previousAgent: agentAction(-1), nextAgent: agentAction(1)
+                    previousAgent: agentAction(-1), nextAgent: agentAction(1),
+                    agentTargets: [agentTarget(-1) ?? "", agentTarget(1) ?? ""]
                 )
             } else {
                 HStack {
@@ -308,8 +313,9 @@ struct MacConversationView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(.bar)
-                .focusedSceneValue(\.agentKeyboardCommands, AgentKeyboardCommands(
-                    plain: false, previous: agentAction(-1), next: agentAction(1)))
+                .agentKeyboardCommands(key: [sessionId, agentTarget(-1) ?? "", agentTarget(1) ?? ""]) {
+                    AgentKeyboardCommands(plain: false, previous: agentAction(-1), next: agentAction(1))
+                }
             }
         }
         .background(terminalLook ? Theme.canvas : Color(nsColor: .textBackgroundColor))
@@ -893,6 +899,8 @@ struct MacComposerView: View {
     let canStop: Bool
     var previousAgent: (() -> Void)? = nil
     var nextAgent: (() -> Void)? = nil
+    /// Where the two go (empty for none); the keyboard commands follow these.
+    var agentTargets: [String] = []
     @State private var text = ""
     @State private var inputFocused = false
     @State private var attachments: [MacPastedImage] = []
@@ -982,9 +990,10 @@ struct MacComposerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
-        .focusedSceneValue(\.agentKeyboardCommands, AgentKeyboardCommands(
-            plain: inputFocused && AgentNavigation.shouldSwitch(text: text, forced: false),
-            previous: previousAgent, next: nextAgent))
+        .agentKeyboardCommands(key: [sessionId, inputFocused && AgentNavigation.shouldSwitch(text: text, forced: false) ? "plain" : ""] + agentTargets) {
+            AgentKeyboardCommands(plain: inputFocused && AgentNavigation.shouldSwitch(text: text, forced: false),
+                                  previous: previousAgent, next: nextAgent)
+        }
         .background(terminal ? AnyShapeStyle(Theme.canvas) : AnyShapeStyle(.bar))
     }
 
