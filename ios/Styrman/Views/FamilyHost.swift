@@ -66,7 +66,7 @@ struct FamilyHost: View {
         guard let edge = Self.neighbourEdge(from: here, to: target, in: connection.sessions,
                                             crewPosition: { a, b in
                                                 guard let crew = CrewGraph.build(for: a, in: connection.sessions,
-                                                                                 timelineFor: { connection.timeline(for: $0) }),
+                                                                                 timelineFor: { _ in nil }),
                                                       let pa = crew.position(of: a), let pb = crew.position(of: b) else { return nil }
                                                 return (pa, pb)
                                             })

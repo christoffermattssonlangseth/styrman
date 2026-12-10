@@ -75,8 +75,9 @@ struct SessionDetailView: View {
     }
 
     private func agentTarget(_ direction: Int) -> String? {
-        let crew = CrewGraph.build(for: sessionId, in: connection.sessions,
-                                   timelineFor: { connection.timeline(for: $0) })
+        // Order only: reading helpers' timelines here redrew this view on every
+        // token a helper streamed, and scanned their whole conversations each time.
+        let crew = CrewGraph.build(for: sessionId, in: connection.sessions, timelineFor: { _ in nil })
         return AgentNavigation.target(from: sessionId, direction: direction, sessions: connection.sessions,
                                       position: { crew?.position(of: $0) })
     }
@@ -3533,7 +3534,7 @@ struct HelperLinks: View {
         let crewStripShown = CrewGraph.build(
             for: summary.id,
             in: connection.sessions,
-            timelineFor: { connection.timeline(for: $0) }
+            timelineFor: { _ in nil }
         )?.shouldShowStrip == true
         if !crewStripShown && (asker != nil || askedBy != nil || !helpers.isEmpty) {
             ScrollView(.horizontal, showsIndicators: false) {

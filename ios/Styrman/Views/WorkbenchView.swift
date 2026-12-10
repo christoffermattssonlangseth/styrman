@@ -468,7 +468,7 @@ struct WorkbenchView: View {
         }
         if let s = session {
             let conn = owner(s.id)
-            let crew = CrewGraph.build(for: s.id, in: conn.sessions, timelineFor: { conn.timeline(for: $0) })
+            let crew = CrewGraph.build(for: s.id, in: conn.sessions, timelineFor: { _ in nil })
             for direction in [-1, 1] {
                 if let target = AgentNavigation.target(from: s.id, direction: direction, sessions: conn.sessions,
                                                        position: { crew?.position(of: $0) }) {

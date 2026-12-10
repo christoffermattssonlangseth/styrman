@@ -25,8 +25,8 @@ struct MacConversationView: View {
     private var agent: AgentKind { summary?.agent ?? .unknown }
 
     private func agentTarget(_ direction: Int) -> String? {
-        let crew = CrewGraph.build(for: sessionId, in: connection.sessions,
-                                   timelineFor: { connection.timeline(for: $0) })
+        // Order only (see SessionDetailView.agentTarget).
+        let crew = CrewGraph.build(for: sessionId, in: connection.sessions, timelineFor: { _ in nil })
         return AgentNavigation.target(from: sessionId, direction: direction, sessions: connection.sessions,
                                       position: { crew?.position(of: $0) })
     }
