@@ -59,6 +59,9 @@ struct SessionDetailView: View {
     private static let firstRows = 30
     #endif
     private static let page = 150
+    /// How many rows to fill in after opening. A very long session gets fewer: the
+    /// stack isn't lazy, so every update lays out every row drawn.
+    private var fillRows: Int { connection.timeline(for: sessionId).items.count > SessionTimeline.throttledAbove ? 60 : Self.page }
     /// How many older rows "Show earlier" adds.
     private static let earlier = 12
     /// The row that was on top before "Show earlier": it stays where it was.
@@ -468,7 +471,7 @@ struct SessionDetailView: View {
                 #endif
                 guard timeline.loaded else { return }
                 do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-                if atBottom, shown < Self.page { shown = Self.page }
+                if atBottom, shown < fillRows { shown = fillRows }
             }
         }
     }
@@ -532,13 +535,10 @@ struct SessionDetailView: View {
                     }
                 }
                 if summary?.status == .working {
-                    if terminalLook {
-                        if let preview = timeline.preview { ReplyText(raw: preview) }
-                        TerminalCursor(agent: agent)
-                    } else {
-                        LiveConversationTail(timeline: timeline, agent: agent,
-                                             lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
-                    }
+                    // The live reply as it streams, in both looks (it smooths text coming in;
+                    // the raw preview the terminal look drew instead flickered and jumped).
+                    LiveConversationTail(timeline: timeline, agent: agent,
+                                         lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
                 }
                 if !timeline.runningTasks.isEmpty {
                     RunningTasksLink(timeline: timeline, cwd: summary?.cwd).id("tasks")
