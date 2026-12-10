@@ -183,22 +183,24 @@ struct CrewGraph: Equatable {
 
         // Check timeline for "Message from …, sent through Styrman:" user turns and subsequent replies.
         if let items = helperTimeline?.items, !items.isEmpty {
+            // From the end back to the last ask: this runs on every token a helper
+            // streams, so it must not walk a long conversation from the start.
             var lastAskIndex: Int?
             var lastReplyAfterAskIndex: Int?
-            for (idx, item) in items.enumerated() {
-                switch item {
+            var replyAfter: Int?
+            for idx in items.indices.reversed() {
+                switch items[idx] {
                 case .user(_, let text, _, _):
                     if AgentMessage(text) != nil {
                         lastAskIndex = idx
-                        lastReplyAfterAskIndex = nil
+                        lastReplyAfterAskIndex = replyAfter
                     }
                 case .assistant:
-                    if lastAskIndex != nil {
-                        lastReplyAfterAskIndex = idx
-                    }
+                    if replyAfter == nil { replyAfter = idx }
                 default:
                     break
                 }
+                if lastAskIndex != nil { break }
             }
 
             if lastAskIndex != nil {
