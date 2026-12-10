@@ -3,9 +3,15 @@ import Foundation
 enum JobOutcome: String, Codable, Sendable {
     case queued, running, ready, failed, skipped
     case noChange = "no_change"
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
 
     var label: String {
         switch self {
+        case .unknown: "Unknown"
         case .queued: "Queued"
         case .running: "Running"
         case .ready: "Ready"

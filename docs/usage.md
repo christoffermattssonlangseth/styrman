@@ -10,20 +10,23 @@ the phone.
 Styrman reads the Karv snapshot, Codex's rate-limit logs, and quota errors from
 agents. A window whose reset time has passed shows an assumed 0% until a newer
 reading arrives. An agent's active quota error takes precedence over Karv.
-After that error's reset, a successful run also supersedes an older Karv
-reading that still reports the agent as out.
+After that error's reset, a successful run supersedes an older Karv reading that
+still reports the agent as out. When the error has no reset time, a later success
+can clear it immediately. HTTP 429 alone does not establish an exhausted quota.
 
 For a medium or large start with an assumed reading, a reading over two hours
 old, or no reading, Styrman can ask an installed agent to reply “OK”
-in a scratch directory. A probe uses the existing login, times out after eight
-seconds, and runs at most once per agent per 30 minutes. A successful response
+in a scratch directory. A probe uses the existing login, times out after 30
+seconds, and runs at most once per agent per 30 minutes after a definite result.
+An unknown result can be retried after five minutes. Styrman's hooks ignore
+these probe sessions via `STYR_PROBE=1`. Other user-configured hooks may still run. A successful response
 confirms the agent can answer. A quota error records the reported reset time
 when available. Percentages still come from the meters.
 
 ## Claude reserve
 
 When reported weekly Claude usage is above 70%, Styrman holds back Claude
-helpers, jobs, and night attempts. Your own Claude sessions remain available.
+helpers, scheduled jobs, and night attempts. Your own Claude sessions and manual job runs remain available.
 Set the threshold with `styr config usage reserve 70`. A threshold of 100
 leaves the full weekly window available to unattended work.
 
@@ -37,7 +40,7 @@ within the configured wait limit. For other large starts, interactive
 Depending on the available information, you can wait for the reset, use the
 suggested substitute, or cancel. With no answer, Styrman applies and records the
 suggested choice. The default is to use the available substitute, wait if only a
-reset time is known, or cancel if neither option is available.
+reset time is known, or cancel if neither option is available. Terminal asks default to waiting for a known reset or canceling. Ctrl-C and closing terminal input cancel the queued start.
 
 - `styr config usage` shows the current values.
 - `styr config usage wait-minutes 180` sets the automatic wait limit.
@@ -47,7 +50,7 @@ reset time is known, or cancel if neither option is available.
 - In the app, queued starts appear beside sessions and in Usage. Open a row's
   Actions menu to answer or cancel it.
 
-The queue survives a daemon restart. If a launch was already in progress when
+Queued jobs also appear in their job run history. The queue survives a daemon restart. If a launch was already in progress when
 the daemon stopped, Styrman marks it for inspection to avoid starting it twice.
 The launch output and session show the requested agent, the substitute and its
 model, and the reason for the switch.

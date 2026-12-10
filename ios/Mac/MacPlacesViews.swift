@@ -366,7 +366,7 @@ struct MacUsageSheet: View {
                                     }
                                     ForEach(agent.windows, id: \.kind) { window in
                                         let reset = window.resetsAtMs
-                                        let expired = reset.map { $0 <= Int64(Date.now.timeIntervalSince1970 * 1000) } ?? false
+                                        let expired = reset.map { $0 <= Int64(Date.now.timeIntervalSince1970 * 1000) && window.observedAtMs < $0 } ?? false
                                         let used = expired ? 0.0 : window.usedFraction
                                         HStack {
                                             Text(window.kind)
@@ -383,6 +383,22 @@ struct MacUsageSheet: View {
                                     }
                                 }
                                 .padding(4)
+                            }
+                        }
+                    } else if let providers = connection.usage, !providers.isEmpty {
+                        ForEach(providers) { provider in
+                            GroupBox(provider.name) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(provider.windows, id: \.title) { window in
+                                        HStack {
+                                            Text(window.title)
+                                            Spacer()
+                                            Text("\(Int((window.usedFraction * 100).rounded()))% used").monospacedDigit()
+                                        }
+                                        ProgressView(value: min(max(window.usedFraction, 0), 1))
+                                    }
+                                    Text(readingNote("Karv", at: provider.observedAtMs)).font(.caption)
+                                }
                             }
                         }
                     } else {

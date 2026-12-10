@@ -59,7 +59,7 @@ struct BudgetCard: View {
                     }
                     ForEach(a.windows, id: \.kind) { w in
                         let reset = w.resetsAtMs.map(BudgetText.date)
-                        let used = (reset.map { $0 <= now } ?? false) ? 0 : w.usedFraction
+                        let used = (w.resetsAtMs.map { BudgetText.date($0) <= now && w.observedAtMs < $0 } ?? false) ? 0 : w.usedFraction
                         HStack(spacing: 8) {
                             Text(w.kind).font(.caption.monospaced()).frame(width: 52, alignment: .leading)
                             Bar(fraction: max(0, 1 - used), color: a.kind.map { Theme.color(for: $0) } ?? .gray)
@@ -85,8 +85,9 @@ struct BudgetCard: View {
         if let reset {
             s = reset > now ? "resets in \(UsageText.compact(reset.timeIntervalSince(now))) · " : "reset since · "
         }
-        let source = reset.map { $0 <= now } == true ? "assumed" : BudgetText.source(w.source)
-        let at = reset.map { $0 <= now } == true ? (w.resetsAtMs ?? w.observedAtMs) : w.observedAtMs
+        let expired = w.resetsAtMs.map { BudgetText.date($0) <= now && w.observedAtMs < $0 } == true
+        let source = expired ? "assumed" : BudgetText.source(w.source)
+        let at = expired ? (w.resetsAtMs ?? w.observedAtMs) : w.observedAtMs
         return s + "\(source), \(BudgetText.age(at, now: now))"
     }
 }
@@ -109,7 +110,7 @@ struct OutOfBudgetBanner: View {
             guard let a = budget.agents.first(where: { $0.kind == k }) else { return 0.5 }
             if let o = a.out, o.untilMs.map({ BudgetText.date($0) > now }) ?? true { return 0 }
             let used = a.windows.map { w in
-                (w.resetsAtMs.map { BudgetText.date($0) <= now } ?? false) ? 0 : w.usedFraction
+                (w.resetsAtMs.map { BudgetText.date($0) <= now && w.observedAtMs < $0 } ?? false) ? 0 : w.usedFraction
             }.max()
             return used.map { 1 - $0 } ?? 0.5
         }

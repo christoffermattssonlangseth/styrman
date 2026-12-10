@@ -311,6 +311,11 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
                 == "Claude starts on opus, high effort (Settings › Model by task size).")
     }
 
+    @Test func jobOutcomeDecodesQueuedAndFutureValues() throws {
+        #expect(try JSONDecoder().decode(JobOutcome.self, from: Data(#""queued""#.utf8)) == .queued)
+        #expect(try JSONDecoder().decode(JobOutcome.self, from: Data(#""future""#.utf8)) == .unknown)
+    }
+
     @Test func usageQueueAndAssumedReadingDecode() throws {
         let queued = """
         {"type":"usage_queue","starts":[
