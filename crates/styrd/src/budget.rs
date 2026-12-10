@@ -139,14 +139,15 @@ pub fn assemble(
     let get = |agents: &mut Vec<AgentBudget>, name: &str| -> usize {
         agents.iter().position(|a| a.agent == name).unwrap_or(0)
     };
-    for p in karv {
+    for p in crate::usage::filter_windows(karv.to_vec(), codex.as_deref(), now) {
         let Some(name) = karv_agent(&p.id) else {
             continue;
         };
         let i = get(&mut agents, name);
         for w in &p.windows {
+            let kind = window_kind(w.window_seconds, &w.title);
             agents[i].add(BudgetWindow {
-                kind: window_kind(w.window_seconds, &w.title),
+                kind,
                 used_fraction: w.used_fraction,
                 resets_at_ms: (w.resets_at_ms > 0).then_some(w.resets_at_ms),
                 source: "karv".into(),
@@ -281,10 +282,12 @@ pub fn codex_windows(codex_home: &Path) -> Option<Vec<BudgetWindow>> {
     let mut best: Option<(i64, Vec<BudgetWindow>)> = None;
     for log in logs {
         let Some(text) = tail(&log) else { continue };
-        let Some(line) = text.lines().rev().find(|l| l.contains("\"rate_limits\"")) else {
-            continue;
-        };
-        let Some((at, ws)) = codex_line(line) else {
+        let Some((at, ws)) = text
+            .lines()
+            .rev()
+            .filter(|l| l.contains("\"rate_limits\""))
+            .find_map(codex_line)
+        else {
             continue;
         };
         if best.as_ref().is_none_or(|(b, _)| at > *b) {
@@ -310,7 +313,7 @@ fn codex_line(line: &str) -> Option<(i64, Vec<BudgetWindow>)> {
                 .map(|s| s * 1000)
                 .or_else(|| w["resets_in_seconds"].as_i64().map(|s| at + s * 1000));
             Some(BudgetWindow {
-                kind: window_kind(minutes.map(|m| m * 60.0), k),
+                kind: window_kind(Some(minutes? * 60.0), k),
                 used_fraction: used.clamp(0.0, 1.0),
                 resets_at_ms: resets,
                 source: "agent log".into(),
@@ -319,7 +322,12 @@ fn codex_line(line: &str) -> Option<(i64, Vec<BudgetWindow>)> {
             })
         })
         .collect();
-    (!ws.is_empty()).then_some((at, ws))
+    // A partially parsed snapshot isn't evidence that a window is absent.
+    let reported = ["primary", "secondary"]
+        .iter()
+        .filter(|k| !rl[*k].is_null())
+        .count();
+    (!ws.is_empty() && ws.len() == reported).then_some((at, ws))
 }
 
 /// The latest limit message in Claude Code's recent transcripts
@@ -395,18 +403,25 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+#[cfg(not(test))]
+pub(crate) fn local_codex_windows() -> Option<Vec<BudgetWindow>> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home().map(|h| h.join(".codex")))
+        .as_deref()
+        .and_then(codex_windows)
+}
+
 /// Read every source now.
 #[cfg(not(test))]
 pub fn read(seen: &Seen, now: i64) -> Budget {
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home().map(|h| h.join(".codex")));
+    let codex = local_codex_windows();
     let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| home().map(|h| h.join(".claude")));
     assemble(
-        &crate::usage::read(),
-        codex_home.as_deref().and_then(codex_windows),
+        &crate::usage::read_raw(),
+        codex,
         claude_home.as_deref().and_then(claude_log_out),
         seen,
         now,
@@ -758,7 +773,7 @@ pub fn agent_name(a: styr_core::ids::AgentKind) -> &'static str {
 mod tests {
     use super::*;
 
-    const LINE: &str = r#"{"timestamp":"2026-12-08T22:11:07.865Z","ordinal":5,"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":13.0,"window_minutes":300,"resets_at":1796772044},"secondary":{"used_percent":94.0,"window_minutes":10080,"resets_at":1796889184},"credits":{"has_credits":false}}}}"#;
+    const LINE: &str = include_str!("../tests/fixtures/codex-rate-limits-dual.jsonl");
 
     #[test]
     fn reads_codexs_newest_rate_limits() {
@@ -781,6 +796,57 @@ mod tests {
         assert_eq!(ws[1].resets_at_ms, Some(1_796_889_184_000));
         assert_eq!(ws[0].source, "agent log");
         assert!(codex_windows(&home.path().join("none")).is_none());
+    }
+
+    #[test]
+    fn weekly_only_codex_suppresses_karv_short_window() {
+        let line = include_str!("../tests/fixtures/codex-rate-limits-weekly.jsonl");
+        let (now, _) = codex_line(line).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/12/08");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-a.jsonl"), format!("{LINE}{line}")).unwrap();
+        let windows = codex_windows(home.path()).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            (windows[0].kind.as_str(), windows[0].used_fraction),
+            ("weekly", 0.01)
+        );
+        let provider = |reset| {
+            serde_json::from_value::<UsageProvider>(serde_json::json!({
+            "id":"codex", "estimated":false, "observed_at_ms":now,
+            "windows":[{"title":"5h Window","used_fraction":1.0,"resets_at_ms":reset,"rolling":false}]
+        })).unwrap()
+        };
+        let plausible = provider(now + 3_600_000);
+        let invalid = provider(now + WEEK_MS);
+        let reading = |p, log, at| {
+            assemble(&[p], log, None, &Seen::default(), at)
+                .agents
+                .remove(1)
+        };
+        // The raw provider payload sent to the app and used by the pipeline
+        // must agree with the consolidated routing budget.
+        assert!(
+            crate::usage::filter_windows(vec![plausible.clone()], Some(&windows), now).is_empty()
+        );
+        assert!(crate::usage::filter_windows(vec![invalid.clone()], None, now).is_empty());
+        let (_, dual) = codex_line(LINE).unwrap();
+        assert_eq!(
+            crate::usage::filter_windows(vec![plausible.clone()], Some(&dual), now).len(),
+            1
+        );
+        let a = reading(plausible.clone(), Some(windows.clone()), now);
+        assert_eq!(a.windows.len(), 1);
+        assert_eq!(a.room(now), Some(0.99));
+        assert_eq!(reading(invalid, None, now).room(now), None);
+        assert_eq!(reading(plausible.clone(), None, now).room(now), Some(0.0));
+        assert_eq!(
+            reading(plausible, Some(windows), now + 7_200_001)
+                .windows
+                .len(),
+            2
+        );
     }
 
     #[test]

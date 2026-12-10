@@ -468,7 +468,7 @@ pub(crate) async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Recei
                         return Ok(());
                     }
                 }
-                d.dispatch_tasks(&crate::usage::read())
+                d.dispatch_tasks(&crate::usage::read(d.data_dir_path().as_deref()))
             })();
             if let Err(e) = result {
                 tracing::warn!("pipeline dispatch: {e:#}");

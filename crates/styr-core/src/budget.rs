@@ -135,6 +135,21 @@ impl BudgetOut {
     }
 }
 
+/// A fresh agent snapshot containing only the weekly window is evidence that
+/// the plan has no five-hour window (rather than a missing Karv reading).
+pub fn weekly_only(windows: &[BudgetWindow], now: i64) -> bool {
+    !windows.is_empty()
+        && windows
+            .iter()
+            .all(|w| w.kind == "weekly" && !w.uncertain(now))
+}
+
+/// Reject a mislabeled five-hour meter even if time has passed since Karv
+/// observed it.
+pub fn valid_karv_window(kind: &str, reset: i64, observed: i64, now: i64) -> bool {
+    kind != "5h" || reset <= observed.min(now).saturating_add(5 * 3_600_000)
+}
+
 /// A window's kind from its length.
 pub fn window_kind(seconds: Option<f64>, title: &str) -> String {
     match seconds.map(|s| s.round() as i64) {

@@ -2295,7 +2295,7 @@ impl Connection {
                 let daemon = self.daemon.clone();
                 self.spawn_job(move || {
                     vec![ServerMsg::Usage {
-                        providers: crate::usage::read(),
+                        providers: crate::usage::read(daemon.data_dir_path().as_deref()),
                         budget: Some(daemon.budget()),
                     }]
                 });
