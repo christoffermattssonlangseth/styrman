@@ -1406,6 +1406,10 @@ impl Daemon {
         self.lock().store.set_notify(device, on, finished)
     }
 
+    pub fn set_reminder_minutes(&self, device: &str, minutes: u32) -> Result<()> {
+        self.lock().store.set_reminder_minutes(device, minutes)
+    }
+
     /// Like `set_activity_token`, without waking the Live Activity loop (it calls this).
     pub fn set_activity_token_quiet(
         &self,

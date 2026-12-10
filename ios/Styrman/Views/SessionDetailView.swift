@@ -4276,7 +4276,7 @@ private struct ConversationSheet<Sheet: View>: ViewModifier {
     @ViewBuilder let sheetContent: () -> Sheet
 
     func body(content: Content) -> some View {
-        content.sheet(isPresented: $isPresented, onDismiss: restoreFocus, content: sheetContent)
+        content.waitingSheet(isPresented: $isPresented, onDismiss: restoreFocus, content: sheetContent)
     }
 }
 

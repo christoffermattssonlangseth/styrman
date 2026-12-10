@@ -228,7 +228,7 @@ struct WorkspaceRulesView: View {
         .background(Theme.canvas)
         .navigationTitle("Approval rules")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $addingFor) { ws in
+        .waitingSheet(item: $addingFor) { ws in
             AddWorkspaceRuleSheet(workspace: ws) { kind, prefix, level in
                 await submit(.addWorkspaceRule(
                     workspace: ws.id,

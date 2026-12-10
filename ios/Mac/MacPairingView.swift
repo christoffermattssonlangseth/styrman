@@ -92,7 +92,7 @@ struct MacPairingView: View {
         .task {
             await probeLocalDaemon()
         }
-        .sheet(item: $confirmLink) { link in
+        .waitingSheet(item: $confirmLink) { link in
             MacConfirmPairingSheet(link: link)
         }
     }

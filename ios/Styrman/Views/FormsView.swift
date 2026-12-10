@@ -159,7 +159,7 @@ private struct SavedRunFormView: View {
             draft = ""
             error = nil
         }
-        .sheet(item: $folderField) { field in
+        .waitingSheet(item: $folderField) { field in
             NavigationStack {
                 List(field.roots ?? [], id: \.self) { path in
                     NavigationLink {
@@ -380,7 +380,7 @@ struct SessionFormBanner: View {
         }
         .buttonStyle(.plain)
         .background(.bar)
-        .sheet(isPresented: $showing) {
+        .waitingSheet(isPresented: $showing) {
             NavigationStack {
                 Form {
                     if let run {

@@ -3,6 +3,7 @@ import SwiftUI
 /// Native macOS Settings window (⌘,) with standard tabs.
 struct MacSettingsView: View {
     @Environment(Machines.self) private var machines
+    @AppStorage("approvalReminderMinutes") private var reminderMinutes = 3
     @AppStorage(TextFirst.key) private var textFirst = TextFirst.defaultOn
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
     @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
@@ -11,6 +12,10 @@ struct MacSettingsView: View {
     var body: some View {
         TabView {
             Form {
+                Stepper("Approval reminder: \(reminderMinutes) min", value: $reminderMinutes, in: 1...30)
+                    .onChange(of: reminderMinutes) { _, minutes in
+                        for connection in machines.all { connection.reminderMinutes = minutes }
+                    }
                 Picker("Session order", selection: Binding(
                     get: { SessionOrder.shared.mode },
                     set: { SessionOrder.shared.mode = $0 }

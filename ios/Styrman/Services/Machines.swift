@@ -161,6 +161,12 @@ final class Machines {
     /// Active sessions the list asked to keep preloaded (paired with a few newest Done ones).
     @ObservationIgnored private var activePreload: [String] = []
     private static let donePreloadLimit = 6
+    @ObservationIgnored private var pulsedWaitingRequests: Set<String> = []
+
+    /// Only one reminder animation across the app's presentation surfaces.
+    func markWaitingReminderPulsed(_ id: String) -> Bool {
+        pulsedWaitingRequests.insert(id).inserted
+    }
 
     /// A machine's sessions changed. One update from the Mac changes them in a few
     /// steps: the list is worked out once, after the last.
@@ -376,7 +382,7 @@ final class Machines {
     }
 
     private func syncPreload() {
-        let want = activePreload + grouped.done.prefix(Self.donePreloadLimit).map(\.id)
+        let want = activePreload + sessions.filter { $0.shared && $0.status == .needsApproval }.map(\.id) + grouped.done.prefix(Self.donePreloadLimit).map(\.id)
         var byMachine: [ObjectIdentifier: [String]] = [:]
         var seen: Set<String> = []
         for id in want where seen.insert(id).inserted {

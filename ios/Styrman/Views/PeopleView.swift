@@ -107,17 +107,17 @@ struct PeopleView: View {
             }
             .refreshable { await refresh() }
             .task { await refresh() }
-            .sheet(isPresented: $showAddPerson) {
+            .waitingSheet(isPresented: $showAddPerson) {
                 AddPersonSheet { name, role, email in
                     await submit(.addPerson(name: name, role: role, email: email))
                 }
             }
-            .sheet(item: $linkingFor) { person in
+            .waitingSheet(item: $linkingFor) { person in
                 LinkDeviceSheet(person: person) { device in
                     await submit(.linkDevice(device: device, person: person.id))
                 }
             }
-            .sheet(isPresented: $showReauth) {
+            .waitingSheet(isPresented: $showReauth) {
                 ReauthSheet(connection: connection)
             }
         }

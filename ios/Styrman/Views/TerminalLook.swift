@@ -197,7 +197,7 @@ struct TerminalToolRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows the full command and its output")
-        .sheet(isPresented: $open) { ToolDetailView(item: item, title: title) }
+        .waitingSheet(isPresented: $open) { ToolDetailView(item: item, title: title) }
     }
 
     @ViewBuilder private var marker: some View {

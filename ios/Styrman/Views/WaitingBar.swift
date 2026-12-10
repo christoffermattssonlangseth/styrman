@@ -1,0 +1,174 @@
+import SwiftUI
+
+// A read-only handoff to the existing session review UI.
+struct WaitingRequest: Identifiable {
+    let connection: DaemonConnection
+    let session: SessionSummary
+    let permission: PermissionItem?
+
+    var since: Date { permission?.requestedAt ?? session.updated }
+    var title: String {
+        if let permission, permission.tool.name == "AskUserQuestion",
+           case .array(let questions)? = permission.tool.input["questions"],
+           let question = questions.first?["question"]?.string {
+            return question
+        }
+        return permission?.tool.title ?? session.activity ?? "Approval requested"
+    }
+    var id: String { identity }
+    var identity: String { "\(ObjectIdentifier(connection)):\(session.id):\(permission?.request ?? "")" }
+
+    static func reminderDue(since: Date, now: Date, minutes: Int) -> Bool {
+        now.timeIntervalSince(since) >= Double(minutes * 60)
+    }
+
+    static func oldestVisible(_ requests: [WaitingRequest], showingSession: String?) -> WaitingRequest? {
+        guard let first = requests.first, first.session.id != showingSession else { return nil }
+        return first
+    }
+
+    static func elapsed(since: Date, now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(since)))
+        if seconds < 60 { return "\(seconds) sec" }
+        if seconds < 3600 { return "\(seconds / 60) min" }
+        return "\(seconds / 3600) hr"
+    }
+
+    @MainActor static func all(in machines: Machines) -> [WaitingRequest] {
+        machines.all.filter { $0.state == .connected }.flatMap { connection in
+            connection.sessions.filter { $0.shared && $0.status == .needsApproval }.flatMap { session in
+                let permissions = connection.timeline(for: session.id).openPermissions
+                return permissions.isEmpty
+                    ? [WaitingRequest(connection: connection, session: session, permission: nil)]
+                    : permissions.map { WaitingRequest(connection: connection, session: session, permission: $0) }
+            }
+        }.sorted {
+            if $0.since != $1.since { return $0.since < $1.since }
+            return $0.session.id < $1.session.id
+        }
+    }
+}
+
+struct WaitingBar: View {
+    @Environment(Machines.self) private var machines
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("approvalReminderMinutes") private var reminderMinutes = 3
+    @State private var highlighted = false
+    var showingSession: String? = nil
+    let review: (WaitingRequest) -> Void
+    var open: ((WaitingRequest) -> Void)? = nil
+    let inbox: () -> Void
+
+    var body: some View {
+        let requests = WaitingRequest.all(in: machines)
+        VStack(spacing: 0) {
+            if let first = WaitingRequest.oldestVisible(requests, showingSession: showingSession) {
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    HStack(spacing: 8) {
+                        AgentSquareAvatar(agent: first.session.agent, size: 24, radius: 6)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(first.session.agent.displayName) · \(first.session.name ?? first.session.title ?? first.session.repoName)")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                Text(first.title)
+                                    .lineLimit(1)
+                                Text(WaitingRequest.elapsed(since: first.since, now: context.date))
+                                    .monospacedDigit()
+                                    .fixedSize()
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        Button { review(first) } label: {
+                            Text("Review")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(Theme.onSolid)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 34)
+                                .background(Theme.solid, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Review waiting request in session")
+                        if let open {
+                            Button("Open") { open(first) }
+                                .font(.caption)
+                                .accessibilityLabel("Open waiting session")
+                        }
+                        if requests.count > 1 {
+                            Button("+\(requests.count - 1) more", action: inbox)
+                                .font(.caption)
+                                .accessibilityLabel("\(requests.count - 1) more waiting requests, open Inbox")
+                        }
+                    }
+                    .padding(8)
+                    .background(Theme.surface)
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(Theme.attention.opacity(highlighted ? 1 : 0.25))
+                            .frame(height: highlighted ? 3 : 1)
+                            .allowsHitTesting(false)
+                    }
+                    .task(id: WaitingRequest.reminderDue(since: first.since, now: context.date, minutes: reminderMinutes)) {
+                        guard WaitingRequest.reminderDue(since: first.since, now: context.date, minutes: reminderMinutes),
+                              machines.markWaitingReminderPulsed(first.identity), !reduceMotion else { return }
+                        withAnimation(.easeInOut(duration: 0.3)) { highlighted = true }
+                        try? await Task.sleep(for: .milliseconds(700))
+                        withAnimation(.easeInOut(duration: 0.3)) { highlighted = false }
+                    }
+                }
+                .id(first.identity)
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: WaitingRequest.oldestVisible(requests, showingSession: showingSession)?.identity)
+    }
+}
+
+extension View {
+    @ViewBuilder
+    private func waitingSheetRoot(enabled: Bool) -> some View {
+        if enabled {
+            #if os(macOS)
+            modifier(NativeWaitingSheet())
+            #else
+            waitingPresentation(presented: true)
+            #endif
+        } else {
+            self
+        }
+    }
+
+    func waitingSheet<Content: View>(isPresented: Binding<Bool>, onDismiss: (() -> Void)? = nil,
+                                    waitingBar: Bool = true, @ViewBuilder content: @escaping () -> Content) -> some View {
+        sheet(isPresented: isPresented, onDismiss: onDismiss) {
+            content().waitingSheetRoot(enabled: waitingBar)
+        }
+    }
+
+    func waitingSheet<Item: Identifiable, Content: View>(item: Binding<Item?>, onDismiss: (() -> Void)? = nil,
+                                                         @ViewBuilder content: @escaping (Item) -> Content) -> some View {
+        sheet(item: item, onDismiss: onDismiss) { item in
+            content(item).waitingSheetRoot(enabled: true)
+        }
+    }
+}
+
+#if os(macOS)
+private struct NativeWaitingSheet: ViewModifier {
+    @Environment(Machines.self) private var machines
+    @Environment(\.dismiss) private var dismiss
+
+    func body(content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            WaitingBar(review: { item in
+                dismiss()
+                machines.request(item.session.id, on: item.connection)
+            }, inbox: {
+                dismiss()
+                machines.requestedInbox = true
+            })
+        }
+    }
+}
+#endif

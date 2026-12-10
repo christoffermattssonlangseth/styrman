@@ -259,12 +259,12 @@ struct ResultDetailView: View {
                 }
             }
         }
-        .sheet(isPresented: $showProvenance) {
+        .waitingSheet(isPresented: $showProvenance) {
             if let detail, let v = current {
                 ProvenanceSheet(detail: detail, version: v).macSheet(width: 560, height: 620)
             }
         }
-        .sheet(isPresented: $comparing) {
+        .waitingSheet(isPresented: $comparing) {
             if let detail {
                 CompareView(detail: detail, left: older(than: current, in: detail), right: current?.version ?? 1)
                     .environment(connection)

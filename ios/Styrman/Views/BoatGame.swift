@@ -38,6 +38,7 @@ struct BoatGame: View {
                 .clipped()
                 .overlay(alignment: .topLeading) { scoreBoard }
                 .overlay { card }
+                .waitingPresentation(presented: true)
                 HelmWheel(game: game)
                 .frame(height: 170)
                 .frame(maxWidth: .infinity)

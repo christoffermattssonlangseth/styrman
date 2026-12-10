@@ -183,6 +183,7 @@ struct CrewStripView: View {
             } onClose: {
                 expanded = false
             }
+            .waitingPresentation(presented: true)
         }
         // The standalone detail uses the same destination as the original strip.
         .navigationDestination(item: $destination) { id in

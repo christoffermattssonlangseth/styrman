@@ -139,3 +139,62 @@ enum MacDesktopActions {
     }
 }
 #endif
+
+// Install on a presentation root, not as an overlay over the composer's controls.
+struct WaitingPresentation: ViewModifier {
+    @Environment(Machines.self) private var machines
+    var sessionId: String? = nil
+    var presented = false
+    var onDismiss: (() -> Void)? = nil
+    @State private var review: WaitingRequest?
+    @State private var showInbox = false
+    @State private var inboxPath: [String] = []
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .bottom, spacing: 0) { bar }
+            .sheet(item: $review, onDismiss: onDismiss) { item in
+                NavigationStack {
+                    SessionDetailView(sessionId: item.session.id)
+                        .environment(item.connection)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Close") { review = nil }
+                            }
+                        }
+                }
+            }
+            .sheet(isPresented: $showInbox, onDismiss: onDismiss) {
+                NavigationStack(path: $inboxPath) {
+                    InboxView(open: { inboxPath.append($0) })
+                    .navigationDestination(for: String.self) { id in
+                        SessionDetailView(sessionId: id)
+                            .environment(machines.connection(for: id))
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { showInbox = false }
+                        }
+                    }
+                }
+            }
+    }
+
+    private var bar: some View {
+        WaitingBar(showingSession: sessionId, review: { item in
+            review = item
+        }, open: { item in
+            if presented {
+                review = item
+            } else {
+                machines.request(item.session.id, on: item.connection)
+            }
+        }, inbox: { inboxPath = []; showInbox = true })
+    }
+}
+
+extension View {
+    func waitingPresentation(sessionId: String? = nil, presented: Bool = false, onDismiss: (() -> Void)? = nil) -> some View {
+        modifier(WaitingPresentation(sessionId: sessionId, presented: presented, onDismiss: onDismiss))
+    }
+}

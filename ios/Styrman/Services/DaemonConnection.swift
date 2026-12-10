@@ -1435,8 +1435,13 @@ final class DaemonConnection {
         set { UserDefaults.standard.set(newValue, forKey: "notifyFinished"); sendNotificationSettings() }
     }
 
+    var reminderMinutes: Int {
+        get { UserDefaults.standard.object(forKey: "approvalReminderMinutes") as? Int ?? 3 }
+        set { UserDefaults.standard.set(newValue, forKey: "approvalReminderMinutes"); sendNotificationSettings() }
+    }
+
     private func sendNotificationSettings() {
-        if state == .connected { send(.setNotifications(on: notify, finished: notifyFinished)) }
+        if state == .connected { send(.setNotifications(on: notify, finished: notifyFinished, reminderMinutes: reminderMinutes)) }
     }
 
     private func registerPush() {

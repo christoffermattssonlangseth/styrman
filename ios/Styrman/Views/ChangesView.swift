@@ -153,13 +153,13 @@ struct ChangesSheet: View {
                 SessionBranchBar(sessionId: sessionId)
             }
             .safeAreaInset(edge: .bottom) { bottomBar }
-            .sheet(isPresented: $showCommit) {
+            .waitingSheet(isPresented: $showCommit) {
                 CommitSheet(branch: connection.changes[sessionId]?.branch, agent: agent) { message, push in
                     connection.commit(sessionId, message: message, push: push)
                 }
                 .presentationDetents([.medium])
             }
-            .sheet(item: $revertTarget) { cp in
+            .waitingSheet(item: $revertTarget) { cp in
                 RevertPreviewSheet(sessionId: sessionId, agent: agent, seq: cp.seq, title: cp.label)
             }
         }
@@ -175,7 +175,7 @@ struct ChangesSheet: View {
         .onChange(of: review) { _, r in
             if loaded { r.save(session: sessionId) }
         }
-        .sheet(isPresented: $showSendReview, onDismiss: {
+        .waitingSheet(isPresented: $showSendReview, onDismiss: {
             // Sent: back to the conversation, where the review is now your message.
             if sentReview { dismiss() }
         }) {
@@ -186,7 +186,7 @@ struct ChangesSheet: View {
                 return true
             }
         }
-        .sheet(item: $editing) { t in
+        .waitingSheet(item: $editing) { t in
             CommentEditor(target: t, agent: agent) { result in
                 review.apply(result, to: t)
             }
@@ -435,7 +435,7 @@ struct FileReviewView: View {
                 .background(.bar)
             }
         }
-        .sheet(item: $editing) { t in
+        .waitingSheet(item: $editing) { t in
             CommentEditor(target: t, agent: agent) { text in review.apply(text, to: t) }
                 .presentationDetents([.medium, .large])
         }

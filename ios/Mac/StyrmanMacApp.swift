@@ -10,24 +10,8 @@ struct StyrmanMacApp: App {
     @AppStorage(TerminalLook.key) private var terminalLook = TerminalLook.defaultOn
     @Environment(\.openWindow) private var openWindow
 
-    private var waitingSessions: [(DaemonConnection, SessionSummary, PermissionItem?)] {
-        var out: [(DaemonConnection, SessionSummary, PermissionItem?)] = []
-        for conn in machines.all where conn.state == .connected {
-            for s in conn.sessions {
-                if s.status == .needsApproval {
-                    let perm = conn.timeline(for: s.id).openPermissions.last
-                    out.append((conn, s, perm))
-                } else if s.status == .waiting {
-                    out.append((conn, s, nil))
-                }
-            }
-        }
-        return out
-    }
-
-    private var approvalCount: Int {
-        waitingSessions.filter { $0.1.status == .needsApproval }.count
-    }
+    private var waitingSessions: [WaitingRequest] { WaitingRequest.all(in: machines) }
+    private var approvalCount: Int { waitingSessions.count }
 
     var body: some Scene {
         WindowGroup(id: "main") {
@@ -36,6 +20,9 @@ struct StyrmanMacApp: App {
                 .environment(machines.current)
                 .environment(appState)
                 .frame(minWidth: 820, minHeight: 540)
+                .onChange(of: approvalCount, initial: true) { _, count in
+                    NSApp.dockTile.badgeLabel = count == 0 ? nil : String(count)
+                }
                 .onAppear {
                     appDelegate.machines = machines
                     IdeasStore.shared.machines = machines
@@ -147,6 +134,16 @@ struct StyrmanMacApp: App {
 
         Settings {
             MacSettingsView()
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    WaitingBar(review: { item in
+                        NSApp.activate(ignoringOtherApps: true)
+                        openWindow(id: "main")
+                        machines.request(item.session.id, on: item.connection)
+                    }, inbox: {
+                        openWindow(id: "main")
+                        machines.requestedInbox = true
+                    })
+                }
                 .environment(machines)
                 .environment(machines.current)
         }
@@ -154,17 +151,17 @@ struct StyrmanMacApp: App {
         MenuBarExtra {
             MacMenuBarContent(
                 waiting: waitingSessions,
-                openApp: { sessionId in
+                openApp: { item in
                     NSApp.activate(ignoringOtherApps: true)
                     openWindow(id: "main")
-                    if let sessionId {
-                        appState.selection = .session(sessionId)
+                    if let item {
+                        machines.request(item.session.id, on: item.connection)
                     }
                 }
             )
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: approvalCount > 0 ? "helm" : "helm")
+                Image(systemName: approvalCount > 0 ? "bell.badge" : "helm")
                 if !waitingSessions.isEmpty {
                     Text("\(waitingSessions.count)")
                         .monospacedDigit()
@@ -188,10 +185,10 @@ struct MacRootView: View {
                 MacMainView()
             }
         }
-        .sheet(item: $pendingLink) { link in
+        .waitingSheet(item: $pendingLink) { link in
             MacConfirmPairingSheet(link: link)
         }
-        .sheet(isPresented: $machines.adding) {
+        .waitingSheet(isPresented: $machines.adding) {
             MacPairingView(adding: true)
                 .frame(width: 480, height: 420)
         }
@@ -202,10 +199,10 @@ extension PairingLink: Identifiable {
     var id: String { wsURL.absoluteString + code }
 }
 
-/// MenuBarExtra popover listing open approvals with direct Allow/Deny and "Open Styrman".
+/// MenuBarExtra popover listing requests and linking to session review.
 struct MacMenuBarContent: View {
-    let waiting: [(DaemonConnection, SessionSummary, PermissionItem?)]
-    let openApp: (String?) -> Void
+    let waiting: [WaitingRequest]
+    let openApp: (WaitingRequest?) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -228,10 +225,11 @@ struct MacMenuBarContent: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(waiting, id: \.1.id) { conn, session, perm in
+                        ForEach(Array(waiting.enumerated()), id: \.offset) { _, item in
+                            let session = item.session
                             VStack(alignment: .leading, spacing: 6) {
                                 Button {
-                                    openApp(session.id)
+                                    openApp(item)
                                 } label: {
                                     HStack(spacing: 6) {
                                         AgentSquareAvatar(agent: session.agent, size: 18, radius: 4)
@@ -246,31 +244,17 @@ struct MacMenuBarContent: View {
                                 }
                                 .buttonStyle(.plain)
 
-                                if let perm {
-                                    Text(MacHelpers.displayTitle(perm.tool, cwd: session.cwd))
-                                        .font(.system(.caption, design: .monospaced))
-                                        .lineLimit(2)
-                                        .foregroundStyle(.secondary)
-                                    if !conn.isApproverOnlyForCurrentUser(tool: perm.tool, cwd: session.cwd) {
-                                        HStack(spacing: 6) {
-                                            if let allow = perm.options.first(where: { $0.kind == .allowOnce }) ?? perm.options.first(where: { $0.kind.isAllow }) {
-                                                Button("Allow") {
-                                                    _ = conn.resolvePermission(session: session.id, request: perm.request, option: allow.id)
-                                                }
-                                                .buttonStyle(.borderedProminent)
-                                                .controlSize(.small)
-                                            }
-                                            if let deny = perm.options.first(where: { $0.kind == .rejectOnce || $0.kind == .rejectAlways }) {
-                                                Button("Deny", role: .destructive) {
-                                                    _ = conn.resolvePermission(session: session.id, request: perm.request, option: deny.id)
-                                                }
-                                                .buttonStyle(.bordered)
-                                                .controlSize(.small)
-                                            }
-                                            Spacer()
-                                        }
-                                    }
+                                Text(item.title)
+                                    .font(.caption)
+                                    .lineLimit(2)
+                                    .foregroundStyle(.secondary)
+                                TimelineView(.periodic(from: .now, by: 15)) { context in
+                                    Text(WaitingRequest.elapsed(since: item.since, now: context.date))
+                                        .font(.caption2)
                                 }
+                                Button("Review") { openApp(item) }
+                                    .buttonStyle(.borderedProminent)
+
                             }
                             .padding(8)
                             .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))

@@ -180,10 +180,10 @@ struct PipelineView: View {
             .onAppear {
                 for c in machines.all where c.state == .connected { c.listTasks() }
             }
-            .sheet(isPresented: $showAdd) {
+            .waitingSheet(isPresented: $showAdd) {
                 AddTaskSheet(connection: connection)
             }
-            .sheet(item: $editing) { task in
+            .waitingSheet(item: $editing) { task in
                 EditTaskSheet(connection: connection, task: task)
             }
         }

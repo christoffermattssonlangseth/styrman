@@ -308,7 +308,7 @@ struct MacConversationView: View {
                 watchedTarget = nil
             }
         }
-        .sheet(item: $selectedWorkItems) { payload in
+        .waitingSheet(item: $selectedWorkItems) { payload in
             MacWorkDetailSheet(payload: payload)
         }
     }
@@ -688,7 +688,7 @@ struct MacApprovalCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Theme.attention.opacity(0.45), lineWidth: 1)
         )
-        .sheet(isPresented: $showWorkspaceRule) {
+        .waitingSheet(isPresented: $showWorkspaceRule) {
             if let ws {
                 MacAlwaysAllowRuleSheet(
                     workspace: ws,

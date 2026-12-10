@@ -38,6 +38,7 @@ struct PermissionItem: Hashable, Sendable {
     var reason: String?
     var options: [PermissionOption]
     var expiresAt: Date?
+    var requestedAt: Date? = nil
     var resolution: (outcome: PermissionOutcome, by: Resolver)?
 
     static func == (a: Self, b: Self) -> Bool {
@@ -661,7 +662,7 @@ final class SessionTimeline {
         case .permissionRequested(let request, let tool, let reason, let options, let expires):
             permissionIndex[request] = items.count
             let exp = expires.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-            append(.permission(id: key, PermissionItem(request: request, tool: tool, reason: reason, options: options, expiresAt: exp)), to: &items)
+            append(.permission(id: key, PermissionItem(request: request, tool: tool, reason: reason, options: options, expiresAt: exp, requestedAt: e.at)), to: &items)
             return true
         case .permissionResolved(let request, let outcome, let by):
             if let i = permissionIndex[request], case .permission(let iid, var p) = items[i] {

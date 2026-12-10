@@ -770,7 +770,7 @@ enum ClientMsg: Encodable, Sendable {
     case commit(session: String, message: String, push: Bool)
     case getModels(session: String)
     case setModel(session: String, model: String?, effort: String?)
-    case setNotifications(on: Bool, finished: Bool)
+    case setNotifications(on: Bool, finished: Bool, reminderMinutes: Int? = nil)
     case getRules
     case setRule(scope: String, text: String)
     case getSizes
@@ -856,6 +856,7 @@ enum ClientMsg: Encodable, Sendable {
         case data, cols, rows, compare, goal, seq, shell, to
         case repo, key, pinned, job, run, sha256, worktree, action
         case miles, coins, size, choice
+        case reminderMinutes = "reminder_minutes"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -869,10 +870,11 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(choice, forKey: .choice)
         case .getUsage:
             try c.encode("get_usage", forKey: .type)
-        case .setNotifications(let on, let finished):
+        case .setNotifications(let on, let finished, let reminderMinutes):
             try c.encode("set_notifications", forKey: .type)
             try c.encode(on, forKey: .on)
             try c.encode(finished, forKey: .finished)
+            try c.encodeIfPresent(reminderMinutes, forKey: .reminderMinutes)
         case .listSessions:
             try c.encode("list_sessions", forKey: .type)
         case .subscribe(let s, let since):

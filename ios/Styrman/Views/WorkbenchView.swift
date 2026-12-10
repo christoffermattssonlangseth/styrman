@@ -15,9 +15,6 @@ struct WorkbenchView: View {
     @State private var query = ""
     @State private var sheet: Sheet?
     @State private var dragging: WorkbenchTab?
-    @State private var oldestApproval: SessionSummary?
-    @State private var approveDialog = false
-    @State private var approvalRequest: String?
     @FocusState private var paletteFocused: Bool
     /// Optional deterministic check output for offline render fixtures.
     var sampleOutput: String? = nil
@@ -34,10 +31,7 @@ struct WorkbenchView: View {
         guard let id = tabs.selected?.session else { return [] }
         return owner(id).changes[id]?.files ?? []
     }
-    private var waiting: [SessionSummary] {
-        machines.all.filter { $0.state == .connected }.flatMap(\.sessions)
-            .filter { $0.status == .needsApproval }.sorted { $0.updatedMs < $1.updatedMs }
-    }
+    private var waiting: [WaitingRequest] { WaitingRequest.all(in: machines) }
     private var rows: [WorkbenchTree.Row] {
         WorkbenchTree.rows(machines.all.map { c in
             var branches = Dictionary(c.sessionBranches.map { ($0.session, $0.branch) }, uniquingKeysWith: { a, _ in a })
@@ -51,7 +45,6 @@ struct WorkbenchView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            approvalSlot
             HStack(spacing: 0) {
                 if sidebar {
                     explorer.frame(width: 258)
@@ -77,15 +70,11 @@ struct WorkbenchView: View {
             if palette { paletteOverlay }
         }
         .background { shortcuts }
-        .sheet(item: $sheet, onDismiss: { conversationFocusGeneration += 1 }) { item in sheetView(item) }
-        .confirmationDialog("Approve this request once?", isPresented: $approveDialog, titleVisibility: .visible) {
-            Button("Approve Once") { approveOldest() }
-            Button("Cancel", role: .cancel) { oldestApproval = nil }
-        } message: {
-            if let s = oldestApproval, let request = eligibleApproval(s) {
-                Text("\(s.agent.displayName): \(displayTitle(request.tool, cwd: s.cwd))")
-            } else { Text("Review the request in the conversation.") }
-        }
+        .waitingSheet(item: $sheet, onDismiss: { conversationFocusGeneration += 1 }) { item in sheetView(item) }
+        .waitingPresentation(
+            sessionId: tabs.selected?.kind == .conversation ? tabs.selected?.session : nil,
+            onDismiss: { conversationFocusGeneration += 1 }
+        )
         .task {
             if !restored {
                 if tabs.tabs.isEmpty { tabs = initialTabs ?? WorkbenchTabs.restore(savedTabs) }
@@ -150,9 +139,6 @@ struct WorkbenchView: View {
         .help(label)
         .accessibilityLabel(label)
     }
-
-    /// Reserved integration point for the shared global approval bar.
-    private var approvalSlot: some View { EmptyView() }
 
     private var header: some View {
         HStack(spacing: 8) {
@@ -330,7 +316,7 @@ struct WorkbenchView: View {
             switch tab.kind {
             case .conversation:
                 NavigationStack { FamilyHost(start: s.id, elsewhere: { open($0) }, onShow: { open($0) }, showsHeader: false) }
-                    .environment(\.conversationFocusBlocked, palette || sheet != nil || approveDialog)
+                    .environment(\.conversationFocusBlocked, palette || sheet != nil)
                     .environment(\.conversationFocusGeneration, conversationFocusGeneration)
                     .environment(owner(s.id)).id(ObjectIdentifier(owner(s.id)))
             case .file:
@@ -423,14 +409,9 @@ struct WorkbenchView: View {
             .init(title: "New Session", symbol: "plus") { sheet = .newSession },
             .init(title: "Run Form", symbol: "list.bullet.rectangle") { sheet = .forms },
             .init(title: "Open Inbox", symbol: "bell") { sheet = .inbox },
-            .init(title: "Approve oldest waiting", symbol: "checkmark.circle") {
-                guard let s = waiting.first else { sheet = .inbox; return }
-                open(s.id)
-                if let request = eligibleApproval(s) {
-                    oldestApproval = s
-                    approvalRequest = request.request
-                    approveDialog = true
-                }
+            .init(title: "Review oldest waiting", symbol: "checkmark.circle") {
+                guard let item = waiting.first else { sheet = .inbox; return }
+                machines.request(item.session.id, on: item.connection)
             },
             .init(title: "Toggle Bottom Panel", symbol: "rectangle.bottomthird.inset.filled") { panel.toggle() },
             .init(title: "Settings", symbol: "gearshape") { sheet = .settings }
@@ -459,26 +440,6 @@ struct WorkbenchView: View {
         }
         return result.compactMap { action in WorkbenchMatch.score(query, in: action.title).map { (action, $0) } }
             .sorted { $0.1 > $1.1 }.prefix(40).map(\.0)
-    }
-
-    /// Only the single, still-pending allow-once request may be answered.
-    /// Questions, terminal waits, and restricted actions stay in the existing UI.
-    private func eligibleApproval(_ s: SessionSummary) -> PermissionItem? {
-        let c = owner(s.id)
-        guard c.state == .connected,
-              let item = c.timeline(for: s.id).openPermissions.first,
-              !item.isQuestion, !item.isTerminalWait,
-              !c.isApproverOnlyForCurrentUser(tool: item.tool, cwd: s.cwd),
-              item.options.contains(where: { $0.kind == .allowOnce }) else { return nil }
-        return item
-    }
-
-    private func approveOldest() {
-        defer { oldestApproval = nil; approvalRequest = nil }
-        guard let s = oldestApproval, let request = eligibleApproval(s),
-              request.request == approvalRequest,
-              let allow = request.options.first(where: { $0.kind == .allowOnce }) else { return }
-        _ = owner(s.id).resolvePermission(session: s.id, request: request.request, option: allow.id)
     }
 
     private func showPalette() { query = ""; palette = true; paletteFocused = true }
