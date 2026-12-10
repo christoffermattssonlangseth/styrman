@@ -438,14 +438,26 @@ final class SessionTimeline {
 
     @ObservationIgnored private var cachedHistory: (items: Int, reveals: Int, value: ConversationHistory)?
     @ObservationIgnored private var cachedTextRows: (items: Int, reveals: Int, working: Bool, value: [TextRow])?
+    /// When `cachedHistory` was built, and whether a rebuild is already scheduled.
+    @ObservationIgnored private var historyBuiltAt = Date.distantPast
+    @ObservationIgnored private var historyRefreshPending = false
+    /// Bumped when a held-back rebuild is due, so views showing the history redraw.
+    private var historyRefresh = 0
+    /// Above this many items, the history is rebuilt at most every `historyThrottle`:
+    /// each rebuild walks and copies every item, and a working agent adds several a
+    /// second. In a session of thousands of items that kept the main thread busy:
+    /// typing lagged and the conversation jumped.
+    static let throttledAbove = 1000
+    static let historyThrottle: TimeInterval = 0.25
 
     /// The text-first rows of `conversationHistory`, built once per change. The
     /// session view redraws for many reasons (any session's status changing); in a
     /// long session rebuilding these each time made typing and scrolling lag.
     func textRows(working: Bool) -> [TextRow] {
         let history = conversationHistory
-        let revision = itemsRevision
-        let revealed = reveals
+        // Keyed by the history actually built (it can lag `itemsRevision`, see above).
+        let revision = cachedHistory?.items ?? itemsRevision
+        let revealed = cachedHistory?.reveals ?? reveals
         if let cachedTextRows, cachedTextRows.items == revision, cachedTextRows.reveals == revealed,
            cachedTextRows.working == working {
             return cachedTextRows.value
@@ -459,8 +471,25 @@ final class SessionTimeline {
     var conversationHistory: ConversationHistory {
         let revision = itemsRevision
         let revealed = reveals
+        _ = historyRefresh
         if let cachedHistory, cachedHistory.items == revision, cachedHistory.reveals == revealed {
             return cachedHistory.value
+        }
+        // A big session that changed a moment ago: show what was built, rebuild shortly.
+        if let cachedHistory, cachedHistory.reveals == revealed, items.count > Self.throttledAbove {
+            let wait = Self.historyThrottle - Date().timeIntervalSince(historyBuiltAt)
+            if wait > 0 {
+                if !historyRefreshPending {
+                    historyRefreshPending = true
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(wait))
+                        guard let self else { return }
+                        self.historyRefreshPending = false
+                        self.historyRefresh &+= 1
+                    }
+                }
+                return cachedHistory.value
+            }
         }
         let visible = shownItems
         let exchanges = PeerNote.exchanges(visible)
@@ -469,6 +498,7 @@ final class SessionTimeline {
         let rows = DisplayRow.rows(items)
         let value = ConversationHistory(rows: rows, items: items, exchanges: exchanges, openAsks: PeerNote.openAsks(visible))
         cachedHistory = (revision, revealed, value)
+        historyBuiltAt = Date()
         return value
     }
 
