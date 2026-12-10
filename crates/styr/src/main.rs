@@ -50,6 +50,15 @@ enum BranchCommand {
     Discard { session: String },
 }
 
+#[derive(clap::Subcommand)]
+enum UsageCmd {
+    /// Approximate usage deltas from completed sessions, grouped by agent and size.
+    History {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Export the work in a session as a portable checkpoint.
@@ -107,6 +116,8 @@ enum Cmd {
     Usage {
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        action: Option<UsageCmd>,
     },
     /// Agent versions, whether Styrman has checked them, and menus it couldn't read.
     Agents {
@@ -1166,7 +1177,11 @@ fn main() -> Result<()> {
                 println!("{:>5}  {}", e.seq, serde_json::to_string(&e.kind)?);
             }
         }
-        Cmd::Usage { json } => usage(json)?,
+        Cmd::Usage {
+            action: Some(UsageCmd::History { json: history_json }),
+            json,
+        } => usage_cli::history(history_json || json)?,
+        Cmd::Usage { json, action: None } => usage(json)?,
         Cmd::Agents { json } => agents(json)?,
         Cmd::Brief { hours, json } => brief(hours, json)?,
         Cmd::Config {

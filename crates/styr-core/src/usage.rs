@@ -41,3 +41,19 @@ pub struct QueuedStart {
     pub note: Option<String>,
     pub session: Option<SessionId>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageAverage {
+    pub agent: String,
+    pub size: Option<crate::size::TaskSize>,
+    pub sessions: usize,
+    pub approximate: bool,
+    pub windows: Vec<UsageWindowAverage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindowAverage {
+    pub window: String,
+    pub samples: usize,
+    pub percentage_points: f64,
+}

@@ -152,6 +152,7 @@ impl Store {
         conn.execute_batch(SCHEMA_AUDIT)?;
         conn.execute_batch(branch_store::SCHEMA)?;
         conn.execute_batch(size_store::SCHEMA)?;
+        conn.execute_batch(usage_store::SCHEMA)?;
         // v3: APNs device tokens.
         let has_push: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'push_token'")?
@@ -1721,6 +1722,8 @@ mod branch_store;
 
 #[path = "size_store.rs"]
 pub(crate) mod size_store;
+#[path = "usage_store.rs"]
+mod usage_store;
 
 #[path = "jobs_store.rs"]
 pub(crate) mod jobs_store;

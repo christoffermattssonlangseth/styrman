@@ -101,6 +101,8 @@ pub(crate) mod results;
 pub(crate) mod session_branches;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
+#[path = "usage_history.rs"]
+pub(crate) mod usage_history;
 #[path = "usage_queue.rs"]
 pub(crate) mod usage_queue;
 #[path = "worktrees.rs"]
@@ -813,6 +815,9 @@ impl Daemon {
         let mut checks_turns: Vec<(bool, u64)> = Vec::new();
         let mut discarded = Vec::new();
         let mut budget_events = Vec::new();
+        let mut usage_started = false;
+        let mut usage_ended = false;
+        let mut started_model = None;
         let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
         for kind in events {
@@ -821,12 +826,15 @@ impl Daemon {
             }
             match &kind {
                 EventKind::SessionStarted { model, start, .. } => {
+                    usage_started = true;
+                    started_model = model.clone();
                     if *start == styr_core::event::StartKind::New
                         && !rec.native.native_id.starts_with("launch:")
                     {
                         reported_model = model.clone();
                     }
                 }
+                EventKind::SessionEnded { .. } => usage_ended = true,
                 _ => {}
             }
             match &kind {
@@ -919,6 +927,14 @@ impl Daemon {
         {
             tracing::warn!(%error, session = %rec.id, "could not record reported launch model");
         }
+        self.usage_lifecycle(
+            &rec.id,
+            rec.native.agent,
+            started_model.as_deref().or(rec.model.as_deref()),
+            usage_started,
+            usage_ended,
+            now,
+        );
         if let Some((session_id, cwd, seq, at_ms, label)) = checkpoint_job
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -3614,6 +3630,9 @@ impl Daemon {
             Request::PickAgent => self
                 .pick_agent(None)
                 .map(|(agent, why)| Response::Picked { agent, why }),
+            Request::UsageHistory => self
+                .usage_history()
+                .map(|averages| Response::UsageHistory { averages }),
             Request::UsageQueue => self
                 .starts_for(None)
                 .map(|starts| Response::UsageQueue { starts }),

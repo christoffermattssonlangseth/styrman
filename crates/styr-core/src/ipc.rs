@@ -208,6 +208,7 @@ pub enum Request {
     Agents,
     /// Each agent's budget: usage windows and limit messages (`styr usage`).
     Budget,
+    UsageHistory,
     UsageQueue,
     DecideStart {
         id: String,
@@ -659,6 +660,9 @@ pub enum Response {
     },
     Budget {
         budget: crate::budget::Budget,
+    },
+    UsageHistory {
+        averages: Vec<crate::usage::UsageAverage>,
     },
     UsageQueue {
         starts: Vec<crate::usage::QueuedStart>,

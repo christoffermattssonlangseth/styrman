@@ -420,6 +420,10 @@ impl Daemon {
         if let Err(error) = g.store.save_size_record(&record) {
             tracing::warn!(%error, %session, "couldn't save the session's size");
         }
+        drop(g);
+        if let Err(error) = self.update_usage_size(session, choice) {
+            tracing::warn!(%error, %session, "couldn't save usage history size");
+        }
     }
 
     pub(crate) fn record_reported_launch_model(

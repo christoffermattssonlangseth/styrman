@@ -168,3 +168,43 @@ pub fn resolve(mut start: QueuedStart, terminal: bool) -> Result<()> {
     print_start(&start);
     Ok(())
 }
+
+pub fn history(json: bool) -> Result<()> {
+    let Response::UsageHistory { averages } = super::call(Request::UsageHistory)? else {
+        bail!("unexpected response");
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&averages)?);
+    } else if averages.is_empty() {
+        println!("No completed sessions in usage history yet.");
+    } else {
+        println!("Approximate usage per session (percentage points)");
+        for group in averages {
+            let size = group
+                .size
+                .map_or_else(|| "unsized".into(), |s| s.to_string());
+            let windows = group
+                .windows
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{} +{:.2} pp ({} samples)",
+                        w.window, w.percentage_points, w.samples
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            println!(
+                "{} {size} · {} sessions · {}",
+                group.agent,
+                group.sessions,
+                if windows.is_empty() {
+                    "no comparable readings"
+                } else {
+                    &windows
+                }
+            );
+        }
+    }
+    Ok(())
+}
