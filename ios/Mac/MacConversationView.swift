@@ -41,6 +41,9 @@ struct MacConversationView: View {
         let totalCount = textRows?.count ?? displayRows.count
 
         VStack(spacing: 0) {
+            if let title = sum?.formTitle {
+                SessionFormBanner(title: title, session: sessionId, connection: connection)
+            }
             // Goal brief strip if active
             if let brief = connection.briefs[briefLead], !brief.text.isEmpty {
                 Button {

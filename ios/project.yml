@@ -243,6 +243,7 @@ targets:
       - path: Styrman/Views/RevertSheet.swift
       - path: Styrman/Views/MorningBriefView.swift
       - path: Styrman/Views/JobsView.swift
+      - path: Styrman/Views/FormsView.swift
       - path: Styrman/Views/SyntaxColor.swift
       - path: Styrman/Views/ChecksRow.swift
     settings:

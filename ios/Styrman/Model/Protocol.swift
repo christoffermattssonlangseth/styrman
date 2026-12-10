@@ -103,6 +103,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var ownBranchRepo: String? = nil
     /// The task size it was started with, the model and effort that gave, and why.
     var size: SizeChoice? = nil
+    var formTitle: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -118,6 +119,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case ownBranch = "own_branch"
         case ownBranchRepo = "own_branch_repo"
         case size
+        case formTitle = "form_title"
     }
 
     init(from decoder: Decoder) throws {
@@ -150,6 +152,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         checks = (try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)) ?? nil
         ownBranch = try c.decodeIfPresent(String.self, forKey: .ownBranch)
         ownBranchRepo = try c.decodeIfPresent(String.self, forKey: .ownBranchRepo)
+        formTitle = try c.decodeIfPresent(String.self, forKey: .formTitle)
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
     }
 
@@ -564,6 +567,7 @@ enum ServerMsg: Decodable, Sendable {
     /// Every shared note and pending proposal on this machine (sent whenever they change).
     case notes([Note])
     /// The sailing game's board for a session's workspace (answers the asking phone only).
+    case forms(id: String, reply: RunFormReply)
     case jobs(JobsSnapshot)
     case jobRunReviewed(run: JobRun, message: String)
     case jobRunRechecked(run: JobRun, message: String)
@@ -601,7 +605,7 @@ enum ServerMsg: Decodable, Sendable {
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case rules, tasks, paused, ideas, briefs, brief, notes, table
         case workspace, entries, place, run, branches, result
-        case enabled, request, suggestion
+        case enabled, request, suggestion, reply
         case sinceMs = "since_ms", items
         case data, full, rows
         case checkpoints, seq, undoSeq = "undo_seq"
@@ -675,6 +679,8 @@ enum ServerMsg: Decodable, Sendable {
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
         case "sizes": self = .sizes(try c.decode(SizeTable.self, forKey: .table))
+        case "forms": self = .forms(id: try c.decode(String.self, forKey: .id),
+                                    reply: try c.decode(RunFormReply.self, forKey: .reply))
         case "jobs": self = .jobs(try JobsSnapshot(from: decoder))
         case "job_run_reviewed":
             self = .jobRunReviewed(run: try c.decode(JobRun.self, forKey: .run),
@@ -777,6 +783,7 @@ enum ClientMsg: Encodable, Sendable {
     case proposeNote(scope: String, text: String)
     /// The sailing game's board for `session`'s workspace.
     case getSailBoard(session: String)
+    case forms(id: String, request: RunFormRequest)
     case getJobs(repo: String? = nil)
     case runJobNow(repo: String, job: String)
     case pauseJob(repo: String, job: String, paused: Bool)
@@ -1006,6 +1013,10 @@ enum ClientMsg: Encodable, Sendable {
         case .proposeNote(let scope, let text):
             try c.encode("propose_note", forKey: .type)
             try c.encode(scope, forKey: .scope); try c.encode(text, forKey: .text)
+        case .forms(let id, let request):
+            try c.encode("forms", forKey: .type)
+            try c.encode(id, forKey: .id)
+            try c.encode(request, forKey: .request)
         case .getJobs(let repo):
             try c.encode("get_jobs", forKey: .type)
             try c.encodeIfPresent(repo, forKey: .repo)
