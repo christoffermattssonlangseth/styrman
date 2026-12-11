@@ -2696,6 +2696,16 @@ impl Daemon {
                 },
             )?
         };
+        // Read the stored starter at launch, since the lead may have handed off
+        // while this attempt was waiting or while its worktree was being prepared.
+        let linked = self.lock().store.link_night_attempt(&n.id, &session);
+        match linked {
+            Ok(true) => self.notify_session_changed(&session),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, %session, "couldn't save who started this night attempt");
+            }
+        }
         let record = self
             .session_branch_record(&session)?
             .context("the attempt's session has no own branch")?;

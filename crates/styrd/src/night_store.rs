@@ -5,6 +5,8 @@
 use super::*;
 use styr_core::night::{NightKind, NightStage, NightState, NightVariant};
 
+pub(crate) const NIGHT_STARTER_KEY: &str = "night_starter.";
+
 pub(super) const SCHEMA_V14: &str = "
 CREATE TABLE IF NOT EXISTS nights (
     id               TEXT PRIMARY KEY NOT NULL,
@@ -145,6 +147,31 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NightRow> {
 }
 
 impl Store {
+    pub(crate) fn save_night_start(&self, n: &NightRow, starter: Option<&SessionId>) -> Result<()> {
+        let Some(starter) = starter else {
+            return self.save_night(n);
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params![format!("{NIGHT_STARTER_KEY}{}", n.id), starter.as_str()],
+        )?;
+        self.save_night(n)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn link_night_attempt(&mut self, night: &str, session: &SessionId) -> Result<bool> {
+        let Some(starter) = self.meta(&format!("{NIGHT_STARTER_KEY}{night}"))? else {
+            return Ok(false);
+        };
+        self.set_meta(
+            &format!("{}{session}", crate::peers::HELPER_OF_KEY),
+            &starter,
+        )?;
+        Ok(true)
+    }
+
     /// Insert or update a night (the runner writes the whole row at each step). An
     /// upsert, not `INSERT OR REPLACE`: replacing deletes the row first, and the
     /// delete would cascade to its runs.

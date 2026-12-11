@@ -482,21 +482,20 @@ impl Daemon {
     pub(crate) fn move_fresh_crew(
         &self, old: &SessionId, new: &SessionId, agent: AgentKind, parent: Option<&SessionId>,
     ) -> Result<()> {
-        let all = self.summaries(false)?;
-        let children = all.iter().filter(|s| &s.id != new && s.helper_of.as_ref() == Some(old))
-            .map(|s| (s.id.clone(), s.agent, self.started_by_agent(&s.id).as_ref() == Some(old)))
+        let children = self
+            .summaries(false)?
+            .into_iter()
+            .filter(|s| &s.id != new && s.helper_of.as_ref() == Some(old))
+            .map(|s| s.id)
             .collect::<Vec<_>>();
         if let Some(parent) = parent {
             self.save_started_by_agent(new, parent)?;
         } else {
             self.clear_started_by_agent(new)?;
         }
-        for (child, _, started) in &children {
-            if *started { self.save_started_by_agent(child, new)?; }
-        }
         // Dynamic associations follow a replacement only while the latest
         // message still comes from that lead. No auto-management is conferred.
-        self.set_fresh_successor(old, new)?;
+        let moved = self.set_fresh_successor(old, new)?;
         {
             let mut helpers = self.peer_state.helpers.lock().unwrap_or_else(|p| p.into_inner());
             let remembered = helpers.iter().filter(|((lead, _), _)| lead == old)
@@ -508,12 +507,17 @@ impl Daemon {
             // Preserve the lead's actual selected helper per agent. If not
             // remembered, peer_for falls back to the newest live helper.
             for (kind, child) in remembered {
-                if children.iter().any(|(id, _, started)| id == &child && *started) {
+                if moved.contains(&child) {
                     helpers.insert((new.clone(), kind), child);
                 }
             }
         }
-        for (child, _, _) in children { self.notify_session_changed(&child); }
+        for child in &moved {
+            self.notify_session_changed(child);
+        }
+        for child in children.into_iter().filter(|child| !moved.contains(child)) {
+            self.notify_session_changed(&child);
+        }
         self.notify_session_changed(new);
         Ok(())
     }

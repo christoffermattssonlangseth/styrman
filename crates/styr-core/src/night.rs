@@ -438,6 +438,9 @@ pub enum NightRequest {
         name_or_id: String,
         #[serde(default)]
         at_ms: Option<i64>,
+        /// The starting agent's terminal wrapper, when called from a session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
     },
     List {
         #[serde(default)]
@@ -687,13 +690,32 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "night_op", rename_all = "snake_case")]
+        enum LegacyRequest {
+            Start {
+                folder: Option<String>,
+                name_or_id: String,
+                at_ms: Option<i64>,
+            },
+        }
+
         let r = NightRequest::Start {
             folder: Some("/w".into()),
             name_or_id: "faster".into(),
             at_ms: None,
+            launch_id: Some("wrapper".into()),
         };
         let s = serde_json::to_string(&r).unwrap();
         assert!(s.contains(r#""night_op":"start""#));
         assert_eq!(serde_json::from_str::<NightRequest>(&s).unwrap(), r);
+        assert_eq!(
+            serde_json::from_str::<LegacyRequest>(&s).unwrap(),
+            LegacyRequest::Start {
+                folder: Some("/w".into()),
+                name_or_id: "faster".into(),
+                at_ms: None,
+            }
+        );
     }
 }

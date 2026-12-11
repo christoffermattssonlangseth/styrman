@@ -1380,8 +1380,12 @@ impl Daemon {
         (asker != *id && g.store.session(&asker).ok().flatten().is_some()).then_some(asker)
     }
 
-    pub(crate) fn set_fresh_successor(&self, old: &SessionId, new: &SessionId) -> Result<()> {
-        self.lock().store.set_meta(&format!("fresh_successor.{old}"), new.as_str())
+    pub(crate) fn set_fresh_successor(
+        &self,
+        old: &SessionId,
+        new: &SessionId,
+    ) -> Result<Vec<SessionId>> {
+        self.lock().store.save_fresh_successor(old, new)
     }
 
     pub(crate) fn fresh_successor(&self, id: &SessionId) -> SessionId {

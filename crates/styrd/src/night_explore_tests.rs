@@ -3,6 +3,7 @@ use crate::store::Store;
 use styr_core::event::{EventSource, TurnEndReason};
 use styr_core::ids::NativeSessionRef;
 use styr_core::ipc::SessionUpdate;
+use styr_core::night::{NightRequest, NightResponse};
 use styr_core::phone::Idea;
 
 fn sh(dir: &Path, args: &[&str]) -> String {
@@ -901,6 +902,8 @@ async fn ladder_night_retries_from_same_base_with_note() {
     ));
     let calls = seen.clone();
     let expected = base.clone();
+    let crew = Arc::new(OnceLock::new());
+    let handoff = crew.clone();
     let d = daemon(
         &tmp.path().join("data"),
         Arc::new(move |d, session, tree, _, prompt| {
@@ -911,6 +914,13 @@ async fn ladder_night_retries_from_same_base_with_note() {
             );
             let mut calls = calls.lock().unwrap();
             let n = calls.len();
+            if let Some((first, _, _)) = calls.first() {
+                let (lead, replacement) = handoff.get().unwrap();
+                assert_eq!(d.helper_of(first).as_ref(), Some(lead));
+                d.move_fresh_crew(lead, replacement, AgentKind::Claude, None)
+                    .unwrap();
+                assert_eq!(d.helper_of(first).as_ref(), Some(replacement));
+            }
             calls.push((session.clone(), tree.to_path_buf(), prompt.to_owned()));
             let reply = if n == 0 {
                 "The first approach didn't work. [styrman: cannot complete]"
@@ -938,7 +948,27 @@ async fn ladder_night_retries_from_same_base_with_note() {
             None
         }),
     );
-    let started = d.night_start(Some(&r), "ladder", None).unwrap();
+    let lead_launch = "night-ladder-lead";
+    let replacement_launch = "night-ladder-replacement";
+    for launch in [lead_launch, replacement_launch] {
+        d.share_launch(launch, true, Some(AgentKind::Claude), Some(r.clone()), None)
+            .unwrap();
+    }
+    let lead = d.session_of_launch(lead_launch).unwrap().id;
+    let replacement = d.session_of_launch(replacement_launch).unwrap().id;
+    crew.set((lead, replacement.clone())).unwrap();
+    let NightResponse::Detail { detail: started } = d
+        .night_ipc(NightRequest::Start {
+            folder: Some(r.to_string_lossy().into_owned()),
+            name_or_id: "ladder".into(),
+            at_ms: None,
+            launch_id: Some(lead_launch.into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a started night");
+    };
     let n = settle(&d, &started.summary.id).await;
     assert_eq!(
         n.summary.state,
@@ -956,6 +986,18 @@ async fn ladder_night_retries_from_same_base_with_note() {
         d.ladder_history(&calls[0].0)
     );
     assert_ne!(calls[0].1, calls[1].1);
+    for (session, _, _) in calls.iter() {
+        let summary = d.summary(session).unwrap().unwrap();
+        assert_eq!(summary.helper_of.as_ref(), Some(&replacement));
+    }
+    assert_eq!(
+        d.lock()
+            .store
+            .meta(&format!("night_starter.{}", n.summary.id))
+            .unwrap()
+            .as_deref(),
+        Some(replacement.as_str())
+    );
     assert!(calls[1].2.contains("Previous attempt"));
     assert!(calls[1].2.contains("agent could not complete"));
     let h = d.summary(&calls[1].0).unwrap().unwrap().ladder.unwrap();
@@ -1385,6 +1427,7 @@ async fn night_attempt_pins_named_agent_and_keeps_choice_after_substitution() {
     assert_eq!(codex.1.model.as_deref(), Some("gpt-6.2-sol"));
     let (session, ..) = d.launch_attempt(&n, &plan, &rec, None).unwrap();
     let summary = d.summary(&session).unwrap().unwrap();
+    assert_eq!(summary.helper_of, None);
     assert_eq!(summary.agent, AgentKind::Claude);
     assert_eq!(summary.size.unwrap(), routed.1);
     // A previously deferred attempt retains its original rule even if it changed.
@@ -1398,6 +1441,7 @@ async fn night_attempt_pins_named_agent_and_keeps_choice_after_substitution() {
         )
         .unwrap();
     let summary = d.summary(&session).unwrap().unwrap();
+    assert_eq!(summary.helper_of, None);
     assert_eq!(summary.agent, AgentKind::Codex);
     let choice = summary.size.unwrap();
     assert_eq!(choice.model, None);

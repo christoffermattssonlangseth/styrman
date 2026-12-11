@@ -5,6 +5,7 @@
 
 mod common;
 use common::*;
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -154,6 +155,79 @@ async fn wait_done(d: &Daemon, id: &str, secs: u64) -> NightDetail {
     }
 }
 
+#[test]
+fn night_start_records_the_agent_caller_and_accepts_legacy_requests() {
+    let d = styr_testkit::TestDaemon::start();
+    let tmp = tempfile::tempdir().unwrap();
+    repo(tmp.path());
+    let folder = tmp.path().canonicalize().unwrap();
+    let client = d.client();
+    let launch = "night-test-lead";
+    let shared = client
+        .call(&Request::ShareLaunch {
+            launch_id: launch.into(),
+            shared: true,
+            agent: Some(styr_core::ids::AgentKind::Claude),
+            cwd: Some(folder.clone()),
+            agent_pid: None,
+        })
+        .unwrap();
+    assert!(matches!(shared, Response::LaunchShared { sessions: 1 }));
+    let Response::Peers { me: Some(lead), .. } = client
+        .call(&Request::Peers {
+            launch_id: Some(launch.into()),
+        })
+        .unwrap()
+    else {
+        panic!("expected a shared lead session");
+    };
+
+    // Both starts are scheduled far enough ahead that no evaluation runs.
+    let at_ms = styr_core::event::now_ms() + 3_600_000;
+    let legacy: NightRequest = serde_json::from_value(serde_json::json!({
+        "night_op": "start",
+        "folder": folder,
+        "name_or_id": "slow",
+        "at_ms": at_ms
+    }))
+    .unwrap();
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("launch_id")
+            .is_none()
+    );
+    let agent = NightRequest::Start {
+        folder: Some(folder.to_string_lossy().into_owned()),
+        name_or_id: "faster".into(),
+        at_ms: Some(at_ms),
+        launch_id: Some(launch.into()),
+    };
+    let db = rusqlite::Connection::open_with_flags(
+        &d.paths.db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    for (request, starter) in [(agent, Some(lead.as_str())), (legacy, None)] {
+        let Response::Night {
+            night: NightResponse::Detail { detail },
+        } = client.call(&Request::Night { night: request }).unwrap()
+        else {
+            panic!("expected a scheduled night");
+        };
+        assert_eq!(detail.summary.start_at_ms, Some(at_ms));
+        let saved: Option<String> = db
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [format!("night_starter.{}", detail.summary.id)],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(saved.as_deref(), starter);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_confirm_night_end_to_end() {
     let d = Daemon::start().await;
@@ -197,6 +271,7 @@ async fn a_confirm_night_end_to_end() {
             folder: Some(folder.clone()),
             name_or_id: "faster".into(),
             at_ms: None,
+            launch_id: None,
         },
     )
     .await
@@ -382,6 +457,7 @@ async fn a_confirm_night_end_to_end() {
             folder: Some(folder.clone()),
             name_or_id: "slow".into(),
             at_ms: None,
+            launch_id: None,
         },
     )
     .await
