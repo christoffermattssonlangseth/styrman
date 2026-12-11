@@ -2469,7 +2469,9 @@ struct Composer: View {
             .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
             .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, Theme.Spacing.md).padding(.top, 4).padding(.bottom, 8)
+        // Keyboard down: sit right on the home-bar area (it already leaves room); keyboard
+        // up: keep a little air above the keys.
+        .padding(.horizontal, Theme.Spacing.md).padding(.top, 4).padding(.bottom, focused ? 8 : 0)
         .background(Theme.canvas)
         .onChange(of: dictation?.transcript) { _, transcript in
             if takesTranscript, let transcript, isDictating || !transcript.isEmpty {
