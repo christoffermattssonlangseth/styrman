@@ -255,6 +255,14 @@ pub fn history(json: bool) -> Result<()> {
     } else {
         println!("Approximate usage per session (percentage points)");
         for group in averages {
+            if let Some(usage) = &group.token_average {
+                println!(
+                    "  Transcript average ({} samples): {:?}, {}",
+                    group.token_samples,
+                    usage.tokens,
+                    estimated_cost(usage)
+                );
+            }
             let size = group
                 .size
                 .map_or_else(|| "unsized".into(), |s| s.to_string());
@@ -297,5 +305,43 @@ mod tests {
         assert!(closed_input(libc::POLLERR));
         assert!(!closed_input(libc::POLLIN));
         INTERRUPTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn sessions(days: u32, json: bool) -> Result<()> {
+    let Response::UsageSessions { sessions } = super::call(Request::UsageSessions { days })? else {
+        bail!("unexpected response");
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&sessions)?);
+    } else {
+        println!("Transcript usage (estimated equivalent USD, not subscription charges)");
+        for s in sessions {
+            let t = s.usage.tokens;
+            println!(
+                "{} {} {} {} {} | input {} output {} cache-read {} cache-write {} | {}",
+                s.session,
+                s.agent.as_str(),
+                s.model.as_deref().unwrap_or("unknown model"),
+                s.size.map_or("unsized".into(), |v| v.to_string()),
+                estimated_cost(&s.usage),
+                t.input,
+                t.output,
+                t.cache_read,
+                t.cache_write,
+                s.title.as_deref().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn estimated_cost(usage: &styr_core::usage::TokenUsage) -> String {
+    match usage.estimated_usd {
+        Some(v) if usage.has_unpriced_models => {
+            format!("estimated ${v:.4} (priced portion; unpriced models)")
+        }
+        Some(v) => format!("estimated ${v:.4}"),
+        None => "unpriced".into(),
     }
 }

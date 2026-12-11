@@ -123,18 +123,33 @@ impl Daemon {
     }
 
     pub(crate) fn usage_history(&self) -> Result<Vec<UsageAverage>> {
-        let rows = self.lock().store.completed_cost_records()?;
+        let prices = self.token_prices();
+        let rows = self.lock().store.completed_usage()?;
         #[derive(Default)]
         struct Group {
             sessions: usize,
             windows: BTreeMap<String, (usize, f64)>,
+            token_samples: usize,
+            tokens: styr_core::usage::Tokens,
+            dollar_samples: usize,
+            dollars: f64,
+            has_unpriced_models: bool,
         }
         let mut groups: BTreeMap<(&str, Option<TaskSize>), Group> = BTreeMap::new();
-        for r in &rows {
+        for (r, counts) in rows {
             let group = groups
                 .entry((crate::budget::agent_name(r.agent), r.size))
                 .or_default();
             group.sessions += 1;
+            if let Some(usage) = super::tokens::breakdown(&prices, counts).0 {
+                group.has_unpriced_models |= usage.has_unpriced_models;
+                group.token_samples += 1;
+                group.tokens.accumulate(usage.tokens);
+                if let Some(dollars) = usage.estimated_usd {
+                    group.dollar_samples += 1;
+                    group.dollars += dollars;
+                }
+            }
             for (window, change) in &r.changes {
                 let (count, sum) = group.windows.entry(window.clone()).or_default();
                 *count += 1;
@@ -148,6 +163,20 @@ impl Daemon {
                 size,
                 sessions: g.sessions,
                 approximate: true,
+                token_samples: g.token_samples,
+                token_average: (g.token_samples > 0).then(|| {
+                    let n = g.token_samples as u64;
+                    styr_core::usage::TokenUsage {
+                        tokens: styr_core::usage::Tokens {
+                            input: g.tokens.input / n,
+                            output: g.tokens.output / n,
+                            cache_read: g.tokens.cache_read / n,
+                            cache_write: g.tokens.cache_write / n,
+                        },
+                        estimated_usd: (g.dollar_samples > 0).then(|| g.dollars / n as f64),
+                        has_unpriced_models: g.has_unpriced_models,
+                    }
+                }),
                 windows: g
                     .windows
                     .into_iter()
@@ -184,6 +213,144 @@ impl Daemon {
 mod tests {
     use super::*;
     use styr_core::budget::Confidence;
+
+    #[test]
+    fn history_keeps_unmeasured_sessions_and_partial_estimates() {
+        use crate::daemon::tokens::{Cursor, Sample};
+        use crate::store::Store;
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+        use styr_core::usage::Tokens;
+        let mut store = Store::open_in_memory().unwrap();
+        for name in ["measured", "unmeasured"] {
+            let update = SessionUpdate::for_native(NativeSessionRef::new(AgentKind::Claude, name));
+            let rec = store.upsert_session(&update, 1).unwrap().0;
+            store
+                .save_cost_record(&CostRecord {
+                    session: rec.id.clone(),
+                    agent: AgentKind::Claude,
+                    model: None,
+                    size: None,
+                    started_ms: 1,
+                    ended_ms: Some(2),
+                    approximate: true,
+                    changes: BTreeMap::new(),
+                    before: vec![],
+                })
+                .unwrap();
+            if name == "measured" {
+                let samples: Vec<_> = [Some("claude-sonnet".to_owned()), None]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, model)| Sample {
+                        key: i.to_string(),
+                        turn: 1,
+                        model,
+                        at: 1,
+                        tokens: Tokens {
+                            input: 1_000_000,
+                            ..Default::default()
+                        },
+                    })
+                    .collect();
+                store
+                    .save_token_samples(&rec.id, &Cursor::default(), &samples)
+                    .unwrap();
+            }
+        }
+        let d = Daemon::open(store, vec![]).unwrap();
+        let history = d.usage_history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].sessions, 2);
+        assert_eq!(history[0].token_samples, 1);
+        let usage = history[0].token_average.as_ref().unwrap();
+        assert_eq!(usage.tokens.input, 2_000_000);
+        assert_eq!(usage.estimated_usd, Some(3.));
+        assert!(usage.has_unpriced_models);
+        let summaries = d.summaries(true).unwrap();
+        let measured = summaries.iter().find(|s| s.token_usage.is_some()).unwrap();
+        assert_eq!(measured.token_usage.as_ref().unwrap(), usage);
+        assert_eq!(
+            d.summary(&measured.id).unwrap().unwrap().token_usage,
+            measured.token_usage
+        );
+        assert_eq!(
+            summaries.iter().filter(|s| s.token_usage.is_none()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn grouped_usage_returns_sessions_and_models_in_stable_order() {
+        use crate::daemon::tokens::{Cursor, Sample};
+        use crate::store::Store;
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+        use styr_core::usage::Tokens;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let mut ids = vec![];
+        for i in 0..12 {
+            let update = SessionUpdate::for_native(NativeSessionRef::new(
+                AgentKind::Claude,
+                format!("session-{i}"),
+            ));
+            ids.push(store.upsert_session(&update, 1).unwrap().0.id);
+        }
+        ids.sort();
+        for id in ids.iter().rev() {
+            store
+                .save_cost_record(&CostRecord {
+                    session: id.clone(),
+                    agent: AgentKind::Claude,
+                    model: None,
+                    size: None,
+                    started_ms: 1,
+                    ended_ms: Some(2),
+                    approximate: true,
+                    changes: BTreeMap::new(),
+                    before: vec![],
+                })
+                .unwrap();
+            let samples = [Some("z".to_owned()), None, Some("a".to_owned())]
+                .into_iter()
+                .enumerate()
+                .map(|(i, model)| Sample {
+                    key: i.to_string(),
+                    turn: 1,
+                    model,
+                    at: 1,
+                    tokens: Tokens {
+                        input: 1,
+                        ..Default::default()
+                    },
+                })
+                .collect::<Vec<_>>();
+            store
+                .save_token_samples(id, &Cursor::default(), &samples)
+                .unwrap();
+        }
+        let completed = store.completed_usage().unwrap();
+        let measured = store.measured_sessions(i64::MIN).unwrap();
+        assert_eq!(
+            completed
+                .iter()
+                .map(|r| r.0.session.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(
+            measured.iter().map(|r| r.0.id.clone()).collect::<Vec<_>>(),
+            ids
+        );
+        for ((record, counts), (_, _, measured_counts)) in completed.iter().zip(&measured) {
+            assert_eq!(counts, measured_counts);
+            assert_eq!(
+                *counts,
+                store.token_totals(&record.session, i64::MIN).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn delta_requires_fresh_comparable_readings_in_one_window() {

@@ -103,6 +103,8 @@ pub(crate) mod results;
 pub(crate) mod session_branches;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
+#[path = "tokens.rs"]
+pub(crate) mod tokens;
 #[path = "usage_history.rs"]
 pub(crate) mod usage_history;
 #[path = "usage_queue.rs"]
@@ -133,6 +135,8 @@ pub struct Daemon {
     pub(crate) peer_state: crate::peers::Peers,
     pusher: std::sync::RwLock<Option<Arc<crate::push::Pusher>>>,
     data_dir: Mutex<Option<std::path::PathBuf>>,
+    token_prices: Mutex<tokens::PriceCache>,
+    token_refresh: Mutex<HashSet<SessionId>>,
     /// Device id → open WebSocket count (a connected app is in the foreground).
     live: Mutex<HashMap<String, usize>>,
     /// Transcripts followed for replies as they're written.
@@ -302,6 +306,8 @@ impl Daemon {
             peer_state: Default::default(),
             pusher: Default::default(),
             data_dir: Mutex::new(None),
+            token_prices: Mutex::new(tokens::PriceCache::default()),
+            token_refresh: Mutex::new(HashSet::new()),
             live: Mutex::new(HashMap::new()),
             follower: Default::default(),
             speech: Default::default(),
@@ -579,6 +585,12 @@ impl Daemon {
             {
                 *origin = styr_core::event::Origin::Remote(p.device);
                 *prompt_id = p.id;
+                // Some agents wrap or reflow the prompt on its way back. For
+                // the generated suffix, use the exact text we typed so ingest
+                // can reliably separate the system note from the user's words.
+                if p.text.ends_with(crate::launcher::CHECKS_NOTE) {
+                    *text = p.text;
+                }
             }
         }
         let options_for = |request: &styr_core::ids::RequestId| {
@@ -654,7 +666,19 @@ impl Daemon {
         }) {
             self.follower.catch_up(self, &view.id);
         }
-        self.ingest(&update, EventSource::Hook, events)?;
+        let refresh = events.iter().any(|kind| {
+            matches!(
+                kind,
+                EventKind::SessionStarted { .. }
+                    | EventKind::TurnEnded { .. }
+                    | EventKind::SessionEnded { .. }
+            )
+        });
+        let (id, _) = self.ingest(&update, EventSource::Hook, events)?;
+        if refresh {
+            let d = self.clone();
+            tokio::task::spawn_blocking(move || d.refresh_tokens(&id));
+        }
         if let Some((outcome, _, _)) = auto_decision {
             return Ok(HookDecision::Permission(outcome));
         }
@@ -826,7 +850,10 @@ impl Daemon {
         let mut started_model = None;
         let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
-        for kind in events {
+        for kind in events
+            .into_iter()
+            .flat_map(crate::launcher::split_checks_note)
+        {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                 continue;
             }
@@ -1053,6 +1080,7 @@ impl Daemon {
             own_branch: own_branch.as_ref().map(|b| b.info.branch.clone()),
             own_branch_repo: own_branch.map(|b| b.info.repo),
             form_title: inner.store.session_form_title(&rec.id).ok().flatten(),
+            token_usage: None,
             size: inner
                 .store
                 .size_record(&rec.id)
@@ -1091,12 +1119,23 @@ impl Daemon {
     }
 
     pub fn summaries(&self, include_unshared: bool) -> Result<Vec<SessionSummary>> {
+        let prices = self.token_prices();
         let g = self.lock();
         let recs = g.store.sessions()?;
+        let mut totals = g.store.all_token_totals(i64::MIN).unwrap_or_else(|e| {
+            tracing::warn!(%e, "could not load session token totals");
+            Default::default()
+        });
         let list: Vec<SessionSummary> = recs
             .into_iter()
             .filter(|r| include_unshared || r.shared)
-            .map(|r| Self::summary_of(&g, r))
+            .map(|r| {
+                let mut s = Self::summary_of(&g, r);
+                if let Some(counts) = totals.remove(&s.id) {
+                    s.token_usage = tokens::breakdown(&prices, counts).0;
+                }
+                s
+            })
             .collect();
         drop(g);
         Ok(list
@@ -1137,9 +1176,18 @@ impl Daemon {
     }
 
     pub fn summary(&self, id: &SessionId) -> Result<Option<SessionSummary>> {
+        let prices = self.token_prices();
         let s = {
             let g = self.lock();
-            g.store.session(id)?.map(|r| Self::summary_of(&g, r))
+            if let Some(r) = g.store.session(id)? {
+                let mut s = Self::summary_of(&g, r);
+                if let Ok(counts) = g.store.token_totals(id, i64::MIN) {
+                    s.token_usage = tokens::breakdown(&prices, counts).0;
+                }
+                Some(s)
+            } else {
+                None
+            }
         };
         Ok(s.map(|s| self.with_capabilities(s)))
     }
@@ -3655,6 +3703,9 @@ impl Daemon {
             Request::PickAgent => self
                 .pick_agent(None)
                 .map(|(agent, why)| Response::Picked { agent, why }),
+            Request::UsageSessions { days } => self
+                .usage_sessions(days)
+                .map(|sessions| Response::UsageSessions { sessions }),
             Request::UsageHistory => self
                 .usage_history()
                 .map(|averages| Response::UsageHistory { averages }),
