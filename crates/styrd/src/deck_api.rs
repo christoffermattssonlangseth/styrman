@@ -96,7 +96,10 @@ pub(super) async fn answer(
             }
         }
         match st.daemon.answer_deck(&id, &a.id, &a.label, &by) {
-            Ok(p) => Json(p).into_response(),
+            Ok(p) => {
+                st.daemon.tasks_queue_changed();
+                Json(p).into_response()
+            }
             Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
         }
     })
@@ -122,7 +125,10 @@ pub(super) async fn cancel(
             error(StatusCode::FORBIDDEN, "only the owner can cancel this task")
         }
         Ok(_) => match st.daemon.cancel_deck(&id) {
-            Ok(d) => Json(d).into_response(),
+            Ok(d) => {
+                st.daemon.tasks_queue_changed();
+                Json(d).into_response()
+            }
             Err(e) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
         },
         Err(e) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),

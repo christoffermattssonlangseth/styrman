@@ -625,6 +625,9 @@ enum ServerMsg: Decodable, Sendable {
     case allowSuggestion(session: String, request: String, suggestion: AllowSuggestion)
     /// The task pipeline for this machine, and whether dispatch is paused.
     case tasks([PipelineTask], paused: Bool)
+    /// The people-task queue (`GET /v1/tasks`) changed on this machine: refetch it.
+    /// `ids` is usually empty (the daemon sends none, so a phone learns no ids it may not see).
+    case tasksChanged(ids: [String])
     /// The ideas kept on this machine, per folder.
     case ideas([RemoteIdea])
     /// The goal briefs kept on this machine.
@@ -648,7 +651,7 @@ enum ServerMsg: Decodable, Sendable {
         case starts, start
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing
+        case ids, rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
         case sinceMs = "since_ms", items
@@ -762,6 +765,8 @@ enum ServerMsg: Decodable, Sendable {
         case "morning_brief": self = .morningBrief(try c.decode(MorningBrief.self, forKey: .brief))
         case "tasks": self = .tasks(try c.decode(Lossy<PipelineTask>.self, forKey: .tasks).values,
                                     paused: (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? true)
+        case "tasks_changed":
+            self = .tasksChanged(ids: (try? c.decodeIfPresent([String].self, forKey: .ids)) ?? [])
         case "checkpoints":
             self = .checkpoints(
                 session: try c.decode(String.self, forKey: .session),

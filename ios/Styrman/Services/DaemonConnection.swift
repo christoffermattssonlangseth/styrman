@@ -37,6 +37,9 @@ final class DaemonConnection {
     @ObservationIgnored private var troubleTimer: Task<Void, Never>?
     /// How long a connection may be down before the UI says so.
     @ObservationIgnored var troubleDelay: Duration = .seconds(3)
+    /// Waits for a burst of `tasks_changed` to settle, then refetches the queue once.
+    @ObservationIgnored private var humanTasksRefresh: Task<Void, Never>?
+    @ObservationIgnored var humanTasksRefreshDelay: Duration = .milliseconds(300)
 
     /// The app came back to the front: a connection that dropped while it was away
     /// gets a fresh quiet period, and a waiting retry runs now.
@@ -622,6 +625,17 @@ final class DaemonConnection {
         formRequests.removeValue(forKey: id)?.resume(throwing: RunFormError(message: message))
     }
 
+    /// Only the list (`humanTasks`) is refetched; an open task screen keeps its own state.
+    func scheduleHumanTasksRefresh() {
+        guard humanTasksSupported != false else { return }
+        humanTasksRefresh?.cancel()
+        humanTasksRefresh = Task { [weak self] in
+            try? await Task.sleep(for: self?.humanTasksRefreshDelay ?? .milliseconds(300))
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshHumanTasks()
+        }
+    }
+
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
         case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported):
@@ -855,6 +869,8 @@ final class DaemonConnection {
             tasks = list
             pipelinePaused = paused
             tasksLoaded = true
+        case .tasksChanged:
+            scheduleHumanTasksRefresh()
         case .checkpoints(let sid, let list):
             checkpoints[sid] = list
         case .revertPreview(let preview):

@@ -26,6 +26,20 @@ struct TaskProtocolTests {
 
     // MARK: Decoding
 
+    @Test func decodesTasksChangedWithAndWithoutIds() throws {
+        func server(_ json: String) throws -> ServerMsg {
+            try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8))
+        }
+        guard case .tasksChanged(let none) = try server(#"{"type":"tasks_changed"}"#) else {
+            Issue.record("expected .tasksChanged"); return
+        }
+        #expect(none.isEmpty)
+        guard case .tasksChanged(let ids) = try server(#"{"type":"tasks_changed","ids":["a","b"]}"#) else {
+            Issue.record("expected .tasksChanged"); return
+        }
+        #expect(ids == ["a", "b"])
+    }
+
     @Test func decodesSummaryFromSpec() throws {
         let list = try decode(TaskList.self, """
         {"tasks":[{

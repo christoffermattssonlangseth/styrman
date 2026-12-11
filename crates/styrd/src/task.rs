@@ -38,7 +38,18 @@ pub(super) struct Tasks {
     counts: Mutex<HashMap<String, (std::time::SystemTime, u64, usize)>>,
     last_prune: Mutex<Option<i64>>,
     pushes: Mutex<HashMap<String, Vec<TaskSummary>>>,
+    changed: std::sync::Arc<Mutex<ChangeGate>>,
 }
+
+/// Throttle for `BusMsg::HumanTasksChanged`: the first change goes out at
+/// once, changes during the gap collapse into one more send after it.
+#[derive(Default)]
+struct ChangeGate {
+    cooling: bool,
+    dirty: bool,
+}
+
+const CHANGED_GAP: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Owns the pending route entry until its timer fires. Cancelling the future
 /// must let a later post start a fresh timer instead of joining a dead batch.
@@ -403,6 +414,37 @@ impl Record<TaskItem> {
 }
 
 impl Daemon {
+    /// Tell connected phones the people-task queue changed (they refetch it).
+    /// Call after the change is stored. Sends no task data or ids; bursts
+    /// are coalesced to at most one message per `CHANGED_GAP`.
+    pub(crate) fn tasks_queue_changed(&self) {
+        {
+            let mut gate = self.tasks.changed.lock().unwrap();
+            if gate.cooling {
+                gate.dirty = true;
+                return;
+            }
+            gate.cooling = true;
+            gate.dirty = false;
+        }
+        let _ = self.bus.send(super::BusMsg::HumanTasksChanged);
+        let gate = self.tasks.changed.clone();
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(CHANGED_GAP);
+                let mut g = gate.lock().unwrap();
+                if !g.dirty {
+                    g.cooling = false;
+                    return;
+                }
+                g.dirty = false;
+                drop(g);
+                let _ = bus.send(super::BusMsg::HumanTasksChanged);
+            }
+        });
+    }
+
     // Legacy decks can also be reached through the human-task API. Keep that
     // queue off external volumes too, including metadata calls in Tasks::count.
     fn legacy_task_answers(
@@ -566,6 +608,7 @@ impl Daemon {
                 caller.as_ref().map(|s| s.id.clone()),
             )?;
             drop(_operation);
+            self.tasks_queue_changed();
             return self.task_status(&deck.id);
         }
         let meta: DeckMeta = match std::fs::read(folder.join("task.json"))
@@ -710,6 +753,7 @@ impl Daemon {
             closed_state: None,
         };
         self.save_deck(&r)?;
+        self.tasks_queue_changed();
         if r.options().notify.is_some() {
             self.tasks
                 .pending
@@ -750,6 +794,7 @@ impl Daemon {
                 }
             }));
             self.save_deck(r)?;
+            self.tasks_queue_changed();
         }
         Ok(())
     }
@@ -950,6 +995,7 @@ impl Daemon {
             self.close_observed(&mut r, progress.answered)?;
         }
         drop(operation);
+        self.tasks_queue_changed();
         if progress.state == DeckState::Done && r.is_human_task() {
             self.schedule_notify(id);
         }
@@ -1229,11 +1275,14 @@ impl Daemon {
                 if std::fs::remove_file(dir.join(format!("{}.json", r.id))).is_ok() {
                     self.remove_pending(&r.id);
                     self.tasks.counts.lock().unwrap().remove(&r.id);
+                    self.tasks_queue_changed();
                 }
             } else if r.closed_ms.is_none() {
                 r.closed_ms = Some(closed);
                 r.closed_state = Some(state);
-                let _ = self.save_deck(&r);
+                if self.save_deck(&r).is_ok() {
+                    self.tasks_queue_changed();
+                }
             }
         }
     }
@@ -1279,6 +1328,7 @@ impl Daemon {
             self.save_deck(&r)?;
         }
         drop(operation);
+        self.tasks_queue_changed();
         self.task_status(id)
     }
 

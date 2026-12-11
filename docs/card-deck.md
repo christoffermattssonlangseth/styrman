@@ -260,6 +260,11 @@ workspace). The phone must keep assets in memory only
 - `POST /v1/tasks/{id}/claim` (no body) → InboxClaim.
 - `POST /v1/tasks/{id}/unclaim` → `{"cleared":true}`.
 - `POST /v1/tasks/{id}/handoff` `{"to_person_id":"p-2","note":"optional"}` → InboxClaim.
+- WebSocket `{"type":"tasks_changed"}` (daemon → phone; optional `ids`, omitted when empty): the
+  task queue changed (a task was posted, answered, claimed, released, handed off, cancelled,
+  closed, expired or deleted), so refetch `GET /v1/tasks`. It carries no task data and the daemon
+  sends no ids, so a phone learns nothing about a task it may not see. The first change goes out
+  at once, a burst is coalesced (at most about 2 per second). Older apps ignore the unknown type.
 
 Claims are team-mode only; the existing claim/permission restrictions apply.
 Task claims use `item_kind:"task"`; legacy decks use `deck`. They live in
