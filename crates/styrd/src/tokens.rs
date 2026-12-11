@@ -117,11 +117,14 @@ fn sample(
                 let current = codex_counts(total);
                 let total = |t: Tokens| t.input as u128 + t.cache_read as u128 + t.output as u128;
                 let delta = if total(current) * 2 < total(c.cumulative) {
+                    c.cumulative = current;
                     current // a new counter epoch after a substantial reset
                 } else {
-                    current.delta(c.cumulative)
+                    let delta = current.delta(c.cumulative);
+                    // Saturating deltas also give us the per-counter high water mark.
+                    c.cumulative.accumulate(delta);
+                    delta
                 };
-                c.cumulative = current;
                 delta
             } else {
                 return None;
@@ -731,8 +734,8 @@ mod tests {
         .unwrap();
         read_incremental(&mut store, &rec).unwrap();
         // Repeated 200 adds nothing, small decrease adds nothing, 220 adds
-        // the saturating 40 delta, and 50 marks a new counter epoch.
-        let expected = 290;
+        // only the new 20 tokens, and 50 marks a new counter epoch.
+        let expected = 270;
         assert_eq!(
             store.token_totals(&rec.id, i64::MIN).unwrap()[0].1.input,
             expected
@@ -793,6 +796,57 @@ mod tests {
         assert!(should_poll(&rec, true, false, 10));
         rec.transcript_path = None;
         assert!(!should_poll(&rec, false, true, 10));
+    }
+
+    #[test]
+    fn polling_without_tracker_uses_persisted_lifecycle() {
+        use styr_core::event::{EventKind, EventSource};
+        let mut store = Store::open_in_memory().unwrap();
+        let rec = session(
+            &mut store,
+            AgentKind::Codex,
+            std::path::Path::new("fixture.jsonl"),
+        );
+        assert!(!poll_session(&store, &rec, None, false, 10));
+        assert!(poll_session(&store, &rec, None, false, 1));
+        store
+            .append(
+                &rec.id,
+                EventSource::Hook,
+                EventKind::SessionEnded { reason: None },
+                2,
+            )
+            .unwrap();
+        let rec = store.sessions().unwrap().pop().unwrap();
+        assert!(poll_session(&store, &rec, None, true, 10));
+        assert!(!poll_session(&store, &rec, None, false, 10));
+        assert!(poll_session(&store, &rec, None, false, 2));
+        // An existing tracker is authoritative, e.g. a resumed live session.
+        assert!(poll_session(
+            &store,
+            &rec,
+            Some(&Default::default()),
+            false,
+            10
+        ));
+        store
+            .append(
+                &rec.id,
+                EventSource::Hook,
+                EventKind::SessionStarted {
+                    agent: rec.native.agent,
+                    native: rec.native.clone(),
+                    cwd: None,
+                    workspace_roots: vec![],
+                    model: None,
+                    title: None,
+                    start: styr_core::event::StartKind::Resume,
+                },
+                3,
+            )
+            .unwrap();
+        let rec = store.sessions().unwrap().pop().unwrap();
+        assert!(poll_session(&store, &rec, None, false, 10));
     }
 
     #[test]
@@ -877,6 +931,35 @@ fn should_poll(rec: &SessionRecord, ended: bool, initial: bool, cutoff: i64) -> 
     rec.transcript_path.is_some() && (initial || !ended || rec.updated_ms >= cutoff)
 }
 
+fn poll_session(
+    store: &crate::store::Store,
+    rec: &SessionRecord,
+    tracker: Option<&styr_core::status::StatusTracker>,
+    initial: bool,
+    cutoff: i64,
+) -> bool {
+    if rec.transcript_path.is_none() {
+        return false;
+    }
+    if initial || rec.updated_ms >= cutoff {
+        return true;
+    }
+    let ended = tracker.map_or_else(
+        || match store.last_session_ended(&rec.id) {
+            Ok(Some(ended)) => ended,
+            // With no lifecycle event or tracker, only recent activity is
+            // evidence that this session is still live.
+            Ok(None) => true,
+            Err(error) => {
+                tracing::warn!(session=%rec.id, %error, "reading stored session lifecycle");
+                false
+            }
+        },
+        |t| t.status() == styr_core::SessionStatus::Done,
+    );
+    should_poll(rec, ended, initial, cutoff)
+}
+
 /// Refresh only known transcript paths, including ended sessions whose final
 /// counters may have arrived after the stop hook. SQLite cursors survive restarts.
 pub(crate) async fn run(
@@ -895,16 +978,7 @@ pub(crate) async fn run(
                     .sessions()
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|r| {
-                        should_poll(
-                            r,
-                            g.trackers
-                                .get(&r.id)
-                                .is_some_and(|t| t.status() == styr_core::SessionStatus::Done),
-                            initial,
-                            cutoff,
-                        )
-                    })
+                    .filter(|r| poll_session(&g.store, r, g.trackers.get(&r.id), initial, cutoff))
                     .map(|r| r.id)
                     .collect::<Vec<_>>()
             };

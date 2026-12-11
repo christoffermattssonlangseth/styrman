@@ -1,7 +1,7 @@
 use super::{OptionalExtension, SessionRecord, Store, params};
 use crate::daemon::usage_history::CostRecord;
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use styr_core::ids::SessionId;
 use styr_core::size::TaskSize;
 
@@ -54,16 +54,16 @@ impl Store {
             SELECT u.session, u.data, t.session AS measured, t.model AS token_model,
                    t.input, t.output, t.cache_read, t.cache_write
             FROM session_usage u LEFT JOIN totals t ON t.session=u.session
-            WHERE u.ended_ms IS NOT NULL"
+            WHERE u.ended_ms IS NOT NULL ORDER BY u.session, t.model"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query([i64::MIN])?;
-        let mut results = HashMap::<SessionId, (CostRecord, ModelTotals)>::new();
+        let mut results = BTreeMap::<SessionId, (CostRecord, ModelTotals)>::new();
         while let Some(r) = rows.next()? {
             let id = SessionId::from(r.get::<_, String>("session")?);
             let entry = match results.entry(id) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
                     let data: String = r.get("data")?;
                     let Ok(record) = serde_json::from_str(&data) else {
                         continue;
@@ -179,17 +179,17 @@ impl Store {
             SELECT s.*, sz.data AS sizing, t.model AS token_model,
                    t.input, t.output, t.cache_read, t.cache_write
             FROM totals t JOIN sessions s ON s.id=t.session
-            LEFT JOIN session_sizes sz ON sz.session=s.id"
+            LEFT JOIN session_sizes sz ON sz.session=s.id ORDER BY s.id, t.model"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query([since])?;
         let mut results =
-            HashMap::<SessionId, (SessionRecord, Option<TaskSize>, ModelTotals)>::new();
+            BTreeMap::<SessionId, (SessionRecord, Option<TaskSize>, ModelTotals)>::new();
         while let Some(r) = rows.next()? {
             let id = SessionId::from(r.get::<_, String>("id")?);
             let entry = match results.entry(id) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
                     let rec = Self::row_to_session(r)?;
                     let size = r
                         .get::<_, Option<String>>("sizing")?

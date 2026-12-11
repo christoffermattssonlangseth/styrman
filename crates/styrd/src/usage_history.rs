@@ -281,6 +281,78 @@ mod tests {
     }
 
     #[test]
+    fn grouped_usage_returns_sessions_and_models_in_stable_order() {
+        use crate::daemon::tokens::{Cursor, Sample};
+        use crate::store::Store;
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+        use styr_core::usage::Tokens;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let mut ids = vec![];
+        for i in 0..12 {
+            let update = SessionUpdate::for_native(NativeSessionRef::new(
+                AgentKind::Claude,
+                format!("session-{i}"),
+            ));
+            ids.push(store.upsert_session(&update, 1).unwrap().0.id);
+        }
+        ids.sort();
+        for id in ids.iter().rev() {
+            store
+                .save_cost_record(&CostRecord {
+                    session: id.clone(),
+                    agent: AgentKind::Claude,
+                    model: None,
+                    size: None,
+                    started_ms: 1,
+                    ended_ms: Some(2),
+                    approximate: true,
+                    changes: BTreeMap::new(),
+                    before: vec![],
+                })
+                .unwrap();
+            let samples = [Some("z".to_owned()), None, Some("a".to_owned())]
+                .into_iter()
+                .enumerate()
+                .map(|(i, model)| Sample {
+                    key: i.to_string(),
+                    turn: 1,
+                    model,
+                    at: 1,
+                    tokens: Tokens {
+                        input: 1,
+                        ..Default::default()
+                    },
+                })
+                .collect::<Vec<_>>();
+            store
+                .save_token_samples(id, &Cursor::default(), &samples)
+                .unwrap();
+        }
+        let completed = store.completed_usage().unwrap();
+        let measured = store.measured_sessions(i64::MIN).unwrap();
+        assert_eq!(
+            completed
+                .iter()
+                .map(|r| r.0.session.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(
+            measured.iter().map(|r| r.0.id.clone()).collect::<Vec<_>>(),
+            ids
+        );
+        for ((record, counts), (_, _, measured_counts)) in completed.iter().zip(&measured) {
+            assert_eq!(counts, measured_counts);
+            assert_eq!(
+                *counts,
+                store.token_totals(&record.session, i64::MIN).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn delta_requires_fresh_comparable_readings_in_one_window() {
         let at = 1_000_000;
         let window = |kind: &str, used_fraction, observed_at_ms, resets_at_ms| BudgetWindow {

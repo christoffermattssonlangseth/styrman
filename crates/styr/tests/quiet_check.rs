@@ -35,4 +35,11 @@ fn quiet_check_distinguishes_config_errors_from_failed_checks() {
     std::fs::write(&config, "[[check]]\nname = \"pass\"\nrun = \"true\"\n").unwrap();
     let result = invoke(&root, &home);
     assert_eq!(result.status.code(), Some(0), "{result:?}");
+
+    // A file in place of the log directory is a setup failure, not a check failure.
+    let broken_home = tmp.path().join("broken-home");
+    std::fs::create_dir(&broken_home).unwrap();
+    std::fs::write(broken_home.join("check-logs"), "").unwrap();
+    let result = invoke(&root, &broken_home);
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
 }

@@ -135,13 +135,18 @@ fn line(run: &ChecksRun) -> String {
 /// Explicit, quiet check runner. Unlike the automatic daemon checks this
 /// inherits the invoking agent's environment (notably CARGO_TARGET_DIR).
 pub fn quiet() -> Result<()> {
-    let (root, config) = match quiet_config() {
-        Ok(config) => config,
+    match quiet_execute() {
+        Ok(true) => Ok(()),
+        Ok(false) => std::process::exit(1),
         Err(error) => {
             eprintln!("{error:#}");
             std::process::exit(2);
         }
-    };
+    }
+}
+
+fn quiet_execute() -> Result<bool> {
+    let (root, config) = quiet_config()?;
     let logs = styr_core::paths::Paths::resolve()
         .data_dir
         .join("check-logs");
@@ -150,12 +155,25 @@ pub fn quiet() -> Result<()> {
         .prefix("run-")
         .tempdir_in(&logs)?
         .keep();
-    prune_logs(&logs, &log_dir, 50)?;
+    prune_logs_best_effort(&logs, &log_dir, 50);
     let mut out = std::io::stdout().lock();
-    if !quiet_run(&root, &config, &log_dir, &mut out)? {
-        std::process::exit(1);
+    quiet_run(&root, &config, &log_dir, &mut out)
+}
+
+fn prune_logs_best_effort(logs: &std::path::Path, current: &std::path::Path, keep: usize) {
+    if let Err(error) = prune_logs(logs, current, keep) {
+        eprintln!("warning: could not prune check logs: {error:#}");
     }
-    Ok(())
+}
+
+/// A concurrent runner may remove a directory between reading its entry and
+/// inspecting its metadata.
+fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn quiet_config() -> Result<(std::path::PathBuf, styr_core::checks::Config)> {
@@ -193,14 +211,18 @@ fn quiet_config() -> Result<(std::path::PathBuf, styr_core::checks::Config)> {
 fn prune_logs(logs: &std::path::Path, current: &std::path::Path, keep: usize) -> Result<()> {
     let mut runs = Vec::new();
     for entry in std::fs::read_dir(logs)? {
-        let entry = entry?;
+        let Some(entry) = if_present(entry)? else {
+            continue;
+        };
         if entry.path() == current
             || !entry.file_name().to_string_lossy().starts_with("run-")
-            || !entry.file_type()?.is_dir()
+            || !if_present(entry.file_type())?.is_some_and(|ty| ty.is_dir())
         {
             continue;
         }
-        let modified = entry.metadata()?.modified()?;
+        let Some(modified) = if_present(entry.metadata().and_then(|m| m.modified()))? else {
+            continue;
+        };
         runs.push((modified, entry.path()));
     }
     runs.sort_unstable_by(|a, b| b.cmp(a));
@@ -415,6 +437,29 @@ mod quiet_tests {
         assert!(!dir.path().join("run-05").exists());
         assert!(dir.path().join("run-06").exists());
         assert!(current.exists() && other.exists());
+    }
+
+    #[test]
+    fn prune_tolerates_disappearing_entries_and_other_errors_are_nonfatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run-vanishing");
+        std::fs::create_dir(&run).unwrap();
+        let entry = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir(&run).unwrap();
+        assert!(
+            if_present(entry.metadata().and_then(|m| m.modified()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(if_present::<()>(Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        let file = dir.path().join("not-a-directory");
+        std::fs::write(&file, "").unwrap();
+        assert!(prune_logs(&file, &run, 50).is_err());
+        prune_logs_best_effort(&file, &run, 50);
     }
 
     #[test]
