@@ -14,7 +14,7 @@ use styr_core::size::{SizeChoice, SizeEntry, SizeTable, TaskSize};
 use styr_core::{SessionStatus, checks::ChecksState};
 
 pub(crate) const DEFAULT_STUCK_MINUTES: u32 = 15;
-const MARKER: &str = "[styrman: cannot complete]";
+pub(crate) const MARKER: &str = "[styrman: cannot complete]";
 const POLL: Duration = Duration::from_secs(5);
 type RetryOpen =
     Arc<dyn Fn(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str> + Send + Sync>;
@@ -344,10 +344,24 @@ impl Daemon {
 
     /// Assess progress using stored events (including those before a restart).
     /// Pending approval, an explicit stop and policy/permission failures aren't
-    /// a reason to spend a stronger model.
+    /// a reason to spend a stronger model. Time the daemon was down is not
+    /// counted as lack of progress.
     pub(crate) fn ladder_problem(
         &self,
         session: &SessionId,
+        since: i64,
+        now: i64,
+        minutes: u32,
+    ) -> Option<String> {
+        let mut watch = Watch::since(process_started());
+        self.ladder_problem_watch(session, &mut watch, since, now, minutes)
+    }
+
+    /// Like `ladder_problem`, but reads only the events added since the last call.
+    pub(crate) fn ladder_problem_watch(
+        &self,
+        session: &SessionId,
+        watch: &mut Watch,
         since: i64,
         now: i64,
         minutes: u32,
@@ -356,8 +370,25 @@ impl Daemon {
         if !summary.shared || summary.status == SessionStatus::NeedsApproval {
             return None;
         }
-        let events = self.lock().store.events_since(session, 0, 100_000).ok()?;
-        problem(&events, since, now, minutes)
+        let new = self
+            .lock()
+            .store
+            .events_since(session, watch.cursor, 100_000)
+            .ok()?;
+        if let Some(last) = new.last() {
+            watch.cursor = last.seq;
+        }
+        watch.events.extend(new);
+        problem(&watch.events, since, now, minutes, watch.from_ms)
+    }
+
+    /// Run blocking daemon work (store, locks, git) off the async workers.
+    pub(crate) async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Daemon) -> T + Send + 'static,
+    ) -> Result<T> {
+        let d = self.clone();
+        Ok(tokio::task::spawn_blocking(move || f(&d)).await?)
     }
 
     pub(crate) fn ladder_checks(
@@ -450,13 +481,43 @@ fn denied_event(kind: &EventKind) -> bool {
     }
 }
 
+/// Incremental view of one session's events for the stuck check.
+pub(crate) struct Watch {
+    cursor: u64,
+    events: Vec<styr_core::event::Event>,
+    /// When this process started watching; earlier silence may be downtime.
+    from_ms: i64,
+}
+
+impl Watch {
+    pub(crate) fn new() -> Self {
+        Self::since(now_ms().max(process_started()))
+    }
+
+    fn since(from_ms: i64) -> Self {
+        Self {
+            cursor: 0,
+            events: Vec::new(),
+            from_ms,
+        }
+    }
+}
+
+static PROCESS_STARTED: std::sync::LazyLock<i64> = std::sync::LazyLock::new(now_ms);
+
+/// Called at daemon start so the time is not first taken lazily.
+pub(crate) fn process_started() -> i64 {
+    *PROCESS_STARTED
+}
+
 fn problem(
     events: &[styr_core::event::Event],
     since: i64,
     now: i64,
     minutes: u32,
+    watching_from: i64,
 ) -> Option<String> {
-    let mut progress = since;
+    let mut progress = since.max(watching_from);
     let mut errors = HashMap::<String, u32>::new();
     let mut calls = HashSet::new();
     let mut ended = false;
@@ -721,6 +782,7 @@ impl Daemon {
     /// The usage queue marks a launch interrupted by a restart as failed rather
     /// than guessing whether its terminal already opened.
     pub(crate) fn resume_standalone_ladders(self: &Arc<Self>) {
+        process_started();
         let runners: Vec<_> = {
             let g = self.lock();
             g.store
@@ -763,15 +825,26 @@ impl Daemon {
                 {
                     return Ok(());
                 }
+                let mut watch = Watch::new();
                 let failure = loop {
                     let Some(summary) = self.summary(&session)? else {
                         return Ok(());
                     };
                     if !summary.shared {
-                        self.ladder_abandon(&session, "session no longer shared")?;
+                        self.ladder_abandon_async(&session, "session no longer shared")
+                            .await?;
                         return Ok(());
                     }
-                    if let Some(problem) = self.ladder_problem(&session, since, now_ms(), minutes) {
+                    let (w, found) = {
+                        let s = session.clone();
+                        self.blocking(move |d| {
+                            let found = d.ladder_problem_watch(&s, &mut watch, since, now_ms(), minutes);
+                            (watch, found)
+                        })
+                        .await?
+                    };
+                    watch = w;
+                    if let Some(problem) = found {
                         break Some(problem);
                     }
                     match self.job_end_so_far(&session, since) {
@@ -789,10 +862,11 @@ impl Daemon {
                             if let Some(c) =
                                 checks.as_ref().filter(|c| c.state == ChecksState::Error)
                             {
-                                self.ladder_abandon(
+                                self.ladder_abandon_async(
                                     &session,
                                     &format!("checks could not run: {}", c.summary),
-                                )?;
+                                )
+                                .await?;
                                 return Ok(());
                             }
                             break checks
@@ -802,16 +876,21 @@ impl Daemon {
                                 .map(|c| format!("checks failed: {}", c.summary));
                         }
                         Some(_) => {
-                            self.ladder_abandon(&session, "stopped without a completed turn")?;
+                            self.ladder_abandon_async(&session, "stopped without a completed turn")
+                                .await?;
                             return Ok(());
                         }
                         None => tokio::time::sleep(POLL).await,
                     }
                 };
-                let retry = self.ladder_finish(&session, failure.as_deref())?;
-                if failure.is_some() {
-                    self.stop_ladder_session(&session)?;
-                }
+                // Only a retry stops the session (below); otherwise it stays
+                // running for the user to inspect.
+                let retry = {
+                    let s = session.clone();
+                    let f = failure.clone();
+                    self.blocking(move |d| d.ladder_finish(&s, f.as_deref()))
+                        .await??
+                };
                 let Some(retry) = retry else { return Ok(()) };
                 retry
             };
@@ -915,6 +994,11 @@ impl Daemon {
                 .context("retry session missing")?
                 .created_ms;
         }
+    }
+
+    async fn ladder_abandon_async(self: &Arc<Self>, session: &SessionId, outcome: &str) -> Result<()> {
+        let (s, o) = (session.clone(), outcome.to_owned());
+        self.blocking(move |d| d.ladder_abandon(&s, &o)).await?
     }
 
     /// Terminal ends that must not cause a retry, but should be recorded.
@@ -1116,12 +1200,126 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn failure_with_no_retry_leaves_the_session_running() {
+        let tmp = tempfile::Builder::new()
+            .prefix("test-ladder-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join(".styrman")).unwrap();
+        worktrees::git(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "one").unwrap();
+        std::fs::write(
+            repo.join(styr_core::checks::CONFIG_PATH),
+            "[[check]]\nname = \"check\"\nrun = \"grep -q two a.txt\"\n",
+        )
+        .unwrap();
+        worktrees::commit_left_over(&repo, "base").unwrap();
+        let commit = worktrees::branch_tip(&repo, "main").unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.checks.use_shell(super::super::checks::Shell {
+            program: "/bin/sh".into(),
+            login: false,
+            nice: false,
+            ..Default::default()
+        });
+        let spec = Standalone {
+            repo: repo.clone(),
+            base: "main".into(),
+            commit: commit.clone(),
+            prompt: "Fix a.txt".into(),
+            device: DeviceId::from("cli"),
+            owner: None,
+            workspace: None,
+        };
+        // The top rung has nothing stronger to escalate to.
+        let mut choice = SizeChoice::explicit(AgentKind::Claude, Some("opus"), Some("high"));
+        choice.size = Some(TaskSize::Large);
+        let first = d
+            .launch_worktree(
+                AgentKind::Claude,
+                &repo,
+                Some("main"),
+                Some(&commit),
+                Some(instructed(&spec.prompt)),
+                spec.device.clone(),
+                None,
+                None,
+                Some(choice.clone()),
+                None,
+                None,
+                false,
+                |_, _, _, _, _| Ok("fake"),
+            )
+            .unwrap();
+        d.record_ladder_step(&first, &choice, 15, None).unwrap();
+        let summary = d.summary(&first).unwrap().unwrap();
+        let tree = summary.cwd.clone().unwrap();
+        std::fs::write(tree.join("a.txt"), "wrong").unwrap();
+        let native = styr_core::ids::NativeSessionRef::new(summary.agent, summary.native_id);
+        let update = styr_core::ipc::SessionUpdate::for_native(native.clone());
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            fake_claude_events(&first, &native, &tree, Some("Tried")).unwrap(),
+        )
+        .unwrap();
+        d.terminals.link(&first, "L");
+        let mut rx = d.terminals.attach("L");
+        let open = Arc::new(|_: &str, _: &Path, _: &str, _: &str, _: Option<&str>| {
+            panic!("no retry may start")
+        });
+        d.standalone_ladder(first.clone(), AgentKind::Claude, spec, None, summary.created_ms, 15, open)
+            .await
+            .unwrap();
+        let history = d.summary(&first).unwrap().unwrap().ladder.unwrap();
+        assert_eq!(history.steps.len(), 1);
+        assert!(
+            history.steps[0]
+                .outcome
+                .as_deref()
+                .is_some_and(|o| o.starts_with("checks failed"))
+        );
+        assert!(rx.try_recv().is_err(), "the session was not told to quit");
+    }
+
+    #[tokio::test]
+    async fn watching_reads_only_new_events() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let sid = SessionId::from("S");
+        let native = styr_core::ids::NativeSessionRef::new(AgentKind::Claude, "n".to_owned());
+        let sid = d.set_sharing(&native, true).unwrap_or(sid);
+        let update = styr_core::ipc::SessionUpdate::for_native(native.clone());
+        let dir = std::env::temp_dir();
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            fake_claude_events(&sid, &native, &dir, Some("one")).unwrap(),
+        )
+        .unwrap();
+        let mut watch = Watch::new();
+        d.ladder_problem_watch(&sid, &mut watch, 0, now_ms(), 15);
+        let (cursor, seen) = (watch.cursor, watch.events.len());
+        assert!(cursor > 0 && seen > 0);
+        d.ladder_problem_watch(&sid, &mut watch, 0, now_ms(), 15);
+        assert_eq!((watch.cursor, watch.events.len()), (cursor, seen));
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            fake_claude_events(&sid, &native, &dir, Some("two")).unwrap(),
+        )
+        .unwrap();
+        d.ladder_problem_watch(&sid, &mut watch, 0, now_ms(), 15);
+        assert!(watch.cursor > cursor && watch.events.len() > seen);
+    }
+
     #[test]
     fn ladder_inactivity_counts_progress_and_honors_stop() {
         let started = event(1000, EventKind::TurnStarted { turn: None });
-        assert!(problem(&[started.clone()], 1000, 1000 + 14 * 60_000, 15).is_none());
+        assert!(problem(&[started.clone()], 1000, 1000 + 14 * 60_000, 15, 0).is_none());
         assert_eq!(
-            problem(&[started.clone()], 1000, 1000 + 15 * 60_000, 15).as_deref(),
+            problem(&[started.clone()], 1000, 1000 + 15 * 60_000, 15, 0).as_deref(),
             Some("no progress for 15 minutes")
         );
         let progress = event(
@@ -1132,7 +1330,7 @@ mod tests {
                 mode: styr_core::event::TextMode::Delta,
             },
         );
-        assert!(problem(&[started.clone(), progress], 1000, 1000 + 15 * 60_000, 15).is_none());
+        assert!(problem(&[started.clone(), progress], 1000, 1000 + 15 * 60_000, 15, 0).is_none());
         let stopped = event(
             1000 + 14 * 60_000,
             EventKind::TurnEnded {
@@ -1141,7 +1339,17 @@ mod tests {
                 last_message: None,
             },
         );
-        assert!(problem(&[started, stopped], 1000, 1000 + 30 * 60_000, 15).is_none());
+        assert!(problem(&[started, stopped], 1000, 1000 + 30 * 60_000, 15, 0).is_none());
+    }
+
+    #[test]
+    fn ladder_downtime_is_not_counted_as_no_progress() {
+        let started = event(1000, EventKind::TurnStarted { turn: None });
+        let now = 1000 + 30 * 60_000;
+        assert!(problem(&[started.clone()], 1000, now, 15, 0).is_some());
+        // The daemon only began watching a minute ago.
+        assert!(problem(&[started.clone()], 1000, now, 15, now - 60_000).is_none());
+        assert!(problem(&[started], 1000, now + 15 * 60_000, 15, now - 60_000).is_some());
     }
 
     #[test]

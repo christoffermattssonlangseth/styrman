@@ -25,6 +25,8 @@ struct Definition {
     size: SizeAsk,
     #[serde(default)]
     worktree: bool,
+    #[serde(default)]
+    ladder: bool,
     #[serde(default = "default_ladder_minutes")]
     ladder_stuck_minutes: u32,
     #[serde(default)]
@@ -48,6 +50,7 @@ pub(super) struct FormFile {
     pub source: String,
     pub instructions: String,
     pub runners: Option<Vec<String>>,
+    pub ladder: bool,
     pub ladder_stuck_minutes: u32,
 }
 
@@ -76,13 +79,14 @@ impl FormFile {
         Self::parse(repo, slug, source).with_context(|| format!("{} has a mistake", path.display()))
     }
 
-    fn parse(repo: &Path, slug: &str, source: String) -> Result<Self> {
+    pub(super) fn parse(repo: &Path, slug: &str, source: String) -> Result<Self> {
         let Definition {
             title,
             description,
             agent,
             size,
             worktree,
+            ladder,
             ladder_stuck_minutes,
             allow_edit,
             instructions,
@@ -173,6 +177,7 @@ impl FormFile {
             source,
             instructions,
             runners,
+            ladder,
             ladder_stuck_minutes,
         })
     }

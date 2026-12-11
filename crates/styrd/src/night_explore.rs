@@ -2618,7 +2618,12 @@ impl Daemon {
             &plan.unattended_rules(),
             plan.eval.as_deref(),
         );
-        let prompt = if plan.ladder {
+        // No routed size (named agent, unsure classifier): run without the ladder.
+        let ladder = plan.ladder && size.is_some();
+        if plan.ladder && !ladder {
+            tracing::info!(night = %n.name, "ladder skipped: no routed size for this attempt");
+        }
+        let prompt = if ladder {
             super::super::ladder::instructed(&prompt)
         } else {
             prompt
@@ -2694,10 +2699,10 @@ impl Daemon {
         let record = self
             .session_branch_record(&session)?
             .context("the attempt's session has no own branch")?;
-        if plan.ladder {
+        if let Some(size) = size.as_ref().filter(|_| ladder) {
             self.record_ladder_step(
                 &session,
-                size.as_ref().context("ladder needs a routed size")?,
+                size,
                 plan.ladder_stuck_minutes,
                 a.ladder_retry.as_ref(),
             )?;
@@ -3286,6 +3291,7 @@ impl Daemon {
                         }
                         if end.is_none()
                             && plan.ladder
+                            && self.ladder_history(&session).is_some()
                             && let Some(reason) =
                                 self.ladder_problem(&session, since, now, plan.ladder_stuck_minutes)
                         {

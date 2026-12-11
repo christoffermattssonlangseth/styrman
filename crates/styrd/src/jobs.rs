@@ -1295,12 +1295,18 @@ impl Daemon {
         row.worktree = Some(tree.to_string_lossy().into_owned());
         self.save_run(row)?;
         let text = prompt(def, repo, &branch, &base, files);
-        if def.ladder {
+        // The ladder needs a routed size; a named agent or an unsure
+        // classifier runs the job without it rather than failing after launch.
+        let ladder = def.ladder && size.is_some();
+        if def.ladder && !ladder {
+            tracing::info!(job = %def.name, "ladder skipped: no routed size for this run");
+        }
+        if ladder {
             self.lock()
                 .store
                 .set_meta(&format!("ladder.job.{}", row.run.id), &text)?;
         }
-        let text = if def.ladder {
+        let text = if ladder {
             super::ladder::instructed(&text)
         } else {
             text
@@ -1308,10 +1314,10 @@ impl Daemon {
         let owner = self.job_owner(actor)?;
         let actual = row.run.agent;
         let session = (self.launcher())(self, actual, &tree, text, owner.as_deref(), size.clone())?;
-        if def.ladder {
+        if let Some(size) = size.as_ref().filter(|_| ladder) {
             self.record_ladder_step(
                 &session,
-                &size.context("ladder job needs a routed size")?,
+                size,
                 def.ladder_stuck_minutes,
                 None,
             )?;
@@ -1432,6 +1438,7 @@ impl Daemon {
         let mut grace = resumed.then(|| {
             tokio::time::Instant::now() + *self.jobs.pickup_grace.get().unwrap_or(&PICKUP_GRACE)
         });
+        let mut watch = super::ladder::Watch::new();
         let mut recheck = tokio::time::interval(if ladder_minutes.is_some() {
             Duration::from_secs(5)
         } else {
@@ -1459,11 +1466,20 @@ impl Daemon {
                     if ladder_minutes.is_some() { recheck.tick().await; }
                     else { tokio::time::sleep(RECHECK).await; }
                 } => {
-                    if let Some(minutes) = ladder_minutes
-                        && let Some(reason) = self.ladder_problem(&session, since, now_ms(), minutes)
-                    {
-                        let _ = self.stop_ladder_session(&session);
-                        return End::Stuck(reason);
+                    if let Some(minutes) = ladder_minutes {
+                        let (s, mut w) = (session.clone(), std::mem::replace(&mut watch, super::ladder::Watch::new()));
+                        let found = self
+                            .blocking(move |d| {
+                                let found = d.ladder_problem_watch(&s, &mut w, since, now_ms(), minutes);
+                                (w, found)
+                            })
+                            .await;
+                        let Ok((w, found)) = found else { return End::Lost };
+                        watch = w;
+                        if let Some(reason) = found {
+                            let _ = self.stop_ladder_session(&session);
+                            return End::Stuck(reason);
+                        }
                     }
                     if let Some(end) = self.job_end_so_far(&session, since) {
                         return end;
@@ -3105,6 +3121,61 @@ mod tests {
                 "{scenario}: {run:?}"
             );
         }
+    }
+
+    /// A ladder job with no routed size (named agent, nothing to classify)
+    /// runs once without the ladder instead of failing after the launch.
+    #[tokio::test]
+    async fn ladder_job_without_a_routed_size_runs_without_the_ladder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "ladder = true\n");
+        sh(&r, &["add", "-A"]);
+        sh(&r, &["commit", "-q", "-m", "ladder test"]);
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.jobs.use_near_limit(Arc::new(|_| None));
+        let calls = Arc::new(Mutex::new(Vec::<(Option<styr_core::size::SizeChoice>, String)>::new()));
+        let seen = calls.clone();
+        d.jobs
+            .use_launcher(Arc::new(move |d, agent, tree, prompt, _owner, size| {
+                seen.lock().unwrap().push((size, prompt));
+                let native = NativeSessionRef::new(agent, "fake-nosize".to_owned());
+                let sid = d.set_sharing(&native, true)?;
+                commit_in(tree, "a.txt", "two\n");
+                let update = SessionUpdate {
+                    cwd: Some(tree.to_path_buf()),
+                    ..SessionUpdate::for_native(native.clone())
+                };
+                d.ingest(
+                    &update,
+                    EventSource::Hook,
+                    super::super::ladder::fake_claude_events(&sid, &native, tree, Some("Done."))?,
+                )?;
+                Ok(sid)
+            }));
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let unsized_route = (
+            AgentKind::Claude,
+            styr_core::size::SizeChoice::explicit(AgentKind::Claude, None, None),
+        );
+        let run = d
+            .start_job_run_with(
+                &r,
+                &def,
+                RunTrigger::Manual,
+                vec![],
+                None,
+                Some((AgentKind::Claude, "", Some(&unsized_route))),
+                None,
+            )
+            .unwrap();
+        let run = settle(&d, &run.run.id).await;
+        let seen = calls.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{run:?}");
+        assert!(seen[0].0.is_none());
+        assert!(!seen[0].1.contains(super::super::ladder::MARKER));
+        let sid = run.session.clone().expect("the agent was launched");
+        assert!(d.summary(&sid).unwrap().unwrap().ladder.is_none());
     }
 
     #[tokio::test]
