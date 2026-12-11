@@ -22,6 +22,8 @@ const CONFIG_FILE: &str = "long-session.toml";
 /// A dismissed context warning stays quiet until the context has grown this
 /// many percentage points of the window past where it was dismissed.
 const DISMISS_STEP_POINTS: f64 = 20.;
+/// A dismissal never silences context warnings past this share of the window.
+const DISMISS_MAX_PCT: f64 = 95.;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -588,7 +590,7 @@ impl Daemon {
                 return Ok(());
             }
             if let Some(pct) = e.warned_pct {
-                record.above_pct = Some(pct + DISMISS_STEP_POINTS);
+                record.above_pct = Some((pct + DISMISS_STEP_POINTS).min(DISMISS_MAX_PCT).max(pct));
             }
             record.cost |= e.warned_cost;
             self.save_dismissed(id, &record)?;
