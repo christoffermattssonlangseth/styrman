@@ -535,6 +535,32 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| SessionUpdate::for_native(native.clone()));
         let mut events = plan.events;
+        // A finished tool closes only its own question: a background task, a
+        // subagent or a parallel tool finishing must not cancel the question
+        // (AskUserQuestion, an approval) still waiting on the phone.
+        if hook.agent == AgentKind::Claude
+            && matches!(
+                hook.event.as_str(),
+                "PostToolUse" | "PostToolUseFailure" | "PermissionDenied"
+            )
+            && let Some(name) = hook
+                .payload
+                .get("tool_name")
+                .and_then(serde_json::Value::as_str)
+        {
+            events.retain(|e| match e {
+                EventKind::PermissionResolved {
+                    request,
+                    by: Resolver::Terminal,
+                    ..
+                } => self
+                    .permission_record(&view.id, request)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|(tool, _)| tool.name == name),
+                _ => true,
+            });
+        }
         if adopted {
             // The placeholder already announced the session.
             events.retain(|e| !matches!(e, EventKind::SessionStarted { .. }));
