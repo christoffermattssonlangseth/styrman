@@ -390,15 +390,28 @@ request's input plus cache-read and cache-write tokens against the model's
 context window. It also checks the estimated cost of the complete last
 measured turn (all its API requests, at the configured token prices), not the
 session's lifetime total (priced portion when some models are unpriced). It offers **Start fresh with a handoff note** when
-either measure is over 60% of the window or $0.50 per turn, respectively.
+either measure is over 60% of the window or $2.00 per turn, respectively.
 There is no offer mid-turn; a warning is recorded once until both measures
 fall back below their thresholds. Unknown windows or missing measurements
 do not count as zero or trigger a guessed threshold.
 
+**Dismiss** hides a plain warning (it is not offered on cache, preparing or
+replacement states). A dismissed context warning returns only once the context
+has grown a further 20 percentage points of the window (dismissed at 62%, next
+warning above 82%); dropping back under the threshold, for example after a
+fresh start, resets it. A dismissed cost warning stays dismissed for that
+session. Dismissal is per session, survives a daemon restart, and also holds
+back automatic fresh starts until the new level is crossed.
+
+If the measured context is larger than the configured window for the model,
+the window table is wrong for that model: Styrman logs it once, and gives no
+context warning and no automatic fresh start for that session. Fix it with
+`styr config long-session window <model> <tokens>`; cost warnings still apply.
+
 ```sh
 styr config long-session
 styr config long-session context-percent 60
-styr config long-session cost-per-turn 0.50
+styr config long-session cost-per-turn 2.00
 styr config long-session window claude-sonnet 200000
 styr fresh <session>
 styr fresh <session> --confirm <replacement>

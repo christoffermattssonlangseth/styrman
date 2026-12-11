@@ -1506,7 +1506,7 @@ impl Daemon {
             g.store.delete_meta(&format!("name.{id}"))?;
             g.store
                 .delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))?;
-            for prefix in ["auto_fresh", "long_warning", "fresh_pending", "cache_offer"] {
+            for prefix in ["auto_fresh", "long_warning", "long_dismissed", "fresh_pending", "cache_offer"] {
                 g.store.delete_meta(&format!("{prefix}.{id}"))?;
             }
             g.store.delete_session(id)?

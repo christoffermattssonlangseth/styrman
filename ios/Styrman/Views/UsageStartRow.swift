@@ -80,6 +80,7 @@ struct LongSessionBanner: View {
                 } else if let warning = state.warning, summary.status == .waiting {
                     Text(warning).font(.footnote)
                     Button("Start fresh with a handoff note") { connection.freshSession(summary.id) }
+                    Button("Dismiss") { connection.dismissLongSession(summary.id) }
                 }
                 if let error = state.error {
                     Text(error).font(.footnote).foregroundStyle(Theme.error)

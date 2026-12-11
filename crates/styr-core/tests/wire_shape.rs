@@ -722,6 +722,7 @@ fn long_session_commands_are_additive() {
     use styr_core::phone::ClientMsg;
     for (msg, shape) in [
         (ClientMsg::FreshSession { session: "S".into() }, json!({"type":"fresh_session","session":"S"})),
+        (ClientMsg::DismissLongSession { session: "S".into() }, json!({"type":"dismiss_long_session","session":"S"})),
         (ClientMsg::ConfirmFresh { session: "S".into(), replacement: "N".into() }, json!({"type":"confirm_fresh","session":"S","replacement":"N"})),
         (ClientMsg::DecideCache { session: "S".into(), offer: "C".into(), fresh: true }, json!({"type":"decide_cache","session":"S","offer":"C","fresh":true})),
         (ClientMsg::SetAutoFresh { session: "S".into(), enabled: true, state_folder: None }, json!({"type":"set_auto_fresh","session":"S","enabled":true})),

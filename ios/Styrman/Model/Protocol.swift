@@ -886,6 +886,7 @@ enum ClientMsg: Encodable, Sendable {
     case handoff(session: String, to: AgentKind?)
     case setAutoFresh(session: String, enabled: Bool, stateFolder: String?)
     case freshSession(session: String)
+    case dismissLongSession(session: String)
     case confirmFresh(session: String, replacement: String)
     case decideCache(session: String, offer: String, fresh: Bool)
     /// Typed in the live terminal: raw bytes (base64) for the agent's terminal.
@@ -965,6 +966,8 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(enabled, forKey: .enabled); try c.encodeIfPresent(stateFolder, forKey: .stateFolder)
         case .freshSession(let s):
             try c.encode("fresh_session", forKey: .type); try c.encode(s, forKey: .session)
+        case .dismissLongSession(let s):
+            try c.encode("dismiss_long_session", forKey: .type); try c.encode(s, forKey: .session)
         case .confirmFresh(let s, let replacement):
             try c.encode("confirm_fresh", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(replacement, forKey: .replacement)

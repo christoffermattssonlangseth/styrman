@@ -543,6 +543,10 @@ pub enum ClientMsg {
     FreshSession {
         session: SessionId,
     },
+    /// Hide the long-session warning until the context grows 20 points further.
+    DismissLongSession {
+        session: SessionId,
+    },
     ConfirmFresh {
         session: SessionId,
         replacement: SessionId,

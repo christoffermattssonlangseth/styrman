@@ -136,6 +136,11 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
             ClientMsg.confirmFresh(session: "S", replacement: "N"))) as! [String: Any]
         #expect(confirm["type"] as? String == "confirm_fresh")
         #expect(confirm["replacement"] as? String == "N")
+        let dismiss = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.dismissLongSession(session: "S"))) as! [String: Any]
+        #expect(dismiss["type"] as? String == "dismiss_long_session")
+        #expect(dismiss["session"] as? String == "S")
+        #expect(dismiss.count == 2)
     }
 
     @Test func clientMessagesEncode() throws {

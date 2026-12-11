@@ -747,7 +747,9 @@ A long idle conversation can offer **Start fresh with a handoff note** after
 a turn. The same action is available as `styr fresh <session>`. The new
 session takes the note and crew; the original is not ended until you confirm.
 An old, large context can also cause a prompt to be held for up to two minutes
-while you choose Resume or Start fresh. Styrman-started helpers handle these
+while you choose Resume or Start fresh. If the warning comes too often, tap
+**Dismiss**: it stays quiet until the context grows another 20 points of the
+window (a cost warning stays quiet for that session). Styrman-started helpers handle these
 decisions automatically; a lead can opt in with
 `styr fresh --auto <session> on` (optionally `--state <dir>` for its persistent
 handoff/log folder). See [Usage balancing](usage.md#long-sessions-and-fresh-handoffs)

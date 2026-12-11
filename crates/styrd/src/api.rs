@@ -2631,6 +2631,12 @@ impl Connection {
                 });
                 Ok(())
             }
+            ClientMsg::DismissLongSession { session } => {
+                match self.daemon.dismiss_long_session(&session) {
+                    Ok(()) => Ok(()),
+                    Err(e) => send(tx, &ServerMsg::Error { message: format!("{e:#}"), id: None }).await,
+                }
+            }
             ClientMsg::ConfirmFresh { session, replacement } => {
                 match self.daemon.confirm_fresh(&session, &replacement) {
                     Ok(()) => Ok(()),
@@ -3250,6 +3256,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::ReopenSession { session }
         | ClientMsg::SetAutoFresh { session, .. }
         | ClientMsg::FreshSession { session }
+        | ClientMsg::DismissLongSession { session }
         | ClientMsg::ConfirmFresh { session, .. }
         | ClientMsg::DecideCache { session, .. }
         | ClientMsg::Handoff { session, .. }
@@ -3358,6 +3365,7 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         }
         ClientMsg::SetAutoFresh { session, enabled, .. } => (AuditKind::Prompt, format!("auto fresh: {enabled}"), Some(session)),
         ClientMsg::FreshSession { session } => (AuditKind::StartSession, "fresh with handoff".into(), Some(session)),
+        ClientMsg::DismissLongSession { session } => (AuditKind::Prompt, "dismissed long-session warning".into(), Some(session)),
         ClientMsg::ConfirmFresh { session, replacement } => (AuditKind::EndSession, format!("replaced by {replacement}"), Some(session)),
         ClientMsg::DecideCache { session, fresh, .. } => (AuditKind::Prompt, format!("cache decision: {}", if *fresh { "fresh" } else { "resume" }), Some(session)),
         ClientMsg::Handoff { session, to } => (

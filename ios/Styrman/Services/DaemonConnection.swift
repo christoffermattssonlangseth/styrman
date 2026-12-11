@@ -1638,6 +1638,11 @@ final class DaemonConnection {
         send(.freshSession(session: session))
     }
 
+    func dismissLongSession(_ session: String) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.dismissLongSession(session: session))
+    }
+
     func confirmFresh(_ session: String, replacement: String) {
         guard state == .connected else { lastError = "Not connected to your Mac."; return }
         send(.confirmFresh(session: session, replacement: replacement))

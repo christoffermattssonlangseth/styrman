@@ -19,6 +19,9 @@ use styr_core::{
 
 const CACHE_DECISION_MS: i64 = 120_000;
 const CONFIG_FILE: &str = "long-session.toml";
+/// A dismissed context warning stays quiet until the context has grown this
+/// many percentage points of the window past where it was dismissed.
+const DISMISS_STEP_POINTS: f64 = 20.;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,7 +37,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             context_percent: 60.,
-            cost_per_turn: 0.50,
+            cost_per_turn: 2.00,
             large_context_tokens: 50_000,
             claude_cache_minutes: 5,
             codex_cache_minutes: 5,
@@ -115,10 +118,26 @@ struct Entry {
     auto_ok: bool,
     warning_spoke: Option<i64>,
     resume_spoke: Option<i64>,
+    /// What the current plain warning is made of, so a dismissal can record it.
+    warned_pct: Option<f64>,
+    warned_cost: bool,
+    /// The model-window mismatch was logged for this session.
+    window_logged: bool,
     /// Restore an interrupted cache wait by resuming, rather than replaying a
     /// fresh launch whose outcome may be unknown.
     restored: bool,
 }
+/// Persisted as `long_dismissed.<id>`: what the owner dismissed for a session.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Dismissed {
+    /// Context warnings resume above this percent of the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    above_pct: Option<f64>,
+    /// A cost warning was dismissed; cost stays quiet for the session.
+    #[serde(default)]
+    cost: bool,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct AutoFresh {
     pub enabled: bool,
@@ -438,20 +457,50 @@ impl Daemon {
             return Ok(());
         };
         let cfg = self.long_config()?;
+        let mut dismissed = self.dismissed(id);
         let mut reasons = vec![];
         let mut context_hit = false;
+        let mut warned_pct = None;
         if let Some(window) = cfg.window(model.as_deref()) {
             let pct = 100. * n as f64 / window as f64;
-            if pct > cfg.context_percent {
-                context_hit = true;
-                reasons.push(format!(
-                    "context is {pct:.0}% of the model window ({n} tokens)"
-                ));
+            if pct > 100. {
+                // More tokens than the window: the table is wrong for this
+                // model. Say nothing about context and never auto-fresh on it.
+                let first = !std::mem::replace(
+                    &mut self.entries().entry(id.clone()).or_default().window_logged,
+                    true,
+                );
+                if first {
+                    tracing::warn!(
+                        %id, model = model.as_deref().unwrap_or(""), tokens = n, window,
+                        "measured context exceeds the configured model window; \
+                         ignoring context for this session"
+                    );
+                }
+            } else {
+                if pct <= cfg.context_percent && dismissed.above_pct.take().is_some() {
+                    // Back under the base threshold (fresh start, compaction):
+                    // a later climb warns from the base level again.
+                    self.save_dismissed(id, &dismissed)?;
+                }
+                let level = dismissed
+                    .above_pct
+                    .map_or(cfg.context_percent, |d| d.max(cfg.context_percent));
+                if pct > level {
+                    context_hit = true;
+                    warned_pct = Some(pct);
+                    reasons.push(format!(
+                        "context is {pct:.0}% of the model window ({n} tokens)"
+                    ));
+                }
             }
         }
+        let mut cost_hit = false;
         if let Some(cost) = cost
             && cost > cfg.cost_per_turn
+            && !dismissed.cost
         {
+            cost_hit = true;
             reasons.push(format!("last turn estimated at ${cost:.2}"));
         }
         let warning = (!reasons.is_empty()).then(|| {
@@ -475,6 +524,8 @@ impl Daemon {
             let crossing = e.state.warning.is_none() && warning.is_some();
             e.warning_spoke = s.spoke_ms;
             e.auto_ok = context_hit;
+            e.warned_pct = warned_pct;
+            e.warned_cost = cost_hit;
             if warning.is_none() {
                 e.auto_attempted = false;
             }
@@ -495,6 +546,61 @@ impl Daemon {
         if changed {
             self.notify_session_changed(id);
         }
+        Ok(())
+    }
+
+    fn dismissed(&self, id: &SessionId) -> Dismissed {
+        self.lock()
+            .store
+            .meta(&format!("long_dismissed.{id}"))
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_dismissed(&self, id: &SessionId, d: &Dismissed) -> Result<()> {
+        let key = format!("long_dismissed.{id}");
+        let mut g = self.lock();
+        if *d == Dismissed::default() {
+            g.store.delete_meta(&key)
+        } else {
+            g.store.set_meta(&key, &serde_json::to_string(d)?)
+        }
+    }
+
+    /// The owner dismissed the plain long-session warning. Context warnings
+    /// return 20 points of the window above where it was dismissed; a cost
+    /// warning stays dismissed for the session. No warning showing: nothing to do.
+    pub(crate) fn dismiss_long_session(&self, id: &SessionId) -> Result<()> {
+        let s = self.summary(id)?.context("unknown session")?;
+        let mut record = self.dismissed(id);
+        {
+            let mut entries = self.entries();
+            let Some(e) = entries.get_mut(id) else {
+                return Ok(());
+            };
+            if e.state.warning.is_none()
+                || e.state.preparing
+                || e.state.cache.is_some()
+                || e.state.replacement.is_some()
+            {
+                return Ok(());
+            }
+            if let Some(pct) = e.warned_pct {
+                record.above_pct = Some(pct + DISMISS_STEP_POINTS);
+            }
+            record.cost |= e.warned_cost;
+            self.save_dismissed(id, &record)?;
+            e.state.warning = None;
+            e.auto_ok = false;
+            e.warned_pct = None;
+            e.warned_cost = false;
+            e.warning_spoke = s.spoke_ms;
+        }
+        // The crossing marker is cleared so a later warning announces itself.
+        let _ = self.lock().store.delete_meta(&format!("long_warning.{id}"));
+        self.notify_session_changed(id);
         Ok(())
     }
 
@@ -1302,10 +1408,23 @@ mod tests {
             .unwrap()
     }
 
+    /// The default cost threshold is $2.00; pin the old $0.50 so small fake turns can cross it.
+    fn low_cost_threshold(d: &Daemon, dir: &Path) {
+        d.reload_push(Some(dir)).unwrap();
+        d.long_session_config(Some(("cost-per-turn".into(), "0.50".into())))
+            .unwrap();
+    }
+
+    #[test]
+    fn default_cost_threshold_is_two_dollars() {
+        assert_eq!(Config::default().cost_per_turn, 2.00);
+    }
+
     #[tokio::test]
     async fn warnings_only_after_turn_and_once_per_crossing() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon();
+        low_cost_threshold(&d, dir.path());
         let id = fake_session(&d, dir.path(), "warning", false);
         ingest(&d, &id, vec![user("task", "phone")]);
         measured(&d, &id, 1, 130_000, 0);
@@ -1773,6 +1892,7 @@ mod tests {
     async fn cost_alone_never_auto_freshes_and_new_successor_waits_for_a_turn() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon();
+        low_cost_threshold(&d, dir.path());
         let lead = fake_session(&d, dir.path(), "cost-lead", false);
         let id = fake_session(&d, dir.path(), "cost-helper", true);
         d.remember_helper(&lead, AgentKind::Claude, &id);
@@ -1953,5 +2073,117 @@ mod tests {
             d.long_session_config(Some(("cost-per-turn".into(), "-1".into())))
                 .is_err()
         );
+    }
+
+    fn warning(d: &Daemon, id: &SessionId) -> Option<String> {
+        d.summary(id).unwrap().unwrap().long_session.and_then(|l| l.warning)
+    }
+    /// One finished turn of `n` tokens, then assess.
+    fn turn(d: &Daemon, id: &SessionId, n: u64, input: u64) {
+        static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+        let k = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ingest(d, id, vec![user("go", "phone")]);
+        measured(d, id, k, n, input);
+        idle(d, id, false);
+        d.assess_long_session(id);
+    }
+
+    #[tokio::test]
+    async fn dismissed_context_warning_waits_for_twenty_more_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let id = fake_session(&d, dir.path(), "dismiss", false);
+        turn(&d, &id, 124_000, 0); // 62%
+        assert!(warning(&d, &id).unwrap().contains("62%"));
+        assert_eq!(notices(&d, &id), 1);
+        d.dismiss_long_session(&id).unwrap();
+        assert!(warning(&d, &id).is_none());
+        assert!(d.entries().get(&id).is_some_and(|e| !e.auto_ok));
+        turn(&d, &id, 150_000, 0); // 75%
+        assert!(warning(&d, &id).is_none());
+        turn(&d, &id, 163_000, 0); // 81.5%
+        assert!(warning(&d, &id).is_none());
+        // Dismissal survives a restart: entries are rebuilt from the store.
+        d.entries().clear();
+        turn(&d, &id, 164_000, 0); // 82% is not above 82
+        assert!(warning(&d, &id).is_none());
+        turn(&d, &id, 170_000, 0); // 85%
+        assert!(warning(&d, &id).unwrap().contains("85%"));
+        assert_eq!(notices(&d, &id), 2);
+        // Dropping back under the base threshold (fresh/compaction) resets it.
+        turn(&d, &id, 20_000, 0);
+        assert!(warning(&d, &id).is_none());
+        turn(&d, &id, 130_000, 0);
+        assert!(warning(&d, &id).unwrap().contains("65%"));
+    }
+
+    #[tokio::test]
+    async fn dismissed_cost_warning_stays_dismissed() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        low_cost_threshold(&d, dir.path());
+        let id = fake_session(&d, dir.path(), "dismiss-cost", false);
+        turn(&d, &id, 110_000, 110_000); // $0.55, 55%
+        assert!(warning(&d, &id).unwrap().contains("$0.55"));
+        d.dismiss_long_session(&id).unwrap();
+        d.entries().clear();
+        turn(&d, &id, 112_000, 112_000);
+        turn(&d, &id, 119_000, 119_000);
+        assert!(warning(&d, &id).is_none());
+        // Context is a separate measure and still warns once it is high enough.
+        turn(&d, &id, 130_000, 130_000);
+        let w = warning(&d, &id).unwrap();
+        assert!(w.contains("65%") && !w.contains('$'), "{w}");
+    }
+
+    #[tokio::test]
+    async fn dismiss_without_a_plain_warning_is_a_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let id = fake_session(&d, dir.path(), "dismiss-none", false);
+        d.dismiss_long_session(&id).unwrap();
+        assert_eq!(d.dismissed(&id), Dismissed::default());
+        assert!(d.dismiss_long_session(&SessionId::generate()).is_err());
+    }
+
+    #[tokio::test]
+    async fn dismissed_session_does_not_auto_fresh_until_the_new_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "dismiss-lead", false);
+        let id = fake_session(&d, dir.path(), "dismiss-helper", true);
+        d.remember_helper(&lead, AgentKind::Claude, &id);
+        turn(&d, &id, 124_000, 0); // 62%: eligible
+        assert!(d.entries().get(&id).is_some_and(|e| e.auto_ok));
+        d.dismiss_long_session(&id).unwrap();
+        turn(&d, &id, 150_000, 0);
+        assert!(d.entries().get(&id).is_some_and(|e| !e.auto_ok));
+        assert!(
+            d.fresh_with(&id, None, true, fake_open)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("threshold")
+        );
+        turn(&d, &id, 170_000, 0);
+        assert!(d.entries().get(&id).is_some_and(|e| e.auto_ok));
+    }
+
+    #[tokio::test]
+    async fn tokens_beyond_the_window_mean_a_wrong_table_not_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "over-lead", false);
+        let id = fake_session(&d, dir.path(), "over-helper", true);
+        d.remember_helper(&lead, AgentKind::Claude, &id);
+        turn(&d, &id, 270_000, 0); // 135% of 200k
+        assert!(warning(&d, &id).is_none());
+        assert!(d.entries().get(&id).is_some_and(|e| !e.auto_ok && e.window_logged));
+        assert!(d.fresh_with(&id, None, true, fake_open).await.is_err());
+        assert_eq!(notices(&d, &id), 0);
+        // Cost is unaffected: the same session still warns about an expensive turn.
+        turn(&d, &id, 420_000, 420_000); // $2.10 at the default $2.00
+        let w = warning(&d, &id).unwrap();
+        assert!(w.contains("$2.10") && !w.contains("context"), "{w}");
     }
 }

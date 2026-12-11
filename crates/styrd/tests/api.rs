@@ -2305,3 +2305,81 @@ async fn routing_and_usage_report_phone_protocol() {
     drop(ws);
     d.stop().await;
 }
+
+#[tokio::test]
+async fn phone_dismisses_a_long_session_warning() {
+    use styr_core::{adapter::RawHook, ipc::Request};
+    use styr_testkit::ClaudeScript;
+    let d = Daemon::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("fake.jsonl");
+    std::fs::write(&transcript, include_bytes!("fixtures/long-session-claude.jsonl")).unwrap();
+    let mut agent = ClaudeScript::new("dismiss-api", dir.path().to_string_lossy());
+    for (event, mut payload) in [
+        agent.start(),
+        agent.prompt("/styr"),
+        agent.prompt("Finish the review"),
+    ] {
+        payload["transcript_path"] = json!(transcript);
+        d.call(Request::Hook {
+            hook: RawHook {
+                agent: AgentKind::Claude, event, payload, launched_by_styr: false,
+                agent_pid: None, launch_id: None, agent_version: None, hook_timeout_secs: None,
+            },
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (event, mut payload) = agent.stop("Review done");
+    payload["transcript_path"] = json!(transcript);
+    d.call(Request::Hook {
+        hook: RawHook {
+            agent: AgentKind::Claude, event, payload, launched_by_styr: false,
+            agent_pid: None, launch_id: None, agent_version: None, hook_timeout_secs: None,
+        },
+    })
+    .await;
+
+    let (ws_url, token) = paired_phone(&d).await;
+    let mut ws = connect(&ws_url, &token).await.unwrap();
+    // Hello, then the session list (with the 65% warning once the Stop is processed).
+    let mut sid = None;
+    for _ in 0..100 {
+        send(&mut ws, json!({"type": "list_sessions"})).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(msg) = tokio::time::timeout(Duration::from_millis(300), recv(&mut ws)).await else { break };
+            if let ServerMsg::Sessions { sessions } = msg
+                && let Some(s) = sessions.iter().find(|s| {
+                    s.long_session.as_ref().is_some_and(|l| l.warning.is_some())
+                })
+            {
+                sid = Some(s.id.clone());
+            }
+        }
+        if sid.is_some() { break; }
+    }
+    let sid = sid.expect("a long-session warning is offered");
+
+    send(&mut ws, json!({"type": "dismiss_long_session", "session": sid})).await;
+    let mut cleared = false;
+    for _ in 0..50 {
+        let Ok(msg) = tokio::time::timeout(Duration::from_millis(300), recv(&mut ws)).await else { continue };
+        match msg {
+            ServerMsg::SessionUpdated { session } if session.id == sid => {
+                cleared = session.long_session.as_ref().is_none_or(|l| l.warning.is_none());
+                if cleared { break; }
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert!(cleared, "the warning is cleared for the session");
+
+    // An unknown session is an error reply, not a silent success.
+    send(&mut ws, json!({"type": "dismiss_long_session", "session": "nope"})).await;
+    loop {
+        if matches!(recv(&mut ws).await, ServerMsg::Error { .. }) { break; }
+    }
+}
+
