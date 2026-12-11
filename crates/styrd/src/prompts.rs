@@ -44,6 +44,7 @@ pub(crate) fn take_batch(queue: &mut VecDeque<QueuedPrompt>) -> Option<QueuedPro
         !p.device.as_str().starts_with(crate::peers::AGENT_DEVICE_PREFIX)
             && p.device.as_str() != crate::daemon::pipeline::DEVICE
             && !crate::daemon::notes::is_handoff_prompt(&p.text)
+            && !p.text.trim_start().starts_with('/')
             && p.parts.is_empty()
     };
     if !can_batch(&first) { return Some(first); }
@@ -365,6 +366,16 @@ mod tests {
             device: "d".into(),
             id: None,
         }
+    }
+
+    #[test]
+    fn slash_commands_are_never_batched() {
+        let mut q: VecDeque<_> = [p("a"), p("/model x"), p("b"), p("  /clear"), p("c"), p("d")].into();
+        let mut out = vec![];
+        while let Some(x) = take_batch(&mut q) {
+            out.push(x.text);
+        }
+        assert_eq!(out, ["a", "/model x", "b", "  /clear", "c\n\nd"]);
     }
 
     /// A prompt waiting for its agent is still there after styrd restarts; one for

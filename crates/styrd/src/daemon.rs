@@ -1222,7 +1222,11 @@ impl Daemon {
         }
     }
 
-    fn with_live_capabilities(&self, mut s: SessionSummary) -> SessionSummary {
+    fn with_live_capabilities(
+        &self,
+        mut s: SessionSummary,
+        auto: long_sessions::AutoFresh,
+    ) -> SessionSummary {
         s.out_of_budget = self.session_out(&s.id);
         s.in_terminal_wrapper = self.terminals.is_live(&s.id);
         s.mode = s
@@ -1242,7 +1246,6 @@ impl Daemon {
             s.behind = level < styr_core::ipc::WRAPPER_LEVEL;
         }
         s.long_session = self.long_session_state(&s);
-        let auto = self.auto_fresh_setting(&s.id);
         s.auto_fresh = auto.enabled;
         s.fresh_state_folder = auto.state_folder;
         // Claude can also take prompts through its background Stop hook.
@@ -1255,7 +1258,8 @@ impl Daemon {
         s.asked_by = self.asked_from_elsewhere(&s.id);
         s.name = self.name_of(&s.id);
         s.checks = self.checks_brief(&s.id);
-        self.with_live_capabilities(s)
+        let auto = self.auto_fresh_setting(&s.id);
+        self.with_live_capabilities(s, auto)
     }
 
     pub fn summaries(&self, include_unshared: bool) -> Result<Vec<SessionSummary>> {
@@ -1263,6 +1267,23 @@ impl Daemon {
         let parents = self.helper_parents();
         let g = self.lock();
         let rows = g.store.summary_rows()?;
+        // One query each, instead of one per session.
+        let auto_by_session: HashMap<SessionId, long_sessions::AutoFresh> = g
+            .store
+            .meta_with_prefix("auto_fresh.")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let id = SessionId::from(k.strip_prefix("auto_fresh.")?);
+                Some((id, serde_json::from_str(&v).ok()?))
+            })
+            .collect();
+        let successors: HashMap<String, String> = g
+            .store
+            .meta_with_prefix("fresh_successor.")
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         // Include unshared sessions in the relationship lookup, as the
         // individual summary does, even when they aren't part of the result.
         let folders: HashMap<_, _> = rows
@@ -1275,6 +1296,7 @@ impl Daemon {
             tracing::warn!(%e, "could not load session token totals");
             Default::default()
         });
+        let mut autos = Vec::new();
         let list: Vec<SessionSummary> = rows
             .into_iter()
             .filter(|r| include_unshared || r.record.shared)
@@ -1292,7 +1314,7 @@ impl Daemon {
                     .as_deref()
                     .and_then(|d| d.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX))
                     .map(SessionId::from)
-                    .map(|a| Self::fresh_successor_in(&g.store, &a))
+                    .map(|a| Self::fresh_successor_with(&g.store, &successors, &a))
                     .filter(valid);
                 let same_folder = |asker: &SessionId| match (
                     folders.get(asker).and_then(|p| p.as_ref()),
@@ -1308,6 +1330,7 @@ impl Daemon {
                     .or_else(|| r.started_by.filter(valid))
                     .or_else(|| prompted.filter(same_folder));
                 s.name = r.name;
+                autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_default());
                 s.checks = checks.remove(&s.id);
                 if let Some(counts) = totals.remove(&s.id) {
                     s.token_usage = tokens::breakdown(&prices, counts).0;
@@ -1318,7 +1341,8 @@ impl Daemon {
         drop(g);
         Ok(list
             .into_iter()
-            .map(|s| self.with_live_capabilities(s))
+            .zip(autos)
+            .map(|(s, auto)| self.with_live_capabilities(s, auto))
             .collect())
     }
 
@@ -1340,11 +1364,24 @@ impl Daemon {
     }
 
     fn fresh_successor_in(store: &Store, id: &SessionId) -> SessionId {
+        let links = store.meta_with_prefix("fresh_successor.").unwrap_or_default();
+        Self::fresh_successor_with(store, &links.into_iter().collect(), id)
+    }
+
+    /// Same, with the successor links (`fresh_successor.<old>` -> new) loaded once.
+    fn fresh_successor_with(
+        store: &Store,
+        links: &HashMap<String, String>,
+        id: &SessionId,
+    ) -> SessionId {
         let mut current = id.clone();
         let mut seen = HashSet::new();
         while seen.insert(current.clone()) {
-            let Some(next) = store.meta(&format!("fresh_successor.{current}")).ok().flatten() else { break };
-            current = SessionId::from(next);
+            let Some(next) = links.get(&format!("fresh_successor.{current}")) else { break };
+            current = SessionId::from(next.as_str());
+        }
+        if current == *id {
+            return current;
         }
         // Intermediates may be unshared or forgotten after several refreshes.
         if store.session(&current).ok().flatten().is_some_and(|s| s.shared)

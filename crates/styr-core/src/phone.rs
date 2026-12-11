@@ -514,8 +514,6 @@ pub enum ClientMsg {
     ReopenSession {
         session: SessionId,
     },
-    /// Continue the session's work with another agent in its folder ("Continue
-    /// with Codex" on the out-of-budget banner); no `to`: the one with most room.
     SetAutoFresh {
         session: SessionId,
         enabled: bool,
@@ -534,6 +532,8 @@ pub enum ClientMsg {
         offer: String,
         fresh: bool,
     },
+    /// Continue the session's work with another agent in its folder ("Continue
+    /// with Codex" on the out-of-budget banner); no `to`: the one with most room.
     Handoff {
         session: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -82,6 +82,10 @@ impl Config {
 
     fn window(&self, model: Option<&str>) -> Option<u64> {
         let model = model?;
+        // Claude's 1M-context variant is spelled with a "[1m]" suffix.
+        if model.to_ascii_lowercase().ends_with("[1m]") {
+            return Some(1_000_000);
+        }
         self.windows
             .iter()
             .filter(|(prefix, _)| model.starts_with(prefix.as_str()))
@@ -106,6 +110,9 @@ struct Entry {
     /// The old session must not have received another message since the note.
     handoff_seq: Option<u64>,
     auto_attempted: bool,
+    /// The latest completed turn crossed the context-percent threshold. Cost
+    /// alone may warn, but never triggers an automatic fresh start.
+    auto_ok: bool,
     warning_spoke: Option<i64>,
     resume_spoke: Option<i64>,
     /// Restore an interrupted cache wait by resuming, rather than replaying a
@@ -344,12 +351,6 @@ impl Daemon {
             e.state.replacement = Some(p.replacement);
             e.state.replacement_ready = p.ready;
             e.state.moved_prompt_ids = p.moved_prompt_ids;
-            if p.ready {
-                e.held.clear();
-                let mut g = self.lock();
-                g.store.save_queue(&id, "cache", &[])?;
-                g.store.delete_meta(&format!("cache_offer.{id}"))?;
-            }
         }
         Ok(())
     }
@@ -372,7 +373,7 @@ impl Daemon {
         let mut entries = self.entries();
         let e = entries.entry(id.clone()).or_default();
         e.held.push_back(p);
-        if e.state.cache.is_none() {
+        if e.state.cache.is_none() && e.state.replacement.is_none() {
             e.state.cache = self
                 .lock()
                 .store
@@ -381,7 +382,7 @@ impl Daemon {
                 .flatten()
                 .and_then(|v| serde_json::from_str(&v).ok());
         }
-        e.restored = e.state.cache.is_none();
+        e.restored = e.state.cache.is_none() && e.state.replacement.is_none();
         e.held.len()
     }
 
@@ -438,9 +439,11 @@ impl Daemon {
         };
         let cfg = self.long_config()?;
         let mut reasons = vec![];
+        let mut context_hit = false;
         if let Some(window) = cfg.window(model.as_deref()) {
             let pct = 100. * n as f64 / window as f64;
             if pct > cfg.context_percent {
+                context_hit = true;
                 reasons.push(format!(
                     "context is {pct:.0}% of the model window ({n} tokens)"
                 ));
@@ -471,6 +474,7 @@ impl Daemon {
             let changed = e.state.warning != warning || e.warning_spoke != s.spoke_ms;
             let crossing = e.state.warning.is_none() && warning.is_some();
             e.warning_spoke = s.spoke_ms;
+            e.auto_ok = context_hit;
             if warning.is_none() {
                 e.auto_attempted = false;
             }
@@ -788,6 +792,7 @@ impl Daemon {
                     e.state.cache.is_none() && e.held.is_empty(),
                     "cache decision is pending"
                 );
+                ensure!(e.auto_ok, "context is below the automatic fresh threshold");
             }
             e.state.preparing = true;
             e.state.error = None;
@@ -923,20 +928,35 @@ impl Daemon {
                 size,
                 open,
             )?;
-            if let Some((repo, area)) = area {
-                d.lock().store.set_session_area(&new, &repo, &area)?;
+            let setup = || -> Result<()> {
+                if let Some((repo, area)) = area {
+                    d.lock().store.set_session_area(&new, &repo, &area)?;
+                }
+                // Serialize crew-link updates with other fresh starts and opt-ins.
+                // Its lead may have been replaced while the helper collected its note.
+                let _gate = d.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+                let parent = d.started_by_agent(&old_id);
+                let auto = d.auto_fresh_setting(&old_id);
+                if auto.enabled {
+                    d.lock()
+                        .store
+                        .set_meta(&format!("auto_fresh.{new}"), &serde_json::to_string(&auto)?)?;
+                }
+                d.move_fresh_crew(&old_id, &new, agent, parent.as_ref())
+            };
+            if let Err(err) = setup() {
+                // Never leave two live sessions with one note: undo and end the new one.
+                let parent = d.started_by_agent(&old_id);
+                let _ = d.lock().store.delete_meta(&format!("fresh_successor.{old_id}"));
+                let _ = d.lock().store.delete_meta(&format!("auto_fresh.{new}"));
+                let _ = d.move_fresh_crew(&new, &old_id, agent, parent.as_ref());
+                if d.end_session(&new).is_err()
+                    && let Some(n) = d.summary(&new).ok().flatten()
+                {
+                    let _ = d.set_sharing(&NativeSessionRef::new(n.agent, n.native_id), false);
+                }
+                return Err(err);
             }
-            // Serialize crew-link updates with other fresh starts and opt-ins.
-            // Its lead may have been replaced while the helper collected its note.
-            let _gate = d.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
-            let parent = d.started_by_agent(&old_id);
-            let auto = d.auto_fresh_setting(&old_id);
-            if auto.enabled {
-                d.lock()
-                    .store
-                    .set_meta(&format!("auto_fresh.{new}"), &serde_json::to_string(&auto)?)?;
-            }
-            d.move_fresh_crew(&old_id, &new, agent, parent.as_ref())?;
             Ok(new)
         })
         .await??;
@@ -961,13 +981,9 @@ impl Daemon {
         }
         e.state.replacement_ready = true;
         e.state.moved_prompt_ids = e.held.iter().filter_map(|p| p.id.clone()).collect();
+        // Held prompts (and their persisted copy) stay until the old session
+        // is really ended, so a replacement that dies can give them back.
         self.save_pending(id, e)?;
-        {
-            let mut g = self.lock();
-            g.store.save_queue(id, "cache", &[])?;
-            g.store.delete_meta(&format!("cache_offer.{id}"))?;
-        }
-        e.held.clear();
         drop(entries);
         self.notify_session_changed(id);
         Ok(alive)
@@ -1006,7 +1022,10 @@ impl Daemon {
                 && !assigned,
             "the original session has new work; it was left open"
         );
-        self.end_session(id)
+        self.end_session(id)?;
+        // The prompts now live in the replacement; drop the held copy.
+        self.clear_long_session(id);
+        Ok(())
     }
 
     fn lead_has_queued_task(&self, s: &SessionSummary) -> Result<bool> {
@@ -1044,7 +1063,7 @@ where
                     if e.state.preparing {
                         return None;
                     }
-                    let expired = e.restored
+                    let expired = (e.restored && e.state.replacement.is_none())
                         || e.state
                             .cache
                             .as_ref()
@@ -1054,6 +1073,7 @@ where
                     } else if e.state.replacement.is_some() {
                         Some((id.clone(), 1, e.state.replacement.clone()))
                     } else if !e.auto_attempted
+                        && e.auto_ok
                         && e.state.warning.is_some()
                         && e.state.cache.is_none()
                         && e.state.replacement.is_none()
@@ -1071,6 +1091,7 @@ where
                     let _gate = d.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
                     let expired = d.entries().get(&id).is_some_and(|e| {
                         !e.state.preparing
+                            && e.state.replacement.is_none()
                             && (e.restored
                                 || e.state
                                     .cache
@@ -1115,10 +1136,17 @@ where
                         let has_held = {
                             let mut entries = d.entries();
                             if let Some(e) = entries.get_mut(&id) {
-                                e.state.error =
-                                    Some("Replacement did not start; original left open.".into());
+                                e.state.error = Some(
+                                    if e.state.replacement_ready {
+                                        "Replacement closed before taking over; original left open."
+                                    } else {
+                                        "Replacement did not start; original left open."
+                                    }
+                                    .into(),
+                                );
                                 e.state.replacement = None;
                                 e.state.replacement_ready = false;
+                                e.state.moved_prompt_ids.clear();
                                 !e.held.is_empty()
                             } else {
                                 false
@@ -1739,6 +1767,142 @@ mod tests {
         );
         assert!(d.terminals.queued(&helper).is_empty());
         assert!(d.summary(&helper).unwrap().unwrap().shared);
+    }
+
+    #[tokio::test]
+    async fn cost_alone_never_auto_freshes_and_new_successor_waits_for_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "cost-lead", false);
+        let id = fake_session(&d, dir.path(), "cost-helper", true);
+        d.remember_helper(&lead, AgentKind::Claude, &id);
+        // 59.5% of the window, but fully uncached: expensive, below the threshold.
+        measured(&d, &id, 1, 119_000, 119_000);
+        idle(&d, &id, false);
+        d.assess_long_session(&id);
+        let s = d.summary(&id).unwrap().unwrap();
+        assert!(s.long_session.unwrap().warning.unwrap().contains("estimated at $"));
+        assert!(
+            d.fresh_with(&id, None, true, fake_open)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("threshold")
+        );
+        assert!(d.terminals.queued(&id).is_empty());
+        // A successor with no completed turn of its own is never eligible.
+        let new = fake_session(&d, dir.path(), "cost-successor", true);
+        d.set_auto_fresh(&new, true, None).unwrap();
+        d.assess_long_session(&new);
+        assert!(!d.entries().get(&new).is_some_and(|e| e.auto_ok));
+        assert!(d.fresh_with(&new, None, true, fake_open).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn summaries_use_batched_auto_fresh_and_successor_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let a = fake_session(&d, dir.path(), "batch-a", false);
+        let b = fake_session(&d, dir.path(), "batch-b", false);
+        d.set_auto_fresh(&a, true, None).unwrap();
+        let all = d.summaries(false).unwrap();
+        assert!(all.iter().find(|s| s.id == a).unwrap().auto_fresh);
+        assert!(!all.iter().find(|s| s.id == b).unwrap().auto_fresh);
+        assert_eq!(
+            d.lock().store.meta_with_prefix("auto_fresh.").unwrap().len(),
+            1
+        );
+        // The asker's successor link is followed from the one batched load.
+        let c = fake_session(&d, dir.path(), "batch-c", false);
+        d.set_fresh_successor(&b, &c).unwrap();
+        ingest(&d, &a, vec![user("ask", &format!("agent:{b}")), ended("ok")]);
+        let all = d.summaries(false).unwrap();
+        assert_eq!(all.iter().find(|s| s.id == a).unwrap().helper_of, Some(c));
+    }
+
+    #[tokio::test]
+    async fn held_prompts_stay_until_the_old_session_ends_and_return_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let old = fake_session(&d, dir.path(), "held-old", true);
+        measured(&d, &old, 1, 60_000, 0);
+        idle(&d, &old, true);
+        let rx = d.terminals.attach("held-old");
+        d.send_prompt(&old, "keep me", "phone".into(), Some("p1".into()))
+            .unwrap();
+        let c = offer(&d, &old);
+        let (new, ()) = tokio::join!(
+            d.fresh_with(&old, Some(&c.id), false, fake_open),
+            answer_handoff(&d, &old, rx)
+        );
+        let new = new.unwrap();
+        take_first(&d, &new);
+        assert!(d.replacement_ready(&old, &new).unwrap());
+        assert_eq!(d.entries().get(&old).unwrap().held.len(), 1);
+        assert!(
+            d.lock()
+                .store
+                .queued_prompts()
+                .unwrap()
+                .iter()
+                .any(|(id, q, _)| id == &old && q == "cache")
+        );
+        // The replacement dies before the original is ended.
+        let n = d.summary(&new).unwrap().unwrap();
+        d.set_sharing(&NativeSessionRef::new(n.agent, n.native_id), false)
+            .unwrap();
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let manager = tokio::spawn(run_with_open(d.clone(), rx, fake_open));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while d.terminals.queued(&old).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(d.terminals.queued(&old)[0].text, "keep me");
+        let s = d.summary(&old).unwrap().unwrap();
+        assert!(s.shared);
+        let err = s.long_session.and_then(|l| l.error).unwrap_or_default();
+        assert!(err.contains("closed before taking over"), "{err}");
+        stop.send(true).unwrap();
+        manager.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failure_after_launch_ends_the_new_session_and_leaves_the_old_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fake.sqlite");
+        let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        let old = fake_session(&d, dir.path(), "partial-old", true);
+        measured(&d, &old, 1, 130_000, 0);
+        idle(&d, &old, false);
+        // Fail the crew move that follows a successful launch.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_link BEFORE INSERT ON meta
+                 WHEN NEW.key LIKE 'fresh_successor.%'
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let rx = d.terminals.attach("partial-old");
+        let (result, ()) = tokio::join!(
+            d.fresh_with(&old, None, false, fake_open),
+            answer_handoff(&d, &old, rx)
+        );
+        assert!(result.is_err());
+        let live: Vec<_> = d.summaries(false).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(live, [old.clone()], "no second live session with the note");
+        let s = d.summary(&old).unwrap().unwrap();
+        assert!(s.shared && s.long_session.is_none_or(|l| l.replacement.is_none()));
+    }
+
+    #[test]
+    fn one_million_context_variant_uses_the_large_window() {
+        let c = Config::default();
+        assert_eq!(c.window(Some("claude-opus-4-7[1m]")), Some(1_000_000));
+        assert_eq!(c.window(Some("claude-opus-4-7")), Some(200_000));
     }
 
     #[tokio::test]
