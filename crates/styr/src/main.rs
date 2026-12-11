@@ -1260,7 +1260,7 @@ fn main() -> Result<()> {
             usage_cli::print_start(&usage_cli::decide(
                 &id,
                 styr_core::usage::StartChoice::Cancel,
-            )?);
+            )?)?;
         }
         Cmd::Status {
             queued: true, json, ..
@@ -1273,15 +1273,15 @@ fn main() -> Result<()> {
                 bail!("unexpected response");
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(&sessions)?);
+                status_line(format_args!("{}", serde_json::to_string_pretty(&sessions)?))?;
             } else {
-                print_sessions(&sessions, all);
+                print_sessions(&sessions, all)?;
                 let _ = usage_cli::show(false);
                 if let Ok(Response::Diagnostics { warnings, .. }) =
                     client().call(&Request::Diagnostics)
                 {
                     for w in warnings {
-                        println!("\nnote: {w}");
+                        status_line(format_args!("\nnote: {w}"))?;
                     }
                 }
             }
@@ -1487,7 +1487,7 @@ fn main() -> Result<()> {
                     )
                 }
                 Response::AskReply { .. } => println!("sent"),
-                Response::QueuedStart { start } => usage_cli::print_start(&start),
+                Response::QueuedStart { start } => usage_cli::print_start(&start)?,
                 other => bail!("unexpected response: {other:?}"),
             }
         }
@@ -1523,7 +1523,7 @@ fn main() -> Result<()> {
                     .into_iter()
                     .filter(|s| s.id.as_str() == id)
                     .collect();
-                print_sessions(&sessions, true);
+                print_sessions(&sessions, true)?;
                 return Ok(());
             }
             let n = files.len();
@@ -2095,24 +2095,33 @@ fn resolve_session(prefix: &str) -> Result<SessionId> {
     Ok(first.id)
 }
 
+fn status_line(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    use std::io::{self, Write};
+
+    match writeln!(io::stdout().lock(), "{args}") {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+        result => result,
+    }
+}
+
 #[allow(clippy::print_literal)] // header row mirrors the data row format
-fn print_sessions(sessions: &[SessionSummary], all: bool) {
+fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()> {
     if sessions.is_empty() {
-        println!(
+        status_line(format_args!(
             "{}",
             if all {
                 "no sessions yet"
             } else {
                 "no shared sessions (run /styr in an agent session; `styr status --all` lists all)"
             }
-        );
-        return;
+        ))?;
+        return Ok(());
     }
     let now = now_ms();
-    println!(
+    status_line(format_args!(
         "{:<10} {:<12} {:<15} {:<7} {:>8}  {:<16} {}",
         "ID", "AGENT", "STATUS", "SHARED", "UPDATED", "MODEL", "CWD"
-    );
+    ))?;
     for s in sessions {
         let status = match s.status {
             SessionStatus::Working => "working",
@@ -2125,7 +2134,7 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
         if s.own_branch.is_some() {
             cwd.push_str(" [own branch]");
         }
-        println!(
+        status_line(format_args!(
             "{:<10} {:<12} {:<15} {:<7} {:>8}  {:<16} {}",
             &s.id.as_str()[s.id.as_str().len().saturating_sub(8)..],
             s.agent.to_string(),
@@ -2134,10 +2143,10 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
             ago(now - s.updated_ms),
             model_column(s),
             cwd
-        );
+        ))?;
         if let Some(ladder) = &s.ladder {
             if let Some(label) = ladder.label() {
-                println!("{:<10} {label}", "");
+                status_line(format_args!("{:<10} {label}", ""))?;
             }
             for (index, step) in ladder.steps.iter().enumerate() {
                 let cost = step
@@ -2162,23 +2171,28 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
                         )
                     })
                     .unwrap_or_else(|| "cost unavailable".into());
-                println!(
+                status_line(format_args!(
                     "{:<10} step {}: {} · {} · {}",
                     "",
                     index + 1,
                     step.choice.why,
                     step.outcome.as_deref().unwrap_or("running"),
                     cost
-                );
+                ))?;
             }
         }
         if let Some(c) = &s.size {
             if let Some(reason) = &c.routing_reason {
-                println!("{:<10} {reason}", "");
+                status_line(format_args!("{:<10} {reason}", ""))?;
             }
-            println!("{:<10} {}", "", c.substitution.as_deref().unwrap_or(&c.why));
+            status_line(format_args!(
+                "{:<10} {}",
+                "",
+                c.substitution.as_deref().unwrap_or(&c.why)
+            ))?;
         }
     }
+    Ok(())
 }
 
 /// "haiku/low", "opus", "-": the model (and effort) a session runs with.

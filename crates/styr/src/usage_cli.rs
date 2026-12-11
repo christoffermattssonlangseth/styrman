@@ -19,7 +19,7 @@ fn clock(ms: i64) -> String {
     super::audit::local_time(ms)
 }
 
-pub fn print_start(s: &QueuedStart) {
+pub fn print_start(s: &QueuedStart) -> std::io::Result<()> {
     let who = label(s.agent);
     let status = match s.state {
         StartState::Asking => format!("Waiting for a decision about {who}"),
@@ -35,16 +35,20 @@ pub fn print_start(s: &QueuedStart) {
         StartState::Canceled => "Canceled".into(),
         StartState::Failed => "Failed to start".into(),
     };
-    println!("{}  {} · {status}", s.id, s.title);
+    super::status_line(format_args!("{}  {} · {status}", s.id, s.title))?;
     if let Some(note) = &s.note {
-        println!("  {note}");
+        super::status_line(format_args!("  {note}"))?;
     }
     if s.state != StartState::Started {
-        println!("  {}", s.reason);
+        super::status_line(format_args!("  {}", s.reason))?;
     }
     if s.state.pending() {
-        println!("  Cancel with styr status --cancel-start {}", s.id);
+        super::status_line(format_args!(
+            "  Cancel with styr status --cancel-start {}",
+            s.id
+        ))?;
     }
+    Ok(())
 }
 
 pub fn decide(id: &str, choice: StartChoice) -> Result<QueuedStart> {
@@ -63,10 +67,10 @@ pub fn show(json: bool) -> Result<()> {
         bail!("unexpected response");
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&starts)?);
+        super::status_line(format_args!("{}", serde_json::to_string_pretty(&starts)?))?;
     } else {
         for s in &starts {
-            print_start(s);
+            print_start(s)?;
         }
     }
     Ok(())
@@ -240,7 +244,7 @@ pub fn resolve(mut start: QueuedStart, terminal: bool) -> Result<()> {
             eprintln!("Decision timed out. Styrman will wait or cancel at the deadline.");
         }
     }
-    print_start(&start);
+    print_start(&start)?;
     Ok(())
 }
 

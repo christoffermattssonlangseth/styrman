@@ -13,7 +13,7 @@ use super::Daemon;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -160,11 +160,12 @@ struct FolderState {
 }
 
 impl FolderState {
-    fn unreadable(&mut self, path: &Path) -> String {
-        let notice = format!(
-            "Styrman can't read {} (macOS privacy: allow styrd Removable Volumes / Full Disk Access)",
-            path.display()
-        );
+    fn unreadable(&mut self, path: &Path, kind: ErrorKind) -> String {
+        let reason = match kind {
+            ErrorKind::NotFound => "folder not available: disk not connected?",
+            _ => "macOS privacy: allow styrd Removable Volumes / Full Disk Access",
+        };
+        let notice = format!("Styrman can't read {} ({reason})", path.display());
         if !self.warned {
             tracing::warn!("{notice}");
             self.warned = true;
@@ -174,11 +175,22 @@ impl FolderState {
     }
 }
 
+fn is_missing(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+fn volume_is_missing(path: &Path) -> bool {
+    path.strip_prefix("/Volumes")
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .is_some_and(|volume| is_missing(&Path::new("/Volumes").join(volume.as_os_str())))
+}
+
 fn read_answers(path: &Path) -> Result<AnswerSnapshot> {
     let file = path.join("answers.jsonl");
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
             // A missing log in an existing folder is normal; a missing volume
             // is not an empty deck.
             std::fs::metadata(path)?;
@@ -220,9 +232,27 @@ impl Folder {
             .name("deck-io".into())
             .spawn(move || {
                 let result = work(&path, deadline);
+                // Probe only on the I/O thread, before taking the state lock.
+                let notice_kind = result.as_ref().err().and_then(|error| {
+                    let kind = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                        .map_or(ErrorKind::Other, std::io::Error::kind);
+                    if (kind == ErrorKind::NotFound && (refresh || is_missing(&path)))
+                        || volume_is_missing(&path)
+                    {
+                        Some(ErrorKind::NotFound)
+                    } else if refresh || kind == ErrorKind::PermissionDenied {
+                        Some(kind)
+                    } else {
+                        None
+                    }
+                });
                 let mut state = folder.state.lock().unwrap();
-                if state.pending.is_some_and(|t| t.elapsed() >= READ_TIMEOUT) {
-                    state.unreadable(&path);
+                if notice_kind.is_none()
+                    && state.pending.is_some_and(|t| t.elapsed() >= READ_TIMEOUT)
+                {
+                    state.unreadable(&path, ErrorKind::TimedOut);
                 }
                 let result = match result {
                     Ok((value, snapshot)) => {
@@ -234,14 +264,8 @@ impl Folder {
                         Ok(value)
                     }
                     Err(e) => {
-                        if refresh
-                            || e.chain().any(|cause| {
-                                cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                                    e.kind() == std::io::ErrorKind::PermissionDenied
-                                })
-                            })
-                        {
-                            let notice = state.unreadable(&path);
+                        if let Some(kind) = notice_kind {
+                            let notice = state.unreadable(&path, kind);
                             Err(e.context(notice))
                         } else {
                             Err(e)
@@ -267,7 +291,7 @@ impl Folder {
                 tokio::time::sleep_until(deadline.into()).await;
                 let mut state = folder.state.lock().unwrap();
                 if state.pending == Some(began) {
-                    state.unreadable(&timeout_path);
+                    state.unreadable(&timeout_path, ErrorKind::TimedOut);
                 }
             });
         }
@@ -285,7 +309,7 @@ impl Folder {
             let remaining = until.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 if started.elapsed() >= READ_TIMEOUT {
-                    state.unreadable(path);
+                    state.unreadable(path, ErrorKind::TimedOut);
                 }
                 break;
             }
@@ -305,17 +329,17 @@ impl Folder {
             if let Err(e) = self.start(&mut state, path, true, |path, _| {
                 Ok(((), Some(read_answers(path)?)))
             }) {
-                state.unreadable(path);
+                state.unreadable(path, ErrorKind::Other);
                 tracing::debug!("could not start deck refresh: {e}");
             }
         }
         if wait {
             state = self.wait(state, path, Instant::now() + READ_TIMEOUT);
             if state.pending.is_some() {
-                state.unreadable(path);
+                state.unreadable(path, ErrorKind::TimedOut);
             }
         } else if state.pending.is_some_and(|t| t.elapsed() >= READ_TIMEOUT) {
-            state.unreadable(path);
+            state.unreadable(path, ErrorKind::TimedOut);
         }
         let notice = match &state.notice {
             None if !state.answers.known => Some("Counting answers…".to_owned()),
@@ -332,14 +356,20 @@ impl Folder {
         let deadline = Instant::now() + READ_TIMEOUT;
         let mut state = self.wait(self.state.lock().unwrap(), path, deadline);
         if state.pending.is_some() {
-            bail!("{}", state.unreadable(path));
+            bail!("{}", state.unreadable(path, ErrorKind::TimedOut));
         }
         anyhow::ensure!(Instant::now() < deadline, "deck folder is busy");
         let rx = self.start(&mut state, path, false, move |path, _| work(path, deadline))?;
         drop(state);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
-            Err(_) => bail!("{}", self.state.lock().unwrap().unreadable(path)),
+            Err(_) => bail!(
+                "{}",
+                self.state
+                    .lock()
+                    .unwrap()
+                    .unreadable(path, ErrorKind::TimedOut)
+            ),
         }
     }
 }
@@ -754,6 +784,37 @@ fn append_answer_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_deck_folder_reports_disk_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing");
+        let (answers, notice) = DeckFolders::default().snapshot(&path, true);
+
+        assert!(!answers.known);
+        assert_eq!(
+            notice.unwrap(),
+            format!(
+                "Styrman can't read {} (folder not available: disk not connected?)",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn permission_denied_reports_privacy_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut state = FolderState::default();
+
+        assert_eq!(
+            state.unreadable(path, ErrorKind::PermissionDenied),
+            format!(
+                "Styrman can't read {} (macOS privacy: allow styrd Removable Volumes / Full Disk Access)",
+                path.display()
+            )
+        );
+    }
 
     fn png() -> Vec<u8> {
         // The 8-byte PNG signature is enough: the daemon serves bytes, it doesn't decode.
