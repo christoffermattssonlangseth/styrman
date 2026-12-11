@@ -213,6 +213,26 @@ pub enum ClientMsg {
     ListSessions,
     GetUsage,
     GetUsageQueue,
+    /// Estimated spend per day, per model and per session (answered with `UsageReport`).
+    GetUsageReport {
+        /// Minutes east of UTC, so days start at the phone's midnight.
+        #[serde(default)]
+        tz_offset_minutes: i32,
+    },
+    /// The routing rules and bias (answered with `Routing`).
+    GetRouting,
+    /// Edit one rule (`model`/`effort` "default": the agent's own); answered with `Routing`.
+    SetRoutingRule {
+        kind: crate::routing::WorkKind,
+        agent: AgentKind,
+        model: String,
+        effort: String,
+    },
+    SetRoutingBias {
+        bias: crate::routing::SizeBias,
+    },
+    /// Drop every edited rule, keeping the bias.
+    ResetRouting,
     DecideStart {
         id: String,
         choice: crate::usage::StartChoice,
@@ -664,6 +684,12 @@ pub enum ServerMsg {
     },
     UsageQueue {
         starts: Vec<crate::usage::QueuedStart>,
+    },
+    UsageReport {
+        report: crate::usage::UsageReport,
+    },
+    Routing {
+        routing: crate::routing::RoutingView,
     },
     StartQueued {
         start: crate::usage::QueuedStart,

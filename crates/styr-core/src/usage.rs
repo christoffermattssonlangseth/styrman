@@ -116,6 +116,40 @@ pub struct ModelUsage {
     pub usage: TokenUsage,
 }
 
+/// One local calendar day of estimated spend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DayUsage {
+    /// `YYYY-MM-DD` in the viewer's time zone.
+    pub date: String,
+    pub usage: TokenUsage,
+}
+
+/// One session in the Usage screen's top lists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCost {
+    pub session: SessionId,
+    pub agent: AgentKind,
+    pub model: Option<String>,
+    pub title: Option<String>,
+    pub usage: TokenUsage,
+    /// Why routing picked this model, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
+}
+
+/// Estimated usage for the app's Usage screen (`GetUsageReport`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageReport {
+    /// The last 14 days, oldest first, today last; days without usage are zero.
+    pub days: Vec<DayUsage>,
+    /// The same 14 days per model, dearest first.
+    pub models: Vec<ModelUsage>,
+    /// Dearest sessions since local midnight.
+    pub today: Vec<SessionCost>,
+    /// Dearest sessions in the last 7 local days (today included).
+    pub week: Vec<SessionCost>,
+}
+
 #[cfg(test)]
 mod token_usage_tests {
     use super::*;

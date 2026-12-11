@@ -832,6 +832,12 @@ struct SessionDetailView: View {
                             Label(why, systemImage: "ruler")
                         }
                     }
+                    if let cost = summary.tokenUsage?.estimateLabel {
+                        // Quiet, and said to be a guess: API rates, not a bill.
+                        Section("Cost so far") {
+                            Label("\(cost) estimated", systemImage: "dollarsign.circle")
+                        }
+                    }
                     Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }
                     if !connection.isDemo {
                         Toggle(isOn: Binding(get: { speaker.autoRead }, set: { on in

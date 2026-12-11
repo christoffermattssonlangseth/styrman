@@ -104,6 +104,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     /// The task size it was started with, the model and effort that gave, and why.
     var size: SizeChoice? = nil
     var formTitle: String? = nil
+    /// Estimated spend so far, from the agent's transcript (newer daemons).
+    var tokenUsage: TokenUsage? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -120,6 +122,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case ownBranchRepo = "own_branch_repo"
         case size
         case formTitle = "form_title"
+        case tokenUsage = "token_usage"
     }
 
     init(from decoder: Decoder) throws {
@@ -154,6 +157,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         ownBranchRepo = try c.decodeIfPresent(String.self, forKey: .ownBranchRepo)
         formTitle = try c.decodeIfPresent(String.self, forKey: .formTitle)
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
+        tokenUsage = (try? c.decodeIfPresent(TokenUsage.self, forKey: .tokenUsage)) ?? nil
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).
@@ -566,6 +570,10 @@ enum ServerMsg: Decodable, Sendable {
     case rules([Rule])
     /// The size → model table (Settings › Model by task size).
     case sizes(SizeTable)
+    /// Estimated spend per day, model and session (Settings › Usage).
+    case usageReport(UsageReport)
+    /// The routing rules and bias (Settings › Routing).
+    case routing(RoutingView)
     /// Every shared note and pending proposal on this machine (sent whenever they change).
     case notes([Note])
     /// The sailing game's board for a session's workspace (answers the asking phone only).
@@ -606,7 +614,7 @@ enum ServerMsg: Decodable, Sendable {
         case starts, start
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case rules, tasks, paused, ideas, briefs, brief, notes, table
+        case rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
         case sinceMs = "since_ms", items
@@ -684,6 +692,8 @@ enum ServerMsg: Decodable, Sendable {
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
         case "sizes": self = .sizes(try c.decode(SizeTable.self, forKey: .table))
+        case "usage_report": self = .usageReport(try c.decode(UsageReport.self, forKey: .report))
+        case "routing": self = .routing(try c.decode(RoutingView.self, forKey: .routing))
         case "forms": self = .forms(id: try c.decode(String.self, forKey: .id),
                                     reply: try c.decode(RunFormReply.self, forKey: .reply))
         case "jobs": self = .jobs(try JobsSnapshot(from: decoder))
@@ -774,6 +784,13 @@ enum ClientMsg: Encodable, Sendable {
     case getRules
     case setRule(scope: String, text: String)
     case getSizes
+    /// Estimated spend; days start at the phone's midnight (`tz_offset_minutes` east of UTC).
+    case getUsageReport(tzOffsetMinutes: Int)
+    case getRouting
+    /// `model` / `effort` "default": the agent's own.
+    case setRoutingRule(kind: WorkKind, agent: AgentKind, model: String, effort: String)
+    case setRoutingBias(RoutingBias)
+    case resetRouting
     /// One cell of the size table; `model` "default": the agent's own.
     case setSize(agent: AgentKind, size: TaskSize, model: String, effort: String?)
     /// Back to the defaults: one agent's sizes, or (nil) every agent's.
@@ -856,7 +873,8 @@ enum ClientMsg: Encodable, Sendable {
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
         case repo, key, pinned, job, run, sha256, worktree, action
-        case miles, coins, size, choice
+        case miles, coins, size, choice, bias
+        case tzOffsetMinutes = "tz_offset_minutes"
         case reminderMinutes = "reminder_minutes"
     }
 
@@ -1000,6 +1018,22 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("get_rules", forKey: .type)
         case .getSizes:
             try c.encode("get_sizes", forKey: .type)
+        case .getUsageReport(let offset):
+            try c.encode("get_usage_report", forKey: .type)
+            try c.encode(offset, forKey: .tzOffsetMinutes)
+        case .getRouting:
+            try c.encode("get_routing", forKey: .type)
+        case .setRoutingRule(let kind, let agent, let model, let effort):
+            try c.encode("set_routing_rule", forKey: .type)
+            try c.encode(kind.rawValue, forKey: .kind)
+            try c.encode(agent.rawValue, forKey: .agent)
+            try c.encode(model, forKey: .model)
+            try c.encode(effort, forKey: .effort)
+        case .setRoutingBias(let bias):
+            try c.encode("set_routing_bias", forKey: .type)
+            try c.encode(bias.rawValue, forKey: .bias)
+        case .resetRouting:
+            try c.encode("reset_routing", forKey: .type)
         case .setSize(let agent, let size, let model, let effort):
             try c.encode("set_size", forKey: .type)
             try c.encode(agent.rawValue, forKey: .agent)

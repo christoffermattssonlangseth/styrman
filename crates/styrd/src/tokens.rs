@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::sync::Arc;
 use styr_core::ids::{AgentKind, SessionId};
-use styr_core::usage::{ModelUsage, SessionUsage, TokenUsage, Tokens};
+use styr_core::usage::{
+    DayUsage, ModelUsage, SessionCost, SessionUsage, TokenUsage, Tokens, UsageReport,
+};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Cursor {
@@ -553,6 +555,103 @@ impl Daemon {
         });
         Ok(rows)
     }
+
+    /// Per-day, per-model and top-session estimates for the app's Usage screen.
+    /// Days follow the phone's clock (`tz_offset_minutes` east of UTC).
+    pub(crate) fn usage_report_at(
+        &self,
+        now: i64,
+        tz_offset_minutes: i32,
+    ) -> Result<UsageReport> {
+        const DAY: i64 = 86_400_000;
+        const TOP: usize = 10;
+        let offset = i64::from(tz_offset_minutes.clamp(-14 * 60, 14 * 60)) * 60_000;
+        let today = (now + offset).div_euclid(DAY);
+        let first = today - 13;
+        let since = first * DAY - offset;
+        let prices = self.token_prices();
+        let (totals, week, day) = {
+            let g = self.lock();
+            (
+                g.store.daily_token_totals(since, offset)?,
+                g.store.measured_sessions((today - 6) * DAY - offset)?,
+                g.store.measured_sessions(today * DAY - offset)?,
+            )
+        };
+        let mut per_day: BTreeMap<i64, Vec<(Option<String>, Tokens)>> = BTreeMap::new();
+        let mut per_model: BTreeMap<Option<String>, Tokens> = BTreeMap::new();
+        for (d, model, tokens) in totals {
+            if !(first..=today).contains(&d) {
+                continue;
+            }
+            per_model.entry(model.clone()).or_default().accumulate(tokens);
+            per_day.entry(d).or_default().push((model, tokens));
+        }
+        let days = (first..=today)
+            .map(|d| DayUsage {
+                date: civil_date(d),
+                usage: breakdown(&prices, per_day.remove(&d).unwrap_or_default())
+                    .0
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let mut models = breakdown(&prices, per_model.into_iter().collect()).1;
+        models.sort_by(|a, b| {
+            b.usage
+                .estimated_usd
+                .unwrap_or(-1.)
+                .total_cmp(&a.usage.estimated_usd.unwrap_or(-1.))
+        });
+        let top = |records: Vec<(SessionRecord, Option<styr_core::size::TaskSize>, Vec<(Option<String>, Tokens)>)>| {
+            let mut rows = vec![];
+            for (rec, _, counts) in records {
+                let (usage, models) = breakdown(&prices, counts);
+                if let Some(usage) = usage {
+                    let model = if models.len() == 1 {
+                        models[0].model.clone().or(rec.model.clone())
+                    } else {
+                        Some("multiple models".into())
+                    };
+                    rows.push(SessionCost {
+                        session: rec.id,
+                        agent: rec.native.agent,
+                        model,
+                        title: rec.title,
+                        usage,
+                        routing_reason: None,
+                    });
+                }
+            }
+            rows.sort_by(|a, b| {
+                b.usage
+                    .estimated_usd
+                    .unwrap_or(-1.)
+                    .total_cmp(&a.usage.estimated_usd.unwrap_or(-1.))
+            });
+            rows.truncate(TOP);
+            rows
+        };
+        let (mut week, mut today_rows) = (top(week), top(day));
+        let g = self.lock();
+        for row in week.iter_mut().chain(today_rows.iter_mut()) {
+            row.routing_reason = g
+                .store
+                .size_record(&row.session)
+                .ok()
+                .flatten()
+                .and_then(|r| r.choice.routing_reason);
+        }
+        Ok(UsageReport {
+            days,
+            models,
+            today: today_rows,
+            week,
+        })
+    }
+
+    pub(crate) fn usage_report(&self, tz_offset_minutes: i32) -> Result<UsageReport> {
+        self.usage_report_at(styr_core::event::now_ms(), tz_offset_minutes)
+    }
 }
 
 #[cfg(test)]
@@ -995,5 +1094,106 @@ pub(crate) async fn run(
             _ = stop.wait_for(|v| *v) => return,
             _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
         }
+    }
+}
+
+/// `YYYY-MM-DD` for a day count since 1970-01-01 (proleptic Gregorian).
+fn civil_date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use crate::store::Store;
+    use styr_core::ids::NativeSessionRef;
+    use styr_core::ipc::SessionUpdate;
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(11_016), "2000-02-29");
+        assert_eq!(civil_date(20_798), "2026-12-11");
+    }
+
+    #[test]
+    fn report_groups_by_local_day_model_and_session() {
+        const DAY: i64 = 86_400_000;
+        let now = 20_798 * DAY + 12 * 3_600_000; // 2026-12-11 12:00 UTC
+        let mut store = Store::open_in_memory().unwrap();
+        let mut ids = vec![];
+        for name in ["cheap", "dear"] {
+            let update = SessionUpdate::for_native(NativeSessionRef::new(AgentKind::Claude, name));
+            ids.push(store.upsert_session(&update, 1).unwrap().0.id);
+        }
+        let sample = |key: &str, model: &str, at: i64, input: u64| Sample {
+            key: key.into(),
+            turn: 1,
+            model: Some(model.into()),
+            at,
+            tokens: Tokens { input, ..Default::default() },
+        };
+        store
+            .save_token_samples(
+                &ids[0],
+                &Cursor::default(),
+                &[sample("a", "claude-sonnet", now, 1_000_000)],
+            )
+            .unwrap();
+        store
+            .save_token_samples(
+                &ids[1],
+                &Cursor::default(),
+                &[
+                    sample("a", "claude-opus", now - 3 * DAY, 1_000_000),
+                    sample("b", "claude-opus", now, 2_000_000),
+                    sample("old", "claude-opus", now - 20 * DAY, 9_000_000),
+                ],
+            )
+            .unwrap();
+        let mut routed = styr_core::size::SizeChoice::explicit(AgentKind::Claude, None, None);
+        routed.routing_reason = Some("design work".into());
+        store
+            .save_size_record(&crate::store::size_store::SizeRecord {
+                session: ids[1].clone(),
+                agent: AgentKind::Claude,
+                choice: routed,
+                reported_model: None,
+                repo: "/r".into(),
+                started_ms: 1,
+                asker: None,
+                resized_up: false,
+            })
+            .unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        let r = d.usage_report_at(now, 0).unwrap();
+        assert_eq!(r.days.len(), 14);
+        assert_eq!(r.days[13].date, "2026-12-11");
+        assert_eq!(r.days[0].date, "2026-11-28");
+        assert_eq!(r.days[13].usage.tokens.input, 3_000_000);
+        assert_eq!(r.days[10].usage.tokens.input, 1_000_000);
+        assert_eq!(r.days[12].usage.tokens.input, 0);
+        // The 20-day-old sample is outside the window.
+        assert_eq!(r.models.iter().map(|m| m.usage.tokens.input).sum::<u64>(), 4_000_000);
+        // Today: both sessions; the week also has nothing older than 6 days.
+        assert_eq!(r.today.len(), 2);
+        assert_eq!(r.week.len(), 2);
+        let dear = r.week.iter().find(|s| s.session == ids[1]).unwrap();
+        assert_eq!(dear.usage.tokens.input, 3_000_000);
+        assert_eq!(dear.routing_reason.as_deref(), Some("design work"));
+        assert!(r.week.iter().find(|s| s.session == ids[0]).unwrap().routing_reason.is_none());
+        // A phone two hours ahead is already on the next day.
+        let ahead = d.usage_report_at(now + 11 * 3_600_000, 120).unwrap();
+        assert_eq!(ahead.days[13].date, "2026-12-12");
+        assert_eq!(ahead.days[12].usage.tokens.input, 3_000_000);
     }
 }

@@ -142,6 +142,33 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    /// Token totals per local day and model since `since` (`offset_ms` east of UTC).
+    /// The day is the number of days since 1970-01-01 in that offset.
+    pub(crate) fn daily_token_totals(
+        &self,
+        since: i64,
+        offset_ms: i64,
+    ) -> Result<Vec<(i64, Option<String>, Tokens)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT (at+?2)/86400000 AS day,model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
+             FROM token_samples WHERE at>=?1 GROUP BY day,model ORDER BY day,model",
+        )?;
+        let mut rows = stmt.query(params![since, offset_ms])?;
+        let mut out = vec![];
+        while let Some(r) = rows.next()? {
+            out.push((
+                r.get(0)?,
+                r.get(1)?,
+                Tokens {
+                    input: r.get::<_, i64>(2)? as u64,
+                    output: r.get::<_, i64>(3)? as u64,
+                    cache_read: r.get::<_, i64>(4)? as u64,
+                    cache_write: r.get::<_, i64>(5)? as u64,
+                },
+            ));
+        }
+        Ok(out)
+    }
     /// One grouped scan for list/history requests, rather than a query per session.
     pub(crate) fn all_token_totals(
         &self,

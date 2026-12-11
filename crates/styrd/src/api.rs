@@ -1927,6 +1927,15 @@ impl Connection {
         send(tx, &reply).await
     }
 
+    fn routing_msg(&self) -> ServerMsg {
+        ServerMsg::Routing {
+            routing: self
+                .daemon
+                .routing_table()
+                .view(&self.daemon.size_table()),
+        }
+    }
+
     async fn task_reply(&self, tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
         self.orchestration_reply(tx, result.and_then(|_| self.daemon.tasks_message()))
             .await
@@ -1986,6 +1995,48 @@ impl Connection {
             ClientMsg::GetSizes => {
                 let table = self.daemon.size_table();
                 send(tx, &ServerMsg::Sizes { table }).await
+            }
+            ClientMsg::GetUsageReport { tz_offset_minutes } => {
+                let d = self.daemon.clone();
+                let reply = match tokio::task::spawn_blocking(move || {
+                    d.usage_report(tz_offset_minutes)
+                })
+                .await
+                {
+                    Ok(r) => r.map(|report| ServerMsg::UsageReport { report }),
+                    Err(e) => Err(e.into()),
+                };
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::GetRouting => {
+                let reply = Ok(self.routing_msg());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::SetRoutingRule {
+                kind,
+                agent,
+                model,
+                effort,
+            } => {
+                let reply = self
+                    .daemon
+                    .configure_routing(Some((kind, agent, model, effort)), false, None)
+                    .map(|_| self.routing_msg());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::SetRoutingBias { bias } => {
+                let reply = self
+                    .daemon
+                    .configure_routing(None, false, Some(bias))
+                    .map(|_| self.routing_msg());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::ResetRouting => {
+                let reply = self
+                    .daemon
+                    .configure_routing(None, true, None)
+                    .map(|_| self.routing_msg());
+                self.orchestration_reply(tx, reply).await
             }
             ClientMsg::SetSize {
                 agent,
@@ -3042,6 +3093,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::GetSessionBranches
         | ClientMsg::GetJobs { .. }
         | ClientMsg::GetSizes
+        | ClientMsg::GetUsageReport { .. }
+        | ClientMsg::GetRouting
         | ClientMsg::GetJobRunDiff { .. } => (Need::Read, None, ""),
         ClientMsg::ReviewSessionBranch { action, .. } => (
             if *action == styr_core::branches::BranchAction::Show { Need::Read } else { Need::Approve },
@@ -3092,6 +3145,10 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         // The size table picks every agent's model.
         | ClientMsg::SetSize { .. }
         | ClientMsg::ResetSizes { .. }
+        // So do the routing rules and bias.
+        | ClientMsg::SetRoutingRule { .. }
+        | ClientMsg::SetRoutingBias { .. }
+        | ClientMsg::ResetRouting
         | ClientMsg::AddNote { .. }
         | ClientMsg::EditNote { .. }
         | ClientMsg::DeleteNote { .. }

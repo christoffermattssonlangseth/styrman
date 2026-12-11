@@ -148,6 +148,17 @@ final class DaemonConnection {
     private(set) var rulesLoaded = false
     /// The size → model table, once asked for (nil: not yet, or a daemon from before sizes).
     private(set) var sizeTable: SizeTable?
+    /// Estimated spend, once asked for (nil: not yet, or a Mac from before it).
+    private(set) var usageReport: UsageReport?
+    /// The Mac does not know `get_usage_report` / `get_routing` (an older Styrman).
+    private(set) var costReportUnsupported = false
+    private(set) var routingUnsupported = false
+    /// The routing rules and bias, once asked for.
+    private(set) var routing: RoutingView?
+    /// The Mac's reason for refusing the last routing edit (its validation text).
+    private(set) var routingError: String?
+    /// A routing edit is on its way: its reply (or error) is for the Routing screen.
+    private(set) var routingEditing = false
     @ObservationIgnored private var formRequests: [String: CheckedContinuation<RunFormReply, Error>] = [:]
     private(set) var jobs: JobsSnapshot?
     private(set) var sessionBranches: [SessionBranch] = []
@@ -754,6 +765,12 @@ final class DaemonConnection {
             rulesLoaded = true
         case .sizes(let table):
             sizeTable = table
+        case .usageReport(let report):
+            usageReport = report
+        case .routing(let view):
+            routing = view
+            routingError = nil
+            routingEditing = false
         case .sessionBranches(let branches):
             sessionBranches = branches.filter { branchResults[$0.session]?.branch.review == nil }
             sessionBranchesSupported = true
@@ -866,6 +883,18 @@ final class DaemonConnection {
             }
             if message.contains("unknown variant `forms`") {
                 for id in Array(formRequests.keys) { failForm(id, "Update Styrman on this Mac to use saved forms.") }
+                break
+            }
+            if message.contains("unknown variant `get_usage_report`") { costReportUnsupported = true; break }
+            if message.contains("unknown variant `get_routing`") || message.contains("unknown variant `set_routing") {
+                routingUnsupported = true
+                routingEditing = false
+                break
+            }
+            // The Mac refused a routing edit: show its reason on the Routing screen.
+            if routingEditing {
+                routingError = message
+                routingEditing = false
                 break
             }
             // A daemon from before sizes: no Size picker, no Settings editor.
@@ -1218,6 +1247,40 @@ final class DaemonConnection {
         guard state == .connected else { return }
         send(.resetSizes(agent: agent))
     }
+
+    /// Estimated spend for the Usage screen (answered with `usageReport`).
+    func getUsageReport() {
+        guard state == .connected else { return }
+        send(.getUsageReport(tzOffsetMinutes: TimeZone.current.secondsFromGMT() / 60))
+    }
+
+    func getRouting() {
+        guard state == .connected else { return }
+        send(.getRouting)
+    }
+
+    func setRoutingRule(kind: WorkKind, agent: AgentKind, model: String, effort: String) {
+        guard state == .connected else { routingError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        routingError = nil
+        routingEditing = true
+        send(.setRoutingRule(kind: kind, agent: agent, model: model, effort: effort))
+    }
+
+    func setRoutingBias(_ bias: RoutingBias) {
+        guard state == .connected else { routingError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        routingError = nil
+        routingEditing = true
+        send(.setRoutingBias(bias))
+    }
+
+    func resetRouting() {
+        guard state == .connected else { routingError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        routingError = nil
+        routingEditing = true
+        send(.resetRouting)
+    }
+
+    func clearRoutingError() { routingError = nil }
 
     func setRule(scope: String, text: String) {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }

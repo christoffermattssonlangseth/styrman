@@ -232,3 +232,22 @@ the initial prompt of sessions it launches in repositories with enabled checks.
 The hint is labelled as a Styrman note and shown separately from the user message,
 even when the initial prompt also includes handoff notes or a context pack as
 Styrman background.
+
+## In the app
+
+Settings, under each machine, has **Usage** and **Routing** (on the native Mac,
+tabs in the Settings window).
+
+- **Usage** shows the estimated spend for today and the last 14 days (days start
+  at the phone's midnight), a bar per day, totals per model, and the dearest
+  sessions today and this week, with the routing reason when there is one. A
+  session's details (the menu in a conversation, the Mac inspector) show a quiet
+  “≈ $1.20 estimated”. All figures are API-rate estimates, not a bill; a trailing
+  `+` means some tokens had no configured price.
+- **Routing** lists each work kind's agent, model and effort, and the bias
+  (light, balanced, strong). Tap a rule to change it, or reset to the defaults;
+  the daemon's validation message is shown as it is. Changing rules needs the
+  same permission as editing Model by task size.
+
+The protocol is additive: `get_usage_report`, `get_routing`, `set_routing_rule`,
+`set_routing_bias`, `reset_routing`, answered with `usage_report` and `routing`.

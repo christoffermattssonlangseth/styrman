@@ -625,3 +625,44 @@ fn human_task_wire_shapes() {
     let parsed: styr_core::morning::MorningBrief = serde_json::from_value(brief.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), brief);
 }
+
+#[test]
+fn usage_report_and_routing_phone_shapes() {
+    use styr_core::phone::{ClientMsg, ServerMsg};
+    use styr_core::routing::{RoutingTable, SizeBias, WorkKind};
+    // An old app never sends the offset: it defaults to UTC.
+    let m: ClientMsg = serde_json::from_value(json!({"type": "get_usage_report"})).unwrap();
+    assert_eq!(m, ClientMsg::GetUsageReport { tz_offset_minutes: 0 });
+    let m: ClientMsg = serde_json::from_value(json!({"type": "set_routing_rule",
+        "kind": "plan_design", "agent": "claude", "model": "opus", "effort": "high"}))
+    .unwrap();
+    assert!(matches!(m, ClientMsg::SetRoutingRule { kind: WorkKind::PlanDesign, .. }));
+    let m: ClientMsg =
+        serde_json::from_value(json!({"type": "set_routing_bias", "bias": "balanced"})).unwrap();
+    assert_eq!(m, ClientMsg::SetRoutingBias { bias: SizeBias::Balanced });
+    let m: ClientMsg = serde_json::from_value(json!({"type": "reset_routing"})).unwrap();
+    assert_eq!(m, ClientMsg::ResetRouting);
+    assert_eq!(serde_json::to_value(ClientMsg::GetRouting).unwrap(), json!({"type": "get_routing"}));
+
+    let view = RoutingTable::default().view(&styr_core::size::SizeTable::default());
+    let wire = serde_json::to_value(ServerMsg::Routing { routing: view }).unwrap();
+    assert_eq!(wire["type"], "routing");
+    assert_eq!(wire["routing"]["bias"], "light");
+    let first = &wire["routing"]["rules"][0];
+    assert_eq!(first["kind"], "drive");
+    assert_eq!(first["agent"], "claude");
+    assert_eq!(first["overridden"], false);
+
+    let report = styr_core::usage::UsageReport {
+        days: vec![styr_core::usage::DayUsage {
+            date: "2026-12-11".into(),
+            usage: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let wire = serde_json::to_value(ServerMsg::UsageReport { report }).unwrap();
+    assert_eq!(wire["type"], "usage_report");
+    assert_eq!(wire["report"]["days"][0]["date"], "2026-12-11");
+    assert_eq!(wire["report"]["days"][0]["usage"]["estimated_usd"], serde_json::Value::Null);
+    assert!(wire["report"]["today"].as_array().unwrap().is_empty());
+}
