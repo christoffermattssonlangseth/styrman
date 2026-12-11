@@ -666,3 +666,53 @@ fn usage_report_and_routing_phone_shapes() {
     assert_eq!(wire["report"]["days"][0]["usage"]["estimated_usd"], serde_json::Value::Null);
     assert!(wire["report"]["today"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn ladder_fields_are_additive() {
+    use styr_core::ipc::{Request, SessionSummary};
+    let old: Request = serde_json::from_value(json!({
+        "op": "start_worktree_session", "agent": "claude", "cwd": "/repo",
+        "prompt": "fix", "base": null, "cmux_workspace": null, "launch_id": null
+    }))
+    .unwrap();
+    assert!(matches!(
+        old,
+        Request::StartWorktreeSession {
+            ladder_minutes: None,
+            ..
+        }
+    ));
+    let mut old = serde_json::to_value(old).unwrap();
+    assert!(old.get("ladder_minutes").is_none());
+    old["ladder_minutes"] = json!(15);
+    assert!(matches!(
+        serde_json::from_value::<Request>(old).unwrap(),
+        Request::StartWorktreeSession {
+            ladder_minutes: Some(15),
+            ..
+        }
+    ));
+
+    let mut summary = json!({
+        "id":"S2", "agent":"claude", "native_id":"native", "cwd":"/repo",
+        "title":null, "model":"sonnet", "shared":true, "status":"waiting",
+        "created_ms":1, "updated_ms":2, "last_seq":3
+    });
+    let old: SessionSummary = serde_json::from_value(summary.clone()).unwrap();
+    assert!(old.ladder.is_none());
+    assert!(serde_json::to_value(old).unwrap().get("ladder").is_none());
+    summary["ladder"] = json!({
+        "stuck_minutes":15, "steps":[
+        {"session":"S1","agent":"claude","choice":{"model":"haiku","effort":"low","size":"small","why":"routed"},"reason":"routed start","outcome":"checks failed",
+         "token_usage":{"tokens":{"input":100,"output":20,"cache_read":0,"cache_write":0},"estimated_usd":0.001}},
+        {"session":"S2","agent":"claude","choice":{"model":"sonnet","effort":"medium","size":"medium","why":"retry"},"reason":"checks failed"}
+    ]});
+    let summary: SessionSummary = serde_json::from_value(summary).unwrap();
+    let h = summary.ladder.unwrap();
+    assert_eq!(h.steps.len(), 2);
+    assert_eq!(h.steps[0].token_usage.as_ref().unwrap().tokens.input, 100);
+    assert_eq!(
+        h.label().as_deref(),
+        Some("escalated from haiku, low effort → sonnet, medium effort: checks failed")
+    );
+}

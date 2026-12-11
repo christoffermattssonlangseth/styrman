@@ -187,6 +187,7 @@ pub async fn run_with_adapters(
                 if let Err(e) = daemon::tokens::ensure_price_config(&dir) {
                     tracing::warn!(%e, "could not create token price config");
                 }
+                d.resume_standalone_ladders();
                 d.resume_nights();
             });
             let dispatcher = tokio::spawn(daemon::pipeline::run(daemon.clone(), stop_rx.clone()));

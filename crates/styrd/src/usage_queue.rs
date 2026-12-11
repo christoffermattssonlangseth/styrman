@@ -22,6 +22,10 @@ pub(crate) struct SessionLaunch {
     pub workspace: Option<String>,
     pub worktree: bool,
     pub base: Option<String>,
+    #[serde(default)]
+    pub ladder_minutes: Option<u32>,
+    #[serde(default)]
+    pub ladder_commit: Option<String>,
     pub size: sizes::SizeRequest,
     pub size_prompt: Option<String>,
     #[serde(default)]
@@ -68,6 +72,11 @@ pub(crate) enum Target {
         #[serde(default)]
         routed: Option<(AgentKind, SizeChoice)>,
     },
+    /// A retry whose owning runner must launch it with the original restrictions.
+    Ladder {
+        previous: SessionId,
+        owner: Option<String>,
+    },
     Night {
         id: String,
         index: u32,
@@ -77,8 +86,8 @@ pub(crate) enum Target {
 }
 
 impl Target {
-    fn is_night(&self) -> bool {
-        matches!(self, Self::Night { .. })
+    fn runner_owned(&self) -> bool {
+        matches!(self, Self::Night { .. } | Self::Ladder { .. })
     }
 }
 
@@ -231,6 +240,9 @@ impl Daemon {
                 .is_some_and(|owner| actor.as_ref().is_some_and(|p| p.id == *owner)),
             Target::Job { repo, .. } => self.may_act_on_jobs(actor.as_ref(), repo).is_ok(),
             Target::Night { .. } => false,
+            Target::Ladder { owner, .. } => owner
+                .as_ref()
+                .is_some_and(|owner| actor.as_ref().is_some_and(|p| p.id == *owner)),
         }
     }
 
@@ -406,6 +418,23 @@ impl Daemon {
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
         let cwd = crate::launcher::inside_home(Path::new(&launch.cwd))?;
+        if launch.ladder_minutes.is_some() && launch.ladder_commit.is_none() {
+            let spec = super::ladder::Standalone::resolve(
+                &cwd,
+                launch.base.as_deref(),
+                launch
+                    .prompt
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("ladder needs a task prompt")?,
+                launch.device.clone(),
+                launch.owner.clone(),
+                launch.workspace.clone(),
+            )?;
+            launch.cwd = spec.repo.to_string_lossy().into_owned();
+            launch.base = Some(spec.base);
+            launch.ladder_commit = Some(spec.commit);
+        }
         if let Some(area) = &launch.area
             && let Err(error) = super::context_packs::scope(&cwd, Some(area))
         {
@@ -551,7 +580,35 @@ impl Daemon {
                 ..launch.clone()
             });
         let goal = first.filter(|_| launch.goal || comparison.is_some());
-        let id = if launch.worktree {
+        let id = if let Some(minutes) = launch.ladder_minutes {
+            let spec = super::ladder::Standalone {
+                repo: Path::new(&launch.cwd).to_path_buf(),
+                base: launch.base.clone().context("ladder base missing")?,
+                commit: launch
+                    .ladder_commit
+                    .clone()
+                    .context("ladder commit missing")?,
+                prompt: launch.prompt.clone().context("ladder prompt missing")?,
+                device: launch.device.clone(),
+                owner: launch.owner.clone(),
+                workspace: launch.workspace.clone(),
+            };
+            ensure!(
+                crate::launcher::launchable_agents().contains(&agent),
+                "{agent} is not installed"
+            );
+            let choice = size.context("ladder needs a routed model size")?;
+            self.start_standalone_ladder(
+                agent,
+                choice,
+                minutes,
+                spec,
+                None,
+                true,
+                include_handoffs,
+                crate::launcher::open_terminal,
+            )?
+        } else if launch.worktree {
             self.start_worktree_session(
                 agent,
                 &launch.cwd,
@@ -629,7 +686,7 @@ impl Daemon {
         let pending = self.starts()?.into_values().any(|e| match e.start.state {
             StartState::Asking => e.start.deadline_ms.is_some_and(|at| at <= now),
             StartState::Waiting => e.start.reset_ms.is_some_and(|at| at <= now),
-            StartState::Ready => !e.target.is_night(),
+            StartState::Ready => !e.target.runner_owned(),
             StartState::Launching => false,
             _ => now - e.updated_ms >= KEEP_MS,
         });
@@ -669,7 +726,7 @@ impl Daemon {
                     e.updated_ms = now;
                     changed = true;
                 }
-                if e.start.state == StartState::Ready && !e.target.is_night() {
+                if e.start.state == StartState::Ready && !e.target.runner_owned() {
                     e.start.state = StartState::Launching;
                     e.updated_ms = now;
                     ready.push(e.clone());
@@ -759,7 +816,9 @@ impl Daemon {
                 &e.start.reason,
                 routed.as_ref(),
             ),
-            Target::Night { .. } => unreachable!("night runner owns its attempts"),
+            Target::Night { .. } | Target::Ladder { .. } => {
+                unreachable!("the owning runner launches these starts")
+            }
         }
     }
 
@@ -826,6 +885,120 @@ impl Daemon {
         Ok(())
     }
 
+    /// Claim a ladder retry, or leave it waiting for usage room. Unlike the
+    /// ordinary substitution path, a ladder's next rung is on the same agent.
+    /// Recheck at reset (including near-limit and reserve windows). Unknown
+    /// reset times are polled, never treated as permission to start.
+    pub(crate) fn claim_ladder_start(
+        &self,
+        previous: &SessionId,
+        agent: AgentKind,
+        unattended: bool,
+        fake: bool,
+        share: f64,
+    ) -> Result<Option<String>> {
+        let id = format!("ladder-{previous}");
+        let claim_key = format!("ladder.claimed.{previous}");
+        let already_claimed = self.lock().store.meta(&claim_key)?.is_some();
+        ensure!(!already_claimed, "ladder retry already claimed");
+        // A known reset is a real wait, not a reason to keep rereading the
+        // provider's logs on every owning-runner poll.
+        if self.usage_start(&id, None).is_ok_and(|s| {
+            s.state == StartState::Waiting && s.reset_ms.is_some_and(|t| t > now_ms())
+        }) {
+            return Ok(None);
+        }
+        let budget = if fake {
+            None
+        } else {
+            Some(self.budget_for_start(agent, false))
+        };
+        let now = now_ms();
+        let blocked = budget.as_ref().and_then(|b| {
+            let reading = b
+                .agents
+                .iter()
+                .find(|r| r.agent == crate::budget::agent_name(agent))?;
+            let reason = self
+                .usage_limit_reason(agent, b)
+                .or_else(|| unattended.then(|| self.reserve_reason(agent, b)).flatten())
+                .or_else(|| super::jobs::near_limit_at(reading, b.at_ms, share))?;
+            let reset = reading
+                .out
+                .as_ref()
+                .and_then(|o| o.until_ms)
+                .into_iter()
+                .chain(reading.windows.iter().filter_map(|w| w.resets_at_ms))
+                .filter(|t| *t > now)
+                .min()
+                .unwrap_or(now + 60_000);
+            Some((reason, reset))
+        });
+        let owner = self.session_owner(previous);
+        let (claim, changed) = self.edit_starts(|queue| {
+            if let Some(e) = queue.get_mut(&id) {
+                match e.start.state {
+                    StartState::Waiting if e.start.reset_ms.is_some_and(|t| t > now) => {
+                        return Ok((None, false));
+                    }
+                    StartState::Waiting | StartState::Ready => {}
+                    _ => anyhow::bail!("ladder retry already decided: {:?}", e.start.state),
+                }
+                e.updated_ms = now;
+                if let Some((reason, reset)) = blocked {
+                    e.start.state = StartState::Waiting;
+                    e.start.reason = reason;
+                    e.start.reset_ms = Some(reset);
+                    return Ok((None, true));
+                }
+                e.start.state = StartState::Launching;
+                return Ok((Some(id.clone()), true));
+            }
+            let (reason, reset_ms, state) = match blocked {
+                Some((reason, reset)) => (reason, Some(reset), StartState::Waiting),
+                None => ("ladder: next rung".into(), None, StartState::Launching),
+            };
+            let ready = state == StartState::Launching;
+            queue.insert(
+                id.clone(),
+                Entry {
+                    start: QueuedStart {
+                        id: id.clone(),
+                        title: format!("Escalation ladder retry · {}", previous),
+                        agent,
+                        substitute: None,
+                        reset_ms,
+                        deadline_ms: None,
+                        state,
+                        suggested: StartChoice::Wait,
+                        reason,
+                        routing_reason: None,
+                        note: None,
+                        session: None,
+                    },
+                    target: Target::Ladder {
+                        previous: previous.clone(),
+                        owner,
+                    },
+                    updated_ms: now,
+                    actual: agent,
+                    unattended,
+                    terminal: false,
+                },
+            );
+            Ok((ready.then_some(id.clone()), true))
+        })?;
+        if claim.is_some() {
+            // Written before opening a terminal. A pruned queue entry may not
+            // authorize another launch, even after a crash.
+            self.lock().store.set_meta(&claim_key, "yes")?;
+        }
+        if changed {
+            self.usage_queue_changed();
+        }
+        Ok(claim)
+    }
+
     pub(crate) fn claim_night_start(
         &self,
         id: &str,
@@ -855,6 +1028,9 @@ impl Daemon {
                 .filter(|e| e.start.state == StartState::Launching)
             {
                 e.start.state = StartState::Failed;
+                if matches!(e.target, Target::Ladder { .. }) {
+                    e.updated_ms = now_ms();
+                }
                 e.start.note = Some(
                     "The daemon restarted during launch. Check existing sessions before retrying."
                         .into(),
@@ -928,6 +1104,8 @@ mod tests {
                 workspace: None,
                 worktree: false,
                 base: None,
+                ladder_minutes: None,
+                ladder_commit: None,
                 size: sizes::SizeRequest::default(),
                 size_prompt: None,
                 routed: None,
@@ -951,6 +1129,58 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ladder_near_limit_waits_without_substitution_and_rechecks() {
+        use styr_core::budget::BudgetWindow;
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        let mut claude = AgentBudget::new("claude");
+        claude.add(BudgetWindow {
+            kind: "5h".into(),
+            used_fraction: 0.95,
+            resets_at_ms: Some(now + 60_000),
+            source: "fixture".into(),
+            observed_at_ms: now,
+            confidence: Default::default(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![claude],
+        });
+        let session = SessionId::from("fake-first");
+        assert!(
+            d.claim_ladder_start(&session, AgentKind::Claude, false, false, 0.90)
+                .unwrap()
+                .is_none()
+        );
+        let key = format!("ladder-{session}");
+        let start = d.usage_start(&key, None).unwrap();
+        assert_eq!(start.state, StartState::Waiting);
+        assert!(start.substitute.is_none());
+        d.tick_usage_queue_with(now + 60_001, |_| panic!("the runner owns ladder launches"))
+            .unwrap();
+        assert!(
+            d.claim_ladder_start(&session, AgentKind::Claude, false, false, 0.90)
+                .unwrap()
+                .is_none()
+        );
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![AgentBudget::new("claude")],
+        });
+        d.tick_usage_queue_with(now + 60_002, |_| panic!("the runner owns ladder launches"))
+            .unwrap();
+        assert_eq!(
+            d.claim_ladder_start(&session, AgentKind::Claude, false, false, 0.90)
+                .unwrap(),
+            Some(key.clone())
+        );
+        assert!(
+            d.claim_ladder_start(&session, AgentKind::Claude, false, false, 0.90)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1006,6 +1236,7 @@ mod tests {
                 terminal: false,
             },
             Request::StartWorktreeSession {
+                ladder_minutes: None,
                 agent: AgentKind::Claude,
                 auto_agent: false,
                 cwd: cwd.clone(),

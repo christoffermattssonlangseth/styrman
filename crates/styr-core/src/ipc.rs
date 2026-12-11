@@ -435,6 +435,8 @@ pub enum Request {
         action: crate::branches::BranchAction,
     },
     StartWorktreeSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ladder_minutes: Option<u32>,
         agent: AgentKind,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         auto_agent: bool,
@@ -949,6 +951,52 @@ impl SessionUpdate {
     }
 }
 
+/// A bounded Styrman-owned escalation, shared by both attempt sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LadderHistory {
+    pub stuck_minutes: u32,
+    pub steps: Vec<LadderStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LadderStep {
+    pub session: SessionId,
+    pub agent: AgentKind,
+    pub choice: crate::size::SizeChoice,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<crate::usage::TokenUsage>,
+}
+
+impl LadderHistory {
+    pub fn label(&self) -> Option<String> {
+        let [first, second] = self.steps.as_slice() else {
+            return None;
+        };
+        let describe = |step: &LadderStep| {
+            crate::size::SizeEntry {
+                model: step.choice.model.clone(),
+                effort: step.choice.effort.clone(),
+            }
+            .describe()
+        };
+        Some(format!(
+            "escalated from {} → {}: {}",
+            describe(first),
+            describe(second),
+            second.reason
+        ))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: SessionId,
@@ -1018,6 +1066,8 @@ pub struct SessionSummary {
     pub form_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<crate::usage::TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder: Option<LadderHistory>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

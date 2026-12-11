@@ -39,11 +39,24 @@ pub struct JobDef {
     pub size: Option<styr_core::size::SizeAsk>,
     /// Opt in to classifying an otherwise unsized job.
     pub routing: bool,
+    pub ladder: bool,
+    pub ladder_stuck_minutes: u32,
 }
 
-const KEYS: [&str; 11] = [
-    "name", "agent", "prompt", "schedule", "watch", "min_gap", "base", "budget", "enabled", "size",
+const KEYS: [&str; 13] = [
+    "name",
+    "agent",
+    "prompt",
+    "schedule",
+    "watch",
+    "min_gap",
+    "base",
+    "budget",
+    "enabled",
+    "size",
     "routing",
+    "ladder",
+    "ladder_stuck_minutes",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -429,6 +442,27 @@ fn job(mut t: Table) -> Result<JobDef, String> {
             ));
         }
     };
+    let ladder = match t.take("ladder") {
+        None => false,
+        Some((Value::Bool(b), _)) => b,
+        Some((v, n)) => {
+            return Err(format!(
+                "{}: ladder should be true or false, not {}",
+                job_at(n),
+                v.kind()
+            ));
+        }
+    };
+    let ladder_stuck_minutes = match t.take("ladder_stuck_minutes") {
+        None => super::super::ladder::DEFAULT_STUCK_MINUTES,
+        Some((Value::Int(n), _)) if n > 0 && n <= i64::from(u32::MAX) => n as u32,
+        Some((_, line)) => {
+            return Err(format!(
+                "{}: ladder_stuck_minutes must be a positive integer",
+                job_at(line)
+            ));
+        }
+    };
     Ok(JobDef {
         name,
         agent,
@@ -440,6 +474,8 @@ fn job(mut t: Table) -> Result<JobDef, String> {
         enabled,
         size,
         routing,
+        ladder,
+        ladder_stuck_minutes,
     })
 }
 

@@ -343,8 +343,14 @@ enum Cmd {
         wait_ok: bool,
         #[arg(long)]
         worktree: bool,
+        /// Start an isolated task with at most one stronger retry.
+        #[arg(long, conflicts_with_all = ["area", "pack"])]
+        ladder: bool,
+        /// Minutes without progress before retrying (with --ladder).
+        #[arg(long, requires = "ladder", value_parser = clap::value_parser!(u32).range(1..))]
+        stuck_minutes: Option<u32>,
         /// Local base branch (defaults to the current branch).
-        #[arg(long, requires = "worktree")]
+        #[arg(long)]
         base: Option<String>,
         /// claude, codex, agy, or auto (an explicit routing override, otherwise the installed, verified agent with most room).
         agent: String,
@@ -400,9 +406,10 @@ enum Cmd {
     },
     /// Show files on the phone, in this agent session: figures, screenshots, PDFs.
     /// Meant for agents, for something the user would want to see.
+    /// With --session and no files, show that session's summary.
     Show {
         /// Image files (png, jpg, gif, webp, heic, tiff, svg) or PDFs.
-        #[arg(required = true)]
+        #[arg(required_unless_present = "session")]
         files: Vec<std::path::PathBuf>,
         /// A line about what it shows.
         #[arg(long, short = 'm')]
@@ -1463,6 +1470,21 @@ fn main() -> Result<()> {
             let session = session
                 .map(|s| resolve_session(&s).map(|id| id.to_string()))
                 .transpose()?;
+            if files.is_empty() {
+                let id = session.context("give --session to show a session")?;
+                let Response::Sessions { sessions } = call(Request::ListSessions {
+                    include_unshared: true,
+                })?
+                else {
+                    bail!("unexpected status response");
+                };
+                let sessions: Vec<_> = sessions
+                    .into_iter()
+                    .filter(|s| s.id.as_str() == id)
+                    .collect();
+                print_sessions(&sessions, true);
+                return Ok(());
+            }
             let n = files.len();
             for (i, f) in files.into_iter().enumerate() {
                 let path = std::fs::canonicalize(&f)
@@ -1568,6 +1590,8 @@ fn main() -> Result<()> {
             dir,
             prompt,
             worktree,
+            ladder,
+            stuck_minutes,
             base,
             sized,
             wait_ok,
@@ -1593,8 +1617,15 @@ fn main() -> Result<()> {
                 effort,
             } = sized;
             let terminal = usage_cli::terminal();
-            let request = if worktree {
+            if ladder && prompt.is_none() {
+                bail!("--ladder requires a task prompt");
+            }
+            if base.is_some() && !worktree && !ladder {
+                bail!("--base requires --worktree or --ladder");
+            }
+            let request = if worktree || ladder {
                 Request::StartWorktreeSession {
+                    ladder_minutes: ladder.then_some(stuck_minutes.unwrap_or(15)),
                     agent,
                     auto_agent,
                     cwd,
@@ -2052,6 +2083,43 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
             model_column(s),
             cwd
         );
+        if let Some(ladder) = &s.ladder {
+            if let Some(label) = ladder.label() {
+                println!("{:<10} {label}", "");
+            }
+            for (index, step) in ladder.steps.iter().enumerate() {
+                let cost = step
+                    .token_usage
+                    .as_ref()
+                    .map(|t| {
+                        let price = t
+                            .estimated_usd
+                            .map(|usd| format!("estimated ${usd:.4}"))
+                            .unwrap_or_else(|| "price unavailable".into());
+                        format!(
+                            "{} in / {} out / {} cached reads / {} cache writes · {price}{}",
+                            t.tokens.input,
+                            t.tokens.output,
+                            t.tokens.cache_read,
+                            t.tokens.cache_write,
+                            if t.has_unpriced_models {
+                                " (unpriced models)"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .unwrap_or_else(|| "cost unavailable".into());
+                println!(
+                    "{:<10} step {}: {} · {} · {}",
+                    "",
+                    index + 1,
+                    step.choice.why,
+                    step.outcome.as_deref().unwrap_or("running"),
+                    cost
+                );
+            }
+        }
         if let Some(c) = &s.size {
             if let Some(reason) = &c.routing_reason {
                 println!("{:<10} {reason}", "");
@@ -2988,6 +3056,46 @@ mod tests {
         assert_eq!(sized.size, Some(styr_core::size::SizeAsk::Auto));
         assert_eq!(sized.model.as_deref(), Some("gpt-x"));
         assert!(Cli::try_parse_from(["styr", "new", "claude", "--size", "huge"]).is_err());
+    }
+
+    #[test]
+    fn new_ladder_and_show_session_parse() {
+        let cli = Cli::try_parse_from([
+            "styr",
+            "new",
+            "claude",
+            "--ladder",
+            "--stuck-minutes",
+            "7",
+            "--base",
+            "main",
+            "fix typo",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::New {
+                ladder: true,
+                stuck_minutes: Some(7),
+                base: Some(_),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "styr",
+                "new",
+                "claude",
+                "--ladder",
+                "--stuck-minutes",
+                "0",
+                "fix"
+            ])
+            .is_err()
+        );
+        assert!(
+            matches!(Cli::try_parse_from(["styr", "show", "--session", "S"]).unwrap().cmd, Cmd::Show { files, .. } if files.is_empty())
+        );
     }
 
     #[test]

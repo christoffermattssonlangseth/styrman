@@ -19,6 +19,24 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(try decode(DeckState.self, #""expired""#) == .expired)
     }
 
+    @Test func escalationLadderIsAdditive() throws {
+        let old = #"{"id":"S","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0}"#
+        #expect(try decode(SessionSummary.self, old).ladder == nil)
+        let current = #"""
+        {"id":"S2","agent":"claude","native_id":"n2","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0,
+        "ladder":{"stuck_minutes":15,"steps":[
+          {"session":"S1","agent":"claude","choice":{"size":"small","model":"haiku","effort":"low","why":"routed"},"reason":"routed start","outcome":"checks failed",
+           "token_usage":{"tokens":{"input":100,"output":20,"cache_read":0,"cache_write":0},"estimated_usd":0.001}},
+          {"session":"S2","agent":"claude","choice":{"size":"medium","model":"sonnet","effort":"medium","why":"retry"},"reason":"checks failed"}
+        ]}}
+        """#
+        let summary = try decode(SessionSummary.self, current)
+        #expect(summary.ladder?.steps.count == 2)
+        #expect(summary.ladder?.steps.first?.tokenUsage?.tokens.input == 100)
+        #expect(summary.ladder?.label == "escalated from haiku, low effort → sonnet, medium effort: checks failed")
+        #expect(summary.ladder?.steps.last?.tokenUsage == nil)
+    }
+
     @Test func toolCallDecodes() throws {
         let e = try decode(Event.self, event(7, #"""
         {"type":"tool_call","call":"toolu_1",

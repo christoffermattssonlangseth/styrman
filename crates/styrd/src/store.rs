@@ -132,6 +132,7 @@ pub(crate) struct SummaryRow {
     pub form_title: Option<String>,
     pub name: Option<String>,
     pub started_by: Option<SessionId>,
+    pub ladder: Option<styr_core::ipc::LadderHistory>,
 }
 
 pub struct Store {
@@ -983,13 +984,16 @@ impl Store {
 
     pub(crate) fn summary_rows(&self) -> Result<Vec<SummaryRow>> {
         let sql = "SELECT s.*, b.data AS branch_data, sz.data AS size_data,
-                    f.title AS form_title, n.value AS custom_name, h.value AS summary_helper_id
+                    f.title AS form_title, n.value AS custom_name, h.value AS summary_helper_id,
+                    lh.value AS ladder_data
              FROM sessions s
              LEFT JOIN session_branches b ON b.session = s.id
              LEFT JOIN session_sizes sz ON sz.session = s.id
              LEFT JOIN form_runs f ON f.session = s.id
              LEFT JOIN meta n ON n.key = 'name.' || s.id
              LEFT JOIN meta h ON h.key = 'helper_of.' || s.id
+             LEFT JOIN meta lk ON lk.key = 'ladder.link.' || s.id
+             LEFT JOIN meta lh ON lh.key = 'ladder.history.' || lk.value
              ORDER BY s.updated_ms DESC";
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {
@@ -1003,6 +1007,7 @@ impl Store {
                 form_title: optional("form_title"),
                 name: optional("custom_name").filter(|n| !n.is_empty()),
                 started_by: optional("summary_helper_id").map(SessionId::new),
+                ladder: optional("ladder_data").and_then(|data| serde_json::from_str(&data).ok()),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

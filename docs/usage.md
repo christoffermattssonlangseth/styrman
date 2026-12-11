@@ -75,8 +75,8 @@ A plain start with no brief or explicit size/model/effort passes no model or
 effort flags: the agent uses its own defaults.
 
 Jobs and exploratory nights without a size stay on their configured agent's
-own defaults, without classification. Opt in per job with `routing = true`
-in `.styrman/jobs.toml`, or per exploratory night with `routing: true` in
+own defaults, without classification. Opt in per job with `routing = true` (or `ladder = true`)
+in `.styrman/jobs.toml`, or per exploratory night with `routing: true` (or `ladder: true`) in
 `.styrman/nights/<name>.yaml`. Alternatively specify `size = "small"` (TOML)
 or `size: small` (YAML); `small`, `medium`, `large` and `auto` all apply
 the routing/size policy. These settings never replace the job's or attempt's
@@ -187,7 +187,7 @@ An area that is a name rather than a tracked repo-relative path invalidates
 against the whole repository. Untracked files do not count as dirty; changes to
 tracked files generate fresh context without caching it. A clean checkout can
 reuse its previous pack.
-Packs are not yet used automatically by jobs, nights or escalation ladders.
+Packs are not used automatically by jobs, nights or escalation ladders; a ladder carries a short note of the earlier attempt instead.
 
 ## Transcript token accounting
 
@@ -251,3 +251,75 @@ tabs in the Settings window).
 
 The protocol is additive: `get_usage_report`, `get_routing`, `set_routing_rule`,
 `set_routing_bias`, `reset_routing`, answered with `usage_report` and `routing`.
+
+## Escalation ladder
+
+For a task started by Styrman, a ladder can spend one more attempt on a
+stronger rung when the routed attempt couldn't finish. It never starts a
+third attempt. Use:
+
+```sh
+styr new claude --ladder "Fix the parser typo"
+styr new auto --ladder --stuck-minutes 10 --base main "Implement the parser option"
+```
+
+`--ladder` requires a brief and a Git repository; it implies an isolated
+worktree. It uses the normal routing table and bias (light by default).
+`--size`, `--model` and `--effort` still select the original model. The
+retry uses the next distinct rung for that same provider: small → medium →
+judgment → large, skipping identical model/effort pairs. If already on the
+largest rung, it records the result without retrying.
+
+For recurring jobs, opt in per job in `.styrman/jobs.toml`:
+
+```toml
+ladder = true
+ladder_stuck_minutes = 15
+```
+
+For exploratory nights, opt in per plan in `.styrman/nights/<name>.yaml`:
+
+```yaml
+ladder: true
+ladder_stuck_minutes: 15
+```
+
+Jobs and nights remain off by default; opting in also enables routing for
+otherwise unsized starts. Confirm nights run fixed evaluation commands, not
+agent attempts. Accepted run forms use the ladder by default, using their
+configured agent, size and first-start worktree setting; set
+`ladder_stuck_minutes` in a form definition to override 15 minutes.
+
+A retry is considered when the configured repository checks fail or time
+out, when three distinct failures repeat the same error, when no progress
+event arrives for 15 minutes (configurable as above), or when the agent
+ends its reply with the Styrman technical-inability marker
+`[styrman: cannot complete]`. Waiting for an explicit approval, an interrupted
+turn, a denied permission, or a check that cannot run is not itself grounds
+for escalation. A ladder runs only explicit `.styrman/checks.toml` checks
+from the original repository, including on no-change completions. Night
+checks still run confined, with the night's existing restrictions.
+
+The first attempt's terminal is stopped before its retry opens. The retry
+uses a new worktree from the exact original base commit, never copies the
+failed attempt's edits, and receives bounded Styrman background with its
+recent actions/last reply and failure reason. The first attempt's work is
+kept for inspection. Forms explicitly configured to run in the checkout
+still start there; only their retry is isolated. Other ladder attempts
+are isolated from the start. Jobs and nights retain their existing time and
+unattended permission limits across both attempts.
+
+A retry waits in the existing Usage queue if the same agent is near its
+limit (or at the unattended reserve). It does not substitute a different
+provider. A queue row can be canceled through the existing usage controls.
+Usage is rechecked at reset; unknown reset times are polled. A restart during
+a launch fails closed, so Styrman does not start a second copy.
+
+Both session summaries contain the ladder steps, their model/effort, reason,
+outcome, branch/worktree, and transcript token totals through the attempt's
+finish time with estimated equivalent
+API cost when available. These are the same accounting estimates as
+`styr usage sessions`, not subscription charges. An unavailable transcript
+has no recorded cost, not a zero cost. See the escalation in the session's
+model menu, `styr status` (including `--json`), or
+`styr show --session <id>`.

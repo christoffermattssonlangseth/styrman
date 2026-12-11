@@ -106,6 +106,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var formTitle: String? = nil
     /// Estimated spend so far, from the agent's transcript (newer daemons).
     var tokenUsage: TokenUsage? = nil
+    var ladder: LadderHistory? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -123,6 +124,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case size
         case formTitle = "form_title"
         case tokenUsage = "token_usage"
+        case ladder
     }
 
     init(from decoder: Decoder) throws {
@@ -158,6 +160,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         formTitle = try c.decodeIfPresent(String.self, forKey: .formTitle)
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
         tokenUsage = (try? c.decodeIfPresent(TokenUsage.self, forKey: .tokenUsage)) ?? nil
+        ladder = try? c.decodeIfPresent(LadderHistory.self, forKey: .ladder)
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).
@@ -1673,6 +1676,59 @@ struct SizeChoice: Codable, Hashable, Sendable {
     /// "Small · haiku · low", for a header chip.
     var short: String {
         [size?.label, model, effort].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// Both attempts of a Styrman-owned bounded retry. Missing on older daemons.
+struct LadderHistory: Codable, Hashable, Sendable {
+    let stuckMinutes: UInt32
+    let steps: [LadderStep]
+
+    enum CodingKeys: String, CodingKey { case stuckMinutes = "stuck_minutes", steps }
+
+    var label: String? {
+        guard steps.count == 2 else { return nil }
+        func model(_ step: LadderStep) -> String {
+            let name = step.choice.model ?? "default model"
+            return step.choice.effort.map { "\(name), \($0) effort" } ?? name
+        }
+        return "escalated from \(model(steps[0])) → \(model(steps[1])): \(steps[1].reason)"
+    }
+}
+
+struct LadderStep: Codable, Hashable, Sendable {
+    let session: String
+    let agent: AgentKind
+    let choice: SizeChoice
+    let reason: String
+    let outcome: String?
+    let finishedMs: Int64?
+    let branch: String?
+    let worktree: String?
+    let tokenUsage: LadderTokenUsage?
+
+    enum CodingKeys: String, CodingKey {
+        case session, agent, choice, reason, outcome, branch, worktree
+        case finishedMs = "finished_ms"
+        case tokenUsage = "token_usage"
+    }
+}
+
+struct LadderTokenUsage: Codable, Hashable, Sendable {
+    struct Tokens: Codable, Hashable, Sendable {
+        let input: UInt64
+        let output: UInt64
+        let cacheRead: UInt64
+        let cacheWrite: UInt64
+        enum CodingKeys: String, CodingKey {
+            case input, output, cacheRead = "cache_read", cacheWrite = "cache_write"
+        }
+    }
+    let tokens: Tokens
+    let estimatedUsd: Double?
+    let hasUnpricedModels: Bool?
+    enum CodingKeys: String, CodingKey {
+        case tokens, estimatedUsd = "estimated_usd", hasUnpricedModels = "has_unpriced_models"
     }
 }
 
