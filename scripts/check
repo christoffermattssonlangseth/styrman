@@ -4,18 +4,24 @@
 #   scripts/check          Rust tests (workspace minus the styr crate, then styr's unit tests)
 #   scripts/check build    compile only (add `app` to also build the iOS app)
 #   scripts/check app      iOS unit tests on an available iPhone simulator
+#   scripts/check defaults stored app settings' defaults vs ios/settings-defaults.txt (--update to rewrite)
+#   scripts/check removals [base]  what a branch removes or hides (views, texts, settings, CLI flags, docs)
 # Honors CARGO_TARGET_DIR and DERIVED_DATA. Never runs styr's integration tests (hook_e2e hangs).
 set -u
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 2
 
-mode=rust; with_app=0
+mode=rust; with_app=0; update=0; base=
 for a in "$@"; do
   case "$a" in
     build) mode=build ;;
     app) if [ "$mode" = build ]; then with_app=1; else mode=app; fi ;;
     rust) mode=rust ;;
-    -h|--help) sed -n 2,7p "$0"; exit 0 ;;
-    *) echo "usage: scripts/check [build] [app]" >&2; exit 2 ;;
+    defaults) mode=defaults ;;
+    removals) mode=removals ;;
+    --update) update=1 ;;
+    -h|--help) sed -n 2,9p "$0"; exit 0 ;;
+    *) if [ "$mode" = removals ]; then base=$a
+       else echo "usage: scripts/check [build] [app] | defaults [--update] | removals [base]" >&2; exit 2; fi ;;
   esac
 done
 
@@ -111,9 +117,67 @@ run_app() {
   fi
 }
 
+# Every @AppStorage key with its default, one per line: what people get before
+# they open Settings. A change here changes the app for everyone; it needs the
+# owner's OK (see AGENTS.md), then `scripts/check defaults --update`.
+settings_defaults() {
+  grep -rhoE '@AppStorage\([^)]*\)[^=]*=[^/{]*' ios --include='*.swift' \
+    | grep -v '/Tests/' \
+    | sed -E 's/@AppStorage\(([^)]*)\)[^=]*= *(.*)/\1 = \2/; s/[[:space:]]+$//' \
+    | sort -u
+}
+
+run_defaults() {
+  local pinned=ios/settings-defaults.txt
+  if [ $update = 1 ]; then settings_defaults > "$pinned"; echo "[defaults] wrote $pinned"; return; fi
+  if diff -u "$pinned" <(settings_defaults) > "$tmp/defaults.diff"; then
+    echo "[defaults] ok: $(wc -l < "$pinned" | tr -d ' ') settings unchanged"
+  else
+    sed -n '3,$p' "$tmp/defaults.diff" | grep -E '^[-+]' | trim
+    echo "[defaults] CHANGED: a setting's default or key moved. Needs the owner's OK; then scripts/check defaults --update"
+    fail=1
+  fi
+}
+
+# What a branch takes away. Informational (exit 0): every line is something a
+# reviewer must account for, because nothing else fails when a view, a setting
+# or a documented feature quietly disappears.
+run_removals() {
+  local b=${base:-$(git rev-parse --verify -q origin/main >/dev/null && echo origin/main || echo main)}
+  local d="$tmp/removals.diff"
+  git diff -U0 "$b...HEAD" -- ios crates/styr/src README.md docs > "$d"
+  # Lines removed and not added back anywhere (moves don't count).
+  grep -E '^\+[^+]' "$d" | cut -c2- | sed -E 's/^[[:space:]]+//' | sort -u > "$tmp/added"
+  awk '/^\+\+\+ b\//{f=substr($2,3)} /^-[^-]/{l=substr($0,2); sub(/^[[:space:]]+/,"",l); print f "\t" l}' "$d" \
+    | sort -t$'\t' -k2 -u > "$tmp/removed"
+  local ui='(Text|Label|Button|Toggle|Picker|Image|NavigationLink|Section|Menu|ShareLink)\(|struct [A-Za-z]+: View|@AppStorage|keyboardShortcut|^[A-Z][A-Za-z]+\((width|working|session|graph|summary)'
+  local cli='#\[(arg|command)|^[A-Z][A-Za-z]+ *(\{|,|\()'
+  local n=0
+  while IFS=$'\t' read -r f l; do
+    grep -qxF -- "$l" "$tmp/added" && continue
+    case "$f" in
+      ios/*Tests/*) continue ;;
+      ios/*.swift) echo "$l" | grep -qE "$ui" || continue ;;
+      crates/styr/src/main.rs) echo "$l" | grep -qE "$cli" || continue ;;
+      crates/*) continue ;;
+      *.md) echo "$l" | grep -qE '^(#|[-*] |\|)' || continue ;;
+      *) continue ;;
+    esac
+    echo "  removed  $f: $l" | trim; n=$((n+1))
+  done < "$tmp/removed"
+  # New conditions around existing views can hide them on some devices (the boat).
+  awk '/^\+\+\+ b\//{f=substr($2,3)} /^\+[^+]/{l=substr($0,2); sub(/^[[:space:]]+/,"",l); print f "\t" l}' "$d" \
+    | grep -E '^ios/[^	]*\.swift	(if|} else if|#if|\.opacity\(0|\.hidden\(|guard).*(sizeClass|compact|keyboard|isPhone|os\(|Catalyst|horizontalSizeClass|verticalSizeClass|dynamicTypeSize)' \
+    | grep -v Tests/ | while IFS=$'\t' read -r f l; do echo "  hides?   $f: $l" | trim; done > "$tmp/hides"
+  cat "$tmp/hides"; n=$((n + $(wc -l < "$tmp/hides")))
+  echo "[removals] $n item(s) vs $b: each needs a reason in the review (asked for, or moved elsewhere)"
+}
+
 case "$mode" in
+  defaults) run_defaults ;;
+  removals) run_removals ;;
   rust) run_rust ;;
   build) run_rust; [ $with_app = 1 ] && run_app ;;
-  app) run_app ;;
+  app) run_defaults; run_app ;;
 esac
 exit $fail
