@@ -662,6 +662,7 @@ fn record(i: u32, agent: AgentKind, log: Option<&str>, commits: u32) -> AttemptR
         used_ms: 0,
         eval_changed: None,
         left_branch: false,
+        ladder_retry: None,
     }
 }
 
@@ -879,6 +880,90 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
 
 fn write_plan(repo: &Path, name: &str, text: &str) {
     std::fs::write(repo.join(format!(".styrman/nights/{name}.yaml")), text).unwrap();
+}
+
+#[tokio::test]
+async fn ladder_night_retries_from_same_base_with_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    // Exercise the explicit inability signal without needing a check sandbox.
+    std::fs::remove_file(r.join(".styrman/checks.toml")).unwrap();
+    write_plan(
+        &r,
+        "ladder",
+        "kind: explore\ndirection: Fix typo.\nagents: { claude: 1 }\nsize: small\nladder: true\n",
+    );
+    sh(&r, &["add", "-A"]);
+    sh(&r, &["commit", "-q", "-m", "plan"]);
+    let base = git(&r, &["rev-parse", "HEAD"]).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(
+        Vec::<(SessionId, PathBuf, String)>::new(),
+    ));
+    let calls = seen.clone();
+    let expected = base.clone();
+    let d = daemon(
+        &tmp.path().join("data"),
+        Arc::new(move |d, session, tree, _, prompt| {
+            assert_eq!(git(tree, &["rev-parse", "HEAD"]).unwrap(), expected);
+            assert_eq!(
+                std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+                "one\n"
+            );
+            let mut calls = calls.lock().unwrap();
+            let n = calls.len();
+            calls.push((session.clone(), tree.to_path_buf(), prompt.to_owned()));
+            let reply = if n == 0 {
+                "The first approach didn't work. [styrman: cannot complete]"
+            } else {
+                commit_in(tree, "a.txt", "two\n");
+                "Finished"
+            };
+            let summary = d.summary(session).unwrap().unwrap();
+            let native = NativeSessionRef::new(summary.agent, summary.native_id);
+            let update = SessionUpdate::for_native(native.clone());
+            let events = super::super::super::ladder::fake_claude_events(
+                session,
+                &native,
+                tree,
+                Some(reply),
+            )
+            .unwrap();
+            d.ingest(&update, EventSource::Hook, events).unwrap();
+            d.ingest(
+                &update,
+                EventSource::Hook,
+                vec![EventKind::SessionEnded { reason: None }],
+            )
+            .unwrap();
+            None
+        }),
+    );
+    let started = d.night_start(Some(&r), "ladder", None).unwrap();
+    let n = settle(&d, &started.summary.id).await;
+    assert_eq!(
+        n.summary.state,
+        NightState::Reported,
+        "{:?}",
+        n.summary.error
+    );
+    let calls = seen.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "detail: {:?}; record: {:?}; history: {:?}",
+        n.summary.attempts,
+        d.explore_row(&n.summary.id).unwrap().attempts,
+        d.ladder_history(&calls[0].0)
+    );
+    assert_ne!(calls[0].1, calls[1].1);
+    assert!(calls[1].2.contains("Previous attempt"));
+    assert!(calls[1].2.contains("agent could not complete"));
+    let h = d.summary(&calls[1].0).unwrap().unwrap().ladder.unwrap();
+    assert_eq!(h.steps.len(), 2);
+    assert_eq!(h.steps[0].choice.model.as_deref(), Some("haiku"));
+    assert_eq!(h.steps[1].choice.model.as_deref(), Some("sonnet"));
+    assert_eq!(h.steps[1].outcome.as_deref(), Some("completed"));
+    assert_eq!(git(&r, &["rev-parse", "HEAD"]).unwrap(), base);
 }
 
 async fn settle(d: &Arc<Daemon>, id: &str) -> NightDetail {

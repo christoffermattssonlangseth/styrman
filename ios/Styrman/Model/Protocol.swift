@@ -58,6 +58,29 @@ enum JSONValue: Codable, Hashable, Sendable {
 
 // MARK: - Sessions
 
+struct LongSessionState: Codable, Hashable, Sendable {
+    struct CacheOffer: Codable, Hashable, Sendable {
+        let id: String
+        let contextTokens: UInt64
+        let deadlineMs: Int64
+        let resumeUSD: Double?
+        enum CodingKeys: String, CodingKey {
+            case id, contextTokens = "context_tokens", deadlineMs = "deadline_ms", resumeUSD = "resume_usd"
+        }
+    }
+    let warning: String?
+    let cache: CacheOffer?
+    let preparing: Bool?
+    let replacement: String?
+    let replacementReady: Bool?
+    let error: String?
+    let movedPromptIDs: [String]?
+    enum CodingKeys: String, CodingKey {
+        case warning, cache, preparing, replacement, error
+        case replacementReady = "replacement_ready", movedPromptIDs = "moved_prompt_ids"
+    }
+}
+
 struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let agent: AgentKind
@@ -104,6 +127,12 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     /// The task size it was started with, the model and effort that gave, and why.
     var size: SizeChoice? = nil
     var formTitle: String? = nil
+    /// Estimated spend so far, from the agent's transcript (newer daemons).
+    var tokenUsage: TokenUsage? = nil
+    var ladder: LadderHistory? = nil
+    var longSession: LongSessionState? = nil
+    var autoFresh = false
+    var freshStateFolder: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -120,6 +149,10 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case ownBranchRepo = "own_branch_repo"
         case size
         case formTitle = "form_title"
+        case tokenUsage = "token_usage"
+        case ladder
+        case longSession = "long_session"
+        case autoFresh = "auto_fresh", freshStateFolder = "fresh_state_folder"
     }
 
     init(from decoder: Decoder) throws {
@@ -153,7 +186,12 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         ownBranch = try c.decodeIfPresent(String.self, forKey: .ownBranch)
         ownBranchRepo = try c.decodeIfPresent(String.self, forKey: .ownBranchRepo)
         formTitle = try c.decodeIfPresent(String.self, forKey: .formTitle)
+        longSession = try? c.decodeIfPresent(LongSessionState.self, forKey: .longSession)
+        autoFresh = (try? c.decodeIfPresent(Bool.self, forKey: .autoFresh)) ?? false
+        freshStateFolder = try? c.decodeIfPresent(String.self, forKey: .freshStateFolder)
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
+        tokenUsage = (try? c.decodeIfPresent(TokenUsage.self, forKey: .tokenUsage)) ?? nil
+        ladder = try? c.decodeIfPresent(LadderHistory.self, forKey: .ladder)
     }
 
     /// Can be ended from the phone: running in `styr <agent>` (or already over).
@@ -566,6 +604,10 @@ enum ServerMsg: Decodable, Sendable {
     case rules([Rule])
     /// The size → model table (Settings › Model by task size).
     case sizes(SizeTable)
+    /// Estimated spend per day, model and session (Settings › Usage).
+    case usageReport(UsageReport)
+    /// The routing rules and bias (Settings › Routing).
+    case routing(RoutingView)
     /// Every shared note and pending proposal on this machine (sent whenever they change).
     case notes([Note])
     /// The sailing game's board for a session's workspace (answers the asking phone only).
@@ -606,7 +648,7 @@ enum ServerMsg: Decodable, Sendable {
         case starts, start
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case rules, tasks, paused, ideas, briefs, brief, notes, table
+        case rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
         case sinceMs = "since_ms", items
@@ -684,6 +726,8 @@ enum ServerMsg: Decodable, Sendable {
                                         status: try? c.decodeIfPresent(WorkStatus.self, forKey: .status))
         case "rules": self = .rules(try c.decode(Lossy<Rule>.self, forKey: .rules).values)
         case "sizes": self = .sizes(try c.decode(SizeTable.self, forKey: .table))
+        case "usage_report": self = .usageReport(try c.decode(UsageReport.self, forKey: .report))
+        case "routing": self = .routing(try c.decode(RoutingView.self, forKey: .routing))
         case "forms": self = .forms(id: try c.decode(String.self, forKey: .id),
                                     reply: try c.decode(RunFormReply.self, forKey: .reply))
         case "jobs": self = .jobs(try JobsSnapshot(from: decoder))
@@ -774,6 +818,13 @@ enum ClientMsg: Encodable, Sendable {
     case getRules
     case setRule(scope: String, text: String)
     case getSizes
+    /// Estimated spend; days start at the phone's midnight (`tz_offset_minutes` east of UTC).
+    case getUsageReport(tzOffsetMinutes: Int)
+    case getRouting
+    /// `model` / `effort` "default": the agent's own.
+    case setRoutingRule(kind: WorkKind, agent: AgentKind, model: String, effort: String)
+    case setRoutingBias(RoutingBias)
+    case resetRouting
     /// One cell of the size table; `model` "default": the agent's own.
     case setSize(agent: AgentKind, size: TaskSize, model: String, effort: String?)
     /// Back to the defaults: one agent's sizes, or (nil) every agent's.
@@ -833,6 +884,10 @@ enum ClientMsg: Encodable, Sendable {
     case reopenSession(session: String)
     /// Continue the session's work with another agent (nil: the one with most room).
     case handoff(session: String, to: AgentKind?)
+    case setAutoFresh(session: String, enabled: Bool, stateFolder: String?)
+    case freshSession(session: String)
+    case confirmFresh(session: String, replacement: String)
+    case decideCache(session: String, offer: String, fresh: Bool)
     /// Typed in the live terminal: raw bytes (base64) for the agent's terminal.
     case terminalInput(session: String, data: String)
     /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
@@ -856,7 +911,9 @@ enum ClientMsg: Encodable, Sendable {
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
         case repo, key, pinned, job, run, sha256, worktree, action
-        case miles, coins, size, choice
+        case miles, coins, size, choice, bias, replacement, offer, fresh, enabled
+        case tzOffsetMinutes = "tz_offset_minutes"
+        case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
     }
 
@@ -903,6 +960,17 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("watch_screen", forKey: .type); try c.encode(s, forKey: .session)
         case .reopenSession(let s):
             try c.encode("reopen_session", forKey: .type); try c.encode(s, forKey: .session)
+        case .setAutoFresh(let s, let enabled, let stateFolder):
+            try c.encode("set_auto_fresh", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(enabled, forKey: .enabled); try c.encodeIfPresent(stateFolder, forKey: .stateFolder)
+        case .freshSession(let s):
+            try c.encode("fresh_session", forKey: .type); try c.encode(s, forKey: .session)
+        case .confirmFresh(let s, let replacement):
+            try c.encode("confirm_fresh", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(replacement, forKey: .replacement)
+        case .decideCache(let s, let offer, let fresh):
+            try c.encode("decide_cache", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(offer, forKey: .offer); try c.encode(fresh, forKey: .fresh)
         case .handoff(let s, let to):
             try c.encode("handoff", forKey: .type); try c.encode(s, forKey: .session)
             try c.encodeIfPresent(to?.rawValue, forKey: .to)
@@ -1000,6 +1068,22 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("get_rules", forKey: .type)
         case .getSizes:
             try c.encode("get_sizes", forKey: .type)
+        case .getUsageReport(let offset):
+            try c.encode("get_usage_report", forKey: .type)
+            try c.encode(offset, forKey: .tzOffsetMinutes)
+        case .getRouting:
+            try c.encode("get_routing", forKey: .type)
+        case .setRoutingRule(let kind, let agent, let model, let effort):
+            try c.encode("set_routing_rule", forKey: .type)
+            try c.encode(kind.rawValue, forKey: .kind)
+            try c.encode(agent.rawValue, forKey: .agent)
+            try c.encode(model, forKey: .model)
+            try c.encode(effort, forKey: .effort)
+        case .setRoutingBias(let bias):
+            try c.encode("set_routing_bias", forKey: .type)
+            try c.encode(bias.rawValue, forKey: .bias)
+        case .resetRouting:
+            try c.encode("reset_routing", forKey: .type)
         case .setSize(let agent, let size, let model, let effort):
             try c.encode("set_size", forKey: .type)
             try c.encode(agent.rawValue, forKey: .agent)
@@ -1639,6 +1723,59 @@ struct SizeChoice: Codable, Hashable, Sendable {
     /// "Small · haiku · low", for a header chip.
     var short: String {
         [size?.label, model, effort].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// Both attempts of a Styrman-owned bounded retry. Missing on older daemons.
+struct LadderHistory: Codable, Hashable, Sendable {
+    let stuckMinutes: UInt32
+    let steps: [LadderStep]
+
+    enum CodingKeys: String, CodingKey { case stuckMinutes = "stuck_minutes", steps }
+
+    var label: String? {
+        guard steps.count == 2 else { return nil }
+        func model(_ step: LadderStep) -> String {
+            let name = step.choice.model ?? "default model"
+            return step.choice.effort.map { "\(name), \($0) effort" } ?? name
+        }
+        return "escalated from \(model(steps[0])) → \(model(steps[1])): \(steps[1].reason)"
+    }
+}
+
+struct LadderStep: Codable, Hashable, Sendable {
+    let session: String
+    let agent: AgentKind
+    let choice: SizeChoice
+    let reason: String
+    let outcome: String?
+    let finishedMs: Int64?
+    let branch: String?
+    let worktree: String?
+    let tokenUsage: LadderTokenUsage?
+
+    enum CodingKeys: String, CodingKey {
+        case session, agent, choice, reason, outcome, branch, worktree
+        case finishedMs = "finished_ms"
+        case tokenUsage = "token_usage"
+    }
+}
+
+struct LadderTokenUsage: Codable, Hashable, Sendable {
+    struct Tokens: Codable, Hashable, Sendable {
+        let input: UInt64
+        let output: UInt64
+        let cacheRead: UInt64
+        let cacheWrite: UInt64
+        enum CodingKeys: String, CodingKey {
+            case input, output, cacheRead = "cache_read", cacheWrite = "cache_write"
+        }
+    }
+    let tokens: Tokens
+    let estimatedUsd: Double?
+    let hasUnpricedModels: Bool?
+    enum CodingKeys: String, CodingKey {
+        case tokens, estimatedUsd = "estimated_usd", hasUnpricedModels = "has_unpriced_models"
     }
 }
 

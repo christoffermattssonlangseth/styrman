@@ -105,6 +105,9 @@ struct ModelSheet: View {
                     if let why = summary?.size?.why, !why.isEmpty {
                         Text("Started as: \(why).")
                     }
+                    if let escalation = summary?.ladder?.label {
+                        Text(escalation)
+                    }
                     if busy {
                         Text("\(agent.displayName) is working. Switch once it's done, or stop it first.")
                     } else {

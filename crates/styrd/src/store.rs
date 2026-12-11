@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS events (
     body       TEXT    NOT NULL,
     PRIMARY KEY (session_id, seq)
 );
+-- Latest prompts (including the terminal-echo check) should only visit prompts,
+-- not walk backwards through thousands of tool calls and assistant messages.
+CREATE INDEX IF NOT EXISTS events_prompts ON events(session_id, seq)
+    WHERE kind = 'user_message';
+-- A completed lifecycle needs no status replay until the session changes again.
+CREATE INDEX IF NOT EXISTS events_lifecycle_requests ON events(session_id, seq)
+    WHERE kind IN ('session_started', 'session_ended', 'permission_requested');
+CREATE INDEX IF NOT EXISTS events_at_ms ON events(at_ms);
 "#;
 
 /// v2: paired phones. Only a SHA-256 of each device secret is stored.
@@ -115,6 +123,18 @@ pub struct SessionRecord {
     pub launch_id: Option<String>,
 }
 
+/// Persisted fields needed for a session list, fetched together rather than
+/// preparing and executing statements for every field of every session.
+pub(crate) struct SummaryRow {
+    pub record: SessionRecord,
+    pub branch: Option<crate::daemon::session_branches::BranchRecord>,
+    pub size: Option<styr_core::size::SizeChoice>,
+    pub form_title: Option<String>,
+    pub name: Option<String>,
+    pub started_by: Option<SessionId>,
+    pub ladder: Option<styr_core::ipc::LadderHistory>,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -129,6 +149,17 @@ fn enum_str<T: serde::Serialize>(v: &T) -> String {
 fn path_str(p: &Option<PathBuf>) -> Option<String> {
     p.as_ref().map(|p| p.to_string_lossy().into_owned())
 }
+
+// Skip a terminal echo of an earlier remote message (agy can record both).
+// Use the same predicate for a single summary and the batched list.
+const LAST_PROMPT_DEVICE: &str =
+    "SELECT json_extract(e.body, '$.origin.device') FROM events e WHERE e.session_id =";
+const PROMPT_NOT_ECHO: &str = "e.kind = 'user_message'
+     AND NOT (json_extract(e.body, '$.origin.from') = 'terminal' AND EXISTS (
+         SELECT 1 FROM events r
+         WHERE r.session_id = e.session_id AND r.kind = 'user_message'
+           AND r.seq < e.seq AND json_extract(r.body, '$.origin.from') = 'remote'
+           AND json_extract(r.body, '$.text') = json_extract(e.body, '$.text')))";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -942,6 +973,102 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn transcript_sessions(&self) -> Result<Vec<SessionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM sessions WHERE shared != 0 AND transcript_path IS NOT NULL
+             AND agent IN ('claude', 'codex') ORDER BY updated_ms DESC",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_session)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn summary_rows(&self) -> Result<Vec<SummaryRow>> {
+        let sql = "SELECT s.*, b.data AS branch_data, sz.data AS size_data,
+                    f.title AS form_title, n.value AS custom_name, h.value AS summary_helper_id,
+                    lh.value AS ladder_data
+             FROM sessions s
+             LEFT JOIN session_branches b ON b.session = s.id
+             LEFT JOIN session_sizes sz ON sz.session = s.id
+             LEFT JOIN form_runs f ON f.session = s.id
+             LEFT JOIN meta n ON n.key = 'name.' || s.id
+             LEFT JOIN meta h ON h.key = 'helper_of.' || s.id
+             LEFT JOIN meta lk ON lk.key = 'ladder.link.' || s.id
+             LEFT JOIN meta lh ON lh.key = 'ladder.history.' || lk.value
+             ORDER BY s.updated_ms DESC";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            let optional = |name| r.get::<_, Option<String>>(name).ok().flatten();
+            Ok(SummaryRow {
+                record: Self::row_to_session(r)?,
+                branch: optional("branch_data").and_then(|data| serde_json::from_str(&data).ok()),
+                size: optional("size_data")
+                    .and_then(|data| serde_json::from_str::<size_store::SizeRecord>(&data).ok())
+                    .map(|r| r.choice),
+                form_title: optional("form_title"),
+                name: optional("custom_name").filter(|n| !n.is_empty()),
+                started_by: optional("summary_helper_id").map(SessionId::new),
+                ladder: optional("ladder_data").and_then(|data| serde_json::from_str(&data).ok()),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn last_prompt_devices(
+        &self,
+        include_unshared: bool,
+    ) -> Result<std::collections::HashMap<SessionId, String>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT s.id, ({LAST_PROMPT_DEVICE} s.id AND {PROMPT_NOT_ECHO}
+                       ORDER BY e.seq DESC LIMIT 1)
+             FROM sessions s WHERE ?1 OR s.shared != 0"
+        ))?;
+        let rows = stmt.query_map([include_unshared], |r| {
+            Ok((
+                SessionId::new(r.get::<_, String>(0)?),
+                r.get::<_, Option<String>>(1)?,
+            ))
+        })?;
+        let mut prompts = std::collections::HashMap::new();
+        for row in rows {
+            let (id, device) = row?;
+            if let Some(device) = device {
+                prompts.insert(id, device);
+            }
+        }
+        Ok(prompts)
+    }
+
+    /// The last lifecycle or permission request. If it is a valid SessionEnded,
+    /// a replay cannot expose activity or open requests, even with trailing
+    /// events (e.g. checks). Only sessions which change again need that history.
+    pub(crate) fn completed_sessions(&self) -> Result<std::collections::HashSet<SessionId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, e.body FROM sessions s
+             JOIN events e ON e.rowid = (
+                 SELECT rowid FROM events WHERE session_id = s.id
+                   AND kind IN ('session_started', 'session_ended', 'permission_requested')
+                 ORDER BY seq DESC LIMIT 1)
+             WHERE e.kind = 'session_ended'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                SessionId::new(r.get::<_, String>(0)?),
+                r.get::<_, String>(1)?,
+            ))
+        })?;
+        let mut completed = std::collections::HashSet::new();
+        for row in rows {
+            let (id, body) = row?;
+            if matches!(
+                serde_json::from_str::<EventKind>(&body),
+                Ok(EventKind::SessionEnded { .. })
+            ) {
+                completed.insert(id);
+            }
+        }
+        Ok(completed)
+    }
+
     /// Find or create the session for `update.native`, then apply its non-empty fields.
     /// Returns the record and whether it was created.
     pub fn upsert_session(
@@ -1026,6 +1153,19 @@ impl Store {
             .conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()?)
+    }
+
+    /// All meta rows whose key starts with `prefix` (one query).
+    pub fn meta_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM meta WHERE substr(key, 1, ?2) = ?1")?;
+        let rows = stmt
+            .query_map(params![prefix, prefix.chars().count() as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
@@ -1207,22 +1347,46 @@ impl Store {
     }
 
     /// The device that sent the session's latest prompt (`origin.device`), if any.
+    pub(crate) fn last_user_message(&self, id: &SessionId) -> Result<Option<(u64, String)>> {
+        Ok(self.conn.query_row(
+            "SELECT seq,json_extract(body,'$.text') FROM events WHERE session_id=?1 AND kind='user_message' ORDER BY seq DESC LIMIT 1",
+            [id.as_str()], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
+        ).optional()?)
+    }
+
+    pub(crate) fn last_user_message_seq(&self, id: &SessionId) -> Result<Option<u64>> {
+        Ok(self.conn.query_row(
+            "SELECT seq FROM events WHERE session_id=?1 AND kind='user_message' ORDER BY seq DESC LIMIT 1",
+            [id.as_str()], |r| r.get::<_, i64>(0),
+        ).optional()?.map(|seq| seq as u64))
+    }
+
+    /// The first-message background must actually have arrived, not just some
+    /// unrelated user message typed into the replacement while it starts.
+    pub(crate) fn fresh_handoff_received(&self, replacement: &SessionId, old: &SessionId) -> Result<bool> {
+        let prefix = format!("Styrman background:\nHandoff from session {old}:\n");
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='notice'
+             AND substr(json_extract(body,'$.text'),1,length(?2))=?2)",
+            params![replacement.as_str(), prefix], |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn last_turn_is_finished(&self, id: &SessionId) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT kind='turn_ended' FROM events WHERE session_id=?1 AND kind IN ('turn_ended','turn_started','user_message','session_started','session_ended') ORDER BY seq DESC LIMIT 1",
+            [id.as_str()], |r| r.get::<_, bool>(0),
+        ).optional()?.unwrap_or(false))
+    }
+
     pub fn last_prompt_device(&self, session: &SessionId) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row(
-                // Skips an agent's terminal copy of a message a device or agent sent it
-                // (agy records the prompt Styrman typed a second time, as typed in its
-                // terminal): that's not a prompt of the user's own, so a helper stays
-                // its asker's.
-                "SELECT json_extract(e.body, '$.origin.device') FROM events e
-                 WHERE e.session_id = ?1 AND e.kind = 'user_message'
-                   AND NOT (json_extract(e.body, '$.origin.from') = 'terminal' AND EXISTS (
-                       SELECT 1 FROM events r
-                       WHERE r.session_id = e.session_id AND r.kind = 'user_message'
-                         AND r.seq < e.seq AND json_extract(r.body, '$.origin.from') = 'remote'
-                         AND json_extract(r.body, '$.text') = json_extract(e.body, '$.text')))
-                 ORDER BY e.seq DESC LIMIT 1",
+                &format!(
+                    "{LAST_PROMPT_DEVICE} ?1 AND {PROMPT_NOT_ECHO}
+                          ORDER BY e.seq DESC LIMIT 1"
+                ),
                 [session.as_str()],
                 |r| r.get::<_, Option<String>>(0),
             )
@@ -1271,7 +1435,7 @@ impl Store {
     ) -> Result<Vec<(SessionId, TimestampMs, EventKind)>> {
         let mut st = self.conn.prepare(
             "SELECT e.session_id, e.at_ms, e.body
-             FROM events e
+             FROM events e INDEXED BY events_at_ms
              JOIN sessions s ON s.id = e.session_id
              WHERE s.shared = 1 AND e.at_ms > ?1
              ORDER BY e.session_id, e.seq",
@@ -1446,6 +1610,7 @@ impl Store {
                 SessionId::from(r.get::<_, String>(0)?.as_str()),
                 r.get::<_, String>(1)?,
                 crate::prompts::QueuedPrompt {
+                    parts: vec![],
                     text: r.get(2)?,
                     device: r.get::<_, String>(3)?.as_str().into(),
                     id: r.get(4)?,

@@ -42,5 +42,6 @@ toml = "0.8.23"
 png = "0.18"
 
 [dev-dependencies]
+styr-testkit = { path = "../styr-testkit" }
 reqwest = { version = "0.13.5", features = ["json"] }
 tokio-tungstenite = "0.30"

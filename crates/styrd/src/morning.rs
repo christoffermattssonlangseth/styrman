@@ -341,6 +341,8 @@ pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::R
     loop {
         let d = daemon.clone();
         let briefs = tokio::task::spawn_blocking(move || {
+            // Refresh legacy deck answer caches even when no phone is polling.
+            let _ = d.list_decks();
             d.notify_completed_tasks();
             if !d.take_brief_slot(super::now_ms()) {
                 return vec![];
@@ -590,6 +592,10 @@ mod tests {
             own_branch_repo: None,
             form_title: None,
             token_usage: None,
+            ladder: None,
+            long_session: None,
+            auto_fresh: false,
+            fresh_state_folder: None,
             size: None,
         }
     }
@@ -692,6 +698,7 @@ mod tests {
             total: 4,
             created_ms,
             labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            notice: None,
         };
         let x = Extras {
             sessions: vec![a.clone()],

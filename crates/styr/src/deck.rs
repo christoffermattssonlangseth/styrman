@@ -140,6 +140,7 @@ mod tests {
             total: 3,
             created_ms: 0,
             labels: DeckLabels::parse("right=real,left=false").unwrap(),
+            notice: None,
         };
         let v = status_json(&d);
         assert_eq!(v["state"], "done");

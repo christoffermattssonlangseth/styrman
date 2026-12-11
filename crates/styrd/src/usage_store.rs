@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS token_samples (
  PRIMARY KEY(session,key)
 );
 CREATE INDEX IF NOT EXISTS token_samples_period ON token_samples(session,at);
+CREATE INDEX IF NOT EXISTS token_samples_turn ON token_samples(session,turn);
 ";
 
 impl Store {
@@ -142,6 +143,33 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    /// Token totals per local day and model since `since` (`offset_ms` east of UTC).
+    /// The day is the number of days since 1970-01-01 in that offset.
+    pub(crate) fn daily_token_totals(
+        &self,
+        since: i64,
+        offset_ms: i64,
+    ) -> Result<Vec<(i64, Option<String>, Tokens)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT (at+?2)/86400000 AS day,model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
+             FROM token_samples WHERE at>=?1 GROUP BY day,model ORDER BY day,model",
+        )?;
+        let mut rows = stmt.query(params![since, offset_ms])?;
+        let mut out = vec![];
+        while let Some(r) = rows.next()? {
+            out.push((
+                r.get(0)?,
+                r.get(1)?,
+                Tokens {
+                    input: r.get::<_, i64>(2)? as u64,
+                    output: r.get::<_, i64>(3)? as u64,
+                    cache_read: r.get::<_, i64>(4)? as u64,
+                    cache_write: r.get::<_, i64>(5)? as u64,
+                },
+            ));
+        }
+        Ok(out)
+    }
     /// One grouped scan for list/history requests, rather than a query per session.
     pub(crate) fn all_token_totals(
         &self,
@@ -205,14 +233,60 @@ impl Store {
         Ok(results.into_values().collect())
     }
 
+    /// Last measured turn, not lifetime totals. Context is the latest individual
+    /// request (summing repeated tool-call contexts overstates it).
+    pub(crate) fn latest_turn_usage(
+        &self,
+        id: &SessionId,
+    ) -> Result<(Option<(Option<String>, u64)>, Vec<(Option<String>, Tokens)>)> {
+        let latest = "SELECT MAX(turn) FROM token_samples WHERE session=?1";
+        let latest_turn: Option<i64> = self.conn.query_row(
+            latest, [id.as_str()], |r| r.get(0),
+        )?;
+        let context = if let Some(reading) = self.token_cursor(id)?.and_then(|c| c.latest_context)
+            && i64::try_from(reading.turn).ok() == latest_turn {
+            Some((reading.model, reading.tokens))
+        } else {
+            // Older cursors only retained billing samples. Fall back to the
+            // peak request rather than summing repeated contexts across a turn.
+            self.conn.query_row(
+                &format!("SELECT model,input+cache_read+cache_write AS context FROM token_samples
+                  WHERE session=?1 AND turn=({latest}) ORDER BY context DESC,at DESC LIMIT 1"),
+                [id.as_str()], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+            ).optional()?
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
+             FROM token_samples WHERE session=?1 AND turn=({latest}) GROUP BY model"
+        ))?;
+        let totals = stmt.query_map([id.as_str()], |r| Ok((
+            r.get(0)?, Tokens {
+                input: r.get::<_, i64>(1)? as u64,
+                output: r.get::<_, i64>(2)? as u64,
+                cache_read: r.get::<_, i64>(3)? as u64,
+                cache_write: r.get::<_, i64>(4)? as u64,
+            },
+        )))?.collect::<rusqlite::Result<_>>()?;
+        Ok((context, totals))
+    }
+
     pub(crate) fn token_totals(
         &self,
         id: &SessionId,
         since: i64,
     ) -> Result<Vec<(Option<String>, Tokens)>> {
-        let mut stmt=self.conn.prepare("SELECT model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write) FROM token_samples WHERE session=?1 AND at>=?2 GROUP BY model")?;
+        self.token_totals_through(id, since, i64::MAX)
+    }
+
+    pub(crate) fn token_totals_through(
+        &self,
+        id: &SessionId,
+        since: i64,
+        through: i64,
+    ) -> Result<Vec<(Option<String>, Tokens)>> {
+        let mut stmt=self.conn.prepare("SELECT model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write) FROM token_samples WHERE session=?1 AND at>=?2 AND at<=?3 GROUP BY model")?;
         Ok(stmt
-            .query_map(params![id.as_str(), since], |r| {
+            .query_map(params![id.as_str(), since, through], |r| {
                 Ok((
                     r.get(0)?,
                     Tokens {

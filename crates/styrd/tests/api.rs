@@ -2234,3 +2234,74 @@ async fn phone_reviews_a_saved_session_branch_without_launching_an_agent() {
     );
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routing_and_usage_report_phone_protocol() {
+    let d = Daemon::start().await;
+    let (code, _, urls) = d.pairing().await;
+    let url = &urls[0];
+    let paired: PairResponse = pair(&d, &http_base(url), &code).await.json().await.unwrap();
+    let mut ws = connect(url, &paired.token).await.unwrap();
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Hello { .. }));
+    assert!(matches!(recv(&mut ws).await, ServerMsg::Sessions { .. }));
+
+    send(&mut ws, json!({"type":"get_routing"})).await;
+    let ServerMsg::Routing { routing } = recv(&mut ws).await else {
+        panic!("expected routing")
+    };
+    assert_eq!(routing.rules.len(), 9);
+    assert!(routing.rules.iter().all(|r| !r.overridden));
+    assert_eq!(routing.bias.to_string(), "light");
+
+    send(
+        &mut ws,
+        json!({"type":"set_routing_rule","kind":"hands_on_code","agent":"codex",
+               "model":"gpt-5","effort":"high"}),
+    )
+    .await;
+    let ServerMsg::Routing { routing } = recv(&mut ws).await else {
+        panic!("expected routing")
+    };
+    let row = routing
+        .rules
+        .iter()
+        .find(|r| r.kind.name() == "hands-on-code")
+        .unwrap();
+    assert!(row.overridden);
+    assert_eq!(row.model.as_deref(), Some("gpt-5"));
+    assert_eq!(row.effort.as_deref(), Some("high"));
+
+    // The daemon's validation text reaches the phone.
+    send(
+        &mut ws,
+        json!({"type":"set_routing_rule","kind":"drive","agent":"claude",
+               "model":"gpt-5","effort":"medium"}),
+    )
+    .await;
+    let ServerMsg::Error { message, .. } = recv(&mut ws).await else {
+        panic!("expected a validation error")
+    };
+    assert!(message.contains("unknown model"), "{message}");
+
+    send(&mut ws, json!({"type":"set_routing_bias","bias":"strong"})).await;
+    let ServerMsg::Routing { routing } = recv(&mut ws).await else {
+        panic!("expected routing")
+    };
+    assert_eq!(routing.bias.to_string(), "strong");
+
+    send(&mut ws, json!({"type":"reset_routing"})).await;
+    let ServerMsg::Routing { routing } = recv(&mut ws).await else {
+        panic!("expected routing")
+    };
+    assert!(routing.rules.iter().all(|r| !r.overridden));
+    assert_eq!(routing.bias.to_string(), "strong", "reset keeps the bias");
+
+    send(&mut ws, json!({"type":"get_usage_report","tz_offset_minutes":120})).await;
+    let ServerMsg::UsageReport { report } = recv(&mut ws).await else {
+        panic!("expected a usage report")
+    };
+    assert_eq!(report.days.len(), 14);
+    assert!(report.today.is_empty() && report.week.is_empty());
+    drop(ws);
+    d.stop().await;
+}

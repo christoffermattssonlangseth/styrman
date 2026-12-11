@@ -625,3 +625,114 @@ fn human_task_wire_shapes() {
     let parsed: styr_core::morning::MorningBrief = serde_json::from_value(brief.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), brief);
 }
+
+#[test]
+fn usage_report_and_routing_phone_shapes() {
+    use styr_core::phone::{ClientMsg, ServerMsg};
+    use styr_core::routing::{RoutingTable, SizeBias, WorkKind};
+    // An old app never sends the offset: it defaults to UTC.
+    let m: ClientMsg = serde_json::from_value(json!({"type": "get_usage_report"})).unwrap();
+    assert_eq!(m, ClientMsg::GetUsageReport { tz_offset_minutes: 0 });
+    let m: ClientMsg = serde_json::from_value(json!({"type": "set_routing_rule",
+        "kind": "plan_design", "agent": "claude", "model": "opus", "effort": "high"}))
+    .unwrap();
+    assert!(matches!(m, ClientMsg::SetRoutingRule { kind: WorkKind::PlanDesign, .. }));
+    let m: ClientMsg =
+        serde_json::from_value(json!({"type": "set_routing_bias", "bias": "balanced"})).unwrap();
+    assert_eq!(m, ClientMsg::SetRoutingBias { bias: SizeBias::Balanced });
+    let m: ClientMsg = serde_json::from_value(json!({"type": "reset_routing"})).unwrap();
+    assert_eq!(m, ClientMsg::ResetRouting);
+    assert_eq!(serde_json::to_value(ClientMsg::GetRouting).unwrap(), json!({"type": "get_routing"}));
+
+    let view = RoutingTable::default().view(&styr_core::size::SizeTable::default());
+    let wire = serde_json::to_value(ServerMsg::Routing { routing: view }).unwrap();
+    assert_eq!(wire["type"], "routing");
+    assert_eq!(wire["routing"]["bias"], "light");
+    let first = &wire["routing"]["rules"][0];
+    assert_eq!(first["kind"], "drive");
+    assert_eq!(first["agent"], "claude");
+    assert_eq!(first["overridden"], false);
+
+    let report = styr_core::usage::UsageReport {
+        days: vec![styr_core::usage::DayUsage {
+            date: "2026-12-11".into(),
+            usage: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let wire = serde_json::to_value(ServerMsg::UsageReport { report }).unwrap();
+    assert_eq!(wire["type"], "usage_report");
+    assert_eq!(wire["report"]["days"][0]["date"], "2026-12-11");
+    assert_eq!(wire["report"]["days"][0]["usage"]["estimated_usd"], serde_json::Value::Null);
+    assert!(wire["report"]["today"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn ladder_fields_are_additive() {
+    use styr_core::ipc::{Request, SessionSummary};
+    let old: Request = serde_json::from_value(json!({
+        "op": "start_worktree_session", "agent": "claude", "cwd": "/repo",
+        "prompt": "fix", "base": null, "cmux_workspace": null, "launch_id": null
+    }))
+    .unwrap();
+    assert!(matches!(
+        old,
+        Request::StartWorktreeSession {
+            ladder_minutes: None,
+            ..
+        }
+    ));
+    let mut old = serde_json::to_value(old).unwrap();
+    assert!(old.get("ladder_minutes").is_none());
+    old["ladder_minutes"] = json!(15);
+    assert!(matches!(
+        serde_json::from_value::<Request>(old).unwrap(),
+        Request::StartWorktreeSession {
+            ladder_minutes: Some(15),
+            ..
+        }
+    ));
+
+    let mut summary = json!({
+        "id":"S2", "agent":"claude", "native_id":"native", "cwd":"/repo",
+        "title":null, "model":"sonnet", "shared":true, "status":"waiting",
+        "created_ms":1, "updated_ms":2, "last_seq":3
+    });
+    let old: SessionSummary = serde_json::from_value(summary.clone()).unwrap();
+    assert!(old.ladder.is_none());
+    assert!(serde_json::to_value(old).unwrap().get("ladder").is_none());
+    summary["ladder"] = json!({
+        "stuck_minutes":15, "steps":[
+        {"session":"S1","agent":"claude","choice":{"model":"haiku","effort":"low","size":"small","why":"routed"},"reason":"routed start","outcome":"checks failed",
+         "token_usage":{"tokens":{"input":100,"output":20,"cache_read":0,"cache_write":0},"estimated_usd":0.001}},
+        {"session":"S2","agent":"claude","choice":{"model":"sonnet","effort":"medium","size":"medium","why":"retry"},"reason":"checks failed"}
+    ]});
+    let summary: SessionSummary = serde_json::from_value(summary).unwrap();
+    let h = summary.ladder.unwrap();
+    assert_eq!(h.steps.len(), 2);
+    assert_eq!(h.steps[0].token_usage.as_ref().unwrap().tokens.input, 100);
+    assert_eq!(
+        h.label().as_deref(),
+        Some("escalated from haiku, low effort → sonnet, medium effort: checks failed")
+    );
+}
+
+#[test]
+fn long_session_commands_are_additive() {
+    use styr_core::phone::ClientMsg;
+    for (msg, shape) in [
+        (ClientMsg::FreshSession { session: "S".into() }, json!({"type":"fresh_session","session":"S"})),
+        (ClientMsg::ConfirmFresh { session: "S".into(), replacement: "N".into() }, json!({"type":"confirm_fresh","session":"S","replacement":"N"})),
+        (ClientMsg::DecideCache { session: "S".into(), offer: "C".into(), fresh: true }, json!({"type":"decide_cache","session":"S","offer":"C","fresh":true})),
+        (ClientMsg::SetAutoFresh { session: "S".into(), enabled: true, state_folder: None }, json!({"type":"set_auto_fresh","session":"S","enabled":true})),
+    ] {
+        assert_eq!(serde_json::to_value(msg).unwrap(), shape);
+        assert!(serde_json::from_value::<ClientMsg>(shape).is_ok());
+    }
+    let old = json!({"id":"S","agent":"claude","native_id":"n","shared":true,
+        "status":"waiting","created_ms":1,"updated_ms":2,"last_seq":3});
+    let summary: styr_core::ipc::SessionSummary = serde_json::from_value(old).unwrap();
+    assert!(!summary.auto_fresh);
+    assert!(summary.long_session.is_none());
+    assert!(summary.fresh_state_folder.is_none());
+}

@@ -15,7 +15,7 @@
 
 use super::worktrees::{
     GIT_TIMEOUT, branch_exists, branch_tip, commit_count, commit_left_over, create, delete_branch,
-    fast_forward, git, on_branch, remove, repo_top,
+    fast_forward, git, on_branch, remove, remove_clean, repo_top,
 };
 use super::{BusMsg, Daemon};
 use crate::policy::{Mode, Person, Role};
@@ -204,6 +204,8 @@ fn settings(def: &JobDef) -> Vec<(&'static str, String)> {
     ));
     out.push(("budget", format!("{} min", def.budget)));
     out.push(("enabled", if def.enabled { "yes" } else { "no" }.into()));
+    out.push(("ladder", if def.ladder { "yes" } else { "no" }.into()));
+    out.push(("ladder_stuck_minutes", def.ladder_stuck_minutes.to_string()));
     // Last, and always there, so settings line up when compared.
     out.push((
         "size",
@@ -225,7 +227,14 @@ pub(crate) fn file_changes(old: Option<&[JobDef]>, new: &[JobDef]) -> Vec<JobFil
                 kind: JobChangeKind::Added,
                 details: settings(n)
                     .into_iter()
-                    .filter(|(k, _)| *k != "size" || n.size.is_some())
+                    .filter(|(k, _)| match *k {
+                        "size" => n.size.is_some(),
+                        "ladder" => n.ladder,
+                        "ladder_stuck_minutes" => {
+                            n.ladder_stuck_minutes != super::ladder::DEFAULT_STUCK_MINUTES
+                        }
+                        _ => true,
+                    })
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect(),
                 prompt_diff: Some(line_diff("", &n.prompt)),
@@ -464,6 +473,7 @@ pub(crate) enum End {
     /// Its turn ended normally, with its last answer if known.
     Idle(Option<String>),
     TurnFailed(String),
+    Stuck(String),
     SessionEnded,
     Budget,
     /// Gone while styrd was down.
@@ -653,9 +663,20 @@ impl Daemon {
             }
             due
         };
-        if discover && let Ok(sessions) = self.summaries(false) {
+        // Discovery only needs shared session folders, including historical
+        // ones. Don't build (and enrich) every session's full summary.
+        let sessions = if discover {
+            self.lock().store.sessions().unwrap_or_default()
+        } else {
+            vec![]
+        };
+        if discover {
             let mut tops: HashSet<PathBuf> = HashSet::new();
-            for cwd in sessions.into_iter().filter_map(|s| s.cwd) {
+            for cwd in sessions
+                .into_iter()
+                .filter(|s| s.shared)
+                .filter_map(|s| s.cwd)
+            {
                 // The nearest folder up with `.git`: no git call per session.
                 let Some(top) = cwd.ancestors().find(|a| a.join(".git").exists()) else {
                     continue;
@@ -1028,7 +1049,7 @@ impl Daemon {
         self.route_start(
             def.agent,
             &super::sizes::SizeRequest::sized(def.size),
-            (def.routing || def.size.is_some()).then_some(def.prompt.as_str()),
+            (def.routing || def.ladder || def.size.is_some()).then_some(def.prompt.as_str()),
         )
     }
 
@@ -1274,9 +1295,34 @@ impl Daemon {
         row.worktree = Some(tree.to_string_lossy().into_owned());
         self.save_run(row)?;
         let text = prompt(def, repo, &branch, &base, files);
+        // The ladder needs a routed size; a named agent or an unsure
+        // classifier runs the job without it rather than failing after launch.
+        let ladder = def.ladder && size.is_some();
+        if def.ladder && !ladder {
+            tracing::info!(job = %def.name, "ladder skipped: no routed size for this run");
+        }
+        if ladder {
+            self.lock()
+                .store
+                .set_meta(&format!("ladder.job.{}", row.run.id), &text)?;
+        }
+        let text = if ladder {
+            super::ladder::instructed(&text)
+        } else {
+            text
+        };
         let owner = self.job_owner(actor)?;
         let actual = row.run.agent;
-        let session = (self.launcher())(self, actual, &tree, text, owner.as_deref(), size)?;
+        let session = (self.launcher())(self, actual, &tree, text, owner.as_deref(), size.clone())?;
+        if let Some(size) = size.as_ref().filter(|_| ladder) {
+            self.record_ladder_step(
+                &session,
+                size,
+                def.ladder_stuck_minutes,
+                None,
+            )?;
+            self.record_ladder_location(&session, &branch, Some(&tree))?;
+        }
         row.run.session = Some(session.clone());
         // Kept before anything else: a crash now still finds the live agent.
         self.save_run(row)?;
@@ -1296,10 +1342,62 @@ impl Daemon {
         let d = self.clone();
         let id = id.to_owned();
         tokio::spawn(async move {
-            let end = d.wait_job_run(&id, resumed).await;
-            let d2 = d.clone();
-            let id2 = id.clone();
-            let _ = tokio::task::spawn_blocking(move || d2.finish_job_run(&id2, end)).await;
+            let mut resumed = resumed;
+            loop {
+                let pending = if resumed {
+                    d.job_run_row(&id)
+                        .ok()
+                        .and_then(|r| r.run.session)
+                        .and_then(|s| d.pending_ladder_retry(&s))
+                } else {
+                    None
+                };
+                let retry = if pending.is_some() {
+                    pending
+                } else {
+                    let end = d.wait_job_run(&id, resumed).await;
+                    if matches!(end, End::Stuck(_))
+                        && let Ok(row) = d.job_run_row(&id)
+                        && let Some(session) = row.run.session
+                        && let Err(error) = d.wait_ladder_stopped(&session).await
+                    {
+                        let reason =
+                            format!("stuck; the first attempt could not be stopped: {error:#}");
+                        let _ = d.ladder_abandon(&session, &reason);
+                        let _ = d.update_run(&id, |r| {
+                            r.run.outcome = JobOutcome::Failed;
+                            r.run.reason = Some(reason);
+                            r.run.finished_ms = Some(now_ms());
+                            r.run.waiting = None;
+                        });
+                        if let Ok(row) = d.job_run_row(&id) {
+                            d.after_run(&row);
+                        }
+                        break;
+                    }
+                    let d2 = d.clone();
+                    let id2 = id.clone();
+                    tokio::task::spawn_blocking(move || d2.finish_job_run(&id2, end))
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                let Some(retry) = retry else { break };
+                if let Err(error) = d.retry_job(&id, retry).await {
+                    tracing::warn!(run = %id, "ladder retry: {error:#}");
+                    let _ = d.update_run(&id, |r| {
+                        r.run.outcome = JobOutcome::Failed;
+                        r.run.reason = Some(format!("ladder retry not started: {error:#}"));
+                        r.run.waiting = None;
+                        r.run.finished_ms = Some(now_ms());
+                    });
+                    if let Ok(row) = d.job_run_row(&id) {
+                        d.after_run(&row);
+                    }
+                    break;
+                }
+                resumed = false;
+            }
             d.jobs
                 .waiting
                 .lock()
@@ -1321,15 +1419,30 @@ impl Daemon {
             + Duration::from_millis(
                 (row.run.started_ms + row.budget_min as i64 * 60_000 - now_ms()).max(0) as u64,
             );
+        let ladder_minutes = self.ladder_history(&session).map(|h| h.stuck_minutes);
+        let since = if ladder_minutes.is_some() {
+            self.summary(&session)
+                .ok()
+                .flatten()
+                .map_or(row.run.started_ms, |s| s.created_ms.max(row.run.started_ms))
+        } else {
+            row.run.started_ms
+        };
         let mut bus = self.subscribe();
         // An end that happened while nobody listened (styrd restarted).
-        if let Some(end) = self.job_end_so_far(&session, row.run.started_ms) {
+        if let Some(end) = self.job_end_so_far(&session, since) {
             return end;
         }
         // Picked up after a restart: its agent reconnects within the grace, or
         // it ended while styrd was down (else this would wait out the budget).
         let mut grace = resumed.then(|| {
             tokio::time::Instant::now() + *self.jobs.pickup_grace.get().unwrap_or(&PICKUP_GRACE)
+        });
+        let mut watch = super::ladder::Watch::new();
+        let mut recheck = tokio::time::interval(if ladder_minutes.is_some() {
+            Duration::from_secs(5)
+        } else {
+            RECHECK
         });
         loop {
             let check_alive = async {
@@ -1346,11 +1459,29 @@ impl Daemon {
                 _ = check_alive => {
                     grace = None;
                     if !self.job_agent_alive(&session) {
-                        return self.job_end_so_far(&session, row.run.started_ms).unwrap_or(End::Gone);
+                        return self.job_end_so_far(&session, since).unwrap_or(End::Gone);
                     }
                 }
-                _ = tokio::time::sleep(RECHECK) => {
-                    if let Some(end) = self.job_end_so_far(&session, row.run.started_ms) {
+                _ = async {
+                    if ladder_minutes.is_some() { recheck.tick().await; }
+                    else { tokio::time::sleep(RECHECK).await; }
+                } => {
+                    if let Some(minutes) = ladder_minutes {
+                        let (s, mut w) = (session.clone(), std::mem::replace(&mut watch, super::ladder::Watch::new()));
+                        let found = self
+                            .blocking(move |d| {
+                                let found = d.ladder_problem_watch(&s, &mut w, since, now_ms(), minutes);
+                                (w, found)
+                            })
+                            .await;
+                        let Ok((w, found)) = found else { return End::Lost };
+                        watch = w;
+                        if let Some(reason) = found {
+                            let _ = self.stop_ladder_session(&session);
+                            return End::Stuck(reason);
+                        }
+                    }
+                    if let Some(end) = self.job_end_so_far(&session, since) {
                         return end;
                     }
                 }
@@ -1380,7 +1511,7 @@ impl Daemon {
                     },
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if let Some(end) = self.job_end_so_far(&session, row.run.started_ms) {
+                        if let Some(end) = self.job_end_so_far(&session, since) {
                             return end;
                         }
                     }
@@ -1453,6 +1584,29 @@ impl Daemon {
             .store
             .events_since(session, 0, 100_000)
             .unwrap_or_default();
+        // A managed ladder evaluates its first completed turn even if the
+        // terminal subsequently exited. Otherwise a final answer followed by
+        // SessionEnded would lose the check/inability verdict on restart.
+        if self.ladder_history(session).is_some() {
+            for ev in events.iter().filter(|e| e.at_ms >= since_ms) {
+                if let EventKind::TurnEnded {
+                    reason,
+                    last_message,
+                    ..
+                } = &ev.kind
+                {
+                    return Some(match reason {
+                        TurnEndReason::EndTurn => End::Idle(last_message.clone()),
+                        TurnEndReason::Failed => End::TurnFailed(
+                            last_message
+                                .clone()
+                                .unwrap_or_else(|| "the turn failed".into()),
+                        ),
+                        _ => End::TurnFailed("the turn was stopped".into()),
+                    });
+                }
+            }
+        }
         for ev in events.iter().rev().filter(|e| e.at_ms >= since_ms) {
             match &ev.kind {
                 EventKind::TurnEnded {
@@ -1508,25 +1662,59 @@ impl Daemon {
 
     /// The run's end: commit what's left, measure the branch, run the checks,
     /// record the outcome, clean up when there's nothing to review, and push.
-    pub(crate) fn finish_job_run(self: &Arc<Self>, id: &str, end: End) {
-        if let Err(e) = self.finish_job_run_inner(id, end) {
-            tracing::warn!(run = %id, "finishing a job run: {e:#}");
-            let _ = self.update_run(id, |r| {
-                r.run.outcome = JobOutcome::Failed;
-                r.run.finished_ms = Some(now_ms());
-                r.run.reason.get_or_insert_with(|| format!("{e:#}"));
-            });
+    pub(crate) fn finish_job_run(
+        self: &Arc<Self>,
+        id: &str,
+        end: End,
+    ) -> Option<super::ladder::Retry> {
+        match self.finish_job_run_inner(id, end) {
+            Ok(retry) => retry,
+            Err(e) => {
+                tracing::warn!(run = %id, "finishing a job run: {e:#}");
+                let _ = self.update_run(id, |r| {
+                    r.run.outcome = JobOutcome::Failed;
+                    r.run.finished_ms = Some(now_ms());
+                    r.run.reason.get_or_insert_with(|| format!("{e:#}"));
+                });
+                None
+            }
         }
     }
 
-    fn finish_job_run_inner(self: &Arc<Self>, id: &str, end: End) -> Result<()> {
+    fn finish_job_run_inner(
+        self: &Arc<Self>,
+        id: &str,
+        end: End,
+    ) -> Result<Option<super::ladder::Retry>> {
         let mut row = self.job_run_row(id)?;
         if row.run.outcome != JobOutcome::Running {
-            return Ok(());
+            return Ok(None);
         }
         let repo = PathBuf::from(&row.run.repo);
+        let ladder = row
+            .run
+            .session
+            .as_ref()
+            .and_then(|s| self.ladder_history(s));
+        let mut ladder_failure = match &end {
+            End::Stuck(why) => Some(why.clone()),
+            _ => row
+                .run
+                .session
+                .as_ref()
+                .zip(ladder.as_ref())
+                .and_then(|(s, h)| {
+                    let since = self
+                        .summary(s)
+                        .ok()
+                        .flatten()
+                        .map_or(row.run.started_ms, |s| s.created_ms);
+                    self.ladder_problem(s, since, now_ms(), h.stuck_minutes)
+                }),
+        };
         let mut reason = match &end {
-            End::Idle(_) => None,
+            End::Idle(_) => ladder_failure.clone(),
+            End::Stuck(m) => Some(m.clone()),
             End::TurnFailed(m) => Some(format!("the agent's turn failed: {}", first_line(m))),
             End::SessionEnded => Some(match self.job_agent_progress(&row) {
                 (_, true) => "the agent exited before its turn ended".to_owned(),
@@ -1565,7 +1753,7 @@ impl Daemon {
             row.run.finished_ms = Some(now_ms());
             self.save_run(&row)?;
             self.after_run(&row);
-            return Ok(());
+            return Ok(None);
         };
         // Anything that leaves work only in the worktree keeps it (and the branch).
         let mut keep = false;
@@ -1623,15 +1811,47 @@ impl Daemon {
             &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
         )
         .ok();
-        if row.run.commits > 0
+        if (row.run.commits > 0 || (ladder.is_some() && matches!(end, End::Idle(_))))
             && on_branch
             && let Some(tree) = &tree
         {
-            row.run.checks = self.worktree_checks(tree);
+            row.run.checks = if ladder.is_some() {
+                self.ladder_checks(tree, &repo)
+            } else {
+                self.worktree_checks(tree)
+            };
             if let Some(c) = &row.run.checks
                 && c.state != ChecksState::Passed
             {
-                reason.get_or_insert_with(|| format!("checks failed: {}", c.summary));
+                let why = format!("checks failed: {}", c.summary);
+                if matches!(end, End::Idle(_))
+                    && matches!(c.state, ChecksState::Failed | ChecksState::TimedOut)
+                {
+                    ladder_failure.get_or_insert(why.clone());
+                }
+                reason.get_or_insert(why);
+            }
+        }
+        if let (Some(session), Some(_)) = (row.run.session.as_ref(), ladder.as_ref()) {
+            self.record_ladder_location(session, &branch, tree.as_deref())?;
+            if on_branch
+                && (matches!(end, End::Idle(_) | End::Stuck(_))
+                    || (matches!(end, End::TurnFailed(_) | End::SessionEnded)
+                        && ladder_failure.is_some()))
+            {
+                if ladder_failure.is_none() && reason.is_some() {
+                    self.ladder_abandon(session, reason.as_deref().unwrap())?;
+                } else if let Some(retry) =
+                    self.ladder_finish(session, ladder_failure.as_deref())?
+                {
+                    self.stop_ladder_session(session)?;
+                    row.run.reason = ladder_failure;
+                    row.run.waiting = Some("escalation ladder · waiting for usage".into());
+                    self.save_run(&row)?;
+                    return Ok(Some(retry));
+                }
+            } else {
+                self.ladder_abandon(session, reason.as_deref().unwrap_or("stopped"))?;
             }
         }
         row.run.outcome = match (row.run.commits > 0 || keep, reason.is_some()) {
@@ -1652,7 +1872,135 @@ impl Daemon {
         self.save_run(&row)?;
         tracing::info!(run = %row.run.id, job = %row.run.job, outcome = row.run.outcome.as_str(), "job run ended");
         self.after_run(&row);
-        Ok(())
+        Ok(None)
+    }
+
+    async fn retry_job(self: &Arc<Self>, id: &str, retry: super::ladder::Retry) -> Result<()> {
+        self.stop_ladder_session(&retry.previous)?;
+        self.wait_ladder_stopped(&retry.previous).await?;
+        let row = self.job_run_row(id)?;
+        let deadline = row.run.started_ms + i64::from(row.budget_min) * 60_000;
+        let agent = row.run.agent;
+        let queue = loop {
+            if now_ms() >= deadline {
+                let _ = self.decide_start(
+                    &format!("ladder-{}", retry.previous),
+                    None,
+                    styr_core::usage::StartChoice::Cancel,
+                    now_ms(),
+                );
+                bail!("job budget exhausted before escalation");
+            }
+            if let Some(q) = self.claim_ladder_start(
+                &retry.previous,
+                agent,
+                row.run.trigger != RunTrigger::Manual,
+                self.jobs.launcher.get().is_some(),
+                0.90,
+            )? {
+                break q;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        let d = self.clone();
+        let id = id.to_owned();
+        let result = tokio::task::spawn_blocking(move || -> Result<SessionId> {
+            let mut row = d.job_run_row(&id)?;
+            let repo = PathBuf::from(&row.run.repo);
+            let old_branch = row
+                .run
+                .branch
+                .as_deref()
+                .context("missing first job branch")?;
+            let base = row.run.base.as_deref().context("missing job base")?;
+            let commit = row
+                .run
+                .base_commit
+                .as_deref()
+                .context("missing original base commit")?;
+            let original = d
+                .lock()
+                .store
+                .meta(&format!("ladder.job.{id}"))?
+                .context("missing original job prompt")?;
+            let stem = format!("{old_branch}-retry");
+            let (branch, tree) =
+                create(&repo, "styrman-jobs", &format!("{id}-retry"), &stem, commit)?;
+            let prompt = original.replace(
+                &format!("on branch {old_branch}, made from {base}"),
+                &format!("on branch {branch}, made from {base}"),
+            );
+            let owner = d.session_owner(&retry.previous);
+            let session = match (d.launcher())(
+                &d,
+                agent,
+                &tree,
+                retry.prompt(&super::ladder::instructed(&prompt)),
+                owner.as_deref(),
+                Some(retry.choice.clone()),
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    if remove_clean(&repo, &tree).is_ok() {
+                        let _ = delete_branch(&repo, &branch);
+                    }
+                    return Err(error);
+                }
+            };
+            let minutes = d
+                .ladder_history(&retry.previous)
+                .context("missing ladder history")?
+                .stuck_minutes;
+            // The original job row now points to the second attempt. Keep
+            // the first branch inspectable/discardable as its own session.
+            if let Some(old_tree) = row.worktree.as_deref() {
+                let record = super::session_branches::BranchRecord {
+                    info: styr_core::branches::SessionBranch {
+                        session: retry.previous.clone(),
+                        agent,
+                        repo: row.run.repo.clone(),
+                        branch: old_branch.to_owned(),
+                        base: base.to_owned(),
+                        commits: row.run.commits,
+                        ready: false,
+                        checked: row.run.checks.is_some(),
+                        checks: row.run.checks.clone(),
+                        review: None,
+                    },
+                    tree: PathBuf::from(old_tree),
+                    base_commit: commit.to_owned(),
+                    checked_tip: row.tip.clone(),
+                };
+                d.lock().store.save_session_branch(&record)?;
+            }
+            d.record_ladder_step(&session, &retry.choice, minutes, Some(&retry))?;
+            d.record_ladder_location(&session, &branch, Some(&tree))?;
+            row.run.session = Some(session.clone());
+            row.run.branch = Some(branch);
+            row.worktree = Some(tree.to_string_lossy().into_owned());
+            row.run.waiting = None;
+            row.run.reason = None;
+            row.run.checks = None;
+            row.run.summary = None;
+            row.run.commits = 0;
+            row.run.files_changed = 0;
+            row.run.insertions = 0;
+            row.run.deletions = 0;
+            row.tip = None;
+            d.save_run(&row)?;
+            let _ = d.rename_shared(&session, &format!("job · {} · retry", row.run.job));
+            Ok(session)
+        })
+        .await?;
+        self.complete_usage_start(
+            &queue,
+            now_ms(),
+            result
+                .as_ref()
+                .map(Clone::clone)
+                .map_err(|e| anyhow::anyhow!("{e:#}")),
+        )?;
+        result.map(|_| ())
     }
 
     /// History kept short, and one push for a run that needs the user.
@@ -2649,6 +2997,185 @@ mod tests {
         std::fs::write(tree.join(file), text).unwrap();
         sh(tree, &["add", "-A"]);
         sh(tree, &["commit", "-q", "-m", &format!("change {file}")]);
+    }
+
+    /// Fakes run wholly in a temporary repository and ingest only fixture events.
+    /// The saved transcript is the same fixture used by token accounting.
+    #[tokio::test]
+    async fn ladder_job_checks_stuck_success_and_two_step_cap() {
+        for scenario in ["checks", "success", "stuck", "both_fail"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let r = repo(tmp.path());
+            write_jobs(&r, "ladder = true\nsize = \"small\"\n");
+            std::fs::write(
+                r.join(".styrman/checks.toml"),
+                "[[check]]\nname = \"tests\"\nrun = \"grep -q two a.txt\"\n",
+            )
+            .unwrap();
+            sh(&r, &["add", "-A"]);
+            sh(&r, &["commit", "-q", "-m", "ladder test"]);
+            let base = git(&r, &["rev-parse", "HEAD"]).unwrap();
+            let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+            d.checks.use_shell(super::super::checks::Shell {
+                program: "/bin/sh".into(),
+                login: false,
+                nice: false,
+                ..Default::default()
+            });
+            d.jobs.use_near_limit(Arc::new(|_| None));
+            let calls = Arc::new(Mutex::new(
+                Vec::<(SessionId, PathBuf, String, String)>::new(),
+            ));
+            let seen = calls.clone();
+            let transcript_dir = tmp.path().to_path_buf();
+            let expected = base.clone();
+            d.jobs
+                .use_launcher(Arc::new(move |d, agent, tree, prompt, _owner, size| {
+                    let n = seen.lock().unwrap().len();
+                    assert_eq!(git(tree, &["rev-parse", "HEAD"])?, expected);
+                    assert_eq!(std::fs::read_to_string(tree.join("a.txt"))?, "one\n");
+                    let native = NativeSessionRef::new(agent, format!("fake-ladder-{n}"));
+                    let sid = d.set_sharing(&native, true)?;
+                    let path = transcript_dir.join(format!("tokens-{n}.jsonl"));
+                    std::fs::write(
+                        &path,
+                        include_bytes!("../tests/fixtures/claude-token-usage.jsonl"),
+                    )?;
+                    let update = SessionUpdate {
+                        cwd: Some(tree.to_path_buf()),
+                        transcript_path: Some(path),
+                        ..SessionUpdate::for_native(native.clone())
+                    };
+                    let size = size.unwrap();
+                    d.record_size(&sid, agent, &size, tree, None);
+                    seen.lock().unwrap().push((
+                        sid.clone(),
+                        tree.to_path_buf(),
+                        prompt,
+                        size.model.unwrap(),
+                    ));
+                    if scenario == "stuck" && n == 0 {
+                        d.ingest(
+                            &update,
+                            EventSource::Hook,
+                            super::super::ladder::fake_claude_events(&sid, &native, tree, None)?,
+                        )?;
+                    } else {
+                        let passes = scenario == "success" || (n == 1 && scenario != "both_fail");
+                        commit_in(tree, "a.txt", if passes { "two\n" } else { "wrong\n" });
+                        d.ingest(
+                            &update,
+                            EventSource::Hook,
+                            super::super::ladder::fake_claude_events(
+                                &sid,
+                                &native,
+                                tree,
+                                Some("Tried editing a.txt."),
+                            )?,
+                        )?;
+                    }
+                    Ok(sid)
+                }));
+            let def = Daemon::job_def(&r, "deps").unwrap();
+            let run = d
+                .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+                .unwrap();
+            let run = settle(&d, &run.run.id).await;
+            let seen = calls.lock().unwrap();
+            assert_eq!(
+                seen.len(),
+                if scenario == "success" { 1 } else { 2 },
+                "{scenario}: {run:?}"
+            );
+            assert_eq!(seen[0].3, "haiku");
+            if seen.len() == 2 {
+                assert_eq!(seen[1].3, "sonnet");
+                assert_ne!(seen[0].1, seen[1].1);
+                assert!(seen[1].2.contains("Previous attempt"));
+                let reason = if scenario == "stuck" {
+                    "same error 3 times"
+                } else {
+                    "checks failed"
+                };
+                assert!(seen[1].2.contains(reason), "{}", seen[1].2);
+                if scenario != "stuck" {
+                    assert!(seen[1].2.contains("Tried editing a.txt."));
+                }
+            }
+            let h = d.summary(&seen[0].0).unwrap().unwrap().ladder.unwrap();
+            assert_eq!(h.steps.len(), seen.len());
+            assert!(h.steps.iter().all(|s| s.outcome.is_some()));
+            for step in &h.steps {
+                let usage = step.token_usage.as_ref().expect("fixture tokens");
+                assert_eq!(usage.tokens.input, 300);
+                assert!(usage.estimated_usd.is_some());
+            }
+            assert_eq!(git(&r, &["rev-parse", "HEAD"]).unwrap(), base);
+            assert_eq!(
+                run.outcome,
+                if scenario == "both_fail" {
+                    JobOutcome::Failed
+                } else {
+                    JobOutcome::Ready
+                },
+                "{scenario}: {run:?}"
+            );
+        }
+    }
+
+    /// A ladder job with no routed size (named agent, nothing to classify)
+    /// runs once without the ladder instead of failing after the launch.
+    #[tokio::test]
+    async fn ladder_job_without_a_routed_size_runs_without_the_ladder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "ladder = true\n");
+        sh(&r, &["add", "-A"]);
+        sh(&r, &["commit", "-q", "-m", "ladder test"]);
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.jobs.use_near_limit(Arc::new(|_| None));
+        let calls = Arc::new(Mutex::new(Vec::<(Option<styr_core::size::SizeChoice>, String)>::new()));
+        let seen = calls.clone();
+        d.jobs
+            .use_launcher(Arc::new(move |d, agent, tree, prompt, _owner, size| {
+                seen.lock().unwrap().push((size, prompt));
+                let native = NativeSessionRef::new(agent, "fake-nosize".to_owned());
+                let sid = d.set_sharing(&native, true)?;
+                commit_in(tree, "a.txt", "two\n");
+                let update = SessionUpdate {
+                    cwd: Some(tree.to_path_buf()),
+                    ..SessionUpdate::for_native(native.clone())
+                };
+                d.ingest(
+                    &update,
+                    EventSource::Hook,
+                    super::super::ladder::fake_claude_events(&sid, &native, tree, Some("Done."))?,
+                )?;
+                Ok(sid)
+            }));
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let unsized_route = (
+            AgentKind::Claude,
+            styr_core::size::SizeChoice::explicit(AgentKind::Claude, None, None),
+        );
+        let run = d
+            .start_job_run_with(
+                &r,
+                &def,
+                RunTrigger::Manual,
+                vec![],
+                None,
+                Some((AgentKind::Claude, "", Some(&unsized_route))),
+                None,
+            )
+            .unwrap();
+        let run = settle(&d, &run.run.id).await;
+        let seen = calls.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{run:?}");
+        assert!(seen[0].0.is_none());
+        assert!(!seen[0].1.contains(super::super::ladder::MARKER));
+        let sid = run.session.clone().expect("the agent was launched");
+        assert!(d.summary(&sid).unwrap().unwrap().ladder.is_none());
     }
 
     #[tokio::test]

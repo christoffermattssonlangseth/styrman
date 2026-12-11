@@ -137,68 +137,109 @@ pub async fn run_with_adapters(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let _lock = lock_instance(&paths)?;
-    let store = store::Store::open(&paths.db)?;
-    restrict_permissions(&paths);
-    let daemon: Arc<Daemon> = Daemon::open(store, adapters)?;
     let listener = ipc::bind(&paths.socket)?;
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    uploads::prune(&paths.data_dir);
-    diagnostics::prune(&paths.data_dir);
-    match daemon.reload_push(Some(&paths.data_dir)) {
-        Ok(true) => tracing::info!("push notifications on"),
-        Ok(false) => tracing::info!("push notifications off (run `styr push setup`)"),
-        Err(e) => tracing::warn!("push notifications off: {e:#}"),
-    }
-    if let Err(error) = daemon.recover_usage_queue() {
-        tracing::warn!(%error, "could not recover queued usage starts");
-    }
-    daemon.resume_nights();
-    let dispatcher = tokio::spawn(daemon::pipeline::run(daemon.clone(), stop_rx.clone()));
-    let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
-    let live = tokio::spawn(live::run(daemon.clone(), stop_rx.clone()));
-    let follower = tokio::spawn(follow::run(daemon.clone(), stop_rx.clone()));
-    if let Err(e) = daemon::tokens::ensure_price_config(&paths.data_dir) {
-        tracing::warn!(%e, "could not create token price config");
-    }
-    let tokens = tokio::spawn(daemon::tokens::run(daemon.clone(), stop_rx.clone()));
-    let agent_watch = tokio::spawn(daemon::agent_watch::run(daemon.clone(), stop_rx.clone()));
-    let brief_push = tokio::spawn(daemon::morning::run(daemon.clone(), stop_rx.clone()));
-    let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
-    let jobs = tokio::spawn(daemon::jobs::run(daemon.clone(), stop_rx.clone()));
-    let reaper = {
-        let d = daemon.clone();
-        let mut stop = stop_rx.clone();
-        tokio::spawn(async move {
-            loop {
-                if let Err(e) = d.reap_dead_sessions() {
-                    tracing::warn!("checking for dead sessions: {e:#}");
-                }
-                tokio::select! {
-                    _ = stop.wait_for(|v| *v) => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
-                }
+    let initial = api::bind_initial(&api_cfg).await;
+    let result = (async {
+        let store = store::Store::open(&paths.db)?;
+        restrict_permissions(&paths);
+        let (daemon, stale_checks) = Daemon::open_for_service(store, adapters)?;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        // Set the data directory and push configuration before exposing state.
+        match daemon.reload_push(Some(&paths.data_dir)) {
+            Ok(true) => tracing::info!("push notifications on"),
+            Ok(false) => tracing::info!("push notifications off (run `styr push setup`)"),
+            Err(e) => tracing::warn!("push notifications off: {e:#}"),
+        }
+        if let Err(e) = daemon.long_session_config(None) {
+            tracing::warn!(%e, "long-session settings");
+        }
+        // Restore queued launch state before accepting new launch requests.
+        if let Err(error) = daemon.recover_usage_queue() {
+            tracing::warn!(%error, "could not recover queued usage starts");
+        }
+        // Start the notifier alongside listeners, not after slow maintenance.
+        let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let api = tokio::spawn(api::run_listeners_ready(
+            daemon.clone(), api_cfg, stop_rx.clone(), initial, Some(ready_tx),
+        ));
+        {
+            let d = daemon.clone();
+            tokio::task::spawn_blocking(move || d.prime_deck_folders());
+        }
+        tracing::info!(socket = %paths.socket.display(), db = %paths.db.display(), "styrd {} ready", styr_core::VERSION);
+
+        let serve = async {
+            let result = ipc::serve(daemon.clone(), listener, shutdown).await;
+            let _ = stop_tx.send(true);
+            result
+        };
+        let maintenance = async {
+            let _ = ready_rx.await;
+            if *stop_rx.borrow() {
+                return;
             }
-        })
-    };
-    let api = tokio::spawn(api::run_listeners(daemon.clone(), api_cfg, stop_rx));
-    tracing::info!(socket = %paths.socket.display(), db = %paths.db.display(), "styrd {} ready", styr_core::VERSION);
-    let keeper = daemon.clone();
-    let result = ipc::serve(daemon, listener, shutdown).await;
-    let _ = stop_tx.send(true);
-    let _ = api.await;
-    let _ = notifier.await;
-    let _ = dispatcher.await;
-    let _ = live.await;
-    let _ = follower.await;
-    let _ = tokens.await;
-    let _ = agent_watch.await;
-    let _ = brief_push.await;
-    let _ = jobs.await;
-    let _ = usage.await;
-    let _ = reaper.await;
-    // Every change to the prompt queues is in the store before stopping.
-    keeper.flush_queues();
-    keeper.shells.shutdown();
+            // Recovery and filesystem scans can be slow. Don't occupy an async
+            // executor thread or delay accepting requests while they run.
+            let d = daemon.clone();
+            let dir = paths.data_dir.clone();
+            let recovery = tokio::task::spawn_blocking(move || {
+                uploads::prune(&dir);
+                diagnostics::prune(&dir);
+                d.recover_checks(stale_checks);
+                if let Err(e) = daemon::tokens::ensure_price_config(&dir) {
+                    tracing::warn!(%e, "could not create token price config");
+                }
+                d.resume_standalone_ladders();
+                d.resume_nights();
+            });
+            let dispatcher = tokio::spawn(daemon::pipeline::run(daemon.clone(), stop_rx.clone()));
+            let live = tokio::spawn(live::run(daemon.clone(), stop_rx.clone()));
+            let follower = tokio::spawn(follow::run(daemon.clone(), stop_rx.clone()));
+            let tokens = tokio::spawn(daemon::tokens::run(daemon.clone(), stop_rx.clone()));
+            let long_sessions = tokio::spawn(daemon::long_sessions::run(daemon.clone(), stop_rx.clone()));
+            let agent_watch = tokio::spawn(daemon::agent_watch::run(daemon.clone(), stop_rx.clone()));
+            let brief_push = tokio::spawn(daemon::morning::run(daemon.clone(), stop_rx.clone()));
+            let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
+            let jobs = tokio::spawn(daemon::jobs::run(daemon.clone(), stop_rx.clone()));
+            let reaper = {
+                let d = daemon.clone();
+                let mut stop = stop_rx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let daemon = d.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) = daemon.reap_dead_sessions() {
+                                tracing::warn!("checking for dead sessions: {e:#}");
+                            }
+                        }).await;
+                        tokio::select! {
+                            _ = stop.wait_for(|v| *v) => return,
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                        }
+                    }
+                })
+            };
+            let _ = recovery.await;
+            let _ = dispatcher.await;
+            let _ = live.await;
+            let _ = follower.await;
+            let _ = tokens.await;
+            let _ = long_sessions.await;
+            let _ = agent_watch.await;
+            let _ = brief_push.await;
+            let _ = jobs.await;
+            let _ = usage.await;
+            let _ = reaper.await;
+        };
+        let (result, ()) = tokio::join!(serve, maintenance);
+        let _ = api.await;
+        let _ = notifier.await;
+        // Every change to the prompt queues is in the store before stopping.
+        daemon.flush_queues();
+        daemon.shells.shutdown();
+        result
+    }).await;
     let _ = std::fs::remove_file(&paths.socket);
     tracing::info!("styrd stopped");
     result

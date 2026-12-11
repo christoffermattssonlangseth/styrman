@@ -65,6 +65,12 @@ struct MacConversationView: View {
             if let title = sum?.formTitle {
                 SessionFormBanner(title: title, session: sessionId, connection: connection)
             }
+            if let sum, sum.longSession != nil {
+                LongSessionBanner(summary: sum, connection: connection) { target in
+                    if let openInFamily { openInFamily(target) }
+                    else { appState.selection = .session(target) }
+                }
+            }
             // Goal brief strip if active
             if let brief = connection.briefs[briefLead], !brief.text.isEmpty {
                 Button {

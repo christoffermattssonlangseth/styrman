@@ -93,12 +93,22 @@ struct MacSettingsView: View {
                 Label("Machines", systemImage: "desktopcomputer")
             }
 
+            MacCostTab(kind: .usage)
+                .tabItem {
+                    Label("Usage", systemImage: "chart.bar")
+                }
+
+            MacCostTab(kind: .routing)
+                .tabItem {
+                    Label("Routing", systemImage: "arrow.triangle.branch")
+                }
+
             MacWorkspaceRulesSettingsTab()
                 .tabItem {
                     Label("Rules", systemImage: "checkmark.shield")
                 }
         }
-        .frame(width: 520, height: 360)
+        .frame(width: 520, height: 520)
     }
 }
 
@@ -142,6 +152,24 @@ private struct MacWorkspaceRulesSettingsTab: View {
         .formStyle(.grouped)
         .onAppear {
             Task { await connection.refreshTeamState() }
+        }
+    }
+}
+
+/// Estimated spend or the routing rules for the machine in front.
+private struct MacCostTab: View {
+    enum Kind { case usage, routing }
+    @Environment(Machines.self) private var machines
+    let kind: Kind
+
+    var body: some View {
+        if machines.all.isEmpty {
+            Text("No machines paired yet.").foregroundStyle(.secondary)
+        } else {
+            switch kind {
+            case .usage: CostUsageContent(connection: machines.current).formStyle(.grouped)
+            case .routing: RoutingContent(connection: machines.current).formStyle(.grouped)
+            }
         }
     }
 }

@@ -35,6 +35,19 @@ final class DaemonConnection {
     /// coming back to the app). The UI only shows connection problems when this is set.
     private(set) var troubled = false
     @ObservationIgnored private var troubleTimer: Task<Void, Never>?
+    /// How long a connection may be down before the UI says so.
+    @ObservationIgnored var troubleDelay: Duration = .seconds(3)
+
+    /// The app came back to the front: a connection that dropped while it was away
+    /// gets a fresh quiet period, and a waiting retry runs now.
+    func appResumed() {
+        guard state != .connected, state != .unauthorized, state != .unpaired else { return }
+        troubleTimer?.cancel()
+        troubleTimer = nil
+        troubled = false
+        trackTrouble()
+        if !isFixture { retryNow() }
+    }
 
     private func trackTrouble() {
         switch state {
@@ -47,7 +60,7 @@ final class DaemonConnection {
         case .connecting, .offline:
             guard !troubled, troubleTimer == nil else { return }
             troubleTimer = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: self?.troubleDelay ?? .seconds(3))
                 guard let self, !Task.isCancelled else { return }
                 self.troubleTimer = nil
                 if self.state != .connected { self.troubled = true }
@@ -148,6 +161,17 @@ final class DaemonConnection {
     private(set) var rulesLoaded = false
     /// The size → model table, once asked for (nil: not yet, or a daemon from before sizes).
     private(set) var sizeTable: SizeTable?
+    /// Estimated spend, once asked for (nil: not yet, or a Mac from before it).
+    private(set) var usageReport: UsageReport?
+    /// The Mac does not know `get_usage_report` / `get_routing` (an older Styrman).
+    private(set) var costReportUnsupported = false
+    private(set) var routingUnsupported = false
+    /// The routing rules and bias, once asked for.
+    private(set) var routing: RoutingView?
+    /// The Mac's reason for refusing the last routing edit (its validation text).
+    private(set) var routingError: String?
+    /// A routing edit is on its way: its reply (or error) is for the Routing screen.
+    private(set) var routingEditing = false
     @ObservationIgnored private var formRequests: [String: CheckedContinuation<RunFormReply, Error>] = [:]
     private(set) var jobs: JobsSnapshot?
     private(set) var sessionBranches: [SessionBranch] = []
@@ -436,7 +460,13 @@ final class DaemonConnection {
         queueCacheWork { await $0.flushAll() }
         sessionsLoaded = false
         timelines.values.forEach { $0.isLive = false }
-        if credentials != nil, state != .unauthorized { state = .offline("Disconnected") }
+        if credentials != nil, state != .unauthorized {
+            state = .offline("Disconnected")
+            // We let go on purpose (app in the background): not a problem to show.
+            troubleTimer?.cancel()
+            troubleTimer = nil
+            troubled = false
+        }
     }
 
     private func run() async {
@@ -639,6 +669,7 @@ final class DaemonConnection {
             Task { [weak self] in await self?.refreshTeamState() }
             Task { [weak self] in await self?.refreshDecks() }
         case .sessions(let list):
+            for s in list { reconcileMovedPrompts(s) }
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
             sessionsLoaded = true
             sendDiagnostics()
@@ -672,6 +703,7 @@ final class DaemonConnection {
                 for id in watched.union(preloaded).union(recent) where ids.contains(id) { subscribe(id) }
             }
         case .sessionUpdated(let s):
+            reconcileMovedPrompts(s)
             let before = sessions.first { $0.id == s.id }
             if sessionBranchesSupported,
                s.ownBranch != before?.ownBranch || (s.ownBranch != nil && s.status != before?.status) {
@@ -754,6 +786,12 @@ final class DaemonConnection {
             rulesLoaded = true
         case .sizes(let table):
             sizeTable = table
+        case .usageReport(let report):
+            usageReport = report
+        case .routing(let view):
+            routing = view
+            routingError = nil
+            routingEditing = false
         case .sessionBranches(let branches):
             sessionBranches = branches.filter { branchResults[$0.session]?.branch.review == nil }
             sessionBranchesSupported = true
@@ -866,6 +904,18 @@ final class DaemonConnection {
             }
             if message.contains("unknown variant `forms`") {
                 for id in Array(formRequests.keys) { failForm(id, "Update Styrman on this Mac to use saved forms.") }
+                break
+            }
+            if message.contains("unknown variant `get_usage_report`") { costReportUnsupported = true; break }
+            if message.contains("unknown variant `get_routing`") || message.contains("unknown variant `set_routing") {
+                routingUnsupported = true
+                routingEditing = false
+                break
+            }
+            // The Mac refused a routing edit: show its reason on the Routing screen.
+            if routingEditing {
+                routingError = message
+                routingEditing = false
                 break
             }
             // A daemon from before sizes: no Size picker, no Settings editor.
@@ -1219,6 +1269,40 @@ final class DaemonConnection {
         send(.resetSizes(agent: agent))
     }
 
+    /// Estimated spend for the Usage screen (answered with `usageReport`).
+    func getUsageReport() {
+        guard state == .connected else { return }
+        send(.getUsageReport(tzOffsetMinutes: TimeZone.current.secondsFromGMT() / 60))
+    }
+
+    func getRouting() {
+        guard state == .connected else { return }
+        send(.getRouting)
+    }
+
+    func setRoutingRule(kind: WorkKind, agent: AgentKind, model: String, effort: String) {
+        guard state == .connected else { routingError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        routingError = nil
+        routingEditing = true
+        send(.setRoutingRule(kind: kind, agent: agent, model: model, effort: effort))
+    }
+
+    func setRoutingBias(_ bias: RoutingBias) {
+        guard state == .connected else { routingError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        routingError = nil
+        routingEditing = true
+        send(.setRoutingBias(bias))
+    }
+
+    func resetRouting() {
+        guard state == .connected else { routingError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        routingError = nil
+        routingEditing = true
+        send(.resetRouting)
+    }
+
+    func clearRoutingError() { routingError = nil }
+
     func setRule(scope: String, text: String) {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
         send(.setRule(scope: scope, text: text))
@@ -1540,6 +1624,28 @@ final class DaemonConnection {
     func reopenSession(_ session: String) {
         guard state == .connected else { lastError = "Not connected to your Mac."; return }
         send(.reopenSession(session: session))
+    }
+
+    private func reconcileMovedPrompts(_ summary: SessionSummary) {
+        guard let ids = summary.longSession?.movedPromptIDs, !ids.isEmpty,
+              let timeline = timelines[summary.id], !timeline.pending.isEmpty else { return }
+        for id in ids { timeline.dropPending("", promptId: id) }
+        saveOutbox()
+    }
+
+    func freshSession(_ session: String) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.freshSession(session: session))
+    }
+
+    func confirmFresh(_ session: String, replacement: String) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.confirmFresh(session: session, replacement: replacement))
+    }
+
+    func decideCache(_ session: String, offer: String, fresh: Bool) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.decideCache(session: session, offer: offer, fresh: fresh))
     }
 
     /// Continue `session`'s work with `to` in its folder; the new session opens.

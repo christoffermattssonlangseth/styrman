@@ -262,6 +262,58 @@ async fn hook_going_away_means_answered_in_the_terminal() {
     d.stop().await;
 }
 
+/// A background task's (or subagent's) tool finishing must not cancel the question
+/// still waiting on the phone; its own tool finishing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_tool_finishing_keeps_the_question_open() {
+    let d = daemon(60).await;
+    share(&d, "s9").await;
+    let (mut ws, _sid) = phone_on_session(&d, "s9").await;
+    let ask = hook(
+        "s9",
+        "PermissionRequest",
+        json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [
+            {"question": "Colour?", "options": [{"label": "Red"}, {"label": "Blue"}]}]}}),
+    );
+    let _pending = spawn_hook(&d, ask);
+    loop {
+        if let ServerMsg::Event { event } = recv(&mut ws).await
+            && matches!(event.kind, EventKind::PermissionRequested { .. })
+        {
+            break;
+        }
+    }
+    d.call(Request::Hook {
+        hook: hook(
+            "s9",
+            "PostToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": "bg1", "tool_input": {"command": "make"},
+                   "tool_response": {"stdout": "ok"}}),
+        ),
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), next_resolution(&mut ws))
+            .await
+            .is_err(),
+        "the question was cancelled by another tool finishing"
+    );
+    d.call(Request::Hook {
+        hook: hook(
+            "s9",
+            "PostToolUse",
+            json!({"tool_name": "AskUserQuestion", "tool_use_id": "q1", "tool_input": {},
+                   "tool_response": {}}),
+        ),
+    })
+    .await;
+    assert_eq!(
+        next_resolution(&mut ws).await,
+        (PermissionOutcome::Cancelled, Resolver::Terminal)
+    );
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unshared_sessions_never_wait() {
     let d = daemon(60).await;

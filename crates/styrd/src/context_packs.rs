@@ -108,6 +108,8 @@ pub(super) fn pack_launch(
         workspace: None,
         worktree: false,
         base: None,
+        ladder_minutes: None,
+        ladder_commit: None,
         size: super::sizes::SizeRequest::sized(Some(SizeAsk::Large)),
         size_prompt: None,
         routed: None,

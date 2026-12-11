@@ -441,18 +441,35 @@ impl Daemon {
             runner_id: runner.id.clone(),
             started_ms: now_ms(),
         };
-        let device = runner.device.clone();
         let cwd = &reference.repo;
-        let owner = runner.owner.as_deref();
-        let session = if file.form.worktree {
+        let session = if file.ladder {
+            let spec = super::ladder::Standalone::resolve(
+                Path::new(cwd),
+                None,
+                instructions,
+                runner.device.clone(),
+                runner.owner.clone(),
+                None,
+            )?;
+            self.start_standalone_ladder(
+                agent,
+                size.context("form ladder needs a routed model size")?,
+                file.ladder_stuck_minutes,
+                spec,
+                Some(submission),
+                file.form.worktree,
+                false,
+                open,
+            )?
+        } else if file.form.worktree {
             self.start_worktree_session_with(
                 agent,
                 cwd,
                 None,
                 Some(instructions),
-                device,
+                runner.device.clone(),
                 None,
-                owner,
+                runner.owner.as_deref(),
                 size,
                 Some(submission),
                 false,
@@ -463,9 +480,9 @@ impl Daemon {
                 agent,
                 inside_home(Path::new(cwd))?,
                 Some(instructions),
-                device,
+                runner.device.clone(),
                 None,
-                owner,
+                runner.owner.as_deref(),
                 random_hex(),
                 size,
                 Some(submission),
@@ -732,6 +749,8 @@ mod tests {
             d.summary(&session).unwrap().unwrap().form_title.as_deref(),
             Some("Analyse microscopy batch")
         );
+        // Forms are not laddered unless they opt in (`ladder = true`).
+        assert!(d.summary(&session).unwrap().unwrap().ladder.is_none());
 
         let changed = write(&repo, &approved.replace("DAPI", "Cy5"));
         assert!(d.active_form(&form, Caller::Local).is_err());
@@ -889,5 +908,50 @@ mod tests {
             .set_workspace_person("lab", "ada", false, true)
             .unwrap();
         assert!(d.active_form(&form, caller).is_err());
+    }
+
+    #[tokio::test]
+    async fn forms_are_not_laddered_unless_they_opt_in() {
+        let (_temp, repo) = fixture();
+        // A detached HEAD would fail a ladder's symbolic-ref lookup.
+        super::super::worktrees::git(&repo, &["checkout", "-q", "--detach"]).unwrap();
+        let db = _temp.path().join("store.db");
+        let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        d.configure_routing(
+            Some((
+                styr_core::routing::WorkKind::DocsTestsSmallFix,
+                styr_core::ids::AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "low".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let text = EXAMPLE
+            .replace("size = \"medium\"", "")
+            .replace("worktree = true", "worktree = false");
+        assert!(!FormFile::parse(&repo, "microscopy", text.clone()).unwrap().ladder);
+        let on = format!("ladder = true\nladder_stuck_minutes = 7\n{text}");
+        let parsed = FormFile::parse(&repo, "microscopy", on).unwrap();
+        assert!(parsed.ladder && parsed.ladder_stuck_minutes == 7);
+        let form = write(&repo, &text);
+        d.accept_run_form(&form, Caller::Local).unwrap();
+        let FormsResponse::Started { session } = d
+            .run_form_with(
+                &form,
+                values(),
+                None,
+                Caller::Local,
+                |_| Ok(()),
+                |_, _, _, _, _| Ok("fake"),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let summary = d.summary(&session).unwrap().unwrap();
+        assert!(summary.ladder.is_none());
+        assert!(!d.lock().store.session_form_run(&session).unwrap().unwrap().submission.instructions.contains(super::super::ladder::MARKER));
     }
 }

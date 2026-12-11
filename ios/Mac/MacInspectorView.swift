@@ -16,6 +16,9 @@ struct MacInspectorView: View {
                 Section("Session") {
                     LabeledContent("Agent", value: s.agent.displayName)
                     LabeledContent("Status", value: Theme.label(for: s.status))
+                    if let cost = s.tokenUsage?.estimateLabel {
+                        LabeledContent("Cost", value: "\(cost) (estimated)")
+                    }
                     if !connection.host.isEmpty {
                         LabeledContent("Machine", value: connection.host)
                     }

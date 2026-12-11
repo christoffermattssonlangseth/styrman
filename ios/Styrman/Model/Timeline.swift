@@ -89,10 +89,27 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
 @Observable
 final class SessionTimeline {
     let sessionId: String
-    private(set) var items: [TimelineItem] = [] {
-        didSet { itemsRevision &+= 1 }
+    /// The items, read without observing them. The conversation follows
+    /// `historyRefresh` instead, which a big session bumps at most 4 times a second:
+    /// observing the items redrew the whole conversation for every event.
+    @ObservationIgnored private var storedItems: [TimelineItem] = []
+    private(set) var items: [TimelineItem] {
+        get {
+            access(keyPath: \.items)
+            return storedItems
+        }
+        set {
+            withMutation(keyPath: \.items) { storedItems = newValue }
+            itemsRevision &+= 1
+            historyChanged()
+        }
     }
-    private var itemsRevision = 0
+    @ObservationIgnored private var itemsRevision = 0
+    /// Bumped when an approval or question comes or goes: views showing the open
+    /// ones (the waiting bar, the session list) follow this, not every event.
+    private var permissionsRevision = 0
+    /// Bumped when an agent reply arrives or grows.
+    private var repliesRevision = 0
     private(set) var lastSeq: UInt64 = 0
     private var restoredOffline = false
     /// History caught up and live events flowing.
@@ -420,8 +437,18 @@ final class SessionTimeline {
 
     /// Anything beyond start/share markers.
     var hasContent: Bool {
-        _ = itemsRevision
+        _ = historyRefresh
         return _hasContent
+    }
+
+    /// The agent's latest reply (for reading aloud and walk mode). Observing it
+    /// redraws only when a reply arrives or grows, not for every tool call.
+    var latestReply: (id: String, text: String)? {
+        _ = repliesRevision
+        for item in storedItems.reversed() {
+            if case .assistant(let id, let text, _) = item { return (id, text) }
+        }
+        return nil
     }
 
     /// Tool calls that just arrived live, shown a moment later: the text the agent
@@ -429,7 +456,7 @@ final class SessionTimeline {
     /// transcript late), and would otherwise land above a card already on screen,
     /// splitting a group of steps apart: the conversation would jump.
     @ObservationIgnored private var holdUntil: [String: Date] = [:]
-    private var reveals = 0
+    @ObservationIgnored private var reveals = 0
     static let toolHold: Duration = .milliseconds(1300)
 
     struct ConversationHistory {
@@ -445,7 +472,9 @@ final class SessionTimeline {
     /// When `cachedHistory` was built, and whether a rebuild is already scheduled.
     @ObservationIgnored private var historyBuiltAt = Date.distantPast
     @ObservationIgnored private var historyRefreshPending = false
-    /// Bumped when a held-back rebuild is due, so views showing the history redraw.
+    /// Bumped when the history changed (items, or a held step let through), so views
+    /// showing it redraw: at once in a small session, at most every `historyThrottle`
+    /// in a big one.
     private var historyRefresh = 0
     /// Above this many items, the history is rebuilt at most every `historyThrottle`:
     /// each rebuild walks and copies every item, and a working agent adds several a
@@ -473,27 +502,18 @@ final class SessionTimeline {
 
     /// Streaming text and status don't change the recorded history.
     var conversationHistory: ConversationHistory {
+        _ = historyRefresh
         let revision = itemsRevision
         let revealed = reveals
-        _ = historyRefresh
         if let cachedHistory, cachedHistory.items == revision, cachedHistory.reveals == revealed {
             return cachedHistory.value
         }
-        // A big session that changed a moment ago: show what was built, rebuild shortly.
-        if let cachedHistory, cachedHistory.reveals == revealed, items.count > Self.throttledAbove {
-            let wait = Self.historyThrottle - Date().timeIntervalSince(historyBuiltAt)
-            if wait > 0 {
-                if !historyRefreshPending {
-                    historyRefreshPending = true
-                    Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .seconds(wait))
-                        guard let self else { return }
-                        self.historyRefreshPending = false
-                        self.historyRefresh &+= 1
-                    }
-                }
-                return cachedHistory.value
-            }
+        // A big session that changed a moment ago (new items or a step let through):
+        // show what was built; `historyChanged` has a rebuild coming shortly.
+        if let cachedHistory, storedItems.count > Self.throttledAbove,
+           Date().timeIntervalSince(historyBuiltAt) < Self.historyThrottle {
+            historyChanged()
+            return cachedHistory.value
         }
         let visible = shownItems
         let exchanges = PeerNote.exchanges(visible)
@@ -504,6 +524,24 @@ final class SessionTimeline {
         cachedHistory = (revision, revealed, value)
         historyBuiltAt = Date()
         return value
+    }
+
+    /// The history changed: views showing it redraw now, or (a big session) once
+    /// `historyThrottle` has passed since the last rebuild.
+    private func historyChanged() {
+        guard storedItems.count > Self.throttledAbove else {
+            historyRefresh &+= 1
+            return
+        }
+        guard !historyRefreshPending else { return }
+        historyRefreshPending = true
+        let wait = Self.historyThrottle - Date().timeIntervalSince(historyBuiltAt)
+        Task { @MainActor [weak self] in
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            guard let self else { return }
+            self.historyRefreshPending = false
+            self.historyRefresh &+= 1
+        }
     }
 
     /// Back-to-back dividers ("Session started", "Shared with this phone") read as one line.
@@ -523,10 +561,10 @@ final class SessionTimeline {
 
     /// `items` as shown: without tool calls still held back.
     var shownItems: [TimelineItem] {
-        _ = reveals // re-read when a held tool is let through
-        guard !holdUntil.isEmpty else { return items }
+        _ = historyRefresh // re-read when a held tool is let through
+        guard !holdUntil.isEmpty else { return storedItems }
         let now = Date()
-        return items.filter { item in
+        return storedItems.filter { item in
             guard case .tool(let id, _) = item, let until = holdUntil[id] else { return true }
             return until <= now
         }
@@ -543,6 +581,7 @@ final class SessionTimeline {
             if before != nil, self.preview == before { self.shrinkTask?.cancel(); self.preview = nil }
             self.holdUntil[id] = nil
             self.reveals &+= 1
+            self.historyChanged()
         }
     }
 
@@ -550,10 +589,10 @@ final class SessionTimeline {
     func warmHistory() { _ = conversationHistory }
 
     var openPermissions: [PermissionItem] {
-        _ = itemsRevision
+        _ = permissionsRevision
         guard !restoredOffline, !permissionIndex.isEmpty else { return [] }
         return permissionIndex.values.sorted().compactMap { i in
-            if i < items.count, case .permission(_, let p) = items[i], p.isOpen { return p }
+            if i < storedItems.count, case .permission(_, let p) = storedItems[i], p.isOpen { return p }
             return nil
         }
     }
@@ -586,6 +625,8 @@ final class SessionTimeline {
         holdUntil.removeAll()
         recentReplies.removeAll()
         lastPreview = nil
+        permissionsRevision &+= 1
+        repliesRevision &+= 1
     }
 
     /// Apply a batch of events in one mutation of `@Observable` state so history
@@ -599,17 +640,26 @@ final class SessionTimeline {
         var newStatus = status
         var itemsChanged = false
         var tasksChanged = false
+        var permissionsChanged = false
+        var repliesChanged = false
 
         for e in events where e.seq > newLastSeq {
             activity.note(e)
             if trackTask(e, into: &newTasks) { tasksChanged = true }
             if apply(e, items: &newItems, preview: &newPreview, status: &newStatus, reconcilePending: reconcilePending) {
                 itemsChanged = true
+                switch e.kind {
+                case .permissionRequested, .permissionResolved: permissionsChanged = true
+                case .assistantMessage: repliesChanged = true
+                default: break
+                }
             }
             newLastSeq = e.seq
         }
 
         if itemsChanged { items = newItems }
+        if permissionsChanged { permissionsRevision &+= 1 }
+        if repliesChanged { repliesRevision &+= 1 }
         if tasksChanged { tasks = newTasks }
         if newLastSeq != lastSeq { lastSeq = newLastSeq }
         if newPreview != preview { preview = newPreview }

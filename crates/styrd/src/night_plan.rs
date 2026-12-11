@@ -40,6 +40,10 @@ pub struct Plan {
     /// Explore: opt in to routing otherwise unsized attempts.
     #[serde(default)]
     pub routing: bool,
+    #[serde(default)]
+    pub ladder: bool,
+    #[serde(default = "default_ladder_minutes")]
+    pub ladder_stuck_minutes: u32,
     // Explore.
     #[serde(default)]
     pub direction: Option<String>,
@@ -315,9 +319,19 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+fn default_ladder_minutes() -> u32 {
+    super::super::ladder::DEFAULT_STUCK_MINUTES
+}
+
 impl Plan {
     pub fn parse(text: &str) -> Result<Plan> {
-        serde_yaml::from_str(text).map_err(|e| anyhow::anyhow!("the plan isn't valid: {e}"))
+        let plan: Plan =
+            serde_yaml::from_str(text).map_err(|e| anyhow::anyhow!("the plan isn't valid: {e}"))?;
+        anyhow::ensure!(
+            plan.ladder_stuck_minutes > 0,
+            "ladder_stuck_minutes must be positive"
+        );
+        Ok(plan)
     }
 
     pub fn alpha(&self) -> f64 {
@@ -580,6 +594,9 @@ impl Plan {
                 "`ideas`, `eval` and `unattended` are for explore plans; a confirm night ignores them"
                     .into(),
             );
+        }
+        if self.ladder {
+            n.push("`ladder` is for explore plans; a confirm night runs fixed evaluation commands, not agents".into());
         }
         if self.routing || self.size.is_some() {
             n.push(

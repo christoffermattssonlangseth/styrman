@@ -153,6 +153,7 @@ mod tests {
             due_ms: None,
             claim: None,
             labels: None,
+            notice: None,
         }
     }
     #[test]

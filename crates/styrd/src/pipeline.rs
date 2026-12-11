@@ -283,6 +283,7 @@ impl Daemon {
             let terminal = self.terminals.is_live(session);
             if (!terminal
                 && !(summary.agent == AgentKind::Claude && self.prompts.is_waiting(session)))
+                || self.long_session_busy(session)
                 || self.prompts.queued(session) != 0
                 || self.terminals.has_pending_prompt(session)
             {
@@ -303,6 +304,7 @@ impl Daemon {
                     continue;
                 };
                 let prompt = crate::prompts::QueuedPrompt {
+                    parts: vec![],
                     text: format!("Task from Styrman's pipeline (id {id}):\n\n{text}"),
                     device: DEVICE.into(),
                     id: Some(prompt),

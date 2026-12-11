@@ -92,6 +92,8 @@ pub const MENU_GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(
 #[derive(Default)]
 pub struct Terminals {
     inner: Mutex<Inner>,
+    /// Prevent delivery while the daemon persists and moves a cold-cache queue.
+    pub(crate) delivery_gate: Mutex<()>,
     pub(crate) saver: crate::prompts::QueueSaver,
 }
 
@@ -136,6 +138,9 @@ struct Inner {
     on_screen: HashMap<String, ScreenPermission>,
     /// The last tool the agent announced, per session (to describe a menu).
     last_tool: HashMap<SessionId, ToolInfo>,
+    /// The last AskUserQuestion the agent announced, per session: if Claude drops
+    /// its hook, the menu on screen still has these options.
+    last_question: HashMap<SessionId, ToolInfo>,
     /// Launch → (agent, canonical folder, first seen), as the wrapper reported them.
     wrappers: HashMap<String, (styr_core::ids::AgentKind, std::path::PathBuf, Instant)>,
     /// What each wrapper understands (`styr_core::ipc::WRAPPER_LEVEL` when it attached).
@@ -350,7 +355,11 @@ impl Terminals {
     }
 
     pub fn note_tool(&self, session: &SessionId, tool: &ToolInfo) {
-        self.lock().last_tool.insert(session.clone(), tool.clone());
+        let mut g = self.lock();
+        if tool.name == "AskUserQuestion" {
+            g.last_question.insert(session.clone(), tool.clone());
+        }
+        g.last_tool.insert(session.clone(), tool.clone());
     }
 
     /// The session runs in a wrapper that is attached now or was very recently.
@@ -382,8 +391,9 @@ impl Terminals {
 
     /// Take a queued prompt back (the wrapper is gone; deliver another way).
     pub fn take_queued(&self, session: &SessionId) -> Option<QueuedPrompt> {
+        let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
-        let p = g.queue.get_mut(session)?.pop_front()?;
+        let p = crate::prompts::take_batch(g.queue.get_mut(session)?)?;
         self.saver.save(session, "terminal", g.queue.get(session));
         Some(p)
     }
@@ -534,6 +544,7 @@ impl Terminals {
     }
 
     pub fn try_deliver(&self, session: &SessionId, pipeline_idle: bool) -> bool {
+        let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
         match g.dialog.get(session) {
             Some(Some(until)) if *until <= Instant::now() => {
@@ -559,7 +570,9 @@ impl Terminals {
         {
             return false;
         }
-        let Some(p) = g.queue.get_mut(session).and_then(VecDeque::pop_front) else {
+        let Some(p) = g.queue.get_mut(session).and_then(|q| {
+            if pipeline_idle { crate::prompts::take_batch(q) } else { q.pop_front() }
+        }) else {
             return false;
         };
         let tx = g.attached.remove(&launch).expect("checked");
@@ -571,7 +584,8 @@ impl Terminals {
                 true
             }
             Err(_) => {
-                g.queue.entry(session.clone()).or_default().push_front(p);
+                let q = g.queue.entry(session.clone()).or_default();
+                for p in p.into_parts().into_iter().rev() { q.push_front(p); }
                 false
             }
         }
@@ -846,6 +860,10 @@ impl Terminals {
         }
     }
 
+    pub(crate) fn has_typed_prompt(&self, session: &SessionId) -> bool {
+        self.lock().typed.get(session).is_some_and(|q| !q.is_empty())
+    }
+
     pub fn has_pending_prompt(&self, session: &SessionId) -> bool {
         let g = self.lock();
         g.queue.get(session).is_some_and(|q| !q.is_empty())
@@ -878,6 +896,7 @@ impl Terminals {
         }
         g.typed.remove(session);
         g.last_tool.remove(session);
+        g.last_question.remove(session);
     }
 }
 
@@ -906,6 +925,13 @@ impl Daemon {
                 summary.agent,
                 styr_core::ids::AgentKind::Codex | styr_core::ids::AgentKind::Antigravity
             );
+        // A terminal can come back after an idle cache expired. The send path
+        // already holds the prompt gate; other pumps check newly reachable queues.
+        if summary.status == SessionStatus::Waiting && !self.terminals.queued(session).is_empty()
+            && let Ok(_gate) = self.prompt_gate.try_lock()
+        {
+            self.hold_queued_cache_locked(session, true);
+        }
         let typed = started
             && self
                 .terminals
@@ -939,6 +965,9 @@ impl Daemon {
             if !live {
                 self.wake_pipeline();
             }
+            if !self.terminals.queued(&s).is_empty() {
+                self.hold_queued_cache(&s, true);
+            }
             self.pump_terminal(&s);
         }
         rx.await.ok()
@@ -970,6 +999,16 @@ impl Daemon {
                 _ => p,
             }
         });
+        // Claude's own question whose hook went away: the menu on screen holds the
+        // options the question had, so offer them as buttons (answered by selecting).
+        let prompt = prompt.map(|mut p| {
+            if p.options.is_empty()
+                && let Some(labels) = self.question_options_on(launch, &p.detail)
+            {
+                p.options = labels;
+            }
+            p
+        });
         let previous = self.terminals.lock().on_screen.get(launch).cloned();
         if prompt.is_some()
             && let Some(e) = self.terminals.lock().on_screen.get_mut(launch)
@@ -996,10 +1035,17 @@ impl Daemon {
             // A glimpse of the same dialog it couldn't read (an older terminal reader
             // misses the options when the list scrolls): the readable card stays, or
             // the two would swap every few seconds under the user's finger.
+            // The same for an unreadable dialog whose text changes between reports
+            // (a timer, a spinner): one card, not a new one every 5 s.
             (Some(p), Some(prev))
-                if p.options.is_empty()
-                    && !prev.prompt.options.is_empty()
-                    && same_dialog(&prev.prompt.detail, &p.detail) => {}
+                if p.options.is_empty() && same_dialog(&prev.prompt.detail, &p.detail) =>
+            {
+                if prev.prompt.options.is_empty()
+                    && let Some(e) = self.terminals.lock().on_screen.get_mut(launch)
+                {
+                    e.prompt = p;
+                }
+            }
             // "Waiting in the terminal" while Claude's own question or approval is
             // also on the phone: that card covers it. Its next report (every 5 s)
             // shows it if that one goes unanswered.
@@ -1119,6 +1165,33 @@ impl Daemon {
             (None, None) => {}
         }
         Ok(false)
+    }
+
+    /// The options of the session's last AskUserQuestion, when it has one question
+    /// and every option's label is on `screen`.
+    fn question_options_on(&self, launch: &str, screen: &str) -> Option<Vec<String>> {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let screen = flat(screen);
+        let sessions = self.terminals.sessions_of(launch);
+        let g = self.terminals.lock();
+        sessions.iter().find_map(|s| {
+            // Its own question still waits on the phone: that card covers the menu.
+            if self.broker.has_pending(s) {
+                return None;
+            }
+            let tool = g.last_question.get(s)?;
+            let qs = tool.input.get("questions")?.as_array()?;
+            if qs.len() != 1 || qs[0].get("multiSelect").and_then(|m| m.as_bool()) == Some(true) {
+                return None;
+            }
+            let labels: Vec<String> = qs[0]
+                .get("options")?
+                .as_array()?
+                .iter()
+                .filter_map(|o| o.get("label")?.as_str().map(str::to_owned))
+                .collect();
+            (!labels.is_empty() && labels.iter().all(|l| screen.contains(&flat(l)))).then_some(labels)
+        })
     }
 
     /// The agent running in this terminal, from the first session it has.
@@ -1304,6 +1377,7 @@ mod tests {
 
     fn p(t: &str) -> QueuedPrompt {
         QueuedPrompt {
+            parts: vec![],
             text: t.into(),
             device: "phone".into(),
             id: Some(format!("id-{t}")),
@@ -1327,6 +1401,21 @@ mod tests {
             (DeviceId::from("phone"), Some("id-one".into()))
         );
         assert_eq!(t.claim_typed(&s, "one"), None, "claimed once");
+    }
+
+    #[test]
+    fn idle_terminal_batches_queued_prompts_and_keeps_each_id() {
+        let t = Terminals::default();
+        let s = SessionId::from("S");
+        t.link(&s, "L");
+        t.enqueue(&s, p("first"));
+        t.enqueue(&s, p("second"));
+        let mut rx = t.attach("L");
+        assert!(t.try_deliver(&s, true));
+        assert_eq!(rx.try_recv().unwrap(), TerminalAction::Type("first\n\nsecond".into()));
+        let typed = t.claim_typed(&s, "first\n\nsecond").unwrap();
+        assert_eq!(typed.parts, vec![p("first"), p("second")]);
+        assert!(t.queued(&s).is_empty());
     }
 
     #[test]
@@ -1447,6 +1536,66 @@ mod tests {
             t.lock().mode_sets.is_empty(),
             "a mode change after quitting is dropped"
         );
+    }
+
+    fn shown(d: &Daemon, launch: &str) -> (RequestId, Vec<String>) {
+        let g = d.terminals.lock();
+        let p = &g.on_screen[launch];
+        (p.request.clone(), p.options.iter().map(|o| o.label.clone()).collect())
+    }
+
+    fn menu(detail: &str) -> TerminalPrompt {
+        TerminalPrompt {
+            title: "Waiting".into(),
+            detail: detail.into(),
+            options: vec![],
+            selected: 0,
+            keys: Vec::new(),
+        }
+    }
+
+    /// The unreadable menu's text changes every report (a timer): one card, not a
+    /// new one (and a cancelled one) every 5 s.
+    #[test]
+    fn an_unreadable_menu_with_changing_text_stays_one_card() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(styr_core::ids::AgentKind::Claude, "cl");
+        let sid = d.set_sharing(&native, true).unwrap();
+        d.terminals.link(&sid, "L");
+        d.terminal_prompt("L", Some(menu("Which colour should the boat be?\n(12s)"))).unwrap();
+        let (first, _) = shown(&d, "L");
+        for secs in [17, 22, 27] {
+            let text = format!("Which colour should the boat be?\n({secs}s)");
+            d.terminal_prompt("L", Some(menu(&text))).unwrap();
+            assert_eq!(shown(&d, "L").0, first);
+        }
+    }
+
+    /// Claude dropped its hook but the question is still on screen: the same options
+    /// come back as buttons, answered by selecting in the terminal.
+    #[test]
+    fn a_dropped_question_stays_answerable_as_buttons() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(styr_core::ids::AgentKind::Claude, "cl");
+        let sid = d.set_sharing(&native, true).unwrap();
+        d.terminals.link(&sid, "L");
+        let tool = ToolInfo {
+            name: "AskUserQuestion".into(),
+            kind: ToolKind::Other,
+            title: "Asks".into(),
+            input: serde_json::json!({"questions": [{"question": "Colour?",
+                "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
+            locations: vec![],
+        };
+        d.terminals.note_tool(&sid, &tool);
+        d.terminal_prompt("L", Some(menu("Colour?\n1. Red\n2. Blue\n3. Chat about this")))
+            .unwrap();
+        let (request, labels) = shown(&d, "L");
+        assert_eq!(labels, vec!["Red", "Blue"]);
+        let r = d.resolve_screen_permission(&sid, &request, "opt-1", "phone".into());
+        assert!(matches!(r, Some(Ok(()))), "{r:?}");
+        let mut rx = d.terminals.attach("L");
+        assert_eq!(rx.try_recv().unwrap(), TerminalAction::Select(1));
     }
 
     #[test]

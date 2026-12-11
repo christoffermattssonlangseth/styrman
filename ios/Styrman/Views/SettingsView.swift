@@ -160,6 +160,8 @@ private struct MachineSettings: View {
     @State private var notify = true
     @State private var notifyFinished = true
     @State private var showSizes = false
+    @State private var showUsage = false
+    @State private var showRouting = false
 
     var body: some View {
         Section {
@@ -217,6 +219,46 @@ private struct MachineSettings: View {
                     SizeTableView(connection: connection).macSheet(width: 520, height: 600)
                     #else
                     SizeTableView(connection: connection)
+                    #endif
+                }
+            }
+            if connection.sizeTable != nil {
+                Button {
+                    showRouting = true
+                } label: {
+                    HStack {
+                        Label("Routing", systemImage: "arrow.triangle.branch")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .waitingSheet(isPresented: $showRouting) {
+                    #if targetEnvironment(macCatalyst)
+                    RoutingSheet(connection: connection).macSheet(width: 520, height: 640)
+                    #else
+                    RoutingSheet(connection: connection)
+                    #endif
+                }
+                Button {
+                    showUsage = true
+                } label: {
+                    HStack {
+                        Label("Usage", systemImage: "chart.bar")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .waitingSheet(isPresented: $showUsage) {
+                    #if targetEnvironment(macCatalyst)
+                    CostUsageSheet(connection: connection).macSheet(width: 520, height: 640)
+                    #else
+                    CostUsageSheet(connection: connection)
                     #endif
                 }
             }

@@ -101,6 +101,8 @@ pub(crate) mod task;
 pub(crate) mod forms;
 #[path = "jobs.rs"]
 pub(crate) mod jobs;
+#[path = "ladder.rs"]
+pub(crate) mod ladder;
 #[path = "night.rs"]
 pub(crate) mod night;
 #[path = "results.rs"]
@@ -109,6 +111,8 @@ pub(crate) mod results;
 pub(crate) mod session_branches;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
+#[path = "long_sessions.rs"]
+pub(crate) mod long_sessions;
 #[path = "tokens.rs"]
 pub(crate) mod tokens;
 #[path = "usage_history.rs"]
@@ -131,7 +135,7 @@ pub struct Daemon {
     pub(crate) phone_disconnect: broadcast::Sender<PhoneDisconnect>,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
     pub(crate) broker: crate::permissions::Broker,
-    prompt_gate: Mutex<()>,
+    pub(crate) prompt_gate: Mutex<()>,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -162,14 +166,19 @@ pub struct Daemon {
     pack_in_flight:
         Mutex<HashMap<(String, String), tokio::sync::watch::Sender<context_packs::PackResult>>>,
     handoff_in_flight: Mutex<HashSet<SessionId>>,
+    long_sessions: long_sessions::LongSessions,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
     tasks: task::Tasks,
+    deck_folders: deck::DeckFolders,
 }
 
 struct Inner {
     store: Store,
     trackers: HashMap<SessionId, StatusTracker>,
+    /// Ended sessions have no visible activity or pending requests. Replay
+    /// their full tracker only if a hook/event changes them again.
+    deferred_ended: HashSet<SessionId>,
     /// Sessions whose wrappers are being replaced.
     reopening: HashSet<SessionId>,
     /// Ignore an explicitly attributed late SessionEnd from the replaced wrapper.
@@ -258,11 +267,21 @@ impl Daemon {
     /// Load state from the store. Permission requests left open by a previous
     /// daemon are resolved as cancelled: their hook processes saw EOF and failed open.
     pub fn open(store: Store, adapters: Vec<Arc<dyn AgentAdapter>>) -> Result<Arc<Self>> {
+        let (daemon, stale) = Self::open_for_service(store, adapters)?;
+        daemon.recover_checks(stale);
+        Ok(daemon)
+    }
+
+    pub(crate) fn open_for_service(
+        store: Store,
+        adapters: Vec<Arc<dyn AgentAdapter>>,
+    ) -> Result<(Arc<Self>, Vec<String>)> {
         #[cfg(test)]
         crate::test_limits::allow_parallel_test_files();
         let mut inner = Inner {
             store,
             trackers: HashMap::new(),
+            deferred_ended: HashSet::new(),
             reopening: HashSet::new(),
             reopened_from: HashMap::new(),
             said: HashMap::new(),
@@ -275,7 +294,14 @@ impl Daemon {
         inner.store.prune_handoff_context(now)?;
         inner.store.fail_interrupted_tasks(now)?;
         let mut relink = Vec::new();
+        inner.deferred_ended = inner.store.completed_sessions()?;
         for rec in inner.store.sessions()? {
+            if inner.deferred_ended.contains(&rec.id) {
+                let mut tracker = StatusTracker::default();
+                tracker.apply(&EventKind::SessionEnded { reason: None });
+                inner.trackers.insert(rec.id, tracker);
+                continue;
+            }
             let kinds = inner.store.event_kinds(&rec.id)?;
             let mut tracker = StatusTracker::replay(&kinds);
             let dangling: Vec<_> = tracker.open_requests().cloned().collect();
@@ -331,16 +357,19 @@ impl Daemon {
             routing_corrupt_warned: std::sync::Once::new(),
             pack_in_flight: Default::default(),
             handoff_in_flight: Default::default(),
+            long_sessions: Default::default(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
             tasks: Default::default(),
+            deck_folders: Default::default(),
         });
-        daemon.checks_attach();
+        let stale_checks = daemon.checks_attach();
         for (session, launch) in relink {
             daemon.terminals.link(&session, &launch);
         }
         daemon.keep_queues()?;
-        Ok(daemon)
+        daemon.restore_fresh_replacements()?;
+        Ok((daemon, stale_checks))
     }
 
     /// Prompts from the phone waiting for their agent survive a restart: put back
@@ -358,15 +387,21 @@ impl Daemon {
             {
                 continue;
             }
-            let open = self
-                .summary(&session)?
-                .is_some_and(|s| s.shared && s.status != styr_core::SessionStatus::Done);
+            let open = {
+                let g = self.lock();
+                g.store.session(&session)?.is_some_and(|s| s.shared)
+                    && g.trackers
+                        .get(&session)
+                        .is_none_or(|t| t.status() != styr_core::SessionStatus::Done)
+            };
             if !open {
                 stale.insert((session, queue));
                 continue;
             }
             let id = p.id.clone();
-            let n = if queue == "terminal" {
+            let n = if queue == "cache" {
+                self.restore_cache_prompt(&session, p)
+            } else if queue == "terminal" {
                 self.terminals.enqueue(&session, p)
             } else {
                 match self.prompts.submit(&session, p) {
@@ -537,6 +572,32 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| SessionUpdate::for_native(native.clone()));
         let mut events = plan.events;
+        // A finished tool closes only its own question: a background task, a
+        // subagent or a parallel tool finishing must not cancel the question
+        // (AskUserQuestion, an approval) still waiting on the phone.
+        if hook.agent == AgentKind::Claude
+            && matches!(
+                hook.event.as_str(),
+                "PostToolUse" | "PostToolUseFailure" | "PermissionDenied"
+            )
+            && let Some(name) = hook
+                .payload
+                .get("tool_name")
+                .and_then(serde_json::Value::as_str)
+        {
+            events.retain(|e| match e {
+                EventKind::PermissionResolved {
+                    request,
+                    by: Resolver::Terminal,
+                    ..
+                } => self
+                    .permission_record(&view.id, request)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|(tool, _)| tool.name == name),
+                _ => true,
+            });
+        }
         if adopted {
             // The placeholder already announced the session.
             events.retain(|e| !matches!(e, EventKind::SessionStarted { .. }));
@@ -590,25 +651,37 @@ impl Daemon {
         }
         // A prompt we typed into the terminal for the phone comes back as a normal
         // UserPromptSubmit: attribute it to the phone.
-        for e in events.iter_mut() {
+        let mut attributed = Vec::with_capacity(events.len());
+        for mut e in events {
             if let EventKind::UserMessage {
                 text,
                 origin,
                 prompt_id,
-            } = e
+            } = &mut e
                 && *origin == styr_core::event::Origin::Terminal
                 && let Some(p) = self.terminals.claim_typed(&view.id, text)
             {
+                if !p.parts.is_empty() {
+                    attributed.extend(p.into_parts().into_iter().map(|p| EventKind::UserMessage {
+                        text: p.text, origin: styr_core::event::Origin::Remote(p.device), prompt_id: p.id
+                    }));
+                    continue;
+                }
                 *origin = styr_core::event::Origin::Remote(p.device);
                 *prompt_id = p.id;
                 // Some agents wrap or reflow the prompt on its way back. For
                 // the generated suffix, use the exact text we typed so ingest
                 // can reliably separate the system note from the user's words.
-                if p.text.ends_with(crate::launcher::CHECKS_NOTE) {
+                if p.text.ends_with(crate::launcher::CHECKS_NOTE)
+                    || notes::is_handoff_prompt(&p.text)
+                    || !notes::split_background(&p.text).0.is_empty()
+                {
                     *text = p.text;
                 }
             }
+            attributed.push(e);
         }
+        let mut events = attributed;
         let options_for = |request: &styr_core::ids::RequestId| {
             events.iter().find_map(|e| match e {
                 EventKind::PermissionRequested {
@@ -713,6 +786,7 @@ impl Daemon {
             }
         }
         if gone {
+            self.clear_long_session(&view.id);
             self.prompts.clear(&view.id);
             self.terminals.forget(&view.id);
         } else if typed_in_terminal {
@@ -736,16 +810,15 @@ impl Daemon {
                         return Ok(HookDecision::PassThrough);
                     }
                     tracing::info!(session = %view.id, "delivering a prompt from the phone");
-                    let ev = vec![
-                        EventKind::TurnStarted { turn: None },
-                        EventKind::UserMessage {
-                            text: p.text.clone(),
-                            origin: styr_core::event::Origin::Remote(p.device),
-                            prompt_id: p.id.clone(),
-                        },
-                    ];
+                    let text = p.text.clone();
+                    let mut ev = vec![EventKind::TurnStarted { turn: None }];
+                    ev.extend(p.into_parts().into_iter().map(|p| EventKind::UserMessage {
+                        text: p.text,
+                        origin: styr_core::event::Origin::Remote(p.device),
+                        prompt_id: p.id,
+                    }));
                     self.ingest(&SessionUpdate::for_native(native), EventSource::Daemon, ev)?;
-                    HookDecision::Prompt(p.text)
+                    HookDecision::Prompt(text)
                 }
                 None => HookDecision::PassThrough,
             });
@@ -852,6 +925,26 @@ impl Daemon {
         let (rec, _) = inner.store.upsert_session(update, now)?;
         let mut seqs = Vec::new();
         let mut published = Vec::new();
+        // Check/notice events don't change a tracker's state. In particular,
+        // interrupted-check recovery shouldn't replay an ended history.
+        if inner.deferred_ended.contains(&rec.id)
+            && events.iter().any(|kind| {
+                !matches!(
+                    kind,
+                    EventKind::Checks { .. }
+                        | EventKind::Notice { .. }
+                        | EventKind::TaskEnded { .. }
+                        | EventKind::FileShared { .. }
+                        | EventKind::Error { fatal: false, .. }
+                )
+            })
+        {
+            let kinds = inner.store.event_kinds(&rec.id)?;
+            inner
+                .trackers
+                .insert(rec.id.clone(), StatusTracker::replay(&kinds));
+            inner.deferred_ended.remove(&rec.id);
+        }
         let tracker = inner.trackers.entry(rec.id.clone()).or_default();
         let old_status = tracker.status();
         let mut shared = rec.shared;
@@ -965,6 +1058,7 @@ impl Daemon {
         if let Some(t) = title {
             inner.store.set_title_if_empty(&rec.id, &t)?;
         }
+        let session_gone = tracker.status() == styr_core::SessionStatus::Done;
         let wake_pipeline = rec.worker && (old_status != tracker.status() || shared != rec.shared);
         let checkpoint_job = checkpoint_turn.and_then(|(seq, label)| {
             rec.cwd
@@ -972,6 +1066,7 @@ impl Daemon {
                 .map(|cwd| (rec.id.clone(), cwd, seq, now, label))
         });
         drop(g);
+        if session_gone { self.clear_long_session(&rec.id); }
         // Before the events reach the bus: the notifier then sees the mark.
         for (kind, at) in budget_events {
             self.budget_event(&rec.id, rec.native.agent, &kind, at);
@@ -1049,6 +1144,7 @@ impl Daemon {
             vec![EventKind::SharingChanged { shared }],
         )?;
         if !shared {
+            self.clear_long_session(&id);
             self.prompts.clear(&id);
             self.terminals.clear_queue(&id);
         }
@@ -1060,17 +1156,39 @@ impl Daemon {
     }
 
     fn summary_of(inner: &Inner, rec: SessionRecord) -> SessionSummary {
+        let own_branch = inner.store.session_branch(&rec.id).ok().flatten();
+        let form_title = inner.store.session_form_title(&rec.id).ok().flatten();
+        let size = inner
+            .store
+            .size_record(&rec.id)
+            .ok()
+            .flatten()
+            .map(|r| r.choice);
+        let mut s = Self::summary_base(inner, rec);
+        Self::summary_metadata(&mut s, own_branch, form_title, size);
+        s.ladder = inner.store.ladder_history(&s.id).ok().flatten();
+        s
+    }
+
+    fn summary_metadata(
+        s: &mut SessionSummary,
+        own_branch: Option<session_branches::BranchRecord>,
+        form_title: Option<String>,
+        size: Option<styr_core::size::SizeChoice>,
+    ) {
+        let own_branch = own_branch.filter(|b| b.info.review.is_none());
+        s.own_branch = own_branch.as_ref().map(|b| b.info.branch.clone());
+        s.own_branch_repo = own_branch.map(|b| b.info.repo);
+        s.form_title = form_title;
+        s.size = size;
+    }
+
+    fn summary_base(inner: &Inner, rec: SessionRecord) -> SessionSummary {
         let tracker = inner.trackers.get(&rec.id);
         let status = tracker
             .map(|t| t.status())
             .unwrap_or(styr_core::SessionStatus::Waiting);
         let activity = tracker.and_then(|t| t.activity());
-        let own_branch = inner
-            .store
-            .session_branch(&rec.id)
-            .ok()
-            .flatten()
-            .filter(|b| b.info.review.is_none());
         SessionSummary {
             id: rec.id.clone(),
             agent: rec.native.agent,
@@ -1098,20 +1216,23 @@ impl Daemon {
             behind: false,
             out_of_budget: None,
             checks: None,
-            own_branch: own_branch.as_ref().map(|b| b.info.branch.clone()),
-            own_branch_repo: own_branch.map(|b| b.info.repo),
-            form_title: inner.store.session_form_title(&rec.id).ok().flatten(),
+            own_branch: None,
+            own_branch_repo: None,
+            form_title: None,
             token_usage: None,
-            size: inner
-                .store
-                .size_record(&rec.id)
-                .ok()
-                .flatten()
-                .map(|r| r.choice),
+            ladder: None,
+            long_session: None,
+            auto_fresh: false,
+            fresh_state_folder: None,
+            size: None,
         }
     }
 
-    fn with_capabilities(&self, mut s: SessionSummary) -> SessionSummary {
+    fn with_live_capabilities(
+        &self,
+        mut s: SessionSummary,
+        auto: long_sessions::AutoFresh,
+    ) -> SessionSummary {
         s.out_of_budget = self.session_out(&s.id);
         s.in_terminal_wrapper = self.terminals.is_live(&s.id);
         s.mode = s
@@ -1130,30 +1251,112 @@ impl Daemon {
             s.outdated = level < styr_core::ipc::WRAPPER_LEVEL_FULL;
             s.behind = level < styr_core::ipc::WRAPPER_LEVEL;
         }
-        s.helper_of = self.helper_of(&s.id);
-        s.asked_by = self.asked_from_elsewhere(&s.id);
-        s.name = self.name_of(&s.id);
-        s.checks = self.checks_brief(&s.id);
+        s.long_session = self.long_session_state(&s);
+        s.auto_fresh = auto.enabled;
+        s.fresh_state_folder = auto.state_folder;
         // Claude can also take prompts through its background Stop hook.
         s.accepts_prompts = s.in_terminal_wrapper || s.agent == AgentKind::Claude;
         s
     }
 
+    fn with_capabilities(&self, mut s: SessionSummary) -> SessionSummary {
+        s.helper_of = self.helper_of(&s.id);
+        s.asked_by = self.asked_from_elsewhere(&s.id);
+        s.name = self.name_of(&s.id);
+        s.checks = self.checks_brief(&s.id);
+        let auto = self.auto_fresh_setting(&s.id);
+        self.with_live_capabilities(s, auto)
+    }
+
     pub fn summaries(&self, include_unshared: bool) -> Result<Vec<SessionSummary>> {
         let prices = self.token_prices();
+        let parents = self.helper_parents();
         let g = self.lock();
-        let recs = g.store.sessions()?;
-        let mut totals = g.store.all_token_totals(i64::MIN).unwrap_or_else(|e| {
+        let rows = g.store.summary_rows()?;
+        // One query each, instead of one per session.
+        let auto_by_session: HashMap<SessionId, long_sessions::AutoFresh> = g
+            .store
+            .meta_with_prefix("auto_fresh.")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let id = SessionId::from(k.strip_prefix("auto_fresh.")?);
+                Some((id, serde_json::from_str(&v).ok()?))
+            })
+            .collect();
+        let successors: HashMap<String, String> = g
+            .store
+            .meta_with_prefix("fresh_successor.")
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        // Include unshared sessions in the relationship lookup, as the
+        // individual summary does, even when they aren't part of the result.
+        let folders: HashMap<_, _> = rows
+            .iter()
+            .map(|r| (r.record.id.clone(), r.record.cwd.clone()))
+            .collect();
+        let mut checks = g.store.latest_checks_of_sessions().unwrap_or_default();
+        let prompts = g.store.last_prompt_devices(include_unshared).ok();
+        let totals = g.store.all_token_totals(i64::MIN).unwrap_or_else(|e| {
             tracing::warn!(%e, "could not load session token totals");
             Default::default()
         });
-        let list: Vec<SessionSummary> = recs
+        let mut autos = Vec::new();
+        let list: Vec<SessionSummary> = rows
             .into_iter()
-            .filter(|r| include_unshared || r.shared)
+            .filter(|r| include_unshared || r.record.shared)
             .map(|r| {
-                let mut s = Self::summary_of(&g, r);
-                if let Some(counts) = totals.remove(&s.id) {
-                    s.token_usage = tokens::breakdown(&prices, counts).0;
+                let mut s = Self::summary_base(&g, r.record);
+                Self::summary_metadata(&mut s, r.branch, r.form_title, r.size);
+                let valid = |asker: &SessionId| *asker != s.id && folders.contains_key(asker);
+                // A malformed historical event must not break the session list.
+                // Fall back to the old per-session lookup only on a batch error.
+                let prompt = match &prompts {
+                    Some(devices) => devices.get(&s.id).cloned(),
+                    None => g.store.last_prompt_device(&s.id).ok().flatten(),
+                };
+                let prompted = prompt
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX))
+                    .map(SessionId::from)
+                    .map(|a| Self::fresh_successor_with(&g.store, &successors, &a))
+                    .filter(valid);
+                let same_folder = |asker: &SessionId| match (
+                    folders.get(asker).and_then(|p| p.as_ref()),
+                    s.cwd.as_ref(),
+                ) {
+                    (Some(x), Some(y)) => x.starts_with(y) || y.starts_with(x),
+                    _ => true,
+                };
+                s.asked_by = prompted.as_ref().filter(|a| !same_folder(a)).cloned();
+                s.helper_of = parents
+                    .get(&s.id)
+                    .cloned()
+                    .or_else(|| r.started_by.filter(valid))
+                    .or_else(|| prompted.filter(same_folder));
+                s.name = r.name;
+                autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_default());
+                s.checks = checks.remove(&s.id);
+                s.ladder = r.ladder;
+                if let Some(counts) = totals.get(&s.id) {
+                    s.token_usage = tokens::breakdown(&prices, counts.clone()).0;
+                }
+                if let Some(history) = &mut s.ladder {
+                    for step in &mut history.steps {
+                        let counts = match step.finished_ms {
+                            Some(at) => g
+                                .store
+                                .token_totals_through(&step.session, i64::MIN, at)
+                                .ok(),
+                            None => totals.get(&step.session).cloned(),
+                        };
+                        if let Some(counts) = counts
+                            && let Some(usage) = tokens::breakdown(&prices, counts).0
+                        {
+                            step.token_usage = Some(usage);
+                        }
+                    }
                 }
                 s
             })
@@ -1161,7 +1364,8 @@ impl Daemon {
         drop(g);
         Ok(list
             .into_iter()
-            .map(|s| self.with_capabilities(s))
+            .zip(autos)
+            .map(|(s, auto)| self.with_live_capabilities(s, auto))
             .collect())
     }
 
@@ -1172,6 +1376,48 @@ impl Daemon {
         let key = format!("{}{id}", crate::peers::HELPER_OF_KEY);
         let asker = SessionId::from(g.store.meta(&key).ok().flatten()?.as_str());
         (asker != *id && g.store.session(&asker).ok().flatten().is_some()).then_some(asker)
+    }
+
+    pub(crate) fn set_fresh_successor(&self, old: &SessionId, new: &SessionId) -> Result<()> {
+        self.lock().store.set_meta(&format!("fresh_successor.{old}"), new.as_str())
+    }
+
+    pub(crate) fn fresh_successor(&self, id: &SessionId) -> SessionId {
+        Self::fresh_successor_in(&self.lock().store, id)
+    }
+
+    fn fresh_successor_in(store: &Store, id: &SessionId) -> SessionId {
+        let links = store.meta_with_prefix("fresh_successor.").unwrap_or_default();
+        Self::fresh_successor_with(store, &links.into_iter().collect(), id)
+    }
+
+    /// Same, with the successor links (`fresh_successor.<old>` -> new) loaded once.
+    fn fresh_successor_with(
+        store: &Store,
+        links: &HashMap<String, String>,
+        id: &SessionId,
+    ) -> SessionId {
+        let mut current = id.clone();
+        let mut seen = HashSet::new();
+        while seen.insert(current.clone()) {
+            let Some(next) = links.get(&format!("fresh_successor.{current}")) else { break };
+            current = SessionId::from(next.as_str());
+        }
+        if current == *id {
+            return current;
+        }
+        // Intermediates may be unshared or forgotten after several refreshes.
+        if store.session(&current).ok().flatten().is_some_and(|s| s.shared)
+            && !store.last_session_ended(&current).ok().flatten().unwrap_or(false)
+        {
+            current
+        } else {
+            id.clone()
+        }
+    }
+
+    pub(crate) fn clear_started_by_agent(&self, id: &SessionId) -> Result<()> {
+        self.lock().store.delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))
     }
 
     pub(crate) fn save_started_by_agent(&self, id: &SessionId, asker: &SessionId) -> Result<()> {
@@ -1193,7 +1439,9 @@ impl Daemon {
         let g = self.lock();
         let device = g.store.last_prompt_device(id).ok().flatten()?;
         let asker = SessionId::from(device.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX)?);
-        (asker != *id && g.store.session(&asker).ok().flatten().is_some()).then_some(asker)
+        drop(g);
+        let asker = self.fresh_successor(&asker);
+        (asker != *id && self.lock().store.session(&asker).ok().flatten().is_some()).then_some(asker)
     }
 
     pub fn summary(&self, id: &SessionId) -> Result<Option<SessionSummary>> {
@@ -1204,6 +1452,19 @@ impl Daemon {
                 let mut s = Self::summary_of(&g, r);
                 if let Ok(counts) = g.store.token_totals(id, i64::MIN) {
                     s.token_usage = tokens::breakdown(&prices, counts).0;
+                }
+                if let Some(history) = &mut s.ladder {
+                    for step in &mut history.steps {
+                        if let Ok(counts) = g.store.token_totals_through(
+                            &step.session,
+                            i64::MIN,
+                            step.finished_ms.unwrap_or(i64::MAX),
+                        ) {
+                            if let Some(usage) = tokens::breakdown(&prices, counts).0 {
+                                step.token_usage = Some(usage);
+                            }
+                        }
+                    }
                 }
                 Some(s)
             } else {
@@ -1239,14 +1500,19 @@ impl Daemon {
         let existed = {
             let mut g = self.lock();
             g.trackers.remove(id);
+            g.deferred_ended.remove(id);
             g.reopened_from.remove(id);
             g.said.remove(id);
             g.store.delete_meta(&format!("name.{id}"))?;
             g.store
                 .delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))?;
+            for prefix in ["auto_fresh", "long_warning", "fresh_pending", "cache_offer"] {
+                g.store.delete_meta(&format!("{prefix}.{id}"))?;
+            }
             g.store.delete_session(id)?
         };
         self.prompts.clear(id);
+        self.clear_long_session(id);
         self.forget_shown(id);
         let _ = self.bus.send(BusMsg::SessionChanged(id.clone()));
         Ok(existed)
@@ -1258,29 +1524,36 @@ impl Daemon {
     pub fn follow_targets(&self) -> Result<Vec<crate::follow::Target>> {
         let g = self.lock();
         Ok(g.store
-            .sessions()?
+            .transcript_sessions()?
             .into_iter()
-            .filter(|r| r.shared)
-            .filter(|r| matches!(r.native.agent, AgentKind::Claude | AgentKind::Codex))
-            .filter_map(|r| {
-                let status = g.trackers.get(&r.id).map(|t| t.status());
-                if status == Some(styr_core::SessionStatus::Done) {
-                    return None;
-                }
-                Some(crate::follow::Target {
-                    active: matches!(
-                        status,
-                        Some(
-                            styr_core::SessionStatus::Working
-                                | styr_core::SessionStatus::NeedsApproval
-                        )
-                    ),
-                    path: r.transcript_path?,
-                    id: r.id,
-                    native: r.native,
-                })
-            })
+            .filter_map(|r| Self::follow_target_of(&g, r))
             .collect())
+    }
+
+    pub(crate) fn follow_target(&self, id: &SessionId) -> Result<Option<crate::follow::Target>> {
+        let g = self.lock();
+        Ok(g.store
+            .session(id)?
+            .and_then(|r| Self::follow_target_of(&g, r)))
+    }
+
+    fn follow_target_of(g: &Inner, r: SessionRecord) -> Option<crate::follow::Target> {
+        if !r.shared || !matches!(r.native.agent, AgentKind::Claude | AgentKind::Codex) {
+            return None;
+        }
+        let status = g.trackers.get(&r.id).map(|t| t.status());
+        if status == Some(styr_core::SessionStatus::Done) {
+            return None;
+        }
+        Some(crate::follow::Target {
+            active: matches!(
+                status,
+                Some(styr_core::SessionStatus::Working | styr_core::SessionStatus::NeedsApproval)
+            ),
+            path: r.transcript_path?,
+            id: r.id,
+            native: r.native,
+        })
     }
 
     pub fn reap_dead_sessions(&self) -> Result<usize> {
@@ -1299,12 +1572,12 @@ impl Daemon {
                 .sessions()?
                 .into_iter()
                 .filter(|r| {
-                    r.agent_pid.is_some() || self.terminals.wrapper_gone_for(&r.id, gone_after)
+                    g.trackers.get(&r.id).map(|t| t.status())
+                        != Some(styr_core::SessionStatus::Done)
                 })
                 .filter(|r| !g.reopening.contains(&r.id))
                 .filter(|r| {
-                    g.trackers.get(&r.id).map(|t| t.status())
-                        != Some(styr_core::SessionStatus::Done)
+                    r.agent_pid.is_some() || self.terminals.wrapper_gone_for(&r.id, gone_after)
                 })
                 .collect()
         };
@@ -1543,11 +1816,11 @@ impl Daemon {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
         // Sent again after a lost connection: it already went (once is enough).
         let Some(key) = id.clone() else {
-            return self.send_prompt_once(session, text, device, None);
+            return self.send_user_prompt(session, text, device, None);
         };
         let (d, sent) = self
             .prompts
-            .once(&key, || self.send_prompt_once(session, text, device, id))?;
+            .once(&key, || self.send_user_prompt(session, text, device, id))?;
         if !sent {
             tracing::info!(%session, ?d, "prompt from the phone again; already taken");
         }
@@ -1574,6 +1847,7 @@ impl Daemon {
             "This session wasn't started through Styrman, so it can't take messages from the phone. Start it again in a new terminal tab after `styr setup`."
         );
         let prompt = crate::prompts::QueuedPrompt {
+            parts: vec![],
             text: text.to_owned(),
             device: device.clone(),
             id: id.clone(),
@@ -1593,6 +1867,7 @@ impl Daemon {
         let delivery = self.prompts.submit(
             session,
             crate::prompts::QueuedPrompt {
+                parts: vec![],
                 text: text.to_owned(),
                 device,
                 id,
@@ -3049,6 +3324,19 @@ impl Daemon {
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
             Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::SetAutoFresh { session, enabled, state_folder } => self
+                .set_auto_fresh(&session, enabled, state_folder)
+                .map(|_| Response::Ok),
+            Request::FreshSession { session } => self
+                .fresh_session(&session)
+                .await
+                .map(|replacement| Response::FreshStarted { replacement }),
+            Request::ConfirmFresh { session, replacement } => self
+                .confirm_fresh(&session, &replacement)
+                .map(|_| Response::Ok),
+            Request::LongSessionConfig { set } => self
+                .long_session_config(set)
+                .map(|text| Response::LongSessionConfig { text }),
             Request::HandoffNote { session } => self
                 .request_handoff(&session)
                 .await
@@ -3336,6 +3624,7 @@ impl Daemon {
                 subject,
             } => self.set_person_identity(&person, &provider, &subject),
             Request::StartWorktreeSession {
+                ladder_minutes,
                 agent,
                 auto_agent,
                 cwd,
@@ -3357,6 +3646,7 @@ impl Daemon {
                     cmux_workspace,
                     true,
                     base,
+                    ladder_minutes,
                     sizes::SizeRequest {
                         size,
                         model,
@@ -3400,6 +3690,7 @@ impl Daemon {
                     launch_id,
                     cmux_workspace,
                     false,
+                    None,
                     None,
                     sizes::SizeRequest {
                         size: if pack && size.is_none() && model.is_none() && effort.is_none() {

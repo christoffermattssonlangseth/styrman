@@ -56,6 +56,16 @@ device's name. The file is the source of truth: the daemon recounts it.
 `DeckDetail` = `DeckSummary` plus
 `"items": [{"n": 0, "id": "s-0001", "caption": "At488 · Biochain D", "has_context": true, "label": null}, …]`
 (`label` is the current answer, so a deck can be continued where it was left).
+Deck lists use the daemon's cached answers and refresh them in the background;
+external edits can take a few seconds to appear. If a folder read times out or
+is denied, the summary/detail includes an optional `notice` explaining that
+styrd may need macOS Removable Volumes or Full Disk Access. The last readable
+answers stay cached for this daemon run; after a restart, an unreadable folder's
+answer count is unknown until the first successful refresh. Styrd primes all deck
+folders at start and a list waits at most about 1 s in total for first reads. A folder
+still unknown then keeps its numeric count at 0 for old apps but carries a `notice`
+("Counting answers…", or the privacy notice if the read failed), and its state is never
+derived from the unknown count.
 
 A new deck sends a push with only `"<source> · <total> to review"`: no title, folder, names or
 images. Category `DECK`, with `request` = the deck id in the payload; tapping opens the deck.
@@ -64,7 +74,8 @@ images. Category `DECK`, with `request` = the deck id in the payload; tapping op
 
 Images go only from the Mac to the paired phone, over Tailscale or the local-network TLS
 fallback. The phone keeps them in memory only (no disk cache, never the photo library) and drops
-them when the deck closes. Daemon logs name decks by id and counts only. Deck images are never
+them when the deck closes. Daemon logs name decks by id and counts, except a one-time warning naming
+an unreadable folder. Deck images are never
 result packages.
 
 ## Tasks for people

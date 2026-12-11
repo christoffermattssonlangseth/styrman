@@ -75,8 +75,8 @@ A plain start with no brief or explicit size/model/effort passes no model or
 effort flags: the agent uses its own defaults.
 
 Jobs and exploratory nights without a size stay on their configured agent's
-own defaults, without classification. Opt in per job with `routing = true`
-in `.styrman/jobs.toml`, or per exploratory night with `routing: true` in
+own defaults, without classification. Opt in per job with `routing = true` (or `ladder = true`)
+in `.styrman/jobs.toml`, or per exploratory night with `routing: true` (or `ladder: true`) in
 `.styrman/nights/<name>.yaml`. Alternatively specify `size = "small"` (TOML)
 or `size: small` (YAML); `small`, `medium`, `large` and `auto` all apply
 the routing/size policy. These settings never replace the job's or attempt's
@@ -187,7 +187,7 @@ An area that is a name rather than a tracked repo-relative path invalidates
 against the whole repository. Untracked files do not count as dirty; changes to
 tracked files generate fresh context without caching it. A clean checkout can
 reuse its previous pack.
-Packs are not yet used automatically by jobs, nights or escalation ladders.
+Packs are not used automatically by jobs, nights or escalation ladders; a ladder carries a short note of the earlier attempt instead.
 
 ## Transcript token accounting
 
@@ -291,3 +291,186 @@ commit. A complete review of the same base, commit and large-diff threshold can
 be reused. If the branch or its worktree changes during review, recheck it first.
 A review that fails to complete stops Apply. For a comparison-night review
 branch, run `styr review <branch>` before merging it yourself.
+
+## In the app
+
+Settings, under each machine, has **Usage** and **Routing** (on the native Mac,
+tabs in the Settings window).
+
+- **Usage** shows the estimated spend for today and the last 14 days (days start
+  at the phone's midnight), a bar per day, totals per model, and the dearest
+  sessions today and this week, with the routing reason when there is one. A
+  session's details (the menu in a conversation, the Mac inspector) show a quiet
+  “≈ $1.20 estimated”. All figures are API-rate estimates, not a bill; a trailing
+  `+` means some tokens had no configured price.
+- **Routing** lists each work kind's agent, model and effort, and the bias
+  (light, balanced, strong). Tap a rule to change it, or reset to the defaults;
+  the daemon's validation message is shown as it is. Changing rules needs the
+  same permission as editing Model by task size.
+
+The protocol is additive: `get_usage_report`, `get_routing`, `set_routing_rule`,
+`set_routing_bias`, `reset_routing`, answered with `usage_report` and `routing`.
+
+## Escalation ladder
+
+For a task started by Styrman, a ladder can spend one more attempt on a
+stronger rung when the routed attempt couldn't finish. It never starts a
+third attempt. Use:
+
+```sh
+styr new claude --ladder "Fix the parser typo"
+styr new auto --ladder --stuck-minutes 10 --base main "Implement the parser option"
+```
+
+`--ladder` requires a brief and a Git repository; it implies an isolated
+worktree. It uses the normal routing table and bias (light by default).
+`--size`, `--model` and `--effort` still select the original model. The
+retry uses the next distinct rung for that same provider: small → medium →
+judgment → large, skipping identical model/effort pairs. If already on the
+largest rung, it records the result without retrying.
+
+For recurring jobs, opt in per job in `.styrman/jobs.toml`:
+
+```toml
+ladder = true
+ladder_stuck_minutes = 15
+```
+
+For exploratory nights, opt in per plan in `.styrman/nights/<name>.yaml`:
+
+```yaml
+ladder: true
+ladder_stuck_minutes: 15
+```
+
+Jobs and nights remain off by default; opting in also enables routing for
+otherwise unsized starts. Confirm nights run fixed evaluation commands, not
+agent attempts. Accepted run forms use the ladder by default, using their
+configured agent, size and first-start worktree setting; set
+`ladder_stuck_minutes` in a form definition to override 15 minutes.
+
+A retry is considered when the configured repository checks fail or time
+out, when three distinct failures repeat the same error, when no progress
+event arrives for 15 minutes (configurable as above), or when the agent
+ends its reply with the Styrman technical-inability marker
+`[styrman: cannot complete]`. Waiting for an explicit approval, an interrupted
+turn, a denied permission, or a check that cannot run is not itself grounds
+for escalation. A ladder runs only explicit `.styrman/checks.toml` checks
+from the original repository, including on no-change completions. Night
+checks still run confined, with the night's existing restrictions.
+
+The first attempt's terminal is stopped before its retry opens. The retry
+uses a new worktree from the exact original base commit, never copies the
+failed attempt's edits, and receives bounded Styrman background with its
+recent actions/last reply and failure reason. The first attempt's work is
+kept for inspection. Forms explicitly configured to run in the checkout
+still start there; only their retry is isolated. Other ladder attempts
+are isolated from the start. Jobs and nights retain their existing time and
+unattended permission limits across both attempts.
+
+A retry waits in the existing Usage queue if the same agent is near its
+limit (or at the unattended reserve). It does not substitute a different
+provider. A queue row can be canceled through the existing usage controls.
+Usage is rechecked at reset; unknown reset times are polled. A restart during
+a launch fails closed, so Styrman does not start a second copy.
+
+Both session summaries contain the ladder steps, their model/effort, reason,
+outcome, branch/worktree, and transcript token totals through the attempt's
+finish time with estimated equivalent
+API cost when available. These are the same accounting estimates as
+`styr usage sessions`, not subscription charges. An unavailable transcript
+has no recorded cost, not a zero cost. See the escalation in the session's
+model menu, `styr status` (including `--json`), or
+`styr show --session <id>`.
+
+## Long sessions and fresh handoffs
+
+When a shared agent finishes a turn, Styrman checks the latest measured
+request's input plus cache-read and cache-write tokens against the model's
+context window. It also checks the estimated cost of the complete last
+measured turn (all its API requests, at the configured token prices), not the
+session's lifetime total (priced portion when some models are unpriced). It offers **Start fresh with a handoff note** when
+either measure is over 60% of the window or $0.50 per turn, respectively.
+There is no offer mid-turn; a warning is recorded once until both measures
+fall back below their thresholds. Unknown windows or missing measurements
+do not count as zero or trigger a guessed threshold.
+
+```sh
+styr config long-session
+styr config long-session context-percent 60
+styr config long-session cost-per-turn 0.50
+styr config long-session window claude-sonnet 200000
+styr fresh <session>
+styr fresh <session> --confirm <replacement>
+```
+
+The editable `long-session.toml` in Styrman's data directory contains the
+thresholds and estimated model windows (longest model prefix wins; a model
+with a larger context tier can have its own entry). They are Styrman estimates,
+not the provider's context-limit settings. Changes take effect on the next
+measurement or prompt.
+
+Fresh asks the idle agent for the explicit handoff note, including the plan
+and log file paths, and launches the same agent in the same folder with that
+note as its first-message background. It moves the crew to the replacement
+without classifying it as a child of the original lead. The original stays
+open until the replacement has actually received the note and you separately
+confirm ending the original. If the original receives new work in the
+meantime, confirmation is refused. Where the original cannot be ended from
+the app (e.g. an unwrapped Claude), quit it in its terminal instead.
+Styrman-started helpers automatically freshen between tasks once a threshold
+is crossed, provided they have nothing queued and neither side is waiting
+for a peer reply. A session merely asked to review by another agent is not an
+automatically managed helper.
+
+Lead sessions require explicit per-session opt-in for automatic fresh:
+
+```sh
+styr fresh --auto <session> on
+styr fresh --auto <session> on --state <dir>
+styr fresh --auto <session> off
+```
+
+When enabled the replacement inherits the setting, takes over its crew, and
+Styrman ends the idle original automatically after the replacement receives the
+handoff. Without opt-in the lead still needs confirmation. With a state folder,
+the handoff request asks the agent to update `HANDOFF.md` in that folder,
+and the replacement's first message asks it to read that file and `log.md`
+first and restart its background waits. Relative state folders are relative to
+the session's working directory. Styrman passes these directions to the agent;
+it does not write the agent's state files itself.
+
+## Cache-aware resume and prompt batching
+
+Claude's prompt-cache lifetime is assumed to be five minutes by default
+(or set it to 60 for the one-hour cache). Codex's assumed lifetime is
+configurable separately. When an idle session with more than 50,000 context
+tokens is about to receive a prompt after that lifetime, Styrman holds the
+prompt and shows a choice in its conversation:
+
+- **Resume** — re-read the context at full input price (estimated from the
+  last request's context count and configured token prices).
+- **Start fresh with a handoff note** — collect the note, start the new
+  session with the held prompt and note, then separately confirm ending the old
+  session. If the handoff or launch fails, the held prompt resumes in the
+  original session.
+
+Unanswered offers resume after two minutes. Additional ordinary prompts for
+the same session remain queued during the offer; several queued prompts for
+an idle session are delivered together in FIFO order (within the prompt size
+limit), with separate prompt IDs in the history. Peer asks, pipeline tasks
+and handoff requests remain separate so that their reply/assignment tracking
+isn't broken. For automatically managed sessions the immediate cheaper cold
+cache choice is resume: collecting a handoff would itself re-read the same
+cold context, and also pay for writing and reading the note. The independent
+long-session threshold still freshens such sessions between tasks.
+
+```sh
+styr config long-session large-context-tokens 50000
+styr config long-session claude-cache-minutes 5  # or 60
+styr config long-session codex-cache-minutes 5
+```
+
+Cache lifetimes and estimated prices are heuristics; the provider may evict
+or retain a cache for a different time. This affects only prompts delivered
+through Styrman, not text typed directly in an agent's terminal.

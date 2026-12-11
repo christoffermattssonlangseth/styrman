@@ -525,8 +525,48 @@ impl AuthThrottle {
     }
 }
 
+/// Reserve the configured phone sockets before loading the session database.
+/// The first listener pass adopts these sockets, then handles address changes
+/// and bind failures exactly as subsequent passes do.
+#[derive(Default)]
+pub(crate) struct InitialListeners {
+    plain: HashMap<IpAddr, tokio::net::TcpListener>,
+    lan: HashMap<IpAddr, tokio::net::TcpListener>,
+}
+
+pub(crate) async fn bind_initial(cfg: &ApiConfig) -> InitialListeners {
+    let mut listeners = InitialListeners::default();
+    let mut want = if cfg.tailscale { tailscale_addrs() } else { vec![] };
+    if cfg.localhost {
+        want.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    for ip in want {
+        if let Ok(listener) = tokio::net::TcpListener::bind((ip, cfg.port)).await {
+            listeners.plain.insert(ip, listener);
+        }
+    }
+    if cfg.lan {
+        for ip in crate::lan::lan_addrs() {
+            if let Ok(listener) = tokio::net::TcpListener::bind((ip, cfg.lan_port)).await {
+                listeners.lan.insert(ip, listener);
+            }
+        }
+    }
+    listeners
+}
+
 /// Keep listeners in sync with the wanted addresses until `stop` flips.
-pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch::Receiver<bool>) {
+pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, stop: watch::Receiver<bool>) {
+    run_listeners_ready(daemon, cfg, stop, InitialListeners::default(), None).await;
+}
+
+pub(crate) async fn run_listeners_ready(
+    daemon: Arc<Daemon>,
+    cfg: ApiConfig,
+    mut stop: watch::Receiver<bool>,
+    mut initial: InitialListeners,
+    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
+) {
     let app = router(daemon.clone(), stop.clone());
     let lan_app = router_with(daemon.clone(), stop.clone(), false);
     let mut bound: HashMap<IpAddr, (SocketAddr, tokio::task::JoinHandle<()>)> = HashMap::new();
@@ -566,7 +606,11 @@ pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch:
             if bound.contains_key(ip) {
                 continue;
             }
-            match tokio::net::TcpListener::bind((*ip, cfg.port)).await {
+            let listener = match initial.plain.remove(ip) {
+                Some(listener) => Ok(listener),
+                None => tokio::net::TcpListener::bind((*ip, cfg.port)).await,
+            };
+            match listener {
                 Ok(listener) => {
                     let addr = listener.local_addr().expect("local addr");
                     let mut s = stop.clone();
@@ -590,6 +634,7 @@ pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch:
                 }
             }
         }
+        initial.plain.clear();
         close_gone(&mut bound, &want);
 
         // Local-network fallback (TLS).
@@ -613,7 +658,11 @@ pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch:
                 if lan_bound.contains_key(ip) {
                     continue;
                 }
-                let tcp = match tokio::net::TcpListener::bind((*ip, cfg.lan_port)).await {
+                let listener = match initial.lan.remove(ip) {
+                    Some(listener) => Ok(listener),
+                    None => tokio::net::TcpListener::bind((*ip, cfg.lan_port)).await,
+                };
+                let tcp = match listener {
                     Ok(t) => t,
                     Err(e) => {
                         if warned.insert(*ip) {
@@ -641,10 +690,17 @@ pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch:
                 lan_bound.insert(*ip, (addr, task));
             }
         }
+        initial.lan.clear();
         close_gone(&mut lan_bound, &lan_want);
         let mut lan_urls: Vec<String> = lan_bound.values().map(|(a, _)| wss_url(*a)).collect();
         lan_urls.sort();
         daemon.set_lan(lan_urls, lan_id.as_ref().map(|i| i.fingerprint.clone()));
+
+        // Start background maintenance after the first bind pass, even when
+        // no configured network interface is currently available.
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(());
+        }
 
         if cfg.tailscale && cfg.heal_tailscale {
             heal.check(ts.is_empty(), !crate::lan::lan_addrs().is_empty());
@@ -1506,6 +1562,8 @@ pub(crate) fn submit_phone_start(
                 parent: None,
                 workspace: None,
                 base: None,
+                ladder_minutes: None,
+                ladder_commit: None,
                 size: crate::daemon::sizes::SizeRequest {
                     size,
                     model,
@@ -1928,6 +1986,15 @@ impl Connection {
         send(tx, &reply).await
     }
 
+    fn routing_msg(&self) -> ServerMsg {
+        ServerMsg::Routing {
+            routing: self
+                .daemon
+                .routing_table()
+                .view(&self.daemon.size_table()),
+        }
+    }
+
     async fn task_reply(&self, tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
         self.orchestration_reply(tx, result.and_then(|_| self.daemon.tasks_message()))
             .await
@@ -1987,6 +2054,48 @@ impl Connection {
             ClientMsg::GetSizes => {
                 let table = self.daemon.size_table();
                 send(tx, &ServerMsg::Sizes { table }).await
+            }
+            ClientMsg::GetUsageReport { tz_offset_minutes } => {
+                let d = self.daemon.clone();
+                let reply = match tokio::task::spawn_blocking(move || {
+                    d.usage_report(tz_offset_minutes)
+                })
+                .await
+                {
+                    Ok(r) => r.map(|report| ServerMsg::UsageReport { report }),
+                    Err(e) => Err(e.into()),
+                };
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::GetRouting => {
+                let reply = Ok(self.routing_msg());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::SetRoutingRule {
+                kind,
+                agent,
+                model,
+                effort,
+            } => {
+                let reply = self
+                    .daemon
+                    .configure_routing(Some((kind, agent, model, effort)), false, None)
+                    .map(|_| self.routing_msg());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::SetRoutingBias { bias } => {
+                let reply = self
+                    .daemon
+                    .configure_routing(None, false, Some(bias))
+                    .map(|_| self.routing_msg());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::ResetRouting => {
+                let reply = self
+                    .daemon
+                    .configure_routing(None, true, None)
+                    .map(|_| self.routing_msg());
+                self.orchestration_reply(tx, reply).await
             }
             ClientMsg::SetSize {
                 agent,
@@ -2506,6 +2615,36 @@ impl Connection {
                         .await
                     }
                 }
+            }
+            ClientMsg::SetAutoFresh { session, enabled, state_folder } => {
+                match self.daemon.set_auto_fresh(&session, enabled, state_folder) {
+                    Ok(()) => Ok(()),
+                    Err(e) => send(tx, &ServerMsg::Error { message: format!("{e:#}"), id: None }).await,
+                }
+            }
+            ClientMsg::FreshSession { session } => {
+                let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = daemon.fresh_session(&session).await {
+                        let _ = jobs.send(vec![ServerMsg::Error { message: format!("{e:#}"), id: None }]);
+                    }
+                });
+                Ok(())
+            }
+            ClientMsg::ConfirmFresh { session, replacement } => {
+                match self.daemon.confirm_fresh(&session, &replacement) {
+                    Ok(()) => Ok(()),
+                    Err(e) => send(tx, &ServerMsg::Error { message: format!("{e:#}"), id: None }).await,
+                }
+            }
+            ClientMsg::DecideCache { session, offer, fresh } => {
+                let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = daemon.decide_cache(&session, &offer, fresh).await {
+                        let _ = jobs.send(vec![ServerMsg::Error { message: format!("{e:#}"), id: None }]);
+                    }
+                });
+                Ok(())
             }
             ClientMsg::Handoff { session, to } => {
                 let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
@@ -3043,6 +3182,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::GetSessionBranches
         | ClientMsg::GetJobs { .. }
         | ClientMsg::GetSizes
+        | ClientMsg::GetUsageReport { .. }
+        | ClientMsg::GetRouting
         | ClientMsg::GetJobRunDiff { .. } => (Need::Read, None, ""),
         ClientMsg::ReviewSessionBranch { action, .. } => (
             if *action == styr_core::branches::BranchAction::Show { Need::Read } else { Need::Approve },
@@ -3093,6 +3234,10 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         // The size table picks every agent's model.
         | ClientMsg::SetSize { .. }
         | ClientMsg::ResetSizes { .. }
+        // So do the routing rules and bias.
+        | ClientMsg::SetRoutingRule { .. }
+        | ClientMsg::SetRoutingBias { .. }
+        | ClientMsg::ResetRouting
         | ClientMsg::AddNote { .. }
         | ClientMsg::EditNote { .. }
         | ClientMsg::DeleteNote { .. }
@@ -3103,6 +3248,10 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::ReopenSession { session }
+        | ClientMsg::SetAutoFresh { session, .. }
+        | ClientMsg::FreshSession { session }
+        | ClientMsg::ConfirmFresh { session, .. }
+        | ClientMsg::DecideCache { session, .. }
         | ClientMsg::Handoff { session, .. }
         | ClientMsg::TerminalInput { session, .. }
         | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
@@ -3207,6 +3356,10 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::ReopenSession { session } => {
             (AuditKind::StartSession, "reopened".into(), Some(session))
         }
+        ClientMsg::SetAutoFresh { session, enabled, .. } => (AuditKind::Prompt, format!("auto fresh: {enabled}"), Some(session)),
+        ClientMsg::FreshSession { session } => (AuditKind::StartSession, "fresh with handoff".into(), Some(session)),
+        ClientMsg::ConfirmFresh { session, replacement } => (AuditKind::EndSession, format!("replaced by {replacement}"), Some(session)),
+        ClientMsg::DecideCache { session, fresh, .. } => (AuditKind::Prompt, format!("cache decision: {}", if *fresh { "fresh" } else { "resume" }), Some(session)),
         ClientMsg::Handoff { session, to } => (
             AuditKind::StartSession,
             format!(

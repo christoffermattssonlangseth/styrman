@@ -8,6 +8,9 @@ struct StyrmanApp: App {
     @State private var pendingLink: PairingLink?
     @State private var demo: Machines?
     @State private var showPairing = false
+    #if !targetEnvironment(macCatalyst)
+    @State private var grace = GraceHolder()
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     #if targetEnvironment(macCatalyst)
     @Environment(\.openWindow) private var openWindow
@@ -211,14 +214,24 @@ struct StyrmanApp: App {
                 case .active:
                     appDelegate.machines = machines
                     IdeasStore.shared.machines = machines
+                    #if targetEnvironment(macCatalyst)
                     machines.setActive(true)
+                    #else
+                    grace.get(for: machines).becameActive()
+                    #endif
+                    machines.appResumed()
                     if let leftAt = AwayTracker.consumeIfAway() {
                         machines.requestDigest(sinceMs: leftAt)
                     }
                     if machines.paired { Task { await AppDelegate.enablePush() } }
                 case .background:
                     AwayTracker.recordLeft()
+                    #if targetEnvironment(macCatalyst)
                     machines.setActive(false)
+                    #else
+                    // A short trip to another app keeps the connection (no reconnect).
+                    grace.get(for: machines).enteredBackground()
+                    #endif
                 default: break
                 }
             }
@@ -314,3 +327,29 @@ struct DemoBanner: ViewModifier {
         }
     }
 }
+
+#if !targetEnvironment(macCatalyst)
+import UIKit
+
+/// Builds the `BackgroundGrace` for the app's machines (once).
+@MainActor
+final class GraceHolder {
+    private var value: BackgroundGrace?
+
+    func get(for machines: Machines) -> BackgroundGrace {
+        if let value { return value }
+        let g = BackgroundGrace(
+            beginTask: { expired in
+                let id = UIApplication.shared.beginBackgroundTask(withName: "styrman-grace") {
+                    MainActor.assumeIsolated { expired() }
+                }
+                return id.rawValue
+            },
+            endTask: { UIApplication.shared.endBackgroundTask(UIBackgroundTaskIdentifier(rawValue: $0)) },
+            disconnect: { [weak machines] in machines?.setActive(false) },
+            reconnect: { [weak machines] in machines?.setActive(true) })
+        value = g
+        return g
+    }
+}
+#endif

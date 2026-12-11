@@ -192,6 +192,8 @@ impl Daemon {
                     workspace: workspace.map(str::to_owned),
                     worktree: false,
                     base: None,
+                    ladder_minutes: None,
+                    ladder_commit: None,
                     size: crate::daemon::sizes::SizeRequest {
                         pin_agent: true,
                         ..size.clone()
@@ -400,6 +402,7 @@ impl Daemon {
         workspace: Option<String>,
         worktree: bool,
         base: Option<String>,
+        ladder_minutes: Option<u32>,
         size: crate::daemon::sizes::SizeRequest,
         wait_ok: bool,
         terminal: bool,
@@ -426,6 +429,8 @@ impl Daemon {
                 workspace,
                 worktree,
                 base,
+                ladder_minutes,
+                ladder_commit: None,
                 size,
                 size_prompt: None,
                 routed: None,
@@ -451,16 +456,82 @@ impl Daemon {
     /// `asker` started `helper` to ask it something: kept on disk, so the helper
     /// stays under it after a restart, and after you talk to the helper yourself.
     pub(crate) fn remember_helper(&self, asker: &SessionId, agent: AgentKind, helper: &SessionId) {
+        // An earlier queued helper start can finish after its lead was refreshed.
+        let asker = self.fresh_successor(asker);
         self.peer_state
             .helpers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert((asker.clone(), agent), helper.clone());
-        if let Err(error) = self.save_started_by_agent(helper, asker) {
+        if let Err(error) = self.save_started_by_agent(helper, &asker) {
             tracing::warn!(%error, %helper, "couldn't save who started this helper");
         }
         // Phones show it under the session that asked.
         self.notify_session_changed(helper);
+    }
+
+    /// Do not replace a peer while either side is waiting for an answer.
+    pub(crate) fn peer_is_busy(&self, id: &SessionId) -> bool {
+        let pending = self.peer_state.pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.contains_key(id) || pending.values().any(|lead| lead == id)
+    }
+
+    /// Reparent the crew, including the lookup used for subsequent asks by
+    /// agent name. A dynamically borrowed reviewer stays dynamically borrowed:
+    /// only the persisted started-by-agent relationship grants auto-refresh.
+    pub(crate) fn move_fresh_crew(
+        &self, old: &SessionId, new: &SessionId, agent: AgentKind, parent: Option<&SessionId>,
+    ) -> Result<()> {
+        let all = self.summaries(false)?;
+        let children = all.iter().filter(|s| &s.id != new && s.helper_of.as_ref() == Some(old))
+            .map(|s| (s.id.clone(), s.agent, self.started_by_agent(&s.id).as_ref() == Some(old)))
+            .collect::<Vec<_>>();
+        if let Some(parent) = parent {
+            self.save_started_by_agent(new, parent)?;
+        } else {
+            self.clear_started_by_agent(new)?;
+        }
+        for (child, _, started) in &children {
+            if *started { self.save_started_by_agent(child, new)?; }
+        }
+        // Dynamic associations follow a replacement only while the latest
+        // message still comes from that lead. No auto-management is conferred.
+        self.set_fresh_successor(old, new)?;
+        {
+            let mut helpers = self.peer_state.helpers.lock().unwrap_or_else(|p| p.into_inner());
+            let remembered = helpers.iter().filter(|((lead, _), _)| lead == old)
+                .map(|((_, kind), child)| (*kind, child.clone())).collect::<Vec<_>>();
+            helpers.retain(|(lead, _), helper| lead != old && helper != old && helper != new);
+            if let Some(parent) = parent {
+                helpers.insert((parent.clone(), agent), new.clone());
+            }
+            // Preserve the lead's actual selected helper per agent. If not
+            // remembered, peer_for falls back to the newest live helper.
+            for (kind, child) in remembered {
+                if children.iter().any(|(id, _, started)| id == &child && *started) {
+                    helpers.insert((new.clone(), kind), child);
+                }
+            }
+        }
+        for (child, _, _) in children { self.notify_session_changed(&child); }
+        self.notify_session_changed(new);
+        Ok(())
+    }
+
+    /// Snapshot the in-memory helper relationships once for a session list.
+    pub(crate) fn helper_parents(&self) -> HashMap<SessionId, SessionId> {
+        let helpers = self
+            .peer_state
+            .helpers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut parents = HashMap::new();
+        for ((asker, _), helper) in helpers.iter() {
+            parents
+                .entry(helper.clone())
+                .or_insert_with(|| asker.clone());
+        }
+        parents
     }
 
     /// The session `helper` is working for: the one that started it to ask it

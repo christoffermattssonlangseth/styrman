@@ -242,6 +242,48 @@ impl RoutingTable {
     }
 }
 
+/// One work kind's effective rule, as the app's Routing screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRow {
+    pub kind: WorkKind,
+    pub agent: AgentKind,
+    /// None: the agent's own default model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// An edited rule; otherwise the default example (auto picks by usage).
+    #[serde(default)]
+    pub overridden: bool,
+}
+
+/// Every rule plus the bias (`Routing` on the phone protocol).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingView {
+    pub rules: Vec<RoutingRow>,
+    pub bias: SizeBias,
+}
+impl RoutingTable {
+    pub fn view(&self, sizes: &SizeTable) -> RoutingView {
+        RoutingView {
+            rules: WorkKind::ALL
+                .iter()
+                .map(|&kind| {
+                    let rule = self.rule(kind, sizes);
+                    RoutingRow {
+                        kind,
+                        agent: rule.agent,
+                        model: rule.choice.model,
+                        effort: rule.choice.effort,
+                        overridden: self.overrides.contains_key(&kind),
+                    }
+                })
+                .collect(),
+            bias: self.bias,
+        }
+    }
+}
+
 /// Conservative keyword classification; distinguish actual review/design work
 /// from routine code changes that merely mention an existing design.
 pub fn classify(prompt: Option<&str>, bias: SizeBias) -> (WorkKind, String) {
