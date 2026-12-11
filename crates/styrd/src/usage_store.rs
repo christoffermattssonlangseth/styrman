@@ -1,7 +1,7 @@
 use super::{OptionalExtension, SessionRecord, Store, params};
 use crate::daemon::usage_history::CostRecord;
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use styr_core::ids::SessionId;
 use styr_core::size::TaskSize;
 
@@ -276,6 +276,44 @@ impl Store {
         since: i64,
     ) -> Result<Vec<(Option<String>, Tokens)>> {
         self.token_totals_through(id, since, i64::MAX)
+    }
+
+    /// Aggregate lifetime samples through each distinct (session, cutoff) pair.
+    pub(crate) fn batch_token_totals_through(
+        &self,
+        cutoffs: &[(SessionId, i64)],
+    ) -> Result<HashMap<(SessionId, i64), ModelTotals>> {
+        let mut totals = HashMap::<_, ModelTotals>::new();
+        // Two parameters per pair, below even SQLite's older 999-variable limit.
+        for batch in cutoffs.chunks(400) {
+            let values = vec!["(?, ?)"; batch.len()].join(", ");
+            let sql = format!(
+                "WITH cutoffs(session, cutoff) AS (VALUES {values})
+                 SELECT c.session, c.cutoff, t.model AS token_model,
+                        SUM(t.input) AS input, SUM(t.output) AS output,
+                        SUM(t.cache_read) AS cache_read, SUM(t.cache_write) AS cache_write
+                 FROM cutoffs c JOIN token_samples t ON t.session=c.session AND t.at<=c.cutoff
+                 GROUP BY c.session, c.cutoff, t.model
+                 ORDER BY c.session, c.cutoff, t.model"
+            );
+            let parameters = batch.iter().flat_map(|(id, at)| {
+                use rusqlite::types::{ToSqlOutput, ValueRef};
+                [
+                    ToSqlOutput::Borrowed(ValueRef::Text(id.as_str().as_bytes())),
+                    ToSqlOutput::Borrowed(ValueRef::Integer(*at)),
+                ]
+            });
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(parameters))?;
+            while let Some(row) = rows.next()? {
+                let session = SessionId::from(row.get::<_, String>("session")?);
+                totals
+                    .entry((session, row.get("cutoff")?))
+                    .or_default()
+                    .push(model_total(row)?);
+            }
+        }
+        Ok(totals)
     }
 
     pub(crate) fn token_totals_through(

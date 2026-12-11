@@ -1302,6 +1302,20 @@ impl Daemon {
             tracing::warn!(%e, "could not load session token totals");
             Default::default()
         });
+        let finished_steps: HashSet<_> = rows
+            .iter()
+            .filter(|r| include_unshared || r.record.shared)
+            .filter_map(|r| r.ladder.as_ref())
+            .flat_map(|history| &history.steps)
+            .filter_map(|step| step.finished_ms.map(|at| (step.session.clone(), at)))
+            .collect();
+        let finished_totals = g
+            .store
+            .batch_token_totals_through(&finished_steps.into_iter().collect::<Vec<_>>())
+            .inspect_err(|e| {
+                tracing::warn!(%e, "could not load finished ladder token totals");
+            })
+            .ok();
         let mut autos = Vec::new();
         let list: Vec<SessionSummary> = rows
             .into_iter()
@@ -1344,12 +1358,16 @@ impl Daemon {
                 }
                 if let Some(history) = &mut s.ladder {
                     for step in &mut history.steps {
-                        let counts = match step.finished_ms {
-                            Some(at) => g
+                        let counts = match (step.finished_ms, &finished_totals) {
+                            (Some(at), Some(totals)) => {
+                                totals.get(&(step.session.clone(), at)).cloned()
+                            }
+                            // Keep successful steps visible if a batch query fails.
+                            (Some(at), None) => g
                                 .store
                                 .token_totals_through(&step.session, i64::MIN, at)
                                 .ok(),
-                            None => totals.get(&step.session).cloned(),
+                            (None, _) => totals.get(&step.session).cloned(),
                         };
                         if let Some(counts) = counts
                             && let Some(usage) = tokens::breakdown(&prices, counts).0
@@ -4450,6 +4468,97 @@ mod tests {
 
     fn daemon() -> Arc<Daemon> {
         Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap()
+    }
+
+    #[test]
+    fn ladder_summary_list_matches_detail_at_finished_cutoff() {
+        use styr_core::ipc::{LadderHistory, LadderStep};
+        use styr_core::usage::Tokens;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let mut new_session = |name| {
+            let update = SessionUpdate::for_native(NativeSessionRef::new(AgentKind::Codex, name));
+            store.upsert_session(&update, 1).unwrap().0.id
+        };
+        let finished = new_session("finished");
+        let live = new_session("live");
+        let step = |session, finished_ms| LadderStep {
+            session,
+            agent: AgentKind::Codex,
+            choice: serde_json::from_value(serde_json::json!({"why": "test fixture"})).unwrap(),
+            reason: "test fixture".into(),
+            branch: None,
+            worktree: None,
+            outcome: None,
+            finished_ms,
+            token_usage: None,
+        };
+        let history = LadderHistory {
+            stuck_minutes: 1,
+            steps: vec![step(finished.clone(), Some(20)), step(live.clone(), None)],
+        };
+        store
+            .set_meta(
+                &format!("ladder.history.{finished}"),
+                &serde_json::to_string(&history).unwrap(),
+            )
+            .unwrap();
+        let counts = |n| Tokens {
+            input: n,
+            output: 2 * n,
+            cache_read: 3 * n,
+            cache_write: 4 * n,
+        };
+        let samples = [
+            (19, Some("model-a"), 1),
+            (20, None, 2),
+            (21, Some("model-a"), 4),
+        ]
+        .map(|(at, model, n)| tokens::Sample {
+            key: at.to_string(),
+            turn: 1,
+            model: model.map(str::to_owned),
+            at,
+            tokens: counts(n),
+        });
+        for id in [&finished, &live] {
+            store
+                .set_meta(&format!("ladder.link.{id}"), finished.as_str())
+                .unwrap();
+            store
+                .save_token_samples(id, &tokens::Cursor::default(), &samples)
+                .unwrap();
+        }
+        // Include enough empty ranges to put the last cutoff in a second batch.
+        let cutoffs: Vec<_> = (-380..=20).map(|at| (finished.clone(), at)).collect();
+        let grouped = store.batch_token_totals_through(&cutoffs).unwrap();
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(
+            grouped[&(finished.clone(), 19)],
+            vec![(Some("model-a".into()), counts(1))]
+        );
+        assert_eq!(
+            grouped[&(finished, 20)],
+            vec![(None, counts(2)), (Some("model-a".into()), counts(1))]
+        );
+
+        let d = Daemon::open(store, vec![]).unwrap();
+        let list = d.summaries(true).unwrap();
+        assert_eq!(list.len(), 2);
+        for summary in list {
+            let detail = d.summary(&summary.id).unwrap().unwrap();
+            assert_eq!(summary.ladder, detail.ladder);
+            assert_eq!(summary.token_usage.unwrap().tokens, counts(7));
+            let history = summary.ladder.unwrap();
+            assert_eq!(
+                history.steps[0].token_usage.as_ref().unwrap().tokens,
+                counts(3)
+            );
+            assert_eq!(
+                history.steps[1].token_usage.as_ref().unwrap().tokens,
+                counts(7)
+            );
+        }
     }
 
     #[tokio::test]
