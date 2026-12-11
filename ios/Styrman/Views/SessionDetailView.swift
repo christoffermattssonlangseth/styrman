@@ -537,7 +537,7 @@ struct SessionDetailView: View {
                 if summary?.status == .working {
                     // The live reply as it streams, in both looks (it smooths text coming in;
                     // the raw preview the terminal look drew instead flickered and jumped).
-                    LiveConversationTail(timeline: timeline, agent: agent,
+                    LiveConversationTail(timeline: timeline, agent: agent, cwd: summary?.cwd,
                                          lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
                 }
                 if !timeline.runningTasks.isEmpty {
@@ -3036,6 +3036,7 @@ struct ScrollSpot: Equatable {
 private struct LiveConversationTail: View {
     let timeline: SessionTimeline
     let agent: AgentKind
+    var cwd: String? = nil
     /// Text first: the agent's latest remark of this turn, folded into the work
     /// line once written. It stays here until the next one streams in, instead
     /// of vanishing and popping back with each remark.
@@ -3049,7 +3050,8 @@ private struct LiveConversationTail: View {
             }
             if timeline.status != nil || preview == nil {
                 WorkingRow(status: timeline.status, since: timeline.statusAt,
-                           thinkingSince: timeline.thinkingSince, agent: agent).id("status")
+                           thinkingSince: timeline.thinkingSince, agent: agent,
+                           timeline: timeline, cwd: cwd).id("status")
             }
         }
     }
@@ -3186,13 +3188,42 @@ struct WorkingRow: View {
     var since = Date()
     var thinkingSince: Date? = nil
     let agent: AgentKind
+    /// With it, the line says what the agent is doing (its step, its reasoning, its
+    /// to-dos) and a tap opens the details in place. Without, the sailing word only.
+    var timeline: SessionTimeline? = nil
+    var cwd: String? = nil
 
     var body: some View {
+        if let timeline {
+            // Reads only the activity: a streamed token redraws this small view, not the conversation.
+            let a = timeline.activity
+            let text = ActivityText.line(todos: a.todos, stepTool: a.stepTool, thought: a.thought,
+                                         thoughtIsLatest: a.thoughtIsLatest, cwd: cwd)
+            ActivityExpander(timeline: timeline, cwd: cwd,
+                             accessibilityLine: "\(agent.displayName) is working" + (text.map { ": \($0)" } ?? "")) {
+                line(text)
+            } row: { item, last in
+                StepEntry(item: item, cwd: cwd, last: last)
+            }
+        } else {
+            line(nil)
+        }
+    }
+
+    private func line(_ activity: String?) -> some View {
         let tint = Theme.color(for: agent)
-        HStack(spacing: 8) {
+        return HStack(spacing: 8) {
             WorkingHelm(color: tint).frame(width: 18)
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                if let time = Self.timeLine(status, extra: Int(ctx.date.timeIntervalSince(since)),
+                if let activity {
+                    HStack(spacing: 0) {
+                        Shimmer(text: activity, color: tint).lineLimit(1).truncationMode(.tail)
+                        if let secs = status?.elapsedSecs {
+                            Text(" · \(WorkStatus.duration(secs + max(0, Int(ctx.date.timeIntervalSince(since)))))")
+                                .foregroundStyle(Theme.textSecondary).monospacedDigit().fixedSize()
+                        }
+                    }
+                } else if let time = Self.timeLine(status, extra: Int(ctx.date.timeIntervalSince(since)),
                                             thinkingFor: thinkingSince.map { ctx.date.timeIntervalSince($0) }) {
                     Text(time).foregroundStyle(.secondary)
                 } else {

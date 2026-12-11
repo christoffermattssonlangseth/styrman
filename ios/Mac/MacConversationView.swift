@@ -187,9 +187,7 @@ struct MacConversationView: View {
                                 ProgressView()
                                     .controlSize(.small)
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(sum?.activity?.isEmpty == false ? sum!.activity! : "Working…")
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
+                                    MacActivityLine(timeline: tl, cwd: sum?.cwd, fallback: sum?.activity)
                                     if textFirst, let remark = TextRow.lastRemark(history.items), !remark.isEmpty {
                                         Text(remark)
                                             .font(.callout)

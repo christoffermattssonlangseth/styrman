@@ -159,6 +159,10 @@ final class SessionTimeline {
     /// Since when it's been thinking (for "still thinking…").
     private(set) var thinkingSince: Date?
 
+    /// The latest step, reasoning and to-dos, for the status line. Its own observable:
+    /// only the views that read it redraw, not the conversation.
+    @ObservationIgnored let activity = WorkActivity()
+
     func showStatus(_ s: WorkStatus?) {
         guard s != status else { return }
         if s?.thinking == true { if status?.thinking != true { thinkingSince = .now } } else { thinkingSince = nil }
@@ -572,6 +576,7 @@ final class SessionTimeline {
         lastSeq = 0
         tasks = []
         thinkingSince = nil
+        activity.reset()
         _hasContent = false
         toolIndex.removeAll()
         permissionIndex.removeAll()
@@ -596,6 +601,7 @@ final class SessionTimeline {
         var tasksChanged = false
 
         for e in events where e.seq > newLastSeq {
+            activity.note(e)
             if trackTask(e, into: &newTasks) { tasksChanged = true }
             if apply(e, items: &newItems, preview: &newPreview, status: &newStatus, reconcilePending: reconcilePending) {
                 itemsChanged = true
