@@ -35,10 +35,12 @@ final class Machines {
     struct RequestedTask: Equatable, Sendable {
         let id: String
         let machine: String?
+        /// When the push was tapped; an unresolved request is dropped a minute later.
+        let tappedAt: Date = Date()
 
         init?(category: String, payload: [AnyHashable: Any]) {
             let task = payload["task"] as? String
-            guard category == "TASK" || task != nil,
+            guard category == "TASK" || (task != nil && category != "DECK"),
                   let id = (task?.isEmpty == false ? task : nil) ?? (payload["request"] as? String),
                   !id.isEmpty else { return nil }
             self.id = id

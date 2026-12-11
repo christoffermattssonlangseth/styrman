@@ -5,7 +5,7 @@
 import SwiftUI
 
 /// A task to open, with the Mac it lives on.
-struct ActiveTask: Identifiable, Sendable {
+struct ActiveTask: Identifiable {
     let task: TaskSummary
     let connection: DaemonConnection
     var initialDetail: TaskDetail? = nil
@@ -57,33 +57,90 @@ struct TaskNotificationRouting: ViewModifier {
         let lookup = lookup
         content.task(id: lookup) {
             guard let lookup else { return }
-            let active = await fetchTask(for: lookup)
-            // A newer tap or a connection change can arrive while the detail is loading.
-            guard !Task.isCancelled, self.lookup == lookup else { return }
-            if active == nil && lookup.waiting { return }
-            machines.requestedTask = nil
-            if let active, active.task.isOpen { openTask(active) } else { openInbox() }
+            let deadline = lookup.request.tappedAt.addingTimeInterval(TaskLookupPolicy.timeout)
+            while !Task.isCancelled {
+                if Date() >= deadline {
+                    // Never opened in time: forget the tap rather than pop a sheet up much later.
+                    if machines.requestedTask == lookup.request { machines.requestedTask = nil }
+                    return
+                }
+                let (decision, active) = await resolve(lookup)
+                // A newer tap or a connection change can arrive while the detail is loading.
+                guard !Task.isCancelled, self.lookup == lookup else { return }
+                switch decision {
+                case .open:
+                    machines.requestedTask = nil
+                    if let active { openTask(active) } else { openInbox() }
+                    return
+                case .inbox:
+                    machines.requestedTask = nil
+                    openInbox()
+                    return
+                case .wait:
+                    let left = deadline.timeIntervalSinceNow
+                    try? await Task.sleep(for: .seconds(max(0.1, min(3, left))))
+                }
+            }
         }
     }
 
-    private func fetchTask(for lookup: Lookup) async -> ActiveTask? {
-        await withTaskGroup(of: ActiveTask?.self) { group in
-            for connection in lookup.connected {
+    private func resolve(_ lookup: Lookup) async -> (TaskLookupPolicy.Decision, ActiveTask?) {
+        let found = await withTaskGroup(of: (Int, TaskLookupPolicy.Result, TaskDetail?).self) { group in
+            for (index, connection) in lookup.connected.enumerated() {
                 group.addTask { [id = lookup.request.id] in
-                    guard let detail = try? await connection.fetchTask(id) else { return nil }
-                    return ActiveTask(task: detail.summary, connection: connection, initialDetail: detail)
+                    do {
+                        let detail = try await connection.fetchTask(id)
+                        return (index, .found(open: detail.summary.isOpen), detail)
+                    } catch {
+                        return (index, TaskLookupPolicy.result(for: error), nil)
+                    }
                 }
             }
-            for await active in group {
-                if let active {
-                    group.cancelAll()
-                    return active
-                }
-            }
-            return nil
+            var all: [(Int, TaskLookupPolicy.Result, TaskDetail?)] = []
+            for await item in group { all.append(item) }
+            return all.sorted { $0.0 < $1.0 }
         }
+        let decision = TaskLookupPolicy.decide(
+            found.map(\.1), offline: lookup.waiting, machineNamed: lookup.request.machine != nil
+        )
+        guard decision == .open,
+              let hit = found.first(where: { $0.1 == .found(open: true) }), let detail = hit.2 else {
+            return (decision, nil)
+        }
+        let connection = lookup.connected[hit.0]
+        return (decision, ActiveTask(task: detail.summary, connection: connection, initialDetail: detail))
     }
 }
+
+/// What a task push does after asking the Macs about the task. Only "not there" or "closed"
+/// goes to the Inbox; timeouts, 5xx and dropped links keep the request and try again.
+enum TaskLookupPolicy {
+    static let timeout: TimeInterval = 60
+
+    enum Result: Equatable, Sendable {
+        case found(open: Bool)
+        case notFound
+        case failed
+    }
+
+    enum Decision: Equatable, Sendable { case open, inbox, wait }
+
+    static func result(for error: Error) -> Result {
+        if case QuickAnswer.Failure.status(404, _) = error { return .notFound }
+        return .failed
+    }
+
+    /// `offline`: a candidate Mac is not connected yet. `machineNamed`: the push said which Mac,
+    /// so a 404 from it is final even if others are offline.
+    static func decide(_ results: [Result], offline: Bool, machineNamed: Bool) -> Decision {
+        if results.contains(.found(open: true)) { return .open }
+        if results.contains(.found(open: false)) { return .inbox }
+        if results.contains(.failed) { return .wait }
+        if offline && !(machineNamed && !results.isEmpty) { return .wait }
+        return .inbox
+    }
+}
+
 
 // MARK: - Claim rules
 

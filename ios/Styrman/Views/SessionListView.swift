@@ -125,20 +125,6 @@ struct SessionListView: View {
     #endif
 
     var body: some View {
-        layout
-            .waitingSheet(isPresented: $showInbox) { inboxSheet }
-            .waitingSheet(item: $activeTask) { active in
-                TaskSheet(task: active.task, initialDetail: active.initialDetail)
-                    .environment(active.connection)
-                    .macSheet(width: 540, height: 700)
-            }
-            .modifier(TaskNotificationRouting(openTask: openTask, openInbox: {
-                activeTask = nil
-                showInbox = true
-            }))
-    }
-
-    @ViewBuilder private var layout: some View {
         #if DEBUG
         if snapshotSingleColumn {
             NavigationStack {
@@ -162,37 +148,6 @@ struct SessionListView: View {
             chats.waitingPresentation(sessionId: path.isEmpty ? nil : (machines.activeSessionId ?? path.last))
         }
         #endif
-    }
-
-    private var inboxSheet: some View {
-        NavigationStack {
-            InboxView(
-                open: { id in showInbox = false; show(id) },
-                openJobSession: { id, conn in
-                    showInbox = false
-                    machines.request(id, on: conn)
-                },
-                openDeck: { deck, conn in
-                    showInbox = false
-                    activeDeck = ActiveDeck(id: deck.id, titleHint: deck.title, connection: conn)
-                },
-                openTask: { task, conn in
-                    openTask(ActiveTask(task: task, connection: conn))
-                }
-            )
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { showInbox = false }
-                        .keyboardShortcut(.cancelAction)
-                }
-            }
-        }
-        .macSheet(width: 560, height: 580)
-    }
-
-    private func openTask(_ active: ActiveTask) {
-        showInbox = false
-        activeTask = active
     }
 
     @ViewBuilder private var chats: some View {
@@ -249,6 +204,31 @@ struct SessionListView: View {
         #endif
     }
 
+    /// Presents a task. A task row or a push can arrive while another sheet is up: close those
+    /// first and present on the next run loop, so the tap is not lost.
+    private func openTask(_ active: ActiveTask) {
+        let other = showInbox || activeDeck != nil || handoffTask != nil || showUsage || showMorningBrief
+        showInbox = false
+        activeDeck = nil
+        handoffTask = nil
+        showUsage = false
+        showMorningBrief = false
+        if other {
+            DispatchQueue.main.async { activeTask = active }
+        } else {
+            activeTask = active
+        }
+    }
+
+    private func openInboxFromTask() {
+        if activeTask != nil {
+            activeTask = nil
+            DispatchQueue.main.async { showInbox = true }
+        } else {
+            showInbox = true
+        }
+    }
+
     /// Opening a session from the list: on its own on the Mac, on top on the phone.
     private func show(_ id: String) {
         #if targetEnvironment(macCatalyst)
@@ -280,11 +260,43 @@ struct SessionListView: View {
                 .toolbar { toolbar }
                 #endif
                 .waitingSheet(isPresented: $showUsage) { UsageView().macSheet(width: 520, height: 560) }
+                .waitingSheet(isPresented: $showInbox) {
+                    NavigationStack {
+                        InboxView(
+                            open: { id in showInbox = false; show(id) },
+                            openJobSession: { id, conn in
+                                showInbox = false
+                                machines.request(id, on: conn)
+                            },
+                            openDeck: { deck, conn in
+                                showInbox = false
+                                activeDeck = ActiveDeck(id: deck.id, titleHint: deck.title, connection: conn)
+                            },
+                            openTask: { task, conn in
+                                showInbox = false
+                                openTask(ActiveTask(task: task, connection: conn))
+                            }
+                        )
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { showInbox = false }
+                                        .keyboardShortcut(.cancelAction)
+                                }
+                            }
+                    }
+                    .macSheet(width: 560, height: 580)
+                }
                 .waitingSheet(item: $activeDeck) { active in
                     DeckView(deckId: active.id, titleHint: active.titleHint)
                         .environment(active.connection)
                         .macSheet(width: 540, height: 700)
                 }
+                .waitingSheet(item: $activeTask) { active in
+                    TaskSheet(task: active.task, initialDetail: active.initialDetail)
+                        .environment(active.connection)
+                        .macSheet(width: 540, height: 700)
+                }
+                .modifier(TaskNotificationRouting(openTask: openTask, openInbox: openInboxFromTask))
                 .waitingSheet(item: $handoffTask) { active in
                     TaskHandoffSheet(task: active.task)
                         .environment(active.connection)
