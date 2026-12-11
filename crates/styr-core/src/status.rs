@@ -107,7 +107,12 @@ impl StatusTracker {
                 self.activity = None;
                 self.asking_in_terminal = None;
             }
-            Reasoning { .. } | Plan { .. } => self.phase = Phase::Working,
+            Reasoning { .. } | Plan { .. } => {
+                // Read from the transcript on a timer, so they can arrive after TurnEnded.
+                if self.phase != Phase::Waiting {
+                    self.phase = Phase::Working;
+                }
+            }
             ToolCall { tool, .. } => {
                 self.asking_in_terminal = None;
                 self.phase = Phase::Working;
@@ -231,6 +236,28 @@ mod tests {
             serde_json::json!({"name": "Bash", "kind": "execute", "title": title, "input": null}),
         )
         .unwrap()
+    }
+
+    /// The follower reads reasoning and plans late: after the turn ended they must not
+    /// bring the session back to Working.
+    #[test]
+    fn late_reasoning_or_plan_leaves_a_finished_turn_waiting() {
+        let mut t = StatusTracker::default();
+        t.apply(&EventKind::TurnStarted { turn: None });
+        t.apply(&EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::EndTurn,
+            last_message: None,
+        });
+        assert_eq!(t.phase, Phase::Waiting);
+        t.apply(&EventKind::Reasoning {
+            message: MessageId("m".into()),
+            text: "thinking".into(),
+            mode: TextMode::Final,
+        });
+        assert_eq!(t.phase, Phase::Waiting);
+        t.apply(&EventKind::Plan { entries: vec![] });
+        assert_eq!(t.phase, Phase::Waiting);
     }
 
     /// Unanswered on the phone, the agent asks in its terminal: that needs you until

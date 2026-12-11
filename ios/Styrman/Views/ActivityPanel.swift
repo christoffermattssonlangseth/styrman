@@ -75,8 +75,8 @@ struct ActivityPanel<Row: View>: View {
             if show.steps {
                 ScrollView {
                     VStack(spacing: 0) {
-                        ForEach(Array(steps.enumerated()), id: \.offset) { i, t in
-                            row(t, i == steps.count - 1)
+                        ForEach(steps, id: \.call) { t in
+                            row(t, t.call == steps.last?.call)
                         }
                     }
                 }

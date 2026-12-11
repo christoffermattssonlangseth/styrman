@@ -1107,6 +1107,17 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_never_makes_a_push() {
+        let s = SessionId::from("S");
+        let kind = EventKind::Reasoning {
+            message: styr_core::ids::MessageId("r".into()),
+            text: "SECRET-REASONING".into(),
+            mode: styr_core::event::TextMode::Final,
+        };
+        assert!(notification_for(&kind, &s, "Claude", "r", true, None).is_none());
+    }
+
+    #[test]
     fn details_when_enabled() {
         let s = SessionId::from("S");
         assert!(

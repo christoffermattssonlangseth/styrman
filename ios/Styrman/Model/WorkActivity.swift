@@ -58,7 +58,9 @@ final class WorkActivity {
             // Streamed pieces keep their spaces until they are put together.
             let raw = delta && id == thoughtId ? thoughtRaw + text : text
             thoughtId = id
-            thoughtRaw = String(raw.prefix(Self.thoughtLimit))
+            // Keep the newest text: the panel follows the thought as it grows. The O(1)
+            // utf8 count keeps short thoughts from being walked on every token.
+            thoughtRaw = raw.utf8.count > Self.thoughtLimit ? String(raw.suffix(Self.thoughtLimit)) : raw
             setThought(thoughtRaw.trimmingCharacters(in: .whitespacesAndNewlines))
             setThinking(true)
         case .plan(let entries):

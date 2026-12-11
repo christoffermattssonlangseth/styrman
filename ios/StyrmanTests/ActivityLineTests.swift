@@ -24,6 +24,17 @@ private func reasoning(_ id: String, _ text: String, mode: String = "final") -> 
                           thoughtIsLatest: a.thoughtIsLatest, cwd: cwd)
     }
 
+    @Test func longReasoningKeepsTheNewestText() throws {
+        let a = WorkActivity()
+        let chunk = String(repeating: "a", count: 5000)
+        a.note(try event(1, reasoning("t", chunk, mode: "delta")))
+        a.note(try event(2, reasoning("t", chunk, mode: "delta")))
+        a.note(try event(3, reasoning("t", "THE-END", mode: "delta")))
+        let t = try #require(a.thought)
+        #expect(t.hasSuffix("THE-END"))
+        #expect(t.count <= WorkActivity.thoughtLimit)
+    }
+
     @Test func nothingKnownKeepsTheSailingPhrase() {
         #expect(line(WorkActivity()) == nil)
     }

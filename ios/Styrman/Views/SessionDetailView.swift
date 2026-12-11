@@ -3218,8 +3218,13 @@ struct WorkingRow: View {
                 if let activity {
                     HStack(spacing: 0) {
                         Shimmer(text: activity, color: tint).lineLimit(1).truncationMode(.tail)
-                        if let secs = status?.elapsedSecs {
-                            Text(" · \(WorkStatus.duration(secs + max(0, Int(ctx.date.timeIntervalSince(since)))))")
+                        let extra = Int(ctx.date.timeIntervalSince(since))
+                        if let time = Self.timeLine(status, extra: extra,
+                                                    thinkingFor: thinkingSince.map { ctx.date.timeIntervalSince($0) }) {
+                            Text(" · \(time)")
+                                .foregroundStyle(Theme.textSecondary).monospacedDigit().fixedSize()
+                        } else if let secs = status?.elapsedSecs {
+                            Text(" · \(WorkStatus.duration(secs + max(0, extra)))")
                                 .foregroundStyle(Theme.textSecondary).monospacedDigit().fixedSize()
                         }
                     }
