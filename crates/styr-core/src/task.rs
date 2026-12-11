@@ -50,6 +50,8 @@ pub struct TaskSummary {
     pub due_ms: Option<i64>,
     pub claim: Option<InboxClaim>,
     pub labels: Option<DeckLabels>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

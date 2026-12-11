@@ -163,11 +163,15 @@ pub struct Daemon {
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
     tasks: task::Tasks,
+    deck_folders: deck::DeckFolders,
 }
 
 struct Inner {
     store: Store,
     trackers: HashMap<SessionId, StatusTracker>,
+    /// Ended sessions have no visible activity or pending requests. Replay
+    /// their full tracker only if a hook/event changes them again.
+    deferred_ended: HashSet<SessionId>,
     /// Sessions whose wrappers are being replaced.
     reopening: HashSet<SessionId>,
     /// Ignore an explicitly attributed late SessionEnd from the replaced wrapper.
@@ -256,11 +260,21 @@ impl Daemon {
     /// Load state from the store. Permission requests left open by a previous
     /// daemon are resolved as cancelled: their hook processes saw EOF and failed open.
     pub fn open(store: Store, adapters: Vec<Arc<dyn AgentAdapter>>) -> Result<Arc<Self>> {
+        let (daemon, stale) = Self::open_for_service(store, adapters)?;
+        daemon.recover_checks(stale);
+        Ok(daemon)
+    }
+
+    pub(crate) fn open_for_service(
+        store: Store,
+        adapters: Vec<Arc<dyn AgentAdapter>>,
+    ) -> Result<(Arc<Self>, Vec<String>)> {
         #[cfg(test)]
         crate::test_limits::allow_parallel_test_files();
         let mut inner = Inner {
             store,
             trackers: HashMap::new(),
+            deferred_ended: HashSet::new(),
             reopening: HashSet::new(),
             reopened_from: HashMap::new(),
             said: HashMap::new(),
@@ -273,7 +287,14 @@ impl Daemon {
         inner.store.prune_handoff_context(now)?;
         inner.store.fail_interrupted_tasks(now)?;
         let mut relink = Vec::new();
+        inner.deferred_ended = inner.store.completed_sessions()?;
         for rec in inner.store.sessions()? {
+            if inner.deferred_ended.contains(&rec.id) {
+                let mut tracker = StatusTracker::default();
+                tracker.apply(&EventKind::SessionEnded { reason: None });
+                inner.trackers.insert(rec.id, tracker);
+                continue;
+            }
             let kinds = inner.store.event_kinds(&rec.id)?;
             let mut tracker = StatusTracker::replay(&kinds);
             let dangling: Vec<_> = tracker.open_requests().cloned().collect();
@@ -332,13 +353,14 @@ impl Daemon {
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
             tasks: Default::default(),
+            deck_folders: Default::default(),
         });
-        daemon.checks_attach();
+        let stale_checks = daemon.checks_attach();
         for (session, launch) in relink {
             daemon.terminals.link(&session, &launch);
         }
         daemon.keep_queues()?;
-        Ok(daemon)
+        Ok((daemon, stale_checks))
     }
 
     /// Prompts from the phone waiting for their agent survive a restart: put back
@@ -356,9 +378,13 @@ impl Daemon {
             {
                 continue;
             }
-            let open = self
-                .summary(&session)?
-                .is_some_and(|s| s.shared && s.status != styr_core::SessionStatus::Done);
+            let open = {
+                let g = self.lock();
+                g.store.session(&session)?.is_some_and(|s| s.shared)
+                    && g.trackers
+                        .get(&session)
+                        .is_none_or(|t| t.status() != styr_core::SessionStatus::Done)
+            };
             if !open {
                 stale.insert((session, queue));
                 continue;
@@ -535,6 +561,32 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| SessionUpdate::for_native(native.clone()));
         let mut events = plan.events;
+        // A finished tool closes only its own question: a background task, a
+        // subagent or a parallel tool finishing must not cancel the question
+        // (AskUserQuestion, an approval) still waiting on the phone.
+        if hook.agent == AgentKind::Claude
+            && matches!(
+                hook.event.as_str(),
+                "PostToolUse" | "PostToolUseFailure" | "PermissionDenied"
+            )
+            && let Some(name) = hook
+                .payload
+                .get("tool_name")
+                .and_then(serde_json::Value::as_str)
+        {
+            events.retain(|e| match e {
+                EventKind::PermissionResolved {
+                    request,
+                    by: Resolver::Terminal,
+                    ..
+                } => self
+                    .permission_record(&view.id, request)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|(tool, _)| tool.name == name),
+                _ => true,
+            });
+        }
         if adopted {
             // The placeholder already announced the session.
             events.retain(|e| !matches!(e, EventKind::SessionStarted { .. }));
@@ -850,6 +902,26 @@ impl Daemon {
         let (rec, _) = inner.store.upsert_session(update, now)?;
         let mut seqs = Vec::new();
         let mut published = Vec::new();
+        // Check/notice events don't change a tracker's state. In particular,
+        // interrupted-check recovery shouldn't replay an ended history.
+        if inner.deferred_ended.contains(&rec.id)
+            && events.iter().any(|kind| {
+                !matches!(
+                    kind,
+                    EventKind::Checks { .. }
+                        | EventKind::Notice { .. }
+                        | EventKind::TaskEnded { .. }
+                        | EventKind::FileShared { .. }
+                        | EventKind::Error { fatal: false, .. }
+                )
+            })
+        {
+            let kinds = inner.store.event_kinds(&rec.id)?;
+            inner
+                .trackers
+                .insert(rec.id.clone(), StatusTracker::replay(&kinds));
+            inner.deferred_ended.remove(&rec.id);
+        }
         let tracker = inner.trackers.entry(rec.id.clone()).or_default();
         let old_status = tracker.status();
         let mut shared = rec.shared;
@@ -1058,17 +1130,38 @@ impl Daemon {
     }
 
     fn summary_of(inner: &Inner, rec: SessionRecord) -> SessionSummary {
+        let own_branch = inner.store.session_branch(&rec.id).ok().flatten();
+        let form_title = inner.store.session_form_title(&rec.id).ok().flatten();
+        let size = inner
+            .store
+            .size_record(&rec.id)
+            .ok()
+            .flatten()
+            .map(|r| r.choice);
+        let mut s = Self::summary_base(inner, rec);
+        Self::summary_metadata(&mut s, own_branch, form_title, size);
+        s
+    }
+
+    fn summary_metadata(
+        s: &mut SessionSummary,
+        own_branch: Option<session_branches::BranchRecord>,
+        form_title: Option<String>,
+        size: Option<styr_core::size::SizeChoice>,
+    ) {
+        let own_branch = own_branch.filter(|b| b.info.review.is_none());
+        s.own_branch = own_branch.as_ref().map(|b| b.info.branch.clone());
+        s.own_branch_repo = own_branch.map(|b| b.info.repo);
+        s.form_title = form_title;
+        s.size = size;
+    }
+
+    fn summary_base(inner: &Inner, rec: SessionRecord) -> SessionSummary {
         let tracker = inner.trackers.get(&rec.id);
         let status = tracker
             .map(|t| t.status())
             .unwrap_or(styr_core::SessionStatus::Waiting);
         let activity = tracker.and_then(|t| t.activity());
-        let own_branch = inner
-            .store
-            .session_branch(&rec.id)
-            .ok()
-            .flatten()
-            .filter(|b| b.info.review.is_none());
         SessionSummary {
             id: rec.id.clone(),
             agent: rec.native.agent,
@@ -1096,20 +1189,15 @@ impl Daemon {
             behind: false,
             out_of_budget: None,
             checks: None,
-            own_branch: own_branch.as_ref().map(|b| b.info.branch.clone()),
-            own_branch_repo: own_branch.map(|b| b.info.repo),
-            form_title: inner.store.session_form_title(&rec.id).ok().flatten(),
+            own_branch: None,
+            own_branch_repo: None,
+            form_title: None,
             token_usage: None,
-            size: inner
-                .store
-                .size_record(&rec.id)
-                .ok()
-                .flatten()
-                .map(|r| r.choice),
+            size: None,
         }
     }
 
-    fn with_capabilities(&self, mut s: SessionSummary) -> SessionSummary {
+    fn with_live_capabilities(&self, mut s: SessionSummary) -> SessionSummary {
         s.out_of_budget = self.session_out(&s.id);
         s.in_terminal_wrapper = self.terminals.is_live(&s.id);
         s.mode = s
@@ -1128,28 +1216,69 @@ impl Daemon {
             s.outdated = level < styr_core::ipc::WRAPPER_LEVEL_FULL;
             s.behind = level < styr_core::ipc::WRAPPER_LEVEL;
         }
-        s.helper_of = self.helper_of(&s.id);
-        s.asked_by = self.asked_from_elsewhere(&s.id);
-        s.name = self.name_of(&s.id);
-        s.checks = self.checks_brief(&s.id);
         // Claude can also take prompts through its background Stop hook.
         s.accepts_prompts = s.in_terminal_wrapper || s.agent == AgentKind::Claude;
         s
     }
 
+    fn with_capabilities(&self, mut s: SessionSummary) -> SessionSummary {
+        s.helper_of = self.helper_of(&s.id);
+        s.asked_by = self.asked_from_elsewhere(&s.id);
+        s.name = self.name_of(&s.id);
+        s.checks = self.checks_brief(&s.id);
+        self.with_live_capabilities(s)
+    }
+
     pub fn summaries(&self, include_unshared: bool) -> Result<Vec<SessionSummary>> {
         let prices = self.token_prices();
+        let parents = self.helper_parents();
         let g = self.lock();
-        let recs = g.store.sessions()?;
+        let rows = g.store.summary_rows()?;
+        // Include unshared sessions in the relationship lookup, as the
+        // individual summary does, even when they aren't part of the result.
+        let folders: HashMap<_, _> = rows
+            .iter()
+            .map(|r| (r.record.id.clone(), r.record.cwd.clone()))
+            .collect();
+        let mut checks = g.store.latest_checks_of_sessions().unwrap_or_default();
+        let prompts = g.store.last_prompt_devices(include_unshared).ok();
         let mut totals = g.store.all_token_totals(i64::MIN).unwrap_or_else(|e| {
             tracing::warn!(%e, "could not load session token totals");
             Default::default()
         });
-        let list: Vec<SessionSummary> = recs
+        let list: Vec<SessionSummary> = rows
             .into_iter()
-            .filter(|r| include_unshared || r.shared)
+            .filter(|r| include_unshared || r.record.shared)
             .map(|r| {
-                let mut s = Self::summary_of(&g, r);
+                let mut s = Self::summary_base(&g, r.record);
+                Self::summary_metadata(&mut s, r.branch, r.form_title, r.size);
+                let valid = |asker: &SessionId| *asker != s.id && folders.contains_key(asker);
+                // A malformed historical event must not break the session list.
+                // Fall back to the old per-session lookup only on a batch error.
+                let prompt = match &prompts {
+                    Some(devices) => devices.get(&s.id).cloned(),
+                    None => g.store.last_prompt_device(&s.id).ok().flatten(),
+                };
+                let prompted = prompt
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX))
+                    .map(SessionId::from)
+                    .filter(valid);
+                let same_folder = |asker: &SessionId| match (
+                    folders.get(asker).and_then(|p| p.as_ref()),
+                    s.cwd.as_ref(),
+                ) {
+                    (Some(x), Some(y)) => x.starts_with(y) || y.starts_with(x),
+                    _ => true,
+                };
+                s.asked_by = prompted.as_ref().filter(|a| !same_folder(a)).cloned();
+                s.helper_of = parents
+                    .get(&s.id)
+                    .cloned()
+                    .or_else(|| r.started_by.filter(valid))
+                    .or_else(|| prompted.filter(same_folder));
+                s.name = r.name;
+                s.checks = checks.remove(&s.id);
                 if let Some(counts) = totals.remove(&s.id) {
                     s.token_usage = tokens::breakdown(&prices, counts).0;
                 }
@@ -1159,7 +1288,7 @@ impl Daemon {
         drop(g);
         Ok(list
             .into_iter()
-            .map(|s| self.with_capabilities(s))
+            .map(|s| self.with_live_capabilities(s))
             .collect())
     }
 
@@ -1237,6 +1366,7 @@ impl Daemon {
         let existed = {
             let mut g = self.lock();
             g.trackers.remove(id);
+            g.deferred_ended.remove(id);
             g.reopened_from.remove(id);
             g.said.remove(id);
             g.store.delete_meta(&format!("name.{id}"))?;
@@ -1256,29 +1386,36 @@ impl Daemon {
     pub fn follow_targets(&self) -> Result<Vec<crate::follow::Target>> {
         let g = self.lock();
         Ok(g.store
-            .sessions()?
+            .transcript_sessions()?
             .into_iter()
-            .filter(|r| r.shared)
-            .filter(|r| matches!(r.native.agent, AgentKind::Claude | AgentKind::Codex))
-            .filter_map(|r| {
-                let status = g.trackers.get(&r.id).map(|t| t.status());
-                if status == Some(styr_core::SessionStatus::Done) {
-                    return None;
-                }
-                Some(crate::follow::Target {
-                    active: matches!(
-                        status,
-                        Some(
-                            styr_core::SessionStatus::Working
-                                | styr_core::SessionStatus::NeedsApproval
-                        )
-                    ),
-                    path: r.transcript_path?,
-                    id: r.id,
-                    native: r.native,
-                })
-            })
+            .filter_map(|r| Self::follow_target_of(&g, r))
             .collect())
+    }
+
+    pub(crate) fn follow_target(&self, id: &SessionId) -> Result<Option<crate::follow::Target>> {
+        let g = self.lock();
+        Ok(g.store
+            .session(id)?
+            .and_then(|r| Self::follow_target_of(&g, r)))
+    }
+
+    fn follow_target_of(g: &Inner, r: SessionRecord) -> Option<crate::follow::Target> {
+        if !r.shared || !matches!(r.native.agent, AgentKind::Claude | AgentKind::Codex) {
+            return None;
+        }
+        let status = g.trackers.get(&r.id).map(|t| t.status());
+        if status == Some(styr_core::SessionStatus::Done) {
+            return None;
+        }
+        Some(crate::follow::Target {
+            active: matches!(
+                status,
+                Some(styr_core::SessionStatus::Working | styr_core::SessionStatus::NeedsApproval)
+            ),
+            path: r.transcript_path?,
+            id: r.id,
+            native: r.native,
+        })
     }
 
     pub fn reap_dead_sessions(&self) -> Result<usize> {
@@ -1297,12 +1434,12 @@ impl Daemon {
                 .sessions()?
                 .into_iter()
                 .filter(|r| {
-                    r.agent_pid.is_some() || self.terminals.wrapper_gone_for(&r.id, gone_after)
+                    g.trackers.get(&r.id).map(|t| t.status())
+                        != Some(styr_core::SessionStatus::Done)
                 })
                 .filter(|r| !g.reopening.contains(&r.id))
                 .filter(|r| {
-                    g.trackers.get(&r.id).map(|t| t.status())
-                        != Some(styr_core::SessionStatus::Done)
+                    r.agent_pid.is_some() || self.terminals.wrapper_gone_for(&r.id, gone_after)
                 })
                 .collect()
         };

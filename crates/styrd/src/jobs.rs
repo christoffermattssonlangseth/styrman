@@ -653,9 +653,20 @@ impl Daemon {
             }
             due
         };
-        if discover && let Ok(sessions) = self.summaries(false) {
+        // Discovery only needs shared session folders, including historical
+        // ones. Don't build (and enrich) every session's full summary.
+        let sessions = if discover {
+            self.lock().store.sessions().unwrap_or_default()
+        } else {
+            vec![]
+        };
+        if discover {
             let mut tops: HashSet<PathBuf> = HashSet::new();
-            for cwd in sessions.into_iter().filter_map(|s| s.cwd) {
+            for cwd in sessions
+                .into_iter()
+                .filter(|s| s.shared)
+                .filter_map(|s| s.cwd)
+            {
                 // The nearest folder up with `.git`: no git call per session.
                 let Some(top) = cwd.ancestors().find(|a| a.join(".git").exists()) else {
                     continue;
