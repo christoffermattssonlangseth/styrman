@@ -16,9 +16,9 @@ pub(super) async fn list(State(st): State<AppState>, headers: HeaderMap) -> Resp
         Ok(a) => a,
         Err(r) => return r,
     };
-    match st.daemon.task_queue(person.as_ref(), false) {
-        Ok(tasks) => Json(serde_json::json!({"tasks":tasks})).into_response(),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not read tasks"),
+    match tokio::task::spawn_blocking(move || st.daemon.task_queue(person.as_ref(), false)).await {
+        Ok(Ok(tasks)) => Json(serde_json::json!({"tasks":tasks})).into_response(),
+        _ => error(StatusCode::INTERNAL_SERVER_ERROR, "could not read tasks"),
     }
 }
 pub(super) async fn detail(
@@ -30,9 +30,9 @@ pub(super) async fn detail(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match st.daemon.task_detail(&id, person.as_ref()) {
-        Ok(d) => Json(d).into_response(),
-        Err(_) => error(StatusCode::NOT_FOUND, "task not found"),
+    match tokio::task::spawn_blocking(move || st.daemon.task_detail(&id, person.as_ref())).await {
+        Ok(Ok(d)) => Json(d).into_response(),
+        _ => error(StatusCode::NOT_FOUND, "task not found"),
     }
 }
 #[derive(serde::Deserialize)]
@@ -75,12 +75,14 @@ pub(super) async fn answer(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match st.daemon.task_answer(&id, a, &device, person.as_ref()) {
-        Ok(p) => Json(p).into_response(),
-        Err(_) => error(
-            StatusCode::BAD_REQUEST,
-            "task unavailable or invalid answer",
-        ),
+    match tokio::task::spawn_blocking(move || {
+        st.daemon.task_answer(&id, a, &device, person.as_ref())
+    })
+    .await
+    {
+        Ok(Ok(p)) => Json(p).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not answer task"),
     }
 }
 pub(super) async fn claim(
@@ -92,16 +94,20 @@ pub(super) async fn claim(
         Ok(a) => a,
         Err(r) => return r,
     };
-    let Ok(kind) = st.daemon.task_claim_kind(&id) else {
-        return error(StatusCode::NOT_FOUND, "task not found");
-    };
-    team_reply(st.daemon.claim_item(
-        &device,
-        ClaimItemRequest {
-            item_kind: kind,
-            item_id: id,
-        },
-    ))
+    tokio::task::spawn_blocking(move || {
+        let Ok(kind) = st.daemon.task_claim_kind(&id) else {
+            return error(StatusCode::NOT_FOUND, "task not found");
+        };
+        team_reply(st.daemon.claim_item(
+            &device,
+            ClaimItemRequest {
+                item_kind: kind,
+                item_id: id,
+            },
+        ))
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not update claim"))
 }
 pub(super) async fn unclaim(
     State(st): State<AppState>,
@@ -112,20 +118,24 @@ pub(super) async fn unclaim(
         Ok(a) => a,
         Err(r) => return r,
     };
-    let Ok(kind) = st.daemon.task_claim_kind(&id) else {
-        return error(StatusCode::NOT_FOUND, "task not found");
-    };
-    team_reply(
-        st.daemon
-            .unclaim_item(
-                &device,
-                UnclaimItemRequest {
-                    item_kind: kind,
-                    item_id: id,
-                },
-            )
-            .map(|cleared| serde_json::json!({"cleared":cleared})),
-    )
+    tokio::task::spawn_blocking(move || {
+        let Ok(kind) = st.daemon.task_claim_kind(&id) else {
+            return error(StatusCode::NOT_FOUND, "task not found");
+        };
+        team_reply(
+            st.daemon
+                .unclaim_item(
+                    &device,
+                    UnclaimItemRequest {
+                        item_kind: kind,
+                        item_id: id,
+                    },
+                )
+                .map(|cleared| serde_json::json!({"cleared":cleared})),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not update claim"))
 }
 #[derive(serde::Deserialize)]
 pub(super) struct Handoff {
@@ -142,20 +152,27 @@ pub(super) async fn handoff(
         Ok(a) => a,
         Err(r) => return r,
     };
-    let Ok(kind) = st.daemon.task_claim_kind(&id) else {
-        return error(StatusCode::NOT_FOUND, "task not found");
-    };
-    let (claim, target, actor, _) = match st.daemon.hand_off_item(
-        &device,
-        HandOffRequest {
-            item_kind: kind,
-            item_id: id.clone(),
-            to_person_id: h.to_person_id,
-            note: h.note,
-        },
-    ) {
-        Ok(c) => c,
-        Err(crate::daemon::team::TeamError(status, message)) => return error(status, &message),
+    let d = st.daemon.clone();
+    let task_id = id.clone();
+    let (claim, target, actor, _) = match tokio::task::spawn_blocking(move || {
+        let kind = d.task_claim_kind(&task_id).map_err(|_| {
+            crate::daemon::team::TeamError(StatusCode::NOT_FOUND, "task not found".into())
+        })?;
+        d.hand_off_item(
+            &device,
+            HandOffRequest {
+                item_kind: kind,
+                item_id: task_id,
+                to_person_id: h.to_person_id,
+                note: h.note,
+            },
+        )
+    })
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(crate::daemon::team::TeamError(status, message))) => return error(status, &message),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not hand off task"),
     };
     if target != actor {
         let n = crate::daemon::task::task_handoff_notification(&id);

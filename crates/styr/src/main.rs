@@ -24,7 +24,7 @@ mod unread_menus;
 mod usage_cli;
 mod voice;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
 use styr_core::SessionStatus;
@@ -131,7 +131,8 @@ enum Cmd {
     /// (a daily morning-brief push); `styr config sizes [--stats]` (the model each
     /// task size gets, per agent, and how sized runs went); `styr config size
     /// <agent> <small|medium|large> <model|default> [effort]` (change one; `styr
-    /// config size <agent|all> reset` puts the defaults back).
+    /// config size <agent|all> reset` puts the defaults back); `styr config tasks
+    /// agents-to-people on|off` (allow agents to route tasks to people or teams).
     Config {
         key: String,
         value: Option<String>,
@@ -584,14 +585,16 @@ enum IdeasCmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
-    /// Wait for a human task (default timeout: 3600 seconds).
+    /// Wait for a human task (default timeout: 600 seconds).
     Wait {
         id: String,
-        #[arg(long, default_value_t = 3600)]
+        #[arg(long, default_value_t = 600)]
         timeout: u64,
         #[arg(long)]
         json: bool,
     },
+    /// Cancel an open human task.
+    Cancel { id: String },
     /// Queue a task for a folder (the current folder by default).
     Add {
         #[arg(long)]
@@ -1091,6 +1094,7 @@ fn main() -> Result<()> {
         Cmd::Task { action, folder, kind, to, team, due, notify, labels, json } => match action {
             None => human_task::create(folder, kind, to, team, due, notify, labels, json)?,
             Some(TaskCmd::Wait { id, timeout, json }) => human_task::wait(id, timeout, json)?,
+            Some(TaskCmd::Cancel { id }) => human_task::cancel(id)?,
 
             Some(TaskCmd::Add { folder, text }) => {
                 let folder = absolute_folder(folder)?.to_string_lossy().into_owned();
@@ -2605,6 +2609,35 @@ fn ago_at(at_ms: i64) -> String {
 /// `styr config <key> [value]`.
 fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Result<()> {
     match key {
+        "tasks" => {
+            ensure!(
+                value == Some("agents-to-people"),
+                "usage: styr config tasks agents-to-people [on|off]"
+            );
+            let enabled = match rest {
+                [] => None,
+                [v] if v == "on" => Some(true),
+                [v] if v == "off" => Some(false),
+                _ => bail!("expected on or off"),
+            };
+            ensure!(
+                enabled.is_none() || launch_id().is_none(),
+                "change routing from the owner's shell, not an agent"
+            );
+            let Response::HumanTaskRouting { enabled } = call(Request::HumanTaskRouting {
+                enabled,
+                launch_id: launch_id(),
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            println!(
+                "tasks agents-to-people: {}",
+                if enabled { "on" } else { "off" }
+            );
+            Ok(())
+        }
+
         "usage" => {
             let set = match (value, rest) {
                 (None, []) => None,

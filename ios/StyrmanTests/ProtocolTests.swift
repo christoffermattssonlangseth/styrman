@@ -15,6 +15,10 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 }
 
 @Suite struct ProtocolTests {
+    @Test func expiredHumanTaskStateDecodes() throws {
+        #expect(try decode(DeckState.self, #""expired""#) == .expired)
+    }
+
     @Test func toolCallDecodes() throws {
         let e = try decode(Event.self, event(7, #"""
         {"type":"tool_call","call":"toolu_1",

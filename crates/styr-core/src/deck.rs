@@ -94,6 +94,7 @@ pub enum DeckState {
     Open,
     Done,
     Cancelled,
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

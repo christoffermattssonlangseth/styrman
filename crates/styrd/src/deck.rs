@@ -38,6 +38,21 @@ pub(super) struct Record<T = ItemSpec> {
     pub(super) task: Option<styr_core::task::TaskOptions>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) notified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) notify_failed: bool,
+    /// A plain swipe posted through `styr task` remains readable by legacy deck clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) human_task: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) poster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) poster_session: Option<styr_core::ids::SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) closed_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) closed_state: Option<DeckState>,
 }
 
 /// A folder's deck, checked: the items, title and source.
@@ -112,12 +127,20 @@ impl Record {
 }
 
 impl<T> Record<T> {
+    pub(super) fn is_human_task(&self) -> bool {
+        self.task.is_some() || self.human_task
+    }
     pub(super) fn progress(&self, answered: usize) -> DeckProgress {
         let total = self.items.len();
-        let state = if self.cancelled {
+        let state = if let Some(state) = self.closed_state {
+            state
+        } else if self.cancelled {
             DeckState::Cancelled
-        } else if answered >= total {
+        } else if answered >= total || self.notified {
             DeckState::Done
+        } else if self.is_human_task() && now_ms() >= self.created_ms.saturating_add(7 * 86400_000)
+        {
+            DeckState::Expired
         } else {
             DeckState::Open
         };
@@ -137,7 +160,11 @@ impl Record {
             title: self.title.clone(),
             source: self.source.clone(),
             folder: self.folder.display().to_string(),
-            state: p.state,
+            state: if p.state == DeckState::Expired {
+                DeckState::Cancelled
+            } else {
+                p.state
+            },
             answered: p.answered,
             total: p.total,
             created_ms: self.created_ms,
@@ -192,6 +219,16 @@ impl Daemon {
 
     /// Open a deck for `folder` (`styr deck`).
     pub fn create_deck(&self, folder: &Path, labels: DeckLabels) -> Result<DeckSummary> {
+        self.create_deck_record(folder, labels, false, None)
+    }
+
+    pub(super) fn create_deck_record(
+        &self,
+        folder: &Path,
+        labels: DeckLabels,
+        human_task: bool,
+        poster_session: Option<styr_core::ids::SessionId>,
+    ) -> Result<DeckSummary> {
         let folder = folder
             .canonicalize()
             .with_context(|| format!("{} isn't there", folder.display()))?;
@@ -214,10 +251,21 @@ impl Daemon {
             items,
             task: None,
             notified: false,
+            notify_failed: false,
+            human_task,
+            poster: None,
+            sender: None,
+            poster_session,
+            closed_ms: None,
+            closed_state: None,
         };
         self.save_deck(&r)?;
         tracing::info!(deck = %r.id, items = r.items.len(), "deck opened");
         Ok(r.summary())
+    }
+
+    pub(crate) fn deck_is_human_task(&self, id: &str) -> Result<bool> {
+        Ok(self.deck_record(id)?.human_task)
     }
 
     pub fn deck_summary(&self, id: &str) -> Result<DeckSummary> {
@@ -269,9 +317,13 @@ impl Daemon {
 
     /// One swipe (or `unset` to undo), appended to the folder's `answers.jsonl`.
     pub fn answer_deck(&self, id: &str, item: &str, label: &str, by: &str) -> Result<DeckProgress> {
-        let r = self.deck_record(id)?;
+        let _operation = self.tasks.operation.lock().unwrap();
+        let mut r = self.deck_record(id)?;
         if r.cancelled {
             bail!("this deck was cancelled");
+        }
+        if r.human_task && r.progress(r.answers().len()).state != DeckState::Open {
+            bail!("task is already closed");
         }
         if !r.items.iter().any(|i| i.id == item) {
             bail!("no item {item} in this deck");
@@ -286,7 +338,13 @@ impl Daemon {
             by: by.to_string(),
         };
         append_answer(&r.folder, &line)?;
-        Ok(r.progress(r.answers().len()))
+        let progress = r.progress(r.answers().len());
+        if r.human_task && progress.state == DeckState::Done {
+            r.closed_state = Some(DeckState::Done);
+            r.closed_ms = Some(now_ms());
+            self.save_deck(&r)?;
+        }
+        Ok(progress)
     }
 
     /// The `n`th item's image (or its context image), with its type.
@@ -306,7 +364,20 @@ impl Daemon {
     }
 
     pub fn cancel_deck(&self, id: &str) -> Result<DeckSummary> {
+        let _operation = self.tasks.operation.lock().unwrap();
+        self.cancel_deck_record(id)
+    }
+
+    pub(super) fn cancel_deck_record(&self, id: &str) -> Result<DeckSummary> {
         let mut r = self.deck_record(id)?;
+        if r.human_task {
+            anyhow::ensure!(
+                r.progress(r.answers().len()).state == DeckState::Open,
+                "task is already closed"
+            );
+            r.closed_ms = Some(now_ms());
+            r.closed_state = Some(DeckState::Cancelled);
+        }
         r.cancelled = true;
         self.save_deck(&r)?;
         tracing::info!(deck = %r.id, "deck cancelled");

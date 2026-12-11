@@ -32,6 +32,7 @@ async fn task_phone_api_and_legacy_deck_share_answers() {
                 notify: None,
             },
             labels: labels.clone(),
+            launch_id: None,
         })
         .await
     else {
@@ -196,7 +197,7 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
         name: Some("Review".into()),
     })
     .await;
-    for person in [&ann, &bo, &viewer] {
+    for person in [&owner, &ann, &bo, &viewer] {
         d.call(Request::SetWorkspacePerson {
             workspace: "Review".into(),
             person: person.clone(),
@@ -209,6 +210,14 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
         mode: "team".into(),
     })
     .await;
+    assert!(matches!(
+        d.call(Request::HumanTaskRouting {
+            enabled: Some(true),
+            launch_id: None
+        })
+        .await,
+        Response::HumanTaskRouting { enabled: true }
+    ));
     let pair_person = |person: String| {
         let d = &d;
         async move {
@@ -254,6 +263,7 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
                         notify: None,
                     },
                     labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+                    launch_id: None,
                 })
                 .await
             else {
@@ -309,11 +319,14 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
         vec![form.clone(), approval.clone()]
     );
     assert_eq!(queue(bo_token.clone()).await, vec![approval.clone()]);
-    assert_eq!(queue(owner_token.clone()).await, vec![compare.clone()]);
+    assert_eq!(
+        queue(owner_token.clone()).await,
+        vec![approval.clone(), compare.clone()]
+    );
     assert!(queue(outsider_token.clone()).await.is_empty());
-    assert!(queue(viewer_token.clone()).await.is_empty());
+    assert_eq!(queue(viewer_token.clone()).await, vec![approval.clone()]);
     let approval_url = format!("{base}/{approval}");
-    for token in [&outsider_token, &viewer_token, &owner_token] {
+    for token in [&outsider_token] {
         assert_eq!(
             http.get(&approval_url)
                 .bearer_auth(token)
@@ -343,6 +356,34 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
             400
         );
     }
+    assert_eq!(
+        http.get(&approval_url)
+            .bearer_auth(&viewer_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.post(format!("{approval_url}/claim"))
+            .bearer_auth(&viewer_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        http.post(format!("{approval_url}/answers"))
+            .bearer_auth(&viewer_token)
+            .json(&json!({"id":"doc","answer":{"decision":"approve"}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     let claim: InboxClaim = http
         .post(format!("{approval_url}/claim"))
         .bearer_auth(&ann_token)
@@ -424,5 +465,122 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
     assert_eq!(log["by"], "Bo");
     assert_eq!(log["answer"]["decision"], "approve");
     drop(ws);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_wait_and_notify_through_ipc_and_a_fake_terminal() {
+    use std::time::Duration;
+    use styr_core::adapter::RawHook;
+    use styr_core::deck::DeckState;
+    use styr_core::ids::AgentKind;
+    use styr_core::ipc::{Client, WRAPPER_LEVEL};
+
+    let d = Daemon::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("items.json"),
+        r#"[{"id":"one","a":{"text":"A"},"b":{"text":"B"}}]"#,
+    )
+    .unwrap();
+    let launch = "fake-task-terminal";
+    let hook = |event: &str, extra: Value| {
+        let mut payload = json!({
+            "session_id": "fake-task-agent",
+            "cwd": folder.path(),
+            "hook_event_name": event,
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        RawHook {
+            agent: AgentKind::Claude,
+            event: event.into(),
+            payload,
+            launched_by_styr: false,
+            agent_pid: None,
+            launch_id: Some(launch.into()),
+            agent_version: None,
+            hook_timeout_secs: None,
+        }
+    };
+    d.call(Request::Hook {
+        hook: hook("SessionStart", json!({"source":"startup"})),
+    })
+    .await;
+    d.call(Request::Hook {
+        hook: hook("UserPromptSubmit", json!({"prompt":"/styr"})),
+    })
+    .await;
+    let Response::Sessions { sessions } = d
+        .call(Request::ListSessions {
+            include_unshared: false,
+        })
+        .await
+    else {
+        panic!("sessions");
+    };
+    let session = sessions
+        .iter()
+        .find(|s| s.native_id == "fake-task-agent")
+        .unwrap();
+    let Response::HumanTask { task } = d
+        .call(Request::HumanTaskCreate {
+            folder: folder.path().into(),
+            options: TaskOptions {
+                kind: TaskType::Compare,
+                route: TaskRoute::Me,
+                due_ms: None,
+                notify: Some(session.id.clone()),
+            },
+            labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            launch_id: Some(launch.into()),
+        })
+        .await
+    else {
+        panic!("create");
+    };
+    let status = || Request::HumanTaskStatus {
+        id: task.id.clone(),
+    };
+    let Response::HumanTask { task: open } = d.call(status()).await else {
+        panic!("status");
+    };
+    assert_eq!(open.state, DeckState::Open);
+
+    // Long-poll like the wrapper, but never start a real agent.
+    let c = Client::new(&d.paths.socket).with_timeout(Some(Duration::from_secs(10)));
+    let wrapper = tokio::task::spawn_blocking(move || {
+        c.call(&Request::AttachTerminal {
+            launch_id: launch.into(),
+            agent: None,
+            cwd: None,
+            level: WRAPPER_LEVEL,
+        })
+        .unwrap()
+    });
+    let (ws, token) = paired_phone(&d).await;
+    reqwest::Client::new()
+        .post(format!("{}/v1/tasks/{}/answers", http_base(&ws), task.id))
+        .bearer_auth(token)
+        .json(&json!({"id":"one","answer":"b"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let Response::HumanTask { task: done } = d.call(status()).await else {
+        panic!("status");
+    };
+    assert_eq!(done.state, DeckState::Done);
+    let Response::TypePrompt { text } = tokio::time::timeout(Duration::from_secs(10), wrapper)
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected terminal notification");
+    };
+    assert!(text.contains(&task.id) && text.contains("answers.jsonl"));
     d.stop().await;
 }

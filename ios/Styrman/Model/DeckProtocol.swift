@@ -6,6 +6,7 @@ enum DeckState: String, Codable, Sendable, Equatable {
     case open
     case done
     case cancelled
+    case expired
 }
 
 struct DeckLabels: Codable, Sendable, Equatable {

@@ -81,13 +81,14 @@ styr task <folder> --type pick|compare|form|approve|swipe \
     [--to <person> | --team <workspace>] [--due <time>] \
     [--notify <session>] [--json]
 styr task wait <id> [--timeout <seconds>] [--json]
+styr task cancel <id>
 ```
 
 Posting prints the task id, or `{"id":"…"}` with `--json`. The folder contains
 `items.json` and optional `task.json` (`{"title":"Batch 12","source":"Pictor"}`,
 falling back to `deck.json`, then the folder name and "Styrman"). Keep each task's
 folder and files stable while it is open; use a new folder for a new batch.
-There are 1–500 items per task. Each needs a distinct nonempty string `id`
+There are 1–500 items per task, and `items.json` may be at most 16 MB. Each needs a distinct nonempty string `id`
 and can have a `prompt`. Paths are relative to the folder, must resolve inside
 it, and images are PNG/JPEG, at most 2 MB each. The type is supplied by the CLI
 (an explicit item `type`, if present, must match).
@@ -100,15 +101,20 @@ Use `styr deck` to always post a legacy deck.
 A due time is RFC 3339 including the timezone (e.g. `2026-12-12T09:00:00+01:00`),
 or Unix epoch milliseconds. Due times do not cancel work.
 The wait command polls the daemon and exits when all items are answered, a deck
-is cancelled, or its timeout elapses (default 3600 seconds); non-completion exits
+is cancelled, expires, or its timeout elapses (default 600 seconds); non-completion exits
 nonzero. It prints the latest TaskSummary (with `--json`) rather than the
 individual answers, which the posting tool reads from the original folder.
-`--notify <session>` resolves a shared, prompt-capable Styrman session. On
-completion, the daemon sends one short prompt pointing to the answer file
-via the normal queued prompt path, including if the posting tool edits the log
-itself. The daemon persists successful notification delivery; edits to a
-completed task don't generate another notification. If the session can't receive
-the prompt later, the file and wait command remain the source of truth.
+`--notify <session>` must resolve the posting agent's own shared, prompt-capable
+Styrman session. On completion the daemon sends one short prompt pointing to
+the answer file via the normal queued prompt path, including if the posting
+tool edits the log itself. It also reports cancellation or expiry. Delivery
+and permanent failure (the session ended or disappeared) are persisted, so
+no repeated prompts or retries for gone sessions. The file and wait command
+remain the source of truth. Open human tasks expire after seven days;
+`styr task cancel <id>` closes an open task (owner or poster only).
+Closed tasks cannot be answered again. Closed task records and their
+claims/notes are pruned after 30 days, leaving the original folder and
+answer file intact.
 
 ### Items and answers
 
@@ -187,7 +193,7 @@ For the other types, the daemon appends exactly one line per accepted answer:
 {"id":"color","answer":null,"at":"2026-12-10T14:32:05.123Z","by":"Pat"}
 ```
 
-`null` undoes an answer (swipe persists `label:"unset"`). The last validly
+`null` undoes an answer while the task is open (swipe persists `label:"unset"`). The last validly
 parsed line per id wins; an invalid value, undo, or unknown item does not
 count. Every item with a valid answer counts once; request-changes and skip
 count as answers. The daemon never stores a second copy of answers.
@@ -196,10 +202,13 @@ count as answers. The daemon never stores a second copy of answers.
 
 In personal mode, the default is your paired devices; named/workspace routing
 requires team mode. In team mode, the default is the sole owner (if there are
-several, specify `--to`). A person or workspace is resolved by exact name or
-id on posting; ambiguous or missing names are rejected. Viewers can't receive
-or answer routed tasks. The team queue is for active members of the selected
-workspace. A named task or a claimed team task appears in that person's queue.
+several, specify `--to` after enabling routing). The owner must opt in from
+their shell with `styr config tasks agents-to-people on` (default off).
+`--to` requires a common workspace and `--team` requires the poster to be a
+member of the selected workspace. A person or workspace is resolved by exact
+name or id; ambiguous or missing names are rejected. Viewers may read eligible
+tasks but cannot claim, answer, or hand off work. The team queue is for
+members of the selected workspace. A named task or a claimed team task appears in that person's queue.
 Claiming a shared task removes it from other teammates' queues; handoff records
 the new claimant and optionally a note, using the existing Inbox claim store.
 A named task can be handed to another team member; a workspace task can only
@@ -210,14 +219,20 @@ If a claimant loses workspace membership or becomes a viewer, the claim no
 longer restricts the original queue; an eligible member can claim the task again.
 
 The queue puts open tasks first, ordered by earliest due time (overdue first),
-then creation time; tasks without a due time follow dated ones. The latest 20 completed/cancelled tasks in your queue
-remain available for reference. The morning brief and digest include tasks for
+then creation time; tasks without a due time follow dated ones. A route may
+hold at most 500 open tasks. The latest 20 closed tasks in your queue remain
+available for reference until their retention period ends. The morning brief and digest include tasks for
 the authenticated person's queue; the CLI brief shows the sole or first owner's queue.
-Task notifications contain only a generic "Styrman" title, an item count
-("12 to review") or generic handoff text and the opaque task id (`TASK` category,
-`request` = id). The morning push contains counts, not task content.
+Task notifications coalesce posts per route for about two minutes, with a
+shared collapse id. They contain only a generic "Styrman" title, a count of
+visible tasks ("12 tasks") or generic handoff text and an opaque task id
+(`TASK` category, `request` = id). Identified senders are excluded.
+The morning push contains counts, not task content, and follows the
+owner-only brief push policy.
 The daemon serves task assets only to eligible paired devices; `Cache-Control:
-no-store` applies to every asset. The phone must keep assets in memory only
+no-store` applies to every asset. A saved result must also belong to the
+viewer’s workspace (and, for a non-owner viewing a team task, to the routed
+workspace). The phone must keep assets in memory only
 (the deck privacy rules above apply to all types).
 
 ### Additive HTTP and protocol (device token)
@@ -249,7 +264,7 @@ the task summary rather than the legacy global claims list.
 `route` is `{"kind":"me"}`, `{"kind":"person","id":"person-id"}`, or
 `{"kind":"team","id":"workspace-id"}`. `due_ms` can be null; `claim` is an
 InboxClaim or null; `labels` is DeckLabels for swipe and null otherwise.
-State is `open | done | cancelled`. TaskDetail flattens this summary and adds
+State is `open | done | cancelled | expired`. TaskDetail flattens this summary and adds
 `items` (the type-specific specs above, each with its `type`) and `answers`
 (a map of currently answered ids to their values):
 
@@ -263,7 +278,8 @@ absent. The summary contains no absolute folder path.
 `Digest` and `MorningBrief` add an optional `tasks:[TaskSummary]` array of
 open tasks; the morning brief keeps legacy decks in `waiting` as before.
 Older clients may ignore these additive fields. `DeckSummary`, deck URLs and
-swipe answer lines are unchanged.
+swipe answer lines are unchanged. For older deck clients, an expired human
+swipe is presented as cancelled; ordinary legacy decks do not expire.
 
 ### Later phases
 

@@ -483,13 +483,7 @@ fn optional_shell_reuse_is_additive() {
     use styr_core::phone::ClientMsg;
     let old = json!({"type": "open_shell", "cwd": "/repo", "cols": 0, "rows": 0});
     let msg: ClientMsg = serde_json::from_value(old.clone()).unwrap();
-    assert!(matches!(
-        msg,
-        ClientMsg::OpenShell {
-            reuse_except: None,
-            ..
-        }
-    ));
+    assert!(matches!(msg, ClientMsg::OpenShell { reuse_except: None, .. }));
     assert_eq!(serde_json::to_value(msg).unwrap(), old);
 
     let new = json!({"type": "open_shell", "cwd": "/repo", "cols": 0, "rows": 0, "reuse_except": ["sh-busy"]});
@@ -509,6 +503,18 @@ fn human_task_wire_shapes() {
     let request = json!({"op":"human_task_create","folder":"/batch","options":{"type":"form","route":{"kind":"team","id":"workspace"},"due_ms":100,"notify":null},"labels":{"right":"yes","left":"no"}});
     let parsed: Request = serde_json::from_value(request.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+    let mut with_caller = request;
+    with_caller["launch_id"] = json!("launch");
+    let cancel = json!({"op":"human_task_cancel","id":"task","launch_id":"launch"});
+    let config = json!({"op":"human_task_routing","enabled":true});
+    for shape in [with_caller, cancel, config] {
+        let parsed: Request = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), shape);
+    }
+    assert_eq!(
+        serde_json::from_value::<styr_core::deck::DeckState>(json!("expired")).unwrap(),
+        styr_core::deck::DeckState::Expired
+    );
     let summary = json!({"id":"task","title":"Form","source":"App","state":"open","answered":0,"total":1,"created_ms":0,"type":"form","route":{"kind":"team","id":"workspace"},"due_ms":100,"claim":null,"labels":null});
     let wire = json!({"result":"human_task","task":summary});
     let response: Response = serde_json::from_value(wire.clone()).unwrap();

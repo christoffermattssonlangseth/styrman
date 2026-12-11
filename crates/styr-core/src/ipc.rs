@@ -359,6 +359,18 @@ pub enum Request {
         folder: std::path::PathBuf,
         options: crate::task::TaskOptions,
         labels: crate::deck::DeckLabels,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
+    HumanTaskCancel {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
+    HumanTaskRouting {
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
     },
     HumanTaskStatus {
         id: String,
@@ -374,6 +386,8 @@ pub enum Request {
     DeckList,
     DeckCancel {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
     },
     /// The size → model table (`styr config sizes`); with `set`, change one cell
     /// first; with `reset`, put an agent (or, with `reset_all`, every agent) back
@@ -563,6 +577,9 @@ pub enum Response {
     },
     Checks {
         report: crate::checks::ChecksReport,
+    },
+    HumanTaskRouting {
+        enabled: bool,
     },
     HumanTask {
         task: crate::task::TaskSummary,

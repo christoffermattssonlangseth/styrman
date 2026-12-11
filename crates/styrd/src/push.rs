@@ -667,9 +667,14 @@ impl Daemon {
             } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
                 self.can_receive_usage(&d.id, n.request.as_deref())
             } else if n.category == Some("TASK") {
-                n.request.as_deref().is_some_and(|id| {
-                    self.can_receive_task_push(&d.id, id).unwrap_or(false)
+                let daemon = self.clone();
+                let device = d.id.clone();
+                let id = n.request.clone();
+                tokio::task::spawn_blocking(move || {
+                    id.is_some_and(|id| daemon.can_receive_task_push(&device, &id).unwrap_or(false))
                 })
+                .await
+                .unwrap_or(false)
             } else if n.category == Some("JOB") {
                 // A job run is for those who see its repository's jobs, with or
                 // without a session (a run that couldn't start has none).
@@ -700,6 +705,52 @@ impl Daemon {
             results.push((d.id, r));
         }
         results
+    }
+
+    /// Batch posts by route; count only tasks still visible to each recipient.
+    pub(super) async fn push_task_batch(
+        self: &Arc<Self>,
+        collapse_id: &str,
+        batch: Vec<styr_core::task::TaskSummary>,
+        deck: bool,
+    ) {
+        let Some(pusher) = self.pusher() else {
+            return;
+        };
+        let Ok(devices) = self.lock_store_devices() else {
+            return;
+        };
+        for d in devices {
+            let (Some(token), false) = (d.push_token.clone(), d.revoked) else {
+                continue;
+            };
+            let daemon = self.clone();
+            let device = d.id.clone();
+            let batch = batch.clone();
+            let eligible = tokio::task::spawn_blocking(move || {
+                batch
+                    .into_iter()
+                    .filter(|t| daemon.can_receive_post_push(&device, &t.id))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let Some(first) = eligible.first() else {
+                continue;
+            };
+            let n =
+                crate::daemon::task::task_notification(first, eligible.len(), collapse_id, deck);
+            if !wants(&d, n.category) {
+                continue;
+            }
+            if let SendResult::BadToken(_) = pusher.send_to_device(&d, &token, &n, None).await {
+                let _ = self.forget_push_token(&d);
+            }
+        }
+    }
+
+    pub(crate) fn direct_push_allowed(&self, device: &str, category: Option<&str>) -> bool {
+        category != Some("BRIEF") || self.can_receive_brief_push(device).unwrap_or(false)
     }
 
     /// Send a notification only to the non-revoked devices belonging to `person_id`.
@@ -739,10 +790,21 @@ impl Daemon {
             if !wants(&d, n.category) || !self.device_belongs_to_person(&d.id, person_id) {
                 continue;
             }
-            if n.category == Some("TASK") && !n.request.as_deref().is_some_and(|id| {
-                self.can_receive_task_push(&d.id, id).unwrap_or(false)
-            }) {
+            if !self.direct_push_allowed(&d.id, n.category) {
                 continue;
+            }
+            if n.category == Some("TASK") {
+                let daemon = self.clone();
+                let device = d.id.clone();
+                let id = n.request.clone();
+                if !tokio::task::spawn_blocking(move || {
+                    id.is_some_and(|id| daemon.can_receive_task_push(&device, &id).unwrap_or(false))
+                })
+                .await
+                .unwrap_or(false)
+                {
+                    continue;
+                }
             }
             let r = pusher.send_to_device(&d, &token, n, None).await;
             match &r {

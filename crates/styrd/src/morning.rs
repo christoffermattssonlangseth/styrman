@@ -339,47 +339,51 @@ pub fn notification(b: &MorningBrief) -> crate::push::Notification {
 /// Push the morning brief at `styr config brief-time`, once a day.
 pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
     loop {
-        daemon.notify_completed_tasks();
-        if daemon.take_brief_slot(super::now_ms()) {
-            if let Ok(base) = daemon.morning_brief(None, None) {
-                let mode = daemon.lock().store.team_mode().ok();
-                if mode == Some(crate::policy::Mode::Personal) {
-                    if worth_pushing(&base) {
-                        daemon.push_to_devices(&notification(&base), false).await;
-                    }
-                } else if mode == Some(crate::policy::Mode::Team) {
-                    let people = daemon.lock().store.people().unwrap_or_default();
-                    for person in people
+        let d = daemon.clone();
+        let briefs = tokio::task::spawn_blocking(move || {
+            d.notify_completed_tasks();
+            if !d.take_brief_slot(super::now_ms()) {
+                return vec![];
+            }
+            let Ok(base) = d.morning_brief(None, None) else {
+                return vec![];
+            };
+            let mode = d.lock().store.team_mode().ok();
+            if mode == Some(crate::policy::Mode::Personal) {
+                return if worth_pushing(&base) {
+                    vec![(None, base)]
+                } else {
+                    vec![]
+                };
+            }
+            let people = d.lock().store.people().unwrap_or_default();
+            people
+                .into_iter()
+                .filter(|p| p.role == crate::policy::Role::Owner)
+                .filter_map(|person| {
+                    let queue = d.task_queue(Some(&person), false).ok()?;
+                    let mut brief = base.clone();
+                    brief.tasks = queue
                         .into_iter()
-                        .filter(|p| p.role >= crate::policy::Role::Member)
-                    {
-                        let Ok(queue) = daemon.task_queue(Some(&person), false) else {
-                            continue;
-                        };
-                        let mut brief = base.clone();
-                        // Preserve legacy decks in the owner's waiting list. All other
-                        // human work is per recipient, including when there are two owners.
-                        brief.tasks = queue
-                            .into_iter()
-                            .filter(|t| {
-                                t.state == DeckState::Open
-                                    && daemon.task_claim_kind(&t.id).ok()
-                                        == Some(styr_core::team::ClaimKind::Task)
-                            })
-                            .collect();
-                        if person.role != crate::policy::Role::Owner {
-                            brief = MorningBrief {
-                                tasks: brief.tasks,
-                                ..Default::default()
-                            };
-                        }
-                        if worth_pushing(&brief) {
-                            daemon
-                                .push_to_person_filtered(&person.id, &notification(&brief), false)
-                                .await;
-                        }
-                    }
-                }
+                        .filter(|t| {
+                            t.state == DeckState::Open
+                                && d.task_claim_kind(&t.id).ok()
+                                    == Some(styr_core::team::ClaimKind::Task)
+                        })
+                        .collect();
+                    worth_pushing(&brief).then_some((Some(person.id), brief))
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        for (person, brief) in briefs {
+            if let Some(person) = person {
+                daemon
+                    .push_to_person_filtered(&person, &notification(&brief), false)
+                    .await;
+            } else {
+                daemon.push_to_devices(&notification(&brief), false).await;
             }
         }
         tokio::select! {

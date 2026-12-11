@@ -58,6 +58,7 @@ pub(crate) fn create(
         folder,
         options,
         labels,
+        launch_id: super::launch_id(),
     })?
     else {
         bail!("unexpected response");
@@ -115,10 +116,24 @@ pub(crate) fn wait(id: String, timeout: u64, json: bool) -> Result<()> {
         "{}",
         if timed_out {
             "task wait timed out"
+        } else if task.state == DeckState::Expired {
+            "task expired"
         } else {
             "task cancelled"
         }
     );
+}
+
+pub(crate) fn cancel(id: String) -> Result<()> {
+    let Response::HumanTask { task } = super::call(Request::HumanTaskCancel {
+        id,
+        launch_id: super::launch_id(),
+    })?
+    else {
+        bail!("unexpected response");
+    };
+    println!("{}: {:?}", task.id, task.state);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -200,6 +215,25 @@ mod tests {
                 "--timeout",
                 "2",
                 "--json"
+            ])
+            .is_ok()
+        );
+        let parsed = super::super::Cli::try_parse_from(["styr", "task", "wait", "id"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            super::super::Cmd::Task {
+                action: Some(super::super::TaskCmd::Wait { timeout: 600, .. }),
+                ..
+            }
+        ));
+        assert!(super::super::Cli::try_parse_from(["styr", "task", "cancel", "id"]).is_ok());
+        assert!(
+            super::super::Cli::try_parse_from([
+                "styr",
+                "config",
+                "tasks",
+                "agents-to-people",
+                "on"
             ])
             .is_ok()
         );
