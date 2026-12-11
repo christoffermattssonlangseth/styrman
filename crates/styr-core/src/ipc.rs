@@ -66,6 +66,8 @@ pub enum Request {
     ReviewConfig {
         #[serde(default)]
         large_lines: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_apply: Option<bool>,
     },
     ContextPack {
         cwd: std::path::PathBuf,
@@ -751,6 +753,8 @@ pub enum Response {
     },
     ReviewConfig {
         large_lines: u64,
+        #[serde(default)]
+        on_apply: bool,
     },
     UsageConfig {
         settings: crate::budget::UsageSettings,

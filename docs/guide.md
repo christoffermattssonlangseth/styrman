@@ -243,9 +243,11 @@ leftover changes on its branch, and runs the project's configured checks. Use **
 or `styr branch recheck` to see the verdict before applying. Apply also checks any work that
 hasn't been checked yet. If the branch tip moved after a check, check it again before applying.
 
-Apply first runs the [tiered code review](usage.md#tiered-code-reviews) and shows
-the findings, escalation reasons, cost, and removals. Apply again after
-reading the report (or after reviewing that exact commit with `styr review`).
+Automatic review on Apply is off by default. Enable it with
+`styr config review on_apply true`. Apply then runs the
+[tiered code review](usage.md#tiered-code-reviews) after checks and includes its
+report in the result. A sure high or critical finding stops Apply. Fix it and
+recheck, or use Apply again to proceed with the same checked commit.
 Apply fast-forwards the base only if it's checked out, clean, and can fast-forward.
 Otherwise Styrman keeps the branch and reports that it's ready to merge. Discard removes
 the branch and worktree. Ending the session keeps the branch available for review. Styrman
@@ -393,9 +395,11 @@ Always-allow rules are for personal mode. In [team mode](#team-mode), workspace 
 
 A session's **Changes** (from its menu) lists the folder's uncommitted changes, file by file. Open a file and review it as you would a pull request:
 
-**Review these changes** asks the session to run Styrman's configured
-[tiered review](usage.md#tiered-code-reviews). You can also use
-`styr review <branch|session>` in a terminal. Human comments work as before:
+From **Changes**, ask a local agent or a peer under **In other repos** to review
+the diff. The session menu's **Review the changes** action and
+`styr review <branch|session>` run Styrman's
+[tiered review](usage.md#tiered-code-reviews). You can also leave comments on
+individual lines.
 
 - **Tap a line** (click on the Mac) to comment on it. To comment on several lines, long-press the first (right-click on the Mac), choose *Comment on several lines…*, then tap the last.
 - Your comments show as bubbles under their lines and in **Your review** on the Changes list. Tap one to change it; swipe it, long-press it or use *Delete comment* in the editor to remove it.

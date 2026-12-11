@@ -2742,15 +2742,25 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
         }
 
         "review" => {
-            let large_lines = match (value, rest) {
-                (None | Some("show"), []) => None,
-                (Some("large-lines"), [n]) => Some(n.parse()?),
-                _ => bail!("usage: styr config review [large-lines VALUE]"),
+            let (large_lines, on_apply) = match (value, rest) {
+                (None | Some("show"), []) => (None, None),
+                (Some("large-lines"), [n]) => (Some(n.parse()?), None),
+                (Some("on_apply"), [enabled]) => (None, Some(enabled.parse::<bool>()?)),
+                _ => bail!("usage: styr config review [large-lines VALUE | on_apply true|false]"),
             };
-            let Response::ReviewConfig { large_lines } = call(Request::ReviewConfig { large_lines })? else {
+            let Response::ReviewConfig {
+                large_lines,
+                on_apply: enabled,
+            } = call(Request::ReviewConfig { large_lines, on_apply })?
+            else {
                 bail!("unexpected response");
             };
+            ensure!(
+                on_apply.is_none_or(|requested| requested == enabled),
+                "review on_apply was not saved; check the daemon version"
+            );
             println!("Escalate above {large_lines} changed lines");
+            println!("Review on Apply: {enabled}");
             Ok(())
         }
         "usage" => {

@@ -1,10 +1,11 @@
 //! Isolated worktrees for ordinary shared sessions.
 
-use super::{Daemon, worktrees::*};
+use super::{Daemon, reviews::ApplyReview, worktrees::*};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 use styr_core::branches::{BranchAction, BranchResult, SessionBranch};
 use styr_core::event::now_ms;
@@ -12,13 +13,17 @@ use styr_core::ids::{AgentKind, DeviceId, SessionId};
 use styr_core::jobs::JobReview;
 use styr_core::{SessionStatus, ipc::SessionUpdate};
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BranchRecord {
     pub info: SessionBranch,
     pub tree: PathBuf,
     pub base_commit: String,
     pub checked_tip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked_review: Option<String>,
 }
+
+pub(super) type BranchReviewer<'a> = dyn Fn(&Path, &str, &str) -> Result<ApplyReview> + 'a;
 
 /// A night attempt's branch (`night/<name>/<n>-<agent>`).
 pub(crate) fn is_night_branch(branch: &str) -> bool {
@@ -173,6 +178,7 @@ impl Daemon {
                 tree,
                 base_commit,
                 checked_tip: None,
+                blocked_review: None,
             };
             created = Some(record);
             let record = created.as_ref().unwrap();
@@ -318,7 +324,7 @@ impl Daemon {
         phone: Option<Option<&crate::policy::Person>>,
         ignore_untracked: &[String],
     ) -> Result<BranchResult> {
-        self.review_session_branch_with(session, action, phone, ignore_untracked, |_, _, _| Ok(None))
+        self.review_session_branch_with(session, action, phone, ignore_untracked, None)
     }
 
     /// Production Apply uses the shared review pipeline. The callback is run
@@ -330,8 +336,15 @@ impl Daemon {
         phone: Option<Option<&crate::policy::Person>>,
         ignore_untracked: &[String],
     ) -> Result<BranchResult> {
-        self.review_session_branch_with(session, action, phone, ignore_untracked,
-            |repo, base, tip| self.review_before_apply(repo, base, tip, phone.flatten().map(|p| p.id.as_str())))
+        self.review_session_branch_with(
+            session,
+            action,
+            phone,
+            ignore_untracked,
+            Some(&|repo, base, tip| {
+                self.review_before_apply(repo, base, tip, phone.flatten().map(|p| p.id.as_str()))
+            }),
+        )
     }
 
     pub(super) fn review_session_branch_with(
@@ -340,9 +353,9 @@ impl Daemon {
         action: BranchAction,
         phone: Option<Option<&crate::policy::Person>>,
         ignore_untracked: &[String],
-        review: impl FnOnce(&Path, &str, &str) -> Result<Option<String>>,
+        review: Option<&BranchReviewer<'_>>,
     ) -> Result<BranchResult> {
-        let _operation = self
+        let operation = self
             .branch_operation
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -358,7 +371,7 @@ impl Daemon {
                 self.may_act_on_jobs(person, &row.info.repo)?;
             }
         }
-        let message = self.act_on_branch(&mut row, action, ignore_untracked, review)?;
+        let message = self.act_on_branch(&mut row, action, ignore_untracked, review, operation)?;
         if action != BranchAction::Show {
             self.notify_session_changed(session);
         }
@@ -373,7 +386,8 @@ impl Daemon {
         row: &mut BranchRecord,
         action: BranchAction,
         ignore_untracked: &[String],
-        review: impl FnOnce(&Path, &str, &str) -> Result<Option<String>>,
+        review: Option<&BranchReviewer<'_>>,
+        operation: MutexGuard<'_, ()>,
     ) -> Result<String> {
         if action == BranchAction::Show {
             self.refresh_branch(row)?;
@@ -413,7 +427,8 @@ impl Daemon {
             );
         }
         let mut checked_now = false;
-        if row.tree.exists() {
+        let had_tree = row.tree.exists();
+        if had_tree {
             ensure!(
                 on_branch(&row.tree, branch),
                 "the worktree is no longer on {branch}"
@@ -445,6 +460,7 @@ impl Daemon {
                     self.worktree_checks(&row.tree)
                 };
                 row.checked_tip = Some(tip.clone());
+                row.blocked_review = None;
                 row.info.checked = true;
                 self.lock().store.save_session_branch(row)?;
             }
@@ -494,16 +510,45 @@ impl Daemon {
                 "Not applied: the checks fail ({verdict}). Look at them, then apply again to apply anyway."
             ));
         }
-        if let Some(report) = review(repo, &row.base_commit, &tip)? {
-            row.info.ready = true;
-            self.lock().store.save_session_branch(row)?;
-            return Ok(format!("Not applied yet: review the report, then Apply again to proceed.\n{report}"));
-        }
-        ensure!(branch_tip(repo, branch)? == tip, "branch moved during review; recheck first");
-        if row.tree.exists() {
-            ensure!(git(&row.tree, &["status", "--porcelain"])?.is_empty(),
-                "the worktree changed during review");
-        }
+        let (operation, report) = if let Some(review) = review
+            && self.review_on_apply(None)?
+        {
+            drop(operation);
+            let report = review(repo, &row.base_commit, &tip);
+            let operation = self
+                .branch_operation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            ensure!(
+                self.session_branch_record(&row.info.session)?.as_ref() == Some(row)
+                    && branch_tip(repo, branch).is_ok_and(|current| current == tip)
+                    && row.tree.exists() == had_tree
+                    && (!had_tree
+                        || (on_branch(&row.tree, branch)
+                            && git(&row.tree, &["rev-parse", "HEAD"]).is_ok_and(|head| head == tip)
+                            && git(&row.tree, &["status", "--porcelain"])
+                                .is_ok_and(|status| status.is_empty()))),
+                "branch moved during review; recheck first"
+            );
+            let report = report?;
+            if report.blocks_apply {
+                let digest = hex::encode(Sha256::digest(report.text.as_bytes()));
+                let report_id = format!("{tip}:{digest}");
+                if row.blocked_review.as_ref() != Some(&report_id) {
+                    row.blocked_review = Some(report_id);
+                    row.info.ready = true;
+                    self.lock().store.save_session_branch(row)?;
+                    return Ok(format!(
+                        "Not applied: the review found a sure high or critical issue. Fix it and recheck, or apply again to apply anyway.\n{}",
+                        report.text
+                    ));
+                }
+            }
+            (operation, format!("\n{}", report.text))
+        } else {
+            (operation, String::new())
+        };
+        let _operation = operation;
         let (review, message) =
             fast_forward(
                 repo,
@@ -525,10 +570,10 @@ impl Daemon {
         {
             if let Err(error) = delete_branch(repo, branch) {
                 tracing::warn!(%branch, %error, "couldn't delete the applied session branch");
-                return Ok(format!("{verdict}\n{message}; branch kept"));
+                return Ok(format!("{verdict}\n{message}; branch kept{report}"));
             }
         }
-        Ok(format!("{verdict}\n{message}"))
+        Ok(format!("{verdict}\n{message}{report}"))
     }
 }
 
@@ -665,7 +710,13 @@ mod tests {
         );
         std::fs::write(row.tree.join("leftover"), "remaining\n").unwrap();
         let result = d
-            .review_session_branch(&row.info.session, BranchAction::Apply, None)
+            .review_session_branch_with(
+                &row.info.session,
+                BranchAction::Apply,
+                None,
+                &[],
+                Some(&|_, _, _| panic!("Apply must skip the reviewer by default")),
+            )
             .unwrap();
         assert_eq!(result.branch.review, Some(JobReview::Merged));
         assert_eq!(result.branch.commits, 2);
@@ -725,48 +776,152 @@ mod tests {
         );
     }
 
-    /// Fake the review pipeline: a completed report is shown before the
-    /// checked commit can be applied, and a failed review cannot merge it.
     #[tokio::test]
-    async fn tiered_apply_presents_report_before_merging() {
+    async fn clean_review_applies_in_the_same_request() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().canonicalize().unwrap();
         repo(&path);
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.review_on_apply(Some(true)).unwrap();
         let row = start(&d, &path);
         std::fs::write(row.tree.join("tracked"), "agent\n").unwrap();
         commit_left_over(&row.tree, "Agent commit").unwrap();
         let tip = branch_tip(&path, &row.info.branch).unwrap();
+
         let failed = d.review_session_branch_with(
-            &row.info.session, BranchAction::Apply, None, &[],
-            |_, _, _| anyhow::bail!("fake review failed"),
+            &row.info.session,
+            BranchAction::Apply,
+            None,
+            &[],
+            Some(&|_, _, _| anyhow::bail!("fake review failed")),
         );
         assert!(failed.unwrap_err().to_string().contains("fake review failed"));
         assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
 
-        let first = d.review_session_branch_with(
-            &row.info.session, BranchAction::Apply, None, &[],
-            |repo, base, reviewed_tip| {
-                assert_eq!(repo, path);
-                assert_eq!(base, row.base_commit);
-                assert_eq!(reviewed_tip, tip);
-                Ok(Some("fake tiered report".into()))
-            },
-        ).unwrap();
-        assert!(first.message.contains("fake tiered report"));
-        assert_eq!(first.branch.review, None);
+        let applied = d
+            .review_session_branch_with(
+                &row.info.session,
+                BranchAction::Apply,
+                None,
+                &[],
+                Some(&|repo, base, reviewed_tip| {
+                    assert_eq!(repo, path);
+                    assert_eq!(base, row.base_commit);
+                    assert_eq!(reviewed_tip, tip);
+                    Ok(ApplyReview {
+                        text: "fake clean report".into(),
+                        blocks_apply: false,
+                    })
+                }),
+            )
+            .unwrap();
+        assert!(applied.message.contains("fake clean report"));
+        assert_eq!(applied.branch.review, Some(JobReview::Merged));
+        assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "agent\n");
+    }
+
+    #[tokio::test]
+    async fn blocking_review_requires_a_repeat_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        repo(&path);
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.review_on_apply(Some(true)).unwrap();
+        let row = start(&d, &path);
+        std::fs::write(row.tree.join("tracked"), "agent\n").unwrap();
+        let apply = |text: &str| {
+            d.review_session_branch_with(
+                &row.info.session,
+                BranchAction::Apply,
+                None,
+                &[],
+                Some(&|_, _, _| {
+                    Ok(ApplyReview {
+                        text: text.into(),
+                        blocks_apply: true,
+                    })
+                }),
+            )
+            .unwrap()
+        };
+        let blocked = apply("fake sure high finding");
+        assert!(blocked.message.contains("apply again to apply anyway"));
+        assert!(blocked.message.contains("fake sure high finding"));
+        assert_eq!(blocked.branch.review, None);
         assert!(row.tree.exists());
         assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
 
-        let second = d.review_session_branch_with(
-            &row.info.session, BranchAction::Apply, None, &[],
-            |_, _, reviewed_tip| {
-                assert_eq!(reviewed_tip, tip);
-                Ok(None) // completed review for this exact commit
-            },
-        ).unwrap();
-        assert_eq!(second.branch.review, Some(JobReview::Merged));
+        let changed_report = apply("a different sure high finding");
+        assert_eq!(changed_report.branch.review, None);
+        assert!(changed_report.message.contains("a different sure high finding"));
+        let applied = apply("a different sure high finding");
+        assert!(applied.message.contains("a different sure high finding"));
+        assert_eq!(applied.branch.review, Some(JobReview::Merged));
         assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "agent\n");
+    }
+
+    #[tokio::test]
+    async fn slow_review_allows_other_branch_operations_and_rejects_stale_worktree() {
+        use std::{sync::mpsc, thread};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        repo(&path);
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.review_on_apply(Some(true)).unwrap();
+        let row = start(&d, &path);
+        let other = start(&d, &path);
+        std::fs::write(row.tree.join("tracked"), "agent\n").unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (other_tx, other_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+
+        thread::scope(|scope| {
+            let daemon = &*d;
+            let session = &row.info.session;
+            let applying = scope.spawn(move || {
+                daemon.review_session_branch_with(
+                    session,
+                    BranchAction::Apply,
+                    None,
+                    &[],
+                    Some(&|_, _, _| {
+                        entered_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(timeout * 3).unwrap();
+                        Ok(ApplyReview {
+                            text: "fake clean report".into(),
+                            blocks_apply: false,
+                        })
+                    }),
+                )
+            });
+            entered_rx.recv_timeout(timeout).unwrap();
+
+            scope.spawn(move || {
+                let result = daemon.review_session_branch(
+                    &other.info.session,
+                    BranchAction::Discard,
+                    None,
+                );
+                let _ = other_tx.send(result);
+            });
+            let discarded = other_rx.recv_timeout(timeout);
+            std::fs::write(row.tree.join("tracked"), "edited during review\n").unwrap();
+            resume_tx.send(()).unwrap();
+
+            assert_eq!(
+                discarded.expect("another branch operation waited for the reviewer")
+                    .unwrap()
+                    .branch
+                    .review,
+                Some(JobReview::Discarded)
+            );
+            let error = applying.join().unwrap().unwrap_err();
+            assert_eq!(error.to_string(), "branch moved during review; recheck first");
+            assert!(row.tree.exists());
+            assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
+        });
     }
 
     #[tokio::test]

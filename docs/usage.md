@@ -240,6 +240,7 @@ styr review my-branch
 styr review 01JQ9ABC12345678       # session ID, or a unique part of it
 styr config review
 styr config review large-lines 800
+styr config review on_apply true   # false to turn it off
 ```
 
 A review always starts with the `first-pass-review` routing kind (Sonnet or
@@ -280,12 +281,13 @@ separate **Removals and hides** section from Styrman's own
 subscription bill. Reports and per-tier token snapshots are recorded by the
 daemon; review sessions also appear in usage history.
 
-The app's Review Changes actions ask the current agent to run the same
-`styr review <session>` command. Branch Apply and night lead Apply run the
-same review after existing checks; the first Apply returns the completed report
-without merging. Apply again after reading it to proceed with the existing
-fast-forward/keep-branch rules. A complete review of the same base, commit and
-large-diff threshold can be reused; a changed tip must be checked and reviewed
-again. A failed review does not approve or merge the branch. Discard and
-Check branch retain their previous behavior. For a comparison-night review
+The session menu's **Review the changes** action asks the current agent to run
+`styr review <session>`. Automatic review on Apply is off by default. With
+`styr config review on_apply true`, branch Apply and night lead Apply run the
+review after the existing checks. Apply returns the report and proceeds in the
+same request unless the review finds a sure high or critical issue. If it does,
+fix the issue and recheck, or Apply again to proceed with the same checked
+commit. A complete review of the same base, commit and large-diff threshold can
+be reused. If the branch or its worktree changes during review, recheck it first.
+A review that fails to complete stops Apply. For a comparison-night review
 branch, run `styr review <branch>` before merging it yourself.

@@ -3835,6 +3835,15 @@ enum AskAnother {
     /// The name `styr ask` takes.
     static func cliName(_ a: AgentKind) -> String { a == .antigravity ? "agy" : a.rawValue }
 
+    static func review(_ a: AgentKind) -> String {
+        "Ask \(a.displayName) (`styr ask \(cliName(a))`) to review the uncommitted changes, then tell me what it says."
+    }
+
+    static func review(with peer: SessionSummary) -> String {
+        "I'm asking you to consult the \(peer.agent.displayName) agent in \(repo(of: peer)) (`styr ask \(peer.id)`): "
+            + "have it review the uncommitted changes, then tell me what it says."
+    }
+
     static func review(session: String) -> String {
         "Run `styr review \(session)` to review the changes using Styrman's review tiers, then tell me the findings, escalation reasons, cost and removals."
     }

@@ -3477,7 +3477,7 @@ impl Daemon {
         dead_end: bool,
         phone: Option<Option<&crate::policy::Person>>,
     ) -> Result<LeadResult> {
-        self.night_lead_with(id, lead, action, dead_end, phone, |_, _, _| Ok(None))
+        self.night_lead_with(id, lead, action, dead_end, phone, None)
     }
 
     pub(crate) fn night_lead_tiered(
@@ -3488,8 +3488,16 @@ impl Daemon {
         dead_end: bool,
         phone: Option<Option<&crate::policy::Person>>,
     ) -> Result<LeadResult> {
-        self.night_lead_with(id, lead, action, dead_end, phone,
-            |repo, base, tip| self.review_before_apply(repo, base, tip, phone.flatten().map(|p| p.id.as_str())))
+        self.night_lead_with(
+            id,
+            lead,
+            action,
+            dead_end,
+            phone,
+            Some(&|repo, base, tip| {
+                self.review_before_apply(repo, base, tip, phone.flatten().map(|p| p.id.as_str()))
+            }),
+        )
     }
 
     fn night_lead_with(
@@ -3499,7 +3507,7 @@ impl Daemon {
         action: LeadAction,
         dead_end: bool,
         phone: Option<Option<&crate::policy::Person>>,
-        review: impl FnOnce(&Path, &str, &str) -> Result<Option<String>>,
+        review: Option<&crate::daemon::session_branches::BranchReviewer<'_>>,
     ) -> Result<LeadResult> {
         let n = self.night_by_id(id)?;
         let (e, attempt) = self.lead_attempt(&n, lead, dead_end)?;

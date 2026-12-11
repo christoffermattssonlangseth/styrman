@@ -292,7 +292,7 @@ impl Snapshot {
     fn cache_key(&self, threshold: u64) -> Option<String> {
         self.tip.as_ref().map(|tip| {
             format!(
-                "review:{}:{}:{tip}:{threshold}",
+                "review-report:{}:{}:{tip}:{threshold}",
                 self.root.display(),
                 self.base
             )
@@ -309,6 +309,19 @@ struct Tier {
     model: Option<String>,
     cost: Option<TokenUsage>,
     findings: Vec<Finding>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ApplyReview {
+    pub text: String,
+    pub blocks_apply: bool,
+}
+
+fn blocks_apply(findings: &[Finding]) -> bool {
+    findings.iter().any(|finding| {
+        finding.certainty == Certainty::Sure
+            && matches!(finding.severity, Severity::High | Severity::Critical)
+    })
 }
 
 async fn collect_tiers<F, Fut>(
@@ -416,6 +429,15 @@ impl Daemon {
             .unwrap_or(DEFAULT_LARGE_LINES))
     }
 
+    pub(crate) fn review_on_apply(&self, set: Option<bool>) -> Result<bool> {
+        let mut g = self.lock();
+        if let Some(enabled) = set {
+            g.store.set_meta("review_on_apply", &enabled.to_string())?;
+            return Ok(enabled);
+        }
+        Ok(g.store.meta("review_on_apply")?.as_deref() == Some("true"))
+    }
+
     fn review_snapshot(&self, cwd: &Path, target: &str) -> Result<Snapshot> {
         ensure!(
             !target.trim().is_empty(),
@@ -493,39 +515,38 @@ impl Daemon {
         let d = self.clone();
         let snapshot =
             tokio::task::spawn_blocking(move || d.review_snapshot(&cwd, &target)).await??;
-        self.run_review(snapshot, owner).await
+        let threshold = self.review_config(None)?;
+        Ok(self.run_review(snapshot, owner, threshold).await?.text)
     }
 
     /// Called from the branch operation's blocking worker, after checks and
-    /// before fast-forward. A second Apply may use the exact reviewed commit.
+    /// before fast-forward. Reuse complete reports for the exact reviewed diff.
     pub(super) fn review_before_apply(
         self: &Arc<Self>,
         root: &Path,
         base: &str,
         tip: &str,
         actor: Option<&str>,
-    ) -> Result<Option<String>> {
+    ) -> Result<ApplyReview> {
         let snapshot = Snapshot::read(root.to_owned(), base.to_owned(), Some(tip.to_owned()))?;
         let threshold = self.review_config(None)?;
-        if self
+        if let Some(cached) = self
             .lock()
             .store
             .meta(&snapshot.cache_key(threshold).expect("committed diff"))?
-            .is_some()
         {
-            return Ok(None);
+            return Ok(serde_json::from_str(&cached)?);
         }
         let owner = self.job_owner(actor)?;
-        let text = tokio::runtime::Handle::current().block_on(self.run_review(snapshot, owner))?;
-        Ok(Some(text))
+        tokio::runtime::Handle::current().block_on(self.run_review(snapshot, owner, threshold))
     }
 
     async fn run_review(
         self: &Arc<Self>,
         snapshot: Snapshot,
         owner: Option<String>,
-    ) -> Result<String> {
-        let threshold = self.review_config(None)?;
+        threshold: u64,
+    ) -> Result<ApplyReview> {
         let tiers = collect_tiers(
             &snapshot.paths,
             snapshot.lines,
@@ -556,7 +577,10 @@ impl Daemon {
                 "working tree changed during review; run again"
             );
         }
-        let text = report(&snapshot, &tiers);
+        let review = ApplyReview {
+            text: report(&snapshot, &tiers),
+            blocks_apply: tiers.iter().any(|tier| blocks_apply(&tier.findings)),
+        };
         // Keep a history for working-tree reviews too, and a separate exact
         // commit lookup for Apply. Store structured findings with cost snapshots.
         let mut g = self.lock();
@@ -565,15 +589,13 @@ impl Daemon {
             &serde_json::to_string(&serde_json::json!({
                 "repo": snapshot.root, "base": snapshot.base, "tip": snapshot.tip,
                 "changed_lines": snapshot.lines, "large_lines": threshold, "tiers": tiers,
-                "removals": snapshot.removals, "report": text,
+                "removals": snapshot.removals, "report": review.text,
             }))?,
         )?;
         if let Some(key) = snapshot.cache_key(threshold) {
-            // Only a complete report (including any required second tier)
-            // can satisfy an Apply. Persist the full report, not a boolean.
-            g.store.set_meta(&key, &text)?;
+            g.store.set_meta(&key, &serde_json::to_string(&review)?)?;
         }
-        Ok(text)
+        Ok(review)
     }
 
     async fn review_tier(
@@ -801,6 +823,35 @@ mod tests {
         assert_eq!(d.review_config(Some(1200)).unwrap(), 1200);
         assert!(d.review_config(Some(0)).is_err());
         assert_eq!(d.review_config(None).unwrap(), 1200);
+    }
+
+    #[test]
+    fn review_on_apply_is_opt_in() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        assert!(!d.review_on_apply(None).unwrap());
+        assert!(d.review_on_apply(Some(true)).unwrap());
+        assert!(d.review_on_apply(None).unwrap());
+        assert!(!d.review_on_apply(Some(false)).unwrap());
+        assert!(!d.review_on_apply(None).unwrap());
+    }
+
+    #[test]
+    fn only_sure_high_or_critical_findings_block_apply() {
+        for (severity, certainty, expected) in [
+            ("high", "sure", true),
+            ("critical", "sure", true),
+            ("high", "unsure", false),
+            ("critical", "unsure", false),
+            ("medium", "sure", false),
+            ("low", "sure", false),
+        ] {
+            let json = serde_json::json!({"findings": [{
+                "file": "src/lib.rs", "line": 10, "issue": "example finding",
+                "severity": severity, "certainty": certainty,
+            }]});
+            assert_eq!(blocks_apply(&parse_findings(&json.to_string()).unwrap()), expected);
+        }
+        assert!(!blocks_apply(&[]));
     }
 
     #[test]

@@ -95,7 +95,8 @@ import Testing
                 == "Ask the Claude agent in HagaViewer (`styr ask 01JQ9ABC12345678`), since I'm asking you to: "
         )
         #expect(
-            AskAnother.review(session: peer.id).contains("`styr review 01JQ9ABC12345678`")
+            AskAnother.review(with: peer)
+                == "I'm asking you to consult the Claude agent in HagaViewer (`styr ask 01JQ9ABC12345678`): have it review the uncommitted changes, then tell me what it says."
         )
 
         // Subtitle omitted when it duplicates the repo name.

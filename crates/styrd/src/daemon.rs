@@ -3060,9 +3060,12 @@ impl Daemon {
                 .review_target(cwd, target, launch_id.as_deref())
                 .await
                 .map(|text| Response::ContextText { text }),
-            Request::ReviewConfig { large_lines } => self
+            Request::ReviewConfig { large_lines, on_apply } => self
                 .review_config(large_lines)
-                .map(|large_lines| Response::ReviewConfig { large_lines }),
+                .and_then(|large_lines| {
+                    self.review_on_apply(on_apply)
+                        .map(|on_apply| Response::ReviewConfig { large_lines, on_apply })
+                }),
             Request::ContextPack { cwd, area } => self
                 .context_pack(&cwd, area.as_deref())
                 .await
