@@ -1900,6 +1900,7 @@ impl Connection {
                         tracing::warn!(device = %self.device, "phone lagged {n} messages; resyncing");
                         self.send_sessions(tx).await?;
                         send(tx, &self.daemon.tasks_message()?).await?;
+                        send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?;
                         send(tx, &self.daemon.ideas_message()?).await?;
                         send(tx, &self.daemon.notes_message()?).await?;
                         for (shell, owner) in std::mem::take(&mut self.shells) {
