@@ -143,6 +143,7 @@ enum Cmd {
     /// config size <agent|all> reset` puts the defaults back); `styr config routing
     /// [show|set KIND AGENT MODEL EFFORT|reset]` edits work-kind rules;
     /// `styr config sizes bias [light|balanced|strong]` controls automatic sizing;
+    /// `styr config review large-lines 800` changes the large-diff review threshold;
     /// `styr config tasks agents-to-people on|off` (allow agents to route tasks to
     /// people or teams).
     Config {
@@ -362,6 +363,8 @@ enum Cmd {
         #[arg(long)]
         area: Option<String>,
     },
+    /// Run a read-only tiered code review of a branch or session.
+    Review { target: String },
     /// Review the branch of an isolated session.
     Branch {
         #[command(subcommand)]
@@ -1555,6 +1558,17 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Review { target } => {
+            match client().with_timeout(None).call(&Request::Review {
+                cwd: std::env::current_dir()?,
+                target,
+                launch_id: launch_id(),
+            })? {
+                Response::ContextText { text } => println!("{text}"),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected review response: {other:?}"),
+            }
+        }
         Cmd::Pack { repo, area } => {
             context_text(Request::ContextPack {
                 cwd: std::fs::canonicalize(repo)?,
@@ -2727,6 +2741,18 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
 
+        "review" => {
+            let large_lines = match (value, rest) {
+                (None | Some("show"), []) => None,
+                (Some("large-lines"), [n]) => Some(n.parse()?),
+                _ => bail!("usage: styr config review [large-lines VALUE]"),
+            };
+            let Response::ReviewConfig { large_lines } = call(Request::ReviewConfig { large_lines })? else {
+                bail!("unexpected response");
+            };
+            println!("Escalate above {large_lines} changed lines");
+            Ok(())
+        }
         "usage" => {
             let set = match (value, rest) {
                 (None, []) => None,
@@ -2946,6 +2972,21 @@ mod tests {
         );
         // Older daemons omit the additive fields.
         assert_eq!(auto_pick_line(true, None, None), None);
+    }
+
+    #[test]
+    fn review_command_and_config_arguments() {
+        let Cmd::Review { target } = Cli::try_parse_from(["styr", "review", "feature/branch"]).unwrap().cmd else {
+            panic!("expected review");
+        };
+        assert_eq!(target, "feature/branch");
+        let Cmd::Config { key, value, rest, .. } =
+            Cli::try_parse_from(["styr", "config", "review", "large-lines", "1000"]).unwrap().cmd else {
+            panic!("expected config");
+        };
+        assert_eq!(key, "review");
+        assert_eq!(value.as_deref(), Some("large-lines"));
+        assert_eq!(rest, ["1000"]);
     }
 
     #[test]

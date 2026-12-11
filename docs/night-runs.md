@@ -334,6 +334,8 @@ Per lead:
   night's own plan, notebook and Confirm drafts in `.styrman/nights/` don't count as changes), and
   failing checks stop the first apply (apply again to go ahead). Applying an idea's lead marks the
   idea done.
+  Before applying, Styrman runs the [tiered code review](usage.md#tiered-code-reviews)
+  of the checked commit and returns the report. Apply again after looking at it.
 - **Discard** (`styr night discard <id> <lead>`, `POST /v1/nights/{id}/leads/{n}/discard`; a dead
   end's branch with `--dead-end` / `/dead_ends/{n}/discard`): removes the branch and worktree.
 

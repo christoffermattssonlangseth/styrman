@@ -638,6 +638,19 @@ impl Daemon {
         named_model: bool,
         helper: bool,
     ) -> Result<(AgentKind, Option<SizeChoice>)> {
+        self.balance_route_for(agent, choice, named_model, helper, |_| true)
+    }
+
+    /// Allow a launcher with restricted provider support (such as read-only
+    /// review) to use the same metering and substitution policy.
+    pub(super) fn balance_route_for(
+        &self,
+        agent: AgentKind,
+        choice: SizeChoice,
+        named_model: bool,
+        helper: bool,
+        eligible: impl Fn(AgentKind) -> bool,
+    ) -> Result<(AgentKind, Option<SizeChoice>)> {
         if choice.size.is_none() && !helper {
             return Ok((agent, launch_choice(choice)));
         }
@@ -655,7 +668,7 @@ impl Daemon {
             });
         let (actual, choice) =
             if let Some(why) = near.filter(|_| !named_model && choice.size.is_some()) {
-                if let Some(actual) = self.pick_for_start(agent, helper, probe, &budget) {
+                if let Some(actual) = self.pick_for_start_for(agent, helper, probe, &budget, eligible) {
                     (
                         actual,
                         substitute_choice(&self.size_table(), agent, actual, choice, &why),
@@ -679,13 +692,25 @@ impl Daemon {
         probe: bool,
         budget: &styr_core::budget::Budget,
     ) -> Option<AgentKind> {
+        self.pick_for_start_for(requested, unattended, probe, budget, |_| true)
+    }
+
+    pub(super) fn pick_for_start_for(
+        &self,
+        requested: AgentKind,
+        unattended: bool,
+        probe: bool,
+        budget: &styr_core::budget::Budget,
+        eligible: impl Fn(AgentKind) -> bool,
+    ) -> Option<AgentKind> {
         let launchable = crate::launcher::launchable_agents();
         let mut budget = budget.clone();
         let candidates: Vec<_> = launchable
             .iter()
             .copied()
             .filter(|a| {
-                *a != requested && (!unattended || self.reserve_reason(*a, &budget).is_none())
+                *a != requested && eligible(*a)
+                    && (!unattended || self.reserve_reason(*a, &budget).is_none())
             })
             .map(crate::budget::agent_name)
             .collect();

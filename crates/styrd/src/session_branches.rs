@@ -318,6 +318,30 @@ impl Daemon {
         phone: Option<Option<&crate::policy::Person>>,
         ignore_untracked: &[String],
     ) -> Result<BranchResult> {
+        self.review_session_branch_with(session, action, phone, ignore_untracked, |_, _, _| Ok(None))
+    }
+
+    /// Production Apply uses the shared review pipeline. The callback is run
+    /// after stopping the writer and checking its committed tip.
+    pub(crate) fn review_session_branch_tiered(
+        self: &Arc<Self>,
+        session: &SessionId,
+        action: BranchAction,
+        phone: Option<Option<&crate::policy::Person>>,
+        ignore_untracked: &[String],
+    ) -> Result<BranchResult> {
+        self.review_session_branch_with(session, action, phone, ignore_untracked,
+            |repo, base, tip| self.review_before_apply(repo, base, tip, phone.flatten().map(|p| p.id.as_str())))
+    }
+
+    pub(super) fn review_session_branch_with(
+        &self,
+        session: &SessionId,
+        action: BranchAction,
+        phone: Option<Option<&crate::policy::Person>>,
+        ignore_untracked: &[String],
+        review: impl FnOnce(&Path, &str, &str) -> Result<Option<String>>,
+    ) -> Result<BranchResult> {
         let _operation = self
             .branch_operation
             .lock()
@@ -334,7 +358,7 @@ impl Daemon {
                 self.may_act_on_jobs(person, &row.info.repo)?;
             }
         }
-        let message = self.act_on_branch(&mut row, action, ignore_untracked)?;
+        let message = self.act_on_branch(&mut row, action, ignore_untracked, review)?;
         if action != BranchAction::Show {
             self.notify_session_changed(session);
         }
@@ -349,6 +373,7 @@ impl Daemon {
         row: &mut BranchRecord,
         action: BranchAction,
         ignore_untracked: &[String],
+        review: impl FnOnce(&Path, &str, &str) -> Result<Option<String>>,
     ) -> Result<String> {
         if action == BranchAction::Show {
             self.refresh_branch(row)?;
@@ -468,6 +493,16 @@ impl Daemon {
             return Ok(format!(
                 "Not applied: the checks fail ({verdict}). Look at them, then apply again to apply anyway."
             ));
+        }
+        if let Some(report) = review(repo, &row.base_commit, &tip)? {
+            row.info.ready = true;
+            self.lock().store.save_session_branch(row)?;
+            return Ok(format!("Not applied yet: review the report, then Apply again to proceed.\n{report}"));
+        }
+        ensure!(branch_tip(repo, branch)? == tip, "branch moved during review; recheck first");
+        if row.tree.exists() {
+            ensure!(git(&row.tree, &["status", "--porcelain"])?.is_empty(),
+                "the worktree changed during review");
         }
         let (review, message) =
             fast_forward(
@@ -688,6 +723,50 @@ mod tests {
             std::fs::read_to_string(path.join("tracked")).unwrap(),
             "no marker\n"
         );
+    }
+
+    /// Fake the review pipeline: a completed report is shown before the
+    /// checked commit can be applied, and a failed review cannot merge it.
+    #[tokio::test]
+    async fn tiered_apply_presents_report_before_merging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        repo(&path);
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let row = start(&d, &path);
+        std::fs::write(row.tree.join("tracked"), "agent\n").unwrap();
+        commit_left_over(&row.tree, "Agent commit").unwrap();
+        let tip = branch_tip(&path, &row.info.branch).unwrap();
+        let failed = d.review_session_branch_with(
+            &row.info.session, BranchAction::Apply, None, &[],
+            |_, _, _| anyhow::bail!("fake review failed"),
+        );
+        assert!(failed.unwrap_err().to_string().contains("fake review failed"));
+        assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
+
+        let first = d.review_session_branch_with(
+            &row.info.session, BranchAction::Apply, None, &[],
+            |repo, base, reviewed_tip| {
+                assert_eq!(repo, path);
+                assert_eq!(base, row.base_commit);
+                assert_eq!(reviewed_tip, tip);
+                Ok(Some("fake tiered report".into()))
+            },
+        ).unwrap();
+        assert!(first.message.contains("fake tiered report"));
+        assert_eq!(first.branch.review, None);
+        assert!(row.tree.exists());
+        assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
+
+        let second = d.review_session_branch_with(
+            &row.info.session, BranchAction::Apply, None, &[],
+            |_, _, reviewed_tip| {
+                assert_eq!(reviewed_tip, tip);
+                Ok(None) // completed review for this exact commit
+            },
+        ).unwrap();
+        assert_eq!(second.branch.review, Some(JobReview::Merged));
+        assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "agent\n");
     }
 
     #[tokio::test]

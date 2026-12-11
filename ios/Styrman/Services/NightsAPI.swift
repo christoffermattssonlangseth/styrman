@@ -56,7 +56,7 @@ extension DaemonConnection {
     ) async throws -> NightLeadResult {
         let what = deadEnd ? "dead_ends" : "leads"
         let (data, status) = try await httpCall(
-            "v1/nights/\(id)/\(what)/\(lead)/\(action.rawValue)", method: "POST", timeout: 180
+            "v1/nights/\(id)/\(what)/\(lead)/\(action.rawValue)", method: "POST", timeout: action == .apply ? 1500 : 180
         )
         guard status == 200 else { throw Self.nightsFailure(status, data) }
         return try NightsJSON.decoder.decode(NightLeadResult.self, from: data)

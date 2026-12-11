@@ -502,6 +502,10 @@ struct NightDetailView: View {
                                         .font(.system(.caption, design: .monospaced))
                                         .foregroundStyle(Theme.textSecondary)
                                         .textSelection(.enabled)
+                                    Text("styr review \(appliedBranch)")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .textSelection(.enabled)
                                 }
                                 Spacer()
                             }

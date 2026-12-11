@@ -41,6 +41,8 @@ pub(crate) struct SessionLaunch {
     pub pack_notice: Option<String>,
     #[serde(default)]
     pub detached: bool,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl SessionLaunch {
@@ -312,7 +314,14 @@ impl Daemon {
                 at > now && at - now <= i64::from(settings.wait_minutes) * 60_000
             });
         let substitute = (!wait_now)
-            .then(|| self.pick_for_start(requested, unattended, true, budget))
+            .then(|| {
+                if matches!(&target, Target::Session(launch) if launch.read_only) {
+                    self.pick_for_start_for(requested, unattended, true, budget,
+                        |agent| matches!(agent, AgentKind::Claude | AgentKind::Codex))
+                } else {
+                    self.pick_for_start(requested, unattended, true, budget)
+                }
+            })
             .flatten();
         let suggested = if wait_now {
             StartChoice::Wait
@@ -324,7 +333,7 @@ impl Daemon {
             StartChoice::Cancel
         };
         let routing_reason = match &target {
-            Target::Session(launch) if launch.size.auto_agent => launch
+            Target::Session(launch) if launch.size.auto_agent || launch.read_only => launch
                 .routed
                 .as_ref()
                 .and_then(|(_, choice)| choice.routing_reason.clone()),
@@ -427,7 +436,7 @@ impl Daemon {
         };
         let large = choice.size == Some(TaskSize::Large);
         launch.routed = Some((picked, choice));
-        if large {
+        if large || launch.read_only {
             let budget = self.budget_for_start(picked, true);
             let name = Path::new(&launch.cwd)
                 .file_name()
@@ -483,7 +492,14 @@ impl Daemon {
                     None,
                     launch.area.as_deref(),
                     include_handoffs,
-                    open,
+                    |title, cwd, command, id, workspace| {
+                        let command = if launch.read_only {
+                            crate::launcher::read_only_command(agent, command)?
+                        } else {
+                            command.to_owned()
+                        };
+                        open(title, cwd, &command, id, workspace)
+                    },
                 )
             },
         )
@@ -519,11 +535,12 @@ impl Daemon {
                 )),
             )
         } else {
-            self.balance_route(
+            self.balance_route_for(
                 picked,
                 choice,
                 launch.size.model.is_some(),
                 launch.is_helper(),
+                |agent| !launch.read_only || matches!(agent, AgentKind::Claude | AgentKind::Codex),
             )?
         };
         let include_handoffs = launch.include_handoffs && approved.is_none();
@@ -940,6 +957,7 @@ mod tests {
                 background: None,
                 pack_notice: None,
                 detached: false,
+                read_only: false,
             }),
             false,
             wait_ok,

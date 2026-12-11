@@ -1522,6 +1522,7 @@ pub(crate) fn submit_phone_start(
                 background: None,
                 pack_notice: None,
                 detached: false,
+                read_only: false,
             },
             false,
             false,
@@ -2071,7 +2072,7 @@ impl Connection {
                     self.device.as_str().to_owned(),
                 );
                 self.spawn_job(move || {
-                    let message = match d.review_session_branch(&session, action, Some(p.as_ref()))
+                    let message = match d.review_session_branch_tiered(&session, action, Some(p.as_ref()), &[])
                     {
                         Ok(result) => {
                             let kind = match action {

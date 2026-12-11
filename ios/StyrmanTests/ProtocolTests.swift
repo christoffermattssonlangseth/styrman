@@ -677,8 +677,8 @@ struct AskAnotherTests {
     }
 
     @Test func thePromptNamesTheCommand() {
-        #expect(AskAnother.review(.codex)
-                == "Ask Codex (`styr ask codex`) to review the uncommitted changes, then tell me what it says.")
+        #expect(AskAnother.review(session: "01JQ9ABC12345678")
+                == "Run `styr review 01JQ9ABC12345678` to review the changes using Styrman's review tiers, then tell me the findings, escalation reasons, cost and removals.")
         #expect(AskAnother.secondOpinion(.antigravity).hasPrefix("Ask agy (`styr ask agy`) for a second opinion"))
     }
 }

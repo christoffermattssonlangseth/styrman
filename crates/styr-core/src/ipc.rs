@@ -57,6 +57,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         area: Option<String>,
     },
+    Review {
+        cwd: PathBuf,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
+    ReviewConfig {
+        #[serde(default)]
+        large_lines: Option<u64>,
+    },
     ContextPack {
         cwd: std::path::PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -738,6 +748,9 @@ pub enum Response {
     },
     QueuedStart {
         start: crate::usage::QueuedStart,
+    },
+    ReviewConfig {
+        large_lines: u64,
     },
     UsageConfig {
         settings: crate::budget::UsageSettings,

@@ -232,3 +232,60 @@ the initial prompt of sessions it launches in repositories with enabled checks.
 The hint is labelled as a Styrman note and shown separately from the user message,
 even when the initial prompt also includes handoff notes or a context pack as
 Styrman background.
+
+## Tiered code reviews
+
+```sh
+styr review my-branch
+styr review 01JQ9ABC12345678       # session ID, or a unique part of it
+styr config review
+styr config review large-lines 800
+```
+
+A review always starts with the `first-pass-review` routing kind (Sonnet or
+Codex medium by default). It returns findings with repository-relative
+file, line, issue, severity (critical/high/medium/low) and certainty
+(sure/unsure). Styrman starts a separate strong review only when the diff:
+
+- touches a path containing permissions, policy, gatekeeper, sandbox, auth,
+  idp, ipc, or night_ (including deleted or renamed paths): `security-review`;
+- exceeds the configured number of added plus deleted lines (default **more
+  than 800**): `re-review`; or
+- has any first-pass finding marked unsure: `re-review`.
+
+Security takes precedence if several conditions hold; the report lists every
+reason. Malformed findings fail the review instead of silently treating them
+as clean. An empty valid findings array means no findings. Review rules are
+editable using the usual `styr config routing set` commands. Reviews support
+Claude and Codex (other providers are not currently supported for read-only
+review) and follow the usage queue, including supported-provider substitutions.
+
+For an isolated session Styrman uses the recorded branch base; other local
+branches use the merge base with origin/HEAD, main, or master. A named branch
+reviews committed changes, with no checkout or branch changes. A session
+with working changes includes staged, unstaged and non-ignored untracked
+files in its snapshot; Styrman rejects a report if the working snapshot changed
+while it ran. The diff is bounded to 512 KB of text; oversized diffs fail
+explicitly rather than being partially reviewed. Binary changes are indicated
+in the patch without their binary content. Claude gets plan mode with read
+tools only; Codex uses its native read-only sandbox and no approval escalation.
+Neither reviewer is instructed to run checks or project code. As with other
+normal agent launches, installed hooks and agent integrations may still run.
+
+Each tier runs as its own detached Styrman session. The report includes the
+tier, reason, actual model/provider, session ID, estimated equivalent USD
+from transcript token accounting (or cost unavailable), findings, and a
+separate **Removals and hides** section from Styrman's own
+`scripts/check removals` for that comparison. Costs are estimates, not a
+subscription bill. Reports and per-tier token snapshots are recorded by the
+daemon; review sessions also appear in usage history.
+
+The app's Review Changes actions ask the current agent to run the same
+`styr review <session>` command. Branch Apply and night lead Apply run the
+same review after existing checks; the first Apply returns the completed report
+without merging. Apply again after reading it to proceed with the existing
+fast-forward/keep-branch rules. A complete review of the same base, commit and
+large-diff threshold can be reused; a changed tip must be checked and reviewed
+again. A failed review does not approve or merge the branch. Discard and
+Check branch retain their previous behavior. For a comparison-night review
+branch, run `styr review <branch>` before merging it yourself.

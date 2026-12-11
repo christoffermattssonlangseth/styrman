@@ -120,6 +120,7 @@ pub(super) fn pack_launch(
         background: None,
         pack_notice: None,
         detached: true,
+        read_only: false,
     }
 }
 
@@ -197,14 +198,23 @@ impl Daemon {
     /// an orphaned helper that nobody is collecting.
     async fn await_pack_start(
         &self,
+        start: QueuedStart,
+        deadline: tokio::time::Instant,
+    ) -> Result<SessionId> {
+        self.await_detached_start(start, deadline, "context pack").await
+    }
+
+    pub(super) async fn await_detached_start(
+        &self,
         mut start: QueuedStart,
         deadline: tokio::time::Instant,
+        purpose: &str,
     ) -> Result<SessionId> {
         loop {
             match start.state {
-                StartState::Started => return start.session.context("pack helper has no session"),
+                StartState::Started => return start.session.with_context(|| format!("{purpose} helper has no session")),
                 StartState::Canceled | StartState::Failed => bail!(
-                    "context pack start did not complete: {}",
+                    "{purpose} start did not complete: {}",
                     start.note.unwrap_or(start.reason)
                 ),
                 _ => {}
@@ -220,7 +230,7 @@ impl Daemon {
                     .is_ok()
                 {
                     bail!(
-                        "context pack start timed out waiting for usage: {}",
+                        "{purpose} start timed out waiting for usage: {}",
                         start.reason
                     );
                 }

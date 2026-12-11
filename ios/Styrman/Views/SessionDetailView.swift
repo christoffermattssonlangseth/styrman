@@ -767,11 +767,11 @@ struct SessionDetailView: View {
                                 Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(a)) } label: {
                                     Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
                                 }
-                                if summary.cwd != nil {
-                                    Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(a)) } label: {
-                                        Label("Review the changes", systemImage: "plusminus")
-                                    }
-                                }
+                            }
+                        }
+                        if summary.cwd != nil {
+                            Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(session: sessionId)) } label: {
+                                Label("Review the changes", systemImage: "plusminus")
                             }
                         }
                         Section {
@@ -884,11 +884,11 @@ struct SessionDetailView: View {
                                     Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(a)) } label: {
                                         Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
                                     }
-                                    if summary.cwd != nil {
-                                        Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(a)) } label: {
-                                            Label("Review the changes", systemImage: "plusminus")
-                                        }
-                                    }
+                                }
+                            }
+                            if summary.cwd != nil {
+                                Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(session: sessionId)) } label: {
+                                    Label("Review the changes", systemImage: "plusminus")
                                 }
                             }
                             Section {
@@ -3764,8 +3764,8 @@ struct TaskCard: View {
 /// What the Mac notes in a session when its agent talks to another one:
 /// "Asked Codex (reCORD): …", "Started Codex (reCORD) for this and asked: …",
 /// "Codex (reCORD) replied: …", "No reply from Codex (reCORD) in time".
-/// "Ask Codex to review the changes", from the phone: a message to this session's
-/// agent telling it to consult another one with `styr ask`. The agent stays in
+/// Second opinions use `styr ask`; the review action asks the current session
+/// to use Styrman's review tiers through `styr review`. The agent stays in
 /// charge and your approvals apply, as when you type it yourself.
 enum AskAnother {
     static let maxPeers = 8
@@ -3835,13 +3835,8 @@ enum AskAnother {
     /// The name `styr ask` takes.
     static func cliName(_ a: AgentKind) -> String { a == .antigravity ? "agy" : a.rawValue }
 
-    static func review(_ a: AgentKind) -> String {
-        "Ask \(a.displayName) (`styr ask \(cliName(a))`) to review the uncommitted changes, then tell me what it says."
-    }
-
-    static func review(with peer: SessionSummary) -> String {
-        "I'm asking you to consult the \(peer.agent.displayName) agent in \(repo(of: peer)) (`styr ask \(peer.id)`): "
-            + "have it review the uncommitted changes, then tell me what it says."
+    static func review(session: String) -> String {
+        "Run `styr review \(session)` to review the changes using Styrman's review tiers, then tell me the findings, escalation reasons, cost and removals."
     }
 
     static func secondOpinion(_ a: AgentKind) -> String {

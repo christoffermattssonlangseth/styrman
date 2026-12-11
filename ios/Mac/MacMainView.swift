@@ -438,11 +438,11 @@ struct MacMainView: View {
                                 Button("Second Opinion") {
                                     _ = conn.sendPrompt(session: id, text: MacHelpers.secondOpinionPrompt(a))
                                 }
-                                if summary.cwd != nil {
-                                    Button("Review Changes") {
-                                        _ = conn.sendPrompt(session: id, text: MacHelpers.reviewPrompt(a))
-                                    }
-                                }
+                            }
+                        }
+                        if summary.cwd != nil {
+                            Button("Review Changes") {
+                                _ = conn.sendPrompt(session: id, text: MacHelpers.reviewPrompt(session: id))
                             }
                         }
                     } label: {

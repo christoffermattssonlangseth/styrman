@@ -3468,6 +3468,7 @@ impl Daemon {
 
     /// Apply or discard a lead's (or dead end's) branch, by the own-branch rules.
     /// An idea is marked done only when its branch is applied.
+    #[cfg(test)]
     pub(crate) fn night_lead(
         &self,
         id: &str,
@@ -3475,6 +3476,30 @@ impl Daemon {
         action: LeadAction,
         dead_end: bool,
         phone: Option<Option<&crate::policy::Person>>,
+    ) -> Result<LeadResult> {
+        self.night_lead_with(id, lead, action, dead_end, phone, |_, _, _| Ok(None))
+    }
+
+    pub(crate) fn night_lead_tiered(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        lead: u32,
+        action: LeadAction,
+        dead_end: bool,
+        phone: Option<Option<&crate::policy::Person>>,
+    ) -> Result<LeadResult> {
+        self.night_lead_with(id, lead, action, dead_end, phone,
+            |repo, base, tip| self.review_before_apply(repo, base, tip, phone.flatten().map(|p| p.id.as_str())))
+    }
+
+    fn night_lead_with(
+        &self,
+        id: &str,
+        lead: u32,
+        action: LeadAction,
+        dead_end: bool,
+        phone: Option<Option<&crate::policy::Person>>,
+        review: impl FnOnce(&Path, &str, &str) -> Result<Option<String>>,
     ) -> Result<LeadResult> {
         let n = self.night_by_id(id)?;
         let (e, attempt) = self.lead_attempt(&n, lead, dead_end)?;
@@ -3497,7 +3522,7 @@ impl Daemon {
                 .as_deref()
                 .map(SessionId::from)
                 .context("that attempt never started")?;
-        let res = self.review_session_branch_ignoring(
+        let res = self.review_session_branch_with(
             &session,
             match action {
                 LeadAction::Apply => BranchAction::Apply,
@@ -3505,6 +3530,7 @@ impl Daemon {
             },
             phone,
             &night_files(Path::new(&n.folder), &n.name),
+            review,
         )?;
         if res.branch.review.is_some()
             && let Some(t) = &a.worktree

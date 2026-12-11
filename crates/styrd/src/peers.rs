@@ -207,6 +207,7 @@ impl Daemon {
                     background: None,
                     pack_notice: None,
                     detached: false,
+                    read_only: false,
                 };
                 let daemon = self.clone();
                 let id = match tokio::task::spawn_blocking(move || {
@@ -437,6 +438,7 @@ impl Daemon {
                 background,
                 pack_notice,
                 detached: false,
+                read_only: false,
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
                 Ok(session) => d.session_start_response(session),

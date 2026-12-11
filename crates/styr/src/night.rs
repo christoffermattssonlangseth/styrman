@@ -443,7 +443,7 @@ pub(crate) fn run(cmd: NightCmd) -> Result<()> {
         }
         NightCmd::Apply { id, variant } => match call(NightRequest::Apply { id, variant }, true)? {
             NightResponse::Applied { branch } => {
-                println!("Made branch {branch}. Review it and merge it yourself if you want it.");
+                println!("Made branch {branch}. Run styr review {branch}, then merge it yourself if you want it.");
             }
             NightResponse::Lead { result } => println!("{}", result.message),
             other => bail!("unexpected response: {other:?}"),

@@ -164,7 +164,7 @@ async fn act(
     let d = st.daemon.clone();
     // Applying runs the project's checks: off the async threads.
     let res = tokio::task::spawn_blocking(move || {
-        d.night_lead(&id, n, action, dead_end, Some(person.as_ref()))
+        d.night_lead_tiered(&id, n, action, dead_end, Some(person.as_ref()))
     })
     .await;
     match res {

@@ -501,7 +501,7 @@ pub(crate) fn open_detached(
     launch: &str,
     _workspace: Option<&str>,
 ) -> Result<&'static str> {
-    let tmux = tmux_bin().context("context packs require tmux for a detached helper")?;
+    let tmux = tmux_bin().context("detached Styrman helpers require tmux")?;
     let out = std::process::Command::new(tmux)
         .args(tmux_args(cwd, command, launch, &login_shell()))
         .output()
@@ -723,6 +723,17 @@ pub(crate) fn agent_command(
         }
     }
     command
+}
+
+/// A dedicated review has no write tools. Codex uses its native read-only
+/// sandbox; Claude receives the patch in the prompt and only needs read tools.
+pub(crate) fn read_only_command(agent: AgentKind, command: &str) -> Result<String> {
+    let flags = match agent {
+        AgentKind::Claude => " --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob",
+        AgentKind::Codex => " --sandbox read-only --ask-for-approval never",
+        _ => bail!("read-only reviews require Claude or Codex"),
+    };
+    Ok(format!("{command}{flags}"))
 }
 
 /// `'it''s'` for the shell: single quotes, with any inside closed and escaped.

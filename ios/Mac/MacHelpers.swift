@@ -113,8 +113,8 @@ enum MacHelpers {
         "Ask \(agent.displayName) for a second opinion on our current approach and report back what it thinks."
     }
 
-    static func reviewPrompt(_ agent: AgentKind) -> String {
-        "Ask \(agent.displayName) to review the uncommitted changes in this repository and summarize any findings."
+    static func reviewPrompt(session: String) -> String {
+        "Run `styr review \(session)` to review the changes using Styrman's review tiers, then tell me the findings, escalation reasons, cost and removals."
     }
 
     static func localFolderExists(_ path: String?) -> Bool {

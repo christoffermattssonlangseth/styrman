@@ -57,6 +57,8 @@ pub mod agent_watch;
 pub mod audit;
 #[path = "briefs.rs"]
 mod briefs;
+#[path = "reviews.rs"]
+pub(crate) mod reviews;
 #[path = "context_packs.rs"]
 pub(crate) mod context_packs;
 #[path = "digest.rs"]
@@ -3054,6 +3056,13 @@ impl Daemon {
             Request::ListHandoffs { cwd, area } => self
                 .list_handoffs(&cwd, area.as_deref())
                 .map(|text| Response::ContextText { text }),
+            Request::Review { cwd, target, launch_id } => self
+                .review_target(cwd, target, launch_id.as_deref())
+                .await
+                .map(|text| Response::ContextText { text }),
+            Request::ReviewConfig { large_lines } => self
+                .review_config(large_lines)
+                .map(|large_lines| Response::ReviewConfig { large_lines }),
             Request::ContextPack { cwd, area } => self
                 .context_pack(&cwd, area.as_deref())
                 .await
@@ -3546,7 +3555,7 @@ impl Daemon {
                 .map(|night| Response::Night { night }),
             Request::Branch { session, action } => {
                 let d = self.clone();
-                tokio::task::spawn_blocking(move || d.review_session_branch(&session, action, None))
+                tokio::task::spawn_blocking(move || d.review_session_branch_tiered(&session, action, None, &[]))
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|result| result)
