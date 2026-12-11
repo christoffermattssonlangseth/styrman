@@ -40,6 +40,8 @@ struct SessionListView: View {
         let connection: DaemonConnection
     }
     @State private var activeDeck: ActiveDeck?
+    @State private var activeTask: ActiveTask?
+    @State private var handoffTask: ActiveTask?
     @AppStorage(HiddenDecks.key) private var hiddenDeckIds = ""
     @AppStorage("decksExpanded") private var decksExpanded = false
     @State private var showNights = false
@@ -244,6 +246,10 @@ struct SessionListView: View {
                             openDeck: { deck, conn in
                                 showInbox = false
                                 activeDeck = ActiveDeck(id: deck.id, titleHint: deck.title, connection: conn)
+                            },
+                            openTask: { task, conn in
+                                showInbox = false
+                                activeTask = ActiveTask(task: task, connection: conn)
                             }
                         )
                             .toolbar {
@@ -259,6 +265,16 @@ struct SessionListView: View {
                     DeckView(deckId: active.id, titleHint: active.titleHint)
                         .environment(active.connection)
                         .macSheet(width: 540, height: 700)
+                }
+                .waitingSheet(item: $activeTask) { active in
+                    TaskSheet(task: active.task)
+                        .environment(active.connection)
+                        .macSheet(width: 540, height: 700)
+                }
+                .waitingSheet(item: $handoffTask) { active in
+                    TaskHandoffSheet(task: active.task)
+                        .environment(active.connection)
+                        .macSheet(width: 460, height: 520)
                 }
                 .waitingSheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
                 .waitingSheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
@@ -288,6 +304,10 @@ struct SessionListView: View {
                             openDeck: { id, title, conn in
                                 showMorningBrief = false
                                 activeDeck = ActiveDeck(id: id, titleHint: title, connection: conn)
+                            },
+                            openTask: { task, conn in
+                                showMorningBrief = false
+                                activeTask = ActiveTask(task: task, connection: conn)
                             }
                         )
                     }
@@ -313,7 +333,7 @@ struct SessionListView: View {
                     // Forget hidden decks the machines no longer have (only when every
                     // machine answered, so an offline one doesn't unhide its decks).
                     if machines.all.allSatisfy({ $0.state == .connected }) {
-                        let known = Set(machines.all.flatMap { $0.decks.map(\.id) })
+                        let known = Set(machines.all.flatMap { $0.decks.map(\.id) + $0.humanTasks.map(\.id) })
                         hiddenDeckIds = HiddenDecks.pruned(hiddenDeckIds, known: known)
                     }
                 }
@@ -436,7 +456,9 @@ struct SessionListView: View {
                         .plainRow(top: 4, bottom: 4)
                 }
             }
-            let shownDecks = machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
+            // Macs with the task queue list their decks among their tasks (below); older
+            // ones list their decks here as before.
+            let shownDecks = machines.untaskedOpenDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
             if shownDecks.count > 1 {
                 DeckGroupHeader(
                     count: shownDecks.count,
@@ -469,6 +491,7 @@ struct SessionListView: View {
                     .plainRow(top: 4, bottom: 4)
                 }
             }
+            taskRows
             ForEach(machines.all, id: \.credentials?.deviceId) { c in
                 if c.state == .unauthorized {
                     UnpairedCard().environment(c).plainRow()
@@ -527,6 +550,40 @@ struct SessionListView: View {
         .animation(.snappy, value: machines.all.map(\.troubled))
     }
 
+    /// Open tasks for people (not hidden), in queue order; several fold into one row.
+    @ViewBuilder
+    private var taskRows: some View {
+        let hidden = HiddenDecks.ids(hiddenDeckIds)
+        let shownTasks = machines.openTasks.filter { !hidden.contains($0.task.id) }
+        if shownTasks.count > 1 {
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            TaskGroupHeader(
+                count: shownTasks.count,
+                overdue: shownTasks.filter { $0.task.isOverdue(nowMs: now) }.count,
+                expanded: decksExpanded
+            ) {
+                withAnimation(.snappy) { decksExpanded.toggle() }
+            }
+            .plainRow(top: 4, bottom: 4)
+        }
+        if shownTasks.count <= 1 || decksExpanded {
+            ForEach(shownTasks, id: \.task.id) { entry in
+                TaskSummaryRow(
+                    task: entry.task,
+                    machine: machines.several ? entry.connection.host : nil,
+                    myPersonId: entry.connection.currentTeamPerson?.id,
+                    teamMode: entry.connection.teamModeSupported
+                ) {
+                    activeTask = ActiveTask(task: entry.task, connection: entry.connection)
+                }
+                .taskRowActions(entry.task, connection: entry.connection,
+                                handOff: { handoffTask = ActiveTask(task: entry.task, connection: entry.connection) },
+                                hide: { withAnimation { hiddenDeckIds = HiddenDecks.adding(entry.task.id, to: hiddenDeckIds) } })
+                .plainRow(top: 4, bottom: 4)
+            }
+        }
+    }
+
     /// Agents waiting for you, as the Inbox lists them, plus any digest rows and open decks.
     private var inboxCount: Int {
         max(WaitingRequest.all(in: machines).count,
@@ -534,7 +591,8 @@ struct SessionListView: View {
                                 cleared: InboxCleared.load()).count)
             + machines.digestItems.count
             + machines.branchInbox.count + machines.jobInbox.count + machines.jobFileInbox.count
-            + machines.openDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }.count
+            + machines.untaskedOpenDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }.count
+            + machines.openTasks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.task.id) }.count
     }
 
     private var inboxIcon: some View {

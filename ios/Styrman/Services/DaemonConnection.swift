@@ -128,6 +128,11 @@ final class DaemonConnection {
     /// Card decks on this Mac (open ones first).
     var decks: [DeckSummary] = []
     var openDecks: [DeckSummary] { decks.filter { $0.state == .open } }
+    /// Tasks for people on this Mac (`GET /v1/tasks`: my queue plus team tasks).
+    var humanTasks: [TaskSummary] = []
+    /// Whether this Mac has the task queue: nil until asked, false for an older Mac
+    /// (404), whose card decks then list on their own as before.
+    var humanTasksSupported: Bool?
     private(set) var warnings: [String] = []
     /// Last error the daemon reported for something this phone asked (shown briefly).
     var lastError: String?

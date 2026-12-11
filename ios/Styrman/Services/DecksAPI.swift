@@ -67,6 +67,7 @@ extension DaemonConnection {
         } catch {
             // Older daemons without /v1/decks return 404; stay quiet.
         }
+        await refreshHumanTasks()
     }
 
     private static func deckFailure(_ status: Int, _ data: Data) -> Error {

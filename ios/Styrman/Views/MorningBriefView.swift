@@ -10,6 +10,8 @@ struct MorningBriefView: View {
     var open: (String, DaemonConnection) -> Void = { _, _ in }
     /// Open a card deck.
     var openDeck: (String, String, DaemonConnection) -> Void = { _, _, _ in }
+    /// Open a task for people.
+    var openTask: (TaskSummary, DaemonConnection) -> Void = { _, _ in }
     /// Fixed briefs for previews and snapshots (no request, no "seen").
     var fixture: [(brief: MorningBrief, connection: DaemonConnection)]? = nil
 
@@ -109,6 +111,18 @@ struct MorningBriefView: View {
                         } else if let s = w.session {
                             open(s, c)
                         }
+                    }
+                }
+            }
+        }
+        if !brief.tasks.isEmpty {
+            Section("Tasks for you") {
+                ForEach(brief.tasks) { t in
+                    let overdue = t.isOverdue(nowMs: brief.untilMs)
+                    row(symbol: t.kind.symbol, tint: overdue ? Theme.error : Theme.accent, title: t.title,
+                        detail: t.detailLine,
+                        trailing: t.dueMs.map { TaskDue.text(dueMs: $0, nowMs: brief.untilMs) }) {
+                        openTask(t, c)
                     }
                 }
             }

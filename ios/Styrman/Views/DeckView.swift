@@ -42,11 +42,15 @@ final class DeckController {
     @ObservationIgnored private var preloadTask: Task<Void, Never>?
     @ObservationIgnored private weak var connection: DaemonConnection?
     @ObservationIgnored private let isFixture: Bool
+    /// A swipe task opened from the task queue: loads, fetches images and answers
+    /// through `/v1/tasks` (which also serves legacy decks) instead of `/v1/decks`.
+    @ObservationIgnored private let viaTasks: Bool
 
-    init(deckId: String, connection: DaemonConnection?) {
+    init(deckId: String, connection: DaemonConnection?, viaTasks: Bool = false) {
         self.deckId = deckId
         self.connection = connection
         self.isFixture = false
+        self.viaTasks = viaTasks
     }
 
     /// Deterministic fixture initializer (already loaded, no network).
@@ -67,6 +71,7 @@ final class DeckController {
         self.loadedImages = total
         self.isLoading = false
         self.isFixture = true
+        self.viaTasks = false
         if let startIndex {
             self.currentIndex = min(max(0, startIndex), fixtureDetail.items.count)
         } else {
@@ -155,7 +160,9 @@ final class DeckController {
         loadedImages = 0
         totalImages = 0
         do {
-            let fetched = try await connection.fetchDeck(deckId)
+            let fetched = viaTasks
+                ? try await connection.fetchTask(deckId).asDeckDetail
+                : try await connection.fetchDeck(deckId)
             self.detail = fetched
             self.items = fetched.items
             self.currentIndex = fetched.firstUnansweredIndex
@@ -184,6 +191,7 @@ final class DeckController {
 
     private func preloadAll(jobs: [(n: Int, context: Bool)], connection: DaemonConnection) async {
         let deckId = self.deckId
+        let viaTasks = self.viaTasks
         let maxConcurrent = 8
         await withTaskGroup(of: (Int, Bool, UIImage?).self) { group in
             var nextJob = 0
@@ -194,7 +202,9 @@ final class DeckController {
                 group.addTask {
                     guard !Task.isCancelled else { return (job.n, job.context, nil) }
                     do {
-                        let data = try await connection.fetchDeckImage(deckId, item: job.n, context: job.context)
+                        let data = viaTasks
+                            ? try await connection.fetchTaskAsset(deckId, item: job.n, slot: job.context ? 1 : 0).data
+                            : try await connection.fetchDeckImage(deckId, item: job.n, context: job.context)
                         let img = UIImage(data: data)
                         return (job.n, job.context, img)
                     } catch {
@@ -302,7 +312,12 @@ final class DeckController {
                 let next = self.pendingAnswers[0]
                 guard let connection = self.connection else { break }
                 do {
-                    _ = try await connection.postDeckAnswer(self.deckId, itemId: next.itemId, label: next.label)
+                    if self.viaTasks {
+                        _ = try await connection.postTaskAnswer(self.deckId, itemId: next.itemId,
+                                                                answer: TaskAnswerValue.swipe(next.label))
+                    } else {
+                        _ = try await connection.postDeckAnswer(self.deckId, itemId: next.itemId, label: next.label)
+                    }
                     if !self.pendingAnswers.isEmpty {
                         self.pendingAnswers.removeFirst()
                     }
@@ -337,6 +352,11 @@ final class DeckController {
         if let idx = connection.decks.firstIndex(where: { $0.id == detail.id }) {
             connection.decks[idx] = updated
         }
+        if let idx = connection.humanTasks.firstIndex(where: { $0.id == detail.id }) {
+            connection.humanTasks[idx].answered = answered
+            connection.humanTasks[idx].total = totalCount
+            connection.humanTasks[idx].state = newState
+        }
     }
 }
 
@@ -353,6 +373,8 @@ struct DeckView: View {
     var fixtureController: DeckController? = nil
     /// Non-zero drag offset for deterministic snapshot rendering of a mid-swipe card.
     var previewDrag: CGSize = .zero
+    /// Opened from the task queue: talk to `/v1/tasks` (works for every swipe task).
+    var viaTasks: Bool = false
 
     @State private var controller: DeckController?
     @State private var dragOffset: CGSize = .zero
@@ -433,7 +455,7 @@ struct DeckView: View {
                 return
             }
             if controller == nil {
-                let ctrl = DeckController(deckId: deckId, connection: connection)
+                let ctrl = DeckController(deckId: deckId, connection: connection, viaTasks: viaTasks)
                 controller = ctrl
                 await ctrl.load()
             }

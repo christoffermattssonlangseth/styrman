@@ -1,0 +1,462 @@
+// Tasks for people in lists: the queue row, a folded group header, the team
+// claim controls (Claim / Release / Hand off), and the sheet that opens a task:
+// swipe tasks in the card deck screen, every other type in `TaskView`.
+
+import SwiftUI
+
+/// A task to open, with the Mac it lives on.
+struct ActiveTask: Identifiable {
+    let task: TaskSummary
+    let connection: DaemonConnection
+    var id: String { task.id }
+}
+
+/// Opens one task: a swipe task in the existing deck screen, the rest in `TaskView`.
+struct TaskSheet: View {
+    let task: TaskSummary
+
+    var body: some View {
+        if task.kind == .swipe {
+            DeckView(deckId: task.id, titleHint: task.title, viaTasks: true)
+        } else {
+            TaskView(taskId: task.id, titleHint: task.title)
+        }
+    }
+}
+
+// MARK: - Claim rules
+
+/// What the claim controls offer for a task on one Mac. Nothing outside team mode;
+/// a claim by someone else only shows who has it.
+struct TaskClaimActions: Equatable {
+    var claim = false
+    var release = false
+    var handOff = false
+    /// "Claimed by X" for someone else's claim.
+    var claimedByOther: String?
+    var claimedByMe = false
+
+    var any: Bool { claim || release || handOff }
+
+    static func of(_ task: TaskSummary, teamMode: Bool, canClaim: Bool, canReassign: Bool,
+                   myPersonId: String?) -> TaskClaimActions {
+        guard teamMode else { return TaskClaimActions() }
+        var a = TaskClaimActions()
+        if let claim = task.claim {
+            if let myPersonId, claim.claimedBy == myPersonId {
+                a.claimedByMe = true
+                a.release = task.isOpen
+                a.handOff = task.isOpen && canClaim
+            } else {
+                a.claimedByOther = claim.claimedByName
+            }
+        } else if task.isOpen {
+            a.claim = canClaim
+            // A shared task is claimed before it's handed off, unless an approver or owner does it.
+            a.handOff = canClaim && canReassign
+        }
+        return a
+    }
+}
+
+extension DaemonConnection {
+    func taskClaimActions(_ task: TaskSummary) -> TaskClaimActions {
+        TaskClaimActions.of(task, teamMode: teamModeSupported, canClaim: canClaimItems,
+                            canReassign: canReassignClaims, myPersonId: currentTeamPerson?.id)
+    }
+
+    /// Claim or release, reporting a failure the usual way.
+    func toggleTaskClaim(_ task: TaskSummary, claim: Bool) async {
+        do {
+            if claim { try await claimTask(task.id) } else { try await unclaimTask(task.id) }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Rows
+
+struct TaskSummaryRow: View {
+    let task: TaskSummary
+    let machine: String?
+    /// The current person on this Mac (for "Claimed by you"); nil outside team mode.
+    var myPersonId: String? = nil
+    var teamMode: Bool = false
+    let open: () -> Void
+
+    var body: some View {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let overdue = task.isOverdue(nowMs: now)
+        Button(action: open) {
+            HStack(spacing: Theme.Spacing.md) {
+                Image(systemName: task.kind.symbol)
+                    .font(.title3)
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(task.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text(task.detailLine)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                    statusLine(now: now, overdue: overdue)
+                    if !task.kind.isKnown {
+                        Text("Open it on the Mac, or update the app")
+                            .font(.caption)
+                            .foregroundStyle(Theme.attention)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .styrmanCard(accentBar: overdue ? Theme.error : Theme.accent)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityText(now: now))
+    }
+
+    @ViewBuilder
+    private func statusLine(now: Int64, overdue: Bool) -> some View {
+        let parts = statusParts(now: now)
+        if !parts.isEmpty || machine?.isEmpty == false {
+            HStack(spacing: 6) {
+                if !task.isOpen {
+                    Text(Self.stateText(task.state))
+                        .foregroundStyle(Theme.textSecondary)
+                } else if let due = task.dueMs {
+                    Label(TaskDue.text(dueMs: due, nowMs: now), systemImage: overdue ? "exclamationmark.circle.fill" : "clock")
+                        .labelStyle(.titleAndIcon)
+                        .foregroundStyle(overdue ? Theme.error : Theme.textSecondary)
+                        .fontWeight(overdue ? .semibold : .regular)
+                }
+                if teamMode, let claim = task.claim {
+                    let mine = claim.claimedBy == myPersonId
+                    HStack(spacing: 4) {
+                        ClaimInitialsAvatar(name: claim.claimedByName, size: 16, highlight: mine)
+                        Text(mine ? "Claimed by you" : "Claimed by \(claim.claimedByName)")
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Theme.textSecondary)
+                }
+                if let machine, !machine.isEmpty {
+                    Text(machine)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+            .font(.caption)
+        }
+    }
+
+    private func statusParts(now: Int64) -> [String] {
+        var parts: [String] = []
+        if !task.isOpen { parts.append(Self.stateText(task.state)) }
+        else if let due = task.dueMs { parts.append(TaskDue.text(dueMs: due, nowMs: now)) }
+        if teamMode, let claim = task.claim {
+            parts.append(claim.claimedBy == myPersonId ? "Claimed by you" : "Claimed by \(claim.claimedByName)")
+        }
+        return parts
+    }
+
+    private func accessibilityText(now: Int64) -> String {
+        ([task.kind.displayName + " task: " + task.title, task.detailLine] + statusParts(now: now))
+            .joined(separator: ", ")
+    }
+
+    static func stateText(_ state: DeckState) -> String {
+        switch state {
+        case .open: "Open"
+        case .done: "Done"
+        case .cancelled: "Cancelled"
+        case .expired: "Expired"
+        }
+    }
+}
+
+/// Several open tasks, folded into one row: "3 tasks · 1 overdue".
+struct TaskGroupHeader: View {
+    let count: Int
+    let overdue: Int
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: Theme.Spacing.md) {
+                Image(systemName: "tray.full.fill")
+                    .font(.title3)
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                HStack(spacing: 4) {
+                    Text("\(count) tasks")
+                        .foregroundStyle(Theme.textPrimary)
+                    if overdue > 0 {
+                        Text("· \(overdue) overdue")
+                            .foregroundStyle(Theme.error)
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+            }
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .styrmanCard(accentBar: overdue > 0 ? Theme.error : Theme.accent)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(overdue > 0 ? "\(count) tasks, \(overdue) overdue" : "\(count) tasks")
+        .accessibilityHint(expanded ? "Collapses the tasks" : "Shows the tasks")
+    }
+}
+
+/// Claim / Release / Hand off as a row's swipe actions and context menu (team mode
+/// only), plus an optional Hide.
+struct TaskRowActions: ViewModifier {
+    let task: TaskSummary
+    let connection: DaemonConnection
+    let handOff: () -> Void
+    var hide: (() -> Void)? = nil
+
+    func body(content: Content) -> some View {
+        let actions = connection.taskClaimActions(task)
+        content
+            .swipeActions(edge: .leading) {
+                if actions.claim {
+                    Button("Claim", systemImage: "person.badge.plus") {
+                        Task { await connection.toggleTaskClaim(task, claim: true) }
+                    }
+                    .tint(Theme.accent)
+                }
+                if actions.release {
+                    Button("Release", systemImage: "person.badge.minus") {
+                        Task { await connection.toggleTaskClaim(task, claim: false) }
+                    }
+                    .tint(.gray)
+                }
+                if actions.handOff {
+                    Button("Hand off", systemImage: "arrow.right.circle", action: handOff)
+                        .tint(.indigo)
+                }
+            }
+            .swipeActions(edge: .trailing) {
+                if let hide {
+                    Button("Hide", systemImage: "eye.slash", action: hide)
+                        .tint(.gray)
+                }
+            }
+            .contextMenu {
+                if actions.claim {
+                    Button("Claim", systemImage: "person.badge.plus") {
+                        Task { await connection.toggleTaskClaim(task, claim: true) }
+                    }
+                }
+                if actions.release {
+                    Button("Release", systemImage: "person.badge.minus") {
+                        Task { await connection.toggleTaskClaim(task, claim: false) }
+                    }
+                }
+                if actions.handOff {
+                    Button("Hand off…", systemImage: "arrow.right.circle", action: handOff)
+                }
+                if let hide {
+                    Button("Hide", systemImage: "eye.slash", action: hide)
+                }
+            }
+    }
+}
+
+extension View {
+    func taskRowActions(_ task: TaskSummary, connection: DaemonConnection, handOff: @escaping () -> Void,
+                        hide: (() -> Void)? = nil) -> some View {
+        modifier(TaskRowActions(task: task, connection: connection, handOff: handOff, hide: hide))
+    }
+}
+
+// MARK: - Claim bar and hand-off
+
+/// The team strip on a task: who has it, and Claim / Release / Hand off. Shows
+/// nothing outside team mode, and only "Claimed by X" for someone else's claim.
+struct TaskClaimBar: View {
+    @Environment(DaemonConnection.self) private var connection
+    let task: TaskSummary
+    let handOff: () -> Void
+    /// Called with the new claim after Claim / Release.
+    var changed: ((InboxClaim?) -> Void)? = nil
+
+    @State private var busy = false
+
+    var body: some View {
+        let actions = connection.taskClaimActions(task)
+        if connection.teamModeSupported, actions.any || actions.claimedByOther != nil || actions.claimedByMe {
+            HStack(spacing: Theme.Spacing.sm) {
+                if let other = actions.claimedByOther {
+                    ClaimInitialsAvatar(name: other, size: 20)
+                    Text("Claimed by \(other)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                } else if actions.claimedByMe {
+                    ClaimInitialsAvatar(name: task.claim?.claimedByName ?? "", size: 20, highlight: true)
+                    Text("Claimed by you")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                } else {
+                    Text("Unclaimed")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 4)
+                if busy { ProgressView().controlSize(.mini) }
+                if actions.claim {
+                    pill("Claim", symbol: "person.badge.plus") { await run(claim: true) }
+                }
+                if actions.release {
+                    pill("Release", symbol: "person.badge.minus") { await run(claim: false) }
+                }
+                if actions.handOff {
+                    Button(action: handOff) {
+                        Label("Hand off…", systemImage: "arrow.right.circle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Theme.bubble, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                }
+            }
+        }
+    }
+
+    private func pill(_ title: String, symbol: String, action: @escaping () async -> Void) -> some View {
+        Button {
+            Task { await action() }
+        } label: {
+            Label(title, systemImage: symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Theme.bubble, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+    }
+
+    private func run(claim: Bool) async {
+        busy = true
+        defer { busy = false }
+        do {
+            if claim {
+                changed?(try await connection.claimTask(task.id))
+            } else {
+                try await connection.unclaimTask(task.id)
+                changed?(nil)
+            }
+        } catch {
+            connection.lastError = error.localizedDescription
+        }
+    }
+}
+
+/// "Hand off to…": a teammate from this Mac's people (a team task: its workspace's
+/// members) and an optional note.
+struct TaskHandoffSheet: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+    let task: TaskSummary
+    var done: ((InboxClaim) -> Void)? = nil
+
+    @State private var personId = ""
+    @State private var note = ""
+    @State private var busy = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        let candidates = connection.handoffCandidates(for: task)
+        NavigationStack {
+            Form {
+                Section {
+                    Text(task.title).font(.headline)
+                }
+                if candidates.isEmpty {
+                    Section {
+                        Text("Nobody else here can take this task.")
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                } else {
+                    Section("Hand off to") {
+                        Picker("Teammate", selection: $personId) {
+                            ForEach(candidates) { p in
+                                Text("\(p.name) (\(p.role))").tag(p.id)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    }
+                    Section("Note (optional)") {
+                        TextField("A word for your teammate…", text: $note, axis: .vertical)
+                            .lineLimit(1...4)
+                    }
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.error)
+                    }
+                }
+            }
+            .navigationTitle("Hand off")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if busy {
+                        ProgressView()
+                    } else {
+                        Button("Hand off") { Task { await send() } }
+                            .disabled(personId.isEmpty || !candidates.contains { $0.id == personId })
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if personId.isEmpty, let first = candidates.first { personId = first.id }
+        }
+    }
+
+    private func send() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let claim = try await connection.handOffTask(task.id, toPersonId: personId, note: note)
+            done?(claim)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}

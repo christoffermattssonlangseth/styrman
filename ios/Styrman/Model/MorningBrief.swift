@@ -13,6 +13,8 @@ struct MorningBrief: Codable, Equatable, Sendable {
     let jobs: [JobRun]
     /// Night runs that finished in the window (their notebook or report).
     let nights: [Night]
+    /// Open tasks for people in your queue, in due order (newer Macs; decoded only).
+    var tasks: [TaskSummary] = []
 
     struct Night: Codable, Equatable, Sendable, Identifiable {
         let id: String
@@ -162,7 +164,12 @@ struct MorningBrief: Codable, Equatable, Sendable {
         broke = try c.decodeIfPresent(Lossy<Broke>.self, forKey: .broke)?.values ?? []
         jobs = try c.decodeIfPresent(Lossy<JobRun>.self, forKey: .jobs)?.values ?? []
         nights = try c.decodeIfPresent(Lossy<Night>.self, forKey: .nights)?.values ?? []
+        let extra = try decoder.container(keyedBy: ExtraKeys.self)
+        tasks = (try? extra.decodeIfPresent(Lossy<TaskSummary>.self, forKey: .tasks))?.values ?? []
     }
+
+    /// Decoded but not encoded (the app never sends a brief).
+    private enum ExtraKeys: String, CodingKey { case tasks }
 
     var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty && nights.isEmpty }
 

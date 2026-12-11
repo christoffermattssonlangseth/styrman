@@ -121,6 +121,7 @@ struct InboxView: View {
     let open: (String) -> Void
     var openJobSession: ((String, DaemonConnection) -> Void)? = nil
     var openDeck: ((DeckSummary, DaemonConnection) -> Void)? = nil
+    var openTask: ((TaskSummary, DaemonConnection) -> Void)? = nil
     var initialClaimFilter: InboxClaimFilter = .all
 
     @State private var cleared = InboxCleared()
@@ -128,6 +129,10 @@ struct InboxView: View {
     @AppStorage(HiddenDecks.key) private var hiddenDeckIds = ""
     @State private var showReviewedDecks = false
     @State private var showHiddenDecks = false
+    @State private var presentedTask: ActiveTask?
+    @State private var handoffTask: ActiveTask?
+    @State private var showClosedTasks = false
+    @State private var showHiddenTasks = false
     @State private var claimFilter: InboxClaimFilter = .all
     @State private var activeClaimTarget: ClaimTarget?
     @State private var selectedJob: JobRun?
@@ -194,7 +199,7 @@ struct InboxView: View {
     }
 
     private var openDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
-        machines.openDecks.filter { entry in
+        machines.untaskedOpenDecks.filter { entry in
             !HiddenDecks.ids(hiddenDeckIds).contains(entry.deck.id)
             && (!anyTeamMode || claimFilter.matches(
                 claim: entry.connection.claim(for: .deck, itemId: entry.deck.id),
@@ -205,11 +210,43 @@ struct InboxView: View {
 
     /// Open decks put away with Hide.
     private var hiddenDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
-        machines.openDecks.filter { HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
+        machines.untaskedOpenDecks.filter { HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
     }
 
     private var doneDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
-        machines.recentDoneDecks
+        machines.untaskedRecentDoneDecks
+    }
+
+    /// Open tasks for people (decks among them on newer Macs), in queue order.
+    private var openTaskEntries: [(task: TaskSummary, connection: DaemonConnection)] {
+        machines.openTasks.filter { entry in
+            !HiddenDecks.ids(hiddenDeckIds).contains(entry.task.id)
+            && (!anyTeamMode || claimFilter.matches(
+                claim: entry.task.claim,
+                myPersonId: entry.connection.currentTeamPerson?.id
+            ))
+        }
+    }
+
+    private var hiddenTaskEntries: [(task: TaskSummary, connection: DaemonConnection)] {
+        machines.openTasks.filter { HiddenDecks.ids(hiddenDeckIds).contains($0.task.id) }
+    }
+
+    /// Tasks closed lately (the Macs keep the latest few listed), to look back or reopen.
+    private var closedTaskEntries: [(task: TaskSummary, connection: DaemonConnection)] {
+        machines.closedTasks
+    }
+
+    private var noTaskEntries: Bool {
+        openTaskEntries.isEmpty && closedTaskEntries.isEmpty
+    }
+
+    private func openTaskEntry(_ task: TaskSummary, _ connection: DaemonConnection) {
+        if let openTask {
+            openTask(task, connection)
+        } else {
+            presentedTask = ActiveTask(task: task, connection: connection)
+        }
     }
 
     /// Agents' suggested notes, on every Mac where this phone may decide them.
@@ -229,7 +266,7 @@ struct InboxView: View {
     var body: some View {
         Group {
             if !anyTeamMode && items.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
-                && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty {
+                && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty && noTaskEntries && hiddenTaskEntries.isEmpty {
                 emptyState
             } else {
                 ScrollView {
@@ -251,7 +288,7 @@ struct InboxView: View {
                                              machine: machines.several ? entry.connection.host : nil)
                         }
                         if items.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
-                            && doneDeckEntries.isEmpty {
+                            && doneDeckEntries.isEmpty && openTaskEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"
                                     : claimFilter == .unclaimed ? "Everything is claimed"
@@ -318,6 +355,65 @@ struct InboxView: View {
                                     }
                                     .environment(entry.connection)
                                     .padding(.horizontal, 4)
+                                }
+                            }
+                        }
+                        ForEach(openTaskEntries, id: \.task.id) { entry in
+                            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                                TaskSummaryRow(
+                                    task: entry.task,
+                                    machine: machines.several ? entry.connection.host : nil,
+                                    myPersonId: entry.connection.currentTeamPerson?.id,
+                                    teamMode: entry.connection.teamModeSupported
+                                ) {
+                                    openTaskEntry(entry.task, entry.connection)
+                                }
+                                .taskRowActions(entry.task, connection: entry.connection,
+                                                handOff: { handoffTask = ActiveTask(task: entry.task, connection: entry.connection) },
+                                                hide: {
+                                                    withAnimation {
+                                                        hiddenDeckIds = HiddenDecks.adding(entry.task.id, to: hiddenDeckIds)
+                                                    }
+                                                })
+                                TaskClaimBar(task: entry.task) {
+                                    handoffTask = ActiveTask(task: entry.task, connection: entry.connection)
+                                }
+                                .environment(entry.connection)
+                                .padding(.horizontal, 4)
+                            }
+                        }
+                        if !closedTaskEntries.isEmpty {
+                            DeckFold(title: "Closed tasks", count: closedTaskEntries.count, open: $showClosedTasks, noun: "")
+                            if showClosedTasks {
+                                ForEach(closedTaskEntries, id: \.task.id) { entry in
+                                    TaskSummaryRow(
+                                        task: entry.task,
+                                        machine: machines.several ? entry.connection.host : nil
+                                    ) {
+                                        openTaskEntry(entry.task, entry.connection)
+                                    }
+                                    .opacity(0.8)
+                                }
+                            }
+                        }
+                        if !hiddenTaskEntries.isEmpty {
+                            DeckFold(title: "Hidden tasks", count: hiddenTaskEntries.count, open: $showHiddenTasks, noun: "")
+                            if showHiddenTasks {
+                                ForEach(hiddenTaskEntries, id: \.task.id) { entry in
+                                    TaskSummaryRow(
+                                        task: entry.task,
+                                        machine: machines.several ? entry.connection.host : nil
+                                    ) {
+                                        openTaskEntry(entry.task, entry.connection)
+                                    }
+                                    .opacity(0.8)
+                                    .contextMenu {
+                                        Button("Show again", systemImage: "eye") {
+                                            withAnimation {
+                                                hiddenDeckIds = HiddenDecks.removing(entry.task.id, from: hiddenDeckIds)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -477,6 +573,16 @@ struct InboxView: View {
                     .macSheet(width: 540, height: 700)
             }
         }
+        .waitingSheet(item: $presentedTask) { active in
+            TaskSheet(task: active.task)
+                .environment(active.connection)
+                .macSheet(width: 540, height: 700)
+        }
+        .waitingSheet(item: $handoffTask) { active in
+            TaskHandoffSheet(task: active.task)
+                .environment(active.connection)
+                .macSheet(width: 460, height: 520)
+        }
     }
 
     private var digestSection: some View {
@@ -530,6 +636,8 @@ private struct DeckFold: View {
     let title: String
     let count: Int
     @Binding var open: Bool
+    /// What the fold holds, for VoiceOver ("Reviewed decks, 3").
+    var noun: String = "decks"
 
     var body: some View {
         Button {
@@ -550,7 +658,7 @@ private struct DeckFold: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(title) decks, \(count)")
+        .accessibilityLabel(noun.isEmpty ? "\(title), \(count)" : "\(title) \(noun), \(count)")
         .accessibilityHint(open ? "Hides them" : "Shows them")
     }
 }

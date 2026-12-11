@@ -5,12 +5,14 @@ import Foundation
 enum ClaimKind: String, Codable, Sendable, Hashable {
     case session
     case deck
+    case task
     case adminRequest = "admin_request"
 
     var displayName: String {
         switch self {
         case .session: "Session"
         case .deck: "Card deck"
+        case .task: "Task"
         case .adminRequest: "Admin request"
         }
     }

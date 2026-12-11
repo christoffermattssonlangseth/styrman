@@ -332,6 +332,35 @@ final class Machines {
             .sorted { $0.deck.createdMs > $1.deck.createdMs }
     }
 
+    /// Open card decks on Macs without the task queue (older Macs). Newer Macs list
+    /// their decks among their tasks.
+    var untaskedOpenDecks: [(deck: DeckSummary, connection: DaemonConnection)] {
+        openDecks.filter { $0.connection.humanTasksSupported != true }
+    }
+
+    /// `recentDoneDecks` on Macs without the task queue.
+    var untaskedRecentDoneDecks: [(deck: DeckSummary, connection: DaemonConnection)] {
+        recentDoneDecks.filter { $0.connection.humanTasksSupported != true }
+    }
+
+    /// Open tasks for people across connected machines, in queue order (overdue
+    /// first, then by due time, then newest).
+    var openTasks: [(task: TaskSummary, connection: DaemonConnection)] {
+        tasks { $0.isOpen }
+    }
+
+    /// Closed tasks the Macs still list (done, cancelled, expired), newest first.
+    var closedTasks: [(task: TaskSummary, connection: DaemonConnection)] {
+        tasks { !$0.isOpen }
+    }
+
+    private func tasks(_ keep: (TaskSummary) -> Bool) -> [(task: TaskSummary, connection: DaemonConnection)] {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        return all.filter { $0.state == .connected && $0.humanTasksSupported == true }
+            .flatMap { c in c.humanTasks.filter(keep).map { (task: $0, connection: c) } }
+            .sorted { TaskOrdering.precedes($0.task, $1.task, nowMs: now) }
+    }
+
     func refreshDecks() async {
         for c in all where c.state == .connected {
             await c.refreshDecks()
