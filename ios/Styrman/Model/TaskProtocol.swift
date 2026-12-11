@@ -564,6 +564,18 @@ enum TaskAnswerValue {
         return .object(o)
     }
 
+    /// What the comment box should start with: the earlier comment only when it
+    /// asked for changes (an approval's comment, or none, starts empty).
+    static func commentPrefill(_ value: JSONValue?) -> String {
+        guard let (d, c) = decision(value), d == .requestChanges else { return "" }
+        return c
+    }
+
+    /// The comment an Approve sends: only text the user changed from the prefill.
+    static func approveComment(_ comment: String, prefill: String) -> String {
+        comment == prefill ? "" : comment
+    }
+
     static func decision(_ value: JSONValue?) -> (Decision, String)? {
         guard let d = value?["decision"]?.string, let decision = Decision(rawValue: d) else { return nil }
         return (decision, value?["comment"]?.string ?? "")

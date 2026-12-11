@@ -171,7 +171,7 @@ struct MorningBrief: Codable, Equatable, Sendable {
     /// Decoded but not encoded (the app never sends a brief).
     private enum ExtraKeys: String, CodingKey { case tasks }
 
-    var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty && nights.isEmpty }
+    var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty && nights.isEmpty && tasks.isEmpty }
 
     /// "4 sessions worked, 2 waiting for you, 1 broke", as the push says it.
     static func headline(worked: Int, waiting: Int, broke: Int) -> String {

@@ -46,9 +46,9 @@ extension DaemonConnection {
         guard status == 200 else { throw Self.taskFailure(status, data) }
         let progress = try DeckJSON.decoder.decode(DeckAnswerResponse.self, from: data)
         if let idx = humanTasks.firstIndex(where: { $0.id == id }) {
-            humanTasks[idx].answered = progress.answered
-            humanTasks[idx].total = progress.total
-            humanTasks[idx].state = progress.state
+            if humanTasks[idx].answered != progress.answered { humanTasks[idx].answered = progress.answered }
+            if humanTasks[idx].total != progress.total { humanTasks[idx].total = progress.total }
+            if humanTasks[idx].state != progress.state { humanTasks[idx].state = progress.state }
         }
         return progress
     }
@@ -91,7 +91,8 @@ extension DaemonConnection {
         #endif
         guard state == .connected, credentials != nil || isDemo else { return }
         do {
-            humanTasks = try await fetchTasks()
+            let fresh = try await fetchTasks()
+            if fresh != humanTasks { humanTasks = fresh }
         } catch {
             if humanTasksSupported == false { humanTasks = [] }
             // Otherwise a transient failure: keep what we had.
@@ -114,13 +115,13 @@ extension DaemonConnection {
 
     private func setLocalTaskClaim(_ id: String, _ claim: InboxClaim?) {
         if let idx = humanTasks.firstIndex(where: { $0.id == id }) {
-            humanTasks[idx].claim = claim
+            if humanTasks[idx].claim != claim { humanTasks[idx].claim = claim }
         }
     }
 
     private func upsertLocalTask(_ summary: TaskSummary) {
         if let idx = humanTasks.firstIndex(where: { $0.id == summary.id }) {
-            humanTasks[idx] = summary
+            if humanTasks[idx] != summary { humanTasks[idx] = summary }
         }
     }
 

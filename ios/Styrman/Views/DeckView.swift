@@ -353,9 +353,9 @@ final class DeckController {
             connection.decks[idx] = updated
         }
         if let idx = connection.humanTasks.firstIndex(where: { $0.id == detail.id }) {
-            connection.humanTasks[idx].answered = answered
-            connection.humanTasks[idx].total = totalCount
-            connection.humanTasks[idx].state = newState
+            if connection.humanTasks[idx].answered != answered { connection.humanTasks[idx].answered = answered }
+            if connection.humanTasks[idx].total != totalCount { connection.humanTasks[idx].total = totalCount }
+            if connection.humanTasks[idx].state != newState { connection.humanTasks[idx].state = newState }
         }
     }
 }

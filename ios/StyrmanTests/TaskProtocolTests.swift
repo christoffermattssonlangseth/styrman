@@ -218,6 +218,8 @@ struct TaskProtocolTests {
         #expect(brief.tasks.first?.kind == .approve)
         let old = try JSONDecoder().decode(MorningBrief.self, from: Data(#"{"since_ms":1,"until_ms":2}"#.utf8))
         #expect(old.tasks.isEmpty)
+        #expect(old.isEmpty)
+        #expect(!brief.isEmpty)
     }
 
     // MARK: Answers
@@ -296,6 +298,12 @@ struct TaskProtocolTests {
         #expect(withComment == .object(["decision": .string("approve"), "comment": .string("Nice")]))
         // Request changes needs a comment.
         #expect(TaskAnswerValue.approve(.requestChanges, comment: " ") == nil)
+        let earlier = TaskAnswerValue.approve(.requestChanges, comment: "Fix the title")
+        let prefill = TaskAnswerValue.commentPrefill(earlier)
+        #expect(prefill == "Fix the title")
+        #expect(TaskAnswerValue.approveComment(prefill, prefill: prefill) == "")
+        #expect(TaskAnswerValue.approveComment("Looks good", prefill: prefill) == "Looks good")
+        #expect(TaskAnswerValue.commentPrefill(TaskAnswerValue.approve(.approve, comment: "Nice")) == "")
         let changes = try #require(TaskAnswerValue.approve(.requestChanges, comment: " Fix the legend "))
         #expect(try object(TaskAnswerRequest(id: "report", answer: changes))
                 == ["id": "report", "answer": ["decision": "request_changes", "comment": "Fix the legend"]] as NSDictionary)

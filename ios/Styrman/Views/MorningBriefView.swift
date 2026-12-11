@@ -118,10 +118,11 @@ struct MorningBriefView: View {
         if !brief.tasks.isEmpty {
             Section("Tasks for you") {
                 ForEach(brief.tasks) { t in
-                    let overdue = t.isOverdue(nowMs: brief.untilMs)
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    let overdue = t.isOverdue(nowMs: nowMs)
                     row(symbol: t.kind.symbol, tint: overdue ? Theme.error : Theme.accent, title: t.title,
                         detail: t.detailLine,
-                        trailing: t.dueMs.map { TaskDue.text(dueMs: $0, nowMs: brief.untilMs) }) {
+                        trailing: t.dueMs.map { TaskDue.text(dueMs: $0, nowMs: nowMs) }) {
                         openTask(t, c)
                     }
                 }

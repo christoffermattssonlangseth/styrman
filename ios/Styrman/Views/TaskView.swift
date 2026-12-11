@@ -170,6 +170,8 @@ final class TaskController {
 
     func release() {
         images.removeAll(keepingCapacity: false)
+        imageLoads.removeAll()
+        failedImages.removeAll()
         attachment = nil
         if let connection { Task { await connection.refreshHumanTasks() } }
     }
@@ -346,7 +348,7 @@ struct TaskView: View {
             } label: {
                 Label("Previous", systemImage: "chevron.left")
             }
-            .disabled(ctrl.index == 0)
+            .disabled(ctrl.index == 0 || ctrl.sending)
             .keyboardShortcut(.leftArrow, modifiers: .command)
             Spacer()
             if ctrl.sending { ProgressView().controlSize(.small) }
@@ -361,7 +363,7 @@ struct TaskView: View {
             } label: {
                 Label("Next", systemImage: "chevron.right").labelStyle(TrailingIconLabelStyle())
             }
-            .disabled(ctrl.index + 1 >= detail.items.count && ctrl.answeredCount < detail.items.count)
+            .disabled(ctrl.sending || (ctrl.index + 1 >= detail.items.count && ctrl.answeredCount < detail.items.count))
             .keyboardShortcut(.rightArrow, modifiers: .command)
         }
         .font(.subheadline.weight(.semibold))
@@ -504,7 +506,10 @@ struct TaskPickView: View {
         } else {
             selected = [id]
             // One choice answers right away, like a swipe; going back changes it.
-            Task { if let v = TaskAnswerValue.pick([id], multiple: false) { _ = await submit(v) } }
+            Task {
+                guard let v = TaskAnswerValue.pick([id], multiple: false) else { return }
+                if await submit(v) == false { selected = TaskAnswerValue.pickedIds(answer) }
+            }
         }
     }
 
@@ -717,6 +722,11 @@ struct TaskApproveView: View {
     @State private var showPreview = false
     @State private var triedChanges = false
 
+    /// The earlier comment is prefilled only when it asked for changes.
+    private var prefill: String {
+        TaskAnswerValue.commentPrefill(answer)
+    }
+
     private var fileName: String {
         if let file, !file.isEmpty { return (file as NSString).lastPathComponent }
         if let result { return "Result, version \(result.version)" }
@@ -780,7 +790,10 @@ struct TaskApproveView: View {
                 }
                 .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: true))
                 Button {
-                    guard let v = TaskAnswerValue.approve(.approve, comment: comment) else { return }
+                    // Only a comment typed for this decision: not the one carried over
+                    // from an earlier request for changes.
+                    let typed = TaskAnswerValue.approveComment(comment, prefill: prefill)
+                    guard let v = TaskAnswerValue.approve(.approve, comment: typed) else { return }
                     Task { _ = await submit(v) }
                 } label: {
                     Label("Approve", systemImage: "checkmark").frame(maxWidth: .infinity)
@@ -790,7 +803,7 @@ struct TaskApproveView: View {
             }
             .disabled(!controller.isOpen)
         }
-        .onAppear { comment = previous?.1 ?? "" }
+        .onAppear { comment = prefill }
         .sheet(isPresented: $showPreview) {
             if let a = controller.attachment, a.item == n {
                 TaskAttachmentPreview(name: fileName, data: a.data, mime: a.mime)
