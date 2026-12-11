@@ -832,6 +832,11 @@ struct SessionDetailView: View {
                             Label(why, systemImage: "ruler")
                         }
                     }
+                    if let escalation = summary.ladder?.label {
+                        Section("Escalation ladder") {
+                            Label(escalation, systemImage: "arrow.up.right")
+                        }
+                    }
                     Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }
                     if !connection.isDemo {
                         Toggle(isOn: Binding(get: { speaker.autoRead }, set: { on in

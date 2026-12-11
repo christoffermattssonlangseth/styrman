@@ -2553,6 +2553,7 @@ dependencies = [
  "styr-adapter-codex",
  "styr-adapter-pty",
  "styr-core",
+ "styr-testkit",
  "subtle",
  "tempfile",
  "thiserror",

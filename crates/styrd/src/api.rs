@@ -1506,6 +1506,8 @@ pub(crate) fn submit_phone_start(
                 parent: None,
                 workspace: None,
                 base: None,
+                ladder_minutes: None,
+                ladder_commit: None,
                 size: crate::daemon::sizes::SizeRequest {
                     size,
                     model,

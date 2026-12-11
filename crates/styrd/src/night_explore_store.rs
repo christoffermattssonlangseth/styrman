@@ -77,6 +77,8 @@ pub struct AttemptRecord {
     /// cleaned up on its own.
     #[serde(default)]
     pub left_branch: bool,
+    #[serde(default)]
+    pub(crate) ladder_retry: Option<crate::daemon::ladder::Retry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -286,6 +288,7 @@ mod tests {
             used_ms: 0,
             eval_changed: None,
             left_branch: false,
+            ladder_retry: None,
         }
     }
 

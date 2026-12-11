@@ -5,7 +5,7 @@ mod config;
 
 use super::{Daemon, sizes::SizeRequest, worktrees::repo_top};
 use crate::api::Need;
-use crate::launcher::{folder_entries, inside_home, launchable_agents, open_terminal, random_hex};
+use crate::launcher::{folder_entries, inside_home, launchable_agents, open_terminal};
 use crate::policy::{Mode, Person, Role, WorkspaceAccess, WorkspaceAction, authorize_workspace};
 use crate::store::Store;
 use anyhow::{Context, Result, ensure};
@@ -441,39 +441,25 @@ impl Daemon {
             runner_id: runner.id.clone(),
             started_ms: now_ms(),
         };
-        let device = runner.device.clone();
         let cwd = &reference.repo;
-        let owner = runner.owner.as_deref();
-        let session = if file.form.worktree {
-            self.start_worktree_session_with(
-                agent,
-                cwd,
-                None,
-                Some(instructions),
-                device,
-                None,
-                owner,
-                size,
-                Some(submission),
-                false,
-                open,
-            )?
-        } else {
-            self.launch_at_with_id(
-                agent,
-                inside_home(Path::new(cwd))?,
-                Some(instructions),
-                device,
-                None,
-                owner,
-                random_hex(),
-                size,
-                Some(submission),
-                None,
-                false,
-                open,
-            )?
-        };
+        let spec = super::ladder::Standalone::resolve(
+            Path::new(cwd),
+            None,
+            instructions,
+            runner.device.clone(),
+            runner.owner.clone(),
+            None,
+        )?;
+        let session = self.start_standalone_ladder(
+            agent,
+            size.context("form ladder needs a routed model size")?,
+            file.ladder_stuck_minutes,
+            spec,
+            Some(submission),
+            file.form.worktree,
+            false,
+            open,
+        )?;
         let mut entry = AuditEntry::new(
             AuditKind::StartSession,
             format!("ran form {} in {cwd}", reference.slug),
@@ -731,6 +717,12 @@ mod tests {
         assert_eq!(
             d.summary(&session).unwrap().unwrap().form_title.as_deref(),
             Some("Analyse microscopy batch")
+        );
+        let history = d.summary(&session).unwrap().unwrap().ladder.unwrap();
+        assert_eq!(history.steps.len(), 1);
+        assert_eq!(
+            history.stuck_minutes,
+            super::super::ladder::DEFAULT_STUCK_MINUTES
         );
 
         let changed = write(&repo, &approved.replace("DAPI", "Cy5"));

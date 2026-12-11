@@ -25,12 +25,18 @@ struct Definition {
     size: SizeAsk,
     #[serde(default)]
     worktree: bool,
+    #[serde(default = "default_ladder_minutes")]
+    ladder_stuck_minutes: u32,
     #[serde(default)]
     allow_edit: bool,
     instructions: String,
     runners: Option<Vec<String>>,
     #[serde(default)]
     fields: Vec<Field>,
+}
+
+fn default_ladder_minutes() -> u32 {
+    super::super::ladder::DEFAULT_STUCK_MINUTES
 }
 
 fn auto_size() -> SizeAsk {
@@ -42,6 +48,7 @@ pub(super) struct FormFile {
     pub source: String,
     pub instructions: String,
     pub runners: Option<Vec<String>>,
+    pub ladder_stuck_minutes: u32,
 }
 
 impl FormFile {
@@ -76,11 +83,16 @@ impl FormFile {
             agent,
             size,
             worktree,
+            ladder_stuck_minutes,
             allow_edit,
             instructions,
             runners,
             mut fields,
         } = toml::from_str(&source)?;
+        ensure!(
+            ladder_stuck_minutes > 0,
+            "ladder_stuck_minutes must be positive"
+        );
         let agent: AgentKind = agent.parse().map_err(anyhow::Error::msg)?;
         ensure!(
             agent != AgentKind::Pty,
@@ -161,6 +173,7 @@ impl FormFile {
             source,
             instructions,
             runners,
+            ladder_stuck_minutes,
         })
     }
 

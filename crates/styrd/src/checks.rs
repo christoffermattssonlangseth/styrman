@@ -838,6 +838,15 @@ impl Daemon {
         let Some(me) = self.checks.daemon() else {
             return;
         };
+        // A ladder runner checks the attempt itself, before deciding whether to retry.
+        if self.ladder_history(&rec.id).is_some_and(|h| {
+            h.steps
+                .iter()
+                .any(|s| s.session == rec.id && s.outcome.is_none())
+        }) {
+            self.checks.state().starts.remove(&rec.id);
+            return;
+        }
         // A recurring job's run checks its worktree itself when it ends.
         if self
             .lock()
@@ -920,6 +929,35 @@ impl Daemon {
         }
     }
 
+    /// A standalone ladder verifies its first turn with the same check result
+    /// and timeline machinery as an ordinary automatic check. The original
+    /// repository supplies the explicit check commands, not the attempt.
+    pub(super) fn ladder_session_checks(
+        self: &Arc<Self>,
+        session: &SessionId,
+        tree: &Path,
+        repo: &Path,
+    ) -> Option<styr_core::jobs::JobChecks> {
+        if !repo.join(styr_core::checks::CONFIG_PATH).is_file() {
+            return None;
+        }
+        let plan = plan_for(repo);
+        if plan.config_off {
+            return None;
+        }
+        let rec = self.lock().store.session(session).ok().flatten()?;
+        let job = Job {
+            session: Some(session.clone()),
+            native: Some(rec.native),
+            turn_seq: None,
+        };
+        let run = self.checks_run_once(tree, &plan, &job);
+        Some(styr_core::jobs::JobChecks {
+            state: run.brief.state,
+            summary: run.brief.summary,
+        })
+    }
+
     fn checks_run_once(self: &Arc<Self>, root: &Path, plan: &Plan, job: &Job) -> ChecksRun {
         let mut run = ChecksRun {
             brief: ChecksBrief {
@@ -999,6 +1037,15 @@ impl Daemon {
     /// [`MAX_SEND_BACKS`] times in a row per session, so it can't loop forever).
     fn checks_send_back(&self, run: &ChecksRun, tail: &Tail) {
         let Some(session) = &run.session else { return };
+        // The ladder owns the retry. Sending the failure back to the cheap
+        // attempt could keep it working while the stronger attempt starts.
+        if self.ladder_history(session).is_some_and(|h| {
+            h.steps
+                .iter()
+                .any(|s| s.session == *session && s.outcome.is_none())
+        }) {
+            return;
+        }
         if !run.brief.state.is_bad() {
             self.checks.state().send_backs.remove(session);
             return;

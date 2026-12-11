@@ -1197,6 +1197,9 @@ fn outcome_for(options: &[PermissionOption], allow: bool) -> PermissionOutcome {
 pub(crate) fn classify(a: &AttemptRecord) -> (bool, String) {
     let log = a.log.as_deref().map(parse_log).unwrap_or_default();
     let note = a.a.note.clone();
+    if a.ladder_retry.is_some() && a.a.state == "failed" {
+        return (false, note.unwrap_or_else(|| "ladder retry failed".into()));
+    }
     match log.lead {
         Some(true) => (
             true,
@@ -1902,6 +1905,7 @@ impl Daemon {
             used_ms: 0,
             eval_changed: None,
             left_branch: false,
+            ladder_retry: None,
         };
         let mut out = vec![];
         for (number, id, text) in ideas {
@@ -2527,10 +2531,13 @@ impl Daemon {
         plan: &Plan,
         a: &AttemptRecord,
     ) -> Result<(AgentKind, styr_core::size::SizeChoice)> {
+        if let Some(r) = &a.ladder_retry {
+            return Ok((a.a.agent, r.choice.clone()));
+        }
         self.route_start(
             a.a.agent,
             &super::super::sizes::SizeRequest::sized(plan.size),
-            (plan.routing || plan.size.is_some()).then_some(a.direction.as_str()),
+            (plan.routing || plan.ladder || plan.size.is_some()).then_some(a.direction.as_str()),
         )
     }
 
@@ -2605,15 +2612,32 @@ impl Daemon {
             a.nth,
             a.of,
             &a.base,
-            a.a.minutes,
+            a.a.minutes
+                .saturating_sub((a.used_ms / 60_000) as u32)
+                .max(1),
             &plan.unattended_rules(),
             plan.eval.as_deref(),
         );
+        let prompt = if plan.ladder {
+            super::super::ladder::instructed(&prompt)
+        } else {
+            prompt
+        };
+        let prompt = if let Some(retry) = &a.ladder_retry {
+            retry.prompt(&prompt)
+        } else {
+            prompt
+        };
         let stem = format!(
-            "night/{}/{}-{}",
+            "night/{}/{}-{}{}",
             file_safe(&n.name),
             a.a.index + 1,
-            crate::budget::agent_name(actual)
+            crate::budget::agent_name(actual),
+            if a.ladder_retry.is_some() {
+                "-retry"
+            } else {
+                ""
+            },
         );
         let session = if let Some(launcher) = self.explore.launcher.get() {
             let session = launcher(self, actual, folder, &a.base, &a.base_commit, stem, prompt)?;
@@ -2646,7 +2670,7 @@ impl Daemon {
                 DeviceId::from(DEVICE),
                 None,
                 None,
-                size,
+                size.clone(),
                 Some(stem),
                 None,
                 false,
@@ -2670,6 +2694,15 @@ impl Daemon {
         let record = self
             .session_branch_record(&session)?
             .context("the attempt's session has no own branch")?;
+        if plan.ladder {
+            self.record_ladder_step(
+                &session,
+                size.as_ref().context("ladder needs a routed size")?,
+                plan.ladder_stuck_minutes,
+                a.ladder_retry.as_ref(),
+            )?;
+            self.record_ladder_location(&session, &record.info.branch, Some(&record.tree))?;
+        }
         let _ = self.rename_shared(
             &session,
             &format!("night {} · {}", n.name, one_line(&a.a.title, 50)),
@@ -2706,13 +2739,14 @@ impl Daemon {
         let now = now_ms();
         let used = a.a.started_ms.map_or(0, |s| (now - s).max(0));
         let mut rec = a.clone();
-        rec.used_ms = used;
+        rec.used_ms += used;
         rec.a.finished_ms = Some(now);
         rec.a.progress = 1.0;
         let (state, mut why) = match &end {
             End::Idle(_) => ("done", None),
             End::SessionEnded => ("done", None),
             End::Budget => ("stopped", None),
+            End::Stuck(m) => ("failed", Some(m.clone())),
             End::TurnFailed(m) => (
                 "failed",
                 Some(format!("its turn failed: {}", one_line(m, 120))),
@@ -2743,7 +2777,23 @@ impl Daemon {
             // Before any git command there: its links are git's own, and its
             // commits are in the repository's store.
             if let Some(s) = &session {
-                self.wait_gone(std::slice::from_ref(s), AGENT_GONE);
+                self.wait_gone(
+                    std::slice::from_ref(s),
+                    if plan.ladder {
+                        Duration::from_secs(25)
+                    } else {
+                        AGENT_GONE
+                    },
+                );
+                if plan.ladder && self.attempt_alive(s) {
+                    let reason = "the first attempt did not stop; kept its tree for inspection";
+                    self.ladder_abandon(s, reason)?;
+                    rec.a.state = "failed".into();
+                    rec.a.note = Some(reason.into());
+                    rec.a.outcome = Some("dead_end".into());
+                    self.update_attempt(&n.id, index, |a| *a = rec)?;
+                    return Ok(());
+                }
             }
             let tampered = match self.import_attempt(repo, &tree, &branch) {
                 Some(why) => Some(why),
@@ -2770,9 +2820,10 @@ impl Daemon {
             }
             rec.commits =
                 commit_count(repo, &rec.base_commit, &format!("refs/heads/{branch}")).unwrap_or(0);
-            if rec.commits > 0
+            if (rec.commits > 0 || (plan.ladder && matches!(end, End::Idle(_))))
                 && tree.exists()
                 && !rec.left_branch
+                && (!plan.ladder || repo.join(styr_core::checks::CONFIG_PATH).is_file())
                 && let Some(c) = self.night_checks(repo, &tree)
             {
                 rec.checks_state = Some(c.state.as_str().to_owned());
@@ -2799,6 +2850,79 @@ impl Daemon {
                     Ok(m) => rec.eval = m,
                     Err(e) => rec.eval_error = Some(e),
                 }
+            }
+        }
+        if let Some(s) = &session
+            && self.ladder_history(s).is_some()
+        {
+            let failure = match &end {
+                End::Stuck(why) => Some(why.clone()),
+                End::Idle(_) => self
+                    .ladder_problem(
+                        s,
+                        a.a.started_ms.unwrap_or(now),
+                        now,
+                        plan.ladder_stuck_minutes,
+                    )
+                    .or_else(|| {
+                        matches!(rec.checks_state.as_deref(), Some("failed" | "timed_out")).then(
+                            || {
+                                format!(
+                                    "checks failed: {}",
+                                    rec.checks.as_deref().unwrap_or("failed")
+                                )
+                            },
+                        )
+                    }),
+                End::TurnFailed(_) | End::SessionEnded => self.ladder_problem(
+                    s,
+                    a.a.started_ms.unwrap_or(now),
+                    now,
+                    plan.ladder_stuck_minutes,
+                ),
+                _ => None,
+            };
+            if !rec.left_branch
+                && (matches!(end, End::Idle(_) | End::Stuck(_))
+                    || (matches!(end, End::TurnFailed(_) | End::SessionEnded) && failure.is_some()))
+            {
+                let retry = self
+                    .pending_ladder_retry(s)
+                    .or(self.ladder_finish(s, failure.as_deref())?);
+                if let Some(retry) = retry
+                    && rec.used_ms < i64::from(rec.a.minutes) * 60_000
+                    && !self.attempt_alive(s)
+                {
+                    // Keep the first attempt's tree and branch on its session.
+                    // Only the second step becomes the night attempt's result.
+                    rec.ladder_retry = Some(retry);
+                    rec.a.state = "waiting".into();
+                    rec.a.note = Some("escalation ladder · waiting for usage".into());
+                    rec.a.session = None;
+                    rec.a.branch = None;
+                    rec.a.started_ms = None;
+                    rec.a.finished_ms = None;
+                    rec.a.progress = 0.0;
+                    rec.a.outcome = None;
+                    rec.worktree = None;
+                    rec.log = None;
+                    rec.commits = 0;
+                    rec.checks_state = None;
+                    rec.checks = None;
+                    rec.eval.clear();
+                    rec.eval_error = None;
+                    rec.result_ids.clear();
+                    rec.summary = None;
+                    rec.eval_changed = None;
+                    self.update_attempt(&n.id, index, |a| *a = rec)?;
+                    return Ok(());
+                }
+                if failure.is_some() {
+                    rec.a.state = "failed".into();
+                    rec.a.note = failure;
+                }
+            } else {
+                self.ladder_abandon(s, rec.a.note.as_deref().unwrap_or("stopped"))?;
             }
         }
         let (lead, _) = classify(&rec);
@@ -2951,7 +3075,7 @@ impl Daemon {
                 .attempts
                 .iter()
                 .map(|a| match (a.a.state.as_str(), a.a.started_ms) {
-                    ("running", Some(s)) => (now - s).max(0),
+                    ("running", Some(s)) => a.used_ms + (now - s).max(0),
                     _ => a.used_ms,
                 })
                 .sum();
@@ -2963,18 +3087,43 @@ impl Daemon {
             for a in &e.attempts {
                 let index = a.a.index;
                 match a.a.state.as_str() {
+                    "waiting" if finishing.has(index) => {}
                     "waiting" => {
                         use styr_core::usage::{StartChoice, StartState};
                         let mut queued = None;
                         let mut substitute = None;
+                        let mut ladder_queue = None;
                         let skip = if stop_now || out_of_total {
-                            let key = format!("night-{id}-{index}");
+                            let key = a.ladder_retry.as_ref().map_or_else(
+                                || format!("night-{id}-{index}"),
+                                |r| format!("ladder-{}", r.previous),
+                            );
                             let _ = self.decide_start(&key, None, StartChoice::Cancel, now);
                             Some(if stop_now {
                                 "the night stopped before it started".to_owned()
                             } else {
                                 "the night's total budget was used up".to_owned()
                             })
+                        } else if let Some(retry) = &a.ladder_retry {
+                            match self.claim_ladder_start(
+                                &retry.previous,
+                                a.a.agent,
+                                true,
+                                self.explore.launcher.get().is_some(),
+                                share,
+                            ) {
+                                Ok(Some(key)) => {
+                                    ladder_queue = Some(key);
+                                    substitute = Some((
+                                        a.a.agent,
+                                        String::new(),
+                                        Some((a.a.agent, retry.choice.clone())),
+                                    ));
+                                    None
+                                }
+                                Ok(None) => continue,
+                                Err(e) => Some(format!("ladder retry not started: {e:#}")),
+                            }
                         } else {
                             let routed = self.attempt_route(plan, a)?;
                             let (d, id, title, rec, queue_route) =
@@ -3036,18 +3185,31 @@ impl Daemon {
                             )
                         })
                         .await?;
-                        if let Some(start) = queued.as_ref() {
+                        if let Some(key) = ladder_queue
+                            .as_deref()
+                            .or_else(|| queued.as_ref().map(|s| s.id.as_str()))
+                        {
                             let result = launched
                                 .as_ref()
                                 .map(|(session, ..)| session.clone())
                                 .map_err(|error| anyhow::anyhow!("{error:#}"));
-                            self.complete_usage_start(&start.id, now_ms(), result)?;
+                            self.complete_usage_start(key, now_ms(), result)?;
                         }
                         match launched {
                             Ok((session, branch, tree, base_commit)) => {
-                                let at = now_ms();
+                                seen.remove(&index);
+                                grace_until.remove(&index);
+                                let at = if plan.ladder {
+                                    self.summary(&session)?
+                                        .map_or_else(now_ms, |s| s.created_ms)
+                                } else {
+                                    now_ms()
+                                };
                                 self.update_attempt(id, index, |a| {
                                     a.a.state = "running".into();
+                                    if a.ladder_retry.is_some() {
+                                        a.a.note = None;
+                                    }
                                     a.a.agent = actual;
                                     a.a.session = Some(session.to_string());
                                     a.a.branch = Some(branch);
@@ -3103,7 +3265,7 @@ impl Daemon {
                                 end = Some(End::Gone);
                             }
                         }
-                        if end.is_none() && now - since >= a.a.minutes as i64 * 60_000 {
+                        if end.is_none() && a.used_ms + now - since >= a.a.minutes as i64 * 60_000 {
                             end = Some(End::Budget);
                             note = Some(format!("stopped at its {} minutes", a.a.minutes));
                         }
@@ -3122,8 +3284,15 @@ impl Daemon {
                             end = Some(End::Budget);
                             note = Some(format!("stopped: {w}"));
                         }
+                        if end.is_none()
+                            && plan.ladder
+                            && let Some(reason) =
+                                self.ladder_problem(&session, since, now, plan.ladder_stuck_minutes)
+                        {
+                            end = Some(End::Stuck(reason));
+                        }
                         if let Some(end) = end {
-                            self.halt_attempt(&session, matches!(end, End::Budget));
+                            self.halt_attempt(&session, matches!(end, End::Budget | End::Stuck(_)));
                             ending.push((index, end, note));
                         }
                     }

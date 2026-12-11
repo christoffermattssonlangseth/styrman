@@ -511,7 +511,14 @@ impl Daemon {
             Ok(current.shared && !samples.is_empty())
         })();
         match result {
-            Ok(true) => self.notify_session_changed(id),
+            Ok(true) => {
+                self.notify_session_changed(id);
+                if let Some(history) = self.ladder_history(id) {
+                    for step in history.steps.iter().filter(|step| step.session != *id) {
+                        self.notify_session_changed(&step.session);
+                    }
+                }
+            }
             Err(e) => tracing::warn!(session=%id, %e, "accounting transcript"),
             _ => {}
         }

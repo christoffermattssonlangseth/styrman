@@ -152,6 +152,7 @@ pub async fn run_with_adapters(
     if let Err(error) = daemon.recover_usage_queue() {
         tracing::warn!(%error, "could not recover queued usage starts");
     }
+    daemon.resume_standalone_ladders();
     daemon.resume_nights();
     let dispatcher = tokio::spawn(daemon::pipeline::run(daemon.clone(), stop_rx.clone()));
     let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));

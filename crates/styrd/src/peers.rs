@@ -192,6 +192,8 @@ impl Daemon {
                     workspace: workspace.map(str::to_owned),
                     worktree: false,
                     base: None,
+                    ladder_minutes: None,
+                    ladder_commit: None,
                     size: crate::daemon::sizes::SizeRequest {
                         pin_agent: true,
                         ..size.clone()
@@ -399,6 +401,7 @@ impl Daemon {
         workspace: Option<String>,
         worktree: bool,
         base: Option<String>,
+        ladder_minutes: Option<u32>,
         size: crate::daemon::sizes::SizeRequest,
         wait_ok: bool,
         terminal: bool,
@@ -425,6 +428,8 @@ impl Daemon {
                 workspace,
                 worktree,
                 base,
+                ladder_minutes,
+                ladder_commit: None,
                 size,
                 size_prompt: None,
                 routed: None,

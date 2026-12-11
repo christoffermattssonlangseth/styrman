@@ -210,9 +210,18 @@ impl Store {
         id: &SessionId,
         since: i64,
     ) -> Result<Vec<(Option<String>, Tokens)>> {
-        let mut stmt=self.conn.prepare("SELECT model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write) FROM token_samples WHERE session=?1 AND at>=?2 GROUP BY model")?;
+        self.token_totals_through(id, since, i64::MAX)
+    }
+
+    pub(crate) fn token_totals_through(
+        &self,
+        id: &SessionId,
+        since: i64,
+        through: i64,
+    ) -> Result<Vec<(Option<String>, Tokens)>> {
+        let mut stmt=self.conn.prepare("SELECT model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write) FROM token_samples WHERE session=?1 AND at>=?2 AND at<=?3 GROUP BY model")?;
         Ok(stmt
-            .query_map(params![id.as_str(), since], |r| {
+            .query_map(params![id.as_str(), since, through], |r| {
                 Ok((
                     r.get(0)?,
                     Tokens {

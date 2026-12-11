@@ -99,6 +99,8 @@ pub(crate) mod task;
 pub(crate) mod forms;
 #[path = "jobs.rs"]
 pub(crate) mod jobs;
+#[path = "ladder.rs"]
+pub(crate) mod ladder;
 #[path = "night.rs"]
 pub(crate) mod night;
 #[path = "results.rs"]
@@ -1100,6 +1102,7 @@ impl Daemon {
             own_branch_repo: own_branch.map(|b| b.info.repo),
             form_title: inner.store.session_form_title(&rec.id).ok().flatten(),
             token_usage: None,
+            ladder: inner.store.ladder_history(&rec.id).ok().flatten(),
             size: inner
                 .store
                 .size_record(&rec.id)
@@ -1141,7 +1144,7 @@ impl Daemon {
         let prices = self.token_prices();
         let g = self.lock();
         let recs = g.store.sessions()?;
-        let mut totals = g.store.all_token_totals(i64::MIN).unwrap_or_else(|e| {
+        let totals = g.store.all_token_totals(i64::MIN).unwrap_or_else(|e| {
             tracing::warn!(%e, "could not load session token totals");
             Default::default()
         });
@@ -1150,8 +1153,24 @@ impl Daemon {
             .filter(|r| include_unshared || r.shared)
             .map(|r| {
                 let mut s = Self::summary_of(&g, r);
-                if let Some(counts) = totals.remove(&s.id) {
-                    s.token_usage = tokens::breakdown(&prices, counts).0;
+                if let Some(counts) = totals.get(&s.id) {
+                    s.token_usage = tokens::breakdown(&prices, counts.clone()).0;
+                }
+                if let Some(history) = &mut s.ladder {
+                    for step in &mut history.steps {
+                        let counts = match step.finished_ms {
+                            Some(at) => g
+                                .store
+                                .token_totals_through(&step.session, i64::MIN, at)
+                                .ok(),
+                            None => totals.get(&step.session).cloned(),
+                        };
+                        if let Some(counts) = counts
+                            && let Some(usage) = tokens::breakdown(&prices, counts).0
+                        {
+                            step.token_usage = Some(usage);
+                        }
+                    }
                 }
                 s
             })
@@ -1202,6 +1221,19 @@ impl Daemon {
                 let mut s = Self::summary_of(&g, r);
                 if let Ok(counts) = g.store.token_totals(id, i64::MIN) {
                     s.token_usage = tokens::breakdown(&prices, counts).0;
+                }
+                if let Some(history) = &mut s.ladder {
+                    for step in &mut history.steps {
+                        if let Ok(counts) = g.store.token_totals_through(
+                            &step.session,
+                            i64::MIN,
+                            step.finished_ms.unwrap_or(i64::MAX),
+                        ) {
+                            if let Some(usage) = tokens::breakdown(&prices, counts).0 {
+                                step.token_usage = Some(usage);
+                            }
+                        }
+                    }
                 }
                 Some(s)
             } else {
@@ -3324,6 +3356,7 @@ impl Daemon {
                 subject,
             } => self.set_person_identity(&person, &provider, &subject),
             Request::StartWorktreeSession {
+                ladder_minutes,
                 agent,
                 auto_agent,
                 cwd,
@@ -3345,6 +3378,7 @@ impl Daemon {
                     cmux_workspace,
                     true,
                     base,
+                    ladder_minutes,
                     sizes::SizeRequest {
                         size,
                         model,
@@ -3388,6 +3422,7 @@ impl Daemon {
                     launch_id,
                     cmux_workspace,
                     false,
+                    None,
                     None,
                     sizes::SizeRequest {
                         size: if pack && size.is_none() && model.is_none() && effort.is_none() {
