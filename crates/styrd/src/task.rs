@@ -802,7 +802,15 @@ impl Daemon {
         // Record files are replaced atomically. Read the queue snapshot without
         // the operation lock; otherwise every answer/claim waits for all file I/O.
         let mut records = vec![];
-        for mut r in self.task_records()? {
+        let scanned = self.task_records()?;
+        self.deck_folders.warm(
+            &scanned
+                .iter()
+                .filter(|r| r.task.is_none())
+                .map(|r| r.folder.clone())
+                .collect::<Vec<_>>(),
+        );
+        for mut r in scanned {
             let (mut count, mut notice) = self.task_count_and_notice(&r, false);
             if r.is_human_task()
                 && r.closed_state.is_none()

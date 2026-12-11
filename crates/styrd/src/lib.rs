@@ -160,6 +160,10 @@ pub async fn run_with_adapters(
         let api = tokio::spawn(api::run_listeners_ready(
             daemon.clone(), api_cfg, stop_rx.clone(), initial, Some(ready_tx),
         ));
+        {
+            let d = daemon.clone();
+            tokio::task::spawn_blocking(move || d.prime_deck_folders());
+        }
         tracing::info!(socket = %paths.socket.display(), db = %paths.db.display(), "styrd {} ready", styr_core::VERSION);
 
         let serve = async {

@@ -130,12 +130,15 @@ pub(super) fn mime(path: &Path) -> Option<&'static str> {
 // so keep its slot occupied until the OS actually returns. Other folders and
 // the Tokio blocking pool remain independent of it.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const WARM_TIMEOUT: Duration = Duration::from_secs(1);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
 pub(super) struct AnswerSnapshot {
     pub(super) labels: HashMap<String, String>,
     pub(super) modified_ms: Option<i64>,
+    /// False until a read of the folder has succeeded this daemon run.
+    pub(super) known: bool,
 }
 
 #[derive(Default)]
@@ -179,7 +182,10 @@ fn read_answers(path: &Path) -> Result<AnswerSnapshot> {
             // A missing log in an existing folder is normal; a missing volume
             // is not an empty deck.
             std::fs::metadata(path)?;
-            return Ok(AnswerSnapshot::default());
+            return Ok(AnswerSnapshot {
+                known: true,
+                ..Default::default()
+            });
         }
         Err(e) => return Err(e.into()),
     };
@@ -191,6 +197,7 @@ fn read_answers(path: &Path) -> Result<AnswerSnapshot> {
     Ok(AnswerSnapshot {
         labels: current_labels(&text),
         modified_ms,
+        known: true,
     })
 }
 
@@ -310,7 +317,11 @@ impl Folder {
         } else if state.pending.is_some_and(|t| t.elapsed() >= READ_TIMEOUT) {
             state.unreadable(path);
         }
-        (state.answers.clone(), state.notice.clone())
+        let notice = match &state.notice {
+            None if !state.answers.known => Some("Counting answers…".to_owned()),
+            n => n.clone(),
+        };
+        (state.answers.clone(), notice)
     }
 
     fn run<T: Send + 'static>(
@@ -345,6 +356,25 @@ impl DeckFolders {
 
     pub(super) fn snapshot(&self, path: &Path, wait: bool) -> (AnswerSnapshot, Option<String>) {
         self.folder(path).snapshot(path, wait)
+    }
+
+    /// Start the first read of every never-refreshed folder, then wait for them
+    /// together under one shared deadline (never per folder).
+    pub(super) fn warm(&self, paths: &[PathBuf]) {
+        let folders: Vec<_> = paths.iter().map(|p| (p, self.folder(p))).collect();
+        let fresh = |f: &Folder| f.state.lock().unwrap().refreshed.is_none();
+        for (p, f) in &folders {
+            if fresh(f) {
+                f.snapshot(p, false);
+            }
+        }
+        let deadline = Instant::now() + WARM_TIMEOUT;
+        for (p, f) in &folders {
+            let state = f.state.lock().unwrap();
+            if state.refreshed.is_none() {
+                drop(f.wait(state, p, deadline));
+            }
+        }
     }
 
     pub(super) fn run<T: Send + 'static>(
@@ -525,7 +555,7 @@ impl Daemon {
 
     /// Open decks first (oldest first: the one waiting longest), then the latest 20 others.
     pub fn list_decks(&self) -> Result<Vec<DeckSummary>> {
-        let mut all = vec![];
+        let mut records = vec![];
         for e in std::fs::read_dir(self.decks_dir()?)?.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "json")
@@ -533,9 +563,15 @@ impl Daemon {
                 && let Ok(r) = serde_json::from_slice::<Record>(&raw)
                 && r.task.is_none()
             {
-                all.push(self.cached_deck_summary(&r, false));
+                records.push(r);
             }
         }
+        self.deck_folders
+            .warm(&records.iter().map(|r| r.folder.clone()).collect::<Vec<_>>());
+        let all: Vec<_> = records
+            .iter()
+            .map(|r| self.cached_deck_summary(r, false))
+            .collect();
         let (mut open, mut rest): (Vec<_>, Vec<_>) =
             all.into_iter().partition(|d| d.state == DeckState::Open);
         open.sort_by_key(|d| d.created_ms);
@@ -543,6 +579,21 @@ impl Daemon {
         rest.truncate(20);
         open.extend(rest);
         Ok(open)
+    }
+
+    /// Start every known deck folder's first read in the background (no waiting).
+    pub fn prime_deck_folders(&self) {
+        let Ok(dir) = self.decks_dir() else { return };
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json")
+                && let Ok(raw) = std::fs::read(&p)
+                && let Ok(r) = serde_json::from_slice::<Record>(&raw)
+                && r.task.is_none()
+            {
+                self.deck_folders.snapshot(&r.folder, false);
+            }
+        }
     }
 
     pub fn deck_detail(&self, id: &str) -> Result<DeckDetail> {
@@ -907,6 +958,43 @@ mod tests {
         let recovered = d.deck_detail(&second.id).unwrap();
         assert_eq!(recovered.summary.answered, 0);
         assert!(recovered.summary.notice.is_none());
+    }
+
+    #[test]
+    fn first_list_after_restart_counts_real_answers() {
+        let (_dir, d, folder) = setup();
+        let labels = DeckLabels::parse("right=real,left=false").unwrap();
+        let deck = d.create_deck(&folder, labels).unwrap();
+        d.answer_deck(&deck.id, "s1", "real", "phone").unwrap();
+        d.deck_folders.0.lock().unwrap().clear(); // restart
+        let list = d.list_decks().unwrap();
+        assert_eq!(list[0].answered, 1);
+        assert!(list[0].notice.is_none());
+    }
+
+    #[test]
+    fn first_list_after_restart_with_blocked_read_has_notice_and_same_state() {
+        use std::sync::mpsc;
+        let (_dir, d, folder) = setup();
+        let labels = DeckLabels::parse("right=real,left=false").unwrap();
+        let deck = d.create_deck(&folder, labels).unwrap();
+        d.deck_folders.0.lock().unwrap().clear(); // restart
+        let folder = folder.canonicalize().unwrap();
+        let slot = d.deck_folders.folder(&folder);
+        let (release, blocked) = mpsc::channel();
+        let rx = slot
+            .start(&mut slot.state.lock().unwrap(), &folder, true, move |_, _| {
+                let _ = blocked.recv();
+                Ok(((), Some(AnswerSnapshot::default())))
+            })
+            .unwrap();
+        let began = Instant::now();
+        let list = d.list_decks().unwrap();
+        assert!(began.elapsed() < Duration::from_millis(1500));
+        assert_eq!(list[0].state, deck.state);
+        assert_eq!(list[0].notice.as_deref(), Some("Counting answers…"));
+        release.send(()).unwrap();
+        let _ = rx.recv_timeout(Duration::from_secs(1));
     }
 
     #[test]

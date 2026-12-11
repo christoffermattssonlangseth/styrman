@@ -61,7 +61,11 @@ external edits can take a few seconds to appear. If a folder read times out or
 is denied, the summary/detail includes an optional `notice` explaining that
 styrd may need macOS Removable Volumes or Full Disk Access. The last readable
 answers stay cached for this daemon run; after a restart, an unreadable folder's
-answer count is unknown (reported as zero until the first successful refresh).
+answer count is unknown until the first successful refresh. Styrd primes all deck
+folders at start and a list waits at most about 1 s in total for first reads. A folder
+still unknown then keeps its numeric count at 0 for old apps but carries a `notice`
+("Counting answers…", or the privacy notice if the read failed), and its state is never
+derived from the unknown count.
 
 A new deck sends a push with only `"<source> · <total> to review"`: no title, folder, names or
 images. Category `DECK`, with `request` = the deck id in the payload; tapping opens the deck.
