@@ -108,6 +108,53 @@ pub struct RoutingRule {
     pub choice: SizeEntry,
 }
 
+/// Identify the provider of a model name without consulting live agent state.
+pub fn model_agent(model: &str) -> Option<AgentKind> {
+    use AgentKind::*;
+    // Require a version in full IDs, not merely an arbitrary provider prefix.
+    // IDs may have a dated or named suffix; Claude also supports [1m].
+    let id_chars = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
+    };
+    let versioned = |model: &str, prefix: &str| {
+        model
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()) && id_chars(rest))
+    };
+    let claude = model.strip_suffix("[1m]").unwrap_or(model);
+    if ["opus", "sonnet", "haiku", "fable"].contains(&claude)
+        || versioned(claude, "claude-")
+        || [
+            "claude-opus-",
+            "claude-sonnet-",
+            "claude-haiku-",
+            "claude-fable-",
+        ]
+        .iter()
+        .any(|prefix| versioned(claude, prefix))
+    {
+        Some(Claude)
+    } else if versioned(model, "gpt-")
+        || matches!(model, "codex-mini" | "codex-mini-latest")
+        || ["o1", "o3", "o4"].iter().any(|id| {
+            model == *id
+                || model
+                    .strip_prefix(id)
+                    .and_then(|s| s.strip_prefix('-'))
+                    .is_some_and(id_chars)
+        })
+    {
+        Some(Codex)
+    } else {
+        let gemini = model.strip_prefix("models/").unwrap_or(model);
+        (versioned(gemini, "gemini-")
+            || matches!(gemini, "gemini-pro" | "gemini-flash" | "gemini-flash-lite"))
+        .then_some(Antigravity)
+    }
+}
+
 /// Only overrides are stored; new kinds automatically get defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingTable {
@@ -140,8 +187,31 @@ impl RoutingTable {
         model: &str,
         effort: &str,
     ) -> Result<(), String> {
+        if !crate::size::SIZED_AGENTS.contains(&agent) {
+            return Err(format!("{agent} has no routing rules (claude, codex, agy)"));
+        }
+        let model = model.trim();
+        if !matches!(model, "default" | "-")
+            && (!crate::size::safe_name(model) || model_agent(model) != Some(agent))
+        {
+            return Err(format!("unknown model '{model}' for {agent}"));
+        }
+        let normalized = effort.trim().to_ascii_lowercase();
+        let levels: &[&str] = match agent {
+            AgentKind::Claude => &crate::size::CLAUDE_EFFORTS,
+            AgentKind::Codex => &["minimal", "low", "medium", "high", "xhigh"],
+            AgentKind::Antigravity => &["low", "medium", "high"],
+            _ => unreachable!(),
+        };
+        if !matches!(normalized.as_str(), "default" | "-") && !levels.contains(&normalized.as_str())
+        {
+            return Err(format!(
+                "invalid effort '{effort}' for {agent}; use {}",
+                levels.join(", ")
+            ));
+        }
         let mut validator = SizeTable::default();
-        validator.set(agent, kind.size(), model, Some(effort))?;
+        validator.set(agent, kind.size(), model, Some(&normalized))?;
         self.overrides.insert(
             kind,
             RoutingRule {
@@ -164,7 +234,7 @@ impl RoutingTable {
                     if self.overrides.contains_key(&k) {
                         " (override)"
                     } else {
-                        ""
+                        " (example; auto picks by usage)"
                     }
                 )
             })
@@ -180,7 +250,7 @@ pub fn classify(prompt: Option<&str>, bias: SizeBias) -> (WorkKind, String) {
     };
     let lower = p.to_lowercase();
     let words: Vec<_> = lower
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
     let has = |w| words.contains(&w);
@@ -197,22 +267,49 @@ pub fn classify(prompt: Option<&str>, bias: SizeBias) -> (WorkKind, String) {
             "change",
             "follow",
             "apply",
+            "rename",
+            "write",
+            "remove",
+            "refactor",
+            "bump",
+            "delete",
+            "move",
         ]
         .contains(w)
     });
     let design = !implementation
         && (has("architecture")
+            || has("architectural")
             || has("architect")
+            || has("designs")
+            || has("rfc")
             || has("redesign")
             || has("design")
             || has("plan"));
-    let kind = if has("security") && (has("review") || has("audit")) {
+    let security = [
+        "security",
+        "vulnerability",
+        "vulnerabilities",
+        "auth",
+        "secure",
+        "audit",
+        "cve",
+        "permission",
+        "permissions",
+    ]
+    .iter()
+    .any(|word| has(word))
+        || words.windows(2).any(|w| w == ["threat", "model"]);
+    let kind = if security {
         WorkKind::SecurityReview
     } else if phrase("context pack") && !implementation {
         WorkKind::ContextPack
-    } else if has("re-review") || phrase("review findings") || phrase("verify fixes") {
+    } else if words.windows(2).any(|w| w == ["re", "review"])
+        || phrase("review findings")
+        || phrase("verify fixes")
+    {
         WorkKind::ReReview
-    } else if has("security") || design || words.len() > 180 || p.len() > 8_000 {
+    } else if design || words.len() > 180 || p.len() > 8_000 {
         WorkKind::PlanDesign
     } else if has("review") && !implementation {
         WorkKind::FirstPassReview
@@ -251,6 +348,52 @@ pub fn classify(prompt: Option<&str>, bias: SizeBias) -> (WorkKind, String) {
 mod tests {
     use super::*;
     #[test]
+    fn model_ids_identify_their_own_provider() {
+        for (agent, ids) in [
+            (
+                AgentKind::Claude,
+                &[
+                    "opus",
+                    "sonnet[1m]",
+                    "fable",
+                    "claude-3-opus-20240229",
+                    "claude-sonnet-4-6",
+                ][..],
+            ),
+            (
+                AgentKind::Codex,
+                &[
+                    "gpt-6.2-sol",
+                    "gpt-5.4-2026-03-05",
+                    "codex-mini-latest",
+                    "o3-mini",
+                ][..],
+            ),
+            (
+                AgentKind::Antigravity,
+                &[
+                    "gemini-4-neon-high",
+                    "models/gemini-3-pro-preview",
+                    "gemini-pro",
+                ][..],
+            ),
+        ] {
+            for id in ids {
+                assert_eq!(model_agent(id), Some(agent), "{id}");
+            }
+        }
+        for invalid in [
+            "claude-test",
+            "gpt-bogus",
+            "gemini-unknown",
+            "models/opus",
+            "gpt-5:bad[]",
+        ] {
+            assert_eq!(model_agent(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
     fn defaults_and_bias() {
         let table = RoutingTable::default();
         let sizes = SizeTable::default();
@@ -271,6 +414,17 @@ mod tests {
             assert_eq!(rule.choice.effort.as_deref(), Some(effort));
         }
         let kind = |text: &str, bias| classify(Some(text), bias).0;
+        assert_eq!(
+            kind("security-review the auth module", SizeBias::Light),
+            WorkKind::SecurityReview
+        );
+        for brief in ["Write docs about the plan", "Rename the plan column"] {
+            assert_ne!(
+                kind(brief, SizeBias::Light),
+                WorkKind::PlanDesign,
+                "{brief}"
+            );
+        }
         assert_eq!(
             kind("fix typo in README.md", SizeBias::Light),
             WorkKind::DocsTestsSmallFix

@@ -34,6 +34,12 @@ pub struct Plan {
     pub start_at: Option<String>,
     #[serde(default)]
     pub checks: Vec<Check>,
+    /// Explore: a size explicitly requested for each attempt.
+    #[serde(default)]
+    pub size: Option<styr_core::size::SizeAsk>,
+    /// Explore: opt in to routing otherwise unsized attempts.
+    #[serde(default)]
+    pub routing: bool,
     // Explore.
     #[serde(default)]
     pub direction: Option<String>,
@@ -575,6 +581,11 @@ impl Plan {
                     .into(),
             );
         }
+        if self.routing || self.size.is_some() {
+            n.push(
+                "`routing` and `size` are for explore plans; a confirm night ignores them".into(),
+            );
+        }
         if self.stop_at.is_some() {
             p.push("put `stop_at` under `budget` in a confirm plan".into());
         }
@@ -955,8 +966,12 @@ unattended:
     #[test]
     fn confirm_plans_say_explore_keys_are_ignored() {
         let mut text = DOC_PLAN.replace("kind: confirm            # or explore", "kind: confirm");
-        text.push_str("ideas: [1]\nstop_at: \"07:00\"\n");
-        let (problems, notes) = Plan::parse(&text).unwrap().validate();
+        text.push_str("ideas: [1]\nstop_at: \"07:00\"\nrouting: true\nsize: small\n");
+        let plan = Plan::parse(&text).unwrap();
+        assert!(plan.routing);
+        assert_eq!(plan.size, Some(styr_core::size::SizeAsk::Small));
+        let (problems, notes) = plan.validate();
+        assert!(notes.iter().any(|n| n.contains("`routing` and `size`")));
         assert!(
             notes.iter().any(|n| n.contains("`ideas`, `eval`")),
             "{notes:?}"

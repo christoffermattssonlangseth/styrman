@@ -963,7 +963,13 @@ impl Daemon {
     }
 
     /// Why a run of `def` can't start now, if it can't.
-    fn job_blocked(&self, repo: &str, def: &JobDef, check_usage: bool) -> Result<Option<String>> {
+    fn job_blocked(
+        &self,
+        repo: &str,
+        def: &JobDef,
+        picked: AgentKind,
+        check_usage: bool,
+    ) -> Result<Option<String>> {
         let runs = self.lock().store.job_runs(Some(repo), Some(&def.name))?;
         if runs.iter().any(|r| r.run.outcome == JobOutcome::Running) {
             return Ok(Some("the previous run is still running".into()));
@@ -977,7 +983,7 @@ impl Daemon {
                     .into(),
             ));
         }
-        if check_usage && let Some(why) = self.job_usage_block(self.job_route(def)?.0) {
+        if check_usage && let Some(why) = self.job_usage_block(picked) {
             return Ok(Some(why));
         }
         Ok(None)
@@ -1022,7 +1028,7 @@ impl Daemon {
         self.route_start(
             def.agent,
             &super::sizes::SizeRequest::sized(def.size),
-            Some(&def.prompt),
+            (def.routing || def.size.is_some()).then_some(def.prompt.as_str()),
         )
     }
 
@@ -1033,15 +1039,16 @@ impl Daemon {
         trigger: RunTrigger,
         files: &[String],
         actor: Option<&str>,
+        routed: &(AgentKind, styr_core::size::SizeChoice),
     ) -> Result<Option<RunRow>> {
         if self.jobs.launcher.get().is_some() {
             return Ok(None);
         }
         let repo_key = repo.to_string_lossy();
-        if self.job_blocked(&repo_key, def, false)?.is_some() {
+        if self.job_blocked(&repo_key, def, routed.0, false)?.is_some() {
             return Ok(None);
         }
-        let (picked, choice) = self.job_route(def)?;
+        let (picked, choice) = routed.clone();
         let budget = self.budget_for_start(picked, true);
         let target = super::usage_queue::Target::Job {
             repo: repo_key.to_string(),
@@ -1160,6 +1167,7 @@ impl Daemon {
 
     /// Start a run of `def` now: its branch, worktree and agent session. Fails
     /// (recording nothing) when it can't start for a reason the caller reports.
+    #[cfg(test)]
     pub(crate) fn start_job_run(
         self: &Arc<Self>,
         repo: &Path,
@@ -1186,7 +1194,13 @@ impl Daemon {
             None => self.job_route(def)?,
         };
         let actual = route.map_or(picked, |(actual, _, _)| actual);
-        let size = Some(super::sizes::substitute_choice(&self.size_table(), picked, actual, choice, route.map_or("", |(_, why, _)| why)));
+        let size = super::sizes::launch_choice(super::sizes::substitute_choice(
+            &self.size_table(),
+            picked,
+            actual,
+            choice,
+            route.map_or("", |(_, why, _)| why),
+        ));
         let key = repo.to_string_lossy().into_owned();
         if trigger != RunTrigger::Manual {
             let b = self.budget_for_start(actual, self.jobs.launcher.get().is_none());
@@ -1197,7 +1211,7 @@ impl Daemon {
         let mut row = {
             // Checked and recorded under one lock: no second run slips in between.
             let _one = locked(&self.jobs.starting);
-            if let Some(why) = self.job_blocked(&key, def, false)? {
+            if let Some(why) = self.job_blocked(&key, def, actual, false)? {
                 bail!("{} can't run now: {why}", def.name);
             }
             let mut row = Self::new_run(&key, def, trigger, now_ms());
@@ -1931,14 +1945,25 @@ impl Daemon {
             "{CONFIG_PATH} is new or changed and nobody has accepted it yet; look at it (`styr jobs`) and accept it (`styr jobs accept`) first"
         );
         let def = Self::job_def(repo, name)?;
-        if let Some(row) = self.maybe_queue_job(repo, &def, RunTrigger::Manual, &[], actor)? {
+        let routed = self.job_route(&def)?;
+        if let Some(row) =
+            self.maybe_queue_job(repo, &def, RunTrigger::Manual, &[], actor, &routed)?
+        {
             return Ok(row);
         }
         ensure!(
             !self.job_start_pending(&repo.to_string_lossy(), name)?,
             "This job already has a queued start."
         );
-        self.start_job_run(repo, &def, RunTrigger::Manual, vec![], actor)
+        self.start_job_run_with(
+            repo,
+            &def,
+            RunTrigger::Manual,
+            vec![],
+            actor,
+            Some((routed.0, "", Some(&routed))),
+            None,
+        )
     }
 
     pub(crate) fn pause_job(&self, repo: &Path, name: &str, paused: bool) -> Result<()> {
@@ -2041,7 +2066,7 @@ impl Daemon {
                     st.last_fire_ms = Some(now);
                     self.lock().store.save_job_state(&st)?;
                     match what {
-                        Ok(trigger) => self.fire(repo, key, def, trigger, vec![], true)?,
+                        Ok(trigger) => self.fire(repo, key, def, trigger, vec![], true, None)?,
                         Err(slot) => {
                             let (_, minute) = zone.local(slot);
                             self.record_skip(
@@ -2086,8 +2111,9 @@ impl Daemon {
                     self.watch_consumed(&id, &mut st)?;
                     return Ok(());
                 }
+                let routed = self.job_route(def)?;
                 if self
-                    .maybe_queue_job(repo, def, RunTrigger::Watch, &files, None)?
+                    .maybe_queue_job(repo, def, RunTrigger::Watch, &files, None, &routed)?
                     .is_some()
                 {
                     self.watch_consumed(&id, &mut st)?;
@@ -2095,7 +2121,7 @@ impl Daemon {
                     self.lock().store.save_job_state(&st)?;
                     return Ok(());
                 }
-                if let Some(why) = self.job_blocked(key, def, true)? {
+                if let Some(why) = self.job_blocked(key, def, routed.0, true)? {
                     // Held until it can run; said once.
                     let mut held = self.jobs.held.lock().unwrap_or_else(|p| p.into_inner());
                     if held.insert(id.clone()) {
@@ -2112,7 +2138,15 @@ impl Daemon {
                 self.watch_consumed(&id, &mut st)?;
                 st.last_fire_ms = Some(now);
                 self.lock().store.save_job_state(&st)?;
-                self.fire(repo, key, def, RunTrigger::Watch, files, false)?;
+                self.fire(
+                    repo,
+                    key,
+                    def,
+                    RunTrigger::Watch,
+                    files,
+                    false,
+                    Some(routed),
+                )?;
             }
         }
         Ok(())
@@ -2137,10 +2171,15 @@ impl Daemon {
         trigger: RunTrigger,
         files: Vec<String>,
         check_blocked: bool,
+        routed: Option<(AgentKind, styr_core::size::SizeChoice)>,
     ) -> Result<()> {
+        let routed = match routed {
+            Some(routed) => routed,
+            None => self.job_route(def)?,
+        };
         if check_blocked
             && self
-                .maybe_queue_job(repo, def, trigger, &files, None)?
+                .maybe_queue_job(repo, def, trigger, &files, None, &routed)?
                 .is_some()
         {
             return Ok(());
@@ -2148,11 +2187,19 @@ impl Daemon {
         if self.job_start_pending(key, &def.name)? {
             return Ok(());
         }
-        if check_blocked && let Some(why) = self.job_blocked(key, def, true)? {
+        if check_blocked && let Some(why) = self.job_blocked(key, def, routed.0, true)? {
             self.record_skip(key, def, trigger, &why)?;
             return Ok(());
         }
-        self.start_job_run(repo, def, trigger, files, None)?;
+        self.start_job_run_with(
+            repo,
+            def,
+            trigger,
+            files,
+            None,
+            Some((routed.0, "", Some(&routed))),
+            None,
+        )?;
         Ok(())
     }
 
@@ -2411,7 +2458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_uses_the_routing_rule_and_records_it() {
+    async fn named_job_keeps_agent_and_requires_opt_in_to_routing() {
         use styr_core::routing::WorkKind;
         let dir = tempfile::tempdir().unwrap();
         let r = repo(dir.path());
@@ -2419,18 +2466,57 @@ mod tests {
         let d = daemon(Arc::new(|_| {}), Some("done"));
         let def = Daemon::job_def(&r, "deps").unwrap();
         assert_eq!(def.size, None);
-        d.accept_jobs_file(&r, None, None).unwrap();
         d.configure_routing(
-            Some((WorkKind::DocsTestsSmallFix, AgentKind::Codex, "fixture-model".into(), "low".into())),
+            Some((
+                WorkKind::DocsTestsSmallFix,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "low".into(),
+            )),
             false,
             None,
         ).unwrap();
-        let row = d.run_job_now(&r, "deps", None).unwrap();
-        assert_eq!(row.run.agent, AgentKind::Codex);
+        let (agent, choice) = d.job_route(&def).unwrap();
+        assert_eq!(agent, AgentKind::Claude);
+        assert!(crate::daemon::sizes::launch_choice(choice).is_none());
+        let mut sized = def.clone();
+        sized.size = Some(styr_core::size::SizeAsk::Small);
+        let (agent, choice) = d.job_route(&sized).unwrap();
+        assert_eq!(agent, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("haiku"));
+        write_jobs(&r, "routing = true");
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        assert!(def.routing);
+        let routed = d.job_route(&def).unwrap();
+        assert_eq!(routed.0, AgentKind::Claude);
+        assert_eq!(routed.1.model.as_deref(), Some("haiku"));
+        // A later rule edit cannot change the already checked choice.
+        d.configure_routing(
+            Some((
+                WorkKind::DocsTestsSmallFix,
+                AgentKind::Claude,
+                "opus".into(),
+                "high".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let row = d
+            .start_job_run_with(
+                &r,
+                &def,
+                RunTrigger::Manual,
+                vec![],
+                None,
+                Some((routed.0, "", Some(&routed))),
+                None,
+            )
+            .unwrap();
+        assert_eq!(row.run.agent, AgentKind::Claude);
         let choice = d.size_of(row.run.session.as_ref().unwrap()).unwrap();
-        assert_eq!(choice.model.as_deref(), Some("fixture-model"));
-        assert_eq!(choice.routing_kind, Some(WorkKind::DocsTestsSmallFix));
-        assert!(choice.routing_reason.unwrap().contains("docs-tests-small-fix"));
+        assert_eq!(choice, routed.1);
         settle(&d, &row.run.id).await;
     }
 
@@ -2476,9 +2562,19 @@ mod tests {
         write_jobs(&r, "");
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         let now = now_ms();
-        d.configure_routing(Some((styr_core::routing::WorkKind::DocsTestsSmallFix, AgentKind::Codex, "fixture-model".into(), "low".into())), false, None).unwrap();
-        let mut codex = AgentBudget::new("codex");
-        codex.out = Some(BudgetOut {
+        d.configure_routing(
+            Some((
+                styr_core::routing::WorkKind::DocsTestsSmallFix,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "low".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let mut claude = AgentBudget::new("claude");
+        claude.out = Some(BudgetOut {
             until_ms: Some(now + 60_000),
             seen_at_ms: now,
             source: "fixture".into(),
@@ -2486,19 +2582,20 @@ mod tests {
         });
         d.budget.lock().unwrap().fixture = Some(Budget {
             at_ms: now,
-            agents: vec![codex],
+            agents: vec![claude],
         });
         let def = Daemon::job_def(&r, "deps").unwrap();
+        let routed = d.job_route(&def).unwrap();
         let row = d
-            .maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None)
+            .maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None, &routed)
             .unwrap()
             .unwrap();
-        assert_eq!(row.run.agent, AgentKind::Codex);
+        assert_eq!(row.run.agent, AgentKind::Claude);
         let id = row.run.id;
-        assert_eq!(d.usage_start(&id, None).unwrap().agent, AgentKind::Codex);
+        assert_eq!(d.usage_start(&id, None).unwrap().agent, AgentKind::Claude);
         assert_eq!(d.job_run_row(&id).unwrap().run.outcome, JobOutcome::Queued);
         assert_eq!(
-            d.maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None)
+            d.maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None, &routed)
                 .unwrap()
                 .unwrap()
                 .run

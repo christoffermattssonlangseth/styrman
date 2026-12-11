@@ -22,6 +22,7 @@ agent = "claude"               # claude | codex | agy
 schedule = "daily 03:00"       # local time
 budget = 45                    # minutes (default 60); "90m" and "2h" work too
 size = "medium"                # small | medium | large | auto: picks the model (optional)
+# routing = true               # classify the brief if size is omitted (optional)
 prompt = """
 Update the dependencies to their latest compatible versions, run the tests,
 and fix what broke. Keep each upgrade a separate commit.

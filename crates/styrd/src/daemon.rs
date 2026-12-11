@@ -3271,6 +3271,7 @@ impl Daemon {
                         model,
                         effort,
                         auto_agent,
+                        pin_agent: !auto_agent,
                         ..Default::default()
                     },
                     wait_ok,
@@ -3304,6 +3305,7 @@ impl Daemon {
                         model,
                         effort,
                         auto_agent,
+                        pin_agent: !auto_agent,
                         ..Default::default()
                     },
                     wait_ok,
@@ -3356,6 +3358,7 @@ impl Daemon {
                         size,
                         model,
                         effort,
+                        pin_agent: true,
                         ..Default::default()
                     },
                 )

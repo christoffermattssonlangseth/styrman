@@ -105,6 +105,8 @@ kind: explore
 title: Faster tool loops
 direction: Make tool loops faster without losing edit quality.
 agents: { claude: 2, codex: 1 }    # attempts per agent on the direction
+# routing: true                  # opt in to classifying the brief (optional)
+# size: small                    # or medium, large, auto (optional)
 ideas: [3, 7]                      # optional: ideas from `styr ideas`, one attempt each
 baseline: main                     # optional: what attempts branch from (default: checked out)
 eval: python eval/quick.py         # optional: run in each worktree at the end

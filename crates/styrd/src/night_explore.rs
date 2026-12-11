@@ -2522,11 +2522,15 @@ impl Daemon {
         }
     }
 
-    fn attempt_route(&self, a: &AttemptRecord) -> Result<(AgentKind, styr_core::size::SizeChoice)> {
+    fn attempt_route(
+        &self,
+        plan: &Plan,
+        a: &AttemptRecord,
+    ) -> Result<(AgentKind, styr_core::size::SizeChoice)> {
         self.route_start(
             a.a.agent,
-            &super::super::sizes::SizeRequest::default(),
-            Some(&a.direction),
+            &super::super::sizes::SizeRequest::sized(plan.size),
+            (plan.routing || plan.size.is_some()).then_some(a.direction.as_str()),
         )
     }
 
@@ -2573,7 +2577,7 @@ impl Daemon {
     ) -> Result<(SessionId, String, PathBuf, String)> {
         let (picked, choice) = match substitute.and_then(|(_, _, r)| r).cloned() {
             Some(r) => r,
-            None => self.attempt_route(a)?,
+            None => self.attempt_route(plan, a)?,
         };
         let actual = substitute.map_or(picked, |(agent, _, _)| agent);
         if self.explore.launcher.get().is_none() {
@@ -2585,7 +2589,7 @@ impl Daemon {
                 bail!("{reason}");
             }
         }
-        let size = Some(super::super::sizes::substitute_choice(
+        let size = super::super::sizes::launch_choice(super::super::sizes::substitute_choice(
             &self.size_table(),
             picked,
             actual,
@@ -2971,7 +2975,7 @@ impl Daemon {
                                 "the night's total budget was used up".to_owned()
                             })
                         } else {
-                            let routed = self.attempt_route(a)?;
+                            let routed = self.attempt_route(plan, a)?;
                             let (d, id, title, rec, queue_route) =
                                 (self.clone(), id.to_owned(), n.title.clone(), a.clone(), routed.clone());
                             queued = tokio::task::spawn_blocking(move || {

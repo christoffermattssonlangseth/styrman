@@ -387,7 +387,7 @@ impl Daemon {
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
         crate::launcher::inside_home(Path::new(&launch.cwd))?;
-        if launch.compare.is_some() {
+        if !launch.size.auto_agent || launch.compare.is_some() {
             launch.size.pin_agent = true;
         }
         let (picked, choice) = match launch.routed.clone() {
@@ -677,12 +677,20 @@ impl Daemon {
                     e.start.session = Some(session);
                     e.start.state = StartState::Started;
                     if e.actual != e.start.agent {
-                        let switched = format!(
+                        let mut switched = format!(
                             "Requested {}. Started {} because {}.",
                             label(e.start.agent),
                             label(e.actual),
                             e.start.reason
                         );
+                        if let Target::Session(launch) = &e.target
+                            && let Some(model) = launch.size.model.as_deref()
+                        {
+                            switched.push_str(&format!(
+                                " Requested model {model} cannot be used on {}.",
+                                label(e.actual)
+                            ));
+                        }
                         let note = e.start.note.get_or_insert_with(String::new);
                         if !note.is_empty() {
                             note.push(' ');
@@ -821,7 +829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_and_phone_queue_the_rule_selected_provider_and_preserve_the_choice() {
+    async fn cli_and_phone_pin_named_agents_and_auto_uses_rule() {
         use styr_core::routing::WorkKind;
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         let now = now_ms();
@@ -832,15 +840,17 @@ mod tests {
             message: "usage limit reached".into(),
             source: "fixture".into(),
         });
+        let mut claude = codex.clone();
+        claude.agent = "claude".into();
         d.budget.lock().unwrap().fixture = Some(Budget {
             at_ms: now,
-            agents: vec![codex],
+            agents: vec![codex, claude],
         });
         d.configure_routing(
             Some((
                 WorkKind::PlanDesign,
                 AgentKind::Codex,
-                "fixture-model".into(),
+                "gpt-6.2-sol".into(),
                 "high".into(),
             )),
             false,
@@ -884,7 +894,7 @@ mod tests {
             let Response::QueuedStart { start } = d.handle(request).await else {
                 panic!("CLI start must be queued before it launches");
             };
-            assert_eq!(start.agent, AgentKind::Codex);
+            assert_eq!(start.agent, AgentKind::Claude);
             ids.push(start.id);
         }
         let reply = crate::api::submit_phone_start(
@@ -906,18 +916,42 @@ mod tests {
         let ServerMsg::StartQueued { start } = reply else {
             panic!("phone start must be queued before it launches: {reply:?}");
         };
-        assert_eq!(start.agent, AgentKind::Codex);
+        assert_eq!(start.agent, AgentKind::Claude);
         ids.push(start.id);
+        let Response::QueuedStart { start } = d
+            .handle(Request::StartSession {
+                agent: AgentKind::Claude,
+                auto_agent: true,
+                cwd: cwd.clone(),
+                prompt: Some("Design a new architecture".into()),
+                cmux_workspace: None,
+                launch_id: None,
+                size: None,
+                model: None,
+                effort: None,
+                wait_ok: true,
+                terminal: false,
+            })
+            .await
+        else {
+            panic!("auto start must be queued")
+        };
+        assert_eq!(start.agent, AgentKind::Codex);
+        let auto_id = start.id;
         // Already queued decisions survive edits/reset and retain their original rule.
         d.configure_routing(None, true, None).unwrap();
         let entries = d.starts().unwrap();
-        for id in ids {
+        for (id, expected_agent, expected_model) in ids
+            .into_iter()
+            .map(|id| (id, AgentKind::Claude, "opus"))
+            .chain([(auto_id, AgentKind::Codex, "gpt-6.2-sol")])
+        {
             let Target::Session(launch) = &entries[&id].target else {
                 panic!()
             };
             let (agent, choice) = launch.routed.as_ref().unwrap();
-            assert_eq!(*agent, AgentKind::Codex);
-            assert_eq!(choice.model.as_deref(), Some("fixture-model"));
+            assert_eq!(*agent, expected_agent);
+            assert_eq!(choice.model.as_deref(), Some(expected_model));
             assert_eq!(choice.routing_kind, Some(WorkKind::PlanDesign));
             assert!(
                 choice
@@ -927,6 +961,73 @@ mod tests {
                     .contains("plan-design")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn queued_auto_named_model_is_pinned_and_substitution_explains_model_loss() {
+        use styr_core::ipc::{Request, Response};
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        let mut claude = AgentBudget::new("claude");
+        claude.out = Some(BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "fixture".into(),
+        });
+        let mut codex = AgentBudget::new("codex");
+        codex.verified = true;
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![claude, codex],
+        });
+        d.configure_routing(
+            Some((
+                styr_core::routing::WorkKind::PlanDesign,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "high".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let Response::QueuedStart { start } = d
+            .handle(Request::StartSession {
+                agent: AgentKind::Codex,
+                auto_agent: true,
+                cwd: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+                prompt: Some("Design a new architecture".into()),
+                cmux_workspace: None,
+                launch_id: None,
+                size: Some(styr_core::size::SizeAsk::Large),
+                model: Some("opus".into()),
+                effort: None,
+                wait_ok: false,
+                terminal: true,
+            })
+            .await
+        else {
+            panic!("named model must queue on Claude")
+        };
+        assert_eq!(start.agent, AgentKind::Claude);
+        assert_eq!(start.substitute, Some(AgentKind::Codex));
+        let entries = d.starts().unwrap();
+        let Target::Session(launch) = &entries[&start.id].target else {
+            panic!()
+        };
+        let (picked, choice) = launch.routed.as_ref().unwrap();
+        assert_eq!(*picked, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("opus"));
+        d.decide_start(&start.id, None, StartChoice::Substitute, now + 1)
+            .unwrap();
+        d.complete_usage_start(&start.id, now + 2, Ok("fake-session".into()))
+            .unwrap();
+        let note = d.usage_start(&start.id, None).unwrap().note.unwrap();
+        assert!(
+            note.contains("Requested model opus cannot be used on Codex"),
+            "{note}"
+        );
     }
 
     #[tokio::test]

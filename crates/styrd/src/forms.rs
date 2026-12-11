@@ -660,7 +660,7 @@ mod tests {
             Some((
                 styr_core::routing::WorkKind::DocsTestsSmallFix,
                 styr_core::ids::AgentKind::Codex,
-                "fixture-model".into(),
+                "gpt-6.2-sol".into(),
                 "low".into(),
             )),
             false,
@@ -691,14 +691,14 @@ mod tests {
                     let session = d.session_of_launch(launch).unwrap();
                     let choice = session.size.unwrap();
                     assert_eq!(choice.size, Some(TaskSize::Small));
-                    assert_eq!(choice.model.as_deref(), Some("fixture-model"));
+                    assert_eq!(choice.model.as_deref(), Some("gpt-6.2-sol"));
                     assert!(
                         choice
                             .routing_reason
                             .unwrap()
                             .contains("docs-tests-small-fix")
                     );
-                    assert!(command.contains("fixture-model"));
+                    assert!(command.contains("gpt-6.2-sol"));
                     assert!(
                         d.lock()
                             .store

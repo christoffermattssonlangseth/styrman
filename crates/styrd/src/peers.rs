@@ -192,7 +192,10 @@ impl Daemon {
                     workspace: workspace.map(str::to_owned),
                     worktree: false,
                     base: None,
-                    size: size.clone(),
+                    size: crate::daemon::sizes::SizeRequest {
+                        pin_agent: true,
+                        ..size.clone()
+                    },
                     size_prompt: Some(text.into()),
                     routed: None,
                     device,

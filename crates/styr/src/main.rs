@@ -7,12 +7,12 @@ mod cmux_access;
 mod codex_hooks;
 mod deck;
 mod fixes;
-mod forms;
 pub(crate) mod hook;
-mod jobs;
 pub(crate) mod launch;
 mod menu_probe;
 mod net;
+mod jobs;
+mod forms;
 mod night;
 mod pty;
 mod restart;
@@ -312,7 +312,7 @@ enum Cmd {
         /// Local base branch (defaults to the current branch).
         #[arg(long, requires = "worktree")]
         base: Option<String>,
-        /// claude, codex, agy, or auto (the routing rule, then usage balancing).
+        /// claude, codex, agy, or auto (an explicit routing override, otherwise the installed, verified agent with most room).
         agent: String,
         /// The folder (inside your home directory). Default: the current one.
         #[arg(long, short = 'C')]
@@ -1485,7 +1485,11 @@ fn main() -> Result<()> {
         } => {
             let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
             let auto_agent = agent == "auto";
-            let agent = if auto_agent { AgentKind::Claude } else { parse_agent(&agent)? };
+            let agent = if auto_agent {
+                AgentKind::Claude // styrd resolves the auto provider (including named models).
+            } else {
+                parse_agent(&agent)?
+            };
             let cwd = std::fs::canonicalize(dir.unwrap_or(std::env::current_dir()?))?;
             let cmux_workspace = std::env::var("CMUX_WORKSPACE_ID").ok();
             let here = cmux_workspace.is_some();
@@ -1543,17 +1547,12 @@ fn main() -> Result<()> {
                     }
                 })?;
             match started {
-                Response::SessionStarting {
-                    session,
-                    substitution,
-                } => {
+                Response::SessionStarting { session, substitution } => {
                     if let Some(message) = substitution {
                         println!("{message}");
                     }
                     if here {
-                        println!(
-                            "started {session} in a new tab in this cmux workspace (shared with your phone)"
-                        );
+                        println!("started {session} in a new tab in this cmux workspace (shared with your phone)");
                     } else {
                         println!("started {session} in a new cmux tab (shared with your phone)");
                     }
@@ -2564,17 +2563,13 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             let set = match (value, rest) {
                 (None, []) => None,
                 (Some(name), [value]) => Some((name.to_owned(), value.parse()?)),
-                _ => bail!(
-                    "expected `styr config usage [reserve|wait-minutes|timeout-minutes VALUE]`"
-                ),
+                _ => bail!("expected `styr config usage [reserve|wait-minutes|timeout-minutes VALUE]`"),
             };
             let Response::UsageConfig { settings } = call(Request::UsageConfig { set })? else {
                 bail!("unexpected response");
             };
-            println!(
-                "Claude weekly reserve threshold {}%\nWait limit {} min\nDecision timeout {} min",
-                settings.reserve_percent, settings.wait_minutes, settings.timeout_minutes
-            );
+            println!("Claude weekly reserve threshold {}%\nWait limit {} min\nDecision timeout {} min",
+                settings.reserve_percent, settings.wait_minutes, settings.timeout_minutes);
             Ok(())
         }
 
