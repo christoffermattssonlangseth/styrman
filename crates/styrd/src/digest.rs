@@ -456,4 +456,26 @@ mod tests {
             .unwrap();
         assert!(compute(&store, 1000).unwrap().is_empty());
     }
+
+    #[test]
+    fn reasoning_never_reaches_the_digest() {
+        let mut store = Store::open_in_memory().unwrap();
+        let s = make_session(&mut store, "think", true);
+        for kind in [
+            EventKind::Reasoning {
+                message: MessageId("r".into()),
+                text: "SECRET-REASONING".into(),
+                mode: styr_core::event::TextMode::Final,
+            },
+            EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: None,
+            },
+        ] {
+            store.append(&s, EventSource::Hook, kind, 2000).unwrap();
+        }
+        let items = compute(&store, 1000).unwrap();
+        assert!(!format!("{items:?}").contains("SECRET-REASONING"));
+    }
 }

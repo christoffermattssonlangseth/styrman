@@ -14,7 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use styr_core::event::{EventKind, EventSource, TextMode};
+use styr_core::event::{EventKind, EventSource, PlanEntry, PlanStatus, TextMode};
 use styr_core::ids::MessageId;
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::ipc::SessionUpdate;
@@ -64,7 +64,7 @@ impl Follower {
                 Some(f) => f,
             }
         };
-        let (texts, ended, consumed) = match read_new(&t.path, from, t.native.agent) {
+        let (texts, ended, consumed) = match read_new(&t.path, from, t.native.agent, &t.native.native_id) {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!(session = %t.id, "reading transcript: {e:#}");
@@ -139,7 +139,12 @@ pub async fn run(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) {
 /// that finished, and how many bytes the lines took.
 type NewLines = (Vec<(String, String)>, Vec<EventKind>, u64);
 
-fn read_new(path: &Path, from: u64, agent: AgentKind) -> std::io::Result<NewLines> {
+fn read_new(
+    path: &Path,
+    from: u64,
+    agent: AgentKind,
+    native_id: &str,
+) -> std::io::Result<NewLines> {
     let mut f = std::fs::File::open(path)?;
     f.seek(SeekFrom::Start(from))?;
     let mut buf = Vec::new();
@@ -169,8 +174,24 @@ fn read_new(path: &Path, from: u64, agent: AgentKind) -> std::io::Result<NewLine
             _ => vec![],
         })
         .collect();
+    // Background tasks that ended, what the agent thought, its to-do list.
     let ended = match agent {
-        AgentKind::Claude => lines.iter().flat_map(claude_tasks_ended).collect(),
+        AgentKind::Claude => lines
+            .iter()
+            .flat_map(|v| {
+                let mut e = claude_tasks_ended(v);
+                e.extend(claude_thinking(v, native_id));
+                e
+            })
+            .collect(),
+        AgentKind::Codex => lines
+            .iter()
+            .flat_map(|v| {
+                let mut e = codex_reasoning(v, native_id);
+                e.extend(codex_plan(v));
+                e
+            })
+            .collect(),
         _ => vec![],
     };
     Ok((texts, ended, end as u64 + 1))
@@ -208,6 +229,100 @@ fn claude_text(v: &serde_json::Value) -> Vec<(String, String)> {
             (!text.is_empty()).then(|| (format!("{uuid}:{i}"), text.to_owned()))
         })
         .collect()
+}
+
+/// Claude Code: a thinking block, `{"type":"thinking","thinking":…}`, one per line.
+/// Redacted ones (empty text, or `redacted_thinking`) say nothing and give no event.
+fn claude_thinking(v: &serde_json::Value, native_id: &str) -> Vec<EventKind> {
+    if v["type"] != "assistant" || v["isSidechain"] == true {
+        return vec![];
+    }
+    let uuid = v["uuid"].as_str().unwrap_or_default();
+    let Some(blocks) = v["message"]["content"].as_array() else {
+        return vec![];
+    };
+    blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b["type"] == "thinking")
+        .filter_map(|(i, b)| {
+            let text = b["thinking"].as_str()?.trim();
+            (!text.is_empty()).then(|| EventKind::Reasoning {
+                message: MessageId(format!("{native_id}:r:{uuid}:{i}")),
+                text: text.to_owned(),
+                mode: TextMode::Final,
+            })
+        })
+        .collect()
+}
+
+/// Codex rollout: a reasoning item's summary,
+/// `{"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":…}]}}`.
+/// The reasoning itself is encrypted; no summary, no event.
+fn codex_reasoning(v: &serde_json::Value, native_id: &str) -> Vec<EventKind> {
+    let p = &v["payload"];
+    if v["type"] != "response_item" || p["type"] != "reasoning" {
+        return vec![];
+    }
+    let text: Vec<&str> = p["summary"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if text.is_empty() {
+        return vec![];
+    }
+    let key = match &v["ordinal"] {
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => p["id"].as_str().unwrap_or("rs").to_owned(),
+    };
+    vec![EventKind::Reasoning {
+        message: MessageId(format!("{native_id}:r:{key}")),
+        text: text.join("\n\n"),
+        mode: TextMode::Final,
+    }]
+}
+
+/// Codex rollout: the `update_plan` tool,
+/// `{"type":"response_item","payload":{"type":"function_call","name":"update_plan",
+/// "arguments":"{\"plan\":[{\"step\":…,\"status\":\"in_progress\"}]}"}}`.
+fn codex_plan(v: &serde_json::Value) -> Vec<EventKind> {
+    let p = &v["payload"];
+    if v["type"] != "response_item" || p["type"] != "function_call" || p["name"] != "update_plan" {
+        return vec![];
+    }
+    let Some(args) = p["arguments"]
+        .as_str()
+        .and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok())
+    else {
+        return vec![];
+    };
+    let Some(steps) = args["plan"].as_array() else {
+        return vec![];
+    };
+    let entries: Vec<PlanEntry> = steps
+        .iter()
+        .filter_map(|s| {
+            let content = s["step"].as_str()?.trim().to_owned();
+            let status = match s["status"].as_str() {
+                Some("in_progress") => PlanStatus::InProgress,
+                Some("completed") => PlanStatus::Completed,
+                _ => PlanStatus::Pending,
+            };
+            (!content.is_empty()).then_some(PlanEntry { content, status })
+        })
+        .collect();
+    if entries.is_empty() {
+        vec![]
+    } else {
+        vec![EventKind::Plan { entries }]
+    }
 }
 
 /// Codex rollout: `{"type":"response_item","ordinal":…,"payload":{"type":"message",
@@ -310,14 +425,74 @@ mod tests {
         let b = json!({"type": "assistant", "uuid": "b", "message": {"content": [{"type": "text", "text": "Two."}]}});
         // The second line isn't finished yet.
         write!(f, "{a}\n{}", &b.to_string()[..10]).unwrap();
-        let (texts, _, used) = read_new(&path, 0, AgentKind::Claude).unwrap();
+        let (texts, _, used) = read_new(&path, 0, AgentKind::Claude, "n").unwrap();
         assert_eq!(texts.len(), 1);
         assert_eq!(texts[0].1, "One.");
         writeln!(f, "{}", &b.to_string()[10..]).unwrap();
-        let (texts, _, _) = read_new(&path, used, AgentKind::Claude).unwrap();
+        let (texts, _, _) = read_new(&path, used, AgentKind::Claude, "n").unwrap();
         assert_eq!(
             texts.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(),
             ["Two."]
         );
+    }
+
+    const CLAUDE_THINKING: &str = include_str!("../tests/fixtures/transcript-claude-thinking.jsonl");
+    const CODEX_REASONING: &str = include_str!("../tests/fixtures/transcript-codex-reasoning.jsonl");
+
+    fn lines(s: &str) -> Vec<serde_json::Value> {
+        s.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn claude_thinking_blocks_skip_redacted_and_subagents() {
+        let events: Vec<EventKind> = lines(CLAUDE_THINKING)
+            .iter()
+            .flat_map(|v| claude_thinking(v, "n1"))
+            .collect();
+        assert_eq!(
+            events,
+            vec![EventKind::Reasoning {
+                message: MessageId("n1:r:u-think-1:0".into()),
+                text: "The parser drops the last line.\nCheck the loop bound first.".into(),
+                mode: TextMode::Final,
+            }]
+        );
+    }
+
+    #[test]
+    fn codex_reasoning_summaries_and_plan_updates() {
+        let rows = lines(CODEX_REASONING);
+        let reasoning: Vec<EventKind> = rows.iter().flat_map(|v| codex_reasoning(v, "c1")).collect();
+        assert_eq!(
+            reasoning,
+            vec![EventKind::Reasoning {
+                message: MessageId("c1:r:12".into()),
+                text: "**Reading the tests**\n\nI will look at the failing test first.".into(),
+                mode: TextMode::Final,
+            }]
+        );
+        let plans: Vec<EventKind> = rows.iter().flat_map(codex_plan).collect();
+        assert_eq!(
+            plans,
+            vec![EventKind::Plan {
+                entries: vec![
+                    PlanEntry { content: "Read the tests".into(), status: PlanStatus::Completed },
+                    PlanEntry { content: "Fix the loop".into(), status: PlanStatus::InProgress },
+                    PlanEntry { content: "Run scripts/check".into(), status: PlanStatus::Pending },
+                ]
+            }]
+        );
+    }
+
+    #[test]
+    fn thinking_and_plan_come_through_read_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, CLAUDE_THINKING).unwrap();
+        let (_, extra, _) = read_new(&path, 0, AgentKind::Claude, "n1").unwrap();
+        assert_eq!(extra.len(), 1);
+        std::fs::write(&path, CODEX_REASONING).unwrap();
+        let (_, extra, _) = read_new(&path, 0, AgentKind::Codex, "c1").unwrap();
+        assert_eq!(extra.len(), 2, "one reasoning summary, one plan");
     }
 }

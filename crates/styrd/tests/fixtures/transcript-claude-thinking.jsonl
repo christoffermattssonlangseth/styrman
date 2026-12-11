@@ -1,0 +1,6 @@
+{"type":"user","uuid":"u-user-1","message":{"role":"user","content":"Why does the parser drop the last line?"}}
+{"type":"assistant","uuid":"u-think-0","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EqoBCkYIAxgC"}]}}
+{"type":"assistant","uuid":"u-think-1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"The parser drops the last line.\nCheck the loop bound first.","signature":"EqoBCkYIAxgC"}]}}
+{"type":"assistant","uuid":"u-think-2","message":{"role":"assistant","content":[{"type":"redacted_thinking","data":"EmwKAhgB"}]}}
+{"type":"assistant","uuid":"u-sub","isSidechain":true,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"A subagent's thought.","signature":"x"}]}}
+{"type":"assistant","uuid":"u-text-1","message":{"role":"assistant","content":[{"type":"text","text":"Looking at the loop."}]}}

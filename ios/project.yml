@@ -254,6 +254,7 @@ targets:
       - path: Styrman/Views/FormsView.swift
       - path: Styrman/Views/SyntaxColor.swift
       - path: Styrman/Views/ChecksRow.swift
+      - path: Styrman/Views/ActivityPanel.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).mac

@@ -1,0 +1,4 @@
+{"type":"response_item","ordinal":11,"payload":{"type":"reasoning","summary":[],"encrypted_content":"gAAAA"}}
+{"type":"response_item","ordinal":12,"payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"**Reading the tests**"},{"type":"summary_text","text":"I will look at the failing test first."}],"encrypted_content":"gAAAA"}}
+{"type":"response_item","ordinal":13,"payload":{"type":"function_call","name":"update_plan","arguments":"{\"plan\":[{\"step\":\"Read the tests\",\"status\":\"completed\"},{\"step\":\"Fix the loop\",\"status\":\"in_progress\"},{\"step\":\"Run scripts/check\",\"status\":\"pending\"}]}","call_id":"call_1"}}
+{"type":"response_item","ordinal":14,"payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"ls\"]}","call_id":"call_2"}}
