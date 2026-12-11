@@ -20,7 +20,7 @@ pub(crate) struct BranchRecord {
     pub base_commit: String,
     pub checked_tip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    blocked_review: Option<String>,
+    pub(crate) blocked_review: Option<String>,
 }
 
 pub(super) type BranchReviewer<'a> = dyn Fn(&Path, &str, &str) -> Result<ApplyReview> + 'a;

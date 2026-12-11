@@ -1970,6 +1970,7 @@ impl Daemon {
                     tree: PathBuf::from(old_tree),
                     base_commit: commit.to_owned(),
                     checked_tip: row.tip.clone(),
+                    blocked_review: None,
                 };
                 d.lock().store.save_session_branch(&record)?;
             }
