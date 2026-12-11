@@ -163,6 +163,7 @@ pub struct Daemon {
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
     tasks: task::Tasks,
+    deck_folders: deck::DeckFolders,
 }
 
 struct Inner {
@@ -352,6 +353,7 @@ impl Daemon {
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
             tasks: Default::default(),
+            deck_folders: Default::default(),
         });
         let stale_checks = daemon.checks_attach();
         for (session, launch) in relink {
