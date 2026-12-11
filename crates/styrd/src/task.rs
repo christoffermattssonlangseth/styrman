@@ -25,6 +25,8 @@ use styr_core::{
 
 const RETAIN_MS: i64 = 30 * 86400_000;
 const MAX_OPEN: usize = 500;
+const MAX_OPEN_PER_POSTER: usize = 100;
+const MAX_NOTIFY_ATTEMPTS: u8 = 5;
 
 #[derive(Default)]
 pub(super) struct Tasks {
@@ -36,6 +38,30 @@ pub(super) struct Tasks {
     counts: Mutex<HashMap<String, (std::time::SystemTime, u64, usize)>>,
     last_prune: Mutex<Option<i64>>,
     pushes: Mutex<HashMap<String, Vec<TaskSummary>>>,
+}
+
+/// Owns the pending route entry until its timer fires. Cancelling the future
+/// must let a later post start a fresh timer instead of joining a dead batch.
+struct TaskPushBatch<'a> {
+    tasks: &'a Tasks,
+    key: String,
+    armed: bool,
+}
+
+impl TaskPushBatch<'_> {
+    fn take(mut self) -> Vec<TaskSummary> {
+        let batch = self.tasks.pushes.lock().unwrap().remove(&self.key);
+        self.armed = false;
+        batch.unwrap_or_default()
+    }
+}
+
+impl Drop for TaskPushBatch<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tasks.pushes.lock().unwrap().remove(&self.key);
+        }
+    }
 }
 
 impl Tasks {
@@ -390,6 +416,7 @@ impl Daemon {
                 task: None,
                 notified: r.notified,
                 notify_failed: r.notify_failed,
+                notify_attempts: r.notify_attempts,
                 human_task: r.human_task,
                 poster: r.poster,
                 sender: r.sender,
@@ -414,6 +441,33 @@ impl Daemon {
             })
             .collect())
     }
+    // Called under operation so concurrent posts cannot both pass the limits.
+    fn check_task_limits(&self, route: &TaskRoute, poster: Option<&str>) -> Result<()> {
+        let mut route_open = 0;
+        let mut poster_open = 0;
+        for r in self.task_records()? {
+            let same_route = &r.options().route == route;
+            // Ordinary legacy decks never had a poster or a per-poster limit.
+            let same_poster = r.is_human_task() && r.poster.as_deref() == poster;
+            if !(same_route || same_poster)
+                || r.progress(self.tasks.count(&r)).state != DeckState::Open
+            {
+                continue;
+            }
+            route_open += usize::from(same_route);
+            poster_open += usize::from(same_poster);
+        }
+        ensure!(
+            route_open < MAX_OPEN,
+            "route already has {MAX_OPEN} open tasks"
+        );
+        ensure!(
+            poster_open < MAX_OPEN_PER_POSTER,
+            "poster already has {MAX_OPEN_PER_POSTER} open tasks"
+        );
+        Ok(())
+    }
+
     fn task_caller(&self, launch: &str) -> Option<styr_core::ipc::SessionSummary> {
         self.terminals
             .sessions_of(launch)
@@ -467,15 +521,7 @@ impl Daemon {
             && items.iter().all(|i| i.prompt.is_none())
             && self.lock().store.team_mode()? == Mode::Personal
         {
-            let open = self
-                .task_records()?
-                .into_iter()
-                .filter(|r| {
-                    r.options().route == TaskRoute::Me
-                        && r.progress(self.tasks.count(r)).state == DeckState::Open
-                })
-                .count();
-            ensure!(open < MAX_OPEN, "route already has {MAX_OPEN} open tasks");
+            self.check_task_limits(&TaskRoute::Me, None)?;
             let deck = self.create_deck_record(
                 &folder,
                 labels,
@@ -599,15 +645,7 @@ impl Daemon {
             ensure!(options.route == TaskRoute::Me, "routing requires team mode");
         }
         drop(g);
-        let open = self
-            .task_records()?
-            .into_iter()
-            .filter(|r| {
-                r.options().route == options.route
-                    && r.progress(self.tasks.count(r)).state == DeckState::Open
-            })
-            .count();
-        ensure!(open < MAX_OPEN, "route already has {MAX_OPEN} open tasks");
+        self.check_task_limits(&options.route, poster.as_deref())?;
         let r = Record {
             id: styr_core::ids::RequestId::generate().to_string(),
             title: meta.title.unwrap_or_else(|| {
@@ -626,6 +664,7 @@ impl Daemon {
             task: Some(options),
             notified: false,
             notify_failed: false,
+            notify_attempts: 0,
             human_task: true,
             poster,
             sender,
@@ -711,16 +750,29 @@ impl Daemon {
         person: Option<&Person>,
         local: bool,
     ) -> Result<Vec<TaskSummary>> {
-        let _operation = self.tasks.operation.lock().unwrap();
-        let records: Vec<_> = self
-            .task_records()?
-            .into_iter()
-            .map(|mut r| {
-                let n = self.tasks.count(&r);
-                self.close_observed(&mut r, n)?;
-                Ok((r, n))
-            })
-            .collect::<Result<_>>()?;
+        // Record files are replaced atomically. Read the queue snapshot without
+        // the operation lock; otherwise every answer/claim waits for all file I/O.
+        let mut records = vec![];
+        for mut r in self.task_records()? {
+            let mut count = self.tasks.count(&r);
+            if r.is_human_task()
+                && r.closed_state.is_none()
+                && r.progress(count).state != DeckState::Open
+            {
+                // Only an unpersisted terminal state requires a write. Re-read
+                // this one record under the lock before closing it, so a stale
+                // scan can't overwrite another operation or resurrect a prune.
+                let _operation = self.tasks.operation.lock().unwrap();
+                let Ok(fresh) = self.task_record(&r.id) else {
+                    continue;
+                };
+                r = fresh;
+                count = self.tasks.count(&r);
+                self.close_observed(&mut r, count)?;
+            }
+            records.push((r, count));
+        }
+        // The daemon lock protects the in-memory/SQLite claim and visibility merge.
         let g = self.lock();
         let person = if local && g.store.team_mode()? == Mode::Team {
             g.store
@@ -786,7 +838,7 @@ impl Daemon {
             ensure!(r.visible(&g.store, person)?, "no task");
             let by = person.map(|p| p.name.clone()).unwrap_or(device_name);
             ensure!(
-                person.is_none_or(|p| p.role >= Role::Member),
+                !r.is_human_task() || person.is_none_or(|p| p.role >= Role::Member),
                 "viewers cannot answer"
             );
             drop(g);
@@ -930,6 +982,17 @@ impl Daemon {
     }
 
     pub(crate) fn notify_task(&self, id: &str) {
+        self.notify_task_with(id, |session, message| {
+            self.send_prompt(session, message, "cli".into(), Some(format!("task-{id}")))
+                .map(|_| ())
+        });
+    }
+
+    fn notify_task_with(
+        &self,
+        id: &str,
+        send: impl FnOnce(&styr_core::ids::SessionId, &str) -> Result<()>,
+    ) {
         let _notify = self.tasks.notifying.lock().unwrap();
         let operation = self.tasks.operation.lock().unwrap();
         let Ok(mut r) = self.task_record(id) else {
@@ -980,19 +1043,27 @@ impl Daemon {
             let terminal = self.summary(&session).is_ok_and(|s| {
                 s.is_none_or(|s| !s.shared || s.status == styr_core::SessionStatus::Done)
             });
-            if !terminal
-                && self
-                    .send_prompt(&session, &message, "cli".into(), Some(format!("task-{id}")))
-                    .is_err()
-            {
-                // Retry transient failures, but not sessions that have disappeared.
-                return;
-            }
+            let delivered = !terminal && send(&session, &message).is_ok();
             let _operation = self.tasks.operation.lock().unwrap();
-            r.notified = !terminal;
-            r.notify_failed = terminal;
-            if self.save_deck(&r).is_err() {
+            // Sending can block, and another operation may have updated the
+            // record in the meantime. Merge only the notification metadata.
+            let Ok(mut fresh) = self.task_record(id) else {
+                self.remove_pending(id);
                 return;
+            };
+            if !fresh.notified && !fresh.notify_failed {
+                if !terminal {
+                    fresh.notify_attempts = fresh.notify_attempts.saturating_add(1);
+                }
+                fresh.notified = delivered;
+                fresh.notify_failed =
+                    terminal || (!delivered && fresh.notify_attempts >= MAX_NOTIFY_ATTEMPTS);
+                if self.save_deck(&fresh).is_err() {
+                    return;
+                }
+            }
+            if !fresh.notified && !fresh.notify_failed {
+                return; // Retry transient failures on the next pass.
             }
         }
         self.remove_pending(id);
@@ -1144,29 +1215,26 @@ impl Daemon {
             if deck { "deck" } else { "task" },
             route_hash(&route)
         );
-        if !self.enqueue_task_push(&key, summary) {
+        let Some(batch) = self.enqueue_task_push(&key, summary) else {
             return;
-        }
+        };
         tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-        let batch = self
-            .tasks
-            .pushes
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .unwrap_or_default();
-        self.push_task_batch(&key, batch, deck).await;
+        self.push_task_batch(&key, batch.take(), deck).await;
     }
 
     // The first post starts a timer; subsequent posts join the same batch.
-    fn enqueue_task_push(&self, key: &str, summary: &TaskSummary) -> bool {
+    fn enqueue_task_push(&self, key: &str, summary: &TaskSummary) -> Option<TaskPushBatch<'_>> {
         let mut pushes = self.tasks.pushes.lock().unwrap();
         if let Some(batch) = pushes.get_mut(key) {
             batch.push(summary.clone());
-            false
+            None
         } else {
             pushes.insert(key.to_owned(), vec![summary.clone()]);
-            true
+            Some(TaskPushBatch {
+                tasks: &self.tasks,
+                key: key.to_owned(),
+                armed: true,
+            })
         }
     }
 
@@ -1191,6 +1259,9 @@ impl Daemon {
         if exclude_sender
             && r.sender.is_some()
             && r.sender.as_deref() == person.as_ref().map(|p| p.id.as_str())
+            && !matches!(r.options().route, TaskRoute::Person(ref recipient)
+                if r.sender.as_deref() == Some(recipient.as_str()))
+            && r.options().route != TaskRoute::Me
         {
             return Ok(false);
         }
@@ -1643,9 +1714,9 @@ mod tests {
         assert!(queue(&outsider).is_empty());
         assert!(!d.can_receive_post_push("owner", &team.id));
         assert!(d.can_receive_post_push("ann", &team.id));
-        assert!(d.enqueue_task_push("team", &team));
-        assert!(!d.enqueue_task_push("team", &later));
-        assert!(d.enqueue_task_push("named", &named));
+        let _team_batch = d.enqueue_task_push("team", &team).unwrap();
+        assert!(d.enqueue_task_push("team", &later).is_none());
+        let _named_batch = d.enqueue_task_push("named", &named).unwrap();
         assert_eq!(d.tasks.pushes.lock().unwrap()["team"].len(), 2);
         assert_eq!(d.tasks.pushes.lock().unwrap()["named"].len(), 1);
         assert!(d.can_receive_task_push("ann", &named.id).unwrap());
@@ -1769,10 +1840,333 @@ mod tests {
             json!({"aps":{"alert":{"title":"Styrman","body":"A task was handed to you"},"sound":"default","category":"TASK"},"request":team.id})
         );
         assert!(d.can_receive_brief_push("owner").unwrap());
-        assert!(!d.can_receive_brief_push("ann").unwrap());
+        assert!(d.can_receive_brief_push("ann").unwrap());
         assert!(d.direct_push_allowed("owner", Some("BRIEF")));
-        assert!(!d.direct_push_allowed("ann", Some("BRIEF")));
+        assert!(d.direct_push_allowed("ann", Some("BRIEF")));
         assert!(d.direct_push_allowed("ann", Some("TASK")));
+    }
+
+    #[test]
+    fn members_get_only_their_open_tasks_in_morning_pushes() {
+        let (root, d) = setup();
+        {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            for (id, role) in [
+                ("owner", Role::Owner),
+                ("member", Role::Member),
+                ("approver", Role::Approver),
+                ("viewer", Role::Viewer),
+                ("empty", Role::Member),
+            ] {
+                g.store.add_person(id, id, role, 0).unwrap();
+                g.store
+                    .insert_paired_device(id, id, &[], 0, Some(id))
+                    .unwrap();
+            }
+            g.store.add_workspace("w", "Work", root.path(), 0).unwrap();
+            for id in ["owner", "member", "approver", "viewer"] {
+                g.store.set_workspace_person("w", id, false, false).unwrap();
+            }
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+        }
+        let legacy = folder(root.path(), "deck", json!([{"id":"x","image":"x.png"}]));
+        d.create_deck(&legacy, labels()).unwrap();
+        let path = folder(
+            root.path(),
+            "tasks",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let team = d
+            .create_task(
+                &path,
+                TaskOptions {
+                    route: TaskRoute::Team("w".into()),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+            )
+            .unwrap();
+        let owner_only = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let briefs: HashMap<_, _> = d
+            .briefs_for_push()
+            .unwrap()
+            .into_iter()
+            .map(|(id, brief)| (id.unwrap(), brief))
+            .collect();
+        assert_eq!(briefs.len(), 3);
+        assert!(!briefs["owner"].waiting.is_empty());
+        assert!(briefs["owner"].tasks.iter().any(|t| t.id == owner_only.id));
+        for id in ["member", "approver"] {
+            let brief = &briefs[id];
+            assert_eq!(brief.tasks, vec![team.clone()]);
+            assert!(brief.waiting.is_empty());
+            assert!(brief.worked.is_empty());
+            assert!(brief.broke.is_empty());
+            assert!(brief.jobs.is_empty());
+            assert!(brief.nights.is_empty());
+            assert!(d.direct_push_allowed(id, Some("BRIEF")));
+        }
+        assert!(!d.direct_push_allowed("viewer", Some("BRIEF")));
+        assert!(!d.direct_push_allowed("missing", Some("BRIEF")));
+        d.lock().store.revoke_device("member").unwrap();
+        assert!(!d.direct_push_allowed("member", Some("BRIEF")));
+    }
+
+    #[test]
+    fn owner_agent_posting_to_self_still_pushes() {
+        let (root, d) = setup();
+        {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store
+                .add_person("owner", "Owner", Role::Owner, 0)
+                .unwrap();
+            g.store
+                .insert_paired_device("owner", "Owner", &[], 0, Some("owner"))
+                .unwrap();
+            g.store.add_workspace("w", "Work", root.path(), 0).unwrap();
+            g.store
+                .set_workspace_person("w", "owner", false, false)
+                .unwrap();
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+        }
+        let native = NativeSessionRef::new(AgentKind::Claude, "owner-agent");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "owner-launch");
+        d.lock()
+            .store
+            .set_session_started_by(&session, Some("owner"))
+            .unwrap();
+        let path = folder(
+            root.path(),
+            "self",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        for (route, expected) in [
+            (TaskRoute::Me, true),
+            (TaskRoute::Person("owner".into()), true),
+            (TaskRoute::Team("w".into()), false),
+        ] {
+            let task = d
+                .create_task_as(
+                    &path,
+                    TaskOptions {
+                        route,
+                        ..options(TaskType::Compare)
+                    },
+                    labels(),
+                    Some("owner-launch"),
+                )
+                .unwrap();
+            assert_eq!(
+                d.task_record(&task.id).unwrap().sender.as_deref(),
+                Some("owner")
+            );
+            assert_eq!(d.can_receive_post_push("owner", &task.id), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_coalescing_timer_releases_route_for_next_post() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "push",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let key = format!(
+            "task-{}",
+            route_hash(&serde_json::to_string(&task.route).unwrap())
+        );
+        let daemon = d.clone();
+        let summary = task.clone();
+        let timer = tokio::spawn(async move { daemon.push_task(&summary).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !d.tasks.pushes.lock().unwrap().contains_key(&key) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(d.enqueue_task_push(&key, &task).is_none());
+        timer.abort();
+        assert!(timer.await.unwrap_err().is_cancelled());
+        assert!(!d.tasks.pushes.lock().unwrap().contains_key(&key));
+        let replacement = d.enqueue_task_push(&key, &task).unwrap();
+        assert_eq!(replacement.take(), vec![task]);
+        assert!(!d.tasks.pushes.lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn open_queue_scan_does_not_wait_for_operation_mutex() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "queue",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let operation = d.tasks.operation.lock().unwrap();
+        let daemon = d.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || tx.send(daemon.task_queue(None, false)).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(operation);
+        reader.join().unwrap();
+        assert_eq!(
+            result.expect("queue blocked on operation").unwrap(),
+            vec![task]
+        );
+    }
+
+    #[test]
+    fn queue_persists_observed_completion_without_reopening_after_log_edit() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "queue-closed",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        std::fs::write(
+            path.join("answers.jsonl"),
+            r#"{"id":"x","answer":"b","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        assert_eq!(d.task_queue(None, false).unwrap()[0].state, DeckState::Done);
+        assert_eq!(
+            d.task_record(&task.id).unwrap().closed_state,
+            Some(DeckState::Done)
+        );
+        std::fs::write(path.join("answers.jsonl"), "").unwrap();
+        assert_eq!(d.task_queue(None, false).unwrap()[0].state, DeckState::Done);
+    }
+
+    #[test]
+    fn live_session_prompt_failure_is_bounded_and_task_can_be_pruned() {
+        let (root, d) = setup();
+        let native = NativeSessionRef::new(AgentKind::Codex, "fake-codex");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link(&session, "fake-launch");
+        let path = folder(
+            root.path(),
+            "retry",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task_as(
+                &path,
+                TaskOptions {
+                    notify: Some(session.clone()),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+                Some("fake-launch"),
+            )
+            .unwrap();
+        // The session is still shared and nonterminal but lost its prompt-capable wrapper.
+        d.terminals.unlink(&session);
+        let summary = d.summary(&session).unwrap().unwrap();
+        assert!(summary.shared && summary.status != styr_core::SessionStatus::Done);
+        assert!(!summary.accepts_prompts);
+        std::fs::write(
+            path.join("answers.jsonl"),
+            r#"{"id":"x","answer":"b","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        for attempt in 1..=MAX_NOTIFY_ATTEMPTS {
+            d.notify_task(&task.id);
+            let r = d.task_record(&task.id).unwrap();
+            assert_eq!(r.notify_attempts, attempt);
+            assert!(!r.notified);
+            assert_eq!(r.notify_failed, attempt == MAX_NOTIFY_ATTEMPTS);
+            assert_eq!(
+                d.tasks
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(&task.id),
+                attempt < MAX_NOTIFY_ATTEMPTS
+            );
+        }
+        d.notify_task_with(&task.id, |_, _| panic!("sixth attempt"));
+        let mut r = d.task_record(&task.id).unwrap();
+        r.closed_ms = Some(now_ms() - RETAIN_MS - 1);
+        d.save_deck(&r).unwrap();
+        d.prune_tasks(now_ms());
+        assert!(d.task_record(&task.id).is_err());
+    }
+
+    #[test]
+    fn notification_merges_into_fresh_record_after_send() {
+        let (root, d) = setup();
+        let native = NativeSessionRef::new(AgentKind::Claude, "fake-merge");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "fake-launch");
+        let path = folder(
+            root.path(),
+            "merge",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task_as(
+                &path,
+                TaskOptions {
+                    notify: Some(session.clone()),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+                Some("fake-launch"),
+            )
+            .unwrap();
+        std::fs::write(
+            path.join("answers.jsonl"),
+            r#"{"id":"x","answer":"b","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        // Simulate an independent record update while send_prompt is outside operation.
+        d.notify_task_with(&task.id, |_, _| {
+            let _operation = d.tasks.operation.try_lock().expect("send held operation");
+            let mut r = d.task_record(&task.id).unwrap();
+            r.closed_ms = Some(123);
+            r.title = "updated during send".into();
+            d.save_deck(&r)
+        });
+        let r = d.task_record(&task.id).unwrap();
+        assert!(r.notified);
+        assert!(!r.notify_failed);
+        assert_eq!(r.closed_ms, Some(123));
+        assert_eq!(r.title, "updated during send");
     }
 
     #[tokio::test]
@@ -2003,6 +2397,123 @@ mod tests {
             .create_task(&path, options(TaskType::Compare), labels())
             .unwrap_err();
         assert!(e.to_string().contains("500 open tasks"));
+    }
+
+    #[test]
+    fn poster_limit_is_shared_across_routes_but_not_other_people() {
+        let (root, d) = setup();
+        {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store
+                .add_person("owner", "Owner", Role::Owner, 0)
+                .unwrap();
+            g.store.add_person("ann", "Ann", Role::Member, 0).unwrap();
+            g.store.add_workspace("w", "Work", root.path(), 0).unwrap();
+            for id in ["owner", "ann"] {
+                g.store.set_workspace_person("w", id, false, false).unwrap();
+            }
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+        }
+        let path = folder(
+            root.path(),
+            "poster-limit",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let opts = TaskOptions {
+            route: TaskRoute::Team("w".into()),
+            ..options(TaskType::Compare)
+        };
+        let first = d.create_task(&path, opts.clone(), labels()).unwrap();
+        let mut r = d.task_record(&first.id).unwrap();
+        for n in 1..MAX_OPEN_PER_POSTER {
+            r.id = format!("poster{n}");
+            d.save_deck(&r).unwrap();
+        }
+        for route in [opts.route.clone(), TaskRoute::Me] {
+            let err = d
+                .create_task(
+                    &path,
+                    TaskOptions {
+                        route,
+                        ..opts.clone()
+                    },
+                    labels(),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("poster already has 100 open tasks")
+            );
+        }
+        let native = NativeSessionRef::new(AgentKind::Claude, "ann-agent");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "ann-launch");
+        d.lock()
+            .store
+            .set_session_started_by(&session, Some("ann"))
+            .unwrap();
+        assert!(
+            d.create_task_as(&path, opts.clone(), labels(), Some("ann-launch"))
+                .is_ok()
+        );
+        d.cancel_task(&first.id, None).unwrap();
+        assert!(d.create_task(&path, opts, labels()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn routing_setting_waits_for_store_off_the_async_runtime() {
+        use styr_core::ipc::{Request, Response};
+        let (_root, d) = setup();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let daemon = d.clone();
+        let holder = std::thread::spawn(move || {
+            let _lock = daemon.lock();
+            locked_tx.send(()).unwrap();
+            // Bounded so a regression fails instead of hanging the test.
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        locked_rx.recv().unwrap();
+        let request = d.handle(Request::HumanTaskRouting {
+            enabled: Some(true),
+            launch_id: None,
+        });
+        tokio::pin!(request);
+        let early = tokio::select! {
+            biased;
+            response = &mut request => Some(response),
+            _ = std::future::ready(()) => None,
+        };
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(early.is_none(), "routing write blocked the runtime");
+        assert!(matches!(
+            request.await,
+            Response::HumanTaskRouting { enabled: true }
+        ));
+        assert!(matches!(
+            d.handle(Request::HumanTaskRouting {
+                enabled: None,
+                launch_id: None
+            })
+            .await,
+            Response::HumanTaskRouting { enabled: true }
+        ));
+        assert!(matches!(
+            d.handle(Request::HumanTaskRouting {
+                enabled: Some(false),
+                launch_id: None
+            })
+            .await,
+            Response::HumanTaskRouting { enabled: false }
+        ));
     }
 
     #[tokio::test]

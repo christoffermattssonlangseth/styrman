@@ -40,6 +40,8 @@ pub(super) struct Record<T = ItemSpec> {
     pub(super) notified: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) notify_failed: bool,
+    #[serde(default, skip_serializing_if = "zero_attempts")]
+    pub(super) notify_attempts: u8,
     /// A plain swipe posted through `styr task` remains readable by legacy deck clients.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) human_task: bool,
@@ -53,6 +55,10 @@ pub(super) struct Record<T = ItemSpec> {
     pub(super) closed_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) closed_state: Option<DeckState>,
+}
+
+fn zero_attempts(n: &u8) -> bool {
+    *n == 0
 }
 
 /// A folder's deck, checked: the items, title and source.
@@ -252,6 +258,7 @@ impl Daemon {
             task: None,
             notified: false,
             notify_failed: false,
+            notify_attempts: 0,
             human_task,
             poster: None,
             sender: None,

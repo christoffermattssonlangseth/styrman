@@ -345,35 +345,7 @@ pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::R
             if !d.take_brief_slot(super::now_ms()) {
                 return vec![];
             }
-            let Ok(base) = d.morning_brief(None, None) else {
-                return vec![];
-            };
-            let mode = d.lock().store.team_mode().ok();
-            if mode == Some(crate::policy::Mode::Personal) {
-                return if worth_pushing(&base) {
-                    vec![(None, base)]
-                } else {
-                    vec![]
-                };
-            }
-            let people = d.lock().store.people().unwrap_or_default();
-            people
-                .into_iter()
-                .filter(|p| p.role == crate::policy::Role::Owner)
-                .filter_map(|person| {
-                    let queue = d.task_queue(Some(&person), false).ok()?;
-                    let mut brief = base.clone();
-                    brief.tasks = queue
-                        .into_iter()
-                        .filter(|t| {
-                            t.state == DeckState::Open
-                                && d.task_claim_kind(&t.id).ok()
-                                    == Some(styr_core::team::ClaimKind::Task)
-                        })
-                        .collect();
-                    worth_pushing(&brief).then_some((Some(person.id), brief))
-                })
-                .collect()
+            d.briefs_for_push().unwrap_or_default()
         })
         .await
         .unwrap_or_default();
@@ -394,6 +366,45 @@ pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::R
 }
 
 impl Daemon {
+    /// Owners get the full brief; team members only get their own open tasks.
+    pub(super) fn briefs_for_push(&self) -> Result<Vec<(Option<String>, MorningBrief)>> {
+        use crate::policy::{Mode, Role};
+        let base = self.morning_brief(None, None)?;
+        if self.lock().store.team_mode()? == Mode::Personal {
+            return Ok(if worth_pushing(&base) {
+                vec![(None, base)]
+            } else {
+                vec![]
+            });
+        }
+        let people = self.lock().store.people()?;
+        Ok(people
+            .into_iter()
+            .filter(|p| p.role >= Role::Member)
+            .filter_map(|person| {
+                let queue = self.task_queue(Some(&person), false).ok()?;
+                let mut brief = if person.role == Role::Owner {
+                    base.clone()
+                } else {
+                    MorningBrief {
+                        since_ms: base.since_ms,
+                        until_ms: base.until_ms,
+                        ..Default::default()
+                    }
+                };
+                brief.tasks = queue
+                    .into_iter()
+                    .filter(|t| {
+                        t.state == DeckState::Open
+                            && self.task_claim_kind(&t.id).ok()
+                                == Some(styr_core::team::ClaimKind::Task)
+                    })
+                    .collect();
+                worth_pushing(&brief).then_some((Some(person.id), brief))
+            })
+            .collect())
+    }
+
     pub(crate) fn can_receive_brief_push(&self, device: &str) -> Result<bool> {
         let g = self.lock();
         let Some(person) = g.store.active_phone_person(device)? else {
@@ -403,7 +414,7 @@ impl Daemon {
             return Ok(true);
         }
         Ok(!g.store.reauth_required(device)?
-            && person.is_some_and(|p| p.role == crate::policy::Role::Owner))
+            && person.is_some_and(|p| p.role >= crate::policy::Role::Member))
     }
 
     pub fn brief_time(&self) -> Result<Option<String>> {

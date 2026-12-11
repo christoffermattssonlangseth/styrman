@@ -464,6 +464,63 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
     .unwrap();
     assert_eq!(log["by"], "Bo");
     assert_eq!(log["answer"]["decision"], "approve");
+    // The legacy /decks API on main used Need::Read for both operations.
+    // Both roles must still be able to swipe, undo and cancel ordinary decks.
+    for (name, token) in [("viewer", &viewer_token), ("member", &ann_token)] {
+        let folder = root.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("items.json"), r#"[{"id":"s","image":"a.png"}]"#).unwrap();
+        std::fs::write(folder.join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let Response::Deck { deck } = d
+            .call(Request::DeckCreate {
+                folder,
+                labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            })
+            .await
+        else {
+            panic!("legacy deck");
+        };
+        let deck_url = format!("{}/v1/decks/{}", http_base(&ws_url), deck.id);
+        for (label, state) in [("yes", "done"), ("unset", "open")] {
+            let progress: Value = http
+                .post(format!("{deck_url}/answers"))
+                .bearer_auth(token)
+                .json(&json!({"id":"s","label":label}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(progress["state"], state);
+        }
+        // The additive task endpoint must not apply new answer restrictions
+        // to the same legacy records.
+        assert_eq!(
+            http.post(format!("{base}/{}/answers", deck.id))
+                .bearer_auth(token)
+                .json(&json!({"id":"s","answer":"yes"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let cancelled: Value = http
+            .post(format!("{deck_url}/cancel"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+    }
     drop(ws);
     d.stop().await;
 }

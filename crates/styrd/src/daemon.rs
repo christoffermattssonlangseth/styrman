@@ -3503,20 +3503,28 @@ impl Daemon {
                     .and_then(|r| r)
                     .map(|task| Response::HumanTask { task })
             }
-            Request::HumanTaskRouting { enabled, launch_id } => (|| {
-                anyhow::ensure!(
-                    enabled.is_none() || launch_id.is_none(),
-                    "only the machine owner may change task routing"
-                );
-                let mut g = self.lock();
-                if let Some(enabled) = enabled {
-                    g.store
-                        .set_meta("tasks_agents_to_people", if enabled { "on" } else { "off" })?;
-                }
-                Ok(Response::HumanTaskRouting {
-                    enabled: g.store.meta("tasks_agents_to_people")?.as_deref() == Some("on"),
+            Request::HumanTaskRouting { enabled, launch_id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    anyhow::ensure!(
+                        enabled.is_none() || launch_id.is_none(),
+                        "only the machine owner may change task routing"
+                    );
+                    let mut g = d.lock();
+                    if let Some(enabled) = enabled {
+                        g.store.set_meta(
+                            "tasks_agents_to_people",
+                            if enabled { "on" } else { "off" },
+                        )?;
+                    }
+                    Ok(Response::HumanTaskRouting {
+                        enabled: g.store.meta("tasks_agents_to_people")?.as_deref() == Some("on"),
+                    })
                 })
-            })(),
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            }
             Request::DeckCreate { folder, labels } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || d.create_deck(&folder, labels))

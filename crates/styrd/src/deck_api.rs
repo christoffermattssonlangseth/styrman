@@ -80,23 +80,28 @@ pub(super) async fn answer(
         Ok(auth) => auth,
         Err(r) => return r,
     };
-    if person
-        .as_ref()
-        .is_some_and(|p| p.role < crate::policy::Role::Member)
-    {
-        return error(StatusCode::FORBIDDEN, "viewers cannot answer");
-    }
     let by = match &person {
         Some(p) => p.name.clone(),
         None => st.daemon.deck_device_name(&device),
     };
-    match tokio::task::spawn_blocking(move || st.daemon.answer_deck(&id, &a.id, &a.label, &by))
-        .await
-    {
-        Ok(Ok(p)) => Json(p).into_response(),
-        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not answer deck"),
-    }
+    tokio::task::spawn_blocking(move || {
+        if person
+            .as_ref()
+            .is_some_and(|p| p.role < crate::policy::Role::Member)
+        {
+            match st.daemon.deck_is_human_task(&id) {
+                Ok(true) => return error(StatusCode::FORBIDDEN, "viewers cannot answer"),
+                Ok(false) => {}
+                Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+            }
+        }
+        match st.daemon.answer_deck(&id, &a.id, &a.label, &by) {
+            Ok(p) => Json(p).into_response(),
+            Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not answer deck"))
 }
 
 pub(super) async fn cancel(
@@ -108,12 +113,6 @@ pub(super) async fn cancel(
         Ok(a) => a,
         Err(r) => return r,
     };
-    if person
-        .as_ref()
-        .is_some_and(|p| p.role < crate::policy::Role::Member)
-    {
-        return error(StatusCode::FORBIDDEN, "viewers cannot cancel decks");
-    }
     tokio::task::spawn_blocking(move || match st.daemon.deck_is_human_task(&id) {
         Ok(true)
             if person
@@ -126,7 +125,7 @@ pub(super) async fn cancel(
             Ok(d) => Json(d).into_response(),
             Err(e) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
         },
-        Err(_) => error(StatusCode::NOT_FOUND, "deck not found"),
+        Err(e) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not cancel deck"))

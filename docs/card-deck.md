@@ -220,15 +220,17 @@ longer restricts the original queue; an eligible member can claim the task again
 
 The queue puts open tasks first, ordered by earliest due time (overdue first),
 then creation time; tasks without a due time follow dated ones. A route may
-hold at most 500 open tasks. The latest 20 closed tasks in your queue remain
+hold at most 500 open tasks, with at most 100 open human tasks per poster
+across routes. The latest 20 closed tasks in your queue remain
 available for reference until their retention period ends. The morning brief and digest include tasks for
 the authenticated person's queue; the CLI brief shows the sole or first owner's queue.
 Task notifications coalesce posts per route for about two minutes, with a
 shared collapse id. They contain only a generic "Styrman" title, a count of
 visible tasks ("12 tasks") or generic handoff text and an opaque task id
-(`TASK` category, `request` = id). Identified senders are excluded.
-The morning push contains counts, not task content, and follows the
-owner-only brief push policy.
+(`TASK` category, `request` = id). Identified senders are excluded unless
+the task is routed to themselves.
+The morning push contains counts, not task content. Owners get the full
+brief; team members and approvers get only counts of their own open tasks.
 The daemon serves task assets only to eligible paired devices; `Cache-Control:
 no-store` applies to every asset. A saved result must also belong to the
 viewer’s workspace (and, for a non-owner viewing a team task, to the routed
