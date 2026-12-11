@@ -774,21 +774,37 @@ fn off_key(root: &Path) -> String {
 }
 
 impl Daemon {
-    /// Called once the daemon is in its `Arc`: background runs need it. Runs left
-    /// `running` by a previous styrd are closed as interrupted.
-    pub(crate) fn checks_attach(self: &Arc<Self>) {
+    /// Called once the daemon is in its Arc: background runs need it. Capture
+    /// only runs from the previous daemon before new work can start.
+    pub(crate) fn checks_attach(self: &Arc<Self>) -> Vec<String> {
         let _ = self.checks.me.set(Arc::downgrade(self));
-        let stale = self.lock().store.running_checks().unwrap_or_default();
-        for mut run in stale {
+        self.lock().store.running_check_ids().unwrap_or_default()
+    }
+
+    /// Close runs interrupted by restart, after the listeners are available.
+    pub(crate) fn recover_checks(&self, stale: Vec<String>) {
+        for id in stale {
+            let run = self.lock().store.checks_run(&id);
+            let Ok(Some(mut run)) = run else { continue };
+            if run.brief.state != ChecksState::Running {
+                continue;
+            }
             run.brief.state = ChecksState::Error;
             run.brief.summary = "stopped: Styrman restarted".into();
             if let Err(e) = self.lock().store.save_checks_run(&run, None) {
                 tracing::warn!("couldn't close an interrupted checks run: {e:#}");
                 continue;
             }
-            if let Some(s) = &run.session
-                && let Ok(Some(rec)) = self.lock().store.session(s)
-            {
+            // A phone can forget a session during background recovery.
+            // Serialize this lookup/ingest with forget_session, rather than
+            // accidentally recreating a forgotten session.
+            let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+            // Drop the store guard before ingest, which takes that lock again.
+            let rec = run
+                .session
+                .as_ref()
+                .and_then(|s| self.lock().store.session(s).ok().flatten());
+            if let Some(rec) = rec {
                 let _ = self.ingest(
                     &SessionUpdate::for_native(rec.native),
                     EventSource::Daemon,

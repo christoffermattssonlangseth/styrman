@@ -177,13 +177,17 @@ impl Daemon {
 
     /// Any of the user's own sessions of `agent` in the middle of a turn.
     fn agent_busy(&self, agent: AgentKind) -> bool {
-        self.summaries(true).is_ok_and(|all| {
-            all.iter().any(|s| {
-                s.agent == agent
-                    && matches!(
-                        s.status,
-                        styr_core::SessionStatus::Working | styr_core::SessionStatus::NeedsApproval
-                    )
+        let g = self.lock();
+        g.store.sessions().is_ok_and(|all| {
+            all.iter().any(|r| {
+                r.native.agent == agent
+                    && g.trackers.get(&r.id).is_some_and(|t| {
+                        matches!(
+                            t.status(),
+                            styr_core::SessionStatus::Working
+                                | styr_core::SessionStatus::NeedsApproval
+                        )
+                    })
             })
         })
     }
@@ -359,6 +363,11 @@ pub async fn run_check_process(agent: AgentKind) -> Result<()> {
 /// The watch: wakes when a version changes (and every few minutes, for checks put
 /// off while the agent was busy) and runs whatever check is due.
 pub async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    // An in-process daemon with no agent adapters must not probe or launch
+    // installed agents. The service supplies all of the normal adapters.
+    if WATCHED.iter().all(|agent| daemon.adapter(*agent).is_none()) {
+        return;
+    }
     let mut last_look: Option<std::time::Instant> = None;
     loop {
         if last_look.is_none_or(|t| t.elapsed() >= LOOK_EVERY) {

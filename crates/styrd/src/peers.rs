@@ -461,6 +461,22 @@ impl Daemon {
         self.notify_session_changed(helper);
     }
 
+    /// Snapshot the in-memory helper relationships once for a session list.
+    pub(crate) fn helper_parents(&self) -> HashMap<SessionId, SessionId> {
+        let helpers = self
+            .peer_state
+            .helpers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut parents = HashMap::new();
+        for ((asker, _), helper) in helpers.iter() {
+            parents
+                .entry(helper.clone())
+                .or_insert_with(|| asker.clone());
+        }
+        parents
+    }
+
     /// The session `helper` is working for: the one that started it to ask it
     /// something (for good), or else the agent that sent its latest prompt (a
     /// session you started can become another agent's reviewer; a prompt of your

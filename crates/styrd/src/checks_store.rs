@@ -117,6 +117,25 @@ impl Store {
             .map(|r| r.brief))
     }
 
+    /// One indexed lookup per session in a single statement. Do not load the
+    /// potentially large output/commands just to render a badge.
+    pub(crate) fn latest_checks_of_sessions(
+        &self,
+    ) -> Result<std::collections::HashMap<SessionId, ChecksBrief>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.session_id, c.root, c.state, c.summary, c.passed,
+                    c.failed, c.started_ms, c.duration_ms, c.inferred, '[]', '', 0
+             FROM sessions s JOIN checks_runs c ON c.rowid = (
+                SELECT rowid FROM checks_runs WHERE session_id = s.id
+                ORDER BY started_ms DESC, rowid DESC LIMIT 1)",
+        )?;
+        let rows = stmt.query_map([], run_row)?;
+        Ok(rows
+            .filter_map(|r| r.ok())
+            .filter_map(|r| r.session.map(|s| (s, r.brief)))
+            .collect())
+    }
+
     /// A repository's latest run.
     pub fn latest_checks_of_root(&self, root: &Path) -> Result<Option<ChecksRun>> {
         Ok(self
@@ -130,6 +149,13 @@ impl Store {
                 run_row,
             )
             .optional()?)
+    }
+
+    /// Capture IDs before accepting requests; load check output only during
+    /// background recovery.
+    pub(crate) fn running_check_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM checks_runs WHERE state = 'running'")?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Runs left `running` (styrd stopped during them).
