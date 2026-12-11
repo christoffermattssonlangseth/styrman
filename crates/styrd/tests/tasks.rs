@@ -1,0 +1,643 @@
+//! Human tasks through the real phone API (a paired fake phone and in-process daemon).
+mod common;
+use common::*;
+use serde_json::{Value, json};
+use styr_core::{
+    deck::DeckLabels,
+    ipc::{Request, Response},
+    task::{TaskOptions, TaskRoute, TaskType},
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_phone_api_and_legacy_deck_share_answers() {
+    let d = Daemon::start().await;
+    let (ws, token) = paired_phone(&d).await;
+    let base = http_base(&ws);
+    let http = reqwest::Client::new();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("items.json"),
+        r#"[{"id":"one","options":[{"id":"a","image":"a.png"},{"id":"b","text":"B"}]}]"#,
+    )
+    .unwrap();
+    std::fs::write(folder.path().join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let labels = DeckLabels::parse("right=yes,left=no").unwrap();
+    let Response::HumanTask { task } = d
+        .call(Request::HumanTaskCreate {
+            folder: folder.path().into(),
+            options: TaskOptions {
+                kind: TaskType::Pick,
+                route: TaskRoute::Me,
+                due_ms: Some(1),
+                notify: None,
+            },
+            labels: labels.clone(),
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected task");
+    };
+    let url = format!("{base}/v1/tasks/{}", task.id);
+    assert_eq!(http.get(&url).send().await.unwrap().status(), 401);
+    let detail: Value = http
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["type"], "pick");
+    assert_eq!(detail["items"][0]["options"][0]["image"], "a.png");
+    let image = http
+        .get(format!("{url}/items/0/image?slot=0"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(image.headers()["cache-control"], "no-store");
+    assert_eq!(image.bytes().await.unwrap().as_ref(), b"\x89PNG\r\n\x1a\n");
+    let list: Value = http
+        .get(format!("{base}/v1/tasks"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["tasks"][0]["id"], task.id);
+    let answers = format!("{url}/answers");
+    assert_eq!(
+        http.post(&answers)
+            .bearer_auth(&token)
+            .json(&json!({"id":"one","answer":"bad"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let progress: Value = http
+        .post(&answers)
+        .bearer_auth(&token)
+        .json(&json!({"id":"one","answer":"b"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(progress["state"], "done");
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("answers.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let Response::HumanTask { task } = d.call(Request::HumanTaskStatus { id: task.id }).await
+    else {
+        panic!("expected task")
+    };
+    assert_eq!(task.answered, 1);
+    let legacy = tempfile::tempdir().unwrap();
+    std::fs::write(
+        legacy.path().join("items.json"),
+        r#"[{"id":"s","image":"a.png"}]"#,
+    )
+    .unwrap();
+    std::fs::write(legacy.path().join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let Response::Deck { deck } = d
+        .call(Request::DeckCreate {
+            folder: legacy.path().into(),
+            labels,
+        })
+        .await
+    else {
+        panic!("expected deck")
+    };
+    let detail: Value = http
+        .get(format!("{base}/v1/tasks/{}", deck.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["type"], "swipe");
+    let progress: Value = http
+        .post(format!("{base}/v1/decks/{}/answers", deck.id))
+        .bearer_auth(&token)
+        .json(&json!({"id":"s","label":"yes"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(progress["state"], "done");
+    let detail: Value = http
+        .get(format!("{base}/v1/tasks/{}", deck.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["answers"]["s"], "yes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
+    use styr_core::phone::{PairResponse, ServerMsg};
+    use styr_core::team::InboxClaim;
+    let d = Daemon::start().await;
+    let add_person = |name: &'static str, role: &'static str| {
+        let d = &d;
+        async move {
+            let Response::PersonAdded { person } = d
+                .call(Request::AddPerson {
+                    name: name.into(),
+                    role: role.into(),
+                })
+                .await
+            else {
+                panic!("expected person")
+            };
+            person.id
+        }
+    };
+    let owner = add_person("Owner", "owner").await;
+    let ann = add_person("Ann", "member").await;
+    let bo = add_person("Bo", "member").await;
+    let outsider = add_person("Outsider", "member").await;
+    let viewer = add_person("Viewer", "viewer").await;
+    let root = tempfile::tempdir().unwrap();
+    d.call(Request::AddWorkspace {
+        path: root.path().into(),
+        name: Some("Review".into()),
+    })
+    .await;
+    for person in [&owner, &ann, &bo, &viewer] {
+        d.call(Request::SetWorkspacePerson {
+            workspace: "Review".into(),
+            person: person.clone(),
+            approver: false,
+            remove: false,
+        })
+        .await;
+    }
+    d.call(Request::SetTeamMode {
+        mode: "team".into(),
+    })
+    .await;
+    assert!(matches!(
+        d.call(Request::HumanTaskRouting {
+            enabled: Some(true),
+            launch_id: None
+        })
+        .await,
+        Response::HumanTaskRouting { enabled: true }
+    ));
+    let pair_person = |person: String| {
+        let d = &d;
+        async move {
+            let Response::Pairing { code, urls, .. } =
+                d.call(Request::CreatePairingFor { person }).await
+            else {
+                panic!("expected pairing")
+            };
+            let phone: PairResponse = pair(d, &http_base(&urls[0]), &code)
+                .await
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (urls[0].clone(), phone.token)
+        }
+    };
+    let (ws_url, ann_token) = pair_person(ann.clone()).await;
+    let (_, bo_token) = pair_person(bo.clone()).await;
+    let (_, outsider_token) = pair_person(outsider).await;
+    let (_, viewer_token) = pair_person(viewer).await;
+    let (_, owner_token) = pair_person(owner).await;
+    let make_task = |name: &'static str, kind, route, due_ms, spec: Value| {
+        let d = &d;
+        let root = root.path();
+        async move {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(
+                folder.join("items.json"),
+                serde_json::to_vec(&spec).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(folder.join("report.txt"), b"private review").unwrap();
+            let Response::HumanTask { task } = d
+                .call(Request::HumanTaskCreate {
+                    folder,
+                    options: TaskOptions {
+                        kind,
+                        route,
+                        due_ms,
+                        notify: None,
+                    },
+                    labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+                    launch_id: None,
+                })
+                .await
+            else {
+                panic!("expected task")
+            };
+            task.id
+        }
+    };
+    let approval = make_task(
+        "approval",
+        TaskType::Approve,
+        TaskRoute::Team("Review".into()),
+        Some(2),
+        json!([{"id":"doc","file":"report.txt"}]),
+    )
+    .await;
+    let form = make_task("form", TaskType::Form, TaskRoute::Person("Ann".into()), Some(1), json!([{"id":"form","fields":[{"id":"n","label":"Count","type":"number","required":true}]}])).await;
+    let compare = make_task(
+        "compare",
+        TaskType::Compare,
+        TaskRoute::Me,
+        None,
+        json!([{"id":"pair","a":{"text":"A"},"b":{"text":"B"}}]),
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let base = format!("{}/v1/tasks", http_base(&ws_url));
+    let queue = |token: String| {
+        let url = base.clone();
+        let http = &http;
+        async move {
+            let v: Value = http
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        queue(ann_token.clone()).await,
+        vec![form.clone(), approval.clone()]
+    );
+    assert_eq!(queue(bo_token.clone()).await, vec![approval.clone()]);
+    assert_eq!(
+        queue(owner_token.clone()).await,
+        vec![approval.clone(), compare.clone()]
+    );
+    assert!(queue(outsider_token.clone()).await.is_empty());
+    assert_eq!(queue(viewer_token.clone()).await, vec![approval.clone()]);
+    let approval_url = format!("{base}/{approval}");
+    for token in [&outsider_token] {
+        assert_eq!(
+            http.get(&approval_url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            http.get(format!("{approval_url}/items/0/image"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            http.post(format!("{approval_url}/answers"))
+                .bearer_auth(token)
+                .json(&json!({"id":"doc","answer":{"decision":"approve"}}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    assert_eq!(
+        http.get(&approval_url)
+            .bearer_auth(&viewer_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.post(format!("{approval_url}/claim"))
+            .bearer_auth(&viewer_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        http.post(format!("{approval_url}/answers"))
+            .bearer_auth(&viewer_token)
+            .json(&json!({"id":"doc","answer":{"decision":"approve"}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let claim: InboxClaim = http
+        .post(format!("{approval_url}/claim"))
+        .bearer_auth(&ann_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(claim.claimed_by, ann);
+    assert!(queue(bo_token.clone()).await.is_empty());
+    let claim: InboxClaim = http
+        .post(format!("{approval_url}/handoff"))
+        .bearer_auth(&ann_token)
+        .json(&json!({"to_person_id":bo,"note":"Please review"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(claim.claimed_by, bo);
+    assert_eq!(claim.notes.last().unwrap().text, "Please review");
+    assert_eq!(queue(ann_token.clone()).await, vec![form.clone()]);
+    let mut ws = connect(&ws_url, &bo_token).await.unwrap();
+    recv(&mut ws).await;
+    recv(&mut ws).await;
+    send(&mut ws, json!({"type":"get_digest","since_ms":0})).await;
+    loop {
+        if let ServerMsg::Digest { tasks, .. } = recv(&mut ws).await {
+            assert_eq!(
+                tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+                vec![approval.clone()]
+            );
+            break;
+        }
+    }
+    send(&mut ws, json!({"type":"get_morning_brief"})).await;
+    loop {
+        if let ServerMsg::MorningBrief { brief } = recv(&mut ws).await {
+            assert_eq!(
+                brief.tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+                vec![approval.clone()]
+            );
+            break;
+        }
+    }
+    let file = http
+        .get(format!("{approval_url}/items/0/image"))
+        .bearer_auth(&bo_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(file.headers()["cache-control"], "no-store");
+    assert_eq!(file.bytes().await.unwrap().as_ref(), b"private review");
+    let progress: Value = http
+        .post(format!("{approval_url}/answers"))
+        .bearer_auth(&bo_token)
+        .json(&json!({"id":"doc","answer":{"decision":"approve"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(progress["state"], "done");
+    let log: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.path().join("approval/answers.jsonl")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(log["by"], "Bo");
+    assert_eq!(log["answer"]["decision"], "approve");
+    // The legacy /decks API on main used Need::Read for both operations.
+    // Both roles must still be able to swipe, undo and cancel ordinary decks.
+    for (name, token) in [("viewer", &viewer_token), ("member", &ann_token)] {
+        let folder = root.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("items.json"), r#"[{"id":"s","image":"a.png"}]"#).unwrap();
+        std::fs::write(folder.join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let Response::Deck { deck } = d
+            .call(Request::DeckCreate {
+                folder,
+                labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            })
+            .await
+        else {
+            panic!("legacy deck");
+        };
+        let deck_url = format!("{}/v1/decks/{}", http_base(&ws_url), deck.id);
+        for (label, state) in [("yes", "done"), ("unset", "open")] {
+            let progress: Value = http
+                .post(format!("{deck_url}/answers"))
+                .bearer_auth(token)
+                .json(&json!({"id":"s","label":label}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(progress["state"], state);
+        }
+        // The additive task endpoint must not apply new answer restrictions
+        // to the same legacy records.
+        assert_eq!(
+            http.post(format!("{base}/{}/answers", deck.id))
+                .bearer_auth(token)
+                .json(&json!({"id":"s","answer":"yes"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let cancelled: Value = http
+            .post(format!("{deck_url}/cancel"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+    }
+    drop(ws);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_wait_and_notify_through_ipc_and_a_fake_terminal() {
+    use std::time::Duration;
+    use styr_core::adapter::RawHook;
+    use styr_core::deck::DeckState;
+    use styr_core::ids::AgentKind;
+    use styr_core::ipc::{Client, WRAPPER_LEVEL};
+
+    let d = Daemon::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("items.json"),
+        r#"[{"id":"one","a":{"text":"A"},"b":{"text":"B"}}]"#,
+    )
+    .unwrap();
+    let launch = "fake-task-terminal";
+    let hook = |event: &str, extra: Value| {
+        let mut payload = json!({
+            "session_id": "fake-task-agent",
+            "cwd": folder.path(),
+            "hook_event_name": event,
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        RawHook {
+            agent: AgentKind::Claude,
+            event: event.into(),
+            payload,
+            launched_by_styr: false,
+            agent_pid: None,
+            launch_id: Some(launch.into()),
+            agent_version: None,
+            hook_timeout_secs: None,
+        }
+    };
+    d.call(Request::Hook {
+        hook: hook("SessionStart", json!({"source":"startup"})),
+    })
+    .await;
+    d.call(Request::Hook {
+        hook: hook("UserPromptSubmit", json!({"prompt":"/styr"})),
+    })
+    .await;
+    let Response::Sessions { sessions } = d
+        .call(Request::ListSessions {
+            include_unshared: false,
+        })
+        .await
+    else {
+        panic!("sessions");
+    };
+    let session = sessions
+        .iter()
+        .find(|s| s.native_id == "fake-task-agent")
+        .unwrap();
+    let Response::HumanTask { task } = d
+        .call(Request::HumanTaskCreate {
+            folder: folder.path().into(),
+            options: TaskOptions {
+                kind: TaskType::Compare,
+                route: TaskRoute::Me,
+                due_ms: None,
+                notify: Some(session.id.clone()),
+            },
+            labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            launch_id: Some(launch.into()),
+        })
+        .await
+    else {
+        panic!("create");
+    };
+    let status = || Request::HumanTaskStatus {
+        id: task.id.clone(),
+    };
+    let Response::HumanTask { task: open } = d.call(status()).await else {
+        panic!("status");
+    };
+    assert_eq!(open.state, DeckState::Open);
+
+    // Long-poll like the wrapper, but never start a real agent.
+    let c = Client::new(&d.paths.socket).with_timeout(Some(Duration::from_secs(10)));
+    let wrapper = tokio::task::spawn_blocking(move || {
+        c.call(&Request::AttachTerminal {
+            launch_id: launch.into(),
+            agent: None,
+            cwd: None,
+            level: WRAPPER_LEVEL,
+        })
+        .unwrap()
+    });
+    let (ws, token) = paired_phone(&d).await;
+    reqwest::Client::new()
+        .post(format!("{}/v1/tasks/{}/answers", http_base(&ws), task.id))
+        .bearer_auth(token)
+        .json(&json!({"id":"one","answer":"b"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let Response::HumanTask { task: done } = d.call(status()).await else {
+        panic!("status");
+    };
+    assert_eq!(done.state, DeckState::Done);
+    let Response::TypePrompt { text } = tokio::time::timeout(Duration::from_secs(10), wrapper)
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected terminal notification");
+    };
+    assert!(text.contains(&task.id) && text.contains("answers.jsonl"));
+    d.stop().await;
+}

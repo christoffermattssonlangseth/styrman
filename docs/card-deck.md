@@ -67,21 +67,224 @@ fallback. The phone keeps them in memory only (no disk cache, never the photo li
 them when the deck closes. Daemon logs name decks by id and counts only. Deck images are never
 result packages.
 
-## Where this goes: work for people
+## Tasks for people
 
-The deck is the first of a small set of human-task shapes. The plan, once the deck has been used
-for real:
+A deck is a swipe task. Other task shapes use the same folder-backed contract, record
+directory and answer log. Phase 1 is the CLI, daemon, and API; the generic phone
+screens are phase 2. Existing decks and the existing deck screen/API are unchanged.
+The existing agent-pipeline commands `styr task add|list|done|fail` also remain unchanged.
 
-1. **Task shapes, one contract.** `styr task` with a `type`: `swipe` (today's deck), `pick` (one or
-   several of N), `compare` (A/B or "same"), `markup` (tap/draw on the image), `form` (a few
-   fields), `approve` (sign off a result package). Tools write items plus a type; Styrman draws the
-   screen. `styr deck` stays as `type: swipe`.
-2. **Ways in.** CLI, a watched drop folder, HTTP, and an agent tool, so an agent can ask the human
-   mid-run ("label these 30 uncertain spots, then I'll retrain").
-3. **Routing.** To you, a person, or a workspace's annotators; claim and hand off (idea 4); due
-   times; the morning digest.
-4. **Quality.** Gold items with known answers mixed in, a share answered by two people
-   (agreement), random order and no model hints by default; every answer carries its deck and
-   version, for training-data provenance.
-5. **The loop with night runs.** The model flags uncertain items, a deck reaches the phone in the
-   morning, answers retrain overnight, and the next confirm run checks it got better.
+### Post and wait
+
+```sh
+styr task <folder> --type pick|compare|form|approve|swipe \
+    [--to <person> | --team <workspace>] [--due <time>] \
+    [--notify <session>] [--json]
+styr task wait <id> [--timeout <seconds>] [--json]
+styr task cancel <id>
+```
+
+Posting prints the task id, or `{"id":"…"}` with `--json`. The folder contains
+`items.json` and optional `task.json` (`{"title":"Batch 12","source":"Pictor"}`,
+falling back to `deck.json`, then the folder name and "Styrman"). Keep each task's
+folder and files stable while it is open; use a new folder for a new batch.
+There are 1–500 items per task, and `items.json` may be at most 16 MB. Each needs a distinct nonempty string `id`
+and can have a `prompt`. Paths are relative to the folder, must resolve inside
+it, and images are PNG/JPEG, at most 2 MB each. The type is supplied by the CLI
+(an explicit item `type`, if present, must match).
+
+The new task command accepts `--labels` for swipe only; the same directions and
+default labels as `styr deck` apply. A personal swipe posted without routing, due time, notification,
+item prompts or `task.json` is also a legacy deck and works with the existing swipe screen.
+Use `styr deck` to always post a legacy deck.
+
+A due time is RFC 3339 including the timezone (e.g. `2026-12-12T09:00:00+01:00`),
+or Unix epoch milliseconds. Due times do not cancel work.
+The wait command polls the daemon and exits when all items are answered, a deck
+is cancelled, expires, or its timeout elapses (default 600 seconds); non-completion exits
+nonzero. It prints the latest TaskSummary (with `--json`) rather than the
+individual answers, which the posting tool reads from the original folder.
+`--notify <session>` must resolve the posting agent's own shared, prompt-capable
+Styrman session. On completion the daemon sends one short prompt pointing to
+the answer file via the normal queued prompt path, including if the posting
+tool edits the log itself. It also reports cancellation or expiry. Delivery
+and permanent failure (the session ended or disappeared) are persisted, so
+no repeated prompts or retries for gone sessions. The file and wait command
+remain the source of truth. Open human tasks expire after seven days;
+`styr task cancel <id>` closes an open task (owner or poster only).
+Closed tasks cannot be answered again. Closed task records and their
+claims/notes are pruned after 30 days, leaving the original folder and
+answer file intact.
+
+### Items and answers
+
+Each example is one entry of the folder's `items.json` array, followed by its
+corresponding answer body. The phone supplies the item id and value, not the
+person or timestamp.
+
+**Pick** (one choice, or several with `multiple:true`):
+
+```json
+{"id":"color","prompt":"Which rendering?","multiple":true,"options":[{"id":"blue","text":"Blue","image":"blue.png"},{"id":"red","text":"Red"}]}
+```
+
+```json
+{"id":"color","answer":["blue","red"]}
+```
+
+A pick has 2–100 options with distinct nonempty ids and nonblank text and/or an
+image. Use a single option id string when `multiple` is false (the default),
+or a nonempty array of distinct option ids when true.
+
+**Compare** (A/B or same):
+
+```json
+{"id":"pair","prompt":"Which looks better?","a":{"image":"a.png","text":"A"},"b":{"image":"b.png","text":"B"}}
+```
+
+```json
+{"id":"pair","answer":"same"}
+```
+
+Each side has text and/or an image; the answer is exactly `"a"`, `"b"` or `"same"`.
+
+**Form** (1–50 distinct fields; `required` defaults to false):
+
+```json
+{"id":"survey","fields":[{"id":"note","label":"Notes","type":"text"},{"id":"count","label":"Count","type":"number","required":true},{"id":"quality","label":"Quality","type":"choice","options":["good","poor"],"required":true},{"id":"retry","label":"Try again?","type":"yes_no"}]}
+```
+
+```json
+{"id":"survey","answer":{"count":3,"quality":"good","retry":false}}
+```
+
+The value is a JSON object keyed by field id. Text is a string, number a JSON
+number, choice an exact string from the options list, yes/no a boolean.
+Optional fields can be absent or null. Required fields must be present and
+non-null (required text must also be nonblank). Unknown keys are rejected.
+
+**Approve** (review a file or an immutable saved result version):
+
+```json
+{"id":"report","prompt":"Sign off report","file":"report.pdf"}
+```
+
+Or replace `file` with `"result":{"id":"result-id","version":2}`. Supply exactly
+one target; files and result bytes may be at most 32 MB. A file is reviewed in
+place; leave it unchanged during review. The result reference pins a specific
+version. This is task sign-off in the answer file, not an implicit approval in
+the separate result-package history.
+
+```json
+{"id":"report","answer":{"decision":"request_changes","comment":"Fix the legend"}}
+```
+
+The decision is `approve` or `request_changes`; the latter requires a nonblank
+comment. A comment is optional for approve.
+
+**Swipe** uses the original deck item format and labels. Via the new HTTP API,
+send `{"id":"s-0001","answer":"yes"}`. The on-disk line is the original
+`{"id":"s-0001","label":"yes","at":"…","by":"…"}` (unchanged for existing tools).
+
+For the other types, the daemon appends exactly one line per accepted answer:
+
+```json
+{"id":"color","answer":["blue","red"],"at":"2026-12-10T14:31:05.123Z","by":"Pat"}
+{"id":"color","answer":null,"at":"2026-12-10T14:32:05.123Z","by":"Pat"}
+```
+
+`null` undoes an answer while the task is open (swipe persists `label:"unset"`). The last validly
+parsed line per id wins; an invalid value, undo, or unknown item does not
+count. Every item with a valid answer counts once; request-changes and skip
+count as answers. The daemon never stores a second copy of answers.
+
+### Routing, claims and privacy
+
+In personal mode, the default is your paired devices; named/workspace routing
+requires team mode. In team mode, the default is the sole owner (if there are
+several, specify `--to` after enabling routing). The owner must opt in from
+their shell with `styr config tasks agents-to-people on` (default off).
+`--to` requires a common workspace and `--team` requires the poster to be a
+member of the selected workspace. A person or workspace is resolved by exact
+name or id; ambiguous or missing names are rejected. Viewers may read eligible
+tasks but cannot claim, answer, or hand off work. The team queue is for
+members of the selected workspace. A named task or a claimed team task appears in that person's queue.
+Claiming a shared task removes it from other teammates' queues; handoff records
+the new claimant and optionally a note, using the existing Inbox claim store.
+A named task can be handed to another team member; a workspace task can only
+be handed to an eligible member of that workspace. Unclaim returns the task to
+its original route. Claim before handing off (or use an approver/owner with
+access). Legacy decks retain their original team visibility and claim kind.
+If a claimant loses workspace membership or becomes a viewer, the claim no
+longer restricts the original queue; an eligible member can claim the task again.
+
+The queue puts open tasks first, ordered by earliest due time (overdue first),
+then creation time; tasks without a due time follow dated ones. A route may
+hold at most 500 open tasks, with at most 100 open human tasks per poster
+across routes. The latest 20 closed tasks in your queue remain
+available for reference until their retention period ends. The morning brief and digest include tasks for
+the authenticated person's queue; the CLI brief shows the sole or first owner's queue.
+Task notifications coalesce posts per route for about two minutes, with a
+shared collapse id. They contain only a generic "Styrman" title, a count of
+visible tasks ("12 tasks") or generic handoff text and an opaque task id
+(`TASK` category, `request` = id). Identified senders are excluded unless
+the task is routed to themselves.
+The morning push contains counts, not task content. Owners get the full
+brief; team members and approvers get only counts of their own open tasks.
+The daemon serves task assets only to eligible paired devices; `Cache-Control:
+no-store` applies to every asset. A saved result must also belong to the
+viewer’s workspace (and, for a non-owner viewing a team task, to the routed
+workspace). The phone must keep assets in memory only
+(the deck privacy rules above apply to all types).
+
+### Additive HTTP and protocol (device token)
+
+- `GET /v1/tasks` → `{"tasks":[TaskSummary]}` (my queue plus eligible unclaimed team tasks, including legacy swipe decks).
+- `GET /v1/tasks/{id}` → TaskDetail; an inaccessible task is not found.
+- `GET /v1/tasks/{id}/items/{n}/image?slot=0` → image bytes (n and slot are zero-based;
+  swipe: image 0, context 1; pick: option index; compare: A 0, B 1).
+  For approval, slot 0 returns the file bytes as an attachment.
+- `POST /v1/tasks/{id}/answers` → `DeckProgress` (`answered,total,state`).
+  Body `{"id":"item-id","answer":…}`. Invalid or unavailable task/answer returns 400.
+- `POST /v1/tasks/{id}/claim` (no body) → InboxClaim.
+- `POST /v1/tasks/{id}/unclaim` → `{"cleared":true}`.
+- `POST /v1/tasks/{id}/handoff` `{"to_person_id":"p-2","note":"optional"}` → InboxClaim.
+
+Claims are team-mode only; the existing claim/permission restrictions apply.
+Task claims use `item_kind:"task"`; legacy decks use `deck`. They live in
+the task summary rather than the legacy global claims list.
+
+```json
+{
+  "id":"01M…","title":"Batch 12","source":"Pictor","type":"pick",
+  "route":{"kind":"team","id":"workspace-id"},"due_ms":1796976000000,
+  "created_ms":1796900000000,"state":"open","answered":1,"total":2,
+  "claim":null,"labels":null
+}
+```
+
+`route` is `{"kind":"me"}`, `{"kind":"person","id":"person-id"}`, or
+`{"kind":"team","id":"workspace-id"}`. `due_ms` can be null; `claim` is an
+InboxClaim or null; `labels` is DeckLabels for swipe and null otherwise.
+State is `open | done | cancelled | expired`. TaskDetail flattens this summary and adds
+`items` (the type-specific specs above, each with its `type`) and `answers`
+(a map of currently answered ids to their values):
+
+```json
+{"items":[{"id":"color","type":"pick","prompt":"Which?","multiple":false,"options":[{"id":"a","text":"A","image":null},{"id":"b","text":null,"image":"b.png"}]}],"answers":{"color":"b"}}
+```
+
+The item index is its position in this array; the phone fetches each asset by
+index and slot, never by a caller-supplied path. Optional fields may be null or
+absent. The summary contains no absolute folder path.
+`Digest` and `MorningBrief` add an optional `tasks:[TaskSummary]` array of
+open tasks; the morning brief keeps legacy decks in `waiting` as before.
+Older clients may ignore these additive fields. `DeckSummary`, deck URLs and
+swipe answer lines are unchanged. For older deck clients, an expired human
+swipe is presented as cancelled; ordinary legacy decks do not expire.
+
+### Later phases
+
+Generic app screens (including native Mac), markup/drawing, watched drop folders,
+HTTP/agent-tool posting, quality controls (gold items, agreement, random order,
+provenance), and the training loop with night runs remain follow-up work.

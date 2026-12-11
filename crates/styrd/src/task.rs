@@ -1,0 +1,2872 @@
+//! Human tasks share the deck record directory, image checks, progress and answer log.
+use super::{
+    Daemon,
+    deck::{Record, append_answer, image_path, mime},
+};
+use crate::{
+    policy::{Mode, Person, Role},
+    store::Store,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use styr_core::{
+    deck::{
+        AnswerLine, DeckLabels, DeckMeta, DeckProgress, DeckState, MAX_ITEMS, UNSET, rfc3339_ms,
+    },
+    event::now_ms,
+    task::*,
+    team::ClaimKind,
+};
+
+const RETAIN_MS: i64 = 30 * 86400_000;
+const MAX_OPEN: usize = 500;
+const MAX_OPEN_PER_POSTER: usize = 100;
+const MAX_NOTIFY_ATTEMPTS: u8 = 5;
+
+#[derive(Default)]
+pub(super) struct Tasks {
+    // Serialize task writes and claim mutations without holding the daemon lock
+    // during file I/O. Always acquire this before the daemon lock.
+    pub(super) operation: Mutex<()>,
+    pending: Mutex<Option<HashSet<String>>>,
+    notifying: Mutex<()>,
+    counts: Mutex<HashMap<String, (std::time::SystemTime, u64, usize)>>,
+    last_prune: Mutex<Option<i64>>,
+    pushes: Mutex<HashMap<String, Vec<TaskSummary>>>,
+}
+
+/// Owns the pending route entry until its timer fires. Cancelling the future
+/// must let a later post start a fresh timer instead of joining a dead batch.
+struct TaskPushBatch<'a> {
+    tasks: &'a Tasks,
+    key: String,
+    armed: bool,
+}
+
+impl TaskPushBatch<'_> {
+    fn take(mut self) -> Vec<TaskSummary> {
+        let batch = self.tasks.pushes.lock().unwrap().remove(&self.key);
+        self.armed = false;
+        batch.unwrap_or_default()
+    }
+}
+
+impl Drop for TaskPushBatch<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tasks.pushes.lock().unwrap().remove(&self.key);
+        }
+    }
+}
+
+impl Tasks {
+    fn count(&self, r: &Record<TaskItem>) -> usize {
+        let mut cache = self.counts.lock().unwrap();
+        let stamp = std::fs::metadata(r.folder.join("answers.jsonl"))
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        if let Some((modified, len)) = stamp {
+            if let Some((old, bytes, count)) = cache.get(&r.id) {
+                if (*old, *bytes) == (modified, len) {
+                    return *count;
+                }
+            }
+            let count = r.current().len();
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(r.id.clone(), (modified, len, count));
+            count
+        } else {
+            cache.remove(&r.id);
+            r.current().len()
+        }
+    }
+}
+
+fn unique<'a>(ids: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .all(|id| !id.trim().is_empty() && seen.insert(id))
+}
+fn file_path(folder: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(!Path::new(name).is_absolute(), "use a relative file path");
+    let path = folder.join(name).canonicalize()?;
+    ensure!(
+        path.starts_with(folder) && path.is_file(),
+        "file must be inside the folder"
+    );
+    ensure!(
+        path.metadata()?.len() <= 32 * 1024 * 1024,
+        "file exceeds 32 MB"
+    );
+    Ok(path)
+}
+fn valid_option(folder: &Path, o: &OptionSpec) -> Result<()> {
+    ensure!(
+        o.text.as_ref().is_some_and(|t| !t.trim().is_empty()) || o.image.is_some(),
+        "option needs text or image"
+    );
+    if let Some(i) = &o.image {
+        task_image_path(folder, i)?;
+    }
+    Ok(())
+}
+fn task_image_path(folder: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(!Path::new(name).is_absolute(), "use a relative image path");
+    image_path(folder, name)
+}
+impl TaskTypeExt for TaskType {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Swipe => "swipe",
+            Self::Pick => "pick",
+            Self::Compare => "compare",
+            Self::Form => "form",
+            Self::Approve => "approve",
+        }
+    }
+}
+trait TaskTypeExt {
+    fn name(self) -> &'static str;
+}
+
+fn parse_items(folder: &Path, kind: TaskType) -> Result<Vec<TaskItem>> {
+    use std::io::Read;
+    const MAX_SPEC_BYTES: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(folder.join("items.json"))?
+        .take(MAX_SPEC_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_SPEC_BYTES,
+        "items.json exceeds 16 MB"
+    );
+    let raw: Vec<Value> = serde_json::from_slice(&bytes)?;
+    ensure!(
+        !raw.is_empty() && raw.len() <= MAX_ITEMS,
+        "expected 1 to {MAX_ITEMS} items"
+    );
+    let mut items = Vec::new();
+    for mut item in raw {
+        let object = item.as_object_mut().context("item must be an object")?;
+        ensure!(
+            object.get("type").is_none_or(|t| t == kind.name()),
+            "item type does not match task"
+        );
+        object.insert("type".into(), kind.name().into());
+        let item: TaskItem = serde_json::from_value(item)?;
+        match &item.content {
+            TaskContent::Swipe { image, context, .. } => {
+                task_image_path(folder, image)?;
+                if let Some(c) = context {
+                    task_image_path(folder, c)?;
+                }
+            }
+            TaskContent::Pick { options, .. } => {
+                ensure!(
+                    (2..=100).contains(&options.len())
+                        && unique(options.iter().map(|o| o.id.as_str())),
+                    "pick needs 2–100 distinct options"
+                );
+                for o in options {
+                    valid_option(folder, o)?;
+                }
+            }
+            TaskContent::Compare { a, b } => {
+                valid_option(folder, a)?;
+                valid_option(folder, b)?;
+            }
+            TaskContent::Form { fields } => {
+                ensure!(
+                    (1..=50).contains(&fields.len())
+                        && unique(fields.iter().map(|f| f.id.as_str())),
+                    "form needs 1–50 distinct fields"
+                );
+                for f in fields {
+                    ensure!(!f.label.trim().is_empty(), "field needs a label");
+                    if let FieldKind::Choice { options } = &f.kind {
+                        ensure!(
+                            (1..=100).contains(&options.len())
+                                && unique(options.iter().map(String::as_str)),
+                            "choice needs distinct options"
+                        );
+                    }
+                }
+            }
+            TaskContent::Approve { file, result } => {
+                ensure!(
+                    file.is_some() != result.is_some(),
+                    "approve needs exactly one file or result"
+                );
+                if let Some(file) = file {
+                    file_path(folder, file)?;
+                }
+                if let Some(result) = result {
+                    ensure!(
+                        !result.id.is_empty() && result.version > 0,
+                        "result needs id and version"
+                    );
+                }
+            }
+        }
+        items.push(item);
+    }
+    ensure!(
+        unique(items.iter().map(|i| i.id.as_str())),
+        "every item needs its own id"
+    );
+    Ok(items)
+}
+
+fn valid_answer(item: &TaskItem, v: &Value, labels: &DeckLabels) -> bool {
+    if v.is_null() {
+        return true;
+    }
+    match &item.content {
+        TaskContent::Swipe { .. } => v.as_str().is_some_and(|s| labels.accepts(s)),
+        TaskContent::Pick { options, multiple } => {
+            let valid = |v: &Value| {
+                v.as_str()
+                    .is_some_and(|s| options.iter().any(|o| o.id == s))
+            };
+            if *multiple {
+                v.as_array().is_some_and(|a| {
+                    !a.is_empty()
+                        && a.iter().all(valid)
+                        && unique(a.iter().filter_map(Value::as_str))
+                })
+            } else {
+                valid(v)
+            }
+        }
+        TaskContent::Compare { .. } => matches!(v.as_str(), Some("a" | "b" | "same")),
+        TaskContent::Form { fields } => v.as_object().is_some_and(|o| {
+            o.keys().all(|k| fields.iter().any(|f| &f.id == k))
+                && fields.iter().all(|f| match o.get(&f.id) {
+                    None | Some(Value::Null) => !f.required,
+                    Some(v) => match &f.kind {
+                        FieldKind::Text => v
+                            .as_str()
+                            .is_some_and(|s| !f.required || !s.trim().is_empty()),
+                        FieldKind::Number => v.is_number(),
+                        FieldKind::YesNo => v.is_boolean(),
+                        FieldKind::Choice { options } => {
+                            v.as_str().is_some_and(|s| options.iter().any(|o| o == s))
+                        }
+                    },
+                })
+        }),
+        TaskContent::Approve { .. } => v.as_object().is_some_and(|o| {
+            let comment = o.get("comment").and_then(Value::as_str);
+            o.keys().all(|k| k == "decision" || k == "comment")
+                && (!o.contains_key("comment") || comment.is_some())
+                && match o.get("decision").and_then(Value::as_str) {
+                    Some("approve") => true,
+                    Some("request_changes") => comment.is_some_and(|s| !s.trim().is_empty()),
+                    _ => false,
+                }
+        }),
+    }
+}
+
+impl Record<TaskItem> {
+    fn options(&self) -> TaskOptions {
+        self.task.clone().unwrap_or(TaskOptions {
+            kind: TaskType::Swipe,
+            route: TaskRoute::Me,
+            due_ms: None,
+            notify: None,
+        })
+    }
+    fn claim_kind(&self) -> ClaimKind {
+        if self.task.is_none() {
+            ClaimKind::Deck
+        } else {
+            ClaimKind::Task
+        }
+    }
+    fn current(&self) -> HashMap<String, Value> {
+        let text = std::fs::read_to_string(self.folder.join("answers.jsonl")).unwrap_or_default();
+        let mut answers = HashMap::new();
+        let kind = self.options().kind;
+        for line in text.lines() {
+            let a = if kind == TaskType::Swipe {
+                serde_json::from_str::<AnswerLine>(line)
+                    .ok()
+                    .map(|a| TaskAnswer {
+                        id: a.id,
+                        answer: if a.label == UNSET {
+                            Value::Null
+                        } else {
+                            a.label.into()
+                        },
+                    })
+            } else {
+                serde_json::from_str::<TaskAnswerLine>(line)
+                    .ok()
+                    .map(|a| a.answer)
+            };
+            if let Some(a) = a {
+                answers.remove(&a.id);
+                if !a.answer.is_null()
+                    && self
+                        .items
+                        .iter()
+                        .any(|i| i.id == a.id && valid_answer(i, &a.answer, &self.labels))
+                {
+                    answers.insert(a.id, a.answer);
+                }
+            }
+        }
+        answers
+    }
+    fn summary_with_count(&self, store: &Store, count: usize) -> Result<TaskSummary> {
+        let progress = self.progress(count);
+        let opt = self.options();
+        Ok(TaskSummary {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            source: self.source.clone(),
+            state: progress.state,
+            answered: progress.answered,
+            total: progress.total,
+            created_ms: self.created_ms,
+            kind: opt.kind,
+            route: opt.route,
+            due_ms: opt.due_ms,
+            claim: self.active_claim(store)?,
+            labels: (opt.kind == TaskType::Swipe).then(|| self.labels.clone()),
+        })
+    }
+    /// Losing workspace membership or being demoted releases a routed task back
+    /// to its original queue. Legacy deck claims retain their existing behavior.
+    pub(super) fn active_claim(
+        &self,
+        store: &Store,
+    ) -> Result<Option<styr_core::team::InboxClaim>> {
+        let claim = store.get_claim(self.claim_kind(), &self.id)?;
+        if self.task.is_some()
+            && let Some(c) = &claim
+        {
+            let Some(p) = store.person(&c.claimed_by)? else {
+                return Ok(None);
+            };
+            if !self.eligible(store, &p)? {
+                return Ok(None);
+            }
+        }
+        Ok(claim)
+    }
+    pub(super) fn eligible(&self, store: &Store, person: &Person) -> Result<bool> {
+        Ok(person.role >= Role::Member && self.route_visible(store, person)?)
+    }
+    fn route_visible(&self, store: &Store, person: &Person) -> Result<bool> {
+        Ok(match self.options().route {
+            TaskRoute::Me => self.task.is_none() || person.role == Role::Owner,
+            TaskRoute::Person(_) => true, // a named task may be handed off to another member
+            TaskRoute::Team(id) => store
+                .workspaces()?
+                .iter()
+                .any(|w| w.id == id && w.people.iter().any(|p| p.id == person.id)),
+        })
+    }
+    pub(super) fn visible(&self, store: &Store, person: Option<&Person>) -> Result<bool> {
+        if self.task.is_none() {
+            return Ok(true);
+        } // unchanged legacy deck visibility
+        let route = self.options().route;
+        if store.team_mode()? == Mode::Personal {
+            return Ok(matches!(route, TaskRoute::Me));
+        }
+        let Some(p) = person.map(|p| store.person(&p.id)).transpose()?.flatten() else {
+            return Ok(false);
+        };
+        if !self.route_visible(store, &p)? {
+            return Ok(false);
+        }
+        if let Some(c) = self.active_claim(store)? {
+            return Ok(c.claimed_by == p.id);
+        }
+        Ok(match route {
+            TaskRoute::Me => p.role == Role::Owner,
+            TaskRoute::Person(id) => p.id == id,
+            TaskRoute::Team(_) => true,
+        })
+    }
+}
+
+impl Daemon {
+    fn task_record(&self, id: &str) -> Result<Record<TaskItem>> {
+        if let Ok(r) = self.deck_record(id) {
+            return Ok(Record {
+                id: r.id,
+                folder: r.folder,
+                title: r.title,
+                source: r.source,
+                labels: r.labels,
+                created_ms: r.created_ms,
+                cancelled: r.cancelled,
+                items: r.items.into_iter().map(TaskItem::from).collect(),
+                task: None,
+                notified: r.notified,
+                notify_failed: r.notify_failed,
+                notify_attempts: r.notify_attempts,
+                human_task: r.human_task,
+                poster: r.poster,
+                sender: r.sender,
+                poster_session: r.poster_session,
+                closed_ms: r.closed_ms,
+                closed_state: r.closed_state,
+            });
+        }
+        let r: Record<TaskItem> = self.record(id)?;
+        ensure!(r.task.is_some(), "no task");
+        Ok(r)
+    }
+    fn task_records(&self) -> Result<Vec<Record<TaskItem>>> {
+        Ok(std::fs::read_dir(self.decks_dir()?)?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension()?.to_str()? != "json" {
+                    return None;
+                }
+                self.task_record(p.file_stem()?.to_str()?).ok()
+            })
+            .collect())
+    }
+    // Called under operation so concurrent posts cannot both pass the limits.
+    fn check_task_limits(&self, route: &TaskRoute, poster: Option<&str>) -> Result<()> {
+        let mut route_open = 0;
+        let mut poster_open = 0;
+        for r in self.task_records()? {
+            let same_route = &r.options().route == route;
+            // Ordinary legacy decks never had a poster or a per-poster limit.
+            let same_poster = r.is_human_task() && r.poster.as_deref() == poster;
+            if !(same_route || same_poster)
+                || r.progress(self.tasks.count(&r)).state != DeckState::Open
+            {
+                continue;
+            }
+            route_open += usize::from(same_route);
+            poster_open += usize::from(same_poster);
+        }
+        ensure!(
+            route_open < MAX_OPEN,
+            "route already has {MAX_OPEN} open tasks"
+        );
+        ensure!(
+            poster_open < MAX_OPEN_PER_POSTER,
+            "poster already has {MAX_OPEN_PER_POSTER} open tasks"
+        );
+        Ok(())
+    }
+
+    fn task_caller(&self, launch: &str) -> Option<styr_core::ipc::SessionSummary> {
+        self.terminals
+            .sessions_of(launch)
+            .into_iter()
+            .filter_map(|id| self.summary(&id).ok().flatten())
+            .filter(|s| s.status != styr_core::SessionStatus::Done)
+            .max_by_key(|s| s.updated_ms)
+    }
+
+    /// Create from a local owner-shell caller (no agent session).
+    pub fn create_task(
+        self: &std::sync::Arc<Self>,
+        folder: &Path,
+        options: TaskOptions,
+        labels: DeckLabels,
+    ) -> Result<TaskSummary> {
+        self.create_task_as(folder, options, labels, None)
+    }
+
+    pub(super) fn create_task_as(
+        self: &std::sync::Arc<Self>,
+        folder: &Path,
+        mut options: TaskOptions,
+        labels: DeckLabels,
+        launch_id: Option<&str>,
+    ) -> Result<TaskSummary> {
+        let _operation = self.tasks.operation.lock().unwrap();
+        self.init_pending()?;
+        let caller = launch_id.and_then(|l| self.task_caller(l));
+        ensure!(
+            launch_id.is_none()
+                || caller.is_some()
+                || (options.route == TaskRoute::Me && options.notify.is_none()),
+            "unknown caller session"
+        );
+        ensure!(
+            options
+                .notify
+                .as_ref()
+                .is_none_or(|id| caller.as_ref().is_some_and(|s| &s.id == id)),
+            "--notify must refer to the caller's own session"
+        );
+        let explicit = options.route != TaskRoute::Me;
+        let folder = folder.canonicalize()?;
+        let items = parse_items(&folder, options.kind)?;
+        if options.kind == TaskType::Swipe
+            && options.route == TaskRoute::Me
+            && options.due_ms.is_none()
+            && options.notify.is_none()
+            && !folder.join("task.json").exists()
+            && items.iter().all(|i| i.prompt.is_none())
+            && self.lock().store.team_mode()? == Mode::Personal
+        {
+            self.check_task_limits(&TaskRoute::Me, None)?;
+            let deck = self.create_deck_record(
+                &folder,
+                labels,
+                true,
+                caller.as_ref().map(|s| s.id.clone()),
+            )?;
+            drop(_operation);
+            return self.task_status(&deck.id);
+        }
+        let meta: DeckMeta = match std::fs::read(folder.join("task.json"))
+            .or_else(|_| std::fs::read(folder.join("deck.json")))
+        {
+            Ok(raw) => serde_json::from_slice(&raw)?,
+            Err(_) => DeckMeta::default(),
+        };
+        if let Some(session) = &options.notify {
+            let summary = self
+                .summary(session)?
+                .filter(|s| s.shared)
+                .context("unknown notification session")?;
+            ensure!(
+                summary.accepts_prompts && summary.status != styr_core::SessionStatus::Done,
+                "notification session cannot receive prompts"
+            );
+        }
+        let g = self.lock();
+        for item in &items {
+            if let TaskContent::Approve {
+                result: Some(r), ..
+            } = &item.content
+            {
+                let v = g
+                    .store
+                    .result_version(&r.id, Some(r.version))?
+                    .context("no such result version")?;
+                ensure!(v.bytes <= 32 * 1024 * 1024, "result exceeds 32 MB");
+            }
+        }
+        let mut poster = None;
+        let mut sender = None;
+        if g.store.team_mode()? == Mode::Team {
+            let owners: Vec<_> = g
+                .store
+                .people()?
+                .into_iter()
+                .filter(|p| p.role == Role::Owner)
+                .collect();
+            let started_by = caller
+                .as_ref()
+                .map(|s| g.store.session_started_by(&s.id))
+                .transpose()?
+                .flatten();
+            poster = started_by
+                .clone()
+                .or_else(|| (owners.len() == 1).then(|| owners[0].id.clone()));
+            sender = started_by.or_else(|| {
+                (caller.is_none() && explicit)
+                    .then(|| poster.clone())
+                    .flatten()
+            });
+            if let Some(p) = &poster {
+                ensure!(
+                    g.store.person(p)?.is_some_and(|p| p.role >= Role::Member),
+                    "viewers cannot post tasks"
+                );
+            }
+            if explicit {
+                ensure!(
+                    g.store.meta("tasks_agents_to_people")?.as_deref() == Some("on"),
+                    "routing to people requires owner opt-in: styr config tasks agents-to-people on"
+                );
+            }
+            match &mut options.route {
+                TaskRoute::Me => {
+                    ensure!(owners.len() == 1, "use --to to select an owner");
+                    options.route = TaskRoute::Person(owners[0].id.clone());
+                }
+                TaskRoute::Person(name) => {
+                    let matches: Vec<_> = g
+                        .store
+                        .people()?
+                        .into_iter()
+                        .filter(|p| p.id == *name || p.name == *name)
+                        .collect();
+                    ensure!(
+                        matches.len() == 1 && matches[0].role >= Role::Member,
+                        "select one member by name or id"
+                    );
+                    *name = matches[0].id.clone();
+                    {
+                        let p = poster.as_deref().context("unknown poster")?;
+                        ensure!(
+                            g.store.workspaces()?.iter().any(|w| w
+                                .people
+                                .iter()
+                                .any(|m| m.id == p)
+                                && w.people.iter().any(|m| m.id == *name)),
+                            "poster and recipient must share a workspace"
+                        );
+                    }
+                }
+                TaskRoute::Team(name) => {
+                    let matches: Vec<_> = g
+                        .store
+                        .workspaces()?
+                        .into_iter()
+                        .filter(|w| w.id == *name || w.name == *name)
+                        .collect();
+                    ensure!(matches.len() == 1, "select one workspace by name or id");
+                    {
+                        let p = poster.as_deref().context("unknown poster")?;
+                        ensure!(
+                            matches[0].people.iter().any(|m| m.id == p),
+                            "poster must be a workspace member"
+                        );
+                    }
+                    *name = matches[0].id.clone();
+                }
+            }
+        } else {
+            ensure!(options.route == TaskRoute::Me, "routing requires team mode");
+        }
+        drop(g);
+        self.check_task_limits(&options.route, poster.as_deref())?;
+        let r = Record {
+            id: styr_core::ids::RequestId::generate().to_string(),
+            title: meta.title.unwrap_or_else(|| {
+                folder
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+            source: meta.source.unwrap_or_else(|| "Styrman".into()),
+            folder,
+            labels,
+            created_ms: now_ms(),
+            cancelled: false,
+            items,
+            task: Some(options),
+            notified: false,
+            notify_failed: false,
+            notify_attempts: 0,
+            human_task: true,
+            poster,
+            sender,
+            poster_session: caller.as_ref().map(|s| s.id.clone()),
+            closed_ms: None,
+            closed_state: None,
+        };
+        self.save_deck(&r)?;
+        if r.options().notify.is_some() {
+            self.tasks
+                .pending
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .insert(r.id.clone());
+        }
+        tracing::info!(task = %r.id, items = r.items.len(), "task opened");
+        let count = self.tasks.count(&r);
+        let mut r = r;
+        self.close_observed(&mut r, count)?;
+        r.summary_with_count(&self.lock().store, count)
+    }
+    /// Once completion/expiry is observed it is terminal, even if a poster
+    /// subsequently edits the external answer log. Called under operation.
+    fn close_observed(&self, r: &mut Record<TaskItem>, count: usize) -> Result<()> {
+        let state = r.progress(count).state;
+        if r.is_human_task() && state != DeckState::Open && r.closed_state.is_none() {
+            let now = now_ms();
+            r.closed_state = Some(state);
+            r.closed_ms = Some(r.closed_ms.unwrap_or_else(|| {
+                match state {
+                    DeckState::Expired => r.created_ms.saturating_add(7 * 86400_000),
+                    DeckState::Done => std::fs::metadata(r.folder.join("answers.jsonl"))
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|t| (t.as_millis() as i64).min(now).max(r.created_ms.min(now)))
+                        .unwrap_or(now),
+                    _ => now,
+                }
+            }));
+            self.save_deck(r)?;
+        }
+        Ok(())
+    }
+
+    pub fn task_detail(&self, id: &str, person: Option<&Person>) -> Result<TaskDetail> {
+        let _operation = self.tasks.operation.lock().unwrap();
+        let mut r = self.task_record(id)?;
+        let answers = r.current();
+        // Authenticate before persisting an observed terminal state.
+        let summary = {
+            let g = self.lock();
+            ensure!(r.visible(&g.store, person)?, "no task");
+            r.summary_with_count(&g.store, answers.len())?
+        };
+        self.close_observed(&mut r, answers.len())?;
+        Ok(TaskDetail {
+            summary,
+            answers,
+            items: r.items,
+        })
+    }
+    pub fn task_status(self: &std::sync::Arc<Self>, id: &str) -> Result<TaskSummary> {
+        let operation = self.tasks.operation.lock().unwrap();
+        let mut r = self.task_record(id)?;
+        let count = self.tasks.count(&r);
+        self.close_observed(&mut r, count)?;
+        let summary = r.summary_with_count(&self.lock().store, count)?;
+        drop(operation);
+        if summary.state != DeckState::Open
+            && r.options().notify.is_some()
+            && !r.notified
+            && !r.notify_failed
+        {
+            self.schedule_notify(id);
+        }
+        Ok(summary)
+    }
+    pub(crate) fn task_queue(
+        &self,
+        person: Option<&Person>,
+        local: bool,
+    ) -> Result<Vec<TaskSummary>> {
+        // Record files are replaced atomically. Read the queue snapshot without
+        // the operation lock; otherwise every answer/claim waits for all file I/O.
+        let mut records = vec![];
+        for mut r in self.task_records()? {
+            let mut count = self.tasks.count(&r);
+            if r.is_human_task()
+                && r.closed_state.is_none()
+                && r.progress(count).state != DeckState::Open
+            {
+                // Only an unpersisted terminal state requires a write. Re-read
+                // this one record under the lock before closing it, so a stale
+                // scan can't overwrite another operation or resurrect a prune.
+                let _operation = self.tasks.operation.lock().unwrap();
+                let Ok(fresh) = self.task_record(&r.id) else {
+                    continue;
+                };
+                r = fresh;
+                count = self.tasks.count(&r);
+                self.close_observed(&mut r, count)?;
+            }
+            records.push((r, count));
+        }
+        // The daemon lock protects the in-memory/SQLite claim and visibility merge.
+        let g = self.lock();
+        let person = if local && g.store.team_mode()? == Mode::Team {
+            g.store
+                .people()?
+                .into_iter()
+                .find(|p| p.role == Role::Owner)
+        } else {
+            person.cloned()
+        };
+        let mut result = vec![];
+        for (r, count) in records {
+            if r.visible(&g.store, person.as_ref())? {
+                result.push(r.summary_with_count(&g.store, count)?);
+            }
+        }
+        let (mut open, mut closed): (Vec<_>, Vec<_>) =
+            result.into_iter().partition(|r| r.state == DeckState::Open);
+        open.sort_by_key(|r| (r.due_ms.unwrap_or(i64::MAX), r.created_ms, r.id.clone()));
+        closed.sort_by_key(|r| (std::cmp::Reverse(r.created_ms), r.id.clone()));
+        closed.truncate(20);
+        open.extend(closed);
+        Ok(open)
+    }
+    pub(crate) fn task_claim_kind(&self, id: &str) -> Result<ClaimKind> {
+        Ok(self.task_record(id)?.claim_kind())
+    }
+    // Snapshot file state before taking the daemon lock. The task operation
+    // guard also serializes claims with answers/cancellation.
+    pub(super) fn task_claim_snapshot(&self, id: &str) -> Result<(Record<TaskItem>, usize)> {
+        let mut r = self.task_record(id)?;
+        let count = self.tasks.count(&r);
+        self.close_observed(&mut r, count)?;
+        Ok((r, count))
+    }
+    pub fn task_answer(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        a: TaskAnswer,
+        device: &str,
+        person: Option<&Person>,
+    ) -> Result<DeckProgress> {
+        let operation = self.tasks.operation.lock().unwrap();
+        let mut r = self.task_record(id)?;
+        let count = self.tasks.count(&r);
+        let device_name = self.deck_device_name(device);
+        let progress = {
+            let g = self.lock();
+            let fresh_person = if g.store.team_mode()? == Mode::Team {
+                let p = g
+                    .store
+                    .person_for_device(device)?
+                    .context("device not linked")?;
+                ensure!(
+                    person.is_some_and(|actor| actor.id == p.id),
+                    "device person changed"
+                );
+                ensure!(!g.store.reauth_required(device)?, "sign-in required");
+                Some(p)
+            } else {
+                None
+            };
+            let person = fresh_person.as_ref();
+            ensure!(r.visible(&g.store, person)?, "no task");
+            let by = person.map(|p| p.name.clone()).unwrap_or(device_name);
+            ensure!(
+                !r.is_human_task() || person.is_none_or(|p| p.role >= Role::Member),
+                "viewers cannot answer"
+            );
+            drop(g);
+            self.close_observed(&mut r, count)?;
+            ensure!(!r.cancelled, "task cancelled");
+            ensure!(
+                !r.is_human_task() || r.progress(count).state == DeckState::Open,
+                "task is already closed"
+            );
+            let item = r.items.iter().find(|i| i.id == a.id).context("no item")?;
+            ensure!(valid_answer(item, &a.answer, &r.labels), "invalid answer");
+            let at = rfc3339_ms(now_ms());
+            if r.options().kind == TaskType::Swipe {
+                append_answer(
+                    &r.folder,
+                    &AnswerLine {
+                        id: a.id,
+                        label: a.answer.as_str().unwrap_or(UNSET).into(),
+                        at,
+                        by,
+                    },
+                )?;
+            } else {
+                append_answer(&r.folder, &TaskAnswerLine { answer: a, at, by })?;
+            }
+            r.progress(r.current().len())
+        };
+        self.tasks.counts.lock().unwrap().remove(id);
+        if progress.state == DeckState::Done && r.is_human_task() {
+            self.close_observed(&mut r, progress.answered)?;
+        }
+        drop(operation);
+        if progress.state == DeckState::Done && r.is_human_task() {
+            self.schedule_notify(id);
+        }
+        Ok(progress)
+    }
+    pub fn task_asset(
+        &self,
+        id: &str,
+        n: usize,
+        slot: usize,
+        person: Option<&Person>,
+    ) -> Result<(Vec<u8>, String)> {
+        let r = self.task_record(id)?;
+        ensure!(r.visible(&self.lock().store, person)?, "no task");
+        let i = r.items.get(n).context("no item")?;
+        if let TaskContent::Approve { file, result } = &i.content {
+            ensure!(slot == 0, "no file");
+            if let Some(result) = result {
+                // A routed task cannot grant access to another workspace's result.
+                let detail = self.result_detail(&result.id)?;
+                let scope = {
+                    let g = self.lock();
+                    if g.store.team_mode()? == Mode::Team {
+                        let p = person
+                            .and_then(|p| g.store.person(&p.id).ok().flatten())
+                            .context("no person")?;
+                        if p.role != Role::Owner {
+                            Some((p, g.store.workspaces()?))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((p, workspaces)) = scope {
+                    let path = Path::new(&detail.folder);
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                    let w = workspaces
+                        .iter()
+                        .filter(|w| crate::store::workspace_store::path_within(&canonical, &w.path))
+                        .max_by_key(|w| w.path.components().count())
+                        .context("result has no workspace")?;
+                    ensure!(
+                        w.people.iter().any(|m| m.id == p.id),
+                        "result not in your workspace"
+                    );
+                    if let TaskRoute::Team(route) = r.options().route {
+                        ensure!(route == w.id, "result belongs to another workspace");
+                    }
+                }
+                let (bytes, mime, _) = self.result_file(&result.id, Some(result.version))?;
+                ensure!(bytes.len() <= 32 * 1024 * 1024, "result exceeds 32 MB");
+                return Ok((bytes, mime));
+            }
+            let path = file_path(&r.folder, file.as_deref().context("no file")?)?;
+            return Ok((
+                std::fs::read(&path)?,
+                crate::shown::mime_of(&path)
+                    .unwrap_or("application/octet-stream")
+                    .into(),
+            ));
+        }
+        let name = match &i.content {
+            TaskContent::Swipe { image, context, .. } => match slot {
+                0 => Some(image),
+                1 => context.as_ref(),
+                _ => None,
+            },
+            TaskContent::Pick { options, .. } => options.get(slot).and_then(|o| o.image.as_ref()),
+            TaskContent::Compare { a, b } => match slot {
+                0 => a.image.as_ref(),
+                1 => b.image.as_ref(),
+                _ => None,
+            },
+            _ => None,
+        }
+        .context("no image")?;
+        let path = if r.task.is_some() {
+            task_image_path(&r.folder, name)?
+        } else {
+            image_path(&r.folder, name)?
+        };
+        Ok((std::fs::read(&path)?, mime(&path).unwrap().into()))
+    }
+    fn init_pending(&self) -> Result<()> {
+        let mut pending = self.tasks.pending.lock().unwrap();
+        if pending.is_none() {
+            *pending = Some(
+                self.task_records()?
+                    .into_iter()
+                    .filter(|r| r.options().notify.is_some() && !r.notified && !r.notify_failed)
+                    .map(|r| r.id)
+                    .collect(),
+            );
+        }
+        Ok(())
+    }
+
+    fn schedule_notify(self: &std::sync::Arc<Self>, id: &str) {
+        let daemon = self.clone();
+        let id = id.to_owned();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || daemon.notify_task(&id));
+        } else {
+            // Synchronous callers are already off the async request path.
+            daemon.notify_task(&id);
+        }
+    }
+
+    pub(crate) fn notify_task(&self, id: &str) {
+        self.notify_task_with(id, |session, message| {
+            self.send_prompt(session, message, "cli".into(), Some(format!("task-{id}")))
+                .map(|_| ())
+        });
+    }
+
+    fn notify_task_with(
+        &self,
+        id: &str,
+        send: impl FnOnce(&styr_core::ids::SessionId, &str) -> Result<()>,
+    ) {
+        let _notify = self.tasks.notifying.lock().unwrap();
+        let operation = self.tasks.operation.lock().unwrap();
+        let Ok(mut r) = self.task_record(id) else {
+            self.remove_pending(id);
+            return;
+        };
+        if !r.is_human_task() {
+            return;
+        }
+        let count = self.tasks.count(&r);
+        if self.close_observed(&mut r, count).is_err() {
+            return;
+        }
+        let state = r.progress(count).state;
+        if let Some(session) = r
+            .options()
+            .notify
+            .filter(|_| !r.notified && !r.notify_failed)
+        {
+            if self.summary(&session).is_ok_and(|s| {
+                s.is_none_or(|s| !s.shared || s.status == styr_core::SessionStatus::Done)
+            }) {
+                r.notify_failed = true;
+                if self.save_deck(&r).is_err() {
+                    return;
+                }
+                self.remove_pending(id);
+            }
+        }
+        if state == DeckState::Open {
+            return;
+        }
+        drop(operation);
+        if let Some(session) = r
+            .options()
+            .notify
+            .filter(|_| !r.notified && !r.notify_failed)
+        {
+            let message = match state {
+                DeckState::Done => format!(
+                    "Human task {id} is done. Answers are in {}.",
+                    r.folder.join("answers.jsonl").display()
+                ),
+                DeckState::Cancelled => format!("Human task {id} was cancelled."),
+                DeckState::Expired => format!("Human task {id} expired."),
+                DeckState::Open => unreachable!(),
+            };
+            let terminal = self.summary(&session).is_ok_and(|s| {
+                s.is_none_or(|s| !s.shared || s.status == styr_core::SessionStatus::Done)
+            });
+            let delivered = !terminal && send(&session, &message).is_ok();
+            let _operation = self.tasks.operation.lock().unwrap();
+            // Sending can block, and another operation may have updated the
+            // record in the meantime. Merge only the notification metadata.
+            let Ok(mut fresh) = self.task_record(id) else {
+                self.remove_pending(id);
+                return;
+            };
+            if !fresh.notified && !fresh.notify_failed {
+                if !terminal {
+                    fresh.notify_attempts = fresh.notify_attempts.saturating_add(1);
+                }
+                fresh.notified = delivered;
+                fresh.notify_failed =
+                    terminal || (!delivered && fresh.notify_attempts >= MAX_NOTIFY_ATTEMPTS);
+                if self.save_deck(&fresh).is_err() {
+                    return;
+                }
+            }
+            if !fresh.notified && !fresh.notify_failed {
+                return; // Retry transient failures on the next pass.
+            }
+        }
+        self.remove_pending(id);
+    }
+
+    fn remove_pending(&self, id: &str) {
+        if let Some(ids) = self.tasks.pending.lock().unwrap().as_mut() {
+            ids.remove(id);
+        }
+    }
+
+    pub(crate) fn notify_completed_tasks(&self) {
+        if self.init_pending().is_ok() {
+            let ids = self
+                .tasks
+                .pending
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default();
+            for id in ids {
+                self.notify_task(&id);
+            }
+        }
+        let now = now_ms();
+        {
+            let mut last = self.tasks.last_prune.lock().unwrap();
+            if last.is_some_and(|last| now - last < 86400_000) {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.prune_tasks(now);
+    }
+
+    fn prune_tasks(&self, now: i64) {
+        let _operation = self.tasks.operation.lock().unwrap();
+        let Ok(records) = self.task_records() else {
+            return;
+        };
+        let Ok(dir) = self.decks_dir() else {
+            return;
+        };
+        for mut r in records.into_iter().filter(|r| r.is_human_task()) {
+            let state = r.progress(self.tasks.count(&r)).state;
+            if state == DeckState::Open {
+                continue;
+            }
+            let closed = r.closed_ms.unwrap_or_else(|| {
+                if state == DeckState::Expired {
+                    r.created_ms + 7 * 86400_000
+                } else {
+                    let file = if state == DeckState::Cancelled {
+                        dir.join(format!("{}.json", r.id))
+                    } else {
+                        r.folder.join("answers.jsonl")
+                    };
+                    std::fs::metadata(file)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|t| (t.as_millis() as i64).min(now))
+                        .unwrap_or(now)
+                }
+            });
+            if now.saturating_sub(closed) >= RETAIN_MS
+                && (r.options().notify.is_none() || r.notified || r.notify_failed)
+            {
+                // Clear the claim (and its cascading notes) before unlinking
+                // the record. A store error must not leave an orphan claim.
+                if self
+                    .lock()
+                    .store
+                    .clear_claim(r.claim_kind(), &r.id)
+                    .is_err()
+                {
+                    continue;
+                }
+                if std::fs::remove_file(dir.join(format!("{}.json", r.id))).is_ok() {
+                    self.remove_pending(&r.id);
+                    self.tasks.counts.lock().unwrap().remove(&r.id);
+                }
+            } else if r.closed_ms.is_none() {
+                r.closed_ms = Some(closed);
+                r.closed_state = Some(state);
+                let _ = self.save_deck(&r);
+            }
+        }
+    }
+
+    pub(super) fn cancel_task(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        launch_id: Option<&str>,
+    ) -> Result<TaskSummary> {
+        let operation = self.tasks.operation.lock().unwrap();
+        let mut r = self.task_record(id)?;
+        let count = self.tasks.count(&r);
+        let caller = launch_id.and_then(|l| self.task_caller(l));
+        let g = self.lock();
+        if launch_id.is_some() {
+            let caller = caller.context("unknown caller session")?;
+            let same_session = r.poster_session.as_ref() == Some(&caller.id);
+            let allowed = if g.store.team_mode()? == Mode::Team {
+                if let Some(person) = g.store.session_started_by(&caller.id)? {
+                    let p = g.store.person(&person)?.context("unknown poster")?;
+                    p.role == Role::Owner
+                        || (p.role >= Role::Member
+                            && (same_session || r.poster.as_deref() == Some(&person)))
+                } else {
+                    same_session
+                }
+            } else {
+                same_session
+            };
+            ensure!(allowed, "only owner or poster can cancel");
+        }
+        ensure!(
+            r.progress(count).state == DeckState::Open,
+            "task is already closed"
+        );
+        drop(g);
+        if r.task.is_none() {
+            self.cancel_deck_record(id)?;
+        } else {
+            r.cancelled = true;
+            r.closed_state = Some(DeckState::Cancelled);
+            r.closed_ms = Some(now_ms());
+            self.save_deck(&r)?;
+        }
+        drop(operation);
+        self.task_status(id)
+    }
+
+    pub(crate) async fn push_task(self: &std::sync::Arc<Self>, summary: &TaskSummary) {
+        if summary.state != DeckState::Open {
+            return;
+        }
+        let d = self.clone();
+        let id = summary.id.clone();
+        let deck = tokio::task::spawn_blocking(move || {
+            d.task_claim_kind(&id).ok() == Some(ClaimKind::Deck)
+        })
+        .await
+        .unwrap_or(false);
+        let route = serde_json::to_string(&summary.route).unwrap_or_default();
+        let key = format!(
+            "{}-{}",
+            if deck { "deck" } else { "task" },
+            route_hash(&route)
+        );
+        let Some(batch) = self.enqueue_task_push(&key, summary) else {
+            return;
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        self.push_task_batch(&key, batch.take(), deck).await;
+    }
+
+    // The first post starts a timer; subsequent posts join the same batch.
+    fn enqueue_task_push(&self, key: &str, summary: &TaskSummary) -> Option<TaskPushBatch<'_>> {
+        let mut pushes = self.tasks.pushes.lock().unwrap();
+        if let Some(batch) = pushes.get_mut(key) {
+            batch.push(summary.clone());
+            None
+        } else {
+            pushes.insert(key.to_owned(), vec![summary.clone()]);
+            Some(TaskPushBatch {
+                tasks: &self.tasks,
+                key: key.to_owned(),
+                armed: true,
+            })
+        }
+    }
+
+    pub(crate) fn can_receive_task_push(&self, device: &str, id: &str) -> Result<bool> {
+        self.task_push_recipient(device, id, false)
+    }
+
+    pub(crate) fn can_receive_post_push(&self, device: &str, id: &str) -> bool {
+        self.task_push_recipient(device, id, true).unwrap_or(false)
+    }
+
+    fn task_push_recipient(&self, device: &str, id: &str, exclude_sender: bool) -> Result<bool> {
+        let r = self.task_record(id)?;
+        let count = self.tasks.count(&r);
+        let g = self.lock();
+        let Some(person) = g.store.active_phone_person(device)? else {
+            return Ok(false);
+        };
+        if g.store.team_mode()? == Mode::Team && g.store.reauth_required(device)? {
+            return Ok(false);
+        }
+        if exclude_sender
+            && r.sender.is_some()
+            && r.sender.as_deref() == person.as_ref().map(|p| p.id.as_str())
+            && !matches!(r.options().route, TaskRoute::Person(ref recipient)
+                if r.sender.as_deref() == Some(recipient.as_str()))
+            && r.options().route != TaskRoute::Me
+        {
+            return Ok(false);
+        }
+        Ok(r.progress(count).state == DeckState::Open
+            && person.as_ref().is_none_or(|p| p.role >= Role::Member)
+            && r.visible(&g.store, person.as_ref())?)
+    }
+}
+fn route_hash(route: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    route.hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+pub(crate) fn task_notification(
+    summary: &TaskSummary,
+    count: usize,
+    collapse_id: &str,
+    deck: bool,
+) -> crate::push::Notification {
+    crate::push::Notification {
+        title: "Styrman".into(),
+        body: format!("{count} tasks"),
+        session: None,
+        category: Some(if deck { "DECK" } else { "TASK" }),
+        collapse_id: Some(collapse_id.into()),
+        request: Some(summary.id.clone()),
+    }
+}
+
+pub(crate) fn task_handoff_notification(id: &str) -> crate::push::Notification {
+    crate::push::Notification {
+        title: "Styrman".into(),
+        body: "A task was handed to you".into(),
+        session: None,
+        category: Some("TASK"),
+        collapse_id: Some(format!("task-handoff-{id}")),
+        request: Some(id.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+    use styr_core::team::{ClaimItemRequest, HandOffRequest, UnclaimItemRequest};
+    use styr_core::{
+        event::EventSource,
+        ids::{AgentKind, NativeSessionRef},
+        ipc::SessionUpdate,
+    };
+
+    fn setup() -> (tempfile::TempDir, Arc<Daemon>) {
+        let temp = tempfile::tempdir().unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let data = temp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        d.reload_push(Some(&data)).unwrap();
+        (temp, d)
+    }
+    fn folder(root: &Path, name: &str, items: Value) -> PathBuf {
+        let p = root.join(name);
+        std::fs::create_dir(&p).unwrap();
+        std::fs::write(p.join("items.json"), serde_json::to_vec(&items).unwrap()).unwrap();
+        std::fs::write(p.join("x.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(p.join("x.txt"), "review me").unwrap();
+        p
+    }
+    fn options(kind: TaskType) -> TaskOptions {
+        TaskOptions {
+            kind,
+            route: TaskRoute::Me,
+            due_ms: None,
+            notify: None,
+        }
+    }
+    fn labels() -> DeckLabels {
+        DeckLabels::parse("right=yes,left=no,up=skip").unwrap()
+    }
+    fn answer(id: &str, v: Value) -> TaskAnswer {
+        TaskAnswer {
+            id: id.into(),
+            answer: v,
+        }
+    }
+
+    #[test]
+    fn every_shape_validates_appends_recounts_and_undoes() {
+        let (root, d) = setup();
+        let samples = [
+            (
+                TaskType::Swipe,
+                json!({"image":"x.png","context":"x.png"}),
+                json!("yes"),
+                json!("bogus"),
+            ),
+            (
+                TaskType::Pick,
+                json!({"options":[{"id":"a","image":"x.png"},{"id":"b","text":"B"}]}),
+                json!("a"),
+                json!(["a"]),
+            ),
+            (
+                TaskType::Pick,
+                json!({"multiple":true,"options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}),
+                json!(["a", "b"]),
+                json!(["a", "a"]),
+            ),
+            (
+                TaskType::Compare,
+                json!({"a":{"image":"x.png"},"b":{"text":"B"}}),
+                json!("same"),
+                json!("tie"),
+            ),
+            (
+                TaskType::Form,
+                json!({"fields":[{"id":"n","label":"N","type":"number","required":true},{"id":"t","label":"Text","type":"text"},{"id":"c","label":"Choice","type":"choice","options":["X","Y"]},{"id":"y","label":"Yes?","type":"yes_no"}]}),
+                json!({"n":3,"t":"hello","c":"X","y":true}),
+                json!({"n":"three"}),
+            ),
+            (
+                TaskType::Approve,
+                json!({"file":"x.txt"}),
+                json!({"decision":"request_changes","comment":"check wording"}),
+                json!({"decision":"request_changes"}),
+            ),
+        ];
+        for (n, (kind, mut spec, good, bad)) in samples.into_iter().enumerate() {
+            spec["id"] = json!("one");
+            let path = folder(root.path(), &format!("sample{n}"), json!([spec]));
+            let task = d.create_task(&path, options(kind), labels()).unwrap();
+            assert_eq!(task.kind, kind);
+            assert!(
+                d.task_answer(&task.id, answer("one", bad), "phone", None)
+                    .is_err()
+            );
+            assert!(
+                d.task_answer(&task.id, answer("unknown", good.clone()), "phone", None)
+                    .is_err()
+            );
+            assert_eq!(
+                d.task_answer(&task.id, answer("one", good.clone()), "phone", None)
+                    .unwrap()
+                    .state,
+                DeckState::Done
+            );
+            assert_eq!(d.task_detail(&task.id, None).unwrap().answers["one"], good);
+            assert!(
+                d.task_answer(&task.id, answer("one", Value::Null), "phone", None)
+                    .is_err()
+            );
+            assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Done);
+            let log = std::fs::read_to_string(path.join("answers.jsonl")).unwrap();
+            assert_eq!(log.lines().count(), 1);
+            for line in log.lines() {
+                let a: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(a["id"], "one");
+                assert_eq!(a["by"], "a phone");
+                assert!(a["at"].as_str().unwrap().ends_with('Z'));
+                assert!(
+                    a.get(if kind == TaskType::Swipe {
+                        "label"
+                    } else {
+                        "answer"
+                    })
+                    .is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_item_specs_and_assets_are_refused() {
+        let (root, d) = setup();
+        let cases = [
+            (TaskType::Swipe, json!([{"id":"x","image":"../secret.png"}])),
+            (
+                TaskType::Pick,
+                json!([{"id":"x","options":[{"id":"a","text":"A"},{"id":"a","text":"B"}]}]),
+            ),
+            (
+                TaskType::Compare,
+                json!([{"id":"x","a":{"text":"A"},"b":{}}]),
+            ),
+            (
+                TaskType::Form,
+                json!([{"id":"x","fields":[{"id":"x","label":"x","type":"choice","options":[]}]}]),
+            ),
+            (
+                TaskType::Approve,
+                json!([{"id":"x","file":"../secret.png"}]),
+            ),
+            (
+                TaskType::Approve,
+                json!([{"id":"x","result":{"id":"missing","version":1}}]),
+            ),
+            (
+                TaskType::Swipe,
+                json!([{"id":"x","image":"x.png"},{"id":"x","image":"x.png"}]),
+            ),
+            (
+                TaskType::Swipe,
+                Value::Array(
+                    (0..501)
+                        .map(|i| json!({"id":i.to_string(),"image":"x.png"}))
+                        .collect(),
+                ),
+            ),
+        ];
+        std::fs::write(root.path().join("secret.png"), b"x").unwrap();
+        for (n, (kind, spec)) in cases.into_iter().enumerate() {
+            let path = folder(root.path(), &format!("invalid{n}"), spec);
+            assert!(
+                d.create_task(&path, options(kind), labels()).is_err(),
+                "case {n}"
+            );
+        }
+        let path = folder(
+            root.path(),
+            "large",
+            json!([{"id":"x","a":{"image":"x.png"},"b":{"text":"b"}}]),
+        );
+        std::fs::write(path.join("x.png"), vec![0; 2 * 1024 * 1024 + 1]).unwrap();
+        assert!(
+            d.create_task(&path, options(TaskType::Compare), labels())
+                .is_err()
+        );
+        let path = folder(
+            root.path(),
+            "absolute",
+            json!([{"id":"x","image":root.path().join("absolute/x.png")} ]),
+        );
+        assert!(
+            d.create_task(&path, options(TaskType::Swipe), labels())
+                .is_err()
+        );
+        let path = folder(
+            root.path(),
+            "wrong-type",
+            json!([{"id":"x","type":"pick","image":"x.png"}]),
+        );
+        assert!(
+            d.create_task(&path, options(TaskType::Swipe), labels())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn approval_pins_the_result_version_and_does_not_approve_the_result_history() {
+        use styr_core::results::ResultVersion;
+        let (root, d) = setup();
+        let result = |bytes: &[u8]| {
+            d.record_made_result(
+                root.path(),
+                "report.txt",
+                bytes,
+                ResultVersion {
+                    version: 0,
+                    sha256: String::new(),
+                    bytes: 0,
+                    mime: "text/plain".into(),
+                    session: "fake".into(),
+                    agent: "codex".into(),
+                    session_title: None,
+                    machine: "test".into(),
+                    created_ms: now_ms(),
+                    caption: None,
+                    command: None,
+                    guessed: false,
+                    inputs: vec![],
+                    code: None,
+                },
+            )
+            .unwrap()
+        };
+        let first = result(b"first version");
+        let path = folder(
+            root.path(),
+            "approve",
+            json!([{"id":"report","result":{"id":first.id,"version":first.version}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Approve), labels())
+            .unwrap();
+        assert_eq!(result(b"newer version").version, 2);
+        assert_eq!(
+            d.task_asset(&task.id, 0, 0, None).unwrap(),
+            (b"first version".to_vec(), "text/plain".into())
+        );
+        assert_eq!(
+            d.task_answer(
+                &task.id,
+                answer("report", json!({"decision":"approve"})),
+                "phone",
+                None
+            )
+            .unwrap()
+            .state,
+            DeckState::Done
+        );
+        assert!(d.result_detail(&first.id).unwrap().approvals.is_empty());
+        let member = {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+            g.store
+                .add_person("owner", "Owner", Role::Owner, 0)
+                .unwrap();
+            let member = g
+                .store
+                .add_person("member", "Member", Role::Member, 0)
+                .unwrap();
+            g.store
+                .add_workspace(
+                    "private",
+                    "Private",
+                    &root.path().canonicalize().unwrap(),
+                    0,
+                )
+                .unwrap();
+            g.store
+                .add_workspace("public", "Public", &path.canonicalize().unwrap(), 0)
+                .unwrap();
+            for id in ["owner", "member"] {
+                g.store
+                    .set_workspace_person("public", id, false, false)
+                    .unwrap();
+            }
+            member
+        };
+        let routed = d
+            .create_task(
+                &path,
+                TaskOptions {
+                    route: TaskRoute::Team("public".into()),
+                    ..options(TaskType::Approve)
+                },
+                labels(),
+            )
+            .unwrap();
+        assert!(d.task_detail(&routed.id, Some(&member)).is_ok());
+        assert!(d.task_asset(&routed.id, 0, 0, Some(&member)).is_err());
+    }
+
+    #[test]
+    fn external_edits_and_appends_recount_the_last_line_per_item() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "recount",
+            json!([
+                {"id":"a","a":{"text":"A"},"b":{"text":"B"}},
+                {"id":"b","a":{"text":"A"},"b":{"text":"B"}}
+            ]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let log = path.join("answers.jsonl");
+        std::fs::write(
+            &log,
+            concat!(
+                "{\"id\":\"a\",\"answer\":\"a\",\"at\":\"t\",\"by\":\"poster\"}\n",
+                "{\"id\":\"a\",\"answer\":\"invalid\",\"at\":\"t\",\"by\":\"poster\"}\n",
+                "not json\n",
+                "{\"id\":\"b\",\"answer\":\"b\",\"at\":\"t\",\"by\":\"poster\"}"
+            ),
+        )
+        .unwrap();
+        let detail = d.task_detail(&task.id, None).unwrap();
+        assert_eq!(detail.summary.answered, 1);
+        assert_eq!(detail.answers, HashMap::from([("b".into(), json!("b"))]));
+        assert_eq!(
+            d.task_answer(&task.id, answer("a", json!("same")), "phone", None)
+                .unwrap()
+                .state,
+            DeckState::Done
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 5);
+        assert_eq!(d.task_detail(&task.id, None).unwrap().answers["a"], "same");
+    }
+
+    #[test]
+    fn queues_claim_handoff_due_and_digest_are_scoped() {
+        let (root, d) = setup();
+        let (owner, ann, bo, outsider) = {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            let owner = g
+                .store
+                .add_person("owner", "Owner", Role::Owner, 0)
+                .unwrap();
+            let ann = g.store.add_person("ann", "Ann", Role::Member, 0).unwrap();
+            let bo = g.store.add_person("bo", "Bo", Role::Member, 0).unwrap();
+            let outsider = g
+                .store
+                .add_person("other", "Other", Role::Member, 0)
+                .unwrap();
+            for p in [&owner, &ann, &bo, &outsider] {
+                g.store
+                    .insert_paired_device(&p.id, &p.name, &[], 0, Some(&p.id))
+                    .unwrap();
+            }
+            g.store
+                .add_workspace("w", "Workspace", root.path(), 0)
+                .unwrap();
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+            for p in [&owner, &ann, &bo] {
+                g.store
+                    .set_workspace_person("w", &p.id, false, false)
+                    .unwrap();
+            }
+            (owner, ann, bo, outsider)
+        };
+        let make = |name: &str, route, due_ms| {
+            let path = folder(
+                root.path(),
+                name,
+                json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+            );
+            let opts = TaskOptions {
+                kind: TaskType::Compare,
+                route,
+                due_ms,
+                notify: None,
+            };
+            d.create_task(&path, opts, labels()).unwrap()
+        };
+        let mine = make("mine", TaskRoute::Me, None);
+        let named = make("named", TaskRoute::Person("Ann".into()), Some(1));
+        let team = make("team", TaskRoute::Team("Workspace".into()), Some(2));
+        let later = make("later", TaskRoute::Team("w".into()), None);
+        let queue = |p: &Person| {
+            d.task_queue(Some(p), false)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            queue(&owner).into_iter().collect::<HashSet<_>>(),
+            HashSet::from([team.id.clone(), mine.id.clone(), later.id.clone()])
+        );
+        assert_eq!(
+            queue(&ann),
+            vec![named.id.clone(), team.id.clone(), later.id.clone()]
+        );
+        assert_eq!(queue(&bo), vec![team.id.clone(), later.id.clone()]);
+        assert!(queue(&outsider).is_empty());
+        assert!(!d.can_receive_post_push("owner", &team.id));
+        assert!(d.can_receive_post_push("ann", &team.id));
+        let _team_batch = d.enqueue_task_push("team", &team).unwrap();
+        assert!(d.enqueue_task_push("team", &later).is_none());
+        let _named_batch = d.enqueue_task_push("named", &named).unwrap();
+        assert_eq!(d.tasks.pushes.lock().unwrap()["team"].len(), 2);
+        assert_eq!(d.tasks.pushes.lock().unwrap()["named"].len(), 1);
+        assert!(d.can_receive_task_push("ann", &named.id).unwrap());
+        assert!(!d.can_receive_task_push("bo", &named.id).unwrap());
+        assert!(!d.can_receive_task_push("other", &team.id).unwrap());
+        assert!(d.task_detail(&named.id, Some(&bo)).is_err());
+        assert!(
+            d.task_answer(&team.id, answer("x", json!("a")), "other", Some(&outsider))
+                .is_err()
+        );
+        let barrier = std::sync::Barrier::new(2);
+        let run = |p: &Person| {
+            barrier.wait();
+            d.claim_item(
+                &p.id,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Task,
+                    item_id: later.id.clone(),
+                },
+            )
+        };
+        let race = std::thread::scope(|scope| {
+            let one = scope.spawn(|| run(&ann));
+            let two = scope.spawn(|| run(&bo));
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_eq!(usize::from(race.0.is_ok()) + usize::from(race.1.is_ok()), 1);
+        let winner = race.0.or(race.1).unwrap().claimed_by;
+        d.unclaim_item(
+            &winner,
+            UnclaimItemRequest {
+                item_kind: ClaimKind::Task,
+                item_id: later.id.clone(),
+            },
+        )
+        .unwrap();
+        let claim = |p: &Person, id: &str| {
+            d.claim_item(
+                &p.id,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Task,
+                    item_id: id.into(),
+                },
+            )
+        };
+        assert!(claim(&outsider, &team.id).is_err());
+        assert_eq!(claim(&ann, &team.id).unwrap().claimed_by, "ann");
+        assert!(claim(&bo, &team.id).is_err());
+        let handoff = |p: &Person| {
+            d.hand_off_item(
+                "ann",
+                HandOffRequest {
+                    item_kind: ClaimKind::Task,
+                    item_id: team.id.clone(),
+                    to_person_id: p.id.clone(),
+                    note: Some("take it".into()),
+                },
+            )
+        };
+        assert!(handoff(&outsider).is_err());
+        assert_eq!(handoff(&bo).unwrap().0.claimed_by, "bo");
+        assert!(!queue(&ann).contains(&team.id));
+        assert!(!d.can_receive_task_push("ann", &team.id).unwrap());
+        assert!(d.can_receive_task_push("bo", &team.id).unwrap());
+        assert!(
+            d.task_answer(&team.id, answer("x", json!("a")), "ann", Some(&ann))
+                .is_err()
+        );
+        let brief = d.morning_brief(None, Some("bo")).unwrap();
+        assert_eq!(
+            brief.tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            vec![team.id.clone(), later.id.clone()]
+        );
+        assert_eq!(brief.headline(), "2 waiting for you");
+        let styr_core::phone::ServerMsg::Digest { tasks, .. } = d.digest_message(0, "bo").unwrap()
+        else {
+            panic!("expected digest")
+        };
+        assert_eq!(
+            tasks.iter().map(|t| &t.id).collect::<Vec<_>>(),
+            vec![&team.id, &later.id]
+        );
+        assert!(
+            d.unclaim_item(
+                "bo",
+                UnclaimItemRequest {
+                    item_kind: ClaimKind::Task,
+                    item_id: team.id.clone()
+                }
+            )
+            .unwrap()
+        );
+        assert!(queue(&ann).contains(&team.id));
+        assert_eq!(claim(&bo, &team.id).unwrap().claimed_by, "bo");
+        d.lock()
+            .store
+            .set_workspace_person("w", "bo", false, true)
+            .unwrap();
+        assert!(queue(&bo).is_empty());
+        assert!(queue(&ann).contains(&team.id));
+        assert!(
+            d.task_detail(&team.id, Some(&ann))
+                .unwrap()
+                .summary
+                .claim
+                .is_none()
+        );
+        assert_eq!(claim(&ann, &team.id).unwrap().claimed_by, "ann");
+        d.task_answer(&named.id, answer("x", json!("same")), "ann", Some(&ann))
+            .unwrap();
+        assert!(!d.can_receive_task_push("ann", &named.id).unwrap());
+        let log = std::fs::read_to_string(root.path().join("named/answers.jsonl")).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&log).unwrap()["by"], "Ann");
+        let n = task_notification(&named, 1, "batch", false);
+        assert_eq!(
+            n.payload(),
+            json!({"aps":{"alert":{"title":"Styrman","body":"1 tasks"},"sound":"default","category":"TASK"},"request":named.id})
+        );
+        assert_eq!(
+            task_handoff_notification(&team.id).payload(),
+            json!({"aps":{"alert":{"title":"Styrman","body":"A task was handed to you"},"sound":"default","category":"TASK"},"request":team.id})
+        );
+        assert!(d.can_receive_brief_push("owner").unwrap());
+        assert!(d.can_receive_brief_push("ann").unwrap());
+        assert!(d.direct_push_allowed("owner", Some("BRIEF")));
+        assert!(d.direct_push_allowed("ann", Some("BRIEF")));
+        assert!(d.direct_push_allowed("ann", Some("TASK")));
+    }
+
+    #[test]
+    fn members_get_only_their_open_tasks_in_morning_pushes() {
+        let (root, d) = setup();
+        {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            for (id, role) in [
+                ("owner", Role::Owner),
+                ("member", Role::Member),
+                ("approver", Role::Approver),
+                ("viewer", Role::Viewer),
+                ("empty", Role::Member),
+            ] {
+                g.store.add_person(id, id, role, 0).unwrap();
+                g.store
+                    .insert_paired_device(id, id, &[], 0, Some(id))
+                    .unwrap();
+            }
+            g.store.add_workspace("w", "Work", root.path(), 0).unwrap();
+            for id in ["owner", "member", "approver", "viewer"] {
+                g.store.set_workspace_person("w", id, false, false).unwrap();
+            }
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+        }
+        let legacy = folder(root.path(), "deck", json!([{"id":"x","image":"x.png"}]));
+        d.create_deck(&legacy, labels()).unwrap();
+        let path = folder(
+            root.path(),
+            "tasks",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let team = d
+            .create_task(
+                &path,
+                TaskOptions {
+                    route: TaskRoute::Team("w".into()),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+            )
+            .unwrap();
+        let owner_only = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let briefs: HashMap<_, _> = d
+            .briefs_for_push()
+            .unwrap()
+            .into_iter()
+            .map(|(id, brief)| (id.unwrap(), brief))
+            .collect();
+        assert_eq!(briefs.len(), 3);
+        assert!(!briefs["owner"].waiting.is_empty());
+        assert!(briefs["owner"].tasks.iter().any(|t| t.id == owner_only.id));
+        for id in ["member", "approver"] {
+            let brief = &briefs[id];
+            assert_eq!(brief.tasks, vec![team.clone()]);
+            assert!(brief.waiting.is_empty());
+            assert!(brief.worked.is_empty());
+            assert!(brief.broke.is_empty());
+            assert!(brief.jobs.is_empty());
+            assert!(brief.nights.is_empty());
+            assert!(d.direct_push_allowed(id, Some("BRIEF")));
+        }
+        assert!(!d.direct_push_allowed("viewer", Some("BRIEF")));
+        assert!(!d.direct_push_allowed("missing", Some("BRIEF")));
+        d.lock().store.revoke_device("member").unwrap();
+        assert!(!d.direct_push_allowed("member", Some("BRIEF")));
+    }
+
+    #[test]
+    fn owner_agent_posting_to_self_still_pushes() {
+        let (root, d) = setup();
+        {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store
+                .add_person("owner", "Owner", Role::Owner, 0)
+                .unwrap();
+            g.store
+                .insert_paired_device("owner", "Owner", &[], 0, Some("owner"))
+                .unwrap();
+            g.store.add_workspace("w", "Work", root.path(), 0).unwrap();
+            g.store
+                .set_workspace_person("w", "owner", false, false)
+                .unwrap();
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+        }
+        let native = NativeSessionRef::new(AgentKind::Claude, "owner-agent");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "owner-launch");
+        d.lock()
+            .store
+            .set_session_started_by(&session, Some("owner"))
+            .unwrap();
+        let path = folder(
+            root.path(),
+            "self",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        for (route, expected) in [
+            (TaskRoute::Me, true),
+            (TaskRoute::Person("owner".into()), true),
+            (TaskRoute::Team("w".into()), false),
+        ] {
+            let task = d
+                .create_task_as(
+                    &path,
+                    TaskOptions {
+                        route,
+                        ..options(TaskType::Compare)
+                    },
+                    labels(),
+                    Some("owner-launch"),
+                )
+                .unwrap();
+            assert_eq!(
+                d.task_record(&task.id).unwrap().sender.as_deref(),
+                Some("owner")
+            );
+            assert_eq!(d.can_receive_post_push("owner", &task.id), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_coalescing_timer_releases_route_for_next_post() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "push",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let key = format!(
+            "task-{}",
+            route_hash(&serde_json::to_string(&task.route).unwrap())
+        );
+        let daemon = d.clone();
+        let summary = task.clone();
+        let timer = tokio::spawn(async move { daemon.push_task(&summary).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !d.tasks.pushes.lock().unwrap().contains_key(&key) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(d.enqueue_task_push(&key, &task).is_none());
+        timer.abort();
+        assert!(timer.await.unwrap_err().is_cancelled());
+        assert!(!d.tasks.pushes.lock().unwrap().contains_key(&key));
+        let replacement = d.enqueue_task_push(&key, &task).unwrap();
+        assert_eq!(replacement.take(), vec![task]);
+        assert!(!d.tasks.pushes.lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn open_queue_scan_does_not_wait_for_operation_mutex() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "queue",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let operation = d.tasks.operation.lock().unwrap();
+        let daemon = d.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || tx.send(daemon.task_queue(None, false)).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(operation);
+        reader.join().unwrap();
+        assert_eq!(
+            result.expect("queue blocked on operation").unwrap(),
+            vec![task]
+        );
+    }
+
+    #[test]
+    fn queue_persists_observed_completion_without_reopening_after_log_edit() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "queue-closed",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        std::fs::write(
+            path.join("answers.jsonl"),
+            r#"{"id":"x","answer":"b","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        assert_eq!(d.task_queue(None, false).unwrap()[0].state, DeckState::Done);
+        assert_eq!(
+            d.task_record(&task.id).unwrap().closed_state,
+            Some(DeckState::Done)
+        );
+        std::fs::write(path.join("answers.jsonl"), "").unwrap();
+        assert_eq!(d.task_queue(None, false).unwrap()[0].state, DeckState::Done);
+    }
+
+    #[test]
+    fn live_session_prompt_failure_is_bounded_and_task_can_be_pruned() {
+        let (root, d) = setup();
+        let native = NativeSessionRef::new(AgentKind::Codex, "fake-codex");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link(&session, "fake-launch");
+        let path = folder(
+            root.path(),
+            "retry",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task_as(
+                &path,
+                TaskOptions {
+                    notify: Some(session.clone()),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+                Some("fake-launch"),
+            )
+            .unwrap();
+        // The session is still shared and nonterminal but lost its prompt-capable wrapper.
+        d.terminals.unlink(&session);
+        let summary = d.summary(&session).unwrap().unwrap();
+        assert!(summary.shared && summary.status != styr_core::SessionStatus::Done);
+        assert!(!summary.accepts_prompts);
+        std::fs::write(
+            path.join("answers.jsonl"),
+            r#"{"id":"x","answer":"b","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        for attempt in 1..=MAX_NOTIFY_ATTEMPTS {
+            d.notify_task(&task.id);
+            let r = d.task_record(&task.id).unwrap();
+            assert_eq!(r.notify_attempts, attempt);
+            assert!(!r.notified);
+            assert_eq!(r.notify_failed, attempt == MAX_NOTIFY_ATTEMPTS);
+            assert_eq!(
+                d.tasks
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(&task.id),
+                attempt < MAX_NOTIFY_ATTEMPTS
+            );
+        }
+        d.notify_task_with(&task.id, |_, _| panic!("sixth attempt"));
+        let mut r = d.task_record(&task.id).unwrap();
+        r.closed_ms = Some(now_ms() - RETAIN_MS - 1);
+        d.save_deck(&r).unwrap();
+        d.prune_tasks(now_ms());
+        assert!(d.task_record(&task.id).is_err());
+    }
+
+    #[test]
+    fn notification_merges_into_fresh_record_after_send() {
+        let (root, d) = setup();
+        let native = NativeSessionRef::new(AgentKind::Claude, "fake-merge");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "fake-launch");
+        let path = folder(
+            root.path(),
+            "merge",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task_as(
+                &path,
+                TaskOptions {
+                    notify: Some(session.clone()),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+                Some("fake-launch"),
+            )
+            .unwrap();
+        std::fs::write(
+            path.join("answers.jsonl"),
+            r#"{"id":"x","answer":"b","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        // Simulate an independent record update while send_prompt is outside operation.
+        d.notify_task_with(&task.id, |_, _| {
+            let _operation = d.tasks.operation.try_lock().expect("send held operation");
+            let mut r = d.task_record(&task.id).unwrap();
+            r.closed_ms = Some(123);
+            r.title = "updated during send".into();
+            d.save_deck(&r)
+        });
+        let r = d.task_record(&task.id).unwrap();
+        assert!(r.notified);
+        assert!(!r.notify_failed);
+        assert_eq!(r.closed_ms, Some(123));
+        assert_eq!(r.title, "updated during send");
+    }
+
+    #[tokio::test]
+    async fn completion_notifies_once_even_when_the_poster_edits_the_log() {
+        use styr_core::ipc::{Request, Response};
+        let (root, d) = setup();
+        let native = NativeSessionRef::new(AgentKind::Claude, "fake");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "fake-launch");
+        let path = folder(
+            root.path(),
+            "notify",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let create = |launch_id| Request::HumanTaskCreate {
+            folder: path.clone(),
+            options: TaskOptions {
+                notify: Some(session.clone()),
+                ..options(TaskType::Compare)
+            },
+            labels: labels(),
+            launch_id,
+        };
+        assert!(!matches!(
+            d.handle(create(None)).await,
+            Response::HumanTask { .. }
+        ));
+        let Response::HumanTask { task } = d.handle(create(Some("fake-launch".into()))).await
+        else {
+            panic!("expected own-session notification");
+        };
+        let status = || Request::HumanTaskStatus {
+            id: task.id.clone(),
+        };
+        let Response::HumanTask { task: open } = d.handle(status()).await else {
+            panic!("status");
+        };
+        assert_eq!(open.state, DeckState::Open);
+        std::fs::write(
+            path.join("answers.jsonl"),
+            r#"{"id":"x","answer":"b","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        // The prompt gate can be busy with unrelated work. Status must still
+        // finish, and only the background notification worker waits for it.
+        let gate = d.prompt_gate.lock().unwrap();
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(1), d.handle(status())).await;
+        drop(gate);
+        let Response::HumanTask { task: done } = response.expect("status must not wait for notify")
+        else {
+            panic!("status");
+        };
+        assert_eq!(done.state, DeckState::Done);
+        std::fs::write(path.join("answers.jsonl"), "").unwrap();
+        assert!(
+            d.task_answer(&task.id, answer("x", json!("a")), "phone", None)
+                .is_err()
+        );
+        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Done);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !d.task_record(&task.id).unwrap().notified {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "notification was not delivered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let p = d
+            .wait_for_prompt(&session, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(p.text.contains(&task.id) && p.text.contains("answers.jsonl"));
+        d.notify_completed_tasks();
+        assert!(
+            d.wait_for_prompt(&session, std::time::Duration::from_millis(30))
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ended_and_missing_sessions_are_removed_from_pending() {
+        let (root, d) = setup();
+        for missing in [false, true] {
+            let native = NativeSessionRef::new(AgentKind::Claude, format!("fake-{missing}"));
+            let update = SessionUpdate::for_native(native.clone());
+            d.ingest(&update, EventSource::Daemon, vec![]).unwrap();
+            let session = d.set_sharing(&native, true).unwrap();
+            let launch = format!("fake-launch-{missing}");
+            d.terminals.link_pending(&session, &launch);
+            let path = folder(
+                root.path(),
+                &format!("notify-{missing}"),
+                json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+            );
+            let task = d
+                .create_task_as(
+                    &path,
+                    TaskOptions {
+                        notify: Some(session.clone()),
+                        ..options(TaskType::Compare)
+                    },
+                    labels(),
+                    Some(&launch),
+                )
+                .unwrap();
+            assert!(
+                d.tasks
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(&task.id)
+            );
+            d.notify_completed_tasks();
+            assert!(
+                d.tasks
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(&task.id)
+            );
+            if missing {
+                d.forget_session(&session).unwrap();
+            } else {
+                d.ingest(
+                    &update,
+                    EventSource::Daemon,
+                    vec![styr_core::event::EventKind::SessionEnded { reason: None }],
+                )
+                .unwrap();
+            }
+            d.notify_completed_tasks();
+            assert!(d.task_record(&task.id).unwrap().notify_failed);
+            assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Open);
+            d.task_answer(&task.id, answer("x", json!("a")), "phone", None)
+                .unwrap();
+            assert!(
+                !d.tasks
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(&task.id)
+            );
+            d.notify_completed_tasks();
+        }
+    }
+
+    #[test]
+    fn cancel_expiry_retention_and_route_limit() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "limits",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        assert_eq!(
+            d.cancel_task(&task.id, None).unwrap().state,
+            DeckState::Cancelled
+        );
+        assert!(
+            d.task_answer(&task.id, answer("x", json!("a")), "phone", None)
+                .is_err()
+        );
+        let mut r = d.task_record(&task.id).unwrap();
+        r.closed_ms = Some(now_ms() - RETAIN_MS - 1);
+        d.save_deck(&r).unwrap();
+        {
+            let g = d.lock();
+            g.store
+                .upsert_claim(ClaimKind::Task, &task.id, "p", "Person", 0, None)
+                .unwrap();
+            g.store
+                .add_claim_note(
+                    "note",
+                    ClaimKind::Task,
+                    &task.id,
+                    "p",
+                    "Person",
+                    "review",
+                    0,
+                )
+                .unwrap();
+        }
+        d.prune_tasks(now_ms());
+        assert!(d.task_record(&task.id).is_err());
+        assert!(
+            d.lock()
+                .store
+                .get_claim(ClaimKind::Task, &task.id)
+                .unwrap()
+                .is_none()
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let mut r = d.task_record(&task.id).unwrap();
+        r.created_ms -= 7 * 86400_000 + 1;
+        d.save_deck(&r).unwrap();
+        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Expired);
+        assert!(
+            d.task_answer(&task.id, answer("x", json!("a")), "phone", None)
+                .is_err()
+        );
+        r.created_ms = now_ms();
+        r.closed_ms = None;
+        r.closed_state = None;
+        for n in 0..MAX_OPEN {
+            r.id = format!("fake{n}");
+            d.save_deck(&r).unwrap();
+        }
+        let e = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap_err();
+        assert!(e.to_string().contains("500 open tasks"));
+    }
+
+    #[test]
+    fn poster_limit_is_shared_across_routes_but_not_other_people() {
+        let (root, d) = setup();
+        {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store
+                .add_person("owner", "Owner", Role::Owner, 0)
+                .unwrap();
+            g.store.add_person("ann", "Ann", Role::Member, 0).unwrap();
+            g.store.add_workspace("w", "Work", root.path(), 0).unwrap();
+            for id in ["owner", "ann"] {
+                g.store.set_workspace_person("w", id, false, false).unwrap();
+            }
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+        }
+        let path = folder(
+            root.path(),
+            "poster-limit",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let opts = TaskOptions {
+            route: TaskRoute::Team("w".into()),
+            ..options(TaskType::Compare)
+        };
+        let first = d.create_task(&path, opts.clone(), labels()).unwrap();
+        let mut r = d.task_record(&first.id).unwrap();
+        for n in 1..MAX_OPEN_PER_POSTER {
+            r.id = format!("poster{n}");
+            d.save_deck(&r).unwrap();
+        }
+        for route in [opts.route.clone(), TaskRoute::Me] {
+            let err = d
+                .create_task(
+                    &path,
+                    TaskOptions {
+                        route,
+                        ..opts.clone()
+                    },
+                    labels(),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("poster already has 100 open tasks")
+            );
+        }
+        let native = NativeSessionRef::new(AgentKind::Claude, "ann-agent");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "ann-launch");
+        d.lock()
+            .store
+            .set_session_started_by(&session, Some("ann"))
+            .unwrap();
+        assert!(
+            d.create_task_as(&path, opts.clone(), labels(), Some("ann-launch"))
+                .is_ok()
+        );
+        d.cancel_task(&first.id, None).unwrap();
+        assert!(d.create_task(&path, opts, labels()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn routing_setting_waits_for_store_off_the_async_runtime() {
+        use styr_core::ipc::{Request, Response};
+        let (_root, d) = setup();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let daemon = d.clone();
+        let holder = std::thread::spawn(move || {
+            let _lock = daemon.lock();
+            locked_tx.send(()).unwrap();
+            // Bounded so a regression fails instead of hanging the test.
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        locked_rx.recv().unwrap();
+        let request = d.handle(Request::HumanTaskRouting {
+            enabled: Some(true),
+            launch_id: None,
+        });
+        tokio::pin!(request);
+        let early = tokio::select! {
+            biased;
+            response = &mut request => Some(response),
+            _ = std::future::ready(()) => None,
+        };
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(early.is_none(), "routing write blocked the runtime");
+        assert!(matches!(
+            request.await,
+            Response::HumanTaskRouting { enabled: true }
+        ));
+        assert!(matches!(
+            d.handle(Request::HumanTaskRouting {
+                enabled: None,
+                launch_id: None
+            })
+            .await,
+            Response::HumanTaskRouting { enabled: true }
+        ));
+        assert!(matches!(
+            d.handle(Request::HumanTaskRouting {
+                enabled: Some(false),
+                launch_id: None
+            })
+            .await,
+            Response::HumanTaskRouting { enabled: false }
+        ));
+    }
+
+    #[tokio::test]
+    async fn explicit_routes_require_opt_in_and_poster_membership() {
+        use styr_core::ipc::{Request, Response};
+        let (root, d) = setup();
+        assert!(matches!(
+            d.handle(Request::HumanTaskRouting {
+                enabled: None,
+                launch_id: None
+            })
+            .await,
+            Response::HumanTaskRouting { enabled: false }
+        ));
+        assert!(matches!(
+            d.handle(Request::HumanTaskRouting {
+                enabled: Some(true),
+                launch_id: Some("agent".into())
+            })
+            .await,
+            Response::Error { .. }
+        ));
+        let path = folder(
+            root.path(),
+            "routing",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store
+                .add_person("owner", "Owner", Role::Owner, 0)
+                .unwrap();
+            g.store.add_person("ann", "Ann", Role::Member, 0).unwrap();
+            g.store.add_workspace("w", "Work", root.path(), 0).unwrap();
+            g.store
+                .set_workspace_person("w", "ann", false, false)
+                .unwrap();
+        }
+        let post = |route| {
+            d.create_task_as(
+                &path,
+                TaskOptions {
+                    route,
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+                None,
+            )
+        };
+        assert_eq!(
+            post(TaskRoute::Me).unwrap().route,
+            TaskRoute::Person("owner".into())
+        );
+        for route in [TaskRoute::Person("ann".into()), TaskRoute::Team("w".into())] {
+            assert!(
+                post(route.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("opt-in")
+            );
+            d.lock()
+                .store
+                .set_meta("tasks_agents_to_people", "on")
+                .unwrap();
+            assert!(post(route.clone()).is_err());
+            d.lock()
+                .store
+                .set_workspace_person("w", "owner", false, false)
+                .unwrap();
+            assert!(post(route).is_ok());
+            d.lock()
+                .store
+                .set_workspace_person("w", "owner", false, true)
+                .unwrap();
+            d.lock()
+                .store
+                .set_meta("tasks_agents_to_people", "off")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn all_types_have_private_push_payloads_and_limits() {
+        let (root, d) = setup();
+        let samples = [
+            (
+                TaskType::Pick,
+                json!({"options":[{"id":"a","text":"SECRET"},{"id":"b","text":"B"}]}),
+            ),
+            (
+                TaskType::Compare,
+                json!({"a":{"text":"SECRET"},"b":{"text":"B"}}),
+            ),
+            (
+                TaskType::Form,
+                json!({"fields":[{"id":"q","label":"SECRET","type":"text"}]}),
+            ),
+            (TaskType::Approve, json!({"file":"x.txt"})),
+            (TaskType::Swipe, json!({"image":"x.png"})),
+        ];
+        for (n, (kind, spec)) in samples.into_iter().enumerate() {
+            let mut item = spec.clone();
+            item["id"] = json!("secret-id");
+            item["prompt"] = json!("SECRET");
+            let path = folder(root.path(), &format!("private{n}"), json!([item]));
+            std::fs::write(
+                path.join("task.json"),
+                r#"{"title":"SECRET TITLE","source":"SECRET SOURCE"}"#,
+            )
+            .unwrap();
+            let task = d.create_task(&path, options(kind), labels()).unwrap();
+            let push = task_notification(&task, 3, "same-route", false);
+            assert_eq!(push.collapse_id.as_deref(), Some("same-route"));
+            assert_eq!(
+                push.payload(),
+                json!({"aps":{"alert":{"title":"Styrman","body":"3 tasks"},"sound":"default","category":"TASK"},"request":task.id})
+            );
+            let many = (0..=MAX_ITEMS)
+                .map(|id| {
+                    let mut item = spec.clone();
+                    item["id"] = json!(id.to_string());
+                    item
+                })
+                .collect::<Vec<_>>();
+            std::fs::write(path.join("items.json"), serde_json::to_vec(&many).unwrap()).unwrap();
+            assert!(d.create_task(&path, options(kind), labels()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_or_expiring_notifies_own_fake_session_and_other_agents_cannot_cancel() {
+        use styr_core::ipc::{Request, Response};
+        let (root, d) = setup();
+        let native = NativeSessionRef::new(AgentKind::Claude, "poster");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "poster-launch");
+        let other = NativeSessionRef::new(AgentKind::Claude, "other");
+        d.ingest(
+            &SessionUpdate::for_native(other.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let other_session = d.set_sharing(&other, true).unwrap();
+        d.terminals.link_pending(&other_session, "other-launch");
+        for expires in [false, true] {
+            let path = folder(
+                root.path(),
+                &format!("cancel-{expires}"),
+                json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+            );
+            let Response::HumanTask { task } = d
+                .handle(Request::HumanTaskCreate {
+                    folder: path,
+                    options: TaskOptions {
+                        notify: Some(session.clone()),
+                        ..options(TaskType::Compare)
+                    },
+                    labels: labels(),
+                    launch_id: Some("poster-launch".into()),
+                })
+                .await
+            else {
+                panic!("create task");
+            };
+            let cancel = |launch: &str| Request::HumanTaskCancel {
+                id: task.id.clone(),
+                launch_id: Some(launch.into()),
+            };
+            assert!(!matches!(
+                d.handle(cancel("other-launch")).await,
+                Response::HumanTask { .. }
+            ));
+            if expires {
+                let mut r = d.task_record(&task.id).unwrap();
+                r.created_ms -= 7 * 86400_000 + 1;
+                d.save_deck(&r).unwrap();
+                let Response::HumanTask { task } = d
+                    .handle(Request::HumanTaskStatus {
+                        id: task.id.clone(),
+                    })
+                    .await
+                else {
+                    panic!("status");
+                };
+                assert_eq!(task.state, DeckState::Expired);
+            } else {
+                let Response::HumanTask { task } = d.handle(cancel("poster-launch")).await else {
+                    panic!("cancel");
+                };
+                assert_eq!(task.state, DeckState::Cancelled);
+            }
+            d.notify_completed_tasks();
+            let p = d
+                .wait_for_prompt(&session, std::time::Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert!(
+                p.text
+                    .contains(if expires { "expired" } else { "cancelled" })
+            );
+        }
+    }
+
+    #[test]
+    fn per_item_and_file_limits() {
+        let (root, d) = setup();
+        let opts = (0..101)
+            .map(|id| json!({"id":id.to_string(),"text":"option"}))
+            .collect::<Vec<_>>();
+        let fields = (0..51)
+            .map(|id| json!({"id":id.to_string(),"label":"field","type":"text"}))
+            .collect::<Vec<_>>();
+        let choices = (0..101).map(|id| id.to_string()).collect::<Vec<_>>();
+        for (i, (kind, item)) in [
+            (TaskType::Pick, json!({"id":"a","options":opts})),
+            (TaskType::Form, json!({"id":"a","fields":fields})),
+            (TaskType::Form, json!({"id":"a","fields":[{"id":"f","label":"field","type":"choice","options":choices}]})),
+        ].into_iter().enumerate() {
+            let path = folder(root.path(), &format!("limit{i}"), json!([item]));
+            assert!(d.create_task(&path, options(kind), labels()).is_err());
+        }
+        let path = folder(
+            root.path(),
+            "large-file",
+            json!([{"id":"a","file":"x.txt"}]),
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(path.join("x.txt"))
+            .unwrap()
+            .set_len(32 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(
+            d.create_task(&path, options(TaskType::Approve), labels())
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_answer_file_does_not_hold_the_daemon_lock() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Duration;
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "slow-read",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let fifo = path.join("answers.jsonl");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // The FIFO reader blocks until its writer closes. Use a non-blocking
+        // open with a deadline so a regression cannot hang the test suite.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let reader = {
+            let d = d.clone();
+            let id = task.id.clone();
+            std::thread::spawn(move || d.task_detail(&id, None))
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let writer = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(file) => break file,
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ENXIO)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("opening test FIFO: {e}"),
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = {
+            let d = d.clone();
+            std::thread::spawn(move || {
+                let _g = d.lock();
+                let _ = tx.send(());
+            })
+        };
+        let unlocked = rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        drop(writer);
+        reader.join().unwrap().unwrap();
+        probe.join().unwrap();
+        assert!(unlocked, "answer-file read held daemon main lock");
+    }
+
+    #[test]
+    fn task_created_swipe_expires_and_closes_without_breaking_deck_wire() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "swipe-task",
+            json!([{"id":"s","image":"x.png"}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Swipe), labels())
+            .unwrap();
+        assert_eq!(d.deck_summary(&task.id).unwrap().state, DeckState::Open);
+        let mut r = d.deck_record(&task.id).unwrap();
+        r.created_ms -= 7 * 86400_000 + 1;
+        d.save_deck(&r).unwrap();
+        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Expired);
+        assert_eq!(
+            d.deck_summary(&task.id).unwrap().state,
+            DeckState::Cancelled
+        );
+        assert!(d.answer_deck(&task.id, "s", "yes", "phone").is_err());
+        let path = folder(
+            root.path(),
+            "done-swipe-task",
+            json!([{"id":"s","image":"x.png"}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Swipe), labels())
+            .unwrap();
+        assert_eq!(
+            d.answer_deck(&task.id, "s", "yes", "phone").unwrap().state,
+            DeckState::Done
+        );
+        assert!(d.answer_deck(&task.id, "s", UNSET, "phone").is_err());
+        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Done);
+    }
+
+    #[test]
+    fn older_deck_is_the_same_task_and_same_answer_file() {
+        let (root, d) = setup();
+        let path = folder(root.path(), "deck", json!([{"id":"s","image":"x.png"}]));
+        let deck = d.create_deck(&path, labels()).unwrap();
+        assert_eq!(
+            d.task_detail(&deck.id, None).unwrap().summary.kind,
+            TaskType::Swipe
+        );
+        d.task_answer(&deck.id, answer("s", json!("yes")), "phone", None)
+            .unwrap();
+        assert_eq!(d.deck_summary(&deck.id).unwrap().state, DeckState::Done);
+        d.answer_deck(&deck.id, "s", "unset", "phone").unwrap();
+        assert_eq!(d.task_status(&deck.id).unwrap().state, DeckState::Open);
+    }
+}

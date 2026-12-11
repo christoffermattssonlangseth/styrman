@@ -93,6 +93,8 @@ pub(crate) mod resume;
 pub(crate) mod checks;
 #[path = "deck.rs"]
 pub(crate) mod deck;
+#[path = "task.rs"]
+pub(crate) mod task;
 #[path = "forms.rs"]
 pub(crate) mod forms;
 #[path = "jobs.rs"]
@@ -159,6 +161,7 @@ pub struct Daemon {
     handoff_in_flight: Mutex<HashSet<SessionId>>,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
+    tasks: task::Tasks,
 }
 
 struct Inner {
@@ -326,6 +329,7 @@ impl Daemon {
             handoff_in_flight: Default::default(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
+            tasks: Default::default(),
         });
         daemon.checks_attach();
         for (session, launch) in relink {
@@ -3548,30 +3552,124 @@ impl Daemon {
                 .jobs_ipc(jobs)
                 .await
                 .map(|jobs| Response::Jobs { jobs }),
-            Request::DeckCreate { folder, labels } => {
-                self.create_deck(&folder, labels).map(|deck| {
-                    // Only "<source> · <n> to review": no title, folder or names leave the
-                    // Mac through Apple or the relay.
-                    let n = crate::push::Notification {
-                        title: deck.source.clone(),
-                        body: format!("{} to review", deck.total),
-                        session: None,
-                        category: Some("DECK"),
-                        collapse_id: Some(format!("deck-{}", deck.id)),
-                        request: Some(deck.id.clone()),
-                    };
+            Request::HumanTaskCreate {
+                folder,
+                options,
+                labels,
+                launch_id,
+            } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    d.create_task_as(&folder, options, labels, launch_id.as_deref())
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .map(|task| {
                     let me = self.clone();
+                    let summary = task.clone();
                     tokio::spawn(async move {
-                        me.push_to_devices(&n, true).await;
+                        let d = me.clone();
+                        let id = summary.id.clone();
+                        let _ = tokio::task::spawn_blocking(move || d.notify_task(&id)).await;
+                        me.push_task(&summary).await;
                     });
-                    Response::Deck { deck }
+                    Response::HumanTask { task }
                 })
             }
-            Request::DeckStatus { id } => {
-                self.deck_summary(&id).map(|deck| Response::Deck { deck })
+            Request::HumanTaskStatus { id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.task_status(&id))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map(|task| Response::HumanTask { task })
             }
-            Request::DeckList => self.list_decks().map(|decks| Response::Decks { decks }),
-            Request::DeckCancel { id } => self.cancel_deck(&id).map(|deck| Response::Deck { deck }),
+            Request::HumanTaskCancel { id, launch_id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.cancel_task(&id, launch_id.as_deref()))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map(|task| Response::HumanTask { task })
+            }
+            Request::HumanTaskRouting { enabled, launch_id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    anyhow::ensure!(
+                        enabled.is_none() || launch_id.is_none(),
+                        "only the machine owner may change task routing"
+                    );
+                    let mut g = d.lock();
+                    if let Some(enabled) = enabled {
+                        g.store.set_meta(
+                            "tasks_agents_to_people",
+                            if enabled { "on" } else { "off" },
+                        )?;
+                    }
+                    Ok(Response::HumanTaskRouting {
+                        enabled: g.store.meta("tasks_agents_to_people")?.as_deref() == Some("on"),
+                    })
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            }
+            Request::DeckCreate { folder, labels } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.create_deck(&folder, labels))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map(|deck| {
+                        // Only "<source> · <n> to review": no title, folder or names leave the
+                        // Mac through Apple or the relay.
+                        let n = crate::push::Notification {
+                            title: deck.source.clone(),
+                            body: format!("{} to review", deck.total),
+                            session: None,
+                            category: Some("DECK"),
+                            collapse_id: Some(format!("deck-{}", deck.id)),
+                            request: Some(deck.id.clone()),
+                        };
+                        let me = self.clone();
+                        tokio::spawn(async move {
+                            me.push_to_devices(&n, true).await;
+                        });
+                        Response::Deck { deck }
+                    })
+            }
+            Request::DeckStatus { id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.deck_summary(&id))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map(|deck| Response::Deck { deck })
+            }
+            Request::DeckList => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.list_decks())
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map(|decks| Response::Decks { decks })
+            }
+            Request::DeckCancel { id, launch_id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    if d.deck_record(&id)?.human_task {
+                        d.cancel_task(&id, launch_id.as_deref())?;
+                        d.deck_summary(&id)
+                    } else {
+                        d.cancel_deck(&id)
+                    }
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .map(|deck| Response::Deck { deck })
+            }
             Request::PushRelay { url } => match self.data_dir() {
                 Some(dir) => match crate::push::register_relay(&dir, &url).await {
                     Ok(()) => self.reload_push(None).map(|_| self.push_status()),
@@ -3796,9 +3894,14 @@ impl Daemon {
                 .map_or(Ok(()), |t| self.set_brief_time(&t))
                 .and_then(|()| self.brief_time())
                 .map(|time| Response::BriefTime { time }),
-            Request::MorningBrief { since_ms } => self
-                .morning_brief(since_ms, None)
-                .map(|brief| Response::MorningBrief { brief }),
+            Request::MorningBrief { since_ms } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.morning_brief(since_ms, None))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map(|brief| Response::MorningBrief { brief })
+            }
             Request::ForgetSessions { ids } => ids
                 .iter()
                 .try_for_each(|id| self.forget_session(id).map(|_| ()))

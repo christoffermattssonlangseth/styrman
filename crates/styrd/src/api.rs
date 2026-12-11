@@ -443,6 +443,13 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             "/v1/nights/{id}/dead_ends/{n}/{action}",
             post(night_api::dead_end),
         )
+        .route("/v1/tasks", get(task_api::list))
+        .route("/v1/tasks/{id}", get(task_api::detail))
+        .route("/v1/tasks/{id}/items/{n}/image", get(task_api::asset))
+        .route("/v1/tasks/{id}/answers", post(task_api::answer).layer(axum::extract::DefaultBodyLimit::max(65536)))
+        .route("/v1/tasks/{id}/claim", post(task_api::claim))
+        .route("/v1/tasks/{id}/unclaim", post(task_api::unclaim))
+        .route("/v1/tasks/{id}/handoff", post(task_api::handoff))
         .route("/v1/decks", get(deck_api::list))
         .route("/v1/decks/{id}", get(deck_api::detail))
         .route("/v1/decks/{id}/items/{n}/image", get(deck_api::image))
@@ -844,7 +851,9 @@ async fn claims_claim(
         Ok(d) => d,
         Err(r) => return r,
     };
-    team_reply(st.daemon.claim_item(&device, req))
+    tokio::task::spawn_blocking(move || team_reply(st.daemon.claim_item(&device, req)))
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not claim item"))
 }
 
 async fn claims_unclaim(
@@ -856,11 +865,15 @@ async fn claims_unclaim(
         Ok(d) => d,
         Err(r) => return r,
     };
-    team_reply(
-        st.daemon
-            .unclaim_item(&device, req)
-            .map(|cleared| serde_json::json!({ "cleared": cleared })),
-    )
+    tokio::task::spawn_blocking(move || {
+        team_reply(
+            st.daemon
+                .unclaim_item(&device, req)
+                .map(|cleared| serde_json::json!({ "cleared": cleared })),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not unclaim item"))
 }
 
 async fn claims_add_note(
@@ -872,7 +885,9 @@ async fn claims_add_note(
         Ok(d) => d,
         Err(r) => return r,
     };
-    team_reply(st.daemon.add_claim_note(&device, req))
+    tokio::task::spawn_blocking(move || team_reply(st.daemon.add_claim_note(&device, req)))
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not add note"))
 }
 
 async fn claims_handoff(
@@ -884,18 +899,27 @@ async fn claims_handoff(
         Ok(d) => d,
         Err(r) => return r,
     };
-    let (claim, target_id, actor_id, actor_name) = match st.daemon.hand_off_item(&device, req) {
-        Ok(res) => res,
-        Err(crate::daemon::team::TeamError(status, message)) => return error(status, &message),
-    };
+    let daemon = st.daemon.clone();
+    let (claim, target_id, actor_id, actor_name) =
+        match tokio::task::spawn_blocking(move || daemon.hand_off_item(&device, req)).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(crate::daemon::team::TeamError(status, message))) => {
+                return error(status, &message);
+            }
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not hand off item"),
+        };
     if target_id != actor_id {
-        let n = crate::push::Notification {
-            title: "Styrman".into(),
-            body: format!("{actor_name} handed you an item"),
-            session: None,
-            category: Some("HANDOFF"),
-            collapse_id: None,
-            request: None,
+        let n = if claim.item_kind == styr_core::team::ClaimKind::Task {
+            crate::daemon::task::task_handoff_notification(&claim.item_id)
+        } else {
+            crate::push::Notification {
+                title: "Styrman".into(),
+                body: format!("{actor_name} handed you an item"),
+                session: None,
+                category: Some("HANDOFF"),
+                collapse_id: Some(format!("handoff-{}", claim.item_id)),
+                request: None,
+            }
         };
         tokio::spawn(async move {
             st.daemon.push_to_person(&target_id, &n).await;
@@ -2168,14 +2192,24 @@ impl Connection {
                     .await
             }
             ClientMsg::GetDigest { since_ms } => {
-                self.orchestration_reply(tx, self.daemon.digest_message(since_ms))
-                    .await
+                let d = self.daemon.clone();
+                let device = self.device.to_string();
+                let result =
+                    tokio::task::spawn_blocking(move || d.digest_message(since_ms, &device))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r);
+                self.orchestration_reply(tx, result).await
             }
             ClientMsg::GetMorningBrief { since_ms } => {
-                let brief = self
-                    .daemon
-                    .morning_brief(since_ms, Some(self.device.as_str()))
-                    .map(|brief| ServerMsg::MorningBrief { brief });
+                let d = self.daemon.clone();
+                let device = self.device.to_string();
+                let brief =
+                    tokio::task::spawn_blocking(move || d.morning_brief(since_ms, Some(&device)))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r)
+                        .map(|brief| ServerMsg::MorningBrief { brief });
                 self.orchestration_reply(tx, brief).await
             }
             ClientMsg::MarkBriefSeen => {
@@ -3211,6 +3245,8 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
 
 #[path = "deck_api.rs"]
 mod deck_api;
+#[path = "task_api.rs"]
+mod task_api;
 
 #[cfg(test)]
 mod page_tests {

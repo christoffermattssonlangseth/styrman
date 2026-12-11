@@ -748,6 +748,8 @@ pub enum ServerMsg {
     Digest {
         since_ms: i64,
         items: Vec<DigestItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tasks: Vec<crate::task::TaskSummary>,
     },
     MorningBrief {
         brief: crate::morning::MorningBrief,
@@ -1152,6 +1154,7 @@ mod tests {
         );
         let msg = ServerMsg::Digest {
             since_ms: 1_700_000_000_000,
+            tasks: vec![],
             items: vec![DigestItem {
                 session: "s1".into(),
                 turns: 3,

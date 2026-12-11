@@ -9,6 +9,7 @@ pub mod checks;
 pub mod codex_menu;
 pub mod command;
 pub mod deck;
+pub mod task;
 pub mod diagnostics;
 pub mod event;
 pub mod ids;

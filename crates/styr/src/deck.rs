@@ -31,6 +31,7 @@ fn state(s: DeckState) -> &'static str {
         DeckState::Open => "open",
         DeckState::Done => "done",
         DeckState::Cancelled => "cancelled",
+        DeckState::Expired => "expired",
     }
 }
 
@@ -110,7 +111,10 @@ pub(crate) fn run(
             }
         }
         Some(DeckCmd::Cancel { id }) => {
-            let d = deck(Request::DeckCancel { id })?;
+            let d = deck(Request::DeckCancel {
+                id,
+                launch_id: super::launch_id(),
+            })?;
             println!(
                 "Cancelled {} ({}/{} answered)",
                 d.title, d.answered, d.total

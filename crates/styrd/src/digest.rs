@@ -15,11 +15,14 @@ const MAX_ANSWER_CHARS: usize = 600;
 const MAX_AWAY_MS: i64 = 3 * 24 * 3600 * 1000;
 
 impl Daemon {
-    pub(crate) fn digest_message(&self, since_ms: i64) -> Result<ServerMsg> {
+    pub(crate) fn digest_message(&self, since_ms: i64, device: &str) -> Result<ServerMsg> {
         // At most the last few days: it reads every event since then, under the lock.
         let floor = super::now_ms() - MAX_AWAY_MS;
         let items = compute(&self.lock().store, since_ms.max(floor))?;
-        Ok(ServerMsg::Digest { since_ms, items })
+        let person = self.lock().store.person_for_device(device)?;
+        let tasks = self.task_queue(person.as_ref(), false)?.into_iter()
+            .filter(|t| t.state == styr_core::deck::DeckState::Open).collect();
+        Ok(ServerMsg::Digest { since_ms, items, tasks })
     }
 }
 

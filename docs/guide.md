@@ -132,7 +132,7 @@ To turn one into a regression test:
 
 One card a day: what every agent did since you last looked, what waits for you, and what broke. Open it from the session list's **More** menu (on the Mac, the sidebar or the toolbar), or tap its push.
 
-- **Waiting for you:** open approvals and questions, and card decks still to review, oldest first.
+- **Waiting for you:** open approvals and questions, and card decks still to review, oldest first. The daemon and CLI also include due-ordered [human tasks](card-deck.md#tasks-for-people); generic app screens are phase 2.
 - **Broke:** failed turns, sessions that died in the middle of a turn or on a fatal error, sessions whose latest checks fail ("Claims done, tests fail", see [Done, checked](#done-checked)), agent update checks that failed, and the daemon's standing warnings.
 - **Worked:** each shared session that finished turns: agent, folder, title, turns, its last line, the files it edited, and whether it's still running.
 - **Jobs:** the [recurring jobs](#recurring-jobs) that ran ("3 jobs ran: 2 changes to review, 1 failed"), each a row to open.
@@ -140,7 +140,45 @@ One card a day: what every agent did since you last looked, what waits for you, 
 Every row opens its session (where the approval or question is) or deck. It covers the time since this phone last opened the brief (closing it marks it seen), or the last 16 hours, never more than three days.
 
 - **On the Mac:** `styr brief` prints it (`--hours 8` for another span, `--json` for scripts).
-- **The push:** `styr config brief-time 08:00` sends "Morning brief: 4 sessions worked, 2 waiting for you, 1 broke" once a day at that time; `off` (the default) turns it off. It's sent only when there's more than standing warnings in it, follows the phone's notification setting, goes to the owner's phones, and is skipped if the Mac slept through the time by three hours.
+- **The push:** `styr config brief-time 08:00` sends "Morning brief: 4 sessions worked, 2 waiting for you, 1 broke" once a day at that time; `off` (the default) turns it off. It's sent only when there's more than standing warnings in it, follows the phone's notification setting, goes to the owner's phones (team members get a tasks-only brief), and is skipped if the Mac slept through the time by three hours.
+
+## Tasks for people
+
+An agent or local tool can post a folder of pick, compare, form, file-approval,
+or swipe items with `styr task <folder> --type <type>`. By default tasks go to
+the machine owner. From the owner's shell, opt in to team routing with:
+
+```sh
+styr config tasks agents-to-people on
+styr task ./batch --type pick --to Ann
+styr task ./batch --type pick --team Design
+```
+
+The setting defaults to off; use `off` to disable new routed posts. Local
+agents run as the machine owner's user. The daemon uses the caller's launch ID
+to identify its session; the routing setting and caller checks are guards
+against mistakes, not a security boundary or an OS sandbox for processes
+running as that user. The poster
+must share a workspace with a named recipient, or belong to the selected
+team workspace. Viewers can read eligible tasks but cannot claim, hand off or
+answer them. A task cannot grant access to results outside the viewer's workspace.
+Task pushes are grouped per route for about two minutes, without revealing
+task contents. Identified senders are excluded unless the task is routed to
+the sender themself.
+
+`styr task wait <id>` polls for completion (600 seconds by default; set
+`--timeout` to change it). `--notify <session>` on creation accepts only the
+posting agent's own shared, prompt-capable session; it receives a prompt on
+completion, cancellation or expiry. Failed prompt deliveries are retried up to
+five attempts total. `styr task cancel <id>` is for the owner
+or poster only. Open human tasks expire after seven days; closed records and
+claims are retained for 30 days, without deleting your original folder or
+answer log. Each route may have at most 500 open tasks, and each poster may
+have at most 100 open human tasks across routes. Completed human tasks
+cannot be answered again; ordinary `styr deck` decks keep their swipe/undo behavior.
+
+See [the folder and answer contract](card-deck.md#tasks-for-people). Generic
+task screens are a follow-up; plain swipe batches still work in the deck screen.
 
 ## Done, checked
 

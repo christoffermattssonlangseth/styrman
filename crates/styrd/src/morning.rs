@@ -38,6 +38,7 @@ pub struct Extras {
     /// Open permission requests: session, the tool asking, since when.
     pub pending: Vec<(SessionId, ToolInfo, i64)>,
     pub decks: Vec<DeckSummary>,
+    pub tasks: Vec<styr_core::task::TaskSummary>,
     pub checks: Vec<(AgentKind, AgentCheck)>,
     pub warnings: Vec<String>,
 }
@@ -160,6 +161,12 @@ pub fn compute(store: &Store, since_ms: i64, now_ms: i64, x: &Extras) -> Result<
         broke,
         jobs: store.job_runs_since(since_ms)?,
         nights: store.brief_nights(since_ms)?,
+        tasks: x
+            .tasks
+            .iter()
+            .filter(|t| t.state == DeckState::Open)
+            .cloned()
+            .collect(),
     })
 }
 
@@ -314,6 +321,7 @@ pub fn worth_pushing(b: &MorningBrief) -> bool {
         || !b.worked.is_empty()
         || !b.nights.is_empty()
         || !b.waiting.is_empty()
+        || !b.tasks.is_empty()
         || b.broke.iter().any(|x| x.kind != BrokeKind::Warning)
 }
 
@@ -331,8 +339,24 @@ pub fn notification(b: &MorningBrief) -> crate::push::Notification {
 /// Push the morning brief at `styr config brief-time`, once a day.
 pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
     loop {
-        if let Some(n) = daemon.brief_push_now(super::now_ms()) {
-            daemon.push_to_devices(&n, false).await;
+        let d = daemon.clone();
+        let briefs = tokio::task::spawn_blocking(move || {
+            d.notify_completed_tasks();
+            if !d.take_brief_slot(super::now_ms()) {
+                return vec![];
+            }
+            d.briefs_for_push().unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        for (person, brief) in briefs {
+            if let Some(person) = person {
+                daemon
+                    .push_to_person_filtered(&person, &notification(&brief), false)
+                    .await;
+            } else {
+                daemon.push_to_devices(&notification(&brief), false).await;
+            }
         }
         tokio::select! {
             _ = stop.wait_for(|v| *v) => return,
@@ -342,6 +366,57 @@ pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::R
 }
 
 impl Daemon {
+    /// Owners get the full brief; team members only get their own open tasks.
+    pub(super) fn briefs_for_push(&self) -> Result<Vec<(Option<String>, MorningBrief)>> {
+        use crate::policy::{Mode, Role};
+        let base = self.morning_brief(None, None)?;
+        if self.lock().store.team_mode()? == Mode::Personal {
+            return Ok(if worth_pushing(&base) {
+                vec![(None, base)]
+            } else {
+                vec![]
+            });
+        }
+        let people = self.lock().store.people()?;
+        Ok(people
+            .into_iter()
+            .filter(|p| p.role >= Role::Member)
+            .filter_map(|person| {
+                let queue = self.task_queue(Some(&person), false).ok()?;
+                let mut brief = if person.role == Role::Owner {
+                    base.clone()
+                } else {
+                    MorningBrief {
+                        since_ms: base.since_ms,
+                        until_ms: base.until_ms,
+                        ..Default::default()
+                    }
+                };
+                brief.tasks = queue
+                    .into_iter()
+                    .filter(|t| {
+                        t.state == DeckState::Open
+                            && self.task_claim_kind(&t.id).ok()
+                                == Some(styr_core::team::ClaimKind::Task)
+                    })
+                    .collect();
+                worth_pushing(&brief).then_some((Some(person.id), brief))
+            })
+            .collect())
+    }
+
+    pub(crate) fn can_receive_brief_push(&self, device: &str) -> Result<bool> {
+        let g = self.lock();
+        let Some(person) = g.store.active_phone_person(device)? else {
+            return Ok(false);
+        };
+        if g.store.team_mode()? == crate::policy::Mode::Personal {
+            return Ok(true);
+        }
+        Ok(!g.store.reauth_required(device)?
+            && person.is_some_and(|p| p.role >= crate::policy::Role::Member))
+    }
+
     pub fn brief_time(&self) -> Result<Option<String>> {
         self.lock().store.meta(TIME_KEY)
     }
@@ -360,7 +435,11 @@ impl Daemon {
 
     /// The notification to send if the daily push is due at `now_ms` and the brief
     /// has something in it; marks the slot handled either way.
-    pub fn brief_push_now(&self, now_ms: i64) -> Option<crate::push::Notification> {
+    fn take_brief_slot(&self, now_ms: i64) -> bool {
+        self.record_brief_slot(now_ms).is_some()
+    }
+
+    fn record_brief_slot(&self, now_ms: i64) -> Option<()> {
         let (time, handled) = {
             let g = self.lock();
             let time = g.store.meta(TIME_KEY).ok().flatten()?;
@@ -375,6 +454,14 @@ impl Daemon {
         let slot = push_due(time, handled, now_ms)?;
         if let Err(e) = self.lock().store.set_meta(PUSHED_KEY, &slot.to_string()) {
             tracing::warn!("recording the morning brief push: {e:#}");
+        }
+        Some(())
+    }
+
+    #[cfg(test)]
+    pub fn brief_push_now(&self, now_ms: i64) -> Option<crate::push::Notification> {
+        if !self.take_brief_slot(now_ms) {
+            return None;
         }
         match self.morning_brief(None, None) {
             Ok(b) if worth_pushing(&b) => Some(notification(&b)),
@@ -418,9 +505,18 @@ impl Daemon {
             }
             list
         };
+        let person = device.and_then(|id| self.lock().store.person_for_device(id).ok().flatten());
+        let decks = self.list_decks().unwrap_or_default();
+        let tasks = self
+            .task_queue(person.as_ref(), device.is_none())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !decks.iter().any(|d| d.id == t.id))
+            .collect();
         let extras = Extras {
             pending,
-            decks: self.list_decks().unwrap_or_default(),
+            decks,
+            tasks,
             checks: AgentKind::ALL
                 .into_iter()
                 .filter_map(|a| Some((a, self.last_check(a)?)))

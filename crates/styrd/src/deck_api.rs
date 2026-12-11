@@ -23,9 +23,10 @@ pub(super) async fn list(State(st): State<AppState>, headers: HeaderMap) -> Resp
     if let Err(r) = authed(&st, &headers, Need::Read, None) {
         return r;
     }
-    match st.daemon.list_decks() {
-        Ok(decks) => Json(serde_json::json!({ "decks": decks })).into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    match tokio::task::spawn_blocking(move || st.daemon.list_decks()).await {
+        Ok(Ok(decks)) => Json(serde_json::json!({ "decks": decks })).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not read decks"),
     }
 }
 
@@ -37,9 +38,9 @@ pub(super) async fn detail(
     if let Err(r) = authed(&st, &headers, Need::Read, None) {
         return r;
     }
-    match st.daemon.deck_detail(&id) {
-        Ok(d) => Json(d).into_response(),
-        Err(e) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
+    match tokio::task::spawn_blocking(move || st.daemon.deck_detail(&id)).await {
+        Ok(Ok(d)) => Json(d).into_response(),
+        _ => error(StatusCode::NOT_FOUND, "deck not found"),
     }
 }
 
@@ -83,10 +84,24 @@ pub(super) async fn answer(
         Some(p) => p.name.clone(),
         None => st.daemon.deck_device_name(&device),
     };
-    match st.daemon.answer_deck(&id, &a.id, &a.label, &by) {
-        Ok(p) => Json(p).into_response(),
-        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-    }
+    tokio::task::spawn_blocking(move || {
+        if person
+            .as_ref()
+            .is_some_and(|p| p.role < crate::policy::Role::Member)
+        {
+            match st.daemon.deck_is_human_task(&id) {
+                Ok(true) => return error(StatusCode::FORBIDDEN, "viewers cannot answer"),
+                Ok(false) => {}
+                Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+            }
+        }
+        match st.daemon.answer_deck(&id, &a.id, &a.label, &by) {
+            Ok(p) => Json(p).into_response(),
+            Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not answer deck"))
 }
 
 pub(super) async fn cancel(
@@ -94,11 +109,24 @@ pub(super) async fn cancel(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = authed(&st, &headers, Need::Read, None) {
-        return r;
-    }
-    match st.daemon.cancel_deck(&id) {
-        Ok(d) => Json(d).into_response(),
+    let (_, person) = match authed(&st, &headers, Need::Read, None) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    tokio::task::spawn_blocking(move || match st.daemon.deck_is_human_task(&id) {
+        Ok(true)
+            if person
+                .as_ref()
+                .is_some_and(|p| p.role != crate::policy::Role::Owner) =>
+        {
+            error(StatusCode::FORBIDDEN, "only the owner can cancel this task")
+        }
+        Ok(_) => match st.daemon.cancel_deck(&id) {
+            Ok(d) => Json(d).into_response(),
+            Err(e) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
+        },
         Err(e) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not cancel deck"))
 }

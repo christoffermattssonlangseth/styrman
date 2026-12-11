@@ -11,7 +11,7 @@
 use super::Daemon;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use styr_core::deck::{
@@ -24,16 +24,41 @@ use styr_core::event::now_ms;
 static APPEND: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Record {
-    id: String,
-    folder: PathBuf,
-    title: String,
-    source: String,
-    labels: DeckLabels,
-    created_ms: i64,
+pub(super) struct Record<T = ItemSpec> {
+    pub(super) id: String,
+    pub(super) folder: PathBuf,
+    pub(super) title: String,
+    pub(super) source: String,
+    pub(super) labels: DeckLabels,
+    pub(super) created_ms: i64,
     #[serde(default)]
-    cancelled: bool,
-    items: Vec<ItemSpec>,
+    pub(super) cancelled: bool,
+    pub(super) items: Vec<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) task: Option<styr_core::task::TaskOptions>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) notified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) notify_failed: bool,
+    #[serde(default, skip_serializing_if = "zero_attempts")]
+    pub(super) notify_attempts: u8,
+    /// A plain swipe posted through `styr task` remains readable by legacy deck clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) human_task: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) poster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) poster_session: Option<styr_core::ids::SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) closed_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) closed_state: Option<DeckState>,
+}
+
+fn zero_attempts(n: &u8) -> bool {
+    *n == 0
 }
 
 /// A folder's deck, checked: the items, title and source.
@@ -69,7 +94,7 @@ pub(crate) fn read_folder(folder: &Path) -> Result<(Vec<ItemSpec>, DeckMeta)> {
 }
 
 /// An image of the deck: inside its folder, a PNG or JPEG, not too big.
-fn image_path(folder: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn image_path(folder: &Path, name: &str) -> Result<PathBuf> {
     let path = folder
         .join(name)
         .canonicalize()
@@ -80,14 +105,16 @@ fn image_path(folder: &Path, name: &str) -> Result<PathBuf> {
     if mime(&path).is_none() {
         bail!("{name}: images must be PNG or JPEG");
     }
-    let len = std::fs::metadata(&path)?.len();
+    let metadata = std::fs::metadata(&path)?;
+    anyhow::ensure!(metadata.is_file(), "image must be a file");
+    let len = metadata.len();
     if len > MAX_IMAGE_BYTES {
         bail!("{name} is {len} bytes; images may be at most 2 MB");
     }
     Ok(path)
 }
 
-fn mime(path: &Path) -> Option<&'static str> {
+pub(super) fn mime(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
@@ -103,13 +130,23 @@ impl Record {
         labels.retain(|id, l| self.labels.accepts(l) && self.items.iter().any(|i| &i.id == id));
         labels
     }
+}
 
-    fn progress(&self, answered: usize) -> DeckProgress {
+impl<T> Record<T> {
+    pub(super) fn is_human_task(&self) -> bool {
+        self.task.is_some() || self.human_task
+    }
+    pub(super) fn progress(&self, answered: usize) -> DeckProgress {
         let total = self.items.len();
-        let state = if self.cancelled {
+        let state = if let Some(state) = self.closed_state {
+            state
+        } else if self.cancelled {
             DeckState::Cancelled
-        } else if answered >= total {
+        } else if answered >= total || self.notified {
             DeckState::Done
+        } else if self.is_human_task() && now_ms() >= self.created_ms.saturating_add(7 * 86400_000)
+        {
+            DeckState::Expired
         } else {
             DeckState::Open
         };
@@ -119,7 +156,9 @@ impl Record {
             state,
         }
     }
+}
 
+impl Record {
     fn summary(&self) -> DeckSummary {
         let p = self.progress(self.answers().len());
         DeckSummary {
@@ -127,7 +166,11 @@ impl Record {
             title: self.title.clone(),
             source: self.source.clone(),
             folder: self.folder.display().to_string(),
-            state: p.state,
+            state: if p.state == DeckState::Expired {
+                DeckState::Cancelled
+            } else {
+                p.state
+            },
             answered: p.answered,
             total: p.total,
             created_ms: self.created_ms,
@@ -148,7 +191,7 @@ impl Daemon {
             .unwrap_or_else(|| "a phone".into())
     }
 
-    fn decks_dir(&self) -> Result<PathBuf> {
+    pub(super) fn decks_dir(&self) -> Result<PathBuf> {
         let dir = self
             .data_dir_path()
             .context("the daemon has no data folder yet")?
@@ -157,7 +200,7 @@ impl Daemon {
         Ok(dir)
     }
 
-    fn deck_record(&self, id: &str) -> Result<Record> {
+    pub(super) fn record<T: serde::de::DeserializeOwned>(&self, id: &str) -> Result<Record<T>> {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
             bail!("no deck {id}");
         }
@@ -166,7 +209,13 @@ impl Daemon {
         Ok(serde_json::from_slice(&raw)?)
     }
 
-    fn save_deck(&self, r: &Record) -> Result<()> {
+    pub(super) fn deck_record(&self, id: &str) -> Result<Record> {
+        let r: Record = self.record(id)?;
+        anyhow::ensure!(r.task.is_none(), "no legacy deck");
+        Ok(r)
+    }
+
+    pub(super) fn save_deck<T: Serialize>(&self, r: &Record<T>) -> Result<()> {
         let dir = self.decks_dir()?;
         let tmp = dir.join(format!("{}.json.tmp", r.id));
         std::fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
@@ -176,6 +225,16 @@ impl Daemon {
 
     /// Open a deck for `folder` (`styr deck`).
     pub fn create_deck(&self, folder: &Path, labels: DeckLabels) -> Result<DeckSummary> {
+        self.create_deck_record(folder, labels, false, None)
+    }
+
+    pub(super) fn create_deck_record(
+        &self,
+        folder: &Path,
+        labels: DeckLabels,
+        human_task: bool,
+        poster_session: Option<styr_core::ids::SessionId>,
+    ) -> Result<DeckSummary> {
         let folder = folder
             .canonicalize()
             .with_context(|| format!("{} isn't there", folder.display()))?;
@@ -196,10 +255,24 @@ impl Daemon {
             created_ms: now_ms(),
             cancelled: false,
             items,
+            task: None,
+            notified: false,
+            notify_failed: false,
+            notify_attempts: 0,
+            human_task,
+            poster: None,
+            sender: None,
+            poster_session,
+            closed_ms: None,
+            closed_state: None,
         };
         self.save_deck(&r)?;
         tracing::info!(deck = %r.id, items = r.items.len(), "deck opened");
         Ok(r.summary())
+    }
+
+    pub(crate) fn deck_is_human_task(&self, id: &str) -> Result<bool> {
+        Ok(self.deck_record(id)?.human_task)
     }
 
     pub fn deck_summary(&self, id: &str) -> Result<DeckSummary> {
@@ -214,6 +287,7 @@ impl Daemon {
             if p.extension().is_some_and(|x| x == "json")
                 && let Ok(raw) = std::fs::read(&p)
                 && let Ok(r) = serde_json::from_slice::<Record>(&raw)
+                && r.task.is_none()
             {
                 all.push(r.summary());
             }
@@ -250,9 +324,13 @@ impl Daemon {
 
     /// One swipe (or `unset` to undo), appended to the folder's `answers.jsonl`.
     pub fn answer_deck(&self, id: &str, item: &str, label: &str, by: &str) -> Result<DeckProgress> {
-        let r = self.deck_record(id)?;
+        let _operation = self.tasks.operation.lock().unwrap();
+        let mut r = self.deck_record(id)?;
         if r.cancelled {
             bail!("this deck was cancelled");
+        }
+        if r.human_task && r.progress(r.answers().len()).state != DeckState::Open {
+            bail!("task is already closed");
         }
         if !r.items.iter().any(|i| i.id == item) {
             bail!("no item {item} in this deck");
@@ -266,16 +344,14 @@ impl Daemon {
             at: rfc3339_ms(now_ms()),
             by: by.to_string(),
         };
-        {
-            let _one = APPEND.lock().unwrap_or_else(|p| p.into_inner());
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(r.folder.join("answers.jsonl"))
-                .context("couldn't write answers.jsonl")?;
-            writeln!(f, "{}", serde_json::to_string(&line)?)?;
+        append_answer(&r.folder, &line)?;
+        let progress = r.progress(r.answers().len());
+        if r.human_task && progress.state == DeckState::Done {
+            r.closed_state = Some(DeckState::Done);
+            r.closed_ms = Some(now_ms());
+            self.save_deck(&r)?;
         }
-        Ok(r.progress(r.answers().len()))
+        Ok(progress)
     }
 
     /// The `n`th item's image (or its context image), with its type.
@@ -295,12 +371,43 @@ impl Daemon {
     }
 
     pub fn cancel_deck(&self, id: &str) -> Result<DeckSummary> {
+        let _operation = self.tasks.operation.lock().unwrap();
+        self.cancel_deck_record(id)
+    }
+
+    pub(super) fn cancel_deck_record(&self, id: &str) -> Result<DeckSummary> {
         let mut r = self.deck_record(id)?;
+        if r.human_task {
+            anyhow::ensure!(
+                r.progress(r.answers().len()).state == DeckState::Open,
+                "task is already closed"
+            );
+            r.closed_ms = Some(now_ms());
+            r.closed_state = Some(DeckState::Cancelled);
+        }
         r.cancelled = true;
         self.save_deck(&r)?;
         tracing::info!(deck = %r.id, "deck cancelled");
         Ok(r.summary())
     }
+}
+
+pub(super) fn append_answer(folder: &Path, line: &impl Serialize) -> Result<()> {
+    let _one = APPEND.lock().unwrap_or_else(|p| p.into_inner());
+    let mut f = std::fs::OpenOptions::new()
+        .create(true).read(true).append(true)
+        .open(folder.join("answers.jsonl")).context("couldn't write answers.jsonl")?;
+    let mut bytes = Vec::new();
+    if f.metadata()?.len() > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        f.read_exact(&mut last)?;
+        if last[0] != b'\n' { bytes.push(b'\n'); }
+    }
+    serde_json::to_writer(&mut bytes, line)?;
+    bytes.push(b'\n');
+    f.write_all(&bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]
