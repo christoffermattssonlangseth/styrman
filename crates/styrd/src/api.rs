@@ -525,8 +525,48 @@ impl AuthThrottle {
     }
 }
 
+/// Reserve the configured phone sockets before loading the session database.
+/// The first listener pass adopts these sockets, then handles address changes
+/// and bind failures exactly as subsequent passes do.
+#[derive(Default)]
+pub(crate) struct InitialListeners {
+    plain: HashMap<IpAddr, tokio::net::TcpListener>,
+    lan: HashMap<IpAddr, tokio::net::TcpListener>,
+}
+
+pub(crate) async fn bind_initial(cfg: &ApiConfig) -> InitialListeners {
+    let mut listeners = InitialListeners::default();
+    let mut want = if cfg.tailscale { tailscale_addrs() } else { vec![] };
+    if cfg.localhost {
+        want.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    for ip in want {
+        if let Ok(listener) = tokio::net::TcpListener::bind((ip, cfg.port)).await {
+            listeners.plain.insert(ip, listener);
+        }
+    }
+    if cfg.lan {
+        for ip in crate::lan::lan_addrs() {
+            if let Ok(listener) = tokio::net::TcpListener::bind((ip, cfg.lan_port)).await {
+                listeners.lan.insert(ip, listener);
+            }
+        }
+    }
+    listeners
+}
+
 /// Keep listeners in sync with the wanted addresses until `stop` flips.
-pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch::Receiver<bool>) {
+pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, stop: watch::Receiver<bool>) {
+    run_listeners_ready(daemon, cfg, stop, InitialListeners::default(), None).await;
+}
+
+pub(crate) async fn run_listeners_ready(
+    daemon: Arc<Daemon>,
+    cfg: ApiConfig,
+    mut stop: watch::Receiver<bool>,
+    mut initial: InitialListeners,
+    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
+) {
     let app = router(daemon.clone(), stop.clone());
     let lan_app = router_with(daemon.clone(), stop.clone(), false);
     let mut bound: HashMap<IpAddr, (SocketAddr, tokio::task::JoinHandle<()>)> = HashMap::new();
@@ -566,7 +606,11 @@ pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch:
             if bound.contains_key(ip) {
                 continue;
             }
-            match tokio::net::TcpListener::bind((*ip, cfg.port)).await {
+            let listener = match initial.plain.remove(ip) {
+                Some(listener) => Ok(listener),
+                None => tokio::net::TcpListener::bind((*ip, cfg.port)).await,
+            };
+            match listener {
                 Ok(listener) => {
                     let addr = listener.local_addr().expect("local addr");
                     let mut s = stop.clone();
@@ -590,6 +634,7 @@ pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch:
                 }
             }
         }
+        initial.plain.clear();
         close_gone(&mut bound, &want);
 
         // Local-network fallback (TLS).
@@ -613,7 +658,11 @@ pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch:
                 if lan_bound.contains_key(ip) {
                     continue;
                 }
-                let tcp = match tokio::net::TcpListener::bind((*ip, cfg.lan_port)).await {
+                let listener = match initial.lan.remove(ip) {
+                    Some(listener) => Ok(listener),
+                    None => tokio::net::TcpListener::bind((*ip, cfg.lan_port)).await,
+                };
+                let tcp = match listener {
                     Ok(t) => t,
                     Err(e) => {
                         if warned.insert(*ip) {
@@ -641,10 +690,17 @@ pub async fn run_listeners(daemon: Arc<Daemon>, cfg: ApiConfig, mut stop: watch:
                 lan_bound.insert(*ip, (addr, task));
             }
         }
+        initial.lan.clear();
         close_gone(&mut lan_bound, &lan_want);
         let mut lan_urls: Vec<String> = lan_bound.values().map(|(a, _)| wss_url(*a)).collect();
         lan_urls.sort();
         daemon.set_lan(lan_urls, lan_id.as_ref().map(|i| i.fingerprint.clone()));
+
+        // Start background maintenance after the first bind pass, even when
+        // no configured network interface is currently available.
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(());
+        }
 
         if cfg.tailscale && cfg.heal_tailscale {
             heal.check(ts.is_empty(), !crate::lan::lan_addrs().is_empty());

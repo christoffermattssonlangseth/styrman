@@ -342,6 +342,7 @@ impl Record<TaskItem> {
             due_ms: opt.due_ms,
             claim: self.active_claim(store)?,
             labels: (opt.kind == TaskType::Swipe).then(|| self.labels.clone()),
+            notice: None,
         })
     }
     /// Losing workspace membership or being demoted releases a routed task back
@@ -402,6 +403,36 @@ impl Record<TaskItem> {
 }
 
 impl Daemon {
+    // Legacy decks can also be reached through the human-task API. Keep that
+    // queue off external volumes too, including metadata calls in Tasks::count.
+    fn legacy_task_answers(
+        &self,
+        r: &Record<TaskItem>,
+        wait: bool,
+    ) -> (HashMap<String, Value>, Option<String>, Option<i64>) {
+        let (snapshot, notice) = self.deck_folders.snapshot(&r.folder, wait);
+        let answers = snapshot
+            .labels
+            .into_iter()
+            .filter(|(id, label)| r.labels.accepts(label) && r.items.iter().any(|i| &i.id == id))
+            .map(|(id, label)| (id, Value::String(label)))
+            .collect();
+        (answers, notice, snapshot.modified_ms)
+    }
+
+    fn task_count_and_notice(&self, r: &Record<TaskItem>, wait: bool) -> (usize, Option<String>) {
+        if r.task.is_none() {
+            let (answers, notice, _) = self.legacy_task_answers(r, wait);
+            (answers.len(), notice)
+        } else {
+            (self.tasks.count(r), None)
+        }
+    }
+
+    fn task_count(&self, r: &Record<TaskItem>, wait: bool) -> usize {
+        self.task_count_and_notice(r, wait).0
+    }
+
     fn task_record(&self, id: &str) -> Result<Record<TaskItem>> {
         if let Ok(r) = self.deck_record(id) {
             return Ok(Record {
@@ -450,7 +481,7 @@ impl Daemon {
             // Ordinary legacy decks never had a poster or a per-poster limit.
             let same_poster = r.is_human_task() && r.poster.as_deref() == poster;
             if !(same_route || same_poster)
-                || r.progress(self.tasks.count(&r)).state != DeckState::Open
+                || r.progress(self.task_count(&r, false)).state != DeckState::Open
             {
                 continue;
             }
@@ -511,13 +542,19 @@ impl Daemon {
             "--notify must refer to the caller's own session"
         );
         let explicit = options.route != TaskRoute::Me;
-        let folder = folder.canonicalize()?;
-        let items = parse_items(&folder, options.kind)?;
+        let folder = std::path::absolute(folder)?;
+        let kind = options.kind;
+        let (folder, items, has_task_meta) = self.deck_folders.run(&folder, move |path, _| {
+            let folder = path.canonicalize()?;
+            let items = parse_items(&folder, kind)?;
+            let has_task_meta = folder.join("task.json").try_exists()?;
+            Ok(((folder, items, has_task_meta), None))
+        })?;
         if options.kind == TaskType::Swipe
             && options.route == TaskRoute::Me
             && options.due_ms.is_none()
             && options.notify.is_none()
-            && !folder.join("task.json").exists()
+            && !has_task_meta
             && items.iter().all(|i| i.prompt.is_none())
             && self.lock().store.team_mode()? == Mode::Personal
         {
@@ -683,7 +720,7 @@ impl Daemon {
                 .insert(r.id.clone());
         }
         tracing::info!(task = %r.id, items = r.items.len(), "task opened");
-        let count = self.tasks.count(&r);
+        let count = self.task_count(&r, false);
         let mut r = r;
         self.close_observed(&mut r, count)?;
         r.summary_with_count(&self.lock().store, count)
@@ -698,6 +735,11 @@ impl Daemon {
             r.closed_ms = Some(r.closed_ms.unwrap_or_else(|| {
                 match state {
                     DeckState::Expired => r.created_ms.saturating_add(7 * 86400_000),
+                    DeckState::Done if r.task.is_none() => self
+                        .legacy_task_answers(r, false)
+                        .2
+                        .map(|ms| ms.min(now).max(r.created_ms.min(now)))
+                        .unwrap_or(now),
                     DeckState::Done => std::fs::metadata(r.folder.join("answers.jsonl"))
                         .and_then(|m| m.modified())
                         .ok()
@@ -715,13 +757,19 @@ impl Daemon {
     pub fn task_detail(&self, id: &str, person: Option<&Person>) -> Result<TaskDetail> {
         let _operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
-        let answers = r.current();
+        let (answers, notice) = if r.task.is_none() {
+            let (answers, notice, _) = self.legacy_task_answers(&r, true);
+            (answers, notice)
+        } else {
+            (r.current(), None)
+        };
         // Authenticate before persisting an observed terminal state.
-        let summary = {
+        let mut summary = {
             let g = self.lock();
             ensure!(r.visible(&g.store, person)?, "no task");
             r.summary_with_count(&g.store, answers.len())?
         };
+        summary.notice = notice;
         self.close_observed(&mut r, answers.len())?;
         Ok(TaskDetail {
             summary,
@@ -732,9 +780,10 @@ impl Daemon {
     pub fn task_status(self: &std::sync::Arc<Self>, id: &str) -> Result<TaskSummary> {
         let operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
-        let count = self.tasks.count(&r);
+        let (count, notice) = self.task_count_and_notice(&r, true);
         self.close_observed(&mut r, count)?;
-        let summary = r.summary_with_count(&self.lock().store, count)?;
+        let mut summary = r.summary_with_count(&self.lock().store, count)?;
+        summary.notice = notice;
         drop(operation);
         if summary.state != DeckState::Open
             && r.options().notify.is_some()
@@ -753,8 +802,16 @@ impl Daemon {
         // Record files are replaced atomically. Read the queue snapshot without
         // the operation lock; otherwise every answer/claim waits for all file I/O.
         let mut records = vec![];
-        for mut r in self.task_records()? {
-            let mut count = self.tasks.count(&r);
+        let scanned = self.task_records()?;
+        self.deck_folders.warm(
+            &scanned
+                .iter()
+                .filter(|r| r.task.is_none())
+                .map(|r| r.folder.clone())
+                .collect::<Vec<_>>(),
+        );
+        for mut r in scanned {
+            let (mut count, mut notice) = self.task_count_and_notice(&r, false);
             if r.is_human_task()
                 && r.closed_state.is_none()
                 && r.progress(count).state != DeckState::Open
@@ -767,10 +824,10 @@ impl Daemon {
                     continue;
                 };
                 r = fresh;
-                count = self.tasks.count(&r);
+                (count, notice) = self.task_count_and_notice(&r, false);
                 self.close_observed(&mut r, count)?;
             }
-            records.push((r, count));
+            records.push((r, count, notice));
         }
         // The daemon lock protects the in-memory/SQLite claim and visibility merge.
         let g = self.lock();
@@ -783,9 +840,11 @@ impl Daemon {
             person.cloned()
         };
         let mut result = vec![];
-        for (r, count) in records {
+        for (r, count, notice) in records {
             if r.visible(&g.store, person.as_ref())? {
-                result.push(r.summary_with_count(&g.store, count)?);
+                let mut summary = r.summary_with_count(&g.store, count)?;
+                summary.notice = notice;
+                result.push(summary);
             }
         }
         let (mut open, mut closed): (Vec<_>, Vec<_>) =
@@ -803,7 +862,7 @@ impl Daemon {
     // guard also serializes claims with answers/cancellation.
     pub(super) fn task_claim_snapshot(&self, id: &str) -> Result<(Record<TaskItem>, usize)> {
         let mut r = self.task_record(id)?;
-        let count = self.tasks.count(&r);
+        let count = self.task_count(&r, true);
         self.close_observed(&mut r, count)?;
         Ok((r, count))
     }
@@ -816,7 +875,7 @@ impl Daemon {
     ) -> Result<DeckProgress> {
         let operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
-        let count = self.tasks.count(&r);
+        let count = self.task_count(&r, true);
         let device_name = self.deck_device_name(device);
         let progress = {
             let g = self.lock();
@@ -851,20 +910,40 @@ impl Daemon {
             let item = r.items.iter().find(|i| i.id == a.id).context("no item")?;
             ensure!(valid_answer(item, &a.answer, &r.labels), "invalid answer");
             let at = rfc3339_ms(now_ms());
-            if r.options().kind == TaskType::Swipe {
-                append_answer(
+            if r.task.is_none() {
+                let snapshot = self.append_deck_answer(
                     &r.folder,
-                    &AnswerLine {
+                    AnswerLine {
                         id: a.id,
                         label: a.answer.as_str().unwrap_or(UNSET).into(),
                         at,
                         by,
                     },
                 )?;
+                let count = snapshot
+                    .labels
+                    .iter()
+                    .filter(|(id, label)| {
+                        r.labels.accepts(label) && r.items.iter().any(|i| &i.id == *id)
+                    })
+                    .count();
+                r.progress(count)
             } else {
-                append_answer(&r.folder, &TaskAnswerLine { answer: a, at, by })?;
+                if r.options().kind == TaskType::Swipe {
+                    append_answer(
+                        &r.folder,
+                        &AnswerLine {
+                            id: a.id,
+                            label: a.answer.as_str().unwrap_or(UNSET).into(),
+                            at,
+                            by,
+                        },
+                    )?;
+                } else {
+                    append_answer(&r.folder, &TaskAnswerLine { answer: a, at, by })?;
+                }
+                r.progress(r.current().len())
             }
-            r.progress(r.current().len())
         };
         self.tasks.counts.lock().unwrap().remove(id);
         if progress.state == DeckState::Done && r.is_human_task() {
@@ -949,11 +1028,11 @@ impl Daemon {
             _ => None,
         }
         .context("no image")?;
-        let path = if r.task.is_some() {
-            task_image_path(&r.folder, name)?
-        } else {
-            image_path(&r.folder, name)?
-        };
+        if r.task.is_none() {
+            let (bytes, mime) = self.deck_image(id, n, slot == 1)?;
+            return Ok((bytes, mime.into()));
+        }
+        let path = task_image_path(&r.folder, name)?;
         Ok((std::fs::read(&path)?, mime(&path).unwrap().into()))
     }
     fn init_pending(&self) -> Result<()> {
@@ -1002,7 +1081,7 @@ impl Daemon {
         if !r.is_human_task() {
             return;
         }
-        let count = self.tasks.count(&r);
+        let count = self.task_count(&r, false);
         if self.close_observed(&mut r, count).is_err() {
             return;
         }
@@ -1108,13 +1187,18 @@ impl Daemon {
             return;
         };
         for mut r in records.into_iter().filter(|r| r.is_human_task()) {
-            let state = r.progress(self.tasks.count(&r)).state;
+            let state = r.progress(self.task_count(&r, false)).state;
             if state == DeckState::Open {
                 continue;
             }
             let closed = r.closed_ms.unwrap_or_else(|| {
                 if state == DeckState::Expired {
                     r.created_ms + 7 * 86400_000
+                } else if state == DeckState::Done && r.task.is_none() {
+                    self.legacy_task_answers(&r, false)
+                        .2
+                        .unwrap_or(now)
+                        .min(now)
                 } else {
                     let file = if state == DeckState::Cancelled {
                         dir.join(format!("{}.json", r.id))
@@ -1161,7 +1245,7 @@ impl Daemon {
     ) -> Result<TaskSummary> {
         let operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
-        let count = self.tasks.count(&r);
+        let count = self.task_count(&r, true);
         let caller = launch_id.and_then(|l| self.task_caller(l));
         let g = self.lock();
         if launch_id.is_some() {
@@ -1248,7 +1332,7 @@ impl Daemon {
 
     fn task_push_recipient(&self, device: &str, id: &str, exclude_sender: bool) -> Result<bool> {
         let r = self.task_record(id)?;
-        let count = self.tasks.count(&r);
+        let count = self.task_count(&r, false);
         let g = self.lock();
         let Some(person) = g.store.active_phone_person(device)? else {
             return Ok(false);

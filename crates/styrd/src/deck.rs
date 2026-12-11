@@ -4,23 +4,26 @@
 //!
 //! The deck's record (folder, labels, the items as they were when it opened) is
 //! kept in `decks/<id>.json` in the data folder. `answers.jsonl` is the source of
-//! truth for the answers: the counts are read from it, so an app may also edit it.
+//! truth for the answers: a per-folder cache is refreshed off the request path,
+//! so an app may also edit it.
 //! Images are read from the folder when asked for and never stored elsewhere. Logs
-//! name decks by id and counts only.
+//! name decks by id and counts, except a one-time unreadable-folder warning.
 
 use super::Daemon;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use styr_core::deck::{
     AnswerLine, DeckDetail, DeckItem, DeckLabels, DeckMeta, DeckProgress, DeckState, DeckSummary,
     ItemSpec, MAX_IMAGE_BYTES, MAX_ITEMS, caption, current_labels, rfc3339_ms,
 };
 use styr_core::event::now_ms;
 
-/// Appends to answers files one at a time (two swipes arriving together).
+/// Serializes non-deck task appends. Deck appends use the per-folder I/O slot.
 static APPEND: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,7 +91,8 @@ pub(crate) fn read_folder(folder: &Path) -> Result<(Vec<ItemSpec>, DeckMeta)> {
     }
     let meta = match std::fs::read(folder.join("deck.json")) {
         Ok(b) => serde_json::from_slice(&b).context("deck.json")?,
-        Err(_) => DeckMeta::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DeckMeta::default(),
+        Err(e) => return Err(e.into()),
     };
     Ok((items, meta))
 }
@@ -122,13 +126,273 @@ pub(super) fn mime(path: &Path) -> Option<&'static str> {
     }
 }
 
+// No filesystem call under these locks. A timed-out open cannot be cancelled,
+// so keep its slot occupied until the OS actually returns. Other folders and
+// the Tokio blocking pool remain independent of it.
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const WARM_TIMEOUT: Duration = Duration::from_secs(1);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Default)]
+pub(super) struct AnswerSnapshot {
+    pub(super) labels: HashMap<String, String>,
+    pub(super) modified_ms: Option<i64>,
+    /// False until a read of the folder has succeeded this daemon run.
+    pub(super) known: bool,
+}
+
+#[derive(Default)]
+pub(super) struct DeckFolders(Mutex<HashMap<PathBuf, Arc<Folder>>>);
+
+#[derive(Default)]
+struct Folder {
+    state: Mutex<FolderState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct FolderState {
+    pending: Option<Instant>,
+    refreshed: Option<Instant>,
+    answers: AnswerSnapshot,
+    notice: Option<String>,
+    warned: bool,
+}
+
+impl FolderState {
+    fn unreadable(&mut self, path: &Path) -> String {
+        let notice = format!(
+            "Styrman can't read {} (macOS privacy: allow styrd Removable Volumes / Full Disk Access)",
+            path.display()
+        );
+        if !self.warned {
+            tracing::warn!("{notice}");
+            self.warned = true;
+        }
+        self.notice = Some(notice.clone());
+        notice
+    }
+}
+
+fn read_answers(path: &Path) -> Result<AnswerSnapshot> {
+    let file = path.join("answers.jsonl");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A missing log in an existing folder is normal; a missing volume
+            // is not an empty deck.
+            std::fs::metadata(path)?;
+            return Ok(AnswerSnapshot {
+                known: true,
+                ..Default::default()
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let modified_ms = std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|t| t.as_millis() as i64);
+    Ok(AnswerSnapshot {
+        labels: current_labels(&text),
+        modified_ms,
+        known: true,
+    })
+}
+
+impl Folder {
+    fn start<T: Send + 'static>(
+        self: &Arc<Self>,
+        state: &mut FolderState,
+        path: &Path,
+        refresh: bool,
+        work: impl FnOnce(&Path, Instant) -> Result<(T, Option<AnswerSnapshot>)> + Send + 'static,
+    ) -> Result<std::sync::mpsc::Receiver<Result<T>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let folder = self.clone();
+        let path = path.to_owned();
+        let began = Instant::now();
+        let deadline = began + READ_TIMEOUT;
+        state.pending = Some(began);
+        let timeout_path = path.clone();
+        let started = std::thread::Builder::new()
+            .name("deck-io".into())
+            .spawn(move || {
+                let result = work(&path, deadline);
+                let mut state = folder.state.lock().unwrap();
+                if state.pending.is_some_and(|t| t.elapsed() >= READ_TIMEOUT) {
+                    state.unreadable(&path);
+                }
+                let result = match result {
+                    Ok((value, snapshot)) => {
+                        if let Some(snapshot) = snapshot {
+                            state.answers = snapshot;
+                            state.notice = None;
+                            state.refreshed = Some(Instant::now());
+                        }
+                        Ok(value)
+                    }
+                    Err(e) => {
+                        if refresh
+                            || e.chain().any(|cause| {
+                                cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                    e.kind() == std::io::ErrorKind::PermissionDenied
+                                })
+                            })
+                        {
+                            let notice = state.unreadable(&path);
+                            Err(e.context(notice))
+                        } else {
+                            Err(e)
+                        }
+                    }
+                };
+                if refresh {
+                    state.refreshed = Some(Instant::now());
+                }
+                state.pending = None;
+                let _ = tx.send(result);
+                folder.changed.notify_all();
+            });
+        if let Err(e) = started {
+            state.pending = None;
+            return Err(e.into());
+        }
+        // Background refresh has no caller waiting on its deadline. Mark the
+        // cache stale at the deadline without adding another blocking thread.
+        if refresh && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let folder = self.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep_until(deadline.into()).await;
+                let mut state = folder.state.lock().unwrap();
+                if state.pending == Some(began) {
+                    state.unreadable(&timeout_path);
+                }
+            });
+        }
+        Ok(rx)
+    }
+
+    fn wait<'a>(
+        &self,
+        mut state: std::sync::MutexGuard<'a, FolderState>,
+        path: &Path,
+        deadline: Instant,
+    ) -> std::sync::MutexGuard<'a, FolderState> {
+        while let Some(started) = state.pending {
+            let until = deadline.min(started + READ_TIMEOUT);
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if started.elapsed() >= READ_TIMEOUT {
+                    state.unreadable(path);
+                }
+                break;
+            }
+            state = self.changed.wait_timeout(state, remaining).unwrap().0;
+        }
+        state
+    }
+
+    fn snapshot(self: &Arc<Self>, path: &Path, wait: bool) -> (AnswerSnapshot, Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if state.pending.is_none()
+            && (wait
+                || state
+                    .refreshed
+                    .is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL))
+        {
+            if let Err(e) = self.start(&mut state, path, true, |path, _| {
+                Ok(((), Some(read_answers(path)?)))
+            }) {
+                state.unreadable(path);
+                tracing::debug!("could not start deck refresh: {e}");
+            }
+        }
+        if wait {
+            state = self.wait(state, path, Instant::now() + READ_TIMEOUT);
+            if state.pending.is_some() {
+                state.unreadable(path);
+            }
+        } else if state.pending.is_some_and(|t| t.elapsed() >= READ_TIMEOUT) {
+            state.unreadable(path);
+        }
+        let notice = match &state.notice {
+            None if !state.answers.known => Some("Counting answers…".to_owned()),
+            n => n.clone(),
+        };
+        (state.answers.clone(), notice)
+    }
+
+    fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        path: &Path,
+        work: impl FnOnce(&Path, Instant) -> Result<(T, Option<AnswerSnapshot>)> + Send + 'static,
+    ) -> Result<T> {
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let mut state = self.wait(self.state.lock().unwrap(), path, deadline);
+        if state.pending.is_some() {
+            bail!("{}", state.unreadable(path));
+        }
+        anyhow::ensure!(Instant::now() < deadline, "deck folder is busy");
+        let rx = self.start(&mut state, path, false, move |path, _| work(path, deadline))?;
+        drop(state);
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(_) => bail!("{}", self.state.lock().unwrap().unreadable(path)),
+        }
+    }
+}
+
+impl DeckFolders {
+    fn folder(&self, path: &Path) -> Arc<Folder> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(path.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    pub(super) fn snapshot(&self, path: &Path, wait: bool) -> (AnswerSnapshot, Option<String>) {
+        self.folder(path).snapshot(path, wait)
+    }
+
+    /// Start the first read of every never-refreshed folder, then wait for them
+    /// together under one shared deadline (never per folder).
+    pub(super) fn warm(&self, paths: &[PathBuf]) {
+        let folders: Vec<_> = paths.iter().map(|p| (p, self.folder(p))).collect();
+        let fresh = |f: &Folder| f.state.lock().unwrap().refreshed.is_none();
+        for (p, f) in &folders {
+            if fresh(f) {
+                f.snapshot(p, false);
+            }
+        }
+        let deadline = Instant::now() + WARM_TIMEOUT;
+        for (p, f) in &folders {
+            let state = f.state.lock().unwrap();
+            if state.refreshed.is_none() {
+                drop(f.wait(state, p, deadline));
+            }
+        }
+    }
+
+    pub(super) fn run<T: Send + 'static>(
+        &self,
+        path: &Path,
+        work: impl FnOnce(&Path, Instant) -> Result<(T, Option<AnswerSnapshot>)> + Send + 'static,
+    ) -> Result<T> {
+        self.folder(path).run(path, work)
+    }
+}
+
 impl Record {
-    fn answers(&self) -> std::collections::HashMap<String, String> {
-        let text = std::fs::read_to_string(self.folder.join("answers.jsonl")).unwrap_or_default();
-        let mut labels = current_labels(&text);
+    fn answers(&self, mut snapshot: AnswerSnapshot) -> HashMap<String, String> {
         // Only this deck's items, with its labels, count.
-        labels.retain(|id, l| self.labels.accepts(l) && self.items.iter().any(|i| &i.id == id));
-        labels
+        snapshot
+            .labels
+            .retain(|id, l| self.labels.accepts(l) && self.items.iter().any(|i| &i.id == id));
+        snapshot.labels
     }
 }
 
@@ -159,8 +423,8 @@ impl<T> Record<T> {
 }
 
 impl Record {
-    fn summary(&self) -> DeckSummary {
-        let p = self.progress(self.answers().len());
+    fn summary(&self, answered: usize, notice: Option<String>) -> DeckSummary {
+        let p = self.progress(answered);
         DeckSummary {
             id: self.id.clone(),
             title: self.title.clone(),
@@ -175,6 +439,7 @@ impl Record {
             total: p.total,
             created_ms: self.created_ms,
             labels: self.labels.clone(),
+            notice,
         }
     }
 }
@@ -235,10 +500,14 @@ impl Daemon {
         human_task: bool,
         poster_session: Option<styr_core::ids::SessionId>,
     ) -> Result<DeckSummary> {
-        let folder = folder
-            .canonicalize()
-            .with_context(|| format!("{} isn't there", folder.display()))?;
-        let (items, meta) = read_folder(&folder)?;
+        let folder = std::path::absolute(folder)?;
+        let (folder, items, meta) = self.deck_folders.run(&folder, |path, _| {
+            let folder = path
+                .canonicalize()
+                .with_context(|| format!("{} isn't there", path.display()))?;
+            let (items, meta) = read_folder(&folder)?;
+            Ok(((folder, items, meta), None))
+        })?;
         let name = folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -268,7 +537,7 @@ impl Daemon {
         };
         self.save_deck(&r)?;
         tracing::info!(deck = %r.id, items = r.items.len(), "deck opened");
-        Ok(r.summary())
+        Ok(self.cached_deck_summary(&r, true))
     }
 
     pub(crate) fn deck_is_human_task(&self, id: &str) -> Result<bool> {
@@ -276,12 +545,17 @@ impl Daemon {
     }
 
     pub fn deck_summary(&self, id: &str) -> Result<DeckSummary> {
-        Ok(self.deck_record(id)?.summary())
+        Ok(self.cached_deck_summary(&self.deck_record(id)?, true))
+    }
+
+    fn cached_deck_summary(&self, r: &Record, wait: bool) -> DeckSummary {
+        let (snapshot, notice) = self.deck_folders.snapshot(&r.folder, wait);
+        r.summary(r.answers(snapshot).len(), notice)
     }
 
     /// Open decks first (oldest first: the one waiting longest), then the latest 20 others.
     pub fn list_decks(&self) -> Result<Vec<DeckSummary>> {
-        let mut all = vec![];
+        let mut records = vec![];
         for e in std::fs::read_dir(self.decks_dir()?)?.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "json")
@@ -289,9 +563,15 @@ impl Daemon {
                 && let Ok(r) = serde_json::from_slice::<Record>(&raw)
                 && r.task.is_none()
             {
-                all.push(r.summary());
+                records.push(r);
             }
         }
+        self.deck_folders
+            .warm(&records.iter().map(|r| r.folder.clone()).collect::<Vec<_>>());
+        let all: Vec<_> = records
+            .iter()
+            .map(|r| self.cached_deck_summary(r, false))
+            .collect();
         let (mut open, mut rest): (Vec<_>, Vec<_>) =
             all.into_iter().partition(|d| d.state == DeckState::Open);
         open.sort_by_key(|d| d.created_ms);
@@ -301,9 +581,25 @@ impl Daemon {
         Ok(open)
     }
 
+    /// Start every known deck folder's first read in the background (no waiting).
+    pub fn prime_deck_folders(&self) {
+        let Ok(dir) = self.decks_dir() else { return };
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json")
+                && let Ok(raw) = std::fs::read(&p)
+                && let Ok(r) = serde_json::from_slice::<Record>(&raw)
+                && r.task.is_none()
+            {
+                self.deck_folders.snapshot(&r.folder, false);
+            }
+        }
+    }
+
     pub fn deck_detail(&self, id: &str) -> Result<DeckDetail> {
         let r = self.deck_record(id)?;
-        let answers = r.answers();
+        let (snapshot, notice) = self.deck_folders.snapshot(&r.folder, true);
+        let answers = r.answers(snapshot);
         let items = r
             .items
             .iter()
@@ -317,7 +613,7 @@ impl Daemon {
             })
             .collect();
         Ok(DeckDetail {
-            summary: r.summary(),
+            summary: r.summary(answers.len(), notice),
             items,
         })
     }
@@ -329,7 +625,7 @@ impl Daemon {
         if r.cancelled {
             bail!("this deck was cancelled");
         }
-        if r.human_task && r.progress(r.answers().len()).state != DeckState::Open {
+        if r.human_task && self.cached_deck_summary(&r, true).state != DeckState::Open {
             bail!("task is already closed");
         }
         if !r.items.iter().any(|i| i.id == item) {
@@ -344,8 +640,8 @@ impl Daemon {
             at: rfc3339_ms(now_ms()),
             by: by.to_string(),
         };
-        append_answer(&r.folder, &line)?;
-        let progress = r.progress(r.answers().len());
+        let snapshot = self.append_deck_answer(&r.folder, line)?;
+        let progress = r.progress(r.answers(snapshot).len());
         if r.human_task && progress.state == DeckState::Done {
             r.closed_state = Some(DeckState::Done);
             r.closed_ms = Some(now_ms());
@@ -365,9 +661,32 @@ impl Daemon {
         } else {
             &it.image
         };
-        let path = image_path(&r.folder, name)?;
-        let mime = mime(&path).unwrap_or("application/octet-stream");
-        Ok((std::fs::read(path)?, mime))
+        let name = name.to_owned();
+        self.deck_folders.run(&r.folder, move |folder, _| {
+            let path = image_path(folder, &name)?;
+            let mime = mime(&path).unwrap_or("application/octet-stream");
+            Ok(((std::fs::read(path)?, mime), None))
+        })
+    }
+
+    pub(super) fn append_deck_answer(
+        &self,
+        folder: &Path,
+        line: AnswerLine,
+    ) -> Result<AnswerSnapshot> {
+        self.deck_folders.run(folder, move |folder, deadline| {
+            // Read before writing, so an inaccessible log does not overwrite a
+            // cached answer. The same folder slot serializes refresh and append.
+            let mut snapshot = read_answers(folder)?;
+            append_answer_file(folder, &line, Some(deadline))?;
+            if line.label == styr_core::deck::UNSET {
+                snapshot.labels.remove(&line.id);
+            } else {
+                snapshot.labels.insert(line.id, line.label);
+            }
+            snapshot.modified_ms = Some(now_ms());
+            Ok((snapshot.clone(), Some(snapshot)))
+        })
     }
 
     pub fn cancel_deck(&self, id: &str) -> Result<DeckSummary> {
@@ -379,7 +698,7 @@ impl Daemon {
         let mut r = self.deck_record(id)?;
         if r.human_task {
             anyhow::ensure!(
-                r.progress(r.answers().len()).state == DeckState::Open,
+                self.cached_deck_summary(&r, true).state == DeckState::Open,
                 "task is already closed"
             );
             r.closed_ms = Some(now_ms());
@@ -388,24 +707,46 @@ impl Daemon {
         r.cancelled = true;
         self.save_deck(&r)?;
         tracing::info!(deck = %r.id, "deck cancelled");
-        Ok(r.summary())
+        Ok(self.cached_deck_summary(&r, false))
     }
 }
 
 pub(super) fn append_answer(folder: &Path, line: &impl Serialize) -> Result<()> {
     let _one = APPEND.lock().unwrap_or_else(|p| p.into_inner());
+    append_answer_file(folder, line, None)
+}
+
+fn append_answer_file(
+    folder: &Path,
+    line: &impl Serialize,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let check_deadline = || -> Result<()> {
+        anyhow::ensure!(
+            deadline.is_none_or(|t| Instant::now() < t),
+            "deck write timed out"
+        );
+        Ok(())
+    };
+    check_deadline()?;
     let mut f = std::fs::OpenOptions::new()
-        .create(true).read(true).append(true)
-        .open(folder.join("answers.jsonl")).context("couldn't write answers.jsonl")?;
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(folder.join("answers.jsonl"))
+        .context("couldn't write answers.jsonl")?;
     let mut bytes = Vec::new();
     if f.metadata()?.len() > 0 {
         f.seek(SeekFrom::End(-1))?;
         let mut last = [0];
         f.read_exact(&mut last)?;
-        if last[0] != b'\n' { bytes.push(b'\n'); }
+        if last[0] != b'\n' {
+            bytes.push(b'\n');
+        }
     }
     serde_json::to_writer(&mut bytes, line)?;
     bytes.push(b'\n');
+    check_deadline()?;
     f.write_all(&bytes)?;
     Ok(())
 }
@@ -550,6 +891,158 @@ mod tests {
         assert_eq!(list[1].state, DeckState::Cancelled);
         assert!(d.answer_deck(&a.id, "s1", "real", "x").is_err());
         assert!(d.deck_summary("../etc").is_err());
+    }
+
+    #[test]
+    fn blocked_folder_reads_keep_cached_answers_and_one_pending_worker() {
+        use std::sync::mpsc;
+        let (_dir, d, folder) = setup();
+        let labels = DeckLabels::parse("right=real,left=false").unwrap();
+        let deck = d.create_deck(&folder, labels.clone()).unwrap();
+        let second = d.create_deck(&folder, labels).unwrap();
+        d.answer_deck(&deck.id, "s1", "real", "phone").unwrap();
+
+        // Simulate an OS read that cannot be cancelled. Both decks share the
+        // same folder slot; the test releases it even if an assertion fails.
+        let folder = folder.canonicalize().unwrap();
+        let slot = d.deck_folders.folder(&folder);
+        let (release, blocked) = mpsc::channel();
+        let rx = slot
+            .start(
+                &mut slot.state.lock().unwrap(),
+                &folder,
+                true,
+                move |_, _| {
+                    let _ = blocked.recv();
+                    Err::<((), Option<AnswerSnapshot>), _>(
+                        std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+                    )
+                },
+            )
+            .unwrap();
+        let pending = slot.state.lock().unwrap().pending;
+        let started = Instant::now();
+        for _ in 0..10 {
+            let list = d.list_decks().unwrap();
+            assert_eq!(list.len(), 2);
+            assert!(list.iter().all(|d| d.answered == 1));
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let detail = d.deck_detail(&deck.id).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(detail.summary.answered, 1);
+        assert_eq!(detail.items[0].label.as_deref(), Some("real"));
+        assert!(
+            detail
+                .summary
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Removable Volumes")
+        );
+        let again = Instant::now();
+        assert_eq!(
+            d.deck_detail(&second.id).unwrap().summary.notice,
+            detail.summary.notice
+        );
+        assert!(again.elapsed() < Duration::from_secs(1));
+        assert_eq!(slot.state.lock().unwrap().pending, pending);
+        assert!(d.list_decks().unwrap().iter().all(|d| d.notice.is_some()));
+
+        release.send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+        assert!(slot.state.lock().unwrap().warned);
+        // The source file remains authoritative, and access recovery clears
+        // the notice (including when the app changes answers outside styrd).
+        std::fs::write(folder.join("answers.jsonl"), "").unwrap();
+        let recovered = d.deck_detail(&second.id).unwrap();
+        assert_eq!(recovered.summary.answered, 0);
+        assert!(recovered.summary.notice.is_none());
+    }
+
+    #[test]
+    fn first_list_after_restart_counts_real_answers() {
+        let (_dir, d, folder) = setup();
+        let labels = DeckLabels::parse("right=real,left=false").unwrap();
+        let deck = d.create_deck(&folder, labels).unwrap();
+        d.answer_deck(&deck.id, "s1", "real", "phone").unwrap();
+        d.deck_folders.0.lock().unwrap().clear(); // restart
+        let list = d.list_decks().unwrap();
+        assert_eq!(list[0].answered, 1);
+        assert!(list[0].notice.is_none());
+    }
+
+    #[test]
+    fn first_list_after_restart_with_blocked_read_has_notice_and_same_state() {
+        use std::sync::mpsc;
+        let (_dir, d, folder) = setup();
+        let labels = DeckLabels::parse("right=real,left=false").unwrap();
+        let deck = d.create_deck(&folder, labels).unwrap();
+        d.deck_folders.0.lock().unwrap().clear(); // restart
+        let folder = folder.canonicalize().unwrap();
+        let slot = d.deck_folders.folder(&folder);
+        let (release, blocked) = mpsc::channel();
+        let rx = slot
+            .start(&mut slot.state.lock().unwrap(), &folder, true, move |_, _| {
+                let _ = blocked.recv();
+                Ok(((), Some(AnswerSnapshot::default())))
+            })
+            .unwrap();
+        let began = Instant::now();
+        let list = d.list_decks().unwrap();
+        assert!(began.elapsed() < Duration::from_millis(1500));
+        assert_eq!(list[0].state, deck.state);
+        assert_eq!(list[0].notice.as_deref(), Some("Counting answers…"));
+        release.send(()).unwrap();
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn permission_denied_preserves_cached_labels() {
+        let (_dir, d, folder) = setup();
+        let deck = d
+            .create_deck(&folder, DeckLabels::parse("right=real,left=false").unwrap())
+            .unwrap();
+        d.answer_deck(&deck.id, "s1", "real", "phone").unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let slot = d.deck_folders.folder(&folder);
+        let rx = slot
+            .start(&mut slot.state.lock().unwrap(), &folder, true, |_, _| {
+                Err::<((), Option<AnswerSnapshot>), _>(
+                    std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+                )
+            })
+            .unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+        let list = d.list_decks().unwrap();
+        assert_eq!(list[0].answered, 1);
+        let notice = list[0].notice.as_deref().unwrap();
+        assert!(notice.contains(folder.to_str().unwrap()));
+        assert!(notice.contains("Full Disk Access"));
+    }
+
+    #[test]
+    fn lists_refresh_external_changes_in_background() {
+        let (_dir, d, folder) = setup();
+        let deck = d
+            .create_deck(&folder, DeckLabels::parse("right=real,left=false").unwrap())
+            .unwrap();
+        std::fs::write(
+            folder.join("answers.jsonl"),
+            r#"{"id":"s1","label":"real","at":"t","by":"app"}"#,
+        )
+        .unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let slot = d.deck_folders.folder(&folder);
+        // Make the cached snapshot stale without sleeping for the refresh interval.
+        slot.state.lock().unwrap().refreshed = None;
+        d.list_decks().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while d.list_decks().unwrap()[0].answered != 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(d.list_decks().unwrap()[0].id, deck.id);
     }
 
     #[test]

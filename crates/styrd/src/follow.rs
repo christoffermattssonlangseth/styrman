@@ -104,10 +104,8 @@ impl Follower {
     /// Before a hook's events (a tool starting, the turn ending): pass on the text
     /// written before them first, so it shows above them.
     pub fn catch_up(&self, daemon: &Daemon, session: &SessionId) {
-        if let Ok(targets) = daemon.follow_targets()
-            && let Some(t) = targets.iter().find(|t| &t.id == session)
-        {
-            self.step(daemon, t);
+        if let Ok(Some(t)) = daemon.follow_target(session) {
+            self.step(daemon, &t);
         }
     }
 }
@@ -118,20 +116,26 @@ pub async fn run(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) {
             _ = stop.wait_for(|v| *v) => return,
             _ = tokio::time::sleep(TICK) => {}
         }
-        let targets = match daemon.follow_targets() {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!("listing transcripts to follow: {e:#}");
-                continue;
+        let d = daemon.clone();
+        let stopped = stop.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let targets = match d.follow_targets() {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!("listing transcripts to follow: {e:#}");
+                    return;
+                }
+            };
+            let ids: std::collections::HashSet<_> = targets.iter().map(|t| &t.id).collect();
+            d.follower.offsets().retain(|id, _| ids.contains(id));
+            for t in &targets {
+                if *stopped.borrow() {
+                    break;
+                }
+                d.follower.step(&d, t);
             }
-        };
-        daemon
-            .follower
-            .offsets()
-            .retain(|id, _| targets.iter().any(|t| &t.id == id));
-        for t in &targets {
-            daemon.follower.step(&daemon, t);
-        }
+        })
+        .await;
     }
 }
 
