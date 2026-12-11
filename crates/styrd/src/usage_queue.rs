@@ -312,6 +312,13 @@ impl Daemon {
         } else {
             StartChoice::Cancel
         };
+        let routing_reason = match &target {
+            Target::Session(launch) if launch.size.auto_agent => launch
+                .routed
+                .as_ref()
+                .and_then(|(_, choice)| choice.routing_reason.clone()),
+            _ => None,
+        };
         let mut row = Entry {
             start: QueuedStart {
                 id: id.clone(),
@@ -324,6 +331,7 @@ impl Daemon {
                 state: StartState::Asking,
                 suggested,
                 reason,
+                routing_reason,
                 note: None,
                 session: None,
             },
@@ -423,10 +431,12 @@ impl Daemon {
         launch: SessionLaunch,
         approved: Option<(AgentKind, &str)>,
     ) -> Result<SessionId> {
-        let (picked, choice) = match launch.routed.clone() {
+        let (picked, mut choice) = match launch.routed.clone() {
             Some(routed) => routed,
             None => self.route_start(launch.agent, &launch.size, launch.task_prompt())?,
         };
+        // Older queued choices omitted provenance; the original request is still stored.
+        choice.model_explicit |= launch.size.model.is_some() && launch.size.model == choice.model;
         let (agent, size) = if let Some((actual, reason)) = approved {
             (
                 actual,
@@ -683,13 +693,25 @@ impl Daemon {
                             label(e.actual),
                             e.start.reason
                         );
-                        if let Target::Session(launch) = &e.target
-                            && let Some(model) = launch.size.model.as_deref()
-                        {
-                            switched.push_str(&format!(
-                                " Requested model {model} cannot be used on {}.",
-                                label(e.actual)
-                            ));
+                        if let Target::Session(launch) = &e.target {
+                            let (model, explicit) = match &launch.routed {
+                                Some((_, choice)) => (
+                                    choice.model.as_deref(),
+                                    choice.model_explicit || launch.size.model == choice.model,
+                                ),
+                                None => (launch.size.model.as_deref(), true),
+                            };
+                            if let Some(model) = model {
+                                let source = if explicit {
+                                    "Your model"
+                                } else {
+                                    "The rule's model"
+                                };
+                                switched.push_str(&format!(
+                                    " {source} {model} cannot be used on {}.",
+                                    label(e.actual)
+                                ));
+                            }
                         }
                         let note = e.start.note.get_or_insert_with(String::new);
                         if !note.is_empty() {
@@ -832,6 +854,8 @@ mod tests {
     async fn cli_and_phone_pin_named_agents_and_auto_uses_rule() {
         use styr_core::routing::WorkKind;
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.lock().store.set_meta("seen.codex", "fixture").unwrap();
+        d.mark_verified(AgentKind::Codex, "fixture").unwrap();
         let now = now_ms();
         let mut codex = AgentBudget::new("codex");
         codex.out = Some(BudgetOut {
@@ -937,6 +961,13 @@ mod tests {
             panic!("auto start must be queued")
         };
         assert_eq!(start.agent, AgentKind::Codex);
+        assert!(
+            start
+                .routing_reason
+                .as_deref()
+                .unwrap()
+                .contains("plan-design → codex")
+        );
         let auto_id = start.id;
         // Already queued decisions survive edits/reset and retain their original rule.
         d.configure_routing(None, true, None).unwrap();
@@ -1025,7 +1056,7 @@ mod tests {
             .unwrap();
         let note = d.usage_start(&start.id, None).unwrap().note.unwrap();
         assert!(
-            note.contains("Requested model opus cannot be used on Codex"),
+            note.contains("Your model opus cannot be used on Codex"),
             "{note}"
         );
     }

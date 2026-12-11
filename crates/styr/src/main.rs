@@ -821,6 +821,17 @@ fn call(req: Request) -> Result<Response> {
     })
 }
 
+fn auto_pick_line(auto: bool, agent: Option<AgentKind>, why: Option<&str>) -> Option<String> {
+    if !auto {
+        return None;
+    }
+    Some(format!(
+        "picked {}: {}",
+        styr_core::size::short_agent(agent?),
+        why?
+    ))
+}
+
 fn main() -> Result<()> {
     // `styr hook` must never exit non-zero (exit 2 means "block" to Claude Code),
     // so it is dispatched before clap can reject anything.
@@ -1547,7 +1558,16 @@ fn main() -> Result<()> {
                     }
                 })?;
             match started {
-                Response::SessionStarting { session, substitution } => {
+                Response::SessionStarting {
+                    session,
+                    substitution,
+                    agent,
+                    routing_reason,
+                } => {
+                    if let Some(line) = auto_pick_line(auto_agent, agent, routing_reason.as_deref())
+                    {
+                        println!("{line}");
+                    }
                     if let Some(message) = substitution {
                         println!("{message}");
                     }
@@ -1557,7 +1577,16 @@ fn main() -> Result<()> {
                         println!("started {session} in a new cmux tab (shared with your phone)");
                     }
                 }
-                Response::QueuedStart { start } => usage_cli::resolve(start, terminal)?,
+                Response::QueuedStart { start } => {
+                    if let Some(line) = auto_pick_line(
+                        auto_agent,
+                        Some(start.agent),
+                        start.routing_reason.as_deref(),
+                    ) {
+                        println!("{line}");
+                    }
+                    usage_cli::resolve(start, terminal)?;
+                }
                 other => bail!("unexpected response: {other:?}"),
             }
         }
@@ -2763,6 +2792,21 @@ mod tests {
         assert!(size_edit(Some("claude"), &v(&["huge", "opus"])).is_err());
         assert!(size_edit(Some("claude"), &v(&["small"])).is_err());
         assert!(size_edit(Some("claude"), &v(&["small", "a", "b", "c"])).is_err());
+    }
+
+    #[test]
+    fn auto_start_prints_the_picked_agent_and_routing_reason() {
+        let why = "hands-on-code → codex default model, medium effort";
+        assert_eq!(
+            auto_pick_line(true, Some(AgentKind::Codex), Some(why)),
+            Some(format!("picked codex: {why}"))
+        );
+        assert_eq!(
+            auto_pick_line(false, Some(AgentKind::Codex), Some(why)),
+            None
+        );
+        // Older daemons omit the additive fields.
+        assert_eq!(auto_pick_line(true, None, None), None);
     }
 
     #[test]

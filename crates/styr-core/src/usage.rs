@@ -38,6 +38,8 @@ pub struct QueuedStart {
     pub state: StartState,
     pub suggested: StartChoice,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
     pub note: Option<String>,
     pub session: Option<SessionId>,
 }

@@ -2111,7 +2111,22 @@ impl Daemon {
                     self.watch_consumed(&id, &mut st)?;
                     return Ok(());
                 }
-                let routed = self.job_route(def)?;
+                let routed = match self.job_route(def) {
+                    Ok(routed) => routed,
+                    Err(error) => {
+                        // Keep the files pending, just as for other watch blockers.
+                        let first = locked(&self.jobs.held).insert(id.clone());
+                        if first {
+                            self.record_skip(
+                                key,
+                                def,
+                                RunTrigger::Watch,
+                                &format!("routing: {error:#}"),
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                };
                 if self
                     .maybe_queue_job(repo, def, RunTrigger::Watch, &files, None, &routed)?
                     .is_some()
@@ -2175,7 +2190,13 @@ impl Daemon {
     ) -> Result<()> {
         let routed = match routed {
             Some(routed) => routed,
-            None => self.job_route(def)?,
+            None => match self.job_route(def) {
+                Ok(routed) => routed,
+                Err(error) => {
+                    self.record_skip(key, def, trigger, &format!("routing: {error:#}"))?;
+                    return Ok(());
+                }
+            },
         };
         if check_blocked
             && self
@@ -2485,6 +2506,12 @@ mod tests {
         assert_eq!(agent, AgentKind::Claude);
         assert_eq!(choice.model.as_deref(), Some("haiku"));
         write_jobs(&r, "routing = true");
+        let config = std::fs::read_to_string(r.join(CONFIG_PATH)).unwrap();
+        std::fs::write(
+            r.join(CONFIG_PATH),
+            config.replace("Update deps.", "Bump dependency version."),
+        )
+        .unwrap();
         d.accept_jobs_file(&r, None, None).unwrap();
         let def = Daemon::job_def(&r, "deps").unwrap();
         assert!(def.routing);
@@ -3006,6 +3033,75 @@ mod tests {
             source: "session".into(),
         });
         assert!(near_limit(&b, 2000).unwrap().contains("out of usage"));
+    }
+
+    #[tokio::test]
+    async fn routing_errors_skip_due_jobs_without_stopping_other_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(r.join(".styrman")).unwrap();
+        let mut config = String::new();
+        for (name, agent, trigger) in [
+            ("bad-schedule", "claude", "schedule = \"daily 03:00\""),
+            ("good-schedule", "codex", "schedule = \"daily 03:00\""),
+            ("bad-watch", "claude", "watch = \"data/in\""),
+            ("good-watch", "codex", "watch = \"data/in\""),
+        ] {
+            config.push_str(&format!(
+                "[[job]]\nname = \"{name}\"\nagent = \"{agent}\"\n{trigger}\nsize = \"small\"\nprompt = \"Check changes.\"\n"
+            ));
+        }
+        std::fs::write(r.join(CONFIG_PATH), config).unwrap();
+        std::fs::create_dir_all(r.join("data/in")).unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        // Valid jobs reach their normal capacity check. Keep that check blocked
+        // in this fixture so no agents or git worktrees are started.
+        d.jobs
+            .use_launcher(Arc::new(|_, _, _, _, _, _| panic!("unexpected launch")));
+        d.jobs
+            .use_near_limit(Arc::new(|a| Some(format!("{a} near its fixture limit"))));
+        d.set_size_entry(
+            AgentKind::Claude,
+            styr_core::size::TaskSize::Small,
+            "gpt-6.2-sol",
+            None,
+        )
+        .unwrap();
+        d.register_job_repo(&r).unwrap();
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let z = cet();
+        let t0 = 1_765_155_600_000; // 02:00 CET, before the 03:00 schedule
+        d.jobs_tick(t0, &z);
+        std::fs::write(r.join("data/in/new.csv"), "new").unwrap();
+        d.jobs_tick(t0 + 15_000, &z);
+        d.jobs_tick(t0 + 80_000, &z);
+        d.jobs_tick(t0 + 95_000, &z); // held watch should not log a second skip
+        d.jobs_tick(t0 + 3_600_000, &z);
+        let runs = d.lock().store.job_runs(None, None).unwrap();
+        assert_eq!(runs.len(), 4, "{runs:?}");
+        for (name, trigger) in [
+            ("bad-schedule", RunTrigger::Schedule),
+            ("bad-watch", RunTrigger::Watch),
+        ] {
+            let row = runs.iter().find(|row| row.run.job == name).unwrap();
+            assert_eq!(row.run.trigger, trigger);
+            assert_eq!(row.run.outcome, JobOutcome::Skipped);
+            assert!(
+                row.run
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("configured model 'gpt-6.2-sol' belongs to codex")
+            );
+        }
+        for name in ["good-schedule", "good-watch"] {
+            let row = runs.iter().find(|row| row.run.job == name).unwrap();
+            assert_eq!(row.run.outcome, JobOutcome::Skipped);
+            assert_eq!(
+                row.run.reason.as_deref(),
+                Some("skipped: codex near its fixture limit")
+            );
+        }
     }
 
     #[tokio::test]

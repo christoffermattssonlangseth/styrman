@@ -372,12 +372,15 @@ impl Daemon {
     }
 
     pub(crate) fn session_start_response(&self, session: SessionId) -> styr_core::ipc::Response {
-        let substitution = self
-            .size_of(&session)
-            .and_then(|choice| choice.substitution);
+        let choice = self.size_of(&session);
+        let agent = self.summary(&session).ok().flatten().map(|s| s.agent);
+        let routing_reason = choice.as_ref().and_then(|c| c.routing_reason.clone());
+        let substitution = choice.and_then(|c| c.substitution);
         styr_core::ipc::Response::SessionStarting {
             session,
             substitution,
+            agent,
+            routing_reason,
         }
     }
 

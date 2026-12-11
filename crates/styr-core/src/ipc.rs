@@ -769,6 +769,10 @@ pub enum Response {
         session: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         substitution: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routing_reason: Option<String>,
     },
     Peers {
         /// The asking terminal's own session, if any.

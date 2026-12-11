@@ -343,6 +343,9 @@ pub struct SizeChoice {
     pub inferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Whether the current model was named explicitly rather than selected by a rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_explicit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// One line: "small task → haiku (low effort)".
@@ -382,6 +385,7 @@ impl SizeChoice {
             size: None,
             inferred: false,
             model: model.map(Into::into),
+            model_explicit: model.is_some(),
             effort: effort.map(Into::into),
             why,
             substitution: None,
@@ -431,6 +435,7 @@ pub fn resolve(
         size: Some(size),
         inferred: guessed.is_some(),
         model,
+        model_explicit: explicit_model.is_some(),
         effort,
         why,
         substitution: None,

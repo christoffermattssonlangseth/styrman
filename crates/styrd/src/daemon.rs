@@ -148,6 +148,7 @@ pub struct Daemon {
     pub(crate) jobs: jobs::Jobs,
     /// Explore nights' running sessions and their unattended rules (`night_explore.rs`).
     pub(crate) explore: night::explore::Explore,
+    routing_corrupt_warned: std::sync::Once,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
 }
@@ -310,6 +311,7 @@ impl Daemon {
             checks: Default::default(),
             jobs: Default::default(),
             explore: Default::default(),
+            routing_corrupt_warned: std::sync::Once::new(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
         });

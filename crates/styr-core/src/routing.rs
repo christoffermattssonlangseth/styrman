@@ -286,32 +286,37 @@ pub fn classify(prompt: Option<&str>, bias: SizeBias) -> (WorkKind, String) {
             || has("redesign")
             || has("design")
             || has("plan"));
-    let security = [
+    let threat_model = words.windows(2).any(|w| w == ["threat", "model"]);
+    let security_intent = (!implementation && (threat_model || has("audit") || has("pentest")))
+        || has("vulnerability")
+        || has("vulnerabilities")
+        || has("cve");
+    let security_topic = [
         "security",
-        "vulnerability",
-        "vulnerabilities",
         "auth",
+        "authentication",
+        "authorization",
         "secure",
-        "audit",
-        "cve",
         "permission",
         "permissions",
     ]
     .iter()
-    .any(|word| has(word))
-        || words.windows(2).any(|w| w == ["threat", "model"]);
-    let kind = if security {
+    .any(|word| has(word));
+    let kind = if security_intent
+        || (!implementation && security_topic && (has("review") || has("assess")))
+    {
         WorkKind::SecurityReview
     } else if phrase("context pack") && !implementation {
         WorkKind::ContextPack
-    } else if words.windows(2).any(|w| w == ["re", "review"])
-        || phrase("review findings")
-        || phrase("verify fixes")
+    } else if !implementation
+        && (words.windows(2).any(|w| w == ["re", "review"])
+            || phrase("review findings")
+            || phrase("verify fixes"))
     {
         WorkKind::ReReview
     } else if design || words.len() > 180 || p.len() > 8_000 {
         WorkKind::PlanDesign
-    } else if has("review") && !implementation {
+    } else if (has("review") || has("assess")) && !implementation {
         WorkKind::FirstPassReview
     } else if !implementation && (has("classify") || phrase("route this")) {
         WorkKind::ClassifyRoute
@@ -342,6 +347,147 @@ pub fn classify(prompt: Option<&str>, bias: SizeBias) -> (WorkKind, String) {
         }
     };
     (kind, format!("{bias} bias; {signals}"))
+}
+
+/// Named-agent starts are deliberately more conservative than auto picks.
+/// Shortness alone is never evidence that a named agent should be downgraded.
+pub fn confident_named_route(prompt: &str, kind: WorkKind) -> bool {
+    let lower = prompt.to_lowercase();
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |w| words.contains(&w);
+    let action = words.strip_prefix(&["please"]).unwrap_or(&words);
+    let action = action.strip_prefix(&["can", "you"]).unwrap_or(action);
+
+    // More than one requested activity is not a confident single-kind route.
+    let is_action = |word: &str| {
+        matches!(
+            word,
+            "fix"
+                | "rename"
+                | "bump"
+                | "format"
+                | "run"
+                | "update"
+                | "add"
+                | "implement"
+                | "write"
+                | "remove"
+                | "change"
+                | "refactor"
+                | "design"
+                | "plan"
+                | "review"
+                | "audit"
+                | "assess"
+                | "classify"
+                | "investigate"
+                | "debug"
+        )
+    };
+    let other_action = words
+        .windows(2)
+        .any(|w| matches!(w[0], "and" | "then" | "also") && is_action(w[1]))
+        || lower.split([';', ',', '\n']).skip(1).any(|clause| {
+            clause
+                .split(|c: char| !c.is_alphanumeric())
+                .find(|w| !w.is_empty())
+                .is_some_and(is_action)
+        });
+    if other_action {
+        return false;
+    }
+
+    // Allow clear planning and review work to retain the existing upward routes.
+    match kind {
+        WorkKind::SecurityReview => return true,
+        WorkKind::PlanDesign => {
+            if action.first().is_some_and(|w| {
+                matches!(
+                    *w,
+                    "design" | "redesign" | "plan" | "architect" | "review" | "assess"
+                )
+            }) {
+                return true;
+            }
+        }
+        WorkKind::FirstPassReview | WorkKind::ReReview => {
+            if action
+                .first()
+                .is_some_and(|w| matches!(*w, "review" | "assess" | "re" | "verify"))
+            {
+                return true;
+            }
+        }
+        _ => {}
+    }
+
+    let risk_or_breadth = [
+        "refactor",
+        "refactoring",
+        "design",
+        "redesign",
+        "plan",
+        "architecture",
+        "architectural",
+        "security",
+        "auth",
+        "authentication",
+        "authorization",
+        "secure",
+        "permission",
+        "permissions",
+        "migrate",
+        "migration",
+        "data",
+        "performance",
+        "all",
+        "every",
+        "across",
+        "whole",
+        "entire",
+        "everywhere",
+        "why",
+        "investigate",
+        "debug",
+        "flaky",
+        "review",
+        "audit",
+        "assess",
+        "threat",
+        "vulnerability",
+        "cve",
+        "pentest",
+        "implement",
+        "feature",
+        "rewrite",
+        "overhaul",
+        "classify",
+        "coordinate",
+        "context",
+    ]
+    .iter()
+    .any(|word| has(word));
+    if words.len() >= 25 || risk_or_breadth {
+        return false;
+    }
+    // Ignore articles in the small-task phrase, not arbitrary intervening words.
+    let action: Vec<_> = action
+        .iter()
+        .copied()
+        .filter(|w| !matches!(*w, "a" | "an" | "the"))
+        .collect();
+    matches!(
+        action.as_slice(),
+        ["fix" | "correct", "typo" | "typos", ..]
+            | ["rename" | "bump" | "format", _, ..]
+            | ["run", "test" | "tests", ..]
+            | ["run", "unit" | "smoke", "tests", ..]
+            | ["update", "docs" | "documentation" | "readme", ..]
+            | ["add", "log", "line", ..]
+    )
 }
 
 #[cfg(test)]
@@ -391,6 +537,82 @@ mod tests {
         ] {
             assert_eq!(model_agent(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn security_keywords_need_review_intent() {
+        for brief in [
+            "Fix the auth redirect typo",
+            "Add a permission checkbox",
+            "Implement secure storage",
+            "Update security settings",
+            "Add an audit log",
+            "Add a review findings column",
+        ] {
+            assert!(
+                matches!(
+                    classify(Some(brief), SizeBias::Light).0,
+                    WorkKind::HandsOnCode | WorkKind::DocsTestsSmallFix
+                ),
+                "{brief}"
+            );
+        }
+        for brief in [
+            "Review the auth redirect",
+            "Audit permissions",
+            "Assess secure storage",
+            "Threat model the login flow",
+            "Pentest the login flow",
+            "Investigate a CVE",
+            "Assess this vulnerability",
+        ] {
+            assert_eq!(
+                classify(Some(brief), SizeBias::Light).0,
+                WorkKind::SecurityReview,
+                "{brief}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_routes_require_clear_small_or_upward_intent() {
+        let confident =
+            |brief: &str| confident_named_route(brief, classify(Some(brief), SizeBias::Light).0);
+        for brief in [
+            "fix typo in README",
+            "Please rename the local variable",
+            "bump version to 2",
+            "format src/main.rs",
+            "run the tests",
+            "update docs for this option",
+            "add a log line after startup",
+            "Design a new architecture",
+            "Review the changes",
+            "Audit permissions",
+        ] {
+            assert!(confident(brief), "{brief}");
+        }
+        for brief in [
+            "look into the login flow",
+            "fix the auth redirect typo",
+            "add a permission checkbox",
+            "rename every field",
+            "format files across the repo",
+            "run tests for flaky failures",
+            "update docs for the migration",
+            "add a log line to debug performance",
+            "fix typo and implement a feature",
+            "fix typo; implement another option",
+            "rename files across the repo",
+            "Review and implement the parser changes",
+            "Review the parser; add an option",
+            "Implement a new parser option",
+            "fix typo in this sentence with enough additional words that the instruction becomes progressively longer and is no longer a short brief for the named agent",
+        ] {
+            assert!(!confident(brief), "{brief}");
+        }
+        assert!(confident(&format!("fix typo {}", "word ".repeat(22))));
+        assert!(!confident(&format!("fix typo {}", "word ".repeat(23))));
     }
 
     #[test]

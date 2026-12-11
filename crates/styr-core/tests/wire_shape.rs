@@ -226,6 +226,32 @@ fn command_and_ipc_shapes() {
 }
 
 #[test]
+fn session_start_response_routing_metadata_is_additive() {
+    let legacy = json!({"result": "session_starting", "session": "s"});
+    let response: Response = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(
+        &response,
+        Response::SessionStarting {
+            agent: None,
+            routing_reason: None,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(response).unwrap(), legacy);
+    let response = Response::SessionStarting {
+        session: "s".into(),
+        substitution: None,
+        agent: Some(AgentKind::Codex),
+        routing_reason: Some("hands-on-code → codex".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        json!({"result": "session_starting", "session": "s",
+            "agent": "codex", "routing_reason": "hands-on-code → codex"})
+    );
+}
+
+#[test]
 fn new_session_shapes() {
     use styr_core::phone::{ClientMsg, FolderEntry, FolderListing, ServerMsg};
     let m: ClientMsg = serde_json::from_value(json!({"type": "list_folders"})).unwrap();
@@ -295,6 +321,7 @@ fn new_session_shapes() {
         size: Some(styr_core::size::TaskSize::Small),
         inferred: true,
         model: Some("haiku".into()),
+        model_explicit: false,
         effort: Some("low".into()),
         why: "guessed small task (4 words) → haiku (low effort)".into(),
         substitution: None,
