@@ -355,6 +355,9 @@ final class Machines {
         for c in all { if on { c.connect() } else { c.disconnect() } }
     }
 
+    /// The app is back in front: connections that dropped meanwhile start a fresh quiet period.
+    func appResumed() { all.forEach { $0.appResumed() } }
+
     func retryAll() { all.forEach { $0.retryNow() } }
 
     /// Ask every connected machine for its morning brief.

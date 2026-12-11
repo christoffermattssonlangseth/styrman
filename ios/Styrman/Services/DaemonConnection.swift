@@ -35,6 +35,19 @@ final class DaemonConnection {
     /// coming back to the app). The UI only shows connection problems when this is set.
     private(set) var troubled = false
     @ObservationIgnored private var troubleTimer: Task<Void, Never>?
+    /// How long a connection may be down before the UI says so.
+    @ObservationIgnored var troubleDelay: Duration = .seconds(3)
+
+    /// The app came back to the front: a connection that dropped while it was away
+    /// gets a fresh quiet period, and a waiting retry runs now.
+    func appResumed() {
+        guard state != .connected, state != .unauthorized, state != .unpaired else { return }
+        troubleTimer?.cancel()
+        troubleTimer = nil
+        troubled = false
+        trackTrouble()
+        if !isFixture { retryNow() }
+    }
 
     private func trackTrouble() {
         switch state {
@@ -47,7 +60,7 @@ final class DaemonConnection {
         case .connecting, .offline:
             guard !troubled, troubleTimer == nil else { return }
             troubleTimer = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: self?.troubleDelay ?? .seconds(3))
                 guard let self, !Task.isCancelled else { return }
                 self.troubleTimer = nil
                 if self.state != .connected { self.troubled = true }
@@ -447,7 +460,13 @@ final class DaemonConnection {
         queueCacheWork { await $0.flushAll() }
         sessionsLoaded = false
         timelines.values.forEach { $0.isLive = false }
-        if credentials != nil, state != .unauthorized { state = .offline("Disconnected") }
+        if credentials != nil, state != .unauthorized {
+            state = .offline("Disconnected")
+            // We let go on purpose (app in the background): not a problem to show.
+            troubleTimer?.cancel()
+            troubleTimer = nil
+            troubled = false
+        }
     }
 
     private func run() async {
