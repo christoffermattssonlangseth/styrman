@@ -24,6 +24,8 @@ pub(crate) struct Cursor {
     pub model: Option<String>,
     pub cumulative: Tokens,
     #[serde(default)]
+    pub latest_context: Option<ContextReading>,
+    #[serde(default)]
     pub first_line_hash: Option<String>,
     #[serde(default)]
     pub first_count_hash: Option<String>,
@@ -38,6 +40,13 @@ pub(crate) struct Cursor {
     #[serde(default)]
     pub modified: Option<std::time::SystemTime>,
 }
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ContextReading {
+    pub model: Option<String>,
+    pub turn: u64,
+    pub tokens: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct Sample {
     pub key: String,
@@ -155,6 +164,18 @@ fn sample(
         }
         _ => return None,
     };
+    // Codex reports cumulative billing totals, but last_token_usage is
+    // the actual latest request. Use it rather than a multi-request delta
+    // when estimating the occupied context window.
+    let context = if agent == AgentKind::Codex {
+        let last = &v["payload"]["info"]["last_token_usage"];
+        if last["input_tokens"].is_number() { codex_counts(last) } else { tokens }
+    } else { tokens };
+    c.latest_context = Some(ContextReading {
+        model: c.model.clone(),
+        turn: c.turn,
+        tokens: context.input.saturating_add(context.cache_read).saturating_add(context.cache_write),
+    });
     Some(Sample {
         key,
         turn: c.turn,
@@ -395,7 +416,7 @@ impl Daemon {
             .load(dir.as_deref())
     }
 }
-fn cost(prices: &Prices, model: Option<&str>, t: Tokens) -> Option<f64> {
+pub(super) fn cost(prices: &Prices, model: Option<&str>, t: Tokens) -> Option<f64> {
     let m = model?;
     let p = prices.get(m).or_else(|| {
         prices
@@ -515,6 +536,7 @@ impl Daemon {
             Err(e) => tracing::warn!(session=%id, %e, "accounting transcript"),
             _ => {}
         }
+        self.assess_long_session(id);
     }
 
     pub(crate) fn usage_sessions(&self, days: u32) -> Result<Vec<SessionUsage>> {
@@ -708,6 +730,21 @@ mod tests {
                 "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": input}}}
             })
         )
+    }
+
+    #[test]
+    fn codex_context_uses_last_request_not_cumulative_billing() {
+        let mut c = Cursor::default();
+        let line = serde_json::json!({
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 300000, "cached_input_tokens": 200000},
+                "last_token_usage": {"input_tokens": 60000, "cached_input_tokens": 50000}
+            }}
+        });
+        let s = sample(&line, AgentKind::Codex, &mut c, 0, 1).unwrap();
+        assert_eq!(s.tokens.input + s.tokens.cache_read, 300_000);
+        assert_eq!(c.latest_context.unwrap().tokens, 60_000);
     }
 
     #[test]

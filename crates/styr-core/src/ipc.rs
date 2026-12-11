@@ -49,6 +49,23 @@ pub enum Request {
         scope: String,
         text: String,
     },
+    SetAutoFresh {
+        session: SessionId,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_folder: Option<std::path::PathBuf>,
+    },
+    FreshSession {
+        session: SessionId,
+    },
+    ConfirmFresh {
+        session: SessionId,
+        replacement: SessionId,
+    },
+    LongSessionConfig {
+        #[serde(default)]
+        set: Option<(String, String)>,
+    },
     HandoffNote {
         session: SessionId,
     },
@@ -625,6 +642,12 @@ pub enum Response {
     Rules {
         text: Option<String>,
     },
+    FreshStarted {
+        replacement: SessionId,
+    },
+    LongSessionConfig {
+        text: String,
+    },
     ContextText {
         text: String,
     },
@@ -1018,6 +1041,14 @@ pub struct SessionSummary {
     pub form_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<crate::usage::TokenUsage>,
+    /// Idle long-session warning, cache decision or pending replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_session: Option<crate::usage::LongSession>,
+    /// Explicit per-session opt-in, carried to a fresh replacement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_state_folder: Option<PathBuf>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

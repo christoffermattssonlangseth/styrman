@@ -625,3 +625,23 @@ fn human_task_wire_shapes() {
     let parsed: styr_core::morning::MorningBrief = serde_json::from_value(brief.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), brief);
 }
+
+#[test]
+fn long_session_commands_are_additive() {
+    use styr_core::phone::ClientMsg;
+    for (msg, shape) in [
+        (ClientMsg::FreshSession { session: "S".into() }, json!({"type":"fresh_session","session":"S"})),
+        (ClientMsg::ConfirmFresh { session: "S".into(), replacement: "N".into() }, json!({"type":"confirm_fresh","session":"S","replacement":"N"})),
+        (ClientMsg::DecideCache { session: "S".into(), offer: "C".into(), fresh: true }, json!({"type":"decide_cache","session":"S","offer":"C","fresh":true})),
+        (ClientMsg::SetAutoFresh { session: "S".into(), enabled: true, state_folder: None }, json!({"type":"set_auto_fresh","session":"S","enabled":true})),
+    ] {
+        assert_eq!(serde_json::to_value(msg).unwrap(), shape);
+        assert!(serde_json::from_value::<ClientMsg>(shape).is_ok());
+    }
+    let old = json!({"id":"S","agent":"claude","native_id":"n","shared":true,
+        "status":"waiting","created_ms":1,"updated_ms":2,"last_seq":3});
+    let summary: styr_core::ipc::SessionSummary = serde_json::from_value(old).unwrap();
+    assert!(!summary.auto_fresh);
+    assert!(summary.long_session.is_none());
+    assert!(summary.fresh_state_folder.is_none());
+}

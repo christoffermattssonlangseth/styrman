@@ -1207,6 +1207,38 @@ impl Store {
     }
 
     /// The device that sent the session's latest prompt (`origin.device`), if any.
+    pub(crate) fn last_user_message(&self, id: &SessionId) -> Result<Option<(u64, String)>> {
+        Ok(self.conn.query_row(
+            "SELECT seq,json_extract(body,'$.text') FROM events WHERE session_id=?1 AND kind='user_message' ORDER BY seq DESC LIMIT 1",
+            [id.as_str()], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
+        ).optional()?)
+    }
+
+    pub(crate) fn last_user_message_seq(&self, id: &SessionId) -> Result<Option<u64>> {
+        Ok(self.conn.query_row(
+            "SELECT seq FROM events WHERE session_id=?1 AND kind='user_message' ORDER BY seq DESC LIMIT 1",
+            [id.as_str()], |r| r.get::<_, i64>(0),
+        ).optional()?.map(|seq| seq as u64))
+    }
+
+    /// The first-message background must actually have arrived, not just some
+    /// unrelated user message typed into the replacement while it starts.
+    pub(crate) fn fresh_handoff_received(&self, replacement: &SessionId, old: &SessionId) -> Result<bool> {
+        let prefix = format!("Styrman background:\nHandoff from session {old}:\n");
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='notice'
+             AND substr(json_extract(body,'$.text'),1,length(?2))=?2)",
+            params![replacement.as_str(), prefix], |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn last_turn_is_finished(&self, id: &SessionId) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT kind='turn_ended' FROM events WHERE session_id=?1 AND kind IN ('turn_ended','turn_started','user_message','session_started','session_ended') ORDER BY seq DESC LIMIT 1",
+            [id.as_str()], |r| r.get::<_, bool>(0),
+        ).optional()?.unwrap_or(false))
+    }
+
     pub fn last_prompt_device(&self, session: &SessionId) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -1446,6 +1478,7 @@ impl Store {
                 SessionId::from(r.get::<_, String>(0)?.as_str()),
                 r.get::<_, String>(1)?,
                 crate::prompts::QueuedPrompt {
+                    parts: vec![],
                     text: r.get(2)?,
                     device: r.get::<_, String>(3)?.as_str().into(),
                     id: r.get(4)?,

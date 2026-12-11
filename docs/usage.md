@@ -232,3 +232,95 @@ the initial prompt of sessions it launches in repositories with enabled checks.
 The hint is labelled as a Styrman note and shown separately from the user message,
 even when the initial prompt also includes handoff notes or a context pack as
 Styrman background.
+
+## Long sessions and fresh handoffs
+
+When a shared agent finishes a turn, Styrman checks the latest measured
+request's input plus cache-read and cache-write tokens against the model's
+context window. It also checks the estimated cost of the complete last
+measured turn (all its API requests, at the configured token prices), not the
+session's lifetime total (priced portion when some models are unpriced). It offers **Start fresh with a handoff note** when
+either measure is over 60% of the window or $0.50 per turn, respectively.
+There is no offer mid-turn; a warning is recorded once until both measures
+fall back below their thresholds. Unknown windows or missing measurements
+do not count as zero or trigger a guessed threshold.
+
+```sh
+styr config long-session
+styr config long-session context-percent 60
+styr config long-session cost-per-turn 0.50
+styr config long-session window claude-sonnet 200000
+styr fresh <session>
+styr fresh <session> --confirm <replacement>
+```
+
+The editable `long-session.toml` in Styrman's data directory contains the
+thresholds and estimated model windows (longest model prefix wins; a model
+with a larger context tier can have its own entry). They are Styrman estimates,
+not the provider's context-limit settings. Changes take effect on the next
+measurement or prompt.
+
+Fresh asks the idle agent for the explicit handoff note, including the plan
+and log file paths, and launches the same agent in the same folder with that
+note as its first-message background. It moves the crew to the replacement
+without classifying it as a child of the original lead. The original stays
+open until the replacement has actually received the note and you separately
+confirm ending the original. If the original receives new work in the
+meantime, confirmation is refused. Where the original cannot be ended from
+the app (e.g. an unwrapped Claude), quit it in its terminal instead.
+Styrman-started helpers automatically freshen between tasks once a threshold
+is crossed, provided they have nothing queued and neither side is waiting
+for a peer reply. A session merely asked to review by another agent is not an
+automatically managed helper.
+
+Lead sessions require explicit per-session opt-in for automatic fresh:
+
+```sh
+styr fresh --auto <session> on
+styr fresh --auto <session> on --state <dir>
+styr fresh --auto <session> off
+```
+
+When enabled the replacement inherits the setting, takes over its crew, and
+Styrman ends the idle original automatically after the replacement receives the
+handoff. Without opt-in the lead still needs confirmation. With a state folder,
+the handoff request asks the agent to update `HANDOFF.md` in that folder,
+and the replacement's first message asks it to read that file and `log.md`
+first and restart its background waits. Relative state folders are relative to
+the session's working directory. Styrman passes these directions to the agent;
+it does not write the agent's state files itself.
+
+## Cache-aware resume and prompt batching
+
+Claude's prompt-cache lifetime is assumed to be five minutes by default
+(or set it to 60 for the one-hour cache). Codex's assumed lifetime is
+configurable separately. When an idle session with more than 50,000 context
+tokens is about to receive a prompt after that lifetime, Styrman holds the
+prompt and shows a choice in its conversation:
+
+- **Resume** — re-read the context at full input price (estimated from the
+  last request's context count and configured token prices).
+- **Start fresh with a handoff note** — collect the note, start the new
+  session with the held prompt and note, then separately confirm ending the old
+  session. If the handoff or launch fails, the held prompt resumes in the
+  original session.
+
+Unanswered offers resume after two minutes. Additional ordinary prompts for
+the same session remain queued during the offer; several queued prompts for
+an idle session are delivered together in FIFO order (within the prompt size
+limit), with separate prompt IDs in the history. Peer asks, pipeline tasks
+and handoff requests remain separate so that their reply/assignment tracking
+isn't broken. For automatically managed sessions the immediate cheaper cold
+cache choice is resume: collecting a handoff would itself re-read the same
+cold context, and also pay for writing and reading the note. The independent
+long-session threshold still freshens such sessions between tasks.
+
+```sh
+styr config long-session large-context-tokens 50000
+styr config long-session claude-cache-minutes 5  # or 60
+styr config long-session codex-cache-minutes 5
+```
+
+Cache lifetimes and estimated prices are heuristics; the provider may evict
+or retain a cache for a different time. This affects only prompts delivered
+through Styrman, not text typed directly in an agent's terminal.

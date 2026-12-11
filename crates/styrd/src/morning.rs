@@ -590,6 +590,9 @@ mod tests {
             own_branch_repo: None,
             form_title: None,
             token_usage: None,
+            long_session: None,
+            auto_fresh: false,
+            fresh_state_folder: None,
             size: None,
         }
     }

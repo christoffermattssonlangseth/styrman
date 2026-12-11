@@ -428,6 +428,7 @@ impl Daemon {
             self.terminals.enqueue(
                 &session,
                 crate::prompts::QueuedPrompt {
+                    parts: vec![],
                     text,
                     device,
                     id: None,

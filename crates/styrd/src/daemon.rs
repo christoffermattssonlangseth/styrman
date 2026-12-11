@@ -107,6 +107,8 @@ pub(crate) mod results;
 pub(crate) mod session_branches;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
+#[path = "long_sessions.rs"]
+pub(crate) mod long_sessions;
 #[path = "tokens.rs"]
 pub(crate) mod tokens;
 #[path = "usage_history.rs"]
@@ -129,7 +131,7 @@ pub struct Daemon {
     pub(crate) phone_disconnect: broadcast::Sender<PhoneDisconnect>,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
     pub(crate) broker: crate::permissions::Broker,
-    prompt_gate: Mutex<()>,
+    pub(crate) prompt_gate: Mutex<()>,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -160,6 +162,7 @@ pub struct Daemon {
     pack_in_flight:
         Mutex<HashMap<(String, String), tokio::sync::watch::Sender<context_packs::PackResult>>>,
     handoff_in_flight: Mutex<HashSet<SessionId>>,
+    long_sessions: long_sessions::LongSessions,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
     tasks: task::Tasks,
@@ -329,6 +332,7 @@ impl Daemon {
             routing_corrupt_warned: std::sync::Once::new(),
             pack_in_flight: Default::default(),
             handoff_in_flight: Default::default(),
+            long_sessions: Default::default(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
             tasks: Default::default(),
@@ -338,6 +342,7 @@ impl Daemon {
             daemon.terminals.link(&session, &launch);
         }
         daemon.keep_queues()?;
+        daemon.restore_fresh_replacements()?;
         Ok(daemon)
     }
 
@@ -364,7 +369,9 @@ impl Daemon {
                 continue;
             }
             let id = p.id.clone();
-            let n = if queue == "terminal" {
+            let n = if queue == "cache" {
+                self.restore_cache_prompt(&session, p)
+            } else if queue == "terminal" {
                 self.terminals.enqueue(&session, p)
             } else {
                 match self.prompts.submit(&session, p) {
@@ -588,25 +595,37 @@ impl Daemon {
         }
         // A prompt we typed into the terminal for the phone comes back as a normal
         // UserPromptSubmit: attribute it to the phone.
-        for e in events.iter_mut() {
+        let mut attributed = Vec::with_capacity(events.len());
+        for mut e in events {
             if let EventKind::UserMessage {
                 text,
                 origin,
                 prompt_id,
-            } = e
+            } = &mut e
                 && *origin == styr_core::event::Origin::Terminal
                 && let Some(p) = self.terminals.claim_typed(&view.id, text)
             {
+                if !p.parts.is_empty() {
+                    attributed.extend(p.into_parts().into_iter().map(|p| EventKind::UserMessage {
+                        text: p.text, origin: styr_core::event::Origin::Remote(p.device), prompt_id: p.id
+                    }));
+                    continue;
+                }
                 *origin = styr_core::event::Origin::Remote(p.device);
                 *prompt_id = p.id;
                 // Some agents wrap or reflow the prompt on its way back. For
                 // the generated suffix, use the exact text we typed so ingest
                 // can reliably separate the system note from the user's words.
-                if p.text.ends_with(crate::launcher::CHECKS_NOTE) {
+                if p.text.ends_with(crate::launcher::CHECKS_NOTE)
+                    || notes::is_handoff_prompt(&p.text)
+                    || !notes::split_background(&p.text).0.is_empty()
+                {
                     *text = p.text;
                 }
             }
+            attributed.push(e);
         }
+        let mut events = attributed;
         let options_for = |request: &styr_core::ids::RequestId| {
             events.iter().find_map(|e| match e {
                 EventKind::PermissionRequested {
@@ -711,6 +730,7 @@ impl Daemon {
             }
         }
         if gone {
+            self.clear_long_session(&view.id);
             self.prompts.clear(&view.id);
             self.terminals.forget(&view.id);
         } else if typed_in_terminal {
@@ -734,16 +754,15 @@ impl Daemon {
                         return Ok(HookDecision::PassThrough);
                     }
                     tracing::info!(session = %view.id, "delivering a prompt from the phone");
-                    let ev = vec![
-                        EventKind::TurnStarted { turn: None },
-                        EventKind::UserMessage {
-                            text: p.text.clone(),
-                            origin: styr_core::event::Origin::Remote(p.device),
-                            prompt_id: p.id.clone(),
-                        },
-                    ];
+                    let text = p.text.clone();
+                    let mut ev = vec![EventKind::TurnStarted { turn: None }];
+                    ev.extend(p.into_parts().into_iter().map(|p| EventKind::UserMessage {
+                        text: p.text,
+                        origin: styr_core::event::Origin::Remote(p.device),
+                        prompt_id: p.id,
+                    }));
                     self.ingest(&SessionUpdate::for_native(native), EventSource::Daemon, ev)?;
-                    HookDecision::Prompt(p.text)
+                    HookDecision::Prompt(text)
                 }
                 None => HookDecision::PassThrough,
             });
@@ -963,6 +982,7 @@ impl Daemon {
         if let Some(t) = title {
             inner.store.set_title_if_empty(&rec.id, &t)?;
         }
+        let session_gone = tracker.status() == styr_core::SessionStatus::Done;
         let wake_pipeline = rec.worker && (old_status != tracker.status() || shared != rec.shared);
         let checkpoint_job = checkpoint_turn.and_then(|(seq, label)| {
             rec.cwd
@@ -970,6 +990,7 @@ impl Daemon {
                 .map(|cwd| (rec.id.clone(), cwd, seq, now, label))
         });
         drop(g);
+        if session_gone { self.clear_long_session(&rec.id); }
         // Before the events reach the bus: the notifier then sees the mark.
         for (kind, at) in budget_events {
             self.budget_event(&rec.id, rec.native.agent, &kind, at);
@@ -1047,6 +1068,7 @@ impl Daemon {
             vec![EventKind::SharingChanged { shared }],
         )?;
         if !shared {
+            self.clear_long_session(&id);
             self.prompts.clear(&id);
             self.terminals.clear_queue(&id);
         }
@@ -1100,6 +1122,9 @@ impl Daemon {
             own_branch_repo: own_branch.map(|b| b.info.repo),
             form_title: inner.store.session_form_title(&rec.id).ok().flatten(),
             token_usage: None,
+            long_session: None,
+            auto_fresh: false,
+            fresh_state_folder: None,
             size: inner
                 .store
                 .size_record(&rec.id)
@@ -1128,6 +1153,10 @@ impl Daemon {
             s.outdated = level < styr_core::ipc::WRAPPER_LEVEL_FULL;
             s.behind = level < styr_core::ipc::WRAPPER_LEVEL;
         }
+        s.long_session = self.long_session_state(&s);
+        let auto = self.auto_fresh_setting(&s.id);
+        s.auto_fresh = auto.enabled;
+        s.fresh_state_folder = auto.state_folder;
         s.helper_of = self.helper_of(&s.id);
         s.asked_by = self.asked_from_elsewhere(&s.id);
         s.name = self.name_of(&s.id);
@@ -1172,6 +1201,32 @@ impl Daemon {
         (asker != *id && g.store.session(&asker).ok().flatten().is_some()).then_some(asker)
     }
 
+    pub(crate) fn set_fresh_successor(&self, old: &SessionId, new: &SessionId) -> Result<()> {
+        self.lock().store.set_meta(&format!("fresh_successor.{old}"), new.as_str())
+    }
+
+    pub(crate) fn fresh_successor(&self, id: &SessionId) -> SessionId {
+        let g = self.lock();
+        let mut current = id.clone();
+        let mut seen = HashSet::new();
+        while seen.insert(current.clone()) {
+            let Some(next) = g.store.meta(&format!("fresh_successor.{current}")).ok().flatten() else { break };
+            current = SessionId::from(next);
+        }
+        // Intermediates may be unshared or forgotten after several refreshes.
+        if g.store.session(&current).ok().flatten().is_some_and(|s| s.shared)
+            && !g.store.last_session_ended(&current).ok().flatten().unwrap_or(false)
+        {
+            current
+        } else {
+            id.clone()
+        }
+    }
+
+    pub(crate) fn clear_started_by_agent(&self, id: &SessionId) -> Result<()> {
+        self.lock().store.delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))
+    }
+
     pub(crate) fn save_started_by_agent(&self, id: &SessionId, asker: &SessionId) -> Result<()> {
         let key = format!("{}{id}", crate::peers::HELPER_OF_KEY);
         self.lock().store.set_meta(&key, asker.as_str())
@@ -1191,7 +1246,9 @@ impl Daemon {
         let g = self.lock();
         let device = g.store.last_prompt_device(id).ok().flatten()?;
         let asker = SessionId::from(device.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX)?);
-        (asker != *id && g.store.session(&asker).ok().flatten().is_some()).then_some(asker)
+        drop(g);
+        let asker = self.fresh_successor(&asker);
+        (asker != *id && self.lock().store.session(&asker).ok().flatten().is_some()).then_some(asker)
     }
 
     pub fn summary(&self, id: &SessionId) -> Result<Option<SessionSummary>> {
@@ -1242,9 +1299,13 @@ impl Daemon {
             g.store.delete_meta(&format!("name.{id}"))?;
             g.store
                 .delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))?;
+            for prefix in ["auto_fresh", "long_warning", "fresh_pending", "cache_offer"] {
+                g.store.delete_meta(&format!("{prefix}.{id}"))?;
+            }
             g.store.delete_session(id)?
         };
         self.prompts.clear(id);
+        self.clear_long_session(id);
         self.forget_shown(id);
         let _ = self.bus.send(BusMsg::SessionChanged(id.clone()));
         Ok(existed)
@@ -1541,11 +1602,11 @@ impl Daemon {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
         // Sent again after a lost connection: it already went (once is enough).
         let Some(key) = id.clone() else {
-            return self.send_prompt_once(session, text, device, None);
+            return self.send_user_prompt(session, text, device, None);
         };
         let (d, sent) = self
             .prompts
-            .once(&key, || self.send_prompt_once(session, text, device, id))?;
+            .once(&key, || self.send_user_prompt(session, text, device, id))?;
         if !sent {
             tracing::info!(%session, ?d, "prompt from the phone again; already taken");
         }
@@ -1572,6 +1633,7 @@ impl Daemon {
             "This session wasn't started through Styrman, so it can't take messages from the phone. Start it again in a new terminal tab after `styr setup`."
         );
         let prompt = crate::prompts::QueuedPrompt {
+            parts: vec![],
             text: text.to_owned(),
             device: device.clone(),
             id: id.clone(),
@@ -1591,6 +1653,7 @@ impl Daemon {
         let delivery = self.prompts.submit(
             session,
             crate::prompts::QueuedPrompt {
+                parts: vec![],
                 text: text.to_owned(),
                 device,
                 id,
@@ -3047,6 +3110,19 @@ impl Daemon {
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
             Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::SetAutoFresh { session, enabled, state_folder } => self
+                .set_auto_fresh(&session, enabled, state_folder)
+                .map(|_| Response::Ok),
+            Request::FreshSession { session } => self
+                .fresh_session(&session)
+                .await
+                .map(|replacement| Response::FreshStarted { replacement }),
+            Request::ConfirmFresh { session, replacement } => self
+                .confirm_fresh(&session, &replacement)
+                .map(|_| Response::Ok),
+            Request::LongSessionConfig { set } => self
+                .long_session_config(set)
+                .map(|text| Response::LongSessionConfig { text }),
             Request::HandoffNote { session } => self
                 .request_handoff(&session)
                 .await

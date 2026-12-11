@@ -639,6 +639,7 @@ final class DaemonConnection {
             Task { [weak self] in await self?.refreshTeamState() }
             Task { [weak self] in await self?.refreshDecks() }
         case .sessions(let list):
+            for s in list { reconcileMovedPrompts(s) }
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
             sessionsLoaded = true
             sendDiagnostics()
@@ -672,6 +673,7 @@ final class DaemonConnection {
                 for id in watched.union(preloaded).union(recent) where ids.contains(id) { subscribe(id) }
             }
         case .sessionUpdated(let s):
+            reconcileMovedPrompts(s)
             let before = sessions.first { $0.id == s.id }
             if sessionBranchesSupported,
                s.ownBranch != before?.ownBranch || (s.ownBranch != nil && s.status != before?.status) {
@@ -1540,6 +1542,28 @@ final class DaemonConnection {
     func reopenSession(_ session: String) {
         guard state == .connected else { lastError = "Not connected to your Mac."; return }
         send(.reopenSession(session: session))
+    }
+
+    private func reconcileMovedPrompts(_ summary: SessionSummary) {
+        guard let ids = summary.longSession?.movedPromptIDs, !ids.isEmpty,
+              let timeline = timelines[summary.id], !timeline.pending.isEmpty else { return }
+        for id in ids { timeline.dropPending("", promptId: id) }
+        saveOutbox()
+    }
+
+    func freshSession(_ session: String) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.freshSession(session: session))
+    }
+
+    func confirmFresh(_ session: String, replacement: String) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.confirmFresh(session: session, replacement: replacement))
+    }
+
+    func decideCache(_ session: String, offer: String, fresh: Bool) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.decideCache(session: session, offer: offer, fresh: fresh))
     }
 
     /// Continue `session`'s work with `to` in its folder; the new session opens.

@@ -516,6 +516,24 @@ pub enum ClientMsg {
     },
     /// Continue the session's work with another agent in its folder ("Continue
     /// with Codex" on the out-of-budget banner); no `to`: the one with most room.
+    SetAutoFresh {
+        session: SessionId,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_folder: Option<std::path::PathBuf>,
+    },
+    FreshSession {
+        session: SessionId,
+    },
+    ConfirmFresh {
+        session: SessionId,
+        replacement: SessionId,
+    },
+    DecideCache {
+        session: SessionId,
+        offer: String,
+        fresh: bool,
+    },
     Handoff {
         session: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]

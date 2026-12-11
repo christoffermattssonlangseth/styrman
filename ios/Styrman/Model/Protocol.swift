@@ -58,6 +58,29 @@ enum JSONValue: Codable, Hashable, Sendable {
 
 // MARK: - Sessions
 
+struct LongSessionState: Codable, Hashable, Sendable {
+    struct CacheOffer: Codable, Hashable, Sendable {
+        let id: String
+        let contextTokens: UInt64
+        let deadlineMs: Int64
+        let resumeUSD: Double?
+        enum CodingKeys: String, CodingKey {
+            case id, contextTokens = "context_tokens", deadlineMs = "deadline_ms", resumeUSD = "resume_usd"
+        }
+    }
+    let warning: String?
+    let cache: CacheOffer?
+    let preparing: Bool?
+    let replacement: String?
+    let replacementReady: Bool?
+    let error: String?
+    let movedPromptIDs: [String]?
+    enum CodingKeys: String, CodingKey {
+        case warning, cache, preparing, replacement, error
+        case replacementReady = "replacement_ready", movedPromptIDs = "moved_prompt_ids"
+    }
+}
+
 struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let agent: AgentKind
@@ -104,6 +127,9 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     /// The task size it was started with, the model and effort that gave, and why.
     var size: SizeChoice? = nil
     var formTitle: String? = nil
+    var longSession: LongSessionState? = nil
+    var autoFresh = false
+    var freshStateFolder: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
@@ -120,6 +146,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case ownBranchRepo = "own_branch_repo"
         case size
         case formTitle = "form_title"
+        case longSession = "long_session"
+        case autoFresh = "auto_fresh", freshStateFolder = "fresh_state_folder"
     }
 
     init(from decoder: Decoder) throws {
@@ -153,6 +181,9 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         ownBranch = try c.decodeIfPresent(String.self, forKey: .ownBranch)
         ownBranchRepo = try c.decodeIfPresent(String.self, forKey: .ownBranchRepo)
         formTitle = try c.decodeIfPresent(String.self, forKey: .formTitle)
+        longSession = try? c.decodeIfPresent(LongSessionState.self, forKey: .longSession)
+        autoFresh = (try? c.decodeIfPresent(Bool.self, forKey: .autoFresh)) ?? false
+        freshStateFolder = try? c.decodeIfPresent(String.self, forKey: .freshStateFolder)
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
     }
 
@@ -833,6 +864,10 @@ enum ClientMsg: Encodable, Sendable {
     case reopenSession(session: String)
     /// Continue the session's work with another agent (nil: the one with most room).
     case handoff(session: String, to: AgentKind?)
+    case setAutoFresh(session: String, enabled: Bool, stateFolder: String?)
+    case freshSession(session: String)
+    case confirmFresh(session: String, replacement: String)
+    case decideCache(session: String, offer: String, fresh: Bool)
     /// Typed in the live terminal: raw bytes (base64) for the agent's terminal.
     case terminalInput(session: String, data: String)
     /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
@@ -856,7 +891,8 @@ enum ClientMsg: Encodable, Sendable {
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
         case repo, key, pinned, job, run, sha256, worktree, action
-        case miles, coins, size, choice
+        case miles, coins, size, choice, replacement, offer, fresh, enabled
+        case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
     }
 
@@ -903,6 +939,17 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("watch_screen", forKey: .type); try c.encode(s, forKey: .session)
         case .reopenSession(let s):
             try c.encode("reopen_session", forKey: .type); try c.encode(s, forKey: .session)
+        case .setAutoFresh(let s, let enabled, let stateFolder):
+            try c.encode("set_auto_fresh", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(enabled, forKey: .enabled); try c.encodeIfPresent(stateFolder, forKey: .stateFolder)
+        case .freshSession(let s):
+            try c.encode("fresh_session", forKey: .type); try c.encode(s, forKey: .session)
+        case .confirmFresh(let s, let replacement):
+            try c.encode("confirm_fresh", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(replacement, forKey: .replacement)
+        case .decideCache(let s, let offer, let fresh):
+            try c.encode("decide_cache", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(offer, forKey: .offer); try c.encode(fresh, forKey: .fresh)
         case .handoff(let s, let to):
             try c.encode("handoff", forKey: .type); try c.encode(s, forKey: .session)
             try c.encodeIfPresent(to?.rawValue, forKey: .to)

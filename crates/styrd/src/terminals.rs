@@ -92,6 +92,8 @@ pub const MENU_GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(
 #[derive(Default)]
 pub struct Terminals {
     inner: Mutex<Inner>,
+    /// Prevent delivery while the daemon persists and moves a cold-cache queue.
+    pub(crate) delivery_gate: Mutex<()>,
     pub(crate) saver: crate::prompts::QueueSaver,
 }
 
@@ -382,8 +384,9 @@ impl Terminals {
 
     /// Take a queued prompt back (the wrapper is gone; deliver another way).
     pub fn take_queued(&self, session: &SessionId) -> Option<QueuedPrompt> {
+        let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
-        let p = g.queue.get_mut(session)?.pop_front()?;
+        let p = crate::prompts::take_batch(g.queue.get_mut(session)?)?;
         self.saver.save(session, "terminal", g.queue.get(session));
         Some(p)
     }
@@ -534,6 +537,7 @@ impl Terminals {
     }
 
     pub fn try_deliver(&self, session: &SessionId, pipeline_idle: bool) -> bool {
+        let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
         match g.dialog.get(session) {
             Some(Some(until)) if *until <= Instant::now() => {
@@ -559,7 +563,9 @@ impl Terminals {
         {
             return false;
         }
-        let Some(p) = g.queue.get_mut(session).and_then(VecDeque::pop_front) else {
+        let Some(p) = g.queue.get_mut(session).and_then(|q| {
+            if pipeline_idle { crate::prompts::take_batch(q) } else { q.pop_front() }
+        }) else {
             return false;
         };
         let tx = g.attached.remove(&launch).expect("checked");
@@ -571,7 +577,8 @@ impl Terminals {
                 true
             }
             Err(_) => {
-                g.queue.entry(session.clone()).or_default().push_front(p);
+                let q = g.queue.entry(session.clone()).or_default();
+                for p in p.into_parts().into_iter().rev() { q.push_front(p); }
                 false
             }
         }
@@ -846,6 +853,10 @@ impl Terminals {
         }
     }
 
+    pub(crate) fn has_typed_prompt(&self, session: &SessionId) -> bool {
+        self.lock().typed.get(session).is_some_and(|q| !q.is_empty())
+    }
+
     pub fn has_pending_prompt(&self, session: &SessionId) -> bool {
         let g = self.lock();
         g.queue.get(session).is_some_and(|q| !q.is_empty())
@@ -906,6 +917,13 @@ impl Daemon {
                 summary.agent,
                 styr_core::ids::AgentKind::Codex | styr_core::ids::AgentKind::Antigravity
             );
+        // A terminal can come back after an idle cache expired. The send path
+        // already holds the prompt gate; other pumps check newly reachable queues.
+        if summary.status == SessionStatus::Waiting && !self.terminals.queued(session).is_empty()
+            && let Ok(_gate) = self.prompt_gate.try_lock()
+        {
+            self.hold_queued_cache_locked(session, true);
+        }
         let typed = started
             && self
                 .terminals
@@ -938,6 +956,9 @@ impl Daemon {
             }
             if !live {
                 self.wake_pipeline();
+            }
+            if !self.terminals.queued(&s).is_empty() {
+                self.hold_queued_cache(&s, true);
             }
             self.pump_terminal(&s);
         }
@@ -1304,6 +1325,7 @@ mod tests {
 
     fn p(t: &str) -> QueuedPrompt {
         QueuedPrompt {
+            parts: vec![],
             text: t.into(),
             device: "phone".into(),
             id: Some(format!("id-{t}")),
@@ -1327,6 +1349,21 @@ mod tests {
             (DeviceId::from("phone"), Some("id-one".into()))
         );
         assert_eq!(t.claim_typed(&s, "one"), None, "claimed once");
+    }
+
+    #[test]
+    fn idle_terminal_batches_queued_prompts_and_keeps_each_id() {
+        let t = Terminals::default();
+        let s = SessionId::from("S");
+        t.link(&s, "L");
+        t.enqueue(&s, p("first"));
+        t.enqueue(&s, p("second"));
+        let mut rx = t.attach("L");
+        assert!(t.try_deliver(&s, true));
+        assert_eq!(rx.try_recv().unwrap(), TerminalAction::Type("first\n\nsecond".into()));
+        let typed = t.claim_typed(&s, "first\n\nsecond").unwrap();
+        assert_eq!(typed.parts, vec![p("first"), p("second")]);
+        assert!(t.queued(&s).is_empty());
     }
 
     #[test]

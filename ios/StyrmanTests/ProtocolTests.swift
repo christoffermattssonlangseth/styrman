@@ -91,6 +91,35 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(try decode(ServerMsg.self, #"{"type":"session_removed","id":"S"}"#) != nil)
     }
 
+    @Test func longSessionStateAndDecisions() throws {
+        let msg = try decode(ServerMsg.self, #"""
+        {"type":"session_updated","session":{"id":"S","agent":"claude","native_id":"n","shared":true,
+          "status":"waiting","created_ms":1,"updated_ms":2,"last_seq":3,
+          "long_session":{"warning":"Long session","cache":{"id":"C","context_tokens":60001,
+          "deadline_ms":120000,"resume_usd":0.30},"replacement_ready":false},
+          "auto_fresh":true,"fresh_state_folder":"/state"}}
+        """#)
+        guard case .sessionUpdated(let s) = msg else { Issue.record("not a session"); return }
+        #expect(s.longSession?.cache?.contextTokens == 60001)
+        #expect(s.longSession?.warning == "Long session")
+        #expect(s.autoFresh)
+        #expect(s.freshStateFolder == "/state")
+        let setting = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.setAutoFresh(session: "S", enabled: true, stateFolder: "/state"))) as! [String: Any]
+        #expect(setting["type"] as? String == "set_auto_fresh")
+        #expect(setting["enabled"] as? Bool == true)
+        #expect(setting["state_folder"] as? String == "/state")
+        let decision = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.decideCache(session: "S", offer: "C", fresh: true))) as! [String: Any]
+        #expect(decision["type"] as? String == "decide_cache")
+        #expect(decision["offer"] as? String == "C")
+        #expect(decision["fresh"] as? Bool == true)
+        let confirm = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.confirmFresh(session: "S", replacement: "N"))) as! [String: Any]
+        #expect(confirm["type"] as? String == "confirm_fresh")
+        #expect(confirm["replacement"] as? String == "N")
+    }
+
     @Test func clientMessagesEncode() throws {
         let data = try JSONEncoder().encode(ClientMsg.subscribe(session: "S", sinceSeq: 4))
         let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]
@@ -940,4 +969,66 @@ struct UsagePaceTests {
     // On a waiting session's own screen, the bar shows the next one instead.
     #expect(WaitingRequest.oldestVisible(requests, showingSession: requests.first?.session.id)?.session.id == requests.last?.session.id)
     #expect(WaitingRequest.oldestVisible(Array(requests.prefix(1)), showingSession: requests.first?.session.id) == nil)
+}
+
+@MainActor
+private final class FreshDecisionPeer: LocalDaemon {
+    let host = "fake fresh peer"
+    var sent: [ClientMsg] = []
+    func start(on connection: DaemonConnection) {}
+    func send(_ message: ClientMsg, on connection: DaemonConnection) -> Bool {
+        sent.append(message)
+        return true
+    }
+    func request(_ path: String, query: [URLQueryItem], method: String, body: Data?,
+                 on connection: DaemonConnection) throws -> (Data, Int) {
+        (Data(), 404)
+    }
+}
+
+@Suite @MainActor struct FreshDecisionFlowTests {
+    @Test func decisionActionsAndMovedPromptReconcile() throws {
+        let peer = FreshDecisionPeer()
+        let conn = DaemonConnection(local: peer)
+        let idle = try decode(SessionSummary.self, #"""
+        {"id":"long","agent":"claude","native_id":"n","shared":true,"status":"waiting",
+         "created_ms":1,"updated_ms":2,"last_seq":3,
+         "long_session":{"cache":{"id":"offer","context_tokens":60000,"deadline_ms":120000}}}
+        """#)
+        conn.receiveLocal(.sessions([idle]))
+        let tl = conn.timeline(for: idle.id)
+        let promptID = tl.addPending("Finish the test")
+
+        // These are the actions the conversation strip's buttons call.
+        conn.decideCache(idle.id, offer: "offer", fresh: false)
+        conn.decideCache(idle.id, offer: "offer", fresh: true)
+        conn.freshSession(idle.id)
+        #expect(peer.sent.contains {
+            if case .decideCache("long", "offer", false) = $0 { return true }
+            return false
+        })
+        #expect(peer.sent.contains {
+            if case .decideCache("long", "offer", true) = $0 { return true }
+            return false
+        })
+        #expect(peer.sent.contains {
+            if case .freshSession("long") = $0 { return true }
+            return false
+        })
+        #expect(tl.pending.count == 1, "a choice alone must not drop the held prompt")
+        var ready = idle
+        ready.longSession = try decode(LongSessionState.self, #"{"replacement":"new","replacement_ready":true,"moved_prompt_ids":["\#(promptID.uuidString)"]}"#)
+        conn.receiveLocal(.sessionUpdated(ready))
+        #expect(tl.pending.isEmpty)
+        #expect(conn.session(idle.id)?.longSession?.replacementReady == true)
+        #expect(peer.sent.allSatisfy {
+            if case .confirmFresh = $0 { return false }
+            return true
+        }, "the original stays open until the explicit confirm action")
+        conn.confirmFresh(idle.id, replacement: "new")
+        #expect(peer.sent.contains {
+            if case .confirmFresh("long", "new") = $0 { return true }
+            return false
+        })
+    }
 }
