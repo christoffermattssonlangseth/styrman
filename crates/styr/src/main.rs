@@ -7,12 +7,12 @@ mod cmux_access;
 mod codex_hooks;
 mod deck;
 mod fixes;
-mod forms;
 pub(crate) mod hook;
-mod jobs;
 pub(crate) mod launch;
 mod menu_probe;
 mod net;
+mod jobs;
+mod forms;
 mod night;
 mod pty;
 mod restart;
@@ -1257,9 +1257,7 @@ fn main() -> Result<()> {
                 targets.push(resolve_session(id)?);
             }
             let n = targets.len();
-            client()
-                .with_timeout(None)
-                .call(&Request::EndSessions { ids: targets })?;
+            call(Request::EndSessions { ids: targets })?;
             println!("ended {n} session{}", if n == 1 { "" } else { "s" });
         }
         Cmd::Forget { ids, ended } => {
@@ -1481,10 +1479,8 @@ fn main() -> Result<()> {
                 BranchCommand::Discard { session } => (session, BranchAction::Discard),
             };
             let session = resolve_session(&session)?;
-            let Response::Branch { review: result } = client()
-                .with_timeout(None)
-                .call(&Request::Branch { session, action })?
-            else {
+            let Response::Branch { review: result } = client().with_timeout(None)
+                .call(&Request::Branch { session, action })? else {
                 bail!("unexpected response");
             };
             println!("{}", result.message);
@@ -1600,17 +1596,12 @@ fn main() -> Result<()> {
                     }
                 })?;
             match started {
-                Response::SessionStarting {
-                    session,
-                    substitution,
-                } => {
+                Response::SessionStarting { session, substitution } => {
                     if let Some(message) = substitution {
                         println!("{message}");
                     }
                     if here {
-                        println!(
-                            "started {session} in a new tab in this cmux workspace (shared with your phone)"
-                        );
+                        println!("started {session} in a new tab in this cmux workspace (shared with your phone)");
                     } else {
                         println!("started {session} in a new cmux tab (shared with your phone)");
                     }
@@ -1626,7 +1617,7 @@ fn main() -> Result<()> {
                 other => Some(parse_agent(other)?),
             };
             let reply = styr_core::ipc::Client::new(Paths::resolve().socket)
-                .with_timeout(Some(std::time::Duration::from_secs(120)))
+                .with_timeout(Some(std::time::Duration::from_secs(60)))
                 .call(&Request::Handoff { session: id, to })?;
             match reply {
                 Response::HandedOff {
@@ -2045,6 +2036,7 @@ fn context_text(request: Request) -> Result<()> {
         .call(&request)?
     {
         Response::ContextText { text } => println!("{text}"),
+        Response::Error { message } => bail!("{message}"),
         other => bail!("unexpected response: {other:?}"),
     }
     Ok(())
@@ -2078,9 +2070,7 @@ fn notes(action: Option<NotesCmd>) -> Result<()> {
                 println!("   {}", about.join(" · "));
             }
             if notes.iter().any(|n| n.proposed) {
-                println!(
-                    "\nProposals reach agents once you add them in the app (Inbox, or Settings › Notes & rules)."
-                );
+                println!("\nProposals reach agents once you add them in the app (Inbox, or Settings › Notes & rules).");
             }
         }
         Some(NotesCmd::Add {
@@ -2638,17 +2628,13 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             let set = match (value, rest) {
                 (None, []) => None,
                 (Some(name), [value]) => Some((name.to_owned(), value.parse()?)),
-                _ => bail!(
-                    "expected `styr config usage [reserve|wait-minutes|timeout-minutes VALUE]`"
-                ),
+                _ => bail!("expected `styr config usage [reserve|wait-minutes|timeout-minutes VALUE]`"),
             };
             let Response::UsageConfig { settings } = call(Request::UsageConfig { set })? else {
                 bail!("unexpected response");
             };
-            println!(
-                "Claude weekly reserve threshold {}%\nWait limit {} min\nDecision timeout {} min",
-                settings.reserve_percent, settings.wait_minutes, settings.timeout_minutes
-            );
+            println!("Claude weekly reserve threshold {}%\nWait limit {} min\nDecision timeout {} min",
+                settings.reserve_percent, settings.wait_minutes, settings.timeout_minutes);
             Ok(())
         }
 
@@ -2802,8 +2788,7 @@ mod tests {
 
     #[test]
     fn new_and_ask_take_a_size() {
-        let cli =
-            Cli::try_parse_from(["styr", "new", "claude", "--size", "small", "fix", "it"]).unwrap();
+        let cli = Cli::try_parse_from(["styr", "new", "claude", "--size", "small", "fix", "it"]).unwrap();
         let Cmd::New { sized, prompt, .. } = cli.cmd else {
             panic!()
         };

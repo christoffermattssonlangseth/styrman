@@ -66,11 +66,10 @@ still count toward the group total.
 
 ## Handoff notes
 
-Styrman asks a waiting, reachable session it started for a brief account of what
-was done, what remains, and key files when you End it or hand it over to another
-agent. If the agent has already exited, its last completed reply is saved as
-fallback context, explicitly labelled as such. Busy or unreachable sessions
-are not held up for a note. To request one while the agent is still running:
+Handoff notes are requested explicitly, only from a waiting, shared
+repository session that accepts prompts. End and Continue with another agent
+never wait for a handoff note, and an exited agent's last reply is not saved
+as one. A busy session refuses the request.
 
 - `styr notes handoff <session>` asks now.
 - `styr notes handoffs --dir <repo> --area <path-or-name>` lists recent context.
@@ -80,17 +79,25 @@ are not held up for a note. To request one while the agent is still running:
 The Git common directory identifies the repository (including linked worktrees).
 An area is an exact name or repo-relative path; if omitted it is the current
 folder relative to the checkout root, or `.` at the root. Use the same area
-when starting a related session. Recent notes are offered in the first prompt,
-newest first, labelled with their source session and age. The combined context
+when starting a related session. Only immediate new sessions from the phone
+or `styr new` receive recent handoff notes; resumes, usage-queue relaunches,
+and other launches do not. Notes are offered newest first as Styrman background,
+labelled with their source session and age, not as the user's words.
+Notes older than 30 days are skipped and at most 20 are kept per repo and area.
+Area mappings for sessions ended over 30 days ago are removed. The combined context
 is limited to 6,000 UTF-8 bytes (roughly 1,500 tokens, not an exact tokenizer
 count). These are historical task context, not approved shared rules.
 
 ## Context packs
 
 - `styr pack <repo> --area <path-or-name>` prepares or prints a cached context
-  pack using an installed strong agent through the normal launcher.
+  pack using an installed strong agent through the usage queue, in a detached
+  tmux session (no visible terminal). Only one pack per repo and area may be
+  prepared at a time; if the queue cannot start it within the request
+  timeout, the pending start is canceled.
 - `styr new claude --area src --pack "implement the change"` prepares or reuses
-  that pack and includes it in the new agent's first prompt with the task. The
+  that pack and includes it as Styrman background in the new agent's first
+  prompt with the task (not on a usage-queue relaunch). The
   worker defaults to small unless you specify a size, model or effort. The
   explicit `--area` and `--pack` flags currently apply to ordinary starts,
   not `--worktree` starts.
@@ -102,6 +109,8 @@ commit. For a path area, a change to any file under that path, any AGENTS.md,
 or the standard repo check configuration/script invalidates the cached pack.
 Changes to full repository-relative file paths explicitly named in the pack
 also invalidate it, even outside the area.
-A named area covers the entire repository. Dirty checkouts generate fresh
-context without caching it; a clean checkout can reuse its previous pack.
+An area that is a name rather than a tracked repo-relative path invalidates
+against the whole repository. Untracked files do not count as dirty; changes to
+tracked files generate fresh context without caching it. A clean checkout can
+reuse its previous pack.
 Packs are not yet used automatically by jobs, nights or escalation ladders.

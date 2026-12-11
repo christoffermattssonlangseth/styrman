@@ -150,6 +150,8 @@ pub struct Daemon {
     pub(crate) jobs: jobs::Jobs,
     /// Explore nights' running sessions and their unattended rules (`night_explore.rs`).
     pub(crate) explore: night::explore::Explore,
+    pack_in_flight: Mutex<HashSet<(String, String)>>,
+    handoff_in_flight: Mutex<HashSet<SessionId>>,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
 }
@@ -259,6 +261,7 @@ impl Daemon {
         if let Err(error) = inner.store.prune_audit(now - AUDIT_RETENTION_MS) {
             tracing::warn!(%error, "could not prune audit log");
         }
+        inner.store.prune_handoff_context(now)?;
         inner.store.fail_interrupted_tasks(now)?;
         let mut relink = Vec::new();
         for rec in inner.store.sessions()? {
@@ -312,6 +315,8 @@ impl Daemon {
             checks: Default::default(),
             jobs: Default::default(),
             explore: Default::default(),
+            pack_in_flight: Default::default(),
+            handoff_in_flight: Default::default(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
         });
@@ -828,7 +833,10 @@ impl Daemon {
         let mut started_model = None;
         let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
-        for kind in events {
+        for (kind, source) in events
+            .into_iter()
+            .flat_map(|kind| notes::attributed_events(kind, source))
+        {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                 continue;
             }
@@ -926,9 +934,6 @@ impl Daemon {
                 .map(|cwd| (rec.id.clone(), cwd, seq, now, label))
         });
         drop(g);
-        if usage_ended && let Err(error) = self.handoff_after_exit(&rec.id, rec.native.agent) {
-            tracing::warn!(%error, session=%rec.id, "could not save final context");
-        }
         // Before the events reach the bus: the notifier then sees the mark.
         for (kind, at) in budget_events {
             self.budget_event(&rec.id, rec.native.agent, &kind, at);
@@ -1220,6 +1225,7 @@ impl Daemon {
     }
 
     pub fn reap_dead_sessions(&self) -> Result<usize> {
+        self.lock().store.prune_handoff_context(now_ms())?;
         self.reap_dead_sessions_after(WRAPPER_GONE_AFTER)
     }
 
@@ -3307,13 +3313,9 @@ impl Daemon {
                 wait_ok,
                 terminal,
             } => {
-                let size_prompt = prompt.clone();
-                let prompt = if pack {
+                let background = if pack {
                     match self.context_pack(&cwd, area.as_deref()).await {
-                        Ok(context) => Some(format!(
-                            "Context pack (background):\n{context}\n\n{}",
-                            prompt.unwrap_or_default()
-                        )),
+                        Ok(context) => Some(format!("Context pack (background):\n{context}")),
                         Err(error) => {
                             return Response::Error {
                                 message: format!("{error:#}"),
@@ -3321,7 +3323,7 @@ impl Daemon {
                         }
                     }
                 } else {
-                    prompt
+                    None
                 };
                 self.start_cli_request(
                     agent,
@@ -3332,14 +3334,18 @@ impl Daemon {
                     false,
                     None,
                     sizes::SizeRequest {
-                        size: if pack && size.is_none() && model.is_none() && effort.is_none() { Some(styr_core::size::SizeAsk::Small) } else { size },
+                        size: if pack && size.is_none() && model.is_none() && effort.is_none() {
+                            Some(styr_core::size::SizeAsk::Small)
+                        } else {
+                            size
+                        },
                         model,
                         effort,
                     },
                     wait_ok,
                     terminal,
                     area,
-                    size_prompt,
+                    background,
                 )
                 .await
             }
@@ -3676,9 +3682,6 @@ impl Daemon {
                 self.record_check(agent, &check).map(|()| Response::Ok)
             }
             Request::Handoff { session, to } => {
-                if self.summary(&session).ok().flatten().is_some_and(|s| to != Some(s.agent)) {
-                    self.try_handoff(&session).await;
-                }
                 self.handoff(&session, to, "cli".into())
                     .map(|(session, agent, why)| Response::HandedOff {
                         session,
@@ -3756,11 +3759,10 @@ impl Daemon {
             }
             Request::EndSessions { ids } => {
                 // Every one of them, even if one fails; then say which failed.
-                let mut failed = Vec::new();
-                for id in &ids {
-                    self.try_handoff(id).await;
-                    if let Err(e) = self.end_session(id) { failed.push(format!("{id}: {e:#}")); }
-                }
+                let failed: Vec<String> = ids
+                    .iter()
+                    .filter_map(|id| self.end_session(id).err().map(|e| format!("{id}: {e:#}")))
+                    .collect();
                 if failed.is_empty() {
                     Ok(Response::Ok)
                 } else {

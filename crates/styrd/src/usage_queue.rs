@@ -30,6 +30,12 @@ pub(crate) struct SessionLaunch {
     pub compare: Option<AgentKind>,
     #[serde(default)]
     pub area: Option<String>,
+    #[serde(default)]
+    pub include_handoffs: bool,
+    #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default)]
+    pub detached: bool,
 }
 
 impl SessionLaunch {
@@ -382,7 +388,10 @@ impl Daemon {
         wait_ok: bool,
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
-        crate::launcher::inside_home(Path::new(&launch.cwd))?;
+        let cwd = crate::launcher::inside_home(Path::new(&launch.cwd))?;
+        if let Some(area) = &launch.area {
+            super::context_packs::scope(&cwd, Some(area))?;
+        }
         let large = sizes::task_size(&launch.size, launch.task_prompt())
             .is_some_and(|(s, _)| s == TaskSize::Large);
         if large {
@@ -404,7 +413,11 @@ impl Daemon {
                 ulid::Ulid::generate().to_string(),
                 name.into(),
                 launch.agent,
-                Target::Session(launch.clone()),
+                Target::Session(SessionLaunch {
+                    include_handoffs: false,
+                    background: None,
+                    ..launch.clone()
+                }),
                 launch.is_helper(),
                 wait_ok,
                 terminal,
@@ -451,6 +464,7 @@ impl Daemon {
         } else {
             self.choose_size(launch.agent, &launch.size, launch.task_prompt())?
         };
+        let include_handoffs = launch.include_handoffs && approved.is_none();
         let first = launch
             .prompt
             .as_deref()
@@ -468,6 +482,7 @@ impl Daemon {
                 },
                 compare: None,
                 goal: false,
+                include_handoffs,
                 ..launch.clone()
             });
         let goal = first.filter(|_| launch.goal || comparison.is_some());
@@ -481,12 +496,33 @@ impl Daemon {
                 launch.workspace.as_deref(),
                 launch.owner.as_deref(),
                 size,
+                include_handoffs,
             )?
-        } else if launch.area.is_some() {
+        } else if include_handoffs || launch.detached || launch.area.is_some() {
+            ensure!(
+                crate::launcher::launchable_agents().contains(&agent),
+                "{agent} isn't set up on the machine (run `styr setup`)"
+            );
+            let prompt = if include_handoffs {
+                match launch.background.as_deref() {
+                    Some(context) => Some(super::notes::with_background(
+                        context,
+                        launch.prompt.as_deref(),
+                    )),
+                    None => launch.prompt,
+                }
+            } else {
+                launch.prompt
+            };
+            let open = if launch.detached {
+                crate::launcher::open_detached
+            } else {
+                crate::launcher::open_terminal
+            };
             self.launch_at_with_id(
                 agent,
                 crate::launcher::inside_home(Path::new(&launch.cwd))?,
-                launch.prompt,
+                prompt,
                 launch.device,
                 launch.workspace.as_deref(),
                 launch.owner.as_deref(),
@@ -494,8 +530,8 @@ impl Daemon {
                 size,
                 None,
                 launch.area.as_deref(),
-                true,
-                crate::launcher::open_terminal,
+                include_handoffs,
+                open,
             )?
         } else if launch.owner.is_some() {
             self.start_session(
@@ -749,6 +785,15 @@ impl Daemon {
                         .into(),
                 );
             }
+            for e in queue.values_mut().filter(|e| {
+                e.start.state.pending()
+                    && matches!(&e.target, Target::Session(launch) if launch.detached)
+            }) {
+                e.start.state = StartState::Canceled;
+                e.start.deadline_ms = None;
+                e.start.note = Some("Context pack request interrupted by daemon restart.".into());
+                e.updated_ms = now_ms();
+            }
             Ok(queue.values().map(|e| e.start.clone()).collect::<Vec<_>>())
         })?;
         for start in starts {
@@ -829,6 +874,9 @@ mod tests {
                 goal: false,
                 compare: None,
                 area: None,
+                include_handoffs: false,
+                background: None,
+                detached: false,
             }),
             false,
             wait_ok,
@@ -840,6 +888,42 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deferred_new_session_drops_all_injected_context() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        let mut agent = AgentBudget::new("claude");
+        agent.out = Some(BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "test".into(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![agent],
+        });
+        let mut launch = super::super::context_packs::pack_launch(
+            AgentKind::Claude,
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            "real task",
+        );
+        launch.detached = false;
+        launch.include_handoffs = true;
+        launch.background = Some("must not survive the queue".into());
+        let start = d
+            .submit_usage_session(launch, true, true)
+            .unwrap()
+            .unwrap_err();
+        let entry = d.starts().unwrap().remove(&start.id).unwrap();
+        let Target::Session(queued) = entry.target else {
+            panic!("not a session")
+        };
+        assert!(!queued.include_handoffs);
+        assert!(queued.background.is_none());
+        assert_eq!(queued.prompt.as_deref(), Some("real task"));
     }
 
     #[tokio::test]

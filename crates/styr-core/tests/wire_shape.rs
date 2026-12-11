@@ -483,13 +483,7 @@ fn optional_shell_reuse_is_additive() {
     use styr_core::phone::ClientMsg;
     let old = json!({"type": "open_shell", "cwd": "/repo", "cols": 0, "rows": 0});
     let msg: ClientMsg = serde_json::from_value(old.clone()).unwrap();
-    assert!(matches!(
-        msg,
-        ClientMsg::OpenShell {
-            reuse_except: None,
-            ..
-        }
-    ));
+    assert!(matches!(msg, ClientMsg::OpenShell { reuse_except: None, .. }));
     assert_eq!(serde_json::to_value(msg).unwrap(), old);
 
     let new = json!({"type": "open_shell", "cwd": "/repo", "cols": 0, "rows": 0, "reuse_except": ["sh-busy"]});

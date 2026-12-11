@@ -340,8 +340,37 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn has_handoff(&self, session: &SessionId) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT 1 FROM handoff_notes WHERE session=?1", [session.as_str()], |_| Ok(())).optional()?.is_some())
+    const HANDOFF_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+    pub(crate) fn prune_handoff_context(&self, now: i64) -> Result<()> {
+        let cutoff = now - Self::HANDOFF_RETENTION_MS;
+        self.conn.execute(
+            "DELETE FROM handoff_notes WHERE created_ms < ?1 OR source LIKE '%(last reply, not a handoff note)'",
+            [cutoff],
+        )?;
+        self.conn.execute(
+            "DELETE FROM handoff_notes WHERE session IN (
+                SELECT session FROM (
+                    SELECT session, ROW_NUMBER() OVER (
+                        PARTITION BY repo, area ORDER BY created_ms DESC, session DESC
+                    ) AS rank FROM handoff_notes
+                ) WHERE rank > 20
+            )",
+            [],
+        )?;
+        self.conn.execute(
+            "DELETE FROM session_areas WHERE NOT EXISTS (
+                SELECT 1 FROM sessions WHERE id = session_areas.session
+            ) OR EXISTS (
+                SELECT 1 FROM events e WHERE e.session_id = session_areas.session
+                    AND e.kind = 'session_ended' AND e.at_ms < ?1
+                    AND e.seq = (SELECT MAX(l.seq) FROM events l
+                        WHERE l.session_id = e.session_id
+                            AND l.kind IN ('session_started', 'session_ended'))
+            )",
+            [cutoff],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn save_handoff(
@@ -357,6 +386,13 @@ impl Store {
             "INSERT OR REPLACE INTO handoff_notes VALUES (?1,?2,?3,?4,?5,?6)",
             params![session.as_str(), repo, area, source, text, now],
         )?;
+        self.conn.execute(
+            "DELETE FROM handoff_notes WHERE repo=?1 AND area=?2 AND session NOT IN (
+                SELECT session FROM handoff_notes WHERE repo=?1 AND area=?2
+                ORDER BY created_ms DESC,session DESC LIMIT 20
+            )",
+            params![repo, area],
+        )?;
         Ok(())
     }
 
@@ -364,10 +400,11 @@ impl Store {
         &self,
         repo: &str,
         area: &str,
+        now: i64,
     ) -> Result<Vec<(String, String, String, i64)>> {
-        let mut stmt = self.conn.prepare("SELECT session,source,text,created_ms FROM handoff_notes WHERE repo=?1 AND area=?2 ORDER BY created_ms DESC,session DESC LIMIT 20")?;
+        let mut stmt = self.conn.prepare("SELECT session,source,text,created_ms FROM handoff_notes WHERE repo=?1 AND area=?2 AND created_ms >= ?3 AND source NOT LIKE '%(last reply, not a handoff note)' ORDER BY created_ms DESC,session DESC LIMIT 20")?;
         Ok(stmt
-            .query_map(params![repo, area], |r| {
+            .query_map(params![repo, area, now - Self::HANDOFF_RETENTION_MS], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -390,5 +427,96 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod context_retention_tests {
+    use super::*;
+    use styr_core::{
+        event::{EventKind, EventSource, StartKind},
+        ids::{AgentKind, NativeSessionRef},
+        ipc::SessionUpdate,
+    };
+
+    #[test]
+    fn handoffs_are_bounded_and_expire_and_ended_areas_are_pruned() {
+        let mut s = Store::open_in_memory().unwrap();
+        let now = 40 * 24 * 60 * 60 * 1000;
+        let old = now - Store::HANDOFF_RETENTION_MS - 1;
+        for n in 0..25 {
+            s.save_handoff(
+                &format!("s{n}").as_str().into(),
+                "repo",
+                "area",
+                "claude",
+                "history",
+                now + n,
+            )
+            .unwrap();
+        }
+        let count: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM handoff_notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 20);
+        let rows = s.handoffs("repo", "area", now).unwrap();
+        assert_eq!(rows[0].0, "s24");
+        assert_eq!(rows[19].0, "s5");
+        s.save_handoff(&"old".into(), "repo", "other", "claude", "expired", old)
+            .unwrap();
+        s.save_handoff(&"fresh".into(), "repo", "other", "claude", "fresh", now)
+            .unwrap();
+        assert_eq!(s.handoffs("repo", "other", now).unwrap().len(), 1);
+        let mut make = |name: &str| {
+            let native = NativeSessionRef::new(AgentKind::Claude, name);
+            let (record, _) = s
+                .upsert_session(&SessionUpdate::for_native(native.clone()), old)
+                .unwrap();
+            s.set_session_area(&record.id, "repo", "area").unwrap();
+            (record.id, native)
+        };
+        let (ended, _) = make("ended");
+        let (fresh_end, _) = make("fresh_end");
+        let (live, _) = make("live");
+        let (restarted, native) = make("restarted");
+        for (session, at) in [(&ended, old), (&fresh_end, now), (&restarted, old)] {
+            s.append(
+                session,
+                EventSource::Daemon,
+                EventKind::SessionEnded { reason: None },
+                at,
+            )
+            .unwrap();
+        }
+        s.append(
+            &restarted,
+            EventSource::Daemon,
+            EventKind::SessionStarted {
+                agent: AgentKind::Claude,
+                native,
+                cwd: None,
+                workspace_roots: vec![],
+                model: None,
+                title: None,
+                start: StartKind::New,
+            },
+            now,
+        )
+        .unwrap();
+        s.prune_handoff_context(now).unwrap();
+        assert!(s.session_area(&ended).unwrap().is_none());
+        for session in [fresh_end, live, restarted] {
+            assert!(s.session_area(&session).unwrap().is_some());
+        }
+        let count: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM handoff_notes WHERE area='other'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

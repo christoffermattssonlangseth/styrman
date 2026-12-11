@@ -455,6 +455,7 @@ impl Daemon {
                 owner,
                 size,
                 Some(submission),
+                false,
                 open,
             )?
         } else {
@@ -469,7 +470,7 @@ impl Daemon {
                 size,
                 Some(submission),
                 None,
-                true,
+                false,
                 open,
             )?
         };

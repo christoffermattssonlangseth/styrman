@@ -137,26 +137,26 @@ pub(crate) fn random_hex() -> String {
 }
 
 pub(crate) fn folder_entries(dir: &Path, hide_library: bool) -> Result<Vec<FolderEntry>> {
-    let mut entries: Vec<FolderEntry> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            // Hidden folders and macOS's own (Library) are noise in a picker.
-            if name.starts_with('.') || (hide_library && name == "Library") {
-                return None;
-            }
-            let path = e.path();
-            Some(FolderEntry {
-                is_repo: path.join(".git").exists(),
-                path: path.to_string_lossy().into_owned(),
-                name,
+        let mut entries: Vec<FolderEntry> = std::fs::read_dir(dir)?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                // Hidden folders and macOS's own (Library) are noise in a picker.
+                if name.starts_with('.') || (hide_library && name == "Library") {
+                    return None;
+                }
+                let path = e.path();
+                Some(FolderEntry {
+                    is_repo: path.join(".git").exists(),
+                    path: path.to_string_lossy().into_owned(),
+                    name,
+                })
             })
-        })
-        .collect();
-    entries.sort_by_key(|e| e.name.to_lowercase());
-    entries.truncate(MAX_ENTRIES);
-    Ok(entries)
+            .collect();
+        entries.sort_by_key(|e| e.name.to_lowercase());
+        entries.truncate(MAX_ENTRIES);
+        Ok(entries)
 }
 
 impl Daemon {
@@ -323,7 +323,7 @@ impl Daemon {
             size,
             None,
             None,
-            true,
+            false,
             open,
         )
     }
@@ -398,8 +398,8 @@ impl Daemon {
             self.record_size(&session, agent, c, &cwd, asker.as_ref());
         }
         self.notify_session_changed(&session);
-        let prompt = if include_handoffs {
-            match self.launch_context(&session, &cwd, area) {
+        let prompt = if include_handoffs || area.is_some() {
+            match self.launch_context(&session, &cwd, area, include_handoffs) {
                 Err(error) => {
                     self.end_unstarted(&session, &format!("{error:#}"));
                     if form.is_some() {
@@ -407,11 +407,9 @@ impl Daemon {
                     }
                     return Err(error);
                 }
-                Ok(Some(context)) => Some(format!(
-                    "{context}\n\n{}",
-                    prompt.unwrap_or_else(
-                        || "Use these notes as background for our next task.".into()
-                    )
+                Ok(Some(context)) => Some(crate::daemon::notes::with_background(
+                    &context,
+                    prompt.as_deref(),
                 )),
                 Ok(None) => prompt,
             }
@@ -488,6 +486,27 @@ impl Daemon {
         );
         self.terminals.forget(session);
     }
+}
+
+/// A dedicated helper must never open a cmux tab or Terminal window.
+pub(crate) fn open_detached(
+    _title: &str,
+    cwd: &Path,
+    command: &str,
+    launch: &str,
+    _workspace: Option<&str>,
+) -> Result<&'static str> {
+    let tmux = tmux_bin().context("context packs require tmux for a detached helper")?;
+    let out = std::process::Command::new(tmux)
+        .args(tmux_args(cwd, command, launch, &login_shell()))
+        .output()
+        .context("couldn't run tmux")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "tmux: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok("detached tmux session")
 }
 
 /// Where a session from the phone runs: a new cmux tab if cmux is there (its own

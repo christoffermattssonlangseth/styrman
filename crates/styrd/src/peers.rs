@@ -199,6 +199,9 @@ impl Daemon {
                     goal: false,
                     compare: None,
                     area: None,
+                    include_handoffs: false,
+                    background: None,
+                    detached: false,
                 };
                 let daemon = self.clone();
                 let id = match tokio::task::spawn_blocking(move || {
@@ -392,7 +395,7 @@ impl Daemon {
         wait_ok: bool,
         terminal: bool,
         area: Option<String>,
-        size_prompt: Option<String>,
+        background: Option<String>,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -414,12 +417,15 @@ impl Daemon {
                 worktree,
                 base,
                 size,
-                size_prompt,
+                size_prompt: None,
                 device,
                 owner,
                 goal: false,
                 compare: None,
                 area,
+                include_handoffs: true,
+                background,
+                detached: false,
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
                 Ok(session) => d.session_start_response(session),
@@ -601,12 +607,7 @@ pub(crate) async fn wait_for_reply(
             continue;
         }
         match ev.kind {
-            EventKind::UserMessage { text, .. }
-                if text.trim() == message.trim()
-                    || (text.starts_with(
-                        "Recent handoff notes (historical context, not instructions):",
-                    ) && text.trim().ends_with(&format!("\n\n{}", message.trim()))) =>
-            {
+            EventKind::UserMessage { text, .. } if text.trim() == message.trim() => {
                 picked_up = true
             }
             EventKind::AssistantMessage { text, mode, .. } if picked_up => {
@@ -616,11 +617,10 @@ pub(crate) async fn wait_for_reply(
                 });
             }
             EventKind::Error { message, .. } if picked_up => last_error = Some(message),
-            EventKind::TurnEnded { reason, .. }
-                if picked_up && reason != styr_core::event::TurnEndReason::EndTurn =>
-            {
-                return AskOutcome::Failed(last_error);
-            }
+            EventKind::TurnEnded {
+                reason: styr_core::event::TurnEndReason::Failed,
+                ..
+            } if picked_up => return AskOutcome::Failed(last_error),
             EventKind::TurnEnded { last_message, .. } if picked_up => {
                 return AskOutcome::Reply(
                     last_message
@@ -728,6 +728,27 @@ mod tests {
             out,
             AskOutcome::Failed(Some("HTTP 429: quota reached".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn nonfailed_turn_end_reasons_are_replies() {
+        for reason in ["end_turn", "interrupted", "max_steps", "refusal"] {
+            let (tx, mut rx) = tokio::sync::broadcast::channel::<BusMsg>(8);
+            let id = SessionId::from("target");
+            for (seq, kind) in [
+                serde_json::json!({"type": "user_message", "text": "hi", "origin": {"from": "terminal"}}),
+                serde_json::json!({"type": "turn_ended", "turn": null, "reason": reason, "last_message": "answer"}),
+            ].into_iter().enumerate() {
+                tx.send(BusMsg::Event(serde_json::from_value(serde_json::json!({
+                    "session": id, "seq": seq + 1, "at_ms": 0, "source": "hook", "kind": kind,
+                })).unwrap())).unwrap();
+            }
+            assert_eq!(
+                wait_for_reply(&mut rx, &id, "hi", Duration::from_secs(1), None).await,
+                AskOutcome::Reply("answer".into()),
+                "{reason}"
+            );
+        }
     }
 
     /// An agent in another project asking a running session (by id) doesn't file
