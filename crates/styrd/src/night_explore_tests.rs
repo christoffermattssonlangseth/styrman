@@ -687,9 +687,21 @@ fn the_notebook_ranks_leads_by_evidence_and_says_why_dead_ends_died() {
         1,
     );
     let nothing = record(3, AgentKind::Antigravity, None, 0);
-    let mut skipped = record(4, AgentKind::Codex, None, 0);
+    let lead_log = Some("Outcome: lead\nWhy: worth confirming\n");
+    let mut skipped = record(4, AgentKind::Codex, lead_log, 0);
     skipped.a.state = "skipped".into();
     skipped.a.note = Some("skipped: codex near its limit (5h 93%)".into());
+    let mut failed = record(5, AgentKind::Codex, lead_log, 2);
+    failed.a.state = "failed".into();
+    failed.a.note = Some("its turn failed: agent went away".into());
+    let mut uncommitted = record(6, AgentKind::Codex, lead_log, 0);
+    uncommitted.a.note = Some("couldn't commit the remaining changes".into());
+    let mut set_aside = record(7, AgentKind::Codex, lead_log, 2);
+    set_aside.left_branch = true;
+    set_aside.a.note = Some("set aside: its branch could not be imported".into());
+    let no_commits = record(8, AgentKind::Codex, lead_log, 0);
+    let mut no_log_set_aside = record(9, AgentKind::Codex, None, 2);
+    no_log_set_aside.left_branch = true;
     let answers = vec![
         UnattendedRow {
             at_ms: 1,
@@ -711,13 +723,24 @@ fn the_notebook_ranks_leads_by_evidence_and_says_why_dead_ends_died() {
     let base = BTreeMap::from([("score".into(), 0.77)]);
     let nb = build_notebook(
         "wide",
-        &[weak, strong, dead, nothing, skipped],
+        &[
+            weak,
+            strong,
+            dead,
+            nothing,
+            skipped,
+            failed,
+            uncommitted,
+            set_aside,
+            no_commits,
+            no_log_set_aside,
+        ],
         &base,
         &answers,
     );
     assert_eq!(
         nb.headline,
-        "Night wide: 2 leads, 3 dead ends, 1 action refused"
+        "Night wide: 2 leads, 8 dead ends, 1 action refused"
     );
     assert_eq!(nb.leads[0].title, "Cache tool schemas");
     assert_eq!(nb.leads[0].attempt, 1);
@@ -740,7 +763,12 @@ fn the_notebook_ranks_leads_by_evidence_and_says_why_dead_ends_died() {
         [
             "score dropped 6 points",
             "nothing committed and no attempt log",
-            "skipped: codex near its limit (5h 93%)"
+            "skipped: codex near its limit (5h 93%)",
+            "its turn failed: agent went away",
+            "couldn't commit the remaining changes",
+            "set aside: its branch could not be imported",
+            "nothing committed",
+            "its branch was set aside",
         ]
     );
     assert_eq!(nb.refused.len(), 1);

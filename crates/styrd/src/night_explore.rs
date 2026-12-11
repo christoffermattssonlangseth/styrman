@@ -1195,12 +1195,31 @@ fn outcome_for(options: &[PermissionOption], allow: bool) -> PermissionOutcome {
 
 /// An attempt's verdict for the notebook: (lead, why).
 pub(crate) fn classify(a: &AttemptRecord) -> (bool, String) {
-    let log = a.log.as_deref().map(parse_log).unwrap_or_default();
     let note = a.a.note.clone();
-    if a.ladder_retry.is_some() && a.a.state == "failed" {
-        return (false, note.unwrap_or_else(|| "ladder retry failed".into()));
+    if matches!(a.a.state.as_str(), "skipped" | "failed") {
+        return (
+            false,
+            note.unwrap_or_else(|| {
+                if a.a.state == "failed" && a.ladder_retry.is_some() {
+                    "ladder retry failed".into()
+                } else {
+                    format!("it {}", a.a.state)
+                }
+            }),
+        );
     }
+    if a.left_branch {
+        return (
+            false,
+            note.unwrap_or_else(|| "its branch was set aside".into()),
+        );
+    }
+    let log = a.log.as_deref().map(parse_log).unwrap_or_default();
     match log.lead {
+        Some(true) if a.commits == 0 => (
+            false,
+            note.unwrap_or_else(|| "nothing committed".into()),
+        ),
         Some(true) => (
             true,
             log.why
@@ -1212,9 +1231,6 @@ pub(crate) fn classify(a: &AttemptRecord) -> (bool, String) {
                 .or(note)
                 .unwrap_or_else(|| "the agent marked it a dead end".into()),
         ),
-        None if a.a.state == "skipped" || a.a.state == "failed" => {
-            (false, note.unwrap_or_else(|| format!("it {}", a.a.state)))
-        }
         None if a.commits > 0 => (
             true,
             format!(
