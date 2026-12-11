@@ -162,6 +162,9 @@ struct CrewStripView: View {
     @State private var expanded = false
     @State private var destination: String?
     @State private var coverTarget: String?
+    /// Regular width only (Mac, iPad): show the compact row instead of the web.
+    /// Default false (web shown), so nothing changes until someone collapses it.
+    @AppStorage("crewWeb.collapsed") private var collapsedWide = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -169,8 +172,7 @@ struct CrewStripView: View {
                 compactRow
                 Divider().overlay(Theme.hairline)
             } else {
-                CrewWeb(graph: graph, fixturePhase: fixturePhase, onExpand: { expanded = true })
-                    .frame(height: 132)
+                wideStrip
                 Divider().overlay(Theme.hairline)
             }
         }
@@ -194,6 +196,30 @@ struct CrewStripView: View {
         // The standalone detail uses the same destination as the original strip.
         .navigationDestination(item: $destination) { id in
             FamilyHost(start: id, elsewhere: { destination = $0 })
+        }
+    }
+
+    /// Regular width: the full web, or the phone's compact row, with a chevron at the trailing edge.
+    private var wideStrip: some View {
+        HStack(spacing: 0) {
+            if collapsedWide {
+                compactRow
+            } else {
+                CrewWeb(graph: graph, fixturePhase: fixturePhase, onExpand: { expanded = true })
+                    .frame(height: 132)
+            }
+            Button { collapsedWide.toggle() } label: {
+                Image(systemName: collapsedWide ? "chevron.down" : "chevron.up")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 28, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(collapsedWide ? "Show the crew web" : "Collapse the crew to a row")
+            .accessibilityLabel(collapsedWide ? "Show crew web" : "Collapse crew")
+            .accessibilityHint(collapsedWide ? "Shows the crew as a web" : "Shows the crew as a compact row")
+            .padding(.trailing, 4)
         }
     }
 

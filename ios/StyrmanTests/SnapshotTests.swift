@@ -368,6 +368,23 @@ struct SnapshotTests {
             .environment(conn)
         }
 
+        // 1b. Regular width (Mac/iPad) with the crew collapsed to the compact row
+        let wideKey = "crewWeb.collapsed"
+        let previousWide = UserDefaults.standard.object(forKey: wideKey)
+        UserDefaults.standard.set(true, forKey: wideKey)
+        defer {
+            if let previousWide { UserDefaults.standard.set(previousWide, forKey: wideKey) }
+            else { UserDefaults.standard.removeObject(forKey: wideKey) }
+        }
+        try await capture("crew-strip-wide-collapsed", size: Self.macSize) {
+            VStack(spacing: 0) {
+                CrewStripView(graph: crewGraph, fixturePhase: 0.42)
+                    .environment(\.horizontalSizeClass, .regular)
+                Spacer(minLength: 0)
+            }
+            .background(Theme.canvas)
+        }
+
         // 2. Fleet view across two Macs (waiting-for-you first, working, finished settled & faded)
         let studioFleet = FleetModel.build(connections: [conn])
         let laptopConn = DaemonConnection.fixture(host: "macbook", deviceId: "fixture-macbook", empty: true)

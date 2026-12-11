@@ -2,6 +2,7 @@
 "boatGameBest" = 0
 "commandMode" = false
 "commitAlsoPushes" = true
+"crewWeb.collapsed" = false
 "decksExpanded" = false
 "files.hidden" = false
 "files.sort" = Sort.name
