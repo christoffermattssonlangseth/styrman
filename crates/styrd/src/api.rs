@@ -2615,6 +2615,36 @@ impl Connection {
                     }
                 }
             }
+            ClientMsg::SetAutoFresh { session, enabled, state_folder } => {
+                match self.daemon.set_auto_fresh(&session, enabled, state_folder) {
+                    Ok(()) => Ok(()),
+                    Err(e) => send(tx, &ServerMsg::Error { message: format!("{e:#}"), id: None }).await,
+                }
+            }
+            ClientMsg::FreshSession { session } => {
+                let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = daemon.fresh_session(&session).await {
+                        let _ = jobs.send(vec![ServerMsg::Error { message: format!("{e:#}"), id: None }]);
+                    }
+                });
+                Ok(())
+            }
+            ClientMsg::ConfirmFresh { session, replacement } => {
+                match self.daemon.confirm_fresh(&session, &replacement) {
+                    Ok(()) => Ok(()),
+                    Err(e) => send(tx, &ServerMsg::Error { message: format!("{e:#}"), id: None }).await,
+                }
+            }
+            ClientMsg::DecideCache { session, offer, fresh } => {
+                let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = daemon.decide_cache(&session, &offer, fresh).await {
+                        let _ = jobs.send(vec![ServerMsg::Error { message: format!("{e:#}"), id: None }]);
+                    }
+                });
+                Ok(())
+            }
             ClientMsg::Handoff { session, to } => {
                 let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
                 let device: styr_core::ids::DeviceId = self.device.as_str().into();
@@ -3217,6 +3247,10 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::ReopenSession { session }
+        | ClientMsg::SetAutoFresh { session, .. }
+        | ClientMsg::FreshSession { session }
+        | ClientMsg::ConfirmFresh { session, .. }
+        | ClientMsg::DecideCache { session, .. }
         | ClientMsg::Handoff { session, .. }
         | ClientMsg::TerminalInput { session, .. }
         | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
@@ -3321,6 +3355,10 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::ReopenSession { session } => {
             (AuditKind::StartSession, "reopened".into(), Some(session))
         }
+        ClientMsg::SetAutoFresh { session, enabled, .. } => (AuditKind::Prompt, format!("auto fresh: {enabled}"), Some(session)),
+        ClientMsg::FreshSession { session } => (AuditKind::StartSession, "fresh with handoff".into(), Some(session)),
+        ClientMsg::ConfirmFresh { session, replacement } => (AuditKind::EndSession, format!("replaced by {replacement}"), Some(session)),
+        ClientMsg::DecideCache { session, fresh, .. } => (AuditKind::Prompt, format!("cache decision: {}", if *fresh { "fresh" } else { "resume" }), Some(session)),
         ClientMsg::Handoff { session, to } => (
             AuditKind::StartSession,
             format!(

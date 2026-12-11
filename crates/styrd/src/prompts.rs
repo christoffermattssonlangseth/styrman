@@ -22,6 +22,44 @@ pub struct QueuedPrompt {
     pub device: DeviceId,
     /// The phone's id for it, if the phone gave one.
     pub id: Option<String>,
+    /// Only set while delivering a batch, never persisted as one queue entry.
+    pub parts: Vec<QueuedPrompt>,
+}
+
+impl QueuedPrompt {
+    pub fn new(text: &str, device: DeviceId, id: Option<String>) -> Self {
+        Self { text: text.to_owned(), device, id, parts: vec![] }
+    }
+
+    pub fn into_parts(self) -> Vec<Self> {
+        if self.parts.is_empty() { vec![self] } else { self.parts }
+    }
+}
+
+/// Keep FIFO order and individual ids. Peer asks and pipeline tasks have their
+/// own reply/assignment tracking and must stay separate turns.
+pub(crate) fn take_batch(queue: &mut VecDeque<QueuedPrompt>) -> Option<QueuedPrompt> {
+    let first = queue.pop_front()?;
+    let can_batch = |p: &QueuedPrompt| {
+        !p.device.as_str().starts_with(crate::peers::AGENT_DEVICE_PREFIX)
+            && p.device.as_str() != crate::daemon::pipeline::DEVICE
+            && !crate::daemon::notes::is_handoff_prompt(&p.text)
+            && !p.text.trim_start().starts_with('/')
+            && p.parts.is_empty()
+    };
+    if !can_batch(&first) { return Some(first); }
+    let mut text = first.text.clone();
+    let mut parts = vec![first];
+    while let Some(p) = queue.front() {
+        if !can_batch(p)
+            || text.len() + p.text.len() + 2 > MAX_PROMPT_CHARS { break; }
+        let p = queue.pop_front().unwrap();
+        text.push_str("\n\n");
+        text.push_str(&p.text);
+        parts.push(p);
+    }
+    if parts.len() == 1 { return parts.pop(); }
+    Some(QueuedPrompt { text, device: parts[0].device.clone(), id: None, parts })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +126,9 @@ impl QueueSaver {
 #[derive(Default)]
 pub struct Prompts {
     inner: Mutex<Inner>,
+    /// A canceled wait can requeue independently of prompt_gate. Serialize it
+    /// with a cold-cache queue move so no prompt is cleared from under it.
+    pub(crate) delivery_gate: Mutex<()>,
     pub(crate) saver: QueueSaver,
     /// The ids of prompts recently taken, and what became of them: a phone that
     /// lost its connection before hearing back sends a prompt again with the same
@@ -151,6 +192,23 @@ impl Prompts {
         Delivery::Queued(n)
     }
 
+    /// Queue a held group as a unit; an already waiting hook takes the batch.
+    pub fn submit_many(&self, session: &SessionId, prompts: Vec<QueuedPrompt>) {
+        let mut g = self.lock();
+        g.queues.entry(session.clone()).or_default().extend(prompts);
+        if let Some((_, tx)) = g.waiters.remove(session) {
+            if let Some(p) = g.queues.get_mut(session).and_then(take_batch) {
+                if let Err(Some(back)) = tx.send(Some(p)) {
+                    let q = g.queues.entry(session.clone()).or_default();
+                    for p in back.into_parts().into_iter().rev() { q.push_front(p); }
+                }
+            } else {
+                let _ = tx.send(None);
+            }
+        }
+        self.saver.save(session, "hook", g.queues.get(session));
+    }
+
     pub fn remove_prompt(&self, session: &SessionId, id: &str) {
         let mut g = self.lock();
         if let Some(queue) = g.queues.get_mut(session) {
@@ -181,20 +239,32 @@ impl Prompts {
         }
     }
 
+    pub(crate) fn snapshot(&self, session: &SessionId) -> Vec<QueuedPrompt> {
+        self.lock().queues.get(session).map(|q| q.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    pub(crate) fn clear_queued(&self, session: &SessionId) {
+        if self.lock().queues.remove(session).is_some() {
+            self.saver.save(session, "hook", None);
+        }
+    }
+
     pub fn queued(&self, session: &SessionId) -> usize {
         self.lock().queues.get(session).map_or(0, VecDeque::len)
     }
 
     fn take_queued(&self, session: &SessionId) -> Option<QueuedPrompt> {
         let mut g = self.lock();
-        let p = g.queues.get_mut(session)?.pop_front()?;
+        let p = take_batch(g.queues.get_mut(session)?)?;
         self.saver.save(session, "hook", g.queues.get(session));
         Some(p)
     }
 
     fn requeue_front(&self, session: &SessionId, p: QueuedPrompt) {
+        let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
-        g.queues.entry(session.clone()).or_default().push_front(p);
+        let q = g.queues.entry(session.clone()).or_default();
+        for p in p.into_parts().into_iter().rev() { q.push_front(p); }
         self.saver.save(session, "hook", g.queues.get(session));
     }
 
@@ -208,7 +278,7 @@ impl Prompts {
         }
         // A prompt can arrive between checking the queue and registering the hook.
         // Take it while holding the same lock used to install the waiter.
-        if let Some(prompt) = g.queues.get_mut(session).and_then(VecDeque::pop_front) {
+        if let Some(prompt) = g.queues.get_mut(session).and_then(take_batch) {
             self.saver.save(session, "hook", g.queues.get(session));
             let _ = tx.send(Some(prompt));
         } else {
@@ -252,16 +322,25 @@ impl Daemon {
         session: &SessionId,
         timeout: Duration,
     ) -> Option<QueuedPrompt> {
-        if let Some(p) = self.prompts.take_queued(session) {
-            return Some(p);
-        }
-        // Prompts meant for a terminal wrapper that has gone away come this way.
-        if !self.terminals.is_live(session)
-            && let Some(p) = self.terminals.take_queued(session)
-        {
-            return Some(p);
-        }
-        let (generation, rx) = self.prompts.register(session);
+        let (generation, rx) = {
+            let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+            if self.prompts.queued(session) != 0 {
+                self.hold_queued_cache_locked(session, false);
+            }
+            if let Some(p) = self.prompts.take_queued(session) {
+                return Some(p);
+            }
+            // Prompts meant for a terminal wrapper that has gone away come this way.
+            if !self.terminals.is_live(session) {
+                if !self.terminals.queued(session).is_empty() {
+                    self.hold_queued_cache_locked(session, true);
+                }
+                if let Some(p) = self.terminals.take_queued(session) {
+                    return Some(p);
+                }
+            }
+            self.prompts.register(session)
+        };
         self.wake_pipeline();
         let mut guard = WaitGuard {
             prompts: &self.prompts,
@@ -282,10 +361,21 @@ mod tests {
 
     fn p(t: &str) -> QueuedPrompt {
         QueuedPrompt {
+            parts: vec![],
             text: t.into(),
             device: "d".into(),
             id: None,
         }
+    }
+
+    #[test]
+    fn slash_commands_are_never_batched() {
+        let mut q: VecDeque<_> = [p("a"), p("/model x"), p("b"), p("  /clear"), p("c"), p("d")].into();
+        let mut out = vec![];
+        while let Some(x) = take_batch(&mut q) {
+            out.push(x.text);
+        }
+        assert_eq!(out, ["a", "/model x", "b", "  /clear", "c\n\nd"]);
     }
 
     /// A prompt waiting for its agent is still there after styrd restarts; one for
@@ -336,17 +426,18 @@ mod tests {
             .unwrap();
         assert_eq!(
             (first.text.as_str(), first.id.as_deref()),
-            ("run the tests", Some("p1"))
+            ("run the tests\n\nthen commit", None)
         );
+        assert_eq!(first.parts[0].id.as_deref(), Some("p1"));
         // Taking it is kept too.
         let check = Store::open(&db).unwrap();
         for _ in 0..100 {
-            if check.queued_prompts().unwrap().len() == 1 {
+            if check.queued_prompts().unwrap().is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(check.queued_prompts().unwrap().len(), 1);
+        assert!(check.queued_prompts().unwrap().is_empty());
         // Ended meanwhile: not put back, and no longer kept.
         d.set_sharing(&native, false).unwrap();
         drop(d);
@@ -401,8 +492,10 @@ mod tests {
         let s = SessionId::from("S");
         assert_eq!(ps.submit(&s, p("a")), Delivery::Queued(1));
         assert_eq!(ps.submit(&s, p("b")), Delivery::Queued(2));
-        assert_eq!(ps.take_queued(&s), Some(p("a")));
-        assert_eq!(ps.queued(&s), 1);
+        let batch = ps.take_queued(&s).unwrap();
+        assert_eq!(batch.text, "a\n\nb");
+        assert_eq!(batch.parts, vec![p("a"), p("b")]);
+        assert_eq!(ps.queued(&s), 0);
         ps.clear(&s);
         assert_eq!(ps.queued(&s), 0);
     }

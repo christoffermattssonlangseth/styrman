@@ -72,6 +72,21 @@ enum UsageCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Start fresh in the same folder with an explicit handoff note.
+    Fresh {
+        session: String,
+        /// Opt this session into automatic handoff after a long turn.
+        #[arg(long, conflicts_with = "confirm", requires = "mode")]
+        auto: bool,
+        #[arg(value_parser = ["on", "off"], requires = "auto")]
+        mode: Option<String>,
+        /// Folder containing HANDOFF.md and log.md (relative to the session folder).
+        #[arg(long, requires = "auto")]
+        state: Option<std::path::PathBuf>,
+        /// Confirm ending the original session after its replacement is ready.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Export the work in a session as a portable checkpoint.
     Checkpoint {
         session: String,
@@ -144,7 +159,8 @@ enum Cmd {
     /// [show|set KIND AGENT MODEL EFFORT|reset]` edits work-kind rules;
     /// `styr config sizes bias [light|balanced|strong]` controls automatic sizing;
     /// `styr config tasks agents-to-people on|off` (allow agents to route tasks to
-    /// people or teams).
+    /// people or teams); `styr config long-session` (context windows, turn-cost
+    /// thresholds and cache lifetimes).
     Config {
         key: String,
         value: Option<String>,
@@ -1088,6 +1104,28 @@ fn main() -> Result<()> {
                 Some(AllowCmd::On) => {
                     expect_ok(call(Request::SetLearnApprovals { on: true })?)?;
                     println!("Always-allow rules are on.");
+                }
+            }
+        }
+        Cmd::Fresh { session, confirm, auto, mode, state } => {
+            let session = resolve_session(&session)?;
+            if auto {
+                let enabled = mode.as_deref() == Some("on");
+                ensure!(enabled || state.is_none(), "--state requires auto fresh on");
+                ensure!(matches!(call(Request::SetAutoFresh { session, enabled, state_folder: state })?, Response::Ok), "unexpected response");
+                println!("Auto fresh {}", if enabled { "on" } else { "off" });
+            } else if let Some(replacement) = confirm {
+                let replacement = resolve_session(&replacement)?;
+                ensure!(matches!(call(Request::ConfirmFresh { session, replacement })?, Response::Ok), "unexpected response");
+                println!("Ended the original session.");
+            } else {
+                let response = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
+                    .with_timeout(Some(std::time::Duration::from_secs(150)))
+                    .call(&Request::FreshSession { session: session.clone() })?;
+                match response {
+                    Response::FreshStarted { replacement } => println!("Started {replacement}. Once it has taken the handoff note, run styr fresh {session} --confirm {replacement} to end the original."),
+                    Response::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected response: {other:?}"),
                 }
             }
         }
@@ -2809,6 +2847,19 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
 
+        "long-session" => {
+            let set = match (value, rest) {
+                (None, []) => None,
+                (Some(name), [value]) => Some((name.to_owned(), value.clone())),
+                (Some("window"), [model, tokens]) => Some((format!("window:{model}"), tokens.clone())),
+                _ => bail!("usage: styr config long-session [context-percent|cost-per-turn|large-context-tokens|claude-cache-minutes|codex-cache-minutes VALUE | window MODEL TOKENS]"),
+            };
+            let Response::LongSessionConfig { text } = call(Request::LongSessionConfig { set })? else {
+                bail!("unexpected response");
+            };
+            print!("{text}");
+            Ok(())
+        }
         "routing" => {
             let (set, reset) = match (value, rest) {
                 (None | Some("show"), []) => (None, false),
@@ -3014,6 +3065,22 @@ mod tests {
         );
         // Older daemons omit the additive fields.
         assert_eq!(auto_pick_line(true, None, None), None);
+    }
+
+    #[test]
+    fn fresh_cli_and_auto_state_folder() {
+        let Cmd::Fresh { session, auto, mode, state, confirm } =
+            Cli::try_parse_from(["styr", "fresh", "--auto", "S", "on", "--state", "/tmp/state"]).unwrap().cmd
+        else { panic!("fresh command") };
+        assert_eq!(session, "S");
+        assert!(auto);
+        assert_eq!(mode.as_deref(), Some("on"));
+        assert_eq!(state, Some("/tmp/state".into()));
+        assert!(confirm.is_none());
+        assert!(Cli::try_parse_from(["styr", "fresh", "S"]).is_ok());
+        assert!(Cli::try_parse_from(["styr", "fresh", "S", "--confirm", "N"]).is_ok());
+        assert!(Cli::try_parse_from(["styr", "fresh", "--auto", "S", "off"]).is_ok());
+        assert!(Cli::try_parse_from(["styr", "fresh", "--auto", "S"]).is_err());
     }
 
     #[test]

@@ -229,8 +229,16 @@ struct SessionDetailView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let title = summary?.formTitle {
-                SessionFormBanner(title: title, session: sessionId, connection: connection)
+            VStack(spacing: 0) {
+                if let title = summary?.formTitle {
+                    SessionFormBanner(title: title, session: sessionId, connection: connection)
+                }
+                if let summary, summary.longSession != nil {
+                    LongSessionBanner(summary: summary, connection: connection) { target in
+                        if let openInFamily { openInFamily(target) }
+                        else { machines.open(session: target) }
+                    }
+                }
             }
         }
         .safeAreaInset(edge: .bottom) {

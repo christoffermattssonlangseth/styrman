@@ -139,11 +139,12 @@ async fn prompts_sent_while_busy_are_queued_for_the_next_stop() {
         }
     }
     assert_eq!(positions, vec![1, 2]);
-    // Next stop: the queued prompt goes out immediately, oldest first.
+    // Next stop: both queued phone prompts go out in one turn, oldest first.
     let started = Instant::now();
-    assert_wakes(&spawn_hook(&d, stop_wait("s2")).await.unwrap(), "first");
+    assert_wakes(&spawn_hook(&d, stop_wait("s2")).await.unwrap(), "first\n\nsecond");
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert_wakes(&spawn_hook(&d, stop_wait("s2")).await.unwrap(), "second");
+    assert_eq!(next_remote_message(&mut ws).await, "first");
+    assert_eq!(next_remote_message(&mut ws).await, "second");
     d.stop().await;
 }
 

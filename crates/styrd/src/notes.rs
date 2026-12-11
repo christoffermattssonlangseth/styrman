@@ -383,7 +383,19 @@ pub(super) fn attributed_events(
     }
     events
 }
-pub(super) const HANDOFF_ASK: &str = "Write a short handoff note for the next agent: what was done, what is still open, and key files. Do not repeat background notes, context packs, or Styrman instructions; describe only work in this session. Reply with only the note; do not edit anything. Keep it under 1000 words.";
+pub(crate) const HANDOFF_ASK: &str = "Write a short handoff note for the next agent: what was done, what is still open, key files, and the paths to your plan and log files (if any). Do not repeat background notes, context packs, or Styrman instructions; describe only work in this session. Reply with only the note; do not edit anything. Keep it under 1000 words.";
+
+pub(crate) fn handoff_ask(state: Option<&Path>) -> String {
+    match state {
+        None => HANDOFF_ASK.to_owned(),
+        Some(dir) => HANDOFF_ASK.replace("Reply with only the note; do not edit anything.", &format!(
+            "Update {} with the handoff, then reply with only the note. Do not edit anything else.", dir.join("HANDOFF.md").display())),
+    }
+}
+
+pub(crate) fn is_handoff_prompt(text: &str) -> bool {
+    text.starts_with("Write a short handoff note for the next agent:")
+}
 
 use super::context_packs::{cap, scope};
 use crate::peers::{AskOutcome, wait_for_reply};
@@ -472,6 +484,14 @@ impl Daemon {
         session: &SessionId,
         timeout: Duration,
     ) -> Result<String> {
+        self.collect_handoff(session, HANDOFF_ASK, timeout, false).await
+    }
+
+    pub(super) async fn request_fresh_handoff(self: &Arc<Self>, session: &SessionId, ask: &str) -> Result<String> {
+        self.collect_handoff(session, ask, Duration::from_secs(90), true).await
+    }
+
+    async fn collect_handoff(self: &Arc<Self>, session: &SessionId, ask: &str, timeout: Duration, allow_nonrepo: bool) -> Result<String> {
         ensure!(
             self.handoff_in_flight
                 .lock()
@@ -485,9 +505,10 @@ impl Daemon {
             prompt_id: crate::launcher::random_hex(),
         };
         let mut bus = self.subscribe();
-        let (repo, area, agent) = {
+        let (scope, agent) = {
             let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
             let summary = self.summary(session)?.context("unknown session")?;
+            ensure!(self.handoff_can_collect(session), "a cache decision is holding prompts for this session");
             ensure!(
                 summary.status == styr_core::SessionStatus::Waiting
                     && !self.terminals.has_pending_prompt(session)
@@ -499,26 +520,29 @@ impl Daemon {
                 "session is not accepting prompts"
             );
             let saved_area = self.lock().store.session_area(session)?;
-            let (repo, area) = match saved_area {
-                Some(scope) => scope,
+            let resolved_scope = match saved_area {
+                Some(scope) => Some(scope),
                 None => {
                     let cwd = summary
                         .cwd
                         .as_deref()
                         .context("session has no repository folder")?;
-                    let (repo, area, _) = scope(cwd, None)?;
-                    (repo, area)
+                    match scope(cwd, None) {
+                        Ok((repo, area, _)) => Some((repo, area)),
+                        Err(_) if allow_nonrepo => None,
+                        Err(err) => return Err(err),
+                    }
                 }
             };
             self.send_prompt_once(
                 session,
-                HANDOFF_ASK,
+                ask,
                 "cli".into(),
                 Some(request.prompt_id.clone()),
             )?;
-            (repo, area, summary.agent)
+            (resolved_scope, summary.agent)
         };
-        let outcome = wait_for_reply(&mut bus, session, HANDOFF_ASK, timeout, None).await;
+        let outcome = wait_for_reply(&mut bus, session, ask, timeout, None).await;
         // HandoffRequest drops any still-queued prompt on timeout or disconnect.
         let text = match outcome {
             AskOutcome::Reply(text)
@@ -529,9 +553,11 @@ impl Daemon {
             _ => bail!("agent did not return a handoff note"),
         };
         ensure!(!text.is_empty(), "agent did not return a handoff note");
-        self.lock()
-            .store
-            .save_handoff(session, &repo, &area, agent.as_str(), &text, now_ms())?;
+        if let Some((repo, area)) = scope {
+            self.lock()
+                .store
+                .save_handoff(session, &repo, &area, agent.as_str(), &text, now_ms())?;
+        }
         Ok(text)
     }
 }

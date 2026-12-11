@@ -169,3 +169,31 @@ mod token_usage_tests {
         assert_eq!(new["estimated_usd"], old["estimated_usd"]);
     }
 }
+
+/// Kept in session summaries so reconnecting phones receive outstanding decisions.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LongSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheOffer>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preparing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replacement_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_prompt_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheOffer {
+    pub id: String,
+    pub context_tokens: u64,
+    pub deadline_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_usd: Option<f64>,
+}

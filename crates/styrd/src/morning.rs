@@ -593,6 +593,9 @@ mod tests {
             form_title: None,
             token_usage: None,
             ladder: None,
+            long_session: None,
+            auto_fresh: false,
+            fresh_state_folder: None,
             size: None,
         }
     }

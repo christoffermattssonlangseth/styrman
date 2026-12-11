@@ -729,3 +729,15 @@ Design details and the reasoning behind them are in [`docs/design.md`](design.md
 | **Fail-open** | `styr hook` exits 0 and prints nothing unless the daemon answers. If `styrd` is down, every agent behaves exactly as it would without Styrman. |
 | **Third parties** | The only one is Apple's push service, which sees "Claude · repo" text unless you turn details on. There's no relay and no account. |
 
+
+### Fresh sessions and cache-aware resume
+
+A long idle conversation can offer **Start fresh with a handoff note** after
+a turn. The same action is available as `styr fresh <session>`. The new
+session takes the note and crew; the original is not ended until you confirm.
+An old, large context can also cause a prompt to be held for up to two minutes
+while you choose Resume or Start fresh. Styrman-started helpers handle these
+decisions automatically; a lead can opt in with
+`styr fresh --auto <session> on` (optionally `--state <dir>` for its persistent
+handoff/log folder). See [Usage balancing](usage.md#long-sessions-and-fresh-handoffs)
+for the thresholds, model-window table and cache settings.
