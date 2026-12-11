@@ -17,6 +17,7 @@ struct WorkbenchView: View {
     @State private var conversationFocusGeneration = 0
     @State private var query = ""
     @State private var sheet: Sheet?
+    @State private var activeTask: ActiveTask?
     @State private var dragging: WorkbenchTab?
     @FocusState private var paletteFocused: Bool
     /// Optional deterministic check output for offline render fixtures.
@@ -74,6 +75,18 @@ struct WorkbenchView: View {
         }
         .background { shortcuts }
         .waitingSheet(item: $sheet, onDismiss: { conversationFocusGeneration += 1 }) { item in sheetView(item) }
+        .waitingSheet(item: $activeTask, onDismiss: { conversationFocusGeneration += 1 }) { active in
+            TaskSheet(task: active.task, initialDetail: active.initialDetail)
+                .environment(active.connection)
+                .macSheet(width: 540, height: 700)
+        }
+        .modifier(TaskNotificationRouting(openTask: { active in
+            sheet = nil
+            activeTask = active
+        }, openInbox: {
+            activeTask = nil
+            sheet = .inbox
+        }))
         .waitingPresentation(
             sessionId: tabs.selected?.kind == .conversation ? tabs.selected?.session : nil,
             onDismiss: { conversationFocusGeneration += 1 }

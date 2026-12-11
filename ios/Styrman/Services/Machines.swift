@@ -32,6 +32,22 @@ final class Machines {
     }
     var requestedDeck: RequestedDeck?
 
+    struct RequestedTask: Equatable, Sendable {
+        let id: String
+        let machine: String?
+
+        init?(category: String, payload: [AnyHashable: Any]) {
+            let task = payload["task"] as? String
+            guard category == "TASK" || task != nil,
+                  let id = (task?.isEmpty == false ? task : nil) ?? (payload["request"] as? String),
+                  !id.isEmpty else { return nil }
+            self.id = id
+            let machine = payload["machine"] as? String
+            self.machine = machine?.isEmpty == false ? machine : nil
+        }
+    }
+    var requestedTask: RequestedTask?
+
     struct RequestedJob: Identifiable, Equatable, Sendable {
         let id: String
         let machine: String?
@@ -314,6 +330,14 @@ final class Machines {
             return c
         }
         return current
+    }
+
+    func connections(forTask request: RequestedTask) -> [DaemonConnection] {
+        if let machine = request.machine {
+            return all.filter { $0.credentials?.deviceId == machine }
+        }
+        // APNs can omit the machine. The task id can be looked up on each paired Mac.
+        return all
     }
 
     /// All open card decks across connected machines, newest first.

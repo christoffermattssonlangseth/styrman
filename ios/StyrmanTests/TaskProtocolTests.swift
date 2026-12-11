@@ -6,6 +6,28 @@ import Testing
 /// type, queue order, form validation, claim rules and the 404 fallback.
 @Suite("TaskProtocol")
 struct TaskProtocolTests {
+    @Test func taskPushUsesRequestAndMachine() throws {
+        let task = try #require(Machines.RequestedTask(
+            category: "TASK", payload: ["request": "t1", "machine": "mac-2"]
+        ))
+        #expect(task.id == "t1")
+        #expect(task.machine == "mac-2")
+    }
+
+    @Test func taskPushCanUseExplicitTaskField() throws {
+        let task = try #require(Machines.RequestedTask(
+            category: "", payload: ["task": "t1", "machine": ""]
+        ))
+        #expect(task.id == "t1")
+        #expect(task.machine == nil)
+    }
+
+    @Test func taskPushLeavesOtherPayloadsToExistingRoutes() {
+        #expect(Machines.RequestedTask(category: "TASK", payload: ["session": "s1"]) == nil)
+        #expect(Machines.RequestedTask(category: "TASK", payload: ["request": ""]) == nil)
+        #expect(Machines.RequestedTask(category: "DECK", payload: ["request": "d1"]) == nil)
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
         try TasksJSON.decoder.decode(type, from: Data(json.utf8))
     }

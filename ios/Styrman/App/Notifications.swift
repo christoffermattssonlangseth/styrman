@@ -37,6 +37,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         didSet {
             openPendingSession()
             openPendingDeck()
+            openPendingTask()
             openPendingJob()
         }
     }
@@ -46,6 +47,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
     private var pendingSession: (id: String, machine: String?)?
     private var pendingJob: Machines.RequestedJob?
     private var pendingDeck: (id: String, machine: String?)?
+    private var pendingTask: Machines.RequestedTask?
 
     private func openPendingSession() {
         guard let machines, let p = pendingSession else { return }
@@ -63,6 +65,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         guard let machines, let d = pendingDeck else { return }
         pendingDeck = nil
         machines.open(deck: d.id, machine: d.machine)
+    }
+
+    private func openPendingTask() {
+        guard let machines, let pendingTask else { return }
+        self.pendingTask = nil
+        machines.requestedTask = pendingTask
     }
 
     func application(_ application: UIApplication,
@@ -110,6 +118,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             UNNotificationCategory(identifier: "SHARED", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "DECK", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Cards to review", options: []),
+            UNNotificationCategory(identifier: "TASK", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Task for you", options: []),
             UNNotificationCategory(identifier: "HANDOFF", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Handed you an item", options: []),
             UNNotificationCategory(identifier: "JOB", actions: [], intentIdentifiers: [],
@@ -294,6 +304,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
            info["request"] is String {
             await MainActor.run {
                 self.machines?.requestedInbox = true
+            }
+            return
+        }
+        if let task = Machines.RequestedTask(category: content.categoryIdentifier, payload: info) {
+            await MainActor.run {
+                self.pendingTask = task
+                self.openPendingTask()
             }
             return
         }

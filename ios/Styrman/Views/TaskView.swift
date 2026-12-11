@@ -59,7 +59,7 @@ final class TaskController {
     func image(_ n: Int, slot: Int) -> UIImage? { images[Self.key(n, slot)] }
     func imageFailed(_ n: Int, slot: Int) -> Bool { failedImages.contains(Self.key(n, slot)) }
 
-    func load() async {
+    func load(initialDetail: TaskDetail? = nil) async {
         guard let connection else {
             loadError = "Not connected to a Mac."
             isLoading = false
@@ -68,7 +68,12 @@ final class TaskController {
         isLoading = true
         loadError = nil
         do {
-            let d = try await connection.fetchTask(taskId)
+            let d: TaskDetail
+            if let initialDetail {
+                d = initialDetail
+            } else {
+                d = try await connection.fetchTask(taskId)
+            }
             detail = d
             let first = d.firstUnansweredIndex
             index = min(first, max(0, d.items.count - 1))
@@ -183,6 +188,7 @@ struct TaskView: View {
     let taskId: String
     let titleHint: String?
     var fixtureController: TaskController? = nil
+    var initialDetail: TaskDetail? = nil
 
     @State private var controller: TaskController?
     @State private var showHandoff = false
@@ -212,7 +218,7 @@ struct TaskView: View {
             guard fixtureController == nil, controller == nil else { return }
             let c = TaskController(taskId: taskId, connection: connection)
             controller = c
-            await c.load()
+            await c.load(initialDetail: initialDetail)
         }
         .onDisappear { controller?.release() }
         .sheet(isPresented: $showHandoff) {

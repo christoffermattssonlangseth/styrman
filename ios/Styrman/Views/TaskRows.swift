@@ -5,21 +5,82 @@
 import SwiftUI
 
 /// A task to open, with the Mac it lives on.
-struct ActiveTask: Identifiable {
+struct ActiveTask: Identifiable, Sendable {
     let task: TaskSummary
     let connection: DaemonConnection
+    var initialDetail: TaskDetail? = nil
     var id: String { task.id }
 }
 
 /// Opens one task: a swipe task in the existing deck screen, the rest in `TaskView`.
 struct TaskSheet: View {
     let task: TaskSummary
+    var initialDetail: TaskDetail? = nil
 
     var body: some View {
         if task.kind == .swipe {
-            DeckView(deckId: task.id, titleHint: task.title, viaTasks: true)
+            DeckView(deckId: task.id, titleHint: task.title, viaTasks: true, initialDetail: initialDetail?.asDeckDetail)
         } else {
-            TaskView(taskId: task.id, titleHint: task.title)
+            TaskView(taskId: task.id, titleHint: task.title, initialDetail: initialDetail)
+        }
+    }
+}
+
+/// Resolves task pushes in either session layout, keeping the request pending while its Mac connects.
+struct TaskNotificationRouting: ViewModifier {
+    @Environment(Machines.self) private var machines
+    let openTask: (ActiveTask) -> Void
+    let openInbox: () -> Void
+
+    private struct Lookup: Equatable {
+        let request: Machines.RequestedTask
+        let connected: [DaemonConnection]
+        let waiting: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.request == rhs.request && lhs.waiting == rhs.waiting
+                && lhs.connected.map(ObjectIdentifier.init) == rhs.connected.map(ObjectIdentifier.init)
+        }
+    }
+
+    private var lookup: Lookup? {
+        guard let request = machines.requestedTask else { return nil }
+        let candidates = machines.connections(forTask: request).filter { $0.humanTasksSupported != false }
+        return Lookup(
+            request: request,
+            connected: candidates.filter { $0.state == .connected },
+            waiting: candidates.contains { $0.state != .connected && $0.state != .unauthorized }
+        )
+    }
+
+    func body(content: Content) -> some View {
+        let lookup = lookup
+        content.task(id: lookup) {
+            guard let lookup else { return }
+            let active = await fetchTask(for: lookup)
+            // A newer tap or a connection change can arrive while the detail is loading.
+            guard !Task.isCancelled, self.lookup == lookup else { return }
+            if active == nil && lookup.waiting { return }
+            machines.requestedTask = nil
+            if let active, active.task.isOpen { openTask(active) } else { openInbox() }
+        }
+    }
+
+    private func fetchTask(for lookup: Lookup) async -> ActiveTask? {
+        await withTaskGroup(of: ActiveTask?.self) { group in
+            for connection in lookup.connected {
+                group.addTask { [id = lookup.request.id] in
+                    guard let detail = try? await connection.fetchTask(id) else { return nil }
+                    return ActiveTask(task: detail.summary, connection: connection, initialDetail: detail)
+                }
+            }
+            for await active in group {
+                if let active {
+                    group.cancelAll()
+                    return active
+                }
+            }
+            return nil
         }
     }
 }
