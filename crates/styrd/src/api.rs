@@ -2483,6 +2483,7 @@ impl Connection {
                             area: None,
                             include_handoffs: true,
                             background: None,
+                            pack_notice: None,
                             detached: false,
                         },
                         false,

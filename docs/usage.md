@@ -93,14 +93,17 @@ count). These are historical task context, not approved shared rules.
 - `styr pack <repo> --area <path-or-name>` prepares or prints a cached context
   pack using an installed strong agent through the usage queue, in a detached
   tmux session (no visible terminal). Only one pack per repo and area may be
-  prepared at a time; if the queue cannot start it within the request
+  prepared at a time; concurrent requests for that repo and area wait for
+  and share its result. If the queue cannot start it within the request
   timeout, the pending start is canceled.
 - `styr new claude --area src --pack "implement the change"` prepares or reuses
   that pack and includes it as Styrman background in the new agent's first
-  prompt with the task (not on a usage-queue relaunch). The
-  worker defaults to small unless you specify a size, model or effort. The
-  explicit `--area` and `--pack` flags currently apply to ordinary starts,
-  not `--worktree` starts.
+  prompt with the task (not on a usage-queue relaunch). If the pack fails or
+  times out, the session starts without it and shows a Styrman notice
+  explaining why. If the requested area cannot be resolved, the session
+  starts without the area as well. The worker defaults to small unless you
+  specify a size, model or effort. The explicit `--area` and `--pack` flags
+  currently apply to ordinary starts, not `--worktree` starts.
 
 The pack contains relevant files and functions, how they fit together, repo
 rules, the test command, and pitfalls. It is capped at 8,000 UTF-8 bytes

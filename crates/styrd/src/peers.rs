@@ -201,6 +201,7 @@ impl Daemon {
                     area: None,
                     include_handoffs: false,
                     background: None,
+                    pack_notice: None,
                     detached: false,
                 };
                 let daemon = self.clone();
@@ -396,6 +397,7 @@ impl Daemon {
         terminal: bool,
         area: Option<String>,
         background: Option<String>,
+        pack_notice: Option<String>,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -425,6 +427,7 @@ impl Daemon {
                 area,
                 include_handoffs: true,
                 background,
+                pack_notice,
                 detached: false,
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {

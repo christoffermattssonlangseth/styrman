@@ -150,7 +150,8 @@ pub struct Daemon {
     pub(crate) jobs: jobs::Jobs,
     /// Explore nights' running sessions and their unattended rules (`night_explore.rs`).
     pub(crate) explore: night::explore::Explore,
-    pack_in_flight: Mutex<HashSet<(String, String)>>,
+    pack_in_flight:
+        Mutex<HashMap<(String, String), tokio::sync::watch::Sender<context_packs::PackResult>>>,
     handoff_in_flight: Mutex<HashSet<SessionId>>,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
@@ -3296,6 +3297,7 @@ impl Daemon {
                     terminal,
                     None,
                     None,
+                    None,
                 )
                 .await
             }
@@ -3313,17 +3315,10 @@ impl Daemon {
                 wait_ok,
                 terminal,
             } => {
-                let background = if pack {
-                    match self.context_pack(&cwd, area.as_deref()).await {
-                        Ok(context) => Some(format!("Context pack (background):\n{context}")),
-                        Err(error) => {
-                            return Response::Error {
-                                message: format!("{error:#}"),
-                            };
-                        }
-                    }
+                let (background, pack_notice) = if pack {
+                    context_packs::pack_background(self.context_pack(&cwd, area.as_deref()).await)
                 } else {
-                    None
+                    (None, None)
                 };
                 self.start_cli_request(
                     agent,
@@ -3346,6 +3341,7 @@ impl Daemon {
                     terminal,
                     area,
                     background,
+                    pack_notice,
                 )
                 .await
             }
