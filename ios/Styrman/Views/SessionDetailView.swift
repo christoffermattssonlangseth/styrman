@@ -49,6 +49,7 @@ struct SessionDetailView: View {
     @State private var atBottom = true
     /// Whether you're scrolling (dragging, or it's still gliding).
     @State private var scrollPhase: ScrollPhase = .idle
+    private var userScrolling: Bool { scrollPhase == .interacting || scrollPhase == .decelerating }
     /// How many of the latest rows to draw (more with "Show earlier"). It opens
     /// with the newest few, so switching sessions is instant, and fills in the rest
     /// above, out of sight, a moment later.
@@ -97,10 +98,8 @@ struct SessionDetailView: View {
     }
 
     private func latestReply(_ timeline: SessionTimeline) -> (id: String, text: String)? {
-        for item in timeline.items.reversed() {
-            if case .assistant(let id, let text, _) = item { return (id, text) }
-        }
-        return nil
+        // Observes replies only: reading the items redrew this view for every event.
+        timeline.latestReply
     }
 
     /// Walk mode, switched on: catch up with where the session is (a request to
@@ -352,9 +351,11 @@ struct SessionDetailView: View {
                 }
             }
             // Open at the end. As content grows: at the end, stay at the end (smoothly,
-            // no jump per update); scrolled up, don't move what you're reading.
+            // no jump per update); scrolled up, don't move what you're reading. Nor
+            // while your finger moves it (or it glides): rows arriving then slid the
+            // conversation under your finger; it follows again once it comes to rest.
             .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(atBottom ? .bottom : .top, for: .sizeChanges)
+            .defaultScrollAnchor(atBottom && !userScrolling ? .bottom : .top, for: .sizeChanges)
             .onScrollPhaseChange { _, phase in scrollPhase = phase }
             // At the end or not, from where it's scrolled. Not while content grows:
             // a reply or tool card arriving makes the view look scrolled up for a
@@ -367,7 +368,7 @@ struct SessionDetailView: View {
             } action: { old, new in
                 // Your scrolling counts; the jump's own animation (passing through
                 // "not at the end") doesn't.
-                let yours = scrollPhase == .interacting || scrollPhase == .decelerating
+                let yours = userScrolling
                 if new.near || yours || (scrollPhase == .idle && new.height == old.height) { atBottom = new.near }
                 if atBottom, scrollPhase == .idle, new.height > old.height, !new.atEnd {
                     proxy.scrollTo("bottom", anchor: .bottom)
@@ -443,8 +444,10 @@ struct SessionDetailView: View {
                 proxy.scrollTo(id, anchor: .top)
             }
             // Only the latest `shown` rows are drawn. Scrolled up, a new row must not
-            // push the oldest out at the top: that moves what you're reading.
-            .onChange(of: timeline.conversationHistory.rows.count) { old, new in
+            // push the oldest out at the top: that moves what you're reading. Counted
+            // in the rows drawn: text first folds steps and remarks into a turn's work
+            // line, so counting the history's rows drew extra rows in at the top.
+            .onChange(of: rowCount(timeline, summary: summary)) { old, new in
                 if !atBottom, new > old { shown += new - old }
             }
             // Switching sessions without recreating the ScrollView: land at the bottom.
@@ -477,92 +480,24 @@ struct SessionDetailView: View {
     }
 
     private func messages(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind, latestReplyId: String?) -> some View {
-            // Keep history paginated and materialize only visible rows.
-            conversationStack {
-                // The actions under the latest reply wait until the turn is over: moving them
-                // from reply to reply while it works would shift everything each time.
-                let busy = summary?.status == .working || summary?.status == .needsApproval
-                let latest = busy ? nil : latestReplyId
-                let history = timeline.conversationHistory
-                // Text first: your message and the agent's answer, the work between them one line.
-                let textRows = textFirst ? timeline.textRows(working: busy) : nil
-                let rows: [DisplayRow] = textRows == nil ? history.rows : []
-                let count = textRows?.count ?? rows.count
-                if count > shown {
-                    Button("Show earlier") {
-                        // A few messages more, and the one you were at stays put.
-                        keepAt = textRows?.suffix(shown).first?.id ?? rows.suffix(shown).first?.id
-                        shown += Self.earlier
-                    }
-                        .font(.footnote.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                if let textRows {
-                    let lastWork = textRows.last { if case .work = $0 { true } else { false } }?.id
-                    ForEach(textRows.suffix(shown)) { row in
-                        switch row {
-                        case .item(let item):
-                            TimelineRow(item: item, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
-                                        latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
-                        case .work(let id, let items):
-                            WorkLine(items: items, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
-                                     duration: TextRow.turnDuration(for: id, in: textRows),
-                                     turnSeq: TextRow.turnSeq(for: id, in: textRows),
-                                     running: summary?.status == .working && id == lastWork).id(id)
-                        }
-                    }
-                }
-                ForEach(rows.suffix(shown)) { row in
-                    switch row {
-                    case .item(let item):
-                        TimelineRow(item: item, cwd: summary?.cwd, sessionId: sessionId, agent: agent,
-                                    latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
-                    case .tools(let id, let tools) where terminalLook:
-                        // A terminal shows every call, not a summary of the run.
-                        LazyVStack(alignment: .leading, spacing: 4) {
-                            ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: summary?.cwd, agent: agent) }
-                        }
-                        .id(id)
-                    case .tools(let id, let tools):
-                        StepsRow(tools: tools, cwd: summary?.cwd).id(id)
-                    }
-                }
-                ForEach(timeline.pending) { p in
-                    PendingPromptRow(prompt: p, retry: connection.state == .connected
-                                     ? { connection.retryPrompt(session: sessionId, p.id) } : nil, agent: agent) {
-                        connection.dismissPending(session: sessionId, p.id)
-                    }
-                }
-                if summary?.status == .working {
-                    // The live reply as it streams, in both looks (it smooths text coming in;
-                    // the raw preview the terminal look drew instead flickered and jumped).
-                    LiveConversationTail(timeline: timeline, agent: agent, cwd: summary?.cwd,
-                                         lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
-                }
-                if !timeline.runningTasks.isEmpty {
-                    RunningTasksLink(timeline: timeline, cwd: summary?.cwd).id("tasks")
-                }
-                if timeline.isLive && !timeline.hasContent && timeline.pending.isEmpty {
-                    VStack(spacing: 6) {
-                        Image(systemName: "ellipsis.bubble").font(.title2).foregroundStyle(.tertiary)
-                        Text("Nothing yet").font(.headline)
-                        Text("Prompts, tool calls and replies show up here as they happen.")
-                            .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity).padding(.top, 40)
-                }
-                Color.clear.frame(height: 1).id("bottom")
-            }
-            .environment(\.terminalLook, terminalLook)
-            .environment(\.terminalFont, terminalSize.font)
+        // Its own view, compared by value: it redraws when the conversation changes
+        // (at most 4 times a second in a big session), not with every redraw of this
+        // view (a session's status line, any session's update, the input bar).
+        ConversationRows(timeline: timeline, sessionId: sessionId, agent: agent, status: summary?.status,
+                         cwd: summary?.cwd, latestReplyId: latestReplyId, textFirst: textFirst,
+                         terminalLook: terminalLook, shown: shown) { keep in
+            // A few messages more, and the one you were at stays put.
+            keepAt = keep
+            shown += Self.earlier
+        }
+        .equatable()
+        .environment(\.terminalLook, terminalLook)
+        .environment(\.terminalFont, terminalSize.font)
     }
 
-    @ViewBuilder
-    private func conversationStack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        // Plain, not lazy, in both looks: a lazy stack anchored to the bottom left the
-        // scroll position past the content after rows expanded (a blank screen).
-        VStack(alignment: .leading, spacing: terminalLook ? 5 : 12, content: content)
+    /// How many rows the conversation has in the current look (what `shown` counts).
+    private func rowCount(_ timeline: SessionTimeline, summary: SessionSummary?) -> Int {
+        ConversationRows.rowCount(timeline, textFirst: textFirst, status: summary?.status)
     }
 
     /// The session whose goal brief this one shares: its asker, if it's a helper.
@@ -1049,6 +984,7 @@ struct SessionDetailView: View {
                 }
                 if summary.acceptsPrompts {
                     Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName,
+                             folder: summary.cwd,
                              walk: walk, voiceControls: voiceControls,
                              canStop: summary.hasLiveControls,
                              usage: connection.usage?.first { $0.agent == summary.agent },
@@ -1058,6 +994,9 @@ struct SessionDetailView: View {
                              prefill: $composerPrefill,
                              focusBlocked: composerBlocked, focusGeneration: composerFocusGeneration, previousAgent: agentAction(-1), nextAgent: agentAction(1),
                              agentTargets: [agentTarget(-1) ?? "", agentTarget(1) ?? ""])
+                        // Redrawn only when what it shows changes: not for every event of
+                        // the session (its text is its own; see `Composer.==`).
+                        .equatable()
                         .onChange(of: speaker.autoRead) { _, on in
                             // Turning it on reads the latest reply, so you hear where things are.
                             if on, let r = latestReply(timeline) { speaker.speak(r.text, id: r.id, agent: summary.agent) }
@@ -1088,6 +1027,116 @@ struct SessionDetailView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The conversation's rows. Compared by value (see `messages`): what it shows comes
+/// from the timeline it observes and these inputs, so a redraw of the session view
+/// for anything else (a keystroke's draft, a status line, another session) skips it.
+struct ConversationRows: View, Equatable {
+    @Environment(DaemonConnection.self) private var connection
+    let timeline: SessionTimeline
+    let sessionId: String
+    let agent: AgentKind
+    let status: SessionStatus?
+    let cwd: String?
+    let latestReplyId: String?
+    let textFirst: Bool
+    let terminalLook: Bool
+    /// How many of the latest rows to draw.
+    let shown: Int
+    /// "Show earlier": the row on top now, to keep in place.
+    let showEarlier: (String?) -> Void
+
+    /// How many rows it has in this look: what "Show earlier" and `shown` count.
+    static func rowCount(_ timeline: SessionTimeline, textFirst: Bool, status: SessionStatus?) -> Int {
+        let busy = status == .working || status == .needsApproval
+        return textFirst ? timeline.textRows(working: busy).count : timeline.conversationHistory.rows.count
+    }
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.timeline === b.timeline && a.sessionId == b.sessionId && a.agent == b.agent && a.status == b.status
+            && a.cwd == b.cwd && a.latestReplyId == b.latestReplyId && a.textFirst == b.textFirst
+            && a.terminalLook == b.terminalLook && a.shown == b.shown
+    }
+
+    var body: some View {
+        // Plain, not lazy, in both looks: a lazy stack anchored to the bottom left the
+        // scroll position past the content after rows expanded (a blank screen).
+        VStack(alignment: .leading, spacing: terminalLook ? 5 : 12) {
+            // The actions under the latest reply wait until the turn is over: moving them
+            // from reply to reply while it works would shift everything each time.
+            let busy = status == .working || status == .needsApproval
+            let latest = busy ? nil : latestReplyId
+            let history = timeline.conversationHistory
+            // Text first: your message and the agent's answer, the work between them one line.
+            let textRows = textFirst ? timeline.textRows(working: busy) : nil
+            let rows: [DisplayRow] = textRows == nil ? history.rows : []
+            let count = textRows?.count ?? rows.count
+            if count > shown {
+                Button("Show earlier") {
+                    showEarlier(textRows?.suffix(shown).first?.id ?? rows.suffix(shown).first?.id)
+                }
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            if let textRows {
+                let lastWork = textRows.last { if case .work = $0 { true } else { false } }?.id
+                ForEach(textRows.suffix(shown)) { row in
+                    switch row {
+                    case .item(let item):
+                        TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
+                                    latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
+                    case .work(let id, let items):
+                        WorkLine(items: items, cwd: cwd, sessionId: sessionId, agent: agent,
+                                 duration: TextRow.turnDuration(for: id, in: textRows),
+                                 turnSeq: TextRow.turnSeq(for: id, in: textRows),
+                                 running: status == .working && id == lastWork).id(id)
+                    }
+                }
+            }
+            ForEach(rows.suffix(shown)) { row in
+                switch row {
+                case .item(let item):
+                    TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
+                                latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
+                case .tools(let id, let tools) where terminalLook:
+                    // A terminal shows every call, not a summary of the run.
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: cwd, agent: agent) }
+                    }
+                    .id(id)
+                case .tools(let id, let tools):
+                    StepsRow(tools: tools, cwd: cwd).id(id)
+                }
+            }
+            ForEach(timeline.pending) { p in
+                PendingPromptRow(prompt: p, retry: connection.state == .connected
+                                 ? { connection.retryPrompt(session: sessionId, p.id) } : nil, agent: agent) {
+                    connection.dismissPending(session: sessionId, p.id)
+                }
+            }
+            if status == .working {
+                // The live reply as it streams, in both looks (it smooths text coming in;
+                // the raw preview the terminal look drew instead flickered and jumped).
+                LiveConversationTail(timeline: timeline, agent: agent, cwd: cwd,
+                                     lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
+            }
+            if !timeline.runningTasks.isEmpty {
+                RunningTasksLink(timeline: timeline, cwd: cwd).id("tasks")
+            }
+            if timeline.isLive && !timeline.hasContent && timeline.pending.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "ellipsis.bubble").font(.title2).foregroundStyle(.tertiary)
+                    Text("Nothing yet").font(.headline)
+                    Text("Prompts, tool calls and replies show up here as they happen.")
+                        .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity).padding(.top, 40)
+            }
+            Color.clear.frame(height: 1).id("bottom")
         }
     }
 }
@@ -2066,7 +2115,7 @@ enum ComposerStop {
 }
 
 /// Message box at the bottom of a session.
-struct Composer: View {
+struct Composer: View, Equatable {
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
     @Environment(\.terminalAccent) private var terminalAccent
@@ -2074,6 +2123,9 @@ struct Composer: View {
     let sessionId: String
     let status: SessionStatus
     let agent: String
+    /// The session's folder (for ideas kept for it). Passed in: reading the session
+    /// list here redrew the box whenever any session changed.
+    var folder: String? = nil
     /// Walk mode: it starts dictation here, and has the box send or drop it.
     let walk: WalkMode?
     let voiceControls: () -> WalkMode
@@ -2134,6 +2186,19 @@ struct Composer: View {
     /// Registration token for ⌘V image paste while this box is active.
     @State private var pasteToken = UUID()
     #endif
+
+    /// What the session view hands in, compared so its redraws (every event of a
+    /// working agent) don't redraw the box under your typing. The actions are left
+    /// out: they change with `agentTargets`, `walk` and `sessionId`, which are compared.
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.sessionId == b.sessionId && a.status == b.status && a.agent == b.agent && a.folder == b.folder
+            && a.walk === b.walk && a.canStop == b.canStop
+            && a.usage?.id == b.usage?.id && a.usage?.observedAtMs == b.usage?.observedAtMs
+            && a.usage?.windows.count == b.usage?.windows.count
+            && a.model == b.model && a._prefill.wrappedValue == b._prefill.wrappedValue
+            && a.focusBlocked == b.focusBlocked && a.focusGeneration == b.focusGeneration
+            && a.agentTargets == b.agentTargets
+    }
 
     /// Text goes even while the Mac isn't connected (it waits on the phone);
     /// attachments must be uploaded first.
@@ -2243,7 +2308,7 @@ struct Composer: View {
 
             // Ideas kept for later: one goes into this box.
             if !connection.isDemo {
-                IdeasButton(folder: connection.sessions.first { $0.id == sessionId }?.cwd,
+                IdeasButton(folder: folder,
                             machine: connection.credentials?.deviceId) { idea in
                     text = text.isEmpty ? idea : text + "\n" + idea
                     focused = true
