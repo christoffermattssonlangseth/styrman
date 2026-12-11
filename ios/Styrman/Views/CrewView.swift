@@ -163,30 +163,16 @@ struct CrewStripView: View {
     @State private var destination: String?
     @State private var coverTarget: String?
 
-    @State private var keyboardVisible = false
-
     var body: some View {
         VStack(spacing: 0) {
             if sizeClass == .compact {
-                if !keyboardVisible {
-                    compactRow
-                    Divider().overlay(Theme.hairline)
-                }
+                compactRow
+                Divider().overlay(Theme.hairline)
             } else {
                 CrewWeb(graph: graph, fixturePhase: fixturePhase, onExpand: { expanded = true })
                     .frame(height: 132)
                 Divider().overlay(Theme.hairline)
             }
-        }
-        // Only the on-screen keyboard hides the row: with a hardware keyboard iOS
-        // still posts these for the slim shortcut bar, and the row vanished for good.
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
-            let screen = (note.object as? UIScreen)?.bounds ?? UIScreen.main.bounds
-            keyboardVisible = frame.height > 150 && frame.minY < screen.maxY - 1
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            keyboardVisible = false
         }
         .frame(maxWidth: Theme.readingWidth)
         .frame(maxWidth: .infinity)

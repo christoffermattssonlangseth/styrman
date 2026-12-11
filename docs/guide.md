@@ -255,6 +255,8 @@ The file is read strictly: a typo is an error naming its line (`styr jobs check`
 
 ## Night runs
 
+On the native Mac app, choose **Night runs** under Places in the sidebar, or open a finished night directly from the morning brief.
+
 Overnight experiments, in two kinds kept apart on purpose ([night-runs.md](night-runs.md) has every key and message). A **confirm** night compares given variants (branches) on a locked plan: Styrman runs the evaluation itself in its own checkouts and has a verdict with confidence intervals in the morning. An **explore** night sends agents to try things and leaves a notebook of leads; everything it finds is exploratory, worth confirming, never a win.
 
 `styr night new --explore wide` writes a commented plan to `.styrman/nights/wide.yaml`:

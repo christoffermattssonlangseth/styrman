@@ -157,6 +157,10 @@ pub async fn run_with_adapters(
     let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
     let live = tokio::spawn(live::run(daemon.clone(), stop_rx.clone()));
     let follower = tokio::spawn(follow::run(daemon.clone(), stop_rx.clone()));
+    if let Err(e) = daemon::tokens::ensure_price_config(&paths.data_dir) {
+        tracing::warn!(%e, "could not create token price config");
+    }
+    let tokens = tokio::spawn(daemon::tokens::run(daemon.clone(), stop_rx.clone()));
     let agent_watch = tokio::spawn(daemon::agent_watch::run(daemon.clone(), stop_rx.clone()));
     let brief_push = tokio::spawn(daemon::morning::run(daemon.clone(), stop_rx.clone()));
     let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
@@ -186,6 +190,7 @@ pub async fn run_with_adapters(
     let _ = dispatcher.await;
     let _ = live.await;
     let _ = follower.await;
+    let _ = tokens.await;
     let _ = agent_watch.await;
     let _ = brief_push.await;
     let _ = jobs.await;

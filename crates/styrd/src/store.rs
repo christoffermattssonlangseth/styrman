@@ -1210,6 +1210,21 @@ impl Store {
             .flatten())
     }
 
+    /// The last persisted lifecycle event determines whether a session ended.
+    pub(crate) fn last_session_ended(&self, session: &SessionId) -> Result<Option<bool>> {
+        let ended = self
+            .conn
+            .query_row(
+                "SELECT kind = 'session_ended' FROM events
+             WHERE session_id = ?1 AND kind IN ('session_started', 'session_ended')
+             ORDER BY seq DESC LIMIT 1",
+                [session.as_str()],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?;
+        Ok(ended)
+    }
+
     /// All event kinds of a session, oldest first (for rebuilding status on start).
     /// Rows that don't decode are skipped and logged.
     pub fn event_kinds(&self, session: &SessionId) -> Result<Vec<EventKind>> {

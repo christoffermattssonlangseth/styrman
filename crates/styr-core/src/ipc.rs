@@ -222,6 +222,9 @@ pub enum Request {
     /// Each agent's budget: usage windows and limit messages (`styr usage`).
     Budget,
     UsageHistory,
+    UsageSessions {
+        days: u32,
+    },
     UsageQueue,
     DecideStart {
         id: String,
@@ -686,6 +689,9 @@ pub enum Response {
     UsageHistory {
         averages: Vec<crate::usage::UsageAverage>,
     },
+    UsageSessions {
+        sessions: Vec<crate::usage::SessionUsage>,
+    },
     UsageQueue {
         starts: Vec<crate::usage::QueuedStart>,
     },
@@ -961,6 +967,8 @@ pub struct SessionSummary {
     pub size: Option<crate::size::SizeChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<crate::usage::TokenUsage>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

@@ -1044,7 +1044,13 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(d.terminals.take_queued(&id).unwrap().text, "real task");
+        // The user's text, plus the `styr check` hint when the folder has checks
+        // (this checkout does), never the pack's failure text.
+        let text = d.terminals.take_queued(&id).unwrap().text;
+        assert!(
+            text == "real task" || text.starts_with("real task\n\n[Styrman note:"),
+            "{text}"
+        );
         assert!(d.events(&id, 0, 100).unwrap().iter().any(|ev| {
             ev.source == EventSource::Daemon
                 && matches!(&ev.kind, EventKind::Notice { level: Level::Warning, text }

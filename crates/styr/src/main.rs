@@ -53,6 +53,15 @@ enum BranchCommand {
 
 #[derive(clap::Subcommand)]
 enum UsageCmd {
+    /// Transcript token counts and estimated equivalent cost per session.
+    Sessions {
+        #[arg(long, conflicts_with = "week")]
+        today: bool,
+        #[arg(long)]
+        week: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Approximate usage deltas from completed sessions, grouped by agent and size.
     History {
         #[arg(long)]
@@ -387,6 +396,8 @@ enum Cmd {
         #[arg(long = "input", short = 'i')]
         inputs: Vec<std::path::PathBuf>,
     },
+    /// Run configured repository checks, showing failures and full log paths only.
+    Check,
     /// The project's checks Styrman runs after an agent's turn changes this
     /// repository: what would run here (no argument), `run` them now, turn them
     /// `on`/`off` here, or `send-back on|off` (failures go back to the agent).
@@ -1209,6 +1220,10 @@ fn main() -> Result<()> {
             action: Some(UsageCmd::History { json: history_json }),
             json,
         } => usage_cli::history(history_json || json)?,
+        Cmd::Usage {
+            action: Some(UsageCmd::Sessions { today, week: _, json: sessions_json }),
+            json,
+        } => usage_cli::sessions(if today { 1 } else { 7 }, json || sessions_json)?,
         Cmd::Usage { json, action: None } => usage(json)?,
         Cmd::Agents { json } => agents(json)?,
         Cmd::Brief { hours, json } => brief(hours, json)?,
@@ -1460,6 +1475,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Check => checks::quiet()?,
         Cmd::Checks { action, dir } => checks::run(action, dir)?,
         Cmd::Voice { action } => match action {
             None => voice::status()?,

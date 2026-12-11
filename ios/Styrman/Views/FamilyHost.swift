@@ -97,12 +97,11 @@ struct FamilyHost: View {
 }
 
 
-// Shared by standalone conversations and the family host. Compact width drops
-// the decorative wake and keeps the crew controls to a single row.
+// Shared by standalone conversations and the family host. Compact width keeps
+// the crew controls to a single row; the boat sails on every size.
 struct SessionCrewHeader: View {
     let summary: SessionSummary
     @Environment(DaemonConnection.self) private var connection
-    @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
         // Traffic from the sessions' status only: reading helpers' timelines redrew
@@ -111,12 +110,10 @@ struct SessionCrewHeader: View {
         let underWay = summary.status == .working
             || (crew.map { ([$0.lead] + $0.helpers).contains(where: \.isWorking) } ?? false)
         VStack(spacing: 0) {
-            if sizeClass != .compact {
-                SailingStrip(working: underWay, session: summary.id)
-                    .padding(.horizontal, Theme.Spacing.lg)
-                    .frame(maxWidth: Theme.readingWidth)
-                    .frame(maxWidth: .infinity)
-            }
+            SailingStrip(working: underWay, session: summary.id)
+                .padding(.horizontal, Theme.Spacing.lg)
+                .frame(maxWidth: Theme.readingWidth)
+                .frame(maxWidth: .infinity)
             if let crew, crew.shouldShowStrip {
                 CrewStripView(graph: crew)
             }
