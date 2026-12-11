@@ -126,4 +126,28 @@ import Testing
                                            status: .working, cwd: "/r", latestReplyId: nil, textFirst: true,
                                            terminalLook: false, shown: 60) { _ in })
     }
+
+    @Test func touchAtTheEndKeepsFollowingWhenOnlyContentGrows() {
+        let pin = GesturePin()
+        pin.begin(atBottom: true, offset: 500)
+        pin.moved(offset: 500)           // a tool card arrives: height grows, offset stays
+        #expect(pin.holdsBottom)
+        pin.moved(offset: 498)           // a couple of points of finger drift
+        #expect(pin.holdsBottom)
+        let repin = pin.end()
+        #expect(repin)
+    }
+
+    @Test func draggingUpOrStartingAwayFromTheEndDoesNotRepin() {
+        let up = GesturePin()
+        up.begin(atBottom: true, offset: 500)
+        up.moved(offset: 400)
+        #expect(!up.holdsBottom)
+        let upEnd = up.end()
+        #expect(!upEnd)
+        let away = GesturePin()
+        away.begin(atBottom: false, offset: 100)
+        let awayEnd = away.end()
+        #expect(!awayEnd)
+    }
 }

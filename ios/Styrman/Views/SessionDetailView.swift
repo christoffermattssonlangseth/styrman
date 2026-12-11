@@ -49,6 +49,7 @@ struct SessionDetailView: View {
     @State private var atBottom = true
     /// Whether you're scrolling (dragging, or it's still gliding).
     @State private var scrollPhase: ScrollPhase = .idle
+    @State private var pin = GesturePin()
     private var userScrolling: Bool { scrollPhase == .interacting || scrollPhase == .decelerating }
     /// How many of the latest rows to draw (more with "Show earlier"). It opens
     /// with the newest few, so switching sessions is instant, and fills in the rest
@@ -356,7 +357,17 @@ struct SessionDetailView: View {
             // conversation under your finger; it follows again once it comes to rest.
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(atBottom && !userScrolling ? .bottom : .top, for: .sizeChanges)
-            .onScrollPhaseChange { _, phase in scrollPhase = phase }
+            .onScrollPhaseChange { old, phase in
+                let wasUser = old == .interacting || old == .decelerating
+                let isUser = phase == .interacting || phase == .decelerating
+                if isUser, !wasUser { pin.begin(atBottom: atBottom, offset: pin.lastOffset) }
+                scrollPhase = phase
+                if wasUser, !isUser, pin.end() {
+                    // A touch that only watched the conversation grow: it still follows.
+                    atBottom = true
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
             // At the end or not, from where it's scrolled. Not while content grows:
             // a reply or tool card arriving makes the view look scrolled up for a
             // moment, and must not stop it following.
@@ -364,11 +375,15 @@ struct SessionDetailView: View {
                 // The visible part ends above the input bar (the bottom inset); offsets
                 // alone leave out the space under the navigation bar.
                 let remaining = g.contentSize.height - (g.visibleRect.maxY - g.contentInsets.bottom)
-                return ScrollSpot(near: remaining <= 32, atEnd: remaining <= 1, height: g.contentSize.height)
+                return ScrollSpot(near: remaining <= 32, atEnd: remaining <= 1, height: g.contentSize.height,
+                                  offset: g.visibleRect.minY)
             } action: { old, new in
                 // Your scrolling counts; the jump's own animation (passing through
                 // "not at the end") doesn't.
-                let yours = userScrolling
+                pin.lastOffset = new.offset
+                if userScrolling { pin.moved(offset: new.offset) }
+                // Height growing under a resting finger is not you scrolling up.
+                let yours = userScrolling && !pin.holdsBottom
                 if new.near || yours || (scrollPhase == .idle && new.height == old.height) { atBottom = new.near }
                 if atBottom, scrollPhase == .idle, new.height > old.height, !new.atEnd {
                     proxy.scrollTo("bottom", anchor: .bottom)
@@ -3095,6 +3110,36 @@ struct ScrollSpot: Equatable {
     var near: Bool
     var atEnd: Bool
     var height: CGFloat
+    var offset: CGFloat = 0
+}
+
+/// Whether a touch left the conversation following its end: it began at the end and
+/// the content offset never went up by more than a few points (content growing below
+/// the viewport must not count as the user scrolling away). A class held in @State:
+/// it changes on every scroll frame and must not redraw the session view.
+final class GesturePin {
+    var lastOffset: CGFloat = 0
+    private var atBottomAtStart = false
+    private var startOffset: CGFloat = 0
+    private var movedUp = false
+    private var active = false
+
+    var holdsBottom: Bool { active && atBottomAtStart && !movedUp }
+
+    func begin(atBottom: Bool, offset: CGFloat) {
+        active = true; atBottomAtStart = atBottom; startOffset = offset; movedUp = false
+    }
+
+    func moved(offset: CGFloat) {
+        if active, offset < startOffset - 4 { movedUp = true }
+    }
+
+    /// The gesture ended: true when it should re-pin to the end.
+    func end() -> Bool {
+        let pin = holdsBottom
+        active = false; atBottomAtStart = false; movedUp = false
+        return pin
+    }
 }
 
 /// Keep streamed text and work status updates out of the conversation history.
