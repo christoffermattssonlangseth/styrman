@@ -322,6 +322,8 @@ impl Daemon {
             random_hex(),
             size,
             None,
+            None,
+            false,
             open,
         )
     }
@@ -337,11 +339,16 @@ impl Daemon {
         launch: String,
         size: Option<SizeChoice>,
         form: Option<styr_core::forms::FormSubmission>,
+        area: Option<&str>,
+        include_handoffs: bool,
         open: F,
     ) -> Result<SessionId>
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
+        if let Some(area) = area {
+            crate::daemon::context_packs::scope(&cwd, Some(area))?;
+        }
         let name = command_name(agent).context("that agent can't be started from the phone")?;
         let native = crate::daemon::placeholder_native(agent, &launch);
         let update = styr_core::ipc::SessionUpdate {
@@ -391,6 +398,24 @@ impl Daemon {
             self.record_size(&session, agent, c, &cwd, asker.as_ref());
         }
         self.notify_session_changed(&session);
+        let prompt = if include_handoffs || area.is_some() {
+            match self.launch_context(&session, &cwd, area, include_handoffs) {
+                Err(error) => {
+                    self.end_unstarted(&session, &format!("{error:#}"));
+                    if form.is_some() {
+                        self.remove_form_submission(&session)?;
+                    }
+                    return Err(error);
+                }
+                Ok(Some(context)) => Some(crate::daemon::notes::with_background(
+                    &context,
+                    prompt.as_deref(),
+                )),
+                Ok(None) => prompt,
+            }
+        } else {
+            prompt
+        };
         let prompt = checks_prompt(&cwd, prompt);
         if let Some(text) = prompt
             .map(|t| t.trim().to_owned())
@@ -462,6 +487,27 @@ impl Daemon {
         );
         self.terminals.forget(session);
     }
+}
+
+/// A dedicated helper must never open a cmux tab or Terminal window.
+pub(crate) fn open_detached(
+    _title: &str,
+    cwd: &Path,
+    command: &str,
+    launch: &str,
+    _workspace: Option<&str>,
+) -> Result<&'static str> {
+    let tmux = tmux_bin().context("context packs require tmux for a detached helper")?;
+    let out = std::process::Command::new(tmux)
+        .args(tmux_args(cwd, command, launch, &login_shell()))
+        .output()
+        .context("couldn't run tmux")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "tmux: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok("detached tmux session")
 }
 
 /// Where a session from the phone runs: a new cmux tab if cmux is there (its own
@@ -1069,5 +1115,43 @@ mod checks_note_tests {
         assert!(!events.iter().any(
             |e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text.contains(CHECKS_NOTE))
         ));
+    }
+
+    #[test]
+    fn ingest_persists_background_and_checks_hint_as_separate_notices() {
+        use crate::store::Store;
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+        let mut store = Store::open_in_memory().unwrap();
+        let update = SessionUpdate::for_native(NativeSessionRef::new(
+            AgentKind::Claude,
+            "background-and-checks",
+        ));
+        let rec = store.upsert_session(&update, 1).unwrap().0;
+        store.set_shared(&rec.id, true, 1).unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        let prompt = crate::daemon::notes::with_background(
+            "Previous task context",
+            Some("My actual prompt"),
+        );
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text: format!("{prompt}\n\n{CHECKS_NOTE}"),
+                origin: Origin::Remote("phone".into()),
+                prompt_id: Some("prompt-1".into()),
+            }],
+        )
+        .unwrap();
+        let events = d.events(&rec.id, 0, 10).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().any(|e| e.source == EventSource::Daemon
+            && matches!(&e.kind, EventKind::Notice { text, .. } if text == "Styrman background:\nPrevious task context")));
+        assert!(events.iter().any(|e|
+            matches!(&e.kind, EventKind::Notice { text, .. } if text == CHECKS_NOTE)));
+        assert!(events.iter().any(|e| e.source == EventSource::Hook
+            && matches!(&e.kind, EventKind::UserMessage { text, origin: Origin::Remote(device), prompt_id: Some(id) }
+                if text == "My actual prompt" && device.as_str() == "phone" && id == "prompt-1")));
     }
 }

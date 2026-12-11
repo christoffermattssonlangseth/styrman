@@ -36,13 +36,14 @@ impl Daemon {
         workspace: Option<&str>,
         owner: Option<&str>,
         size: Option<styr_core::size::SizeChoice>,
+        include_handoffs: bool,
     ) -> Result<SessionId> {
         ensure!(
             crate::launcher::launchable_agents().contains(&agent),
             "{agent} isn't set up on the machine (run `styr setup`)"
         );
         self.start_worktree_session_with(
-            agent, cwd, base, prompt, device, workspace, owner, size, None,
+            agent, cwd, base, prompt, device, workspace, owner, size, None, include_handoffs,
             crate::launcher::open_terminal,
         )
     }
@@ -58,6 +59,7 @@ impl Daemon {
         owner: Option<&str>,
         size: Option<styr_core::size::SizeChoice>,
         form: Option<styr_core::forms::FormSubmission>,
+        include_handoffs: bool,
         open: F,
     ) -> Result<SessionId>
     where
@@ -82,6 +84,7 @@ impl Daemon {
             size,
             None,
             form,
+            include_handoffs,
             open,
         )
     }
@@ -101,6 +104,7 @@ impl Daemon {
         size: Option<styr_core::size::SizeChoice>,
         stem: Option<String>,
         form: Option<styr_core::forms::FormSubmission>,
+        include_handoffs: bool,
         open: F,
     ) -> Result<SessionId>
     where
@@ -183,6 +187,8 @@ impl Daemon {
                 launch,
                 size,
                 form,
+                None,
+                include_handoffs,
                 open,
             )
         })();
@@ -526,6 +532,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 |_, tree, _, _, _| {
                     assert!(tree.join("tracked").is_file());
                     Ok("fake")

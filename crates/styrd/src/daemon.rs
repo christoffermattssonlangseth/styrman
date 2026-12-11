@@ -57,6 +57,8 @@ pub mod agent_watch;
 pub mod audit;
 #[path = "briefs.rs"]
 mod briefs;
+#[path = "context_packs.rs"]
+pub(crate) mod context_packs;
 #[path = "digest.rs"]
 pub(crate) mod digest;
 #[path = "handoff.rs"]
@@ -152,6 +154,9 @@ pub struct Daemon {
     pub(crate) jobs: jobs::Jobs,
     /// Explore nights' running sessions and their unattended rules (`night_explore.rs`).
     pub(crate) explore: night::explore::Explore,
+    pack_in_flight:
+        Mutex<HashMap<(String, String), tokio::sync::watch::Sender<context_packs::PackResult>>>,
+    handoff_in_flight: Mutex<HashSet<SessionId>>,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
 }
@@ -261,6 +266,7 @@ impl Daemon {
         if let Err(error) = inner.store.prune_audit(now - AUDIT_RETENTION_MS) {
             tracing::warn!(%error, "could not prune audit log");
         }
+        inner.store.prune_handoff_context(now)?;
         inner.store.fail_interrupted_tasks(now)?;
         let mut relink = Vec::new();
         for rec in inner.store.sessions()? {
@@ -316,6 +322,8 @@ impl Daemon {
             checks: Default::default(),
             jobs: Default::default(),
             explore: Default::default(),
+            pack_in_flight: Default::default(),
+            handoff_in_flight: Default::default(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
         });
@@ -850,9 +858,14 @@ impl Daemon {
         let mut started_model = None;
         let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
-        for kind in events
+        for (kind, source) in events
             .into_iter()
-            .flat_map(crate::launcher::split_checks_note)
+            .flat_map(|kind| notes::attributed_events(kind, source))
+            .flat_map(|(kind, source)| {
+                crate::launcher::split_checks_note(kind)
+                    .into_iter()
+                    .map(move |kind| (kind, source))
+            })
         {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                 continue;
@@ -1263,6 +1276,7 @@ impl Daemon {
     }
 
     pub fn reap_dead_sessions(&self) -> Result<usize> {
+        self.lock().store.prune_handoff_context(now_ms())?;
         self.reap_dead_sessions_after(WRAPPER_GONE_AFTER)
     }
 
@@ -3027,6 +3041,17 @@ impl Daemon {
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
             Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::HandoffNote { session } => self
+                .request_handoff(&session)
+                .await
+                .map(|text| Response::ContextText { text }),
+            Request::ListHandoffs { cwd, area } => self
+                .list_handoffs(&cwd, area.as_deref())
+                .map(|text| Response::ContextText { text }),
+            Request::ContextPack { cwd, area } => self
+                .context_pack(&cwd, area.as_deref())
+                .await
+                .map(|text| Response::ContextText { text }),
             Request::NotesFor { cwd } => {
                 self.notes_for(&cwd).map(|notes| Response::Notes { notes })
             }
@@ -3320,10 +3345,15 @@ impl Daemon {
                     },
                     wait_ok,
                     terminal,
+                    None,
+                    None,
+                    None,
                 )
                 .await
             }
             Request::StartSession {
+                area,
+                pack,
                 agent,
                 cwd,
                 prompt,
@@ -3335,6 +3365,11 @@ impl Daemon {
                 wait_ok,
                 terminal,
             } => {
+                let (background, pack_notice) = if pack {
+                    context_packs::pack_background(self.context_pack(&cwd, area.as_deref()).await)
+                } else {
+                    (None, None)
+                };
                 self.start_cli_request(
                     agent,
                     cwd,
@@ -3344,12 +3379,19 @@ impl Daemon {
                     false,
                     None,
                     sizes::SizeRequest {
-                        size,
+                        size: if pack && size.is_none() && model.is_none() && effort.is_none() {
+                            Some(styr_core::size::SizeAsk::Small)
+                        } else {
+                            size
+                        },
                         model,
                         effort,
                     },
                     wait_ok,
                     terminal,
+                    area,
+                    background,
+                    pack_notice,
                 )
                 .await
             }

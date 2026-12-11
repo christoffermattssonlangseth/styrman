@@ -49,6 +49,19 @@ pub enum Request {
         scope: String,
         text: String,
     },
+    HandoffNote {
+        session: SessionId,
+    },
+    ListHandoffs {
+        cwd: std::path::PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<String>,
+    },
+    ContextPack {
+        cwd: std::path::PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<String>,
+    },
     /// The notes (and proposals) that apply in `cwd` (`Response::Notes`).
     NotesFor {
         cwd: PathBuf,
@@ -412,6 +425,10 @@ pub enum Request {
     },
     /// Start `agent` in `cwd` in a new cmux tab, shared with the phone (`styr new`).
     StartSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pack: bool,
         agent: AgentKind,
         cwd: std::path::PathBuf,
         #[serde(default)]
@@ -566,6 +583,9 @@ pub enum Response {
     },
     Rules {
         text: Option<String>,
+    },
+    ContextText {
+        text: String,
     },
     Notes {
         notes: Vec<crate::phone::Note>,

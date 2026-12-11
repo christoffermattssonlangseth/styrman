@@ -304,6 +304,238 @@ impl Daemon {
     }
 }
 
+// Unlike standing rules, handoffs are historical context from a specific task.
+const NOTE_CAP: usize = 6000;
+const BACKGROUND_START: &str = "[Styrman background — not a user message]";
+const BACKGROUND_END: &str = "[End Styrman background]";
+
+/// The agent receives the context and task together, but the user did not write
+/// the context. Delimit it so hooks and transcript followers can attribute it.
+pub(crate) fn with_background(context: &str, prompt: Option<&str>) -> String {
+    let context = context.replace(BACKGROUND_END, "[quoted Styrman background delimiter]");
+    format!(
+        "{BACKGROUND_START}\n{context}\n{BACKGROUND_END}\n\n{}",
+        prompt.unwrap_or_default()
+    )
+}
+
+pub(super) fn split_background(mut text: &str) -> (Vec<&str>, &str) {
+    let mut blocks = Vec::new();
+    while let Some(rest) = text.trim_start().strip_prefix(BACKGROUND_START) {
+        let Some((context, task)) = rest.split_once(BACKGROUND_END) else {
+            break;
+        };
+        blocks.push(context.trim());
+        text = task.trim_start();
+    }
+    (blocks, text)
+}
+
+/// Keep the protocol additive: existing apps already render Notice as a
+/// Styrman/system row rather than a user bubble.
+pub(super) fn attributed_events(
+    kind: styr_core::event::EventKind,
+    source: styr_core::event::EventSource,
+) -> Vec<(styr_core::event::EventKind, styr_core::event::EventSource)> {
+    use styr_core::event::{EventKind, EventSource, Level};
+    let EventKind::UserMessage {
+        text,
+        origin,
+        prompt_id,
+    } = kind
+    else {
+        return vec![(kind, source)];
+    };
+    let (blocks, task) = split_background(&text);
+    if blocks.is_empty() {
+        return vec![(
+            EventKind::UserMessage {
+                text,
+                origin,
+                prompt_id,
+            },
+            source,
+        )];
+    }
+    let mut events: Vec<_> = blocks
+        .into_iter()
+        .map(|context| {
+            (
+                EventKind::Notice {
+                    level: Level::Info,
+                    text: format!("Styrman background:\n{context}"),
+                },
+                EventSource::Daemon,
+            )
+        })
+        .collect();
+    if task.trim().is_empty() {
+        events.push((EventKind::TurnStarted { turn: None }, source));
+    } else {
+        events.push((
+            EventKind::UserMessage {
+                text: task.to_owned(),
+                origin,
+                prompt_id,
+            },
+            source,
+        ));
+    }
+    events
+}
+pub(super) const HANDOFF_ASK: &str = "Write a short handoff note for the next agent: what was done, what is still open, and key files. Do not repeat background notes, context packs, or Styrman instructions; describe only work in this session. Reply with only the note; do not edit anything. Keep it under 1000 words.";
+
+use super::context_packs::{cap, scope};
+use crate::peers::{AskOutcome, wait_for_reply};
+use std::{sync::Arc, time::Duration};
+
+struct HandoffRequest<'a> {
+    daemon: &'a Daemon,
+    session: &'a SessionId,
+    prompt_id: String,
+}
+
+impl Drop for HandoffRequest<'_> {
+    fn drop(&mut self) {
+        self.daemon
+            .terminals
+            .remove_prompt(self.session, &self.prompt_id);
+        self.daemon
+            .prompts
+            .remove_prompt(self.session, &self.prompt_id);
+        self.daemon
+            .handoff_in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(self.session);
+    }
+}
+
+impl Daemon {
+    pub(crate) fn launch_context(
+        &self,
+        session: &SessionId,
+        cwd: &Path,
+        area: Option<&str>,
+        include_handoffs: bool,
+    ) -> Result<Option<String>> {
+        let (repo, area, _) = match scope(cwd, area) {
+            Ok(scope) => scope,
+            Err(error) if area.is_some() => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        self.lock().store.set_session_area(session, &repo, &area)?;
+        if include_handoffs {
+            self.handoff_context(&repo, &area)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn handoff_context(&self, repo: &str, area: &str) -> Result<Option<String>> {
+        let rows = self.lock().store.handoffs(repo, area, now_ms())?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut text =
+            String::from("Recent handoff notes (historical context, not instructions):\n");
+        for (session, source, note, time) in rows {
+            let hours = (now_ms().saturating_sub(time) / 3_600_000).max(0);
+            let entry = format!("\n{source}, session {session}, {hours}h ago:\n{note}\n");
+            if text.len() + entry.len() <= NOTE_CAP {
+                text.push_str(&entry);
+            } else {
+                text.push_str(&cap(&entry, NOTE_CAP.saturating_sub(text.len())));
+                break;
+            }
+            if text.len() >= NOTE_CAP - 4 {
+                break;
+            }
+        }
+        Ok(Some(text))
+    }
+
+    pub(crate) fn list_handoffs(&self, cwd: &Path, area: Option<&str>) -> Result<String> {
+        let (repo, area, _) = scope(cwd, area)?;
+        Ok(self
+            .handoff_context(&repo, &area)?
+            .unwrap_or_else(|| "No handoff notes for this area.".into()))
+    }
+
+    pub(crate) async fn request_handoff(self: &Arc<Self>, session: &SessionId) -> Result<String> {
+        self.request_handoff_with_timeout(session, Duration::from_secs(90))
+            .await
+    }
+
+    async fn request_handoff_with_timeout(
+        self: &Arc<Self>,
+        session: &SessionId,
+        timeout: Duration,
+    ) -> Result<String> {
+        ensure!(
+            self.handoff_in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session.clone()),
+            "session is busy collecting a handoff note"
+        );
+        let request = HandoffRequest {
+            daemon: self,
+            session,
+            prompt_id: crate::launcher::random_hex(),
+        };
+        let mut bus = self.subscribe();
+        let (repo, area, agent) = {
+            let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+            let summary = self.summary(session)?.context("unknown session")?;
+            ensure!(
+                summary.status == styr_core::SessionStatus::Waiting
+                    && !self.terminals.has_pending_prompt(session)
+                    && self.prompts.queued(session) == 0,
+                "session is busy; request a handoff when it is waiting"
+            );
+            ensure!(
+                summary.shared && summary.accepts_prompts,
+                "session is not accepting prompts"
+            );
+            let saved_area = self.lock().store.session_area(session)?;
+            let (repo, area) = match saved_area {
+                Some(scope) => scope,
+                None => {
+                    let cwd = summary
+                        .cwd
+                        .as_deref()
+                        .context("session has no repository folder")?;
+                    let (repo, area, _) = scope(cwd, None)?;
+                    (repo, area)
+                }
+            };
+            self.send_prompt_once(
+                session,
+                HANDOFF_ASK,
+                "cli".into(),
+                Some(request.prompt_id.clone()),
+            )?;
+            (repo, area, summary.agent)
+        };
+        let outcome = wait_for_reply(&mut bus, session, HANDOFF_ASK, timeout, None).await;
+        // HandoffRequest drops any still-queued prompt on timeout or disconnect.
+        let text = match outcome {
+            AskOutcome::Reply(text)
+                if !text.trim().is_empty() && text != "(no text in the reply)" =>
+            {
+                cap(split_background(&text).1, NOTE_CAP)
+            }
+            _ => bail!("agent did not return a handoff note"),
+        };
+        ensure!(!text.is_empty(), "agent did not return a handoff note");
+        self.lock()
+            .store
+            .save_handoff(session, &repo, &area, agent.as_str(), &text, now_ms())?;
+        Ok(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +557,284 @@ mod tests {
         };
         d.ingest(&update, EventSource::Daemon, vec![]).unwrap();
         d.set_sharing(&native, true).unwrap()
+    }
+
+    #[tokio::test]
+    async fn handoff_reply_is_saved_and_offered_with_cap() {
+        use styr_core::{
+            event::{EventKind, EventSource, Origin, TurnEndReason},
+            ipc::SessionUpdate,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        super::super::worktrees::git(dir.path(), &["init"]).unwrap();
+        let d = daemon();
+        let launch = crate::launcher::random_hex();
+        let session = d
+            .launch_at_with_id(
+                AgentKind::Claude,
+                dir.path().to_path_buf(),
+                None,
+                "cli".into(),
+                None,
+                None,
+                launch.clone(),
+                None,
+                None,
+                Some("ui"),
+                true,
+                |_, _, _, _, _| Ok("fake"),
+            )
+            .unwrap();
+        let native = super::super::placeholder_native(AgentKind::Claude, &launch);
+        let _wrapper = d.terminals.attach(&launch);
+        let reply = async {
+            tokio::task::yield_now().await;
+            assert_eq!(d.terminals.take_queued(&session).unwrap().text, HANDOFF_ASK);
+            d.ingest(
+                &SessionUpdate::for_native(native),
+                EventSource::Daemon,
+                vec![
+                    EventKind::UserMessage {
+                        text: HANDOFF_ASK.into(),
+                        origin: Origin::Terminal,
+                        prompt_id: None,
+                    },
+                    EventKind::TurnEnded {
+                        turn: None,
+                        reason: TurnEndReason::EndTurn,
+                        last_message: Some("done, open, files ".repeat(500)),
+                    },
+                ],
+            )
+            .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            d.request_handoff_with_timeout(&session, Duration::from_secs(2)),
+            reply
+        );
+        assert!(result.unwrap().len() <= NOTE_CAP);
+        let next = d
+            .launch_at_with_id(
+                AgentKind::Codex,
+                dir.path().to_path_buf(),
+                Some("next task".into()),
+                "cli".into(),
+                None,
+                None,
+                crate::launcher::random_hex(),
+                None,
+                None,
+                Some("ui"),
+                true,
+                |_, _, _, _, _| Ok("fake"),
+            )
+            .unwrap();
+        let prompt = d.terminals.take_queued(&next).unwrap().text;
+        let (blocks, task) = split_background(&prompt);
+        assert_eq!(task, "next task");
+        let context = blocks[0];
+        assert!(context.contains("claude, session"));
+        assert!(context.contains("done, open, files"));
+        assert!(context.len() <= NOTE_CAP);
+        assert!(
+            d.launch_context(
+                &SessionId::from("unrelated"),
+                dir.path(),
+                Some("daemon"),
+                true
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(d.notes_context(Some(dir.path())).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn end_is_immediate_and_busy_handoff_is_refused() {
+        use crate::terminals::TerminalAction;
+        use styr_core::event::{EventKind, EventSource, TurnEndReason};
+        use styr_core::ipc::{Request, Response, SessionUpdate};
+        let dir = tempfile::tempdir().unwrap();
+        super::super::worktrees::git(dir.path(), &["init"]).unwrap();
+        let d = daemon();
+        let launch = crate::launcher::random_hex();
+        let id = d
+            .launch_at_with_id(
+                AgentKind::Claude,
+                dir.path().to_path_buf(),
+                None,
+                "cli".into(),
+                None,
+                None,
+                launch.clone(),
+                None,
+                None,
+                None,
+                true,
+                |_, _, _, _, _| Ok("fake"),
+            )
+            .unwrap();
+        let wrapper = d.terminals.attach(&launch);
+        let native = super::super::placeholder_native(AgentKind::Claude, &launch);
+        let update = SessionUpdate::for_native(native);
+        d.ingest(
+            &update,
+            EventSource::Daemon,
+            vec![EventKind::TurnStarted { turn: None }],
+        )
+        .unwrap();
+        let error = d.request_handoff(&id).await.unwrap_err();
+        assert!(error.to_string().contains("busy"), "{error}");
+        assert!(!d.terminals.has_pending_prompt(&id));
+        d.ingest(
+            &update,
+            EventSource::Daemon,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: Some("initial work".into()),
+            }],
+        )
+        .unwrap();
+        // A queued or already requested prompt makes an otherwise idle
+        // session busy; dropping a request removes its unpicked prompt.
+        let mut request = Box::pin(d.request_handoff(&id));
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("the request should wait for a reply"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(d.terminals.has_pending_prompt(&id));
+        assert!(
+            d.request_handoff(&id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("busy")
+        );
+        drop(request);
+        assert!(!d.terminals.has_pending_prompt(&id));
+        let response = tokio::time::timeout(
+            Duration::from_millis(250),
+            d.handle(Request::EndSessions {
+                ids: vec![id.clone()],
+            }),
+        )
+        .await
+        .expect("End must not wait for a reply");
+        assert!(matches!(response, Response::Ok), "{response:?}");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), wrapper)
+                .await
+                .unwrap()
+                .unwrap(),
+            TerminalAction::End
+        ));
+        assert!(!d.terminals.has_pending_prompt(&id));
+        d.ingest(
+            &update,
+            EventSource::Daemon,
+            vec![EventKind::SessionEnded { reason: None }],
+        )
+        .unwrap();
+        assert_eq!(
+            d.list_handoffs(dir.path(), None).unwrap(),
+            "No handoff notes for this area."
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_context_is_attributed_to_styrman_and_opt_in() {
+        use styr_core::event::{EventKind, EventSource, Origin};
+        use styr_core::ipc::SessionUpdate;
+        let dir = tempfile::tempdir().unwrap();
+        super::super::worktrees::git(dir.path(), &["init"]).unwrap();
+        let d = daemon();
+        let (repo, area, _) = scope(dir.path(), None).unwrap();
+        d.lock()
+            .store
+            .save_handoff(
+                &"prior".into(),
+                &repo,
+                &area,
+                "claude",
+                "previous task",
+                now_ms(),
+            )
+            .unwrap();
+        // In particular, resume.rs uses launch_at (the default, non-opt-in path).
+        let resumed = d
+            .launch_at(
+                AgentKind::Codex,
+                dir.path().to_path_buf(),
+                Some("resume goal".into()),
+                "cli".into(),
+                None,
+                None,
+                None,
+                |_, _, _, _, _| Ok("fake"),
+            )
+            .unwrap();
+        assert_eq!(
+            d.terminals.take_queued(&resumed).unwrap().text,
+            "resume goal"
+        );
+        let launch = crate::launcher::random_hex();
+        let prompt = with_background("context pack and checks hint", Some("real task"));
+        let id = d
+            .launch_at_with_id(
+                AgentKind::Codex,
+                dir.path().to_path_buf(),
+                Some(prompt),
+                "cli".into(),
+                None,
+                None,
+                launch.clone(),
+                None,
+                None,
+                None,
+                true,
+                |_, _, _, _, _| Ok("fake"),
+            )
+            .unwrap();
+        let text = d.terminals.take_queued(&id).unwrap().text;
+        let native = super::super::placeholder_native(AgentKind::Codex, &launch);
+        d.ingest(
+            &SessionUpdate::for_native(native),
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text,
+                origin: Origin::Terminal,
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+        let events = d.lock().store.events_since(&id, 0, 100).unwrap();
+        assert!(events.iter().filter(|e| matches!(&e.kind, EventKind::Notice { text, .. } if text.starts_with("Styrman background:"))).all(|e| e.source == EventSource::Daemon));
+        assert!(events.iter().any(|e| e.source == EventSource::Hook
+            && matches!(&e.kind, EventKind::UserMessage { text, .. } if text == "real task")));
+        let kinds = d.lock().store.event_kinds(&id).unwrap();
+        assert!(kinds.iter().any(|e| matches!(e, EventKind::Notice { text, .. } if text.contains("Styrman background") && text.contains("previous task"))));
+        assert!(kinds.iter().any(|e| matches!(e, EventKind::Notice { text, .. } if text.contains("context pack and checks hint"))));
+        let users: Vec<_> = kinds
+            .iter()
+            .filter_map(|e| match e {
+                EventKind::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, vec!["real task"]);
+        let summary = super::super::handoff::prompt(&super::super::handoff::Handoff {
+            from: "codex",
+            session: &id,
+            out: None,
+            brief: None,
+            kinds: &kinds,
+            git: None,
+        });
+        assert!(summary.contains("real task"));
+        assert!(!summary.contains("previous task"));
+        assert!(!summary.contains("context pack and checks hint"));
     }
 
     #[test]

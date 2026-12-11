@@ -2625,6 +2625,7 @@ impl Daemon {
                 size,
                 Some(stem),
                 None,
+                false,
                 move |title: &str, cwd: &Path, command: &str, launch: &str, ws: Option<&str>| {
                     let g = d.prepare_store(cwd)?;
                     let (env, args) = launch_args(&r, &g, plugin.as_deref());
