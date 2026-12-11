@@ -134,3 +134,101 @@ model could not be used on the substitute.
 The same record is surfaced in `styr status` and the session summary. The
 rules have no effect on already running agent sessions or the user's own
 agent settings; the model and effort are passed only as native launch flags.
+
+## Handoff notes
+
+Handoff notes are requested explicitly, only from a waiting, shared
+repository session that accepts prompts. End and Continue with another agent
+never wait for a handoff note, and an exited agent's last reply is not saved
+as one. A busy session refuses the request.
+
+- `styr notes handoff <session>` asks now.
+- `styr notes handoffs --dir <repo> --area <path-or-name>` lists recent context.
+- `styr new claude --area daemon "finish the tests"` starts a session with notes
+  from that area.
+
+The Git common directory identifies the repository (including linked worktrees).
+An area is an exact name or repo-relative path; if omitted it is the current
+folder relative to the checkout root, or `.` at the root. Use the same area
+when starting a related session. Only immediate new sessions from the phone
+or `styr new` receive recent handoff notes; resumes, usage-queue relaunches,
+and other launches do not. Notes are offered newest first as Styrman background,
+labelled with their source session and age, not as the user's words.
+Notes older than 30 days are skipped and at most 20 are kept per repo and area.
+Area mappings for sessions ended over 30 days ago are removed. The combined context
+is limited to 6,000 UTF-8 bytes (roughly 1,500 tokens, not an exact tokenizer
+count). These are historical task context, not approved shared rules.
+
+## Context packs
+
+- `styr pack <repo> --area <path-or-name>` prepares or prints a cached context
+  pack using an installed strong agent through the usage queue, in a detached
+  tmux session (no visible terminal). Only one pack per repo and area may be
+  prepared at a time; concurrent requests for that repo and area wait for
+  and share its result. If the queue cannot start it within the request
+  timeout, the pending start is canceled.
+- `styr new claude --area src --pack "implement the change"` prepares or reuses
+  that pack and includes it as Styrman background in the new agent's first
+  prompt with the task (not on a usage-queue relaunch). If the pack fails or
+  times out, the session starts without it and shows a Styrman notice
+  explaining why. If the requested area cannot be resolved, the session
+  starts without the area as well. The worker defaults to small unless you
+  specify a size, model or effort. The explicit `--area` and `--pack` flags
+  currently apply to ordinary starts, not `--worktree` starts.
+
+The pack contains relevant files and functions, how they fit together, repo
+rules, the test command, and pitfalls. It is capped at 8,000 UTF-8 bytes
+(roughly 2,000 tokens). Packs are keyed by repo and area and record their Git
+commit. For a path area, a change to any file under that path, any AGENTS.md,
+or the standard repo check configuration/script invalidates the cached pack.
+Changes to full repository-relative file paths explicitly named in the pack
+also invalidate it, even outside the area.
+An area that is a name rather than a tracked repo-relative path invalidates
+against the whole repository. Untracked files do not count as dirty; changes to
+tracked files generate fresh context without caching it. A clean checkout can
+reuse its previous pack.
+Packs are not yet used automatically by jobs, nights or escalation ladders.
+
+## Transcript token accounting
+
+`styr usage sessions --today` lists sessions ranked by estimated equivalent API
+cost since midnight UTC; `--week` (the default) covers the past seven days.
+Use `--json` for the counters and per-model breakdown. Input excludes cache reads
+and writes, and output includes reasoning tokens when the agent includes them
+in its output counter. Unknown prices are reported as unpriced, not zero. Mixed-price
+sessions show the estimated priced portion and flag unpriced models; all-zero
+models are ignored.
+These costs are estimates, **not subscription charges**. `styr usage history`
+also reports averages from completed sessions with transcript measurements
+alongside the older approximate usage-window deltas.
+
+Styrman reads only the transcript paths reported for its known sessions, never
+the entire agent history directory. Claude assistant message IDs are deduplicated,
+Codex cumulative token snapshots are differenced, and agy planner response
+counters are read when available. SQLite keeps the file cursor and token records
+with turn and model numbers. A background pass imports known historical transcripts;
+after that, live and recently ended sessions are refreshed about every 15 seconds.
+Missing transcripts or token counters do not imply zero usage. Subagent transcripts not reported as separate sessions are not counted.
+
+Edit `token-prices.toml` in Styrman's data directory (under `STYR_HOME` when set).
+The daemon creates it with estimated USD rates per million tokens. Each table
+uses a model ID (or a model prefix) with `input`, `output`, `cache_read`, and
+`cache_write` fields. More specific model IDs override generic prefixes. Prices
+are cached and reloaded when the file changes, and applied when viewing records, so changing a price also changes past estimates.
+Session summaries include optional transcript totals for future app consumers.
+
+## Quiet repository checks
+
+In a repository with `.styrman/checks.toml`, run `styr check` from any
+subdirectory. It executes the configured checks from the repository root,
+honors their shared timeout and prints only failure diagnostics and one
+summary per check. Exit status is 1 if any check fails or times out, and 2 for
+missing or invalid configuration (including disabled checks or running outside a repo).
+Full stdout/stderr logs live under `check-logs` in Styrman's data directory;
+each summary includes its log path. The newest 50 runs are retained, and long
+panic diagnostics are truncated in the summary, not the full log. Unlike
+automatic checks, this explicit command uses the invoking shell's environment. Styrman adds a short hint to
+the initial prompt of sessions it launches in repositories with enabled checks.
+The hint is labelled as a Styrman note and shown separately from the user message,
+even when the initial prompt also includes handoff notes or a context pack as
+Styrman background.

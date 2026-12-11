@@ -11,6 +11,28 @@ Styrman shares coding-agent sessions (Claude, Codex, agy) with a phone/Mac app: 
 - Commits: plain messages, no AI attribution lines (no `Co-Authored-By`, no "Generated with"). Do not push or merge unless asked.
 - Keep old apps working: the protocol is additive (see below).
 
+## Scope: change only what you were asked to
+
+The user lives in this app every day; a "tidy-up" nobody asked for is a regression to them (a boat that vanished on phones, a font that changed, a row that hid while typing all shipped this way).
+
+- Change only what the task names. Do not remove, hide, restyle or rename anything else (views, decorations, settings, defaults, CLI flags, documented behaviour), even if it looks unused or cleaner without. Put such ideas under **Suggestions** in your summary instead.
+- Never change a setting's default or storage key without the owner's OK. `scripts/check defaults` fails when one changes (and `SettingsDefaultsTests` pins the computed ones); after an approved change run `scripts/check defaults --update` and say so in the commit message.
+- Before handing work back, run `scripts/check removals` and, in your summary, give each listed item a reason (asked for, or moved to where). Reviewers check this list against the task.
+- No formatting-only churn in files you otherwise don't touch.
+
+## SwiftUI: patterns that froze or slowed the app
+
+Unit tests pass with all of these; only the running app shows them. Avoid:
+
+- `focusedSceneValue` (or `.environment`) carrying closures or structs rebuilt in `body`: they compare unequal every render, which can loop forever (a tap that does nothing). Build once and keep in `@State`, update on a key (`StableAgentCommands` in `SessionOrder.swift`).
+- Calling `connection.timeline(for:)` in a `body`: it creates and loads timelines (a mutation). Use `existingTimeline(for:)`, or pass `timelineFor: { _ in nil }` to `CrewGraph.build` when only the structure is needed.
+- Reading another session's streaming timeline from a view that is on screen for a different session (every token redraws it).
+- App- or list-level bodies that observe broad state (all sessions, all timelines): they re-run the whole app per event.
+- `.background { }` / `.overlay { }` added after `.environment(x)` do not see `x`; pass what they need explicitly.
+- Big sessions (thousands of events): keep rebuilds throttled (`SessionTimeline.throttledAbove`) and rows capped.
+
+Conversation and list changes also get UI tap/flow tests and a big-session (thousands of events) timing run before they are installed; say in your summary when a change touches those views.
+
 ## Run tests: `scripts/check`
 
 Prints only failing tests (with panic/assert lines), compiler errors with file:line, and one summary line per suite. Exit non-zero on failure.
@@ -19,6 +41,8 @@ Prints only failing tests (with panic/assert lines), compiler errors with file:l
 scripts/check          # Rust tests: cargo test --workspace --exclude styr, then -p styr --bins
 scripts/check build    # compile only (cargo test --no-run; add `app` to also build the app)
 scripts/check app      # iOS unit tests (xcodegen if needed, available iPhone simulator, $DERIVED_DATA or a temp dir)
+scripts/check defaults # app settings' defaults unchanged (vs ios/settings-defaults.txt)
+scripts/check removals # what this branch removes or hides, for the review
 ```
 
 Honors an existing `CARGO_TARGET_DIR`. Run a single test with plain `cargo test -q -p styrd <name>`.

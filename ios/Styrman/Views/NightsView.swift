@@ -4,9 +4,48 @@
 // figures, dead ends, refused actions, and Confirm tonight / Apply / Discard per lead.
 
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
+
+@MainActor
+private var nightPageBackground: Color {
+    #if os(macOS)
+    Color(nsColor: .textBackgroundColor)
+    #else
+    Theme.canvas
+    #endif
+}
+
+// Keep the touch-friendly phone buttons; use standard desktop controls in Places.
+private extension View {
+    func nightPrimaryButton() -> some View {
+        #if os(macOS)
+        buttonStyle(.borderedProminent)
+        #else
+        buttonStyle(StyrmanPrimaryButtonStyle())
+        #endif
+    }
+
+    func nightSecondaryButton() -> some View {
+        #if os(macOS)
+        buttonStyle(.bordered)
+        #else
+        buttonStyle(StyrmanSecondaryButtonStyle())
+        #endif
+    }
+
+    func nightDestructiveButton() -> some View {
+        #if os(macOS)
+        buttonStyle(.bordered).tint(Theme.error)
+        #else
+        buttonStyle(StyrmanDestructiveButtonStyle())
+        #endif
+    }
+}
 
 /// A night run paired with the Mac it lives on.
-private struct MachineNight: Identifiable, Hashable {
+struct MachineNight: Identifiable, Hashable {
     let night: NightSummary
     let machine: String
     var id: String { "\(machine)/\(night.id)" }
@@ -28,11 +67,48 @@ enum NightDetailTab: String, CaseIterable, Identifiable {
         case .plan: "Plan"
         }
     }
+
+    static func available(for d: NightDetail) -> [NightDetailTab] {
+        if d.kind == .explore {
+            var out: [NightDetailTab] = []
+            if d.notebook != nil { out.append(.notebook) }
+            out.append(.tonight)
+            out.append(.plan)
+            return out
+        } else {
+            var out: [NightDetailTab] = [.tonight]
+            if d.variants.contains(where: { !$0.isBaseline && ($0.verdict != nil || $0.primary != nil) }) || d.reportResultId != nil {
+                out.append(.verdict)
+            }
+            out.append(.plan)
+            return out
+        }
+    }
+
+    static func preferred(for d: NightDetail, initialTab: NightDetailTab? = nil) -> NightDetailTab {
+        let availableTabs = available(for: d)
+        if let initialTab, availableTabs.contains(initialTab) {
+            return initialTab
+        }
+        if d.kind == .explore, d.notebook != nil {
+            return .notebook
+        } else if d.state == .reported, availableTabs.contains(.verdict) {
+            return .verdict
+        } else if d.state == .planned || d.state == .locked {
+            return .plan
+        } else {
+            return .tonight
+        }
+    }
 }
 
 struct NightsView: View {
     @Environment(Machines.self) private var machines
+    #if os(macOS)
+    @Binding var path: NavigationPath
+    #else
     @Environment(\.dismiss) private var dismiss
+    #endif
     /// Fixture runs for snapshots (skips network).
     var fixture: [NightDetail]? = nil
 
@@ -44,37 +120,77 @@ struct NightsView: View {
     private var connected: [DaemonConnection] { machines.all.filter { $0.state == .connected } }
 
     var body: some View {
+        #if os(macOS)
+        NavigationStack(path: $path) {
+            root
+        }
+        #else
         NavigationStack {
-            content
-                .navigationTitle("Night runs")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Close") { dismiss() }
-                            .keyboardShortcut(.cancelAction)
+            root
+        }
+        #endif
+    }
+
+    private var root: some View {
+        content
+            .navigationTitle("Night runs")
+            #if os(macOS)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { Task { await load() } } label: {
+                        Label("Refresh night runs", systemImage: "arrow.clockwise")
                     }
+                    .disabled(loading || fixture != nil)
                 }
-                .navigationDestination(for: MachineNight.self) { item in
-                    if let c = connection(item.machine) {
-                        NightDetailView(
-                            id: item.night.id,
-                            title: item.night.title,
-                            fixture: fixtureDetails[item.night.id]
-                        )
-                        .environment(c)
-                    }
+            }
+            #else
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
-                .task {
-                    if let fixture, let c = connected.first {
-                        let k = key(c)
-                        loaded[k] = fixture.map(\.summary)
-                        fixtureDetails = Dictionary(uniqueKeysWithValues: fixture.map { ($0.id, $0) })
-                        loading = false
-                    } else {
-                        await load()
-                    }
+            }
+            #endif
+            .navigationDestination(for: MachineNight.self) { item in
+                if let c = connection(item.machine) {
+                    NightDetailView(
+                        id: item.night.id,
+                        title: item.night.title,
+                        fixture: fixtureDetails[item.night.id]
+                    )
+                    .environment(c)
+                } else {
+                    #if os(macOS)
+                    ContentUnavailableView("Mac not connected", systemImage: "moon.zzz",
+                                           description: Text("Reconnect to the Mac that owns this run."))
+                    #else
+                    EmptyView()
+                    #endif
                 }
-                .refreshable { await load() }
+            }
+            #if os(macOS)
+            // A push may leave the root mounted on macOS. Include path emptiness
+            // so returning to the list reloads it even if connections haven't changed.
+            .task(id: path.isEmpty ? connected.map { key($0) } : nil) {
+                if path.isEmpty { await loadInitial() }
+            }
+            #else
+            .task {
+                await loadInitial()
+            }
+            #endif
+            .refreshable { await load() }
+    }
+
+    private func loadInitial() async {
+        if let fixture, let c = connected.first {
+            let k = key(c)
+            loaded[k] = fixture.map(\.summary)
+            fixtureDetails = Dictionary(uniqueKeysWithValues: fixture.map { ($0.id, $0) })
+            loading = false
+        } else {
+            await load()
         }
     }
 
@@ -88,14 +204,26 @@ struct NightsView: View {
             ProgressView("Loading night runs…")
                 .foregroundStyle(Theme.textSecondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.canvas)
+                .background(nightPageBackground)
         } else if all.isEmpty {
             ContentUnavailableView {
+                #if os(macOS)
+                Label(connected.isEmpty ? "Not connected" : "No night runs yet", systemImage: "moon.stars")
+                #else
                 Label("No night runs yet", systemImage: "moon.stars")
+                #endif
             } description: {
-                Text(failures.values.first ?? "Start an overnight experiment with `styr night new` on your Mac. Explore wide one night, confirm a winner the next.")
+                #if os(macOS)
+                if connected.isEmpty {
+                    Text("Connect to a Mac to see its night runs.")
+                } else {
+                    emptyDescription
+                }
+                #else
+                emptyDescription
+                #endif
             }
-            .background(Theme.canvas)
+            .background(nightPageBackground)
         } else {
             ScrollView {
                 VStack(spacing: Theme.Spacing.md) {
@@ -116,8 +244,12 @@ struct NightsView: View {
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
             }
-            .background(Theme.canvas)
+            .background(nightPageBackground)
         }
+    }
+
+    private var emptyDescription: Text {
+        Text(failures.values.first ?? "Start an overnight experiment with `styr night new` on your Mac. Explore wide one night, confirm a winner the next.")
     }
 
     private func key(_ c: DaemonConnection) -> String { c.credentials?.deviceId ?? c.host }
@@ -126,12 +258,24 @@ struct NightsView: View {
     private func load() async {
         loading = true
         defer { loading = false }
+        #if os(macOS)
+        let keys = Set(connected.map { key($0) })
+        loaded = loaded.filter { keys.contains($0.key) }
+        failures = failures.filter { keys.contains($0.key) }
+        #endif
         for c in connected {
             let k = key(c)
             do {
-                loaded[k] = try await c.nights()
+                let nights = try await c.nights()
+                #if os(macOS)
+                guard !Task.isCancelled else { return }
+                #endif
+                loaded[k] = nights
                 failures[k] = nil
             } catch {
+                #if os(macOS)
+                guard !Task.isCancelled else { return }
+                #endif
                 failures[k] = connected.count > 1 ? "\(c.host): \(error.localizedDescription)" : error.localizedDescription
             }
         }
@@ -169,6 +313,12 @@ private struct NightListCard: View {
                             .lineLimit(2)
                         Spacer(minLength: 4)
                         NightStatePill(state: night.state)
+                        #if os(macOS)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        #endif
                     }
 
                     HStack(spacing: 5) {
@@ -216,7 +366,11 @@ private struct NightListCard: View {
         }
         .padding(Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
+        #if os(macOS)
+        .styrmanCard(accentBar: accentBar, radius: Theme.Radius.control)
+        #else
         .styrmanCard(accentBar: accentBar)
+        #endif
     }
 
     private var progressSummary: String? {
@@ -286,21 +440,7 @@ struct NightDetailView: View {
     @State private var openResultId: String?
 
     private var availableTabs: [NightDetailTab] {
-        guard let d = detail else { return [.tonight, .plan] }
-        if d.kind == .explore {
-            var out: [NightDetailTab] = []
-            if d.notebook != nil { out.append(.notebook) }
-            out.append(.tonight)
-            out.append(.plan)
-            return out
-        } else {
-            var out: [NightDetailTab] = [.tonight]
-            if d.variants.contains(where: { !$0.isBaseline && ($0.verdict != nil || $0.primary != nil) }) || d.reportResultId != nil {
-                out.append(.verdict)
-            }
-            out.append(.plan)
-            return out
-        }
+        detail.map { NightDetailTab.available(for: $0) } ?? [.tonight, .plan]
     }
 
     var body: some View {
@@ -309,10 +449,17 @@ struct NightDetailView: View {
                 ProgressView("Loading night run…")
                     .foregroundStyle(Theme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Theme.canvas)
+                    .background(nightPageBackground)
             } else if let d = detail {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+                        #if os(macOS)
+                        Text(d.title)
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .textSelection(.enabled)
+                            .accessibilityAddTraits(.isHeader)
+                        #endif
                         headerSummary(d)
 
                         if availableTabs.count > 1 {
@@ -401,18 +548,29 @@ struct NightDetailView: View {
                     .frame(maxWidth: 760)
                     .frame(maxWidth: .infinity)
                 }
-                .background(Theme.canvas)
+                .background(nightPageBackground)
             } else {
                 ContentUnavailableView(
                     "Couldn't load night run",
                     systemImage: "moon.zzz",
                     description: Text(error ?? "Try again in a moment.")
                 )
-                .background(Theme.canvas)
+                .background(nightPageBackground)
             }
         }
         .navigationTitle(detail?.title ?? title)
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { Task { await reload() } } label: {
+                    Label("Refresh night run", systemImage: "arrow.clockwise")
+                }
+                .disabled(loading || actionBusy || fixture != nil)
+            }
+        }
+        #else
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .navigationDestination(item: $openResultId) { rid in
             ResultDetailView(id: rid, title: "Report")
                 .environment(connection)
@@ -459,7 +617,11 @@ struct NightDetailView: View {
         }
         .waitingSheet(item: $draftConfirm) { draft in
             NightDraftPlanSheet(draft: draft)
+                #if os(macOS)
+                .frame(minWidth: 480, idealWidth: 560, minHeight: 420, idealHeight: 520)
+                #else
                 .macSheet(width: 560, height: 520)
+                #endif
         }
         .task {
             if let fixture {
@@ -498,19 +660,7 @@ struct NightDetailView: View {
     }
 
     private func pickDefaultTab(for d: NightDetail) {
-        if let initialTab, availableTabs.contains(initialTab) {
-            tab = initialTab
-            return
-        }
-        if d.kind == .explore, d.notebook != nil {
-            tab = .notebook
-        } else if d.state == .reported, availableTabs.contains(.verdict) {
-            tab = .verdict
-        } else if d.state == .planned || d.state == .locked {
-            tab = .plan
-        } else {
-            tab = .tonight
-        }
+        tab = NightDetailTab.preferred(for: d, initialTab: initialTab)
     }
 
     private func reload() async {
@@ -975,17 +1125,17 @@ struct NightPlanSection: View {
                 HStack(spacing: Theme.Spacing.sm) {
                     if detail.state.canLock {
                         Button("Lock plan", action: onLock)
-                            .buttonStyle(StyrmanPrimaryButtonStyle())
+                            .nightPrimaryButton()
                             .disabled(busy)
                     }
                     if detail.state.canStart {
                         Button("Start run", action: onStart)
-                            .buttonStyle(StyrmanPrimaryButtonStyle())
+                            .nightPrimaryButton()
                             .disabled(busy)
                     }
                     if detail.state.canStop {
                         Button("Stop run", action: onStop)
-                            .buttonStyle(StyrmanDestructiveButtonStyle())
+                            .nightDestructiveButton()
                             .disabled(busy)
                     }
                 }
@@ -1072,7 +1222,7 @@ struct NightVerdictSection: View {
                     } label: {
                         Label("Open report", systemImage: "doc.text.magnifyingglass")
                     }
-                    .buttonStyle(StyrmanSecondaryButtonStyle())
+                    .nightSecondaryButton()
                 }
             }
             .padding(Theme.Spacing.md)
@@ -1180,7 +1330,7 @@ struct NightVerdictSection: View {
                         } label: {
                             Label("Apply \(v.name)…", systemImage: "arrow.triangle.branch")
                         }
-                        .buttonStyle(StyrmanPrimaryButtonStyle())
+                        .nightPrimaryButton()
                         .disabled(busy)
                     } else {
                         Button {
@@ -1188,7 +1338,7 @@ struct NightVerdictSection: View {
                         } label: {
                             Label("Apply \(v.name)…", systemImage: "arrow.triangle.branch")
                         }
-                        .buttonStyle(StyrmanSecondaryButtonStyle())
+                        .nightSecondaryButton()
                         .disabled(busy)
                     }
                     Spacer()
@@ -1449,7 +1599,7 @@ struct NightNotebookSection: View {
                 Label("Confirm tonight", systemImage: "moon.stars")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(StyrmanPrimaryButtonStyle())
+            .nightPrimaryButton()
             HStack(spacing: Theme.Spacing.sm) {
                 Button {
                     onLead(.apply(idx))
@@ -1457,14 +1607,14 @@ struct NightNotebookSection: View {
                     Label("Apply", systemImage: "arrow.triangle.merge")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(StyrmanSecondaryButtonStyle())
+                .nightSecondaryButton()
                 Button(role: .destructive) {
                     onLead(.discard(idx))
                 } label: {
                     Label("Discard", systemImage: "trash")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(StyrmanSecondaryButtonStyle())
+                .nightSecondaryButton()
             }
         }
         .disabled(busy)
@@ -1557,9 +1707,11 @@ private struct NightDraftPlanSheet: View {
                 }
                 .padding(Theme.Spacing.lg)
             }
-            .background(Theme.canvas)
+            .background(nightPageBackground)
             .navigationTitle("Confirm tonight")
+            #if !os(macOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }

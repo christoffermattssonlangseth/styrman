@@ -455,6 +455,7 @@ impl Daemon {
                 owner,
                 size,
                 Some(submission),
+                false,
                 open,
             )?
         } else {
@@ -468,6 +469,8 @@ impl Daemon {
                 random_hex(),
                 size,
                 Some(submission),
+                None,
+                false,
                 open,
             )?
         };

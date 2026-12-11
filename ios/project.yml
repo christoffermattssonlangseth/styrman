@@ -246,6 +246,9 @@ targets:
       - path: Styrman/Views/Ideas.swift
       - path: Styrman/Views/RevertSheet.swift
       - path: Styrman/Views/MorningBriefView.swift
+      - path: Styrman/Views/NightsView.swift
+      - path: Styrman/Views/ResultsView.swift
+      - path: Styrman/Views/MarkdownDocument.swift
       - path: Styrman/Views/JobsView.swift
       - path: Styrman/Views/UsageStartRow.swift
       - path: Styrman/Views/FormsView.swift

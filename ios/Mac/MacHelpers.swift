@@ -7,6 +7,7 @@ enum MacSelection: Hashable {
     case inbox
     case command
     case pipeline
+    case nights
     case session(String)
 
     var sessionId: String? {
@@ -20,6 +21,7 @@ enum MacSelection: Hashable {
 @Observable
 final class MacAppState {
     var selection: MacSelection?
+    var nightPath = NavigationPath()
     /// Family navigation stack (lead → helper) so clicking a helper chip pushes it
     /// and clicking the lead / already-open session cuts back via `HelperNavigation.go`.
     var familyPath: [String] = []
@@ -31,6 +33,11 @@ final class MacAppState {
     var renaming: SessionSummary?
     var ending: SessionSummary?
     var columnVisibility: NavigationSplitViewVisibility = .all
+
+    func selectNightRuns() {
+        nightPath = NavigationPath()
+        selection = .nights
+    }
 
     func openInFamily(_ id: String) {
         let base = familyPath.isEmpty ? (selection?.sessionId.map { [$0] } ?? []) : familyPath

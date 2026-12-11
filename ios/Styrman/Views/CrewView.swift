@@ -163,30 +163,16 @@ struct CrewStripView: View {
     @State private var destination: String?
     @State private var coverTarget: String?
 
-    @State private var keyboardVisible = false
-
     var body: some View {
         VStack(spacing: 0) {
             if sizeClass == .compact {
-                if !keyboardVisible {
-                    compactRow
-                    Divider().overlay(Theme.hairline)
-                }
+                compactRow
+                Divider().overlay(Theme.hairline)
             } else {
                 CrewWeb(graph: graph, fixturePhase: fixturePhase, onExpand: { expanded = true })
                     .frame(height: 132)
                 Divider().overlay(Theme.hairline)
             }
-        }
-        // Only the on-screen keyboard hides the row: with a hardware keyboard iOS
-        // still posts these for the slim shortcut bar, and the row vanished for good.
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
-            let screen = (note.object as? UIScreen)?.bounds ?? UIScreen.main.bounds
-            keyboardVisible = frame.height > 150 && frame.minY < screen.maxY - 1
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            keyboardVisible = false
         }
         .frame(maxWidth: Theme.readingWidth)
         .frame(maxWidth: .infinity)
@@ -213,6 +199,22 @@ struct CrewStripView: View {
 
     private var compactRow: some View {
         HStack(spacing: 6) {
+            // On a helper: one tap back to the agent that started it.
+            if !graph.lead.isCurrent {
+                Button { open(graph.lead.id) } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                        CrewNodeAvatar(member: graph.lead, size: 22, reduceMotion: true)
+                    }
+                    .frame(height: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back to \(graph.lead.shortLabel)")
+                .accessibilityHint("Switch to the session that started this one")
+            }
             CrewNodeAvatar(member: graph.currentMember, size: 22, reduceMotion: true)
                 .accessibilityLabel("Current session, \(graph.currentMember.shortLabel)")
             HStack(spacing: 8) {
@@ -241,13 +243,14 @@ struct CrewStripView: View {
         .frame(height: 36)
     }
 
+    private func open(_ id: String) {
+        if let openInFamily { openInFamily(id) } else { destination = id }
+    }
+
     private func compactAvatars(limit: Int) -> some View {
         HStack(spacing: 0) {
             ForEach(graph.compactHelpers.prefix(limit)) { member in
-                Button {
-                    if let openInFamily { openInFamily(member.id) }
-                    else { destination = member.id }
-                } label: {
+                Button { open(member.id) } label: {
                     CrewNodeAvatar(member: member, size: 16, reduceMotion: true)
                 }
                 .buttonStyle(.plain)

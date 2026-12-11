@@ -202,6 +202,11 @@ impl Daemon {
                     owner: None,
                     goal: false,
                     compare: None,
+                    area: None,
+                    include_handoffs: false,
+                    background: None,
+                    pack_notice: None,
+                    detached: false,
                 };
                 let daemon = self.clone();
                 let id = match tokio::task::spawn_blocking(move || {
@@ -397,6 +402,9 @@ impl Daemon {
         size: crate::daemon::sizes::SizeRequest,
         wait_ok: bool,
         terminal: bool,
+        area: Option<String>,
+        background: Option<String>,
+        pack_notice: Option<String>,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -424,6 +432,11 @@ impl Daemon {
                 owner,
                 goal: false,
                 compare: None,
+                area,
+                include_handoffs: true,
+                background,
+                pack_notice,
+                detached: false,
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
                 Ok(session) => d.session_start_response(session),
@@ -574,7 +587,7 @@ fn short(s: &str, max: usize) -> String {
 }
 
 /// Wait for the target to pick up `message` and finish its turn; its last reply.
-async fn wait_for_reply(
+pub(crate) async fn wait_for_reply(
     bus: &mut tokio::sync::broadcast::Receiver<BusMsg>,
     target: &SessionId,
     message: &str,
@@ -726,6 +739,27 @@ mod tests {
             out,
             AskOutcome::Failed(Some("HTTP 429: quota reached".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn nonfailed_turn_end_reasons_are_replies() {
+        for reason in ["end_turn", "interrupted", "max_steps", "refusal"] {
+            let (tx, mut rx) = tokio::sync::broadcast::channel::<BusMsg>(8);
+            let id = SessionId::from("target");
+            for (seq, kind) in [
+                serde_json::json!({"type": "user_message", "text": "hi", "origin": {"from": "terminal"}}),
+                serde_json::json!({"type": "turn_ended", "turn": null, "reason": reason, "last_message": "answer"}),
+            ].into_iter().enumerate() {
+                tx.send(BusMsg::Event(serde_json::from_value(serde_json::json!({
+                    "session": id, "seq": seq + 1, "at_ms": 0, "source": "hook", "kind": kind,
+                })).unwrap())).unwrap();
+            }
+            assert_eq!(
+                wait_for_reply(&mut rx, &id, "hi", Duration::from_secs(1), None).await,
+                AskOutcome::Reply("answer".into()),
+                "{reason}"
+            );
+        }
     }
 
     /// An agent in another project asking a running session (by id) doesn't file

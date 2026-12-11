@@ -53,6 +53,15 @@ enum BranchCommand {
 
 #[derive(clap::Subcommand)]
 enum UsageCmd {
+    /// Transcript token counts and estimated equivalent cost per session.
+    Sessions {
+        #[arg(long, conflicts_with = "week")]
+        today: bool,
+        #[arg(long)]
+        week: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Approximate usage deltas from completed sessions, grouped by agent and size.
     History {
         #[arg(long)]
@@ -304,6 +313,12 @@ enum Cmd {
     /// Start an agent in a folder in a new cmux tab (in this workspace when run inside cmux), shared with the phone
     /// (what the phone's New session does).
     New {
+        /// Area name or repo-relative path for carried context.
+        #[arg(long, conflicts_with = "worktree")]
+        area: Option<String>,
+        /// Prepare or reuse a context pack before starting.
+        #[arg(long, conflicts_with = "worktree")]
+        pack: bool,
         /// Allow a large task to wait for a nearby quota reset.
         #[arg(long)]
         wait_ok: bool,
@@ -321,6 +336,12 @@ enum Cmd {
         prompt: Vec<String>,
         #[command(flatten)]
         sized: SizeArgs,
+    },
+    /// Prepare or reuse a strong-model context pack.
+    Pack {
+        repo: std::path::PathBuf,
+        #[arg(long)]
+        area: Option<String>,
     },
     /// Review the branch of an isolated session.
     Branch {
@@ -377,6 +398,8 @@ enum Cmd {
         #[arg(long = "input", short = 'i')]
         inputs: Vec<std::path::PathBuf>,
     },
+    /// Run configured repository checks, showing failures and full log paths only.
+    Check,
     /// The project's checks Styrman runs after an agent's turn changes this
     /// repository: what would run here (no argument), `run` them now, turn them
     /// `on`/`off` here, or `send-back on|off` (failures go back to the agent).
@@ -521,6 +544,15 @@ enum AllowCmd {
 
 #[derive(Subcommand)]
 enum NotesCmd {
+    /// Ask a running session for a handoff note.
+    Handoff { session: String },
+    /// List recent notes for this repo and area.
+    Handoffs {
+        #[arg(short = 'C', long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        area: Option<String>,
+    },
     /// Add a note for this repo (everywhere with --global).
     Add {
         #[arg(required = true)]
@@ -1201,6 +1233,10 @@ fn main() -> Result<()> {
             action: Some(UsageCmd::History { json: history_json }),
             json,
         } => usage_cli::history(history_json || json)?,
+        Cmd::Usage {
+            action: Some(UsageCmd::Sessions { today, week: _, json: sessions_json }),
+            json,
+        } => usage_cli::sessions(if today { 1 } else { 7 }, json || sessions_json)?,
         Cmd::Usage { json, action: None } => usage(json)?,
         Cmd::Agents { json } => agents(json)?,
         Cmd::Brief { hours, json } => brief(hours, json)?,
@@ -1452,6 +1488,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Check => checks::quiet()?,
         Cmd::Checks { action, dir } => checks::run(action, dir)?,
         Cmd::Voice { action } => match action {
             None => voice::status()?,
@@ -1485,7 +1522,15 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Pack { repo, area } => {
+            context_text(Request::ContextPack {
+                cwd: std::fs::canonicalize(repo)?,
+                area,
+            })?;
+        }
         Cmd::New {
+            area,
+            pack,
             agent,
             dir,
             prompt,
@@ -1532,6 +1577,8 @@ fn main() -> Result<()> {
                 }
             } else {
                 Request::StartSession {
+                    area,
+                    pack,
                     agent,
                     auto_agent,
                     cwd,
@@ -1546,7 +1593,11 @@ fn main() -> Result<()> {
                 }
             };
             let started = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
-                .with_timeout(Some(std::time::Duration::from_secs(150)))
+                .with_timeout(Some(std::time::Duration::from_secs(if pack {
+                    480
+                } else {
+                    150
+                })))
                 .call(&request)
                 .map_err(|e| {
                     if e.is_not_running() {
@@ -2013,8 +2064,27 @@ fn notes_here(dir: Option<std::path::PathBuf>) -> Result<Vec<styr_core::phone::N
     Ok(notes)
 }
 
+fn context_text(request: Request) -> Result<()> {
+    match client()
+        .with_timeout(Some(std::time::Duration::from_secs(360)))
+        .call(&request)?
+    {
+        Response::ContextText { text } => println!("{text}"),
+        Response::Error { message } => bail!("{message}"),
+        other => bail!("unexpected response: {other:?}"),
+    }
+    Ok(())
+}
+
 fn notes(action: Option<NotesCmd>) -> Result<()> {
     match action {
+        Some(NotesCmd::Handoff { session }) => context_text(Request::HandoffNote {
+            session: resolve_session(&session)?,
+        })?,
+        Some(NotesCmd::Handoffs { dir, area }) => context_text(Request::ListHandoffs {
+            cwd: absolute_folder(dir)?,
+            area,
+        })?,
         None => {
             let notes = notes_here(None)?;
             if notes.is_empty() {
@@ -2849,6 +2919,29 @@ mod tests {
         assert_eq!(sized.size, Some(styr_core::size::SizeAsk::Auto));
         assert_eq!(sized.model.as_deref(), Some("gpt-x"));
         assert!(Cli::try_parse_from(["styr", "new", "claude", "--size", "huge"]).is_err());
+    }
+
+    #[test]
+    fn context_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "styr", "new", "claude", "--pack", "--area", "src", "fix", "it",
+        ])
+        .unwrap();
+        let Cmd::New {
+            pack, area, prompt, ..
+        } = cli.cmd
+        else {
+            panic!()
+        };
+        assert!(pack);
+        assert_eq!(area.as_deref(), Some("src"));
+        assert_eq!(prompt, ["fix", "it"]);
+        let cli = Cli::try_parse_from(["styr", "pack", ".", "--area", "daemon"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Pack { area: Some(a), .. } if a == "daemon"));
+        let cli = Cli::try_parse_from(["styr", "notes", "handoff", "session"]).unwrap();
+        assert!(
+            matches!(cli.cmd, Cmd::Notes { action: Some(NotesCmd::Handoff { session }) } if session == "session")
+        );
     }
 
     #[test]

@@ -30,6 +30,17 @@ pub(crate) struct SessionLaunch {
     pub owner: Option<String>,
     pub goal: bool,
     pub compare: Option<AgentKind>,
+    #[serde(default)]
+    pub area: Option<String>,
+    #[serde(default)]
+    pub include_handoffs: bool,
+    #[serde(default)]
+    pub background: Option<String>,
+    /// A failed pack is a launch notice, not injected context. Keep it on retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_notice: Option<String>,
+    #[serde(default)]
+    pub detached: bool,
 }
 
 impl SessionLaunch {
@@ -394,7 +405,19 @@ impl Daemon {
         wait_ok: bool,
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
-        crate::launcher::inside_home(Path::new(&launch.cwd))?;
+        let cwd = crate::launcher::inside_home(Path::new(&launch.cwd))?;
+        if let Some(area) = &launch.area
+            && let Err(error) = super::context_packs::scope(&cwd, Some(area))
+        {
+            if let Some(notice) = &mut launch.pack_notice {
+                // A failed pack must not prevent the ordinary start just
+                // because its requested area could not be resolved either.
+                notice.push_str(&format!(" Area was unavailable: {error:#}."));
+                launch.area = None;
+            } else {
+                return Err(error);
+            }
+        }
         if !launch.size.auto_agent || launch.compare.is_some() {
             launch.size.pin_agent = true;
         }
@@ -414,7 +437,11 @@ impl Daemon {
                 ulid::Ulid::generate().to_string(),
                 name.into(),
                 picked,
-                Target::Session(launch.clone()),
+                Target::Session(SessionLaunch {
+                    include_handoffs: false,
+                    background: None,
+                    ..launch.clone()
+                }),
                 launch.is_helper(),
                 wait_ok,
                 terminal,
@@ -430,6 +457,49 @@ impl Daemon {
         self: &Arc<Self>,
         launch: SessionLaunch,
         approved: Option<(AgentKind, &str)>,
+    ) -> Result<SessionId> {
+        self.launch_usage_session_with(
+            launch,
+            approved,
+            |agent, launch, prompt, size, include_handoffs| {
+                ensure!(
+                    crate::launcher::launchable_agents().contains(&agent),
+                    "{agent} isn't set up on the machine (run `styr setup`)"
+                );
+                let open = if launch.detached {
+                    crate::launcher::open_detached
+                } else {
+                    crate::launcher::open_terminal
+                };
+                self.launch_at_with_id(
+                    agent,
+                    crate::launcher::inside_home(Path::new(&launch.cwd))?,
+                    prompt,
+                    launch.device.clone(),
+                    launch.workspace.as_deref(),
+                    launch.owner.as_deref(),
+                    crate::launcher::random_hex(),
+                    size,
+                    None,
+                    launch.area.as_deref(),
+                    include_handoffs,
+                    open,
+                )
+            },
+        )
+    }
+
+    pub(super) fn launch_usage_session_with(
+        self: &Arc<Self>,
+        mut launch: SessionLaunch,
+        approved: Option<(AgentKind, &str)>,
+        open: impl FnOnce(
+            AgentKind,
+            &SessionLaunch,
+            Option<String>,
+            Option<SizeChoice>,
+            bool,
+        ) -> Result<SessionId>,
     ) -> Result<SessionId> {
         let (picked, mut choice) = match launch.routed.clone() {
             Some(routed) => routed,
@@ -456,6 +526,7 @@ impl Daemon {
                 launch.is_helper(),
             )?
         };
+        let include_handoffs = launch.include_handoffs && approved.is_none();
         let first = launch
             .prompt
             .as_deref()
@@ -476,6 +547,7 @@ impl Daemon {
                 compare: None,
                 routed: None,
                 goal: false,
+                include_handoffs,
                 ..launch.clone()
             });
         let goal = first.filter(|_| launch.goal || comparison.is_some());
@@ -489,7 +561,21 @@ impl Daemon {
                 launch.workspace.as_deref(),
                 launch.owner.as_deref(),
                 size,
+                include_handoffs,
             )?
+        } else if include_handoffs || launch.detached || launch.area.is_some() {
+            let prompt = if include_handoffs {
+                match launch.background.as_deref() {
+                    Some(context) => Some(super::notes::with_background(
+                        context,
+                        launch.prompt.as_deref(),
+                    )),
+                    None => launch.prompt.take(),
+                }
+            } else {
+                launch.prompt.take()
+            };
+            open(agent, &launch, prompt, size, include_handoffs)?
         } else if launch.owner.is_some() {
             self.start_session(
                 agent,
@@ -509,6 +595,9 @@ impl Daemon {
                 size,
             )?
         };
+        if let Some(text) = launch.pack_notice {
+            self.record_pack_notice(&id, text);
+        }
         if let Some(parent) = launch.parent {
             self.remember_helper(&parent, agent, &id);
         }
@@ -771,6 +860,15 @@ impl Daemon {
                         .into(),
                 );
             }
+            for e in queue.values_mut().filter(|e| {
+                e.start.state.pending()
+                    && matches!(&e.target, Target::Session(launch) if launch.detached)
+            }) {
+                e.start.state = StartState::Canceled;
+                e.start.deadline_ms = None;
+                e.start.note = Some("Context pack request interrupted by daemon restart.".into());
+                e.updated_ms = now_ms();
+            }
             Ok(queue.values().map(|e| e.start.clone()).collect::<Vec<_>>())
         })?;
         for start in starts {
@@ -837,6 +935,11 @@ mod tests {
                 owner: None,
                 goal: false,
                 compare: None,
+                area: None,
+                include_handoffs: false,
+                background: None,
+                pack_notice: None,
+                detached: false,
             }),
             false,
             wait_ok,
@@ -888,6 +991,8 @@ mod tests {
         let mut ids = vec![];
         for request in [
             Request::StartSession {
+                area: None,
+                pack: false,
                 agent: AgentKind::Claude,
                 auto_agent: false,
                 cwd: cwd.clone(),
@@ -944,6 +1049,8 @@ mod tests {
         ids.push(start.id);
         let Response::QueuedStart { start } = d
             .handle(Request::StartSession {
+                area: None,
+                pack: false,
                 agent: AgentKind::Claude,
                 auto_agent: true,
                 cwd: cwd.clone(),
@@ -1025,6 +1132,8 @@ mod tests {
         .unwrap();
         let Response::QueuedStart { start } = d
             .handle(Request::StartSession {
+                area: None,
+                pack: false,
                 agent: AgentKind::Codex,
                 auto_agent: true,
                 cwd: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
@@ -1058,6 +1167,169 @@ mod tests {
         assert!(
             note.contains("Your model opus cannot be used on Codex"),
             "{note}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_new_session_drops_all_injected_context() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        let mut agent = AgentBudget::new("claude");
+        agent.out = Some(BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "test".into(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![agent],
+        });
+        let mut launch = super::super::context_packs::pack_launch(
+            AgentKind::Claude,
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            "real task",
+        );
+        launch.detached = false;
+        launch.include_handoffs = true;
+        launch.background = Some("must not survive the queue".into());
+        let start = d
+            .submit_usage_session(launch, true, true)
+            .unwrap()
+            .unwrap_err();
+        let entry = d.starts().unwrap().remove(&start.id).unwrap();
+        let Target::Session(queued) = entry.target else {
+            panic!("not a session")
+        };
+        assert!(!queued.include_handoffs);
+        assert!(queued.background.is_none());
+        assert_eq!(queued.prompt.as_deref(), Some("real task"));
+    }
+
+    #[tokio::test]
+    async fn start_session_with_failed_pack_keeps_fallback_notice_in_queue() {
+        use styr_core::event::{EventKind, EventSource, Level};
+        use styr_core::ipc::{Request, Response};
+        use styr_core::size::SizeAsk;
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        let mut agent = AgentBudget::new("claude");
+        agent.out = Some(BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "test".into(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![agent],
+        });
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (repo, area, _) = super::super::context_packs::scope(cwd, Some("src")).unwrap();
+        // Simulate the result of an existing helper, without opening a real agent.
+        let (flight, _) = tokio::sync::watch::channel(Some(Err("fake pack helper failure".into())));
+        d.pack_in_flight
+            .lock()
+            .unwrap()
+            .insert((repo, area.clone()), flight);
+        let request = |area: String, pack| Request::StartSession {
+            area: Some(area),
+            pack,
+            auto_agent: false,
+            agent: AgentKind::Claude,
+            cwd: cwd.into(),
+            prompt: Some("real task".into()),
+            cmux_workspace: None,
+            launch_id: None,
+            size: Some(SizeAsk::Large),
+            model: None,
+            effort: None,
+            wait_ok: true,
+            terminal: true,
+        };
+        let response = d.handle(request(area, true)).await;
+        let Response::QueuedStart { start } = response else {
+            panic!("expected a queued start, got {response:?}");
+        };
+        let entry = d.starts().unwrap().remove(&start.id).unwrap();
+        let Target::Session(queued) = entry.target else {
+            panic!("not a session")
+        };
+        assert!(!queued.include_handoffs);
+        assert!(queued.background.is_none());
+        assert_eq!(queued.prompt.as_deref(), Some("real task"));
+        assert!(
+            queued
+                .pack_notice
+                .as_deref()
+                .unwrap()
+                .contains("fake pack helper failure")
+        );
+        let (picked, choice) = queued.routed.as_ref().unwrap();
+        assert_eq!(*picked, AgentKind::Claude);
+        let routing_reason = choice.routing_reason.clone();
+        assert!(routing_reason.is_some());
+        // The persisted queued launch still records the notice and routing choice after approval.
+        let id = d
+            .launch_usage_session_with(
+                queued,
+                Some((AgentKind::Claude, "usage reset")),
+                |agent, launch, prompt, size, include_handoffs| {
+                    d.launch_at_with_id(
+                        agent,
+                        Path::new(&launch.cwd).to_owned(),
+                        prompt,
+                        launch.device.clone(),
+                        None,
+                        None,
+                        crate::launcher::random_hex(),
+                        size,
+                        None,
+                        launch.area.as_deref(),
+                        include_handoffs,
+                        |_, _, _, _, _| Ok("fake"),
+                    )
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            d.summary(&id).unwrap().unwrap().size.unwrap().routing_reason,
+            routing_reason
+        );
+        // The user's text, plus the `styr check` hint when the folder has checks
+        // (this checkout does), never the pack's failure text.
+        let text = d.terminals.take_queued(&id).unwrap().text;
+        assert!(
+            text == "real task" || text.starts_with("real task\n\n[Styrman note:"),
+            "{text}"
+        );
+        assert!(d.events(&id, 0, 100).unwrap().iter().any(|ev| {
+            ev.source == EventSource::Daemon
+                && matches!(&ev.kind, EventKind::Notice { level: Level::Warning, text }
+                    if text.contains("fake pack helper failure"))
+        }));
+
+        // A scope error is also nonfatal to a packed start. A bare --area
+        // request still has its existing validation.
+        let bad_area = "bad\narea".to_owned();
+        assert!(matches!(
+            d.handle(request(bad_area.clone(), false)).await,
+            Response::Error { .. }
+        ));
+        let Response::QueuedStart { start } = d.handle(request(bad_area, true)).await else {
+            panic!("scope failure should fall back to an ordinary queued start");
+        };
+        let entry = d.starts().unwrap().remove(&start.id).unwrap();
+        let Target::Session(queued) = entry.target else {
+            panic!("not a session")
+        };
+        assert!(queued.area.is_none());
+        assert!(
+            queued
+                .pack_notice
+                .as_deref()
+                .unwrap()
+                .contains("invalid area")
         );
     }
 

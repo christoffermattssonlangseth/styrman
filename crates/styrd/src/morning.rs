@@ -493,6 +493,7 @@ mod tests {
             own_branch: None,
             own_branch_repo: None,
             form_title: None,
+            token_usage: None,
             size: None,
         }
     }

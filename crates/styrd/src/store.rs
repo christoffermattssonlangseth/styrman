@@ -442,6 +442,7 @@ impl Store {
         // Shared notes (what rules became), see notes_store.rs: created if missing,
         // and each scope's rule copied into one note once.
         conn.execute_batch(notes_store::SCHEMA)?;
+        conn.execute_batch(notes_store::CONTEXT_SCHEMA)?;
         // The sailing game's board (sail_store.rs): a new table, created if missing.
         conn.execute_batch(sail_store::SCHEMA)?;
         // Recurring jobs (jobs_store.rs): new tables, created if missing.
@@ -1207,6 +1208,21 @@ impl Store {
             )
             .optional()?
             .flatten())
+    }
+
+    /// The last persisted lifecycle event determines whether a session ended.
+    pub(crate) fn last_session_ended(&self, session: &SessionId) -> Result<Option<bool>> {
+        let ended = self
+            .conn
+            .query_row(
+                "SELECT kind = 'session_ended' FROM events
+             WHERE session_id = ?1 AND kind IN ('session_started', 'session_ended')
+             ORDER BY seq DESC LIMIT 1",
+                [session.as_str()],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?;
+        Ok(ended)
     }
 
     /// All event kinds of a session, oldest first (for rebuilding status on start).

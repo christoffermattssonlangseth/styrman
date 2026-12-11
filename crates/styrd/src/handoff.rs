@@ -3,7 +3,9 @@
 //! built from the original's goal, what it did, and what's left; the original
 //! stays for reference.
 
-use super::{Daemon, now_ms};
+use super::Daemon;
+#[cfg(test)]
+use super::now_ms;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::Arc;
@@ -41,28 +43,35 @@ fn quote(s: &str, max: usize) -> String {
 
 /// The new agent's first prompt (pure; tested).
 pub fn prompt(h: &Handoff) -> String {
-    let users: Vec<&str> = h
-        .kinds
-        .iter()
-        .filter_map(|k| match k {
-            EventKind::UserMessage { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let replies: Vec<&str> = h
-        .kinds
-        .iter()
-        .filter_map(|k| match k {
+    let mut users = Vec::new();
+    let mut replies = Vec::new();
+    let mut collecting_note = false;
+    for kind in h.kinds {
+        match kind {
+            EventKind::UserMessage { text, .. } => {
+                let (_, task) = super::notes::split_background(text);
+                collecting_note =
+                    task.starts_with("Write a short handoff note for the next agent:");
+                if !collecting_note && !task.trim().is_empty() {
+                    users.push(task);
+                }
+            }
             EventKind::AssistantMessage {
                 text,
                 mode: TextMode::Final,
                 ..
-            } if !text.trim().is_empty() && styr_core::budget::limit_hit(text, 0, 0).is_none() => {
-                Some(text.as_str())
+            } if !collecting_note
+                && !text.trim().is_empty()
+                && styr_core::budget::limit_hit(text, 0, 0).is_none() =>
+            {
+                let (_, reply) = super::notes::split_background(text);
+                if !reply.trim().is_empty() {
+                    replies.push(reply);
+                }
             }
-            _ => None,
-        })
-        .collect();
+            _ => {}
+        }
+    }
     let why = match h.out {
         Some(o) => format!("ran out of usage budget ({})", o.message),
         None => "is handing this over".into(),
@@ -275,6 +284,8 @@ mod tests {
             said("Added tests."),
             said("Wired the CLI."),
             user("now the app"),
+            user(super::super::notes::HANDOFF_ASK),
+            said("a historical note that must not recur"),
             said("You've hit your limit · resets 3pm"),
         ];
         let out = styr_core::budget::BudgetOut {
@@ -297,6 +308,8 @@ mod tests {
         assert!(p.contains("The latest request:\n> now the app"));
         assert!(!p.contains("Read the usage code."), "only the last three");
         assert!(p.contains("> Wired the CLI."));
+        assert!(!p.contains("Write a short handoff note"));
+        assert!(!p.contains("a historical note that must not recur"));
         assert!(
             !p.contains("> You've hit"),
             "the limit message isn't work done"
