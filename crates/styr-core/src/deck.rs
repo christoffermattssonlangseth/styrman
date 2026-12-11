@@ -108,6 +108,9 @@ pub struct DeckSummary {
     pub total: usize,
     pub created_ms: i64,
     pub labels: DeckLabels,
+    /// The counts and labels are cached when the folder cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +272,7 @@ mod tests {
                 total: 1,
                 created_ms: 1,
                 labels: DeckLabels::parse("right=real,left=false").unwrap(),
+                notice: None,
             },
             items: vec![],
         };
@@ -277,5 +281,13 @@ mod tests {
         assert_eq!(v["labels"]["right"], "real");
         assert!(v["labels"].get("up").is_none());
         assert!(v["items"].is_array());
+        assert!(v.get("notice").is_none());
+        let old: DeckDetail = serde_json::from_value(v).unwrap();
+        assert_eq!(old.summary.notice, None);
+        let mut unavailable = old;
+        unavailable.summary.notice = Some("folder unavailable".into());
+        let v = serde_json::to_value(&unavailable).unwrap();
+        assert_eq!(v["notice"], "folder unavailable");
+        assert_eq!(serde_json::from_value::<DeckDetail>(v).unwrap(), unavailable);
     }
 }
