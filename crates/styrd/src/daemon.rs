@@ -156,6 +156,7 @@ pub struct Daemon {
     pub(crate) jobs: jobs::Jobs,
     /// Explore nights' running sessions and their unattended rules (`night_explore.rs`).
     pub(crate) explore: night::explore::Explore,
+    routing_corrupt_warned: std::sync::Once,
     pack_in_flight:
         Mutex<HashMap<(String, String), tokio::sync::watch::Sender<context_packs::PackResult>>>,
     handoff_in_flight: Mutex<HashSet<SessionId>>,
@@ -325,6 +326,7 @@ impl Daemon {
             checks: Default::default(),
             jobs: Default::default(),
             explore: Default::default(),
+            routing_corrupt_warned: std::sync::Once::new(),
             pack_in_flight: Default::default(),
             handoff_in_flight: Default::default(),
             branch_creation: Mutex::new(()),
@@ -3323,6 +3325,7 @@ impl Daemon {
             } => self.set_person_identity(&person, &provider, &subject),
             Request::StartWorktreeSession {
                 agent,
+                auto_agent,
                 cwd,
                 prompt,
                 base,
@@ -3346,6 +3349,9 @@ impl Daemon {
                         size,
                         model,
                         effort,
+                        auto_agent,
+                        pin_agent: !auto_agent,
+                        ..Default::default()
                     },
                     wait_ok,
                     terminal,
@@ -3359,6 +3365,7 @@ impl Daemon {
                 area,
                 pack,
                 agent,
+                auto_agent,
                 cwd,
                 prompt,
                 cmux_workspace,
@@ -3390,6 +3397,9 @@ impl Daemon {
                         },
                         model,
                         effort,
+                        auto_agent,
+                        pin_agent: !auto_agent,
+                        ..Default::default()
                     },
                     wait_ok,
                     terminal,
@@ -3444,6 +3454,8 @@ impl Daemon {
                         size,
                         model,
                         effort,
+                        pin_agent: true,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -3889,6 +3901,13 @@ impl Daemon {
                     table: self.size_table(),
                 })
             })(),
+            Request::Routing { set, reset, bias } => {
+                self.configure_routing(set, reset, bias)
+                    .map(|routing| Response::Routing {
+                        routing,
+                        sizes: self.size_table(),
+                    })
+            }
             Request::SizeStats => self.size_stats().map(|stats| Response::SizeStats { stats }),
             Request::BriefTime { time } => time
                 .map_or(Ok(()), |t| self.set_brief_time(&t))

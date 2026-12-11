@@ -140,8 +140,11 @@ enum Cmd {
     /// (a daily morning-brief push); `styr config sizes [--stats]` (the model each
     /// task size gets, per agent, and how sized runs went); `styr config size
     /// <agent> <small|medium|large> <model|default> [effort]` (change one; `styr
-    /// config size <agent|all> reset` puts the defaults back); `styr config tasks
-    /// agents-to-people on|off` (allow agents to route tasks to people or teams).
+    /// config size <agent|all> reset` puts the defaults back); `styr config routing
+    /// [show|set KIND AGENT MODEL EFFORT|reset]` edits work-kind rules;
+    /// `styr config sizes bias [light|balanced|strong]` controls automatic sizing;
+    /// `styr config tasks agents-to-people on|off` (allow agents to route tasks to
+    /// people or teams).
     Config {
         key: String,
         value: Option<String>,
@@ -343,7 +346,7 @@ enum Cmd {
         /// Local base branch (defaults to the current branch).
         #[arg(long, requires = "worktree")]
         base: Option<String>,
-        /// claude, codex, agy, or auto (the installed, verified agent with most room).
+        /// claude, codex, agy, or auto (an explicit routing override, otherwise the installed, verified agent with most room).
         agent: String,
         /// The folder (inside your home directory). Default: the current one.
         #[arg(long, short = 'C')]
@@ -877,6 +880,17 @@ fn call(req: Request) -> Result<Response> {
             e.into()
         }
     })
+}
+
+fn auto_pick_line(auto: bool, agent: Option<AgentKind>, why: Option<&str>) -> Option<String> {
+    if !auto {
+        return None;
+    }
+    Some(format!(
+        "picked {}: {}",
+        styr_core::size::short_agent(agent?),
+        why?
+    ))
 }
 
 fn main() -> Result<()> {
@@ -1559,27 +1573,9 @@ fn main() -> Result<()> {
             wait_ok,
         } => {
             let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
-            let agent = if agent == "auto" {
-                use styr_core::size::TaskSize;
-                let probe = sized.size.is_some_and(|ask| {
-                    ask.size().unwrap_or_else(|| {
-                        prompt
-                            .as_deref()
-                            .map_or(TaskSize::Medium, |text| styr_core::size::infer(text).0)
-                    }) >= TaskSize::Medium
-                });
-                let pick = if probe {
-                    client()
-                        .with_timeout(Some(std::time::Duration::from_secs(120)))
-                        .call(&Request::PickAgentWithProbe)?
-                } else {
-                    call(Request::PickAgent)?
-                };
-                let Response::Picked { agent, why } = pick else {
-                    bail!("unexpected reply from styrd (is it older than this styr?)");
-                };
-                println!("picked {why}");
-                agent
+            let auto_agent = agent == "auto";
+            let agent = if auto_agent {
+                AgentKind::Claude // styrd resolves the auto provider (including named models).
             } else {
                 parse_agent(&agent)?
             };
@@ -1600,6 +1596,7 @@ fn main() -> Result<()> {
             let request = if worktree {
                 Request::StartWorktreeSession {
                     agent,
+                    auto_agent,
                     cwd,
                     prompt,
                     base,
@@ -1616,6 +1613,7 @@ fn main() -> Result<()> {
                     area,
                     pack,
                     agent,
+                    auto_agent,
                     cwd,
                     prompt,
                     cmux_workspace,
@@ -1644,7 +1642,16 @@ fn main() -> Result<()> {
                     }
                 })?;
             match started {
-                Response::SessionStarting { session, substitution } => {
+                Response::SessionStarting {
+                    session,
+                    substitution,
+                    agent,
+                    routing_reason,
+                } => {
+                    if let Some(line) = auto_pick_line(auto_agent, agent, routing_reason.as_deref())
+                    {
+                        println!("{line}");
+                    }
                     if let Some(message) = substitution {
                         println!("{message}");
                     }
@@ -1654,7 +1661,16 @@ fn main() -> Result<()> {
                         println!("started {session} in a new cmux tab (shared with your phone)");
                     }
                 }
-                Response::QueuedStart { start } => usage_cli::resolve(start, terminal)?,
+                Response::QueuedStart { start } => {
+                    if let Some(line) = auto_pick_line(
+                        auto_agent,
+                        Some(start.agent),
+                        start.routing_reason.as_deref(),
+                    ) {
+                        println!("{line}");
+                    }
+                    usage_cli::resolve(start, terminal)?;
+                }
                 other => bail!("unexpected response: {other:?}"),
             }
         }
@@ -2037,6 +2053,9 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) {
             cwd
         );
         if let Some(c) = &s.size {
+            if let Some(reason) = &c.routing_reason {
+                println!("{:<10} {reason}", "");
+            }
             println!("{:<10} {}", "", c.substitution.as_deref().unwrap_or(&c.why));
         }
     }
@@ -2722,7 +2741,51 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
 
+        "routing" => {
+            let (set, reset) = match (value, rest) {
+                (None | Some("show"), []) => (None, false),
+                (Some("reset"), []) => (None, true),
+                (Some("set"), [kind, agent, model, effort]) => (
+                    Some((
+                        kind.parse().map_err(anyhow::Error::msg)?,
+                        parse_agent(agent)?,
+                        model.clone(),
+                        effort.clone(),
+                    )),
+                    false,
+                ),
+                _ => bail!("usage: styr config routing [show|reset|set KIND AGENT MODEL EFFORT]"),
+            };
+            let Response::Routing { routing, sizes } = call(Request::Routing {
+                set,
+                reset,
+                bias: None,
+            })?
+            else {
+                bail!("unexpected response")
+            };
+            print!("{}", routing.text(&sizes));
+            println!("Size bias: {}", routing.bias);
+            Ok(())
+        }
         "sizes" => {
+            if value == Some("bias") {
+                let bias = match rest {
+                    [] => None,
+                    [bias] => Some(bias.parse().map_err(anyhow::Error::msg)?),
+                    _ => bail!("usage: styr config sizes bias [light|balanced|strong]"),
+                };
+                let Response::Routing { routing, .. } = call(Request::Routing {
+                    set: None,
+                    reset: false,
+                    bias,
+                })?
+                else {
+                    bail!("unexpected response")
+                };
+                println!("Size bias: {}", routing.bias);
+                return Ok(());
+            }
             if stats {
                 let Response::SizeStats { stats } = call(Request::SizeStats)? else {
                     anyhow::bail!("unexpected reply from styrd (is it older than this styr?)");
@@ -2785,7 +2848,7 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
         other => anyhow::bail!(
-            "unknown setting '{other}' (known: agent-watch, brief-time, sizes, size, usage)"
+            "unknown setting '{other}' (known: agent-watch, brief-time, sizes, size, routing, usage)"
         ),
     }
 }
@@ -2868,6 +2931,43 @@ mod tests {
         assert!(size_edit(Some("claude"), &v(&["huge", "opus"])).is_err());
         assert!(size_edit(Some("claude"), &v(&["small"])).is_err());
         assert!(size_edit(Some("claude"), &v(&["small", "a", "b", "c"])).is_err());
+    }
+
+    #[test]
+    fn auto_start_prints_the_picked_agent_and_routing_reason() {
+        let why = "hands-on-code → codex default model, medium effort";
+        assert_eq!(
+            auto_pick_line(true, Some(AgentKind::Codex), Some(why)),
+            Some(format!("picked codex: {why}"))
+        );
+        assert_eq!(
+            auto_pick_line(false, Some(AgentKind::Codex), Some(why)),
+            None
+        );
+        // Older daemons omit the additive fields.
+        assert_eq!(auto_pick_line(true, None, None), None);
+    }
+
+    #[test]
+    fn routing_config_arguments_and_auto_provider() {
+        for (args, key, value, rest) in [
+            (vec!["styr", "config", "routing"], "routing", None, vec![]),
+            (vec!["styr", "config", "routing", "set", "drive", "claude", "opus", "medium"], "routing", Some("set"), vec!["drive", "claude", "opus", "medium"]),
+            (vec!["styr", "config", "routing", "reset"], "routing", Some("reset"), vec![]),
+            (vec!["styr", "config", "sizes", "bias", "light"], "sizes", Some("bias"), vec!["light"]),
+        ] {
+            let Cmd::Config { key: k, value: v, rest: r, .. } = Cli::try_parse_from(args).unwrap().cmd else {
+                panic!("expected config");
+            };
+            assert_eq!(k, key);
+            assert_eq!(v.as_deref(), value);
+            assert_eq!(r, rest);
+        }
+        let Cmd::New { agent, sized, .. } = Cli::try_parse_from(["styr", "new", "auto", "--size", "auto", "fix typo"]).unwrap().cmd else {
+            panic!("expected new");
+        };
+        assert_eq!(agent, "auto");
+        assert_eq!(sized.size, Some(styr_core::size::SizeAsk::Auto));
     }
 
     #[test]

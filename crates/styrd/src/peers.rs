@@ -192,8 +192,12 @@ impl Daemon {
                     workspace: workspace.map(str::to_owned),
                     worktree: false,
                     base: None,
-                    size: size.clone(),
+                    size: crate::daemon::sizes::SizeRequest {
+                        pin_agent: true,
+                        ..size.clone()
+                    },
                     size_prompt: Some(text.into()),
+                    routed: None,
                     device,
                     owner: None,
                     goal: false,
@@ -373,12 +377,15 @@ impl Daemon {
     }
 
     pub(crate) fn session_start_response(&self, session: SessionId) -> styr_core::ipc::Response {
-        let substitution = self
-            .size_of(&session)
-            .and_then(|choice| choice.substitution);
+        let choice = self.size_of(&session);
+        let agent = self.summary(&session).ok().flatten().map(|s| s.agent);
+        let routing_reason = choice.as_ref().and_then(|c| c.routing_reason.clone());
+        let substitution = choice.and_then(|c| c.substitution);
         styr_core::ipc::Response::SessionStarting {
             session,
             substitution,
+            agent,
+            routing_reason,
         }
     }
 
@@ -420,6 +427,7 @@ impl Daemon {
                 base,
                 size,
                 size_prompt: None,
+                routed: None,
                 device,
                 owner,
                 goal: false,

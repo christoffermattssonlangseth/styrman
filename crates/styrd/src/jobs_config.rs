@@ -37,10 +37,13 @@ pub struct JobDef {
     pub enabled: bool,
     /// The task's size: picks the agent's model and effort from the size table.
     pub size: Option<styr_core::size::SizeAsk>,
+    /// Opt in to classifying an otherwise unsized job.
+    pub routing: bool,
 }
 
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 11] = [
     "name", "agent", "prompt", "schedule", "watch", "min_gap", "base", "budget", "enabled", "size",
+    "routing",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -415,6 +418,17 @@ fn job(mut t: Table) -> Result<JobDef, String> {
                 .map_err(|e: String| format!("{}: {e}", job_at(n)))?,
         ),
     };
+    let routing = match t.take("routing") {
+        None => false,
+        Some((Value::Bool(b), _)) => b,
+        Some((v, n)) => {
+            return Err(format!(
+                "{}: routing should be true or false, not {}",
+                job_at(n),
+                v.kind()
+            ));
+        }
+    };
     Ok(JobDef {
         name,
         agent,
@@ -425,6 +439,7 @@ fn job(mut t: Table) -> Result<JobDef, String> {
         budget,
         enabled,
         size,
+        routing,
     })
 }
 
@@ -807,6 +822,13 @@ prompt = '''raw \n text'''
             ))
         };
         assert_eq!(job("").unwrap()[0].size, None);
+        assert!(!job("").unwrap()[0].routing);
+        assert!(job("routing = true").unwrap()[0].routing);
+        assert!(
+            job("routing = \"true\"")
+                .unwrap_err()
+                .contains("routing should be true or false")
+        );
         assert_eq!(
             job("size = \"small\"").unwrap()[0].size,
             Some(styr_core::size::SizeAsk::Small)

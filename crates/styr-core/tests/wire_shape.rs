@@ -226,6 +226,32 @@ fn command_and_ipc_shapes() {
 }
 
 #[test]
+fn session_start_response_routing_metadata_is_additive() {
+    let legacy = json!({"result": "session_starting", "session": "s"});
+    let response: Response = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(
+        &response,
+        Response::SessionStarting {
+            agent: None,
+            routing_reason: None,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(response).unwrap(), legacy);
+    let response = Response::SessionStarting {
+        session: "s".into(),
+        substitution: None,
+        agent: Some(AgentKind::Codex),
+        routing_reason: Some("hands-on-code → codex".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        json!({"result": "session_starting", "session": "s",
+            "agent": "codex", "routing_reason": "hands-on-code → codex"})
+    );
+}
+
+#[test]
 fn new_session_shapes() {
     use styr_core::phone::{ClientMsg, FolderEntry, FolderListing, ServerMsg};
     let m: ClientMsg = serde_json::from_value(json!({"type": "list_folders"})).unwrap();
@@ -283,7 +309,8 @@ fn new_session_shapes() {
         table["table"]["agents"][0],
         json!({"agent": "claude", "small": {"model": "haiku", "effort": "low"},
             "medium": {"model": "sonnet", "effort": "medium"},
-            "large": {"model": "opus", "effort": "high"}})
+            "large": {"model": "opus", "effort": "high"},
+            "judgment": {"model": "opus", "effort": "medium"}})
     );
     assert_eq!(
         table["table"]["agents"][1]["small"],
@@ -294,14 +321,38 @@ fn new_session_shapes() {
         size: Some(styr_core::size::TaskSize::Small),
         inferred: true,
         model: Some("haiku".into()),
+        model_explicit: false,
         effort: Some("low".into()),
         why: "guessed small task (4 words) → haiku (low effort)".into(),
         substitution: None,
+        routing_reason: None,
+        routing_kind: None,
     };
     assert_eq!(
         serde_json::to_value(&c).unwrap(),
         json!({"size": "small", "inferred": true, "model": "haiku", "effort": "low",
             "why": "guessed small task (4 words) → haiku (low effort)"})
+    );
+    let legacy: styr_core::size::SizeChoice =
+        serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+    assert_eq!(legacy.routing_reason, None);
+    assert_eq!(legacy.routing_kind, None);
+    let mut routed = c.clone();
+    routed.routing_reason = Some("docs-tests-small-fix → claude haiku, low effort".into());
+    routed.routing_kind = Some(styr_core::routing::WorkKind::DocsTestsSmallFix);
+    routed.record_substitution(
+        styr_core::ids::AgentKind::Claude,
+        styr_core::ids::AgentKind::Codex,
+        "usage limit",
+    );
+    let wire = serde_json::to_value(&routed).unwrap();
+    assert_eq!(wire["routing_kind"], "docs_tests_small_fix");
+    assert_eq!(wire["routing_reason"], routed.routing_reason.unwrap());
+    assert!(
+        wire["substitution"]
+            .as_str()
+            .unwrap()
+            .contains("usage limit")
     );
     let m: ClientMsg = serde_json::from_value(json!({"type": "start_session", "agent": "claude",
         "cwd": "/Users/me/work/x", "prompt": "hi", "compare": "codex", "goal": true}))

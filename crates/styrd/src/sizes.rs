@@ -11,7 +11,8 @@ use std::path::Path;
 use styr_core::checks::ChecksState;
 use styr_core::event::{EventKind, TurnEndReason};
 use styr_core::ids::{AgentKind, SessionId};
-use styr_core::size::{SizeAsk, SizeChoice, SizeStat, SizeTable, TaskSize, infer, resolve};
+use styr_core::routing::{RoutingTable, SizeBias, WorkKind, classify, confident_named_route};
+use styr_core::size::{SizeAsk, SizeChoice, SizeStat, SizeTable, TaskSize, resolve};
 
 const TABLE_KEY: &str = "size_table";
 /// A bigger size asked by the same asker in the same repo within this long
@@ -27,91 +28,266 @@ pub struct SizeRequest {
     pub size: Option<SizeAsk>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default)]
+    pub auto_agent: bool,
+    #[serde(default)]
+    pub pin_agent: bool,
 }
 
 impl SizeRequest {
-    pub fn is_empty(&self) -> bool {
-        self.size.is_none() && self.model.is_none() && self.effort.is_none()
-    }
-
     pub fn sized(size: Option<SizeAsk>) -> Self {
         Self {
             size,
+            pin_agent: true,
             ..Default::default()
         }
     }
 }
 
-/// The agent to start and what it starts with, worked out from a request
-/// (pure; `near` says whether an agent is near its limit, `other` picks another).
-pub(crate) fn choose(
+/// Resolve a model's provider before resolving any rule. A conflicting named
+/// provider is an error, not a silent change to what the user requested.
+fn requested_agent(agent: AgentKind, req: &SizeRequest) -> Result<AgentKind> {
+    if let Some(model) = req.model.as_deref() {
+        let owner = styr_core::routing::model_agent(model);
+        if req.auto_agent && !req.pin_agent {
+            return owner.ok_or_else(|| {
+                anyhow::anyhow!("unknown provider for model '{model}'; name the agent explicitly")
+            });
+        }
+        anyhow::ensure!(
+            owner.is_none_or(|owner| owner == agent),
+            "model '{model}' belongs to {}, not {agent}",
+            owner.unwrap_or(agent)
+        );
+    }
+    Ok(agent)
+}
+
+fn work_kind(
+    routing: &RoutingTable,
+    req: &SizeRequest,
+    prompt: Option<&str>,
+) -> (WorkKind, String) {
+    let (kind, signals) = classify(prompt, routing.bias);
+    (
+        req.size
+            .and_then(SizeAsk::size)
+            .map(WorkKind::for_size)
+            .unwrap_or(kind),
+        signals,
+    )
+}
+
+fn explicit_only(req: &SizeRequest, prompt: Option<&str>) -> bool {
+    req.size.is_none()
+        && (req.model.is_some()
+            || req.effort.is_some()
+            || prompt.is_none_or(|p| p.trim().is_empty()))
+}
+
+/// Resolve the work kind before reading usage. Only auto starts can select
+/// another provider via a rule; an explicit model always pins its provider.
+pub(crate) fn routed_choice(
     table: &SizeTable,
+    routing: &RoutingTable,
     agent: AgentKind,
     req: &SizeRequest,
     prompt: Option<&str>,
-    near: impl Fn(AgentKind) -> Option<String>,
-    other: impl Fn(AgentKind) -> Option<AgentKind>,
-) -> Result<(AgentKind, Option<SizeChoice>)> {
+) -> Result<(AgentKind, SizeChoice)> {
     let safe = |v: &Option<String>| v.as_deref().is_none_or(styr_core::size::safe_name);
     anyhow::ensure!(
         safe(&req.model) && safe(&req.effort),
         "that isn't a model or effort name"
     );
-    let Some((size, guessed)) = task_size(req, prompt) else {
-        if req.model.is_none() && req.effort.is_none() {
-            return Ok((agent, None));
-        }
+    let agent = requested_agent(agent, req)?;
+    if explicit_only(req, prompt) {
         return Ok((
             agent,
-            Some(SizeChoice::explicit(
-                agent,
-                req.model.as_deref(),
-                req.effort.as_deref(),
-            )),
+            SizeChoice::explicit(agent, req.model.as_deref(), req.effort.as_deref()),
         ));
-    };
-    // Budget routing still applies: an agent near its limit hands the work to
-    // the one with most room, and the size maps through that agent's table. A
-    // model asked for by name belongs to the agent asked for: no switch then.
-    let route = if req.model.is_none() {
-        near(agent).and_then(|why| other(agent).map(|to| (to, why)))
+    }
+    let explicit = req.size.and_then(SizeAsk::size);
+    let (kind, signals) = work_kind(routing, req, prompt);
+    if (!req.auto_agent || req.pin_agent)
+        && explicit.is_none()
+        && req.model.is_none()
+        && req.effort.is_none()
+        && prompt.is_none_or(|p| !confident_named_route(p, kind))
+    {
+        let mut choice = SizeChoice::explicit(agent, None, None);
+        choice.routing_reason = Some("unsure: agent default".into());
+        return Ok((agent, choice));
+    }
+    let rule = routing.overrides.get(&kind);
+    let picked = if req.auto_agent && !req.pin_agent && req.model.is_none() {
+        rule.map_or(agent, |r| r.agent)
     } else {
-        None
+        agent
     };
-    let actual = route.as_ref().map_or(agent, |(to, _)| *to);
-    let routed = route
-        .as_ref()
-        .map(|(to, why)| format!("{why}, so {}", styr_core::size::short_agent(*to)));
+    let entry = rule
+        .filter(|r| r.agent == picked)
+        .map(|r| r.choice.clone())
+        .unwrap_or_else(|| routing.entry(kind, picked, table));
+    let size = explicit.unwrap_or(kind.size());
+    let model = req.model.clone().or(entry.model);
+    if let Some(model) = model.as_deref()
+        && let Some(owner) = styr_core::routing::model_agent(model)
+    {
+        anyhow::ensure!(
+            owner == picked,
+            "configured model '{model}' belongs to {owner}, not {picked}"
+        );
+    }
+    let effort = req.effort.clone().or(entry.effort);
     let mut choice = resolve(
         table,
-        actual,
+        picked,
         size,
-        guessed.as_deref(),
-        req.model.as_deref(),
-        req.effort.as_deref(),
-        routed.as_deref(),
+        explicit.is_none().then_some(signals.as_str()),
+        model.as_deref(),
+        effort.as_deref(),
+        None,
     );
-    if let Some((_, why)) = route {
-        choice.record_substitution(agent, actual, &why);
+    choice.model = model;
+    choice.model_explicit = req.model.is_some();
+    choice.effort = effort;
+    let model = choice.model.as_deref().unwrap_or("default model");
+    let effort = choice
+        .effort
+        .as_deref()
+        .map(|e| format!(" ({e} effort)"))
+        .unwrap_or_default();
+    choice.why = if explicit.is_none() {
+        format!("guessed {size} task ({signals}) → {model}{effort}")
+    } else {
+        format!("{size} task → {model}{effort}")
+    };
+    let description = styr_core::size::SizeEntry {
+        model: choice.model.clone(),
+        effort: choice.effort.clone(),
     }
-    Ok((actual, Some(choice)))
+    .describe();
+    choice.routing_kind = Some(kind);
+    choice.routing_reason = Some(format!(
+        "{} → {} {}",
+        kind.name(),
+        styr_core::size::short_agent(picked),
+        description
+    ));
+    Ok((picked, choice))
 }
 
-pub(crate) fn task_size(
-    req: &SizeRequest,
-    prompt: Option<&str>,
-) -> Option<(TaskSize, Option<String>)> {
-    let ask = req.size?;
-    Some(match ask.size() {
-        Some(s) => (s, None),
-        None => match prompt.map(str::trim).filter(|p| !p.is_empty()) {
-            Some(p) => {
-                let (s, signals) = infer(p);
-                (s, Some(signals))
+/// Apply a capacity substitution *after* routing. Never pass model names
+/// from one provider to another; retain the original decision separately.
+pub(crate) fn substitute_choice(
+    table: &SizeTable,
+    requested: AgentKind,
+    actual: AgentKind,
+    mut choice: SizeChoice,
+    reason: &str,
+) -> SizeChoice {
+    if actual != requested {
+        let old_model = choice.model.clone();
+        let model_explicit = choice.model_explicit;
+        choice.model_explicit = false;
+        let entry = if choice.size.is_none() {
+            // An unsized default launch remains a default launch on substitute.
+            styr_core::size::SizeEntry {
+                model: None,
+                effort: choice.effort.clone(),
             }
-            None => (TaskSize::Medium, Some("no prompt to judge".to_owned())),
-        },
-    })
+        } else if choice.routing_kind.is_some_and(WorkKind::judgment) {
+            table.judgment(actual)
+        } else {
+            table.entry(actual, choice.size.unwrap_or(TaskSize::Medium))
+        };
+        choice.model = entry.model.filter(|model| {
+            let compatible = styr_core::routing::model_agent(model).is_none_or(|owner| owner == actual);
+            if !compatible {
+                tracing::warn!(%actual, %model, "substitution size table contains a model for another agent; using default model");
+            }
+            compatible
+        });
+        let mut reason = reason.to_owned();
+        choice.effort = entry.effort.filter(|effort| {
+            let valid = match actual {
+                AgentKind::Claude => styr_core::size::CLAUDE_EFFORTS.contains(&effort.as_str()),
+                AgentKind::Codex => {
+                    ["minimal", "low", "medium", "high", "xhigh"].contains(&effort.as_str())
+                }
+                AgentKind::Antigravity => ["low", "medium", "high"].contains(&effort.as_str()),
+                AgentKind::Pty => false,
+            };
+            if !valid {
+                reason.push_str(&format!(
+                    "; {effort} effort is not supported on {}; using its default effort",
+                    styr_core::size::short_agent(actual)
+                ));
+            }
+            valid
+        });
+        choice.why = format!(
+            "{}; now {} ({}) because {reason}",
+            choice.why,
+            styr_core::size::short_agent(actual),
+            entry_description(&choice)
+        );
+        let earlier = choice.substitution.take();
+        let reason = match old_model {
+            Some(model) => format!(
+                "{reason}; {} {model} cannot be used on {}",
+                if model_explicit {
+                    "your model"
+                } else {
+                    "the rule's model"
+                },
+                styr_core::size::short_agent(actual)
+            ),
+            None => reason,
+        };
+        choice.record_substitution(requested, actual, &reason);
+        if let Some(earlier) = earlier {
+            choice.substitution = Some(format!("{earlier} {}", choice.substitution.unwrap()));
+        }
+    }
+    choice
+}
+
+/// Default starts have neither flags nor a size record.
+pub(crate) fn launch_choice(choice: SizeChoice) -> Option<SizeChoice> {
+    (choice.size.is_some()
+        || choice.model.is_some()
+        || choice.effort.is_some()
+        || choice.substitution.is_some()
+        || choice.routing_reason.is_some())
+    .then_some(choice)
+}
+
+fn warn_corrupt_routing(error: serde_json::Error) {
+    tracing::warn!(%error, "stored routing_table is corrupt; using defaults (an explicit routing edit will replace it)");
+}
+
+fn read_routing(
+    json: Option<&str>,
+    warned: &std::sync::Once,
+    warn: impl FnOnce(serde_json::Error),
+) -> RoutingTable {
+    match json.map(serde_json::from_str) {
+        Some(Ok(table)) => table,
+        Some(Err(error)) => {
+            warned.call_once(|| warn(error));
+            RoutingTable::default()
+        }
+        None => RoutingTable::default(),
+    }
+}
+
+fn entry_description(choice: &SizeChoice) -> String {
+    styr_core::size::SizeEntry {
+        model: choice.model.clone(),
+        effort: choice.effort.clone(),
+    }
+    .describe()
 }
 
 fn same_launch_model(agent: AgentKind, chosen: &str, actual: &str) -> bool {
@@ -290,6 +466,115 @@ impl Daemon {
             .set_meta("usage_settings", &serde_json::to_string(&settings)?)
     }
 
+    pub fn routing_table(&self) -> RoutingTable {
+        let json = self.lock().store.meta("routing_table").ok().flatten();
+        read_routing(
+            json.as_deref(),
+            &self.routing_corrupt_warned,
+            warn_corrupt_routing,
+        )
+    }
+
+    pub fn configure_routing(
+        &self,
+        set: Option<(WorkKind, AgentKind, String, String)>,
+        reset: bool,
+        bias: Option<SizeBias>,
+    ) -> Result<RoutingTable> {
+        let mut g = self.lock();
+        let json = g.store.meta("routing_table")?;
+        let mut routing = read_routing(
+            json.as_deref(),
+            &self.routing_corrupt_warned,
+            warn_corrupt_routing,
+        );
+        if !reset && set.is_none() && bias.is_none() {
+            return Ok(routing);
+        }
+        if reset {
+            routing.overrides.clear();
+        }
+        if let Some((kind, agent, model, effort)) = set {
+            routing
+                .set(kind, agent, &model, &effort)
+                .map_err(anyhow::Error::msg)?;
+        }
+        if let Some(bias) = bias {
+            routing.bias = bias;
+        }
+        g.store
+            .set_meta("routing_table", &serde_json::to_string(&routing)?)?;
+        Ok(routing)
+    }
+
+    pub(crate) fn route_start(
+        &self,
+        agent: AgentKind,
+        req: &SizeRequest,
+        prompt: Option<&str>,
+    ) -> Result<(AgentKind, SizeChoice)> {
+        let table = self.size_table();
+        let routing = self.routing_table();
+        let auto = req.auto_agent && !req.pin_agent && req.model.is_none();
+        let (kind, _) = work_kind(&routing, req, prompt);
+        let overridden = !explicit_only(req, prompt) && routing.overrides.contains_key(&kind);
+        // Same installed/verified, most-room selection as PickAgent /
+        // PickAgentWithProbe when no rule explicitly chooses the provider.
+        let mut pick_reason = None;
+        let agent = if auto && !overridden {
+            let probe = req.size.is_some_and(|ask| {
+                ask.size().unwrap_or_else(|| {
+                    prompt.map_or(TaskSize::Medium, |text| styr_core::size::infer(text).0)
+                }) >= TaskSize::Medium
+            });
+            let (agent, why) = self.pick_agent_for_size(None, probe)?;
+            let prefix = format!("{}: ", crate::budget::agent_name(agent));
+            pick_reason = Some(why.strip_prefix(&prefix).unwrap_or(&why).to_owned());
+            agent
+        } else {
+            agent
+        };
+        let (picked, mut choice) = routed_choice(&table, &routing, agent, req, prompt)?;
+        if req.auto_agent && !req.pin_agent {
+            if let Some(why) = pick_reason {
+                choice.routing_reason = Some(match choice.routing_reason.take() {
+                    Some(route) => format!("{route}; {why}"),
+                    None => why,
+                });
+            } else if choice.routing_reason.is_none() {
+                choice.routing_reason = Some(choice.why.clone());
+            }
+        }
+        if auto && overridden {
+            let installed = crate::launcher::launchable_agents().contains(&picked);
+            let verified = self
+                .handoff_candidates(None)
+                .iter()
+                .any(|a| a == crate::budget::agent_name(picked));
+            if installed && verified {
+                return Ok((picked, choice));
+            }
+            let actual = self
+                .pick_agent_for_size(None, choice.size.is_some_and(|s| s >= TaskSize::Medium))?
+                .0;
+            return Ok((
+                actual,
+                substitute_choice(
+                    &table,
+                    picked,
+                    actual,
+                    choice,
+                    if !installed {
+                        "rule's agent is not installed"
+                    } else {
+                        "rule's agent is not verified"
+                    },
+                ),
+            ));
+        }
+        Ok((picked, choice))
+    }
+
     pub fn size_table(&self) -> SizeTable {
         let json = self.lock().store.meta(TABLE_KEY).ok().flatten();
         SizeTable::from_stored(json.as_deref())
@@ -342,27 +627,49 @@ impl Daemon {
         prompt: Option<&str>,
         helper: bool,
     ) -> Result<(AgentKind, Option<SizeChoice>)> {
-        if req.is_empty() && !helper {
-            return Ok((agent, None));
+        let (agent, choice) = self.route_start(agent, req, prompt)?;
+        self.balance_route(agent, choice, req.model.is_some(), helper)
+    }
+
+    pub(crate) fn balance_route(
+        &self,
+        agent: AgentKind,
+        choice: SizeChoice,
+        named_model: bool,
+        helper: bool,
+    ) -> Result<(AgentKind, Option<SizeChoice>)> {
+        if choice.size.is_none() && !helper {
+            return Ok((agent, launch_choice(choice)));
         }
-        let probe = task_size(req, prompt).is_some_and(|(s, _)| s >= TaskSize::Medium);
+        let probe = choice.size.is_some_and(|s| s >= TaskSize::Medium);
         let budget = self.budget_for_start(agent, probe);
-        let near = |a| {
-            let reserve = helper.then(|| self.reserve_reason(a, &budget)).flatten();
-            reserve.or_else(|| {
+        let near = helper
+            .then(|| self.reserve_reason(agent, &budget))
+            .flatten()
+            .or_else(|| {
                 budget
                     .agents
                     .iter()
-                    .find(|r| r.agent == crate::budget::agent_name(a))
+                    .find(|r| r.agent == crate::budget::agent_name(agent))
                     .and_then(|r| super::jobs::near_limit_at(r, budget.at_ms, 0.90))
-            })
-        };
-        let other = |a| self.pick_for_start(a, helper, probe, &budget);
-        let (actual, choice) = choose(&self.size_table(), agent, req, prompt, near, other)?;
+            });
+        let (actual, choice) =
+            if let Some(why) = near.filter(|_| !named_model && choice.size.is_some()) {
+                if let Some(actual) = self.pick_for_start(agent, helper, probe, &budget) {
+                    (
+                        actual,
+                        substitute_choice(&self.size_table(), agent, actual, choice, &why),
+                    )
+                } else {
+                    (agent, choice)
+                }
+            } else {
+                (agent, choice)
+            };
         if helper && let Some(reason) = self.reserve_reason(actual, &budget) {
             anyhow::bail!("Cannot start a helper. {reason}.");
         }
-        Ok((actual, choice))
+        Ok((actual, launch_choice(choice)))
     }
 
     pub(crate) fn pick_for_start(
@@ -555,89 +862,765 @@ mod tests {
     }
 
     #[test]
-    fn choose_maps_sizes_and_routes_by_budget() {
-        let t = SizeTable::default();
-        let fine = |_| None;
-        let none = |_| None;
-        // Nothing asked: nothing changes.
-        assert_eq!(
-            choose(
-                &t,
-                AgentKind::Claude,
-                &SizeRequest::default(),
-                None,
-                fine,
-                none
-            )
-            .unwrap(),
-            (AgentKind::Claude, None)
-        );
-        let (a, c) = choose(&t, AgentKind::Claude, &req("small"), None, fine, none).unwrap();
-        assert_eq!(a, AgentKind::Claude);
-        assert_eq!(c.unwrap().model.as_deref(), Some("haiku"));
-
-        // Explicit model wins over the size.
-        let r = SizeRequest {
-            model: Some("opus".into()),
-            ..req("small")
-        };
-        let (_, c) = choose(&t, AgentKind::Claude, &r, None, fine, none).unwrap();
-        assert_eq!(c.unwrap().model.as_deref(), Some("opus"));
-
-        // Claude near its limit: Codex takes it, at Codex's large.
-        let near = |a| (a == AgentKind::Claude).then(|| "claude near its limit (5h 95%)".into());
-        let codex = |_| Some(AgentKind::Codex);
-        let (a, c) = choose(&t, AgentKind::Claude, &req("large"), None, near, codex).unwrap();
-        let c = c.unwrap();
-        assert_eq!(a, AgentKind::Codex);
-        assert_eq!((c.model, c.effort.as_deref()), (None, Some("high")));
-        assert!(
-            c.why.ends_with("claude near its limit (5h 95%), so codex"),
-            "{}",
-            c.why
-        );
-        assert_eq!(
-            c.substitution.as_deref(),
-            Some(
-                "Requested claude. Started codex (default model) because claude near its limit (5h 95%)."
-            )
-        );
-        // …unless a model was named (it belongs to the agent asked for).
-        let (a, _) = choose(&t, AgentKind::Claude, &r, None, near, codex).unwrap();
-        assert_eq!(a, AgentKind::Claude);
-        // No other agent with room: it stays.
-        let (a, _) = choose(&t, AgentKind::Claude, &req("large"), None, near, none).unwrap();
-        assert_eq!(a, AgentKind::Claude);
-
-        // auto: guessed from the prompt, and said so.
-        let (_, c) = choose(
-            &t,
+    fn rule_selection_and_capacity_substitution_are_separate() {
+        let sizes = SizeTable::default();
+        let mut rules = RoutingTable::default();
+        let (agent, choice) = routed_choice(
+            &sizes,
+            &rules,
             AgentKind::Claude,
-            &req("auto"),
-            Some("fix the typo in README.md"),
-            fine,
-            none,
+            &SizeRequest::default(),
+            Some("rename the typo"),
         )
         .unwrap();
-        let c = c.unwrap();
-        assert!(c.inferred);
-        assert_eq!(c.size, Some(TaskSize::Small));
-        assert!(c.why.starts_with("guessed small task ("), "{}", c.why);
-        let (_, c) = choose(&t, AgentKind::Codex, &req("auto"), None, fine, none).unwrap();
-        assert_eq!(c.unwrap().size, Some(TaskSize::Medium));
+        assert_eq!(agent, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("haiku"));
+        assert_eq!(choice.size, Some(TaskSize::Small));
+        assert!(
+            choice
+                .routing_reason
+                .as_deref()
+                .unwrap()
+                .contains("docs-tests-small-fix")
+        );
+        rules
+            .set(
+                WorkKind::HandsOnCode,
+                AgentKind::Codex,
+                "gpt-6.2-sol",
+                "medium",
+            )
+            .unwrap();
+        let (agent, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &SizeRequest {
+                auto_agent: true,
+                size: Some(SizeAsk::Auto),
+                ..Default::default()
+            },
+            Some("Implement a feature spanning the parser and the serializer"),
+        )
+        .unwrap();
+        assert_eq!(agent, AgentKind::Codex);
+        assert_eq!(choice.model.as_deref(), Some("gpt-6.2-sol"));
+        let reason = choice.routing_reason.clone();
+        let actual = substitute_choice(&sizes, agent, AgentKind::Claude, choice, "usage limit");
+        assert_eq!(actual.model.as_deref(), Some("sonnet"));
+        assert_eq!(actual.routing_reason, reason);
+        assert!(actual.substitution.unwrap().contains("usage limit"));
+        let (agent, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &SizeRequest {
+                model: Some("opus".into()),
+                ..Default::default()
+            },
+            Some("implement a feature"),
+        )
+        .unwrap();
+        assert_eq!(agent, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("opus"));
+        assert_eq!(choice.size, None);
+    }
 
-        // Only a model: recorded without a size; bad names refused.
-        let r = SizeRequest {
-            model: Some("sonnet".into()),
+    #[test]
+    fn uncertain_named_briefs_keep_agent_defaults_without_launch_flags() {
+        let sizes = SizeTable::default();
+        let routing = RoutingTable::default();
+        for agent in styr_core::size::SIZED_AGENTS {
+            for size in [None, Some(SizeAsk::Auto)] {
+                for brief in [
+                    "look into the login flow",
+                    "fix typo in the auth redirect",
+                    "rename every field",
+                    "run tests and debug flaky failures",
+                    "Review and implement the parser changes",
+                    "Implement a parser option",
+                ] {
+                    let (actual, choice) = routed_choice(
+                        &sizes,
+                        &routing,
+                        agent,
+                        &SizeRequest {
+                            size,
+                            pin_agent: true,
+                            ..Default::default()
+                        },
+                        Some(brief),
+                    )
+                    .unwrap();
+                    assert_eq!(actual, agent);
+                    assert_eq!(choice.size, None, "{brief}");
+                    assert_eq!(choice.model, None, "{brief}");
+                    assert_eq!(choice.effort, None, "{brief}");
+                    assert_eq!(
+                        choice.routing_reason.as_deref(),
+                        Some("unsure: agent default")
+                    );
+                    assert!(
+                        styr_core::size::launch_args(
+                            agent,
+                            choice.model.as_deref(),
+                            choice.effort.as_deref()
+                        )
+                        .is_empty()
+                    );
+                }
+            }
+        }
+        for (brief, model, effort) in [
+            ("fix typo in README", "haiku", "low"),
+            ("rename the local variable", "haiku", "low"),
+            ("run the tests", "haiku", "low"),
+            ("format src/main.rs", "haiku", "low"),
+            ("bump version to 2", "haiku", "low"),
+            ("update docs for this option", "haiku", "low"),
+            ("add a log line after startup", "haiku", "low"),
+            ("Design a new architecture", "opus", "high"),
+            ("Audit permissions", "opus", "high"),
+        ] {
+            let (_, choice) = routed_choice(
+                &sizes,
+                &routing,
+                AgentKind::Claude,
+                &SizeRequest::default(),
+                Some(brief),
+            )
+            .unwrap();
+            assert_eq!(choice.model.as_deref(), Some(model), "{brief}");
+            assert_eq!(choice.effort.as_deref(), Some(effort), "{brief}");
+        }
+        let (_, choice) = routed_choice(
+            &sizes,
+            &routing,
+            AgentKind::Claude,
+            &SizeRequest::sized(Some(SizeAsk::Small)),
+            Some("look into the login flow"),
+        )
+        .unwrap();
+        assert_eq!(choice.model.as_deref(), Some("haiku"));
+        let (_, choice) = routed_choice(
+            &sizes,
+            &routing,
+            AgentKind::Claude,
+            &SizeRequest::sized(Some(SizeAsk::Auto)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(choice.model, None);
+        assert_eq!(choice.effort, None);
+        assert_eq!(
+            choice.routing_reason.as_deref(),
+            Some("unsure: agent default")
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_auto_start_response_carries_routing_reason() {
+        use styr_core::ipc::Response;
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.lock().store.set_meta("seen.codex", "fixture").unwrap();
+        d.mark_verified(AgentKind::Codex, "fixture").unwrap();
+        let (agent, choice) = d
+            .choose_size(
+                AgentKind::Claude,
+                &SizeRequest {
+                    auto_agent: true,
+                    ..Default::default()
+                },
+                Some("fix typo in README"),
+            )
+            .unwrap();
+        let reason = choice.as_ref().unwrap().routing_reason.clone();
+        let session = d
+            .start_session_with(
+                agent,
+                env!("CARGO_MANIFEST_DIR"),
+                Some("fix typo in README".into()),
+                "cli".into(),
+                None,
+                None,
+                choice,
+                |_, _, _, _, _| Ok("fake"),
+            )
+            .unwrap();
+        assert!(matches!(
+            d.session_start_response(session),
+            Response::SessionStarting { agent: Some(AgentKind::Codex), routing_reason, .. }
+                if routing_reason == reason && reason.is_some()
+        ));
+    }
+
+    #[test]
+    fn substitution_validates_effort_and_identifies_model_source() {
+        let sizes = SizeTable::default();
+        for (requested, actual, effort) in [
+            (AgentKind::Claude, AgentKind::Codex, "max"),
+            (AgentKind::Codex, AgentKind::Claude, "minimal"),
+            (AgentKind::Codex, AgentKind::Antigravity, "xhigh"),
+        ] {
+            let choice = SizeChoice::explicit(requested, None, Some(effort));
+            let actual_choice = substitute_choice(&sizes, requested, actual, choice, "usage limit");
+            assert_eq!(actual_choice.effort, None);
+            let note = actual_choice.substitution.unwrap();
+            assert!(
+                note.contains(effort) && note.contains("default effort"),
+                "{note}"
+            );
+            let choice = SizeChoice::explicit(requested, None, Some("medium"));
+            assert_eq!(
+                substitute_choice(&sizes, requested, actual, choice, "usage limit")
+                    .effort
+                    .as_deref(),
+                Some("medium")
+            );
+        }
+        for model in [None, Some("sonnet")] {
+            let (_, choice) = routed_choice(
+                &sizes,
+                &RoutingTable::default(),
+                AgentKind::Claude,
+                &SizeRequest {
+                    size: Some(SizeAsk::Medium),
+                    model: model.map(str::to_owned),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            // Provenance must survive a queued start being persisted and reloaded.
+            let choice = serde_json::from_str(&serde_json::to_string(&choice).unwrap()).unwrap();
+            let actual = substitute_choice(
+                &sizes,
+                AgentKind::Claude,
+                AgentKind::Codex,
+                choice,
+                "usage limit",
+            );
+            let note = actual.substitution.unwrap();
+            let expected = if model.is_some() {
+                "your model sonnet"
+            } else {
+                "the rule's model sonnet"
+            };
+            assert!(note.contains(expected), "{note}");
+            assert!(!actual.model_explicit);
+        }
+    }
+
+    #[test]
+    fn near_limit_balances_the_rule_provider_not_the_original_request() {
+        use styr_core::budget::{AgentBudget, Budget, BudgetWindow};
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.configure_routing(
+            Some((
+                WorkKind::HandsOnCode,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "medium".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        d.lock().store.set_meta("seen.codex", "fixture").unwrap();
+        d.mark_verified(AgentKind::Codex, "fixture").unwrap();
+        let now = now_ms();
+        let reading = |name, fraction| {
+            let mut agent = AgentBudget::new(name);
+            agent.verified = true;
+            agent.add(BudgetWindow {
+                kind: "5h".into(),
+                used_fraction: fraction,
+                resets_at_ms: Some(now + 60_000),
+                source: "fixture".into(),
+                observed_at_ms: now,
+                confidence: Default::default(),
+            });
+            agent
+        };
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![reading("codex", 0.95), reading("claude", 0.1)],
+        });
+        let (actual, choice) = d
+            .choose_size(
+                AgentKind::Claude,
+                &SizeRequest {
+                    auto_agent: true,
+                    ..Default::default()
+                },
+                Some("Implement a parser option"),
+            )
+            .unwrap();
+        assert_eq!(actual, AgentKind::Claude);
+        let choice = choice.unwrap();
+        assert_eq!(choice.model.as_deref(), Some("sonnet"));
+        assert_eq!(choice.routing_kind, Some(WorkKind::HandsOnCode));
+        assert!(choice.routing_reason.unwrap().contains("codex gpt-6.2-sol"));
+        let note = choice.substitution.unwrap();
+        assert!(note.contains("Requested codex") && note.contains("near its limit"));
+    }
+
+    #[test]
+    fn judgment_rung_survives_provider_changes_and_old_tables() {
+        let mut sizes = SizeTable::default();
+        // Simulate user settings saved before judgment was added.
+        for agent in &mut sizes.agents {
+            agent.judgment = None;
+        }
+        let sizes = SizeTable::from_stored(Some(&serde_json::to_string(&sizes).unwrap()));
+        let mut rules = RoutingTable::default();
+        rules
+            .set(WorkKind::Drive, AgentKind::Codex, "default", "medium")
+            .unwrap();
+        let (agent, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &SizeRequest {
+                auto_agent: true,
+                ..Default::default()
+            },
+            Some("Coordinate agents on this task"),
+        )
+        .unwrap();
+        assert_eq!(agent, AgentKind::Codex);
+        assert_eq!(choice.routing_kind, Some(WorkKind::Drive));
+        let original = choice.routing_reason.clone();
+        let fallback = substitute_choice(&sizes, agent, AgentKind::Claude, choice, "usage limit");
+        assert_eq!(fallback.model.as_deref(), Some("opus"));
+        assert_eq!(fallback.effort.as_deref(), Some("medium"));
+        assert_eq!(fallback.routing_reason, original);
+        let again = substitute_choice(
+            &sizes,
+            AgentKind::Claude,
+            AgentKind::Antigravity,
+            fallback,
+            "second limit",
+        );
+        assert_eq!(again.routing_reason, original);
+        let note = again.substitution.unwrap();
+        assert!(note.contains("usage limit") && note.contains("second limit"));
+    }
+
+    #[test]
+    fn explicit_size_model_and_comparison_are_respected() {
+        let sizes = SizeTable::default();
+        let mut rules = RoutingTable::default();
+        rules
+            .set(
+                WorkKind::DocsTestsSmallFix,
+                AgentKind::Codex,
+                "gpt-6.2-sol",
+                "low",
+            )
+            .unwrap();
+        let (picked, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &req("small"),
+            Some("Design a new architecture"),
+        )
+        .unwrap();
+        assert_eq!(picked, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("haiku"));
+        assert_eq!(choice.routing_kind, Some(WorkKind::DocsTestsSmallFix));
+        assert!(!choice.inferred);
+        let (picked, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &SizeRequest {
+                pin_agent: true,
+                size: Some(SizeAsk::Small),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("haiku"));
+        let (picked, choice) = routed_choice(
+            &sizes,
+            &rules,
+            AgentKind::Claude,
+            &SizeRequest {
+                size: Some(SizeAsk::Small),
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("sonnet"));
+        assert_eq!(choice.effort.as_deref(), Some("high"));
+        assert!(
+            rules
+                .set(WorkKind::Drive, AgentKind::Pty, "default", "low")
+                .is_err()
+        );
+        assert!(
+            rules
+                .set(WorkKind::Drive, AgentKind::Claude, "bad name", "low")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn plain_and_effort_only_starts_use_agent_defaults() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.configure_routing(
+            Some((
+                WorkKind::Drive,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "high".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        for prompt in [None, Some("  ")] {
+            let (agent, choice) = d
+                .choose_size(AgentKind::Claude, &SizeRequest::default(), prompt)
+                .unwrap();
+            assert_eq!(agent, AgentKind::Claude);
+            assert!(choice.is_none());
+            assert_eq!(
+                crate::launcher::agent_command(agent, "claude", "fixture", choice.as_ref()),
+                "STYR_PRESET_LAUNCH_ID=fixture claude"
+            );
+        }
+        d.configure_routing(
+            Some((
+                WorkKind::PlanDesign,
+                AgentKind::Claude,
+                "opus".into(),
+                "max".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let (agent, choice) = d
+            .choose_size(
+                AgentKind::Claude,
+                &SizeRequest {
+                    effort: Some("high".into()),
+                    pin_agent: true,
+                    ..Default::default()
+                },
+                Some("Design a new architecture"),
+            )
+            .unwrap();
+        assert_eq!(agent, AgentKind::Claude);
+        let choice = choice.unwrap();
+        assert_eq!(choice.size, None);
+        assert_eq!(choice.model, None);
+        assert_eq!(choice.routing_kind, None);
+        assert_eq!(
+            crate::launcher::agent_command(agent, "claude", "fixture", Some(&choice)),
+            "STYR_PRESET_LAUNCH_ID=fixture claude '--effort' 'high'"
+        );
+    }
+
+    #[test]
+    fn model_pins_auto_and_rejects_conflicting_named_agent() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.configure_routing(
+            Some((
+                WorkKind::PlanDesign,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "high".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        for size in [None, Some(SizeAsk::Large)] {
+            let req = SizeRequest {
+                size,
+                auto_agent: true,
+                model: Some("opus".into()),
+                ..Default::default()
+            };
+            let (agent, choice) = d
+                .route_start(AgentKind::Codex, &req, Some("Design architecture"))
+                .unwrap();
+            assert_eq!(agent, AgentKind::Claude);
+            assert_eq!(choice.model.as_deref(), Some("opus"));
+            let substituted = substitute_choice(
+                &d.size_table(),
+                agent,
+                AgentKind::Codex,
+                choice,
+                "usage limit",
+            );
+            assert_ne!(substituted.model.as_deref(), Some("opus"));
+            assert!(
+                substituted
+                    .substitution
+                    .unwrap()
+                    .contains("your model opus cannot be used")
+            );
+            let named = SizeRequest {
+                auto_agent: false,
+                pin_agent: true,
+                ..req
+            };
+            assert!(
+                d.route_start(AgentKind::Codex, &named, Some("Design architecture"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn auto_without_an_override_picks_most_room() {
+        use styr_core::budget::{AgentBudget, Budget, BudgetWindow};
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        for agent in [AgentKind::Claude, AgentKind::Codex] {
+            d.lock()
+                .store
+                .set_meta(&format!("seen.{agent}"), "fixture")
+                .unwrap();
+            d.mark_verified(agent, "fixture").unwrap();
+        }
+        let now = now_ms();
+        let reading = |name, fraction| {
+            let mut a = AgentBudget::new(name);
+            a.verified = true;
+            a.installed = true;
+            a.add(BudgetWindow {
+                kind: "5h".into(),
+                used_fraction: fraction,
+                resets_at_ms: Some(now + 60_000),
+                source: "fixture".into(),
+                observed_at_ms: now,
+                confidence: Default::default(),
+            });
+            a
+        };
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![reading("claude", 0.7), reading("codex", 0.1)],
+        });
+        for size in [None, Some(SizeAsk::Medium)] {
+            let req = SizeRequest {
+                auto_agent: true,
+                size,
+                ..Default::default()
+            };
+            let (agent, _) = d
+                .route_start(AgentKind::Claude, &req, Some("Implement a parser option"))
+                .unwrap();
+            assert_eq!(agent, AgentKind::Codex);
+        }
+        d.configure_routing(
+            Some((
+                WorkKind::Drive,
+                AgentKind::Claude,
+                "opus".into(),
+                "medium".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let (agent, choice) = d
+            .choose_size(
+                AgentKind::Claude,
+                &SizeRequest {
+                    auto_agent: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(agent, AgentKind::Codex);
+        let choice = choice.unwrap();
+        assert!(choice.routing_reason.is_some());
+        assert!(choice.size.is_none() && choice.model.is_none() && choice.effort.is_none());
+        d.configure_routing(
+            Some((
+                WorkKind::HandsOnCode,
+                AgentKind::Claude,
+                "opus".into(),
+                "low".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let (agent, choice) = d
+            .route_start(
+                AgentKind::Codex,
+                &SizeRequest {
+                    auto_agent: true,
+                    ..Default::default()
+                },
+                Some("Implement a parser option"),
+            )
+            .unwrap();
+        assert_eq!(agent, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn auto_rule_requires_verified_agent_and_falls_back() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        for agent in [AgentKind::Claude, AgentKind::Codex] {
+            d.lock()
+                .store
+                .set_meta(&format!("seen.{agent}"), "fixture")
+                .unwrap();
+        }
+        d.mark_verified(AgentKind::Claude, "fixture").unwrap();
+        d.configure_routing(
+            Some((
+                WorkKind::HandsOnCode,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "high".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let req = SizeRequest {
+            auto_agent: true,
             ..Default::default()
         };
-        let (_, c) = choose(&t, AgentKind::Claude, &r, None, fine, none).unwrap();
-        assert_eq!(c.unwrap().size, None);
-        let bad = SizeRequest {
-            model: Some("x; rm -rf".into()),
-            ..Default::default()
+        let prompt = Some("Implement a parser option");
+        let (agent, choice) = d.route_start(AgentKind::Claude, &req, prompt).unwrap();
+        assert_eq!(agent, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("sonnet"));
+        assert!(
+            choice
+                .substitution
+                .unwrap()
+                .contains("rule's agent is not verified")
+        );
+        d.mark_verified(AgentKind::Codex, "fixture").unwrap();
+        let (agent, choice) = d.route_start(AgentKind::Claude, &req, prompt).unwrap();
+        assert_eq!(agent, AgentKind::Codex);
+        assert_eq!(choice.model.as_deref(), Some("gpt-6.2-sol"));
+        assert!(choice.substitution.is_none());
+    }
+
+    #[test]
+    fn corrupt_routing_warns_only_once_per_daemon() {
+        let mut warnings = 0;
+        for expected in 1..=2 {
+            let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+            assert_eq!(d.routing_table(), RoutingTable::default());
+            assert!(!d.routing_corrupt_warned.is_completed());
+            d.lock()
+                .store
+                .set_meta("routing_table", "{bad json")
+                .unwrap();
+            let json = d.lock().store.meta("routing_table").unwrap();
+            for _ in 0..3 {
+                assert_eq!(
+                    read_routing(json.as_deref(), &d.routing_corrupt_warned, |_| warnings +=
+                        1),
+                    RoutingTable::default()
+                );
+                assert_eq!(d.routing_table(), RoutingTable::default());
+                assert_eq!(
+                    d.configure_routing(None, false, None).unwrap(),
+                    RoutingTable::default()
+                );
+            }
+            assert_eq!(warnings, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_routing_edits_do_not_save_and_corrupt_json_is_not_changed_on_read() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let edit = |agent, model: &str, effort: &str| {
+            d.configure_routing(
+                Some((WorkKind::Drive, agent, model.into(), effort.into())),
+                false,
+                None,
+            )
         };
-        assert!(choose(&t, AgentKind::Claude, &bad, None, fine, none).is_err());
+        edit(AgentKind::Claude, "opus", "medium").unwrap();
+        let before = d.lock().store.meta("routing_table").unwrap();
+        for (agent, model, effort) in [
+            (AgentKind::Pty, "default", "low"),
+            (AgentKind::Claude, "gpt-6.2-sol", "medium"),
+            (AgentKind::Codex, "opus", "low"),
+            (AgentKind::Codex, "not-a-model", "low"),
+            (AgentKind::Antigravity, "gemini-4-neon-low", "xhigh"),
+            (AgentKind::Codex, "gpt-6.2-sol", "max"),
+            (AgentKind::Claude, "sonnet", "minimal"),
+        ] {
+            assert!(
+                edit(agent, model, effort).is_err(),
+                "{agent} {model} {effort}"
+            );
+            assert_eq!(d.lock().store.meta("routing_table").unwrap(), before);
+        }
+        d.lock()
+            .store
+            .set_meta("routing_table", "{bad json")
+            .unwrap();
+        assert_eq!(d.routing_table(), RoutingTable::default());
+        assert!(edit(AgentKind::Claude, "bad", "low").is_err());
+        assert_eq!(
+            d.lock().store.meta("routing_table").unwrap().as_deref(),
+            Some("{bad json")
+        );
+        assert!(edit(AgentKind::Antigravity, "gemini-4-neon-low", "low").is_ok());
+    }
+
+    #[test]
+    fn routing_edits_are_persisted_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let d = Daemon::open(Store::open(&path).unwrap(), vec![]).unwrap();
+        d.configure_routing(
+            Some((
+                WorkKind::DocsTestsSmallFix,
+                AgentKind::Codex,
+                "default".into(),
+                "low".into(),
+            )),
+            false,
+            Some(SizeBias::Strong),
+        )
+        .unwrap();
+        drop(d);
+        let d = Daemon::open(Store::open(&path).unwrap(), vec![]).unwrap();
+        let rules = d.routing_table();
+        assert_eq!(rules.bias, SizeBias::Strong);
+        assert_eq!(
+            rules
+                .rule(WorkKind::DocsTestsSmallFix, &d.size_table())
+                .agent,
+            AgentKind::Codex
+        );
+        d.configure_routing(None, true, None).unwrap();
+        assert!(d.routing_table().overrides.is_empty());
+        assert_eq!(d.routing_table().bias, SizeBias::Strong);
+        assert_eq!(
+            d.routing_table()
+                .rule(WorkKind::DocsTestsSmallFix, &d.size_table())
+                .choice
+                .model
+                .as_deref(),
+            Some("haiku")
+        );
     }
 
     #[test]

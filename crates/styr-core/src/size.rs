@@ -139,6 +139,8 @@ pub struct AgentSizes {
     pub small: SizeEntry,
     pub medium: SizeEntry,
     pub large: SizeEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgment: Option<SizeEntry>,
 }
 
 impl AgentSizes {
@@ -190,6 +192,11 @@ fn defaults_for(agent: AgentKind) -> AgentSizes {
         small: s,
         medium: m,
         large: l,
+        judgment: Some(if agent == AgentKind::Claude {
+            SizeEntry::new(Some("opus"), "medium")
+        } else {
+            SizeEntry::new(None, "medium")
+        }),
     }
 }
 
@@ -217,8 +224,11 @@ impl SizeTable {
         let stored: Option<SizeTable> = json.and_then(|j| serde_json::from_str(j).ok());
         let mut t = Self::default();
         if let Some(stored) = stored {
-            for a in stored.agents {
+            for mut a in stored.agents {
                 if let Some(slot) = t.agents.iter_mut().find(|x| x.agent == a.agent) {
+                    if a.judgment.is_none() {
+                        a.judgment = slot.judgment.clone();
+                    }
                     *slot = a;
                 }
             }
@@ -233,6 +243,14 @@ impl SizeTable {
     pub fn entry(&self, agent: AgentKind, size: TaskSize) -> SizeEntry {
         self.agent(agent)
             .map(|a| a.get(size).clone())
+            .unwrap_or_default()
+    }
+
+    /// Intermediate light-judgment rung; old saved tables omit it.
+    pub fn judgment(&self, agent: AgentKind) -> SizeEntry {
+        self.agent(agent)
+            .and_then(|a| a.judgment.clone())
+            .or_else(|| defaults_for(agent).judgment)
             .unwrap_or_default()
     }
 
@@ -293,6 +311,12 @@ impl SizeTable {
         for a in &self.agents {
             out.push_str(&format!("{}:\n", short_agent(a.agent)));
             for s in TaskSize::ALL {
+                if s == TaskSize::Large {
+                    out.push_str(&format!(
+                        "  judgment {}\n",
+                        self.judgment(a.agent).describe()
+                    ));
+                }
                 out.push_str(&format!("  {:<7}{}\n", s.as_str(), a.get(s).describe()));
             }
         }
@@ -319,12 +343,21 @@ pub struct SizeChoice {
     pub inferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Whether the current model was named explicitly rather than selected by a rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_explicit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// One line: "small task → haiku (low effort)".
     pub why: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substitution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
+    /// Structured rule identity, also useful for selecting an equivalent rung
+    /// when usage balancing substitutes another provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_kind: Option<crate::routing::WorkKind>,
 }
 
 impl SizeChoice {
@@ -352,9 +385,12 @@ impl SizeChoice {
             size: None,
             inferred: false,
             model: model.map(Into::into),
+            model_explicit: model.is_some(),
             effort: effort.map(Into::into),
             why,
             substitution: None,
+            routing_reason: None,
+            routing_kind: None,
         }
     }
 }
@@ -399,9 +435,12 @@ pub fn resolve(
         size: Some(size),
         inferred: guessed.is_some(),
         model,
+        model_explicit: explicit_model.is_some(),
         effort,
         why,
         substitution: None,
+        routing_reason: None,
+        routing_kind: None,
     }
 }
 

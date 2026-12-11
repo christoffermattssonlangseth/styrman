@@ -24,6 +24,8 @@ pub(crate) struct SessionLaunch {
     pub base: Option<String>,
     pub size: sizes::SizeRequest,
     pub size_prompt: Option<String>,
+    #[serde(default)]
+    pub routed: Option<(AgentKind, SizeChoice)>,
     pub device: DeviceId,
     pub owner: Option<String>,
     pub goal: bool,
@@ -63,10 +65,14 @@ pub(crate) enum Target {
         files: Vec<String>,
         actor: Option<String>,
         config: String,
+        #[serde(default)]
+        routed: Option<(AgentKind, SizeChoice)>,
     },
     Night {
         id: String,
         index: u32,
+        #[serde(default)]
+        routed: Option<(AgentKind, SizeChoice)>,
     },
 }
 
@@ -317,6 +323,13 @@ impl Daemon {
         } else {
             StartChoice::Cancel
         };
+        let routing_reason = match &target {
+            Target::Session(launch) if launch.size.auto_agent => launch
+                .routed
+                .as_ref()
+                .and_then(|(_, choice)| choice.routing_reason.clone()),
+            _ => None,
+        };
         let mut row = Entry {
             start: QueuedStart {
                 id: id.clone(),
@@ -329,6 +342,7 @@ impl Daemon {
                 state: StartState::Asking,
                 suggested,
                 reason,
+                routing_reason,
                 note: None,
                 session: None,
             },
@@ -404,19 +418,17 @@ impl Daemon {
                 return Err(error);
             }
         }
-        let large = sizes::task_size(&launch.size, launch.task_prompt())
-            .is_some_and(|(s, _)| s == TaskSize::Large);
+        if !launch.size.auto_agent || launch.compare.is_some() {
+            launch.size.pin_agent = true;
+        }
+        let (picked, choice) = match launch.routed.clone() {
+            Some(routed) => routed,
+            None => self.route_start(launch.agent, &launch.size, launch.task_prompt())?,
+        };
+        let large = choice.size == Some(TaskSize::Large);
+        launch.routed = Some((picked, choice));
         if large {
-            // Validate named models and effort before storing the request.
-            sizes::choose(
-                &self.size_table(),
-                launch.agent,
-                &launch.size,
-                launch.task_prompt(),
-                |_| None,
-                |_| None,
-            )?;
-            let budget = self.budget_for_start(launch.agent, true);
+            let budget = self.budget_for_start(picked, true);
             let name = Path::new(&launch.cwd)
                 .file_name()
                 .map(|n| n.to_string_lossy())
@@ -424,7 +436,7 @@ impl Daemon {
             if let Some(start) = self.defer_start(
                 ulid::Ulid::generate().to_string(),
                 name.into(),
-                launch.agent,
+                picked,
                 Target::Session(SessionLaunch {
                     include_handoffs: false,
                     background: None,
@@ -489,35 +501,30 @@ impl Daemon {
             bool,
         ) -> Result<SessionId>,
     ) -> Result<SessionId> {
+        let (picked, mut choice) = match launch.routed.clone() {
+            Some(routed) => routed,
+            None => self.route_start(launch.agent, &launch.size, launch.task_prompt())?,
+        };
+        // Older queued choices omitted provenance; the original request is still stored.
+        choice.model_explicit |= launch.size.model.is_some() && launch.size.model == choice.model;
         let (agent, size) = if let Some((actual, reason)) = approved {
-            let (mut req, requested) = (launch.size.clone(), launch.agent);
-            if actual != requested {
-                req.model = None;
-                req.effort = None;
-            }
-            let (_, size) = sizes::choose(
-                &self.size_table(),
-                actual,
-                &req,
-                launch.task_prompt(),
-                |_| None,
-                |_| None,
-            )?;
-            let reason = match launch.size.model.as_deref().filter(|_| actual != requested) {
-                Some(model) => format!(
-                    "{reason}. The requested model {model} belongs to {}",
-                    label(requested)
-                ),
-                None => reason.to_owned(),
-            };
             (
                 actual,
-                choice_for_substitute(requested, actual, size, &reason),
+                Some(sizes::substitute_choice(
+                    &self.size_table(),
+                    picked,
+                    actual,
+                    choice,
+                    reason,
+                )),
             )
-        } else if launch.is_helper() {
-            self.choose_size_for(launch.agent, &launch.size, launch.task_prompt(), true)?
         } else {
-            self.choose_size(launch.agent, &launch.size, launch.task_prompt())?
+            self.balance_route(
+                picked,
+                choice,
+                launch.size.model.is_some(),
+                launch.is_helper(),
+            )?
         };
         let include_handoffs = launch.include_handoffs && approved.is_none();
         let first = launch
@@ -533,9 +540,12 @@ impl Daemon {
                 agent: other,
                 size: sizes::SizeRequest {
                     model: None,
+                    pin_agent: true,
+                    auto_agent: false,
                     ..launch.size.clone()
                 },
                 compare: None,
+                routed: None,
                 goal: false,
                 include_handoffs,
                 ..launch.clone()
@@ -736,6 +746,7 @@ impl Daemon {
                 files,
                 actor,
                 config,
+                routed,
             } => self.launch_deferred_job(
                 &e.start.id,
                 repo,
@@ -746,6 +757,7 @@ impl Daemon {
                 config,
                 e.actual,
                 &e.start.reason,
+                routed.as_ref(),
             ),
             Target::Night { .. } => unreachable!("night runner owns its attempts"),
         }
@@ -764,12 +776,32 @@ impl Daemon {
                     e.start.session = Some(session);
                     e.start.state = StartState::Started;
                     if e.actual != e.start.agent {
-                        let switched = format!(
+                        let mut switched = format!(
                             "Requested {}. Started {} because {}.",
                             label(e.start.agent),
                             label(e.actual),
                             e.start.reason
                         );
+                        if let Target::Session(launch) = &e.target {
+                            let (model, explicit) = match &launch.routed {
+                                Some((_, choice)) => (
+                                    choice.model.as_deref(),
+                                    choice.model_explicit || launch.size.model == choice.model,
+                                ),
+                                None => (launch.size.model.as_deref(), true),
+                            };
+                            if let Some(model) = model {
+                                let source = if explicit {
+                                    "Your model"
+                                } else {
+                                    "The rule's model"
+                                };
+                                switched.push_str(&format!(
+                                    " {source} {model} cannot be used on {}.",
+                                    label(e.actual)
+                                ));
+                            }
+                        }
                         let note = e.start.note.get_or_insert_with(String::new);
                         if !note.is_empty() {
                             note.push(' ');
@@ -794,14 +826,21 @@ impl Daemon {
         Ok(())
     }
 
-    pub(crate) fn claim_night_start(&self, id: &str) -> Result<Option<(AgentKind, String)>> {
+    pub(crate) fn claim_night_start(
+        &self,
+        id: &str,
+    ) -> Result<Option<(AgentKind, String, Option<(AgentKind, SizeChoice)>)>> {
         let claimed = self.edit_starts(|queue| {
             let e = queue.get_mut(id).context("No such queued start.")?;
             if e.start.state != StartState::Ready {
                 return Ok(None);
             }
             e.start.state = StartState::Launching;
-            Ok(Some((e.actual, e.start.reason.clone())))
+            let routed = match &e.target {
+                Target::Night { routed, .. } => routed.clone(),
+                _ => None,
+            };
+            Ok(Some((e.actual, e.start.reason.clone(), routed)))
         })?;
         if claimed.is_some() {
             self.usage_queue_changed();
@@ -837,20 +876,6 @@ impl Daemon {
         }
         Ok(())
     }
-}
-
-pub(crate) fn choice_for_substitute(
-    requested: AgentKind,
-    actual: AgentKind,
-    mut choice: Option<SizeChoice>,
-    reason: &str,
-) -> Option<SizeChoice> {
-    if actual != requested {
-        choice
-            .get_or_insert_with(|| SizeChoice::explicit(actual, None, None))
-            .record_substitution(requested, actual, reason);
-    }
-    choice
 }
 
 pub(crate) async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
@@ -905,6 +930,7 @@ mod tests {
                 base: None,
                 size: sizes::SizeRequest::default(),
                 size_prompt: None,
+                routed: None,
                 device: DeviceId::from("cli"),
                 owner: None,
                 goal: false,
@@ -925,6 +951,223 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cli_and_phone_pin_named_agents_and_auto_uses_rule() {
+        use styr_core::routing::WorkKind;
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.lock().store.set_meta("seen.codex", "fixture").unwrap();
+        d.mark_verified(AgentKind::Codex, "fixture").unwrap();
+        let now = now_ms();
+        let mut codex = AgentBudget::new("codex");
+        codex.out = Some(BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "fixture".into(),
+        });
+        let mut claude = codex.clone();
+        claude.agent = "claude".into();
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![codex, claude],
+        });
+        d.configure_routing(
+            Some((
+                WorkKind::PlanDesign,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "high".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        use styr_core::ipc::{Request, Response};
+        use styr_core::phone::{ClientMsg, ServerMsg};
+        let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let prompt = Some("Design a new architecture".into());
+        let mut ids = vec![];
+        for request in [
+            Request::StartSession {
+                area: None,
+                pack: false,
+                agent: AgentKind::Claude,
+                auto_agent: false,
+                cwd: cwd.clone(),
+                prompt: prompt.clone(),
+                cmux_workspace: None,
+                launch_id: None,
+                size: None,
+                model: None,
+                effort: None,
+                wait_ok: true,
+                terminal: false,
+            },
+            Request::StartWorktreeSession {
+                agent: AgentKind::Claude,
+                auto_agent: false,
+                cwd: cwd.clone(),
+                prompt: prompt.clone(),
+                cmux_workspace: None,
+                launch_id: None,
+                base: None,
+                size: Some(styr_core::size::SizeAsk::Auto),
+                model: None,
+                effort: None,
+                wait_ok: true,
+                terminal: false,
+            },
+        ] {
+            let Response::QueuedStart { start } = d.handle(request).await else {
+                panic!("CLI start must be queued before it launches");
+            };
+            assert_eq!(start.agent, AgentKind::Claude);
+            ids.push(start.id);
+        }
+        let reply = crate::api::submit_phone_start(
+            &d,
+            ClientMsg::StartSession {
+                agent: AgentKind::Claude,
+                cwd: cwd.to_string_lossy().into_owned(),
+                prompt,
+                compare: None,
+                goal: false,
+                worktree: false,
+                size: None,
+                model: None,
+                effort: None,
+            },
+            "phone-fixture",
+            None,
+        );
+        let ServerMsg::StartQueued { start } = reply else {
+            panic!("phone start must be queued before it launches: {reply:?}");
+        };
+        assert_eq!(start.agent, AgentKind::Claude);
+        ids.push(start.id);
+        let Response::QueuedStart { start } = d
+            .handle(Request::StartSession {
+                area: None,
+                pack: false,
+                agent: AgentKind::Claude,
+                auto_agent: true,
+                cwd: cwd.clone(),
+                prompt: Some("Design a new architecture".into()),
+                cmux_workspace: None,
+                launch_id: None,
+                size: None,
+                model: None,
+                effort: None,
+                wait_ok: true,
+                terminal: false,
+            })
+            .await
+        else {
+            panic!("auto start must be queued")
+        };
+        assert_eq!(start.agent, AgentKind::Codex);
+        assert!(
+            start
+                .routing_reason
+                .as_deref()
+                .unwrap()
+                .contains("plan-design → codex")
+        );
+        let auto_id = start.id;
+        // Already queued decisions survive edits/reset and retain their original rule.
+        d.configure_routing(None, true, None).unwrap();
+        let entries = d.starts().unwrap();
+        for (id, expected_agent, expected_model) in ids
+            .into_iter()
+            .map(|id| (id, AgentKind::Claude, "opus"))
+            .chain([(auto_id, AgentKind::Codex, "gpt-6.2-sol")])
+        {
+            let Target::Session(launch) = &entries[&id].target else {
+                panic!()
+            };
+            let (agent, choice) = launch.routed.as_ref().unwrap();
+            assert_eq!(*agent, expected_agent);
+            assert_eq!(choice.model.as_deref(), Some(expected_model));
+            assert_eq!(choice.routing_kind, Some(WorkKind::PlanDesign));
+            assert!(
+                choice
+                    .routing_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("plan-design")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_auto_named_model_is_pinned_and_substitution_explains_model_loss() {
+        use styr_core::ipc::{Request, Response};
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        let mut claude = AgentBudget::new("claude");
+        claude.out = Some(BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "fixture".into(),
+        });
+        let mut codex = AgentBudget::new("codex");
+        codex.verified = true;
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![claude, codex],
+        });
+        d.configure_routing(
+            Some((
+                styr_core::routing::WorkKind::PlanDesign,
+                AgentKind::Codex,
+                "gpt-6.2-sol".into(),
+                "high".into(),
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        let Response::QueuedStart { start } = d
+            .handle(Request::StartSession {
+                area: None,
+                pack: false,
+                agent: AgentKind::Codex,
+                auto_agent: true,
+                cwd: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+                prompt: Some("Design a new architecture".into()),
+                cmux_workspace: None,
+                launch_id: None,
+                size: Some(styr_core::size::SizeAsk::Large),
+                model: Some("opus".into()),
+                effort: None,
+                wait_ok: false,
+                terminal: true,
+            })
+            .await
+        else {
+            panic!("named model must queue on Claude")
+        };
+        assert_eq!(start.agent, AgentKind::Claude);
+        assert_eq!(start.substitute, Some(AgentKind::Codex));
+        let entries = d.starts().unwrap();
+        let Target::Session(launch) = &entries[&start.id].target else {
+            panic!()
+        };
+        let (picked, choice) = launch.routed.as_ref().unwrap();
+        assert_eq!(*picked, AgentKind::Claude);
+        assert_eq!(choice.model.as_deref(), Some("opus"));
+        d.decide_start(&start.id, None, StartChoice::Substitute, now + 1)
+            .unwrap();
+        d.complete_usage_start(&start.id, now + 2, Ok("fake-session".into()))
+            .unwrap();
+        let note = d.usage_start(&start.id, None).unwrap().note.unwrap();
+        assert!(
+            note.contains("Your model opus cannot be used on Codex"),
+            "{note}"
+        );
     }
 
     #[tokio::test]
@@ -992,6 +1235,7 @@ mod tests {
         let request = |area: String, pack| Request::StartSession {
             area: Some(area),
             pack,
+            auto_agent: false,
             agent: AgentKind::Claude,
             cwd: cwd.into(),
             prompt: Some("real task".into()),
@@ -1021,7 +1265,11 @@ mod tests {
                 .unwrap()
                 .contains("fake pack helper failure")
         );
-        // The persisted queued launch still records the notice after approval.
+        let (picked, choice) = queued.routed.as_ref().unwrap();
+        assert_eq!(*picked, AgentKind::Claude);
+        let routing_reason = choice.routing_reason.clone();
+        assert!(routing_reason.is_some());
+        // The persisted queued launch still records the notice and routing choice after approval.
         let id = d
             .launch_usage_session_with(
                 queued,
@@ -1044,6 +1292,10 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(
+            d.summary(&id).unwrap().unwrap().size.unwrap().routing_reason,
+            routing_reason
+        );
         // The user's text, plus the `styr check` hint when the folder has checks
         // (this checkout does), never the pack's failure text.
         let text = d.terminals.take_queued(&id).unwrap().text;

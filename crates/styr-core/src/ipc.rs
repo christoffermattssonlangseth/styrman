@@ -418,6 +418,14 @@ pub enum Request {
     },
     /// How sized runs went, per repo and size (`styr config sizes --stats`).
     SizeStats,
+    Routing {
+        #[serde(default)]
+        set: Option<(crate::routing::WorkKind, AgentKind, String, String)>,
+        #[serde(default)]
+        reset: bool,
+        #[serde(default)]
+        bias: Option<crate::routing::SizeBias>,
+    },
     /// Register with a push relay (`styr push relay <url>`).
     PushRelay {
         url: String,
@@ -428,6 +436,8 @@ pub enum Request {
     },
     StartWorktreeSession {
         agent: AgentKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_agent: bool,
         cwd: std::path::PathBuf,
         prompt: Option<String>,
         base: Option<String>,
@@ -453,6 +463,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pack: bool,
         agent: AgentKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_agent: bool,
         cwd: std::path::PathBuf,
         #[serde(default)]
         prompt: Option<String>,
@@ -742,6 +754,10 @@ pub enum Response {
     Sizes {
         table: crate::size::SizeTable,
     },
+    Routing {
+        routing: crate::routing::RoutingTable,
+        sizes: crate::size::SizeTable,
+    },
     SizeStats {
         stats: Vec<crate::size::SizeStat>,
     },
@@ -808,6 +824,10 @@ pub enum Response {
         session: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         substitution: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routing_reason: Option<String>,
     },
     Peers {
         /// The asking terminal's own session, if any.

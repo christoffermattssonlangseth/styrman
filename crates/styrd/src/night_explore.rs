@@ -2522,11 +2522,24 @@ impl Daemon {
         }
     }
 
+    fn attempt_route(
+        &self,
+        plan: &Plan,
+        a: &AttemptRecord,
+    ) -> Result<(AgentKind, styr_core::size::SizeChoice)> {
+        self.route_start(
+            a.a.agent,
+            &super::super::sizes::SizeRequest::sized(plan.size),
+            (plan.routing || plan.size.is_some()).then_some(a.direction.as_str()),
+        )
+    }
+
     fn usage_for_attempt(
         self: &Arc<Self>,
         id: &str,
         title: &str,
         a: &AttemptRecord,
+        routed: &(AgentKind, styr_core::size::SizeChoice),
     ) -> Result<Option<styr_core::usage::QueuedStart>> {
         if self.explore.launcher.get().is_some() {
             return Ok(None);
@@ -2536,14 +2549,16 @@ impl Daemon {
         if let Ok(start) = self.usage_start(&key, None) {
             return Ok(Some(start));
         }
-        let budget = self.budget_for_start(a.a.agent, true);
+        let (picked, choice) = routed.clone();
+        let budget = self.budget_for_start(picked, true);
         self.defer_start(
             key,
             format!("night {title}, attempt {}", index + 1),
-            a.a.agent,
+            picked,
             super::super::usage_queue::Target::Night {
                 id: id.into(),
                 index,
+                routed: Some((picked, choice)),
             },
             true,
             true,
@@ -2558,9 +2573,13 @@ impl Daemon {
         n: &NightRow,
         plan: &Plan,
         a: &AttemptRecord,
-        substitute: Option<(AgentKind, &str)>,
+        substitute: Option<(AgentKind, &str, Option<&(AgentKind, styr_core::size::SizeChoice)>)>,
     ) -> Result<(SessionId, String, PathBuf, String)> {
-        let actual = substitute.map_or(a.a.agent, |(agent, _)| agent);
+        let (picked, choice) = match substitute.and_then(|(_, _, r)| r).cloned() {
+            Some(r) => r,
+            None => self.attempt_route(plan, a)?,
+        };
+        let actual = substitute.map_or(picked, |(agent, _, _)| agent);
         if self.explore.launcher.get().is_none() {
             let budget = self.budget_for_start(actual, true);
             if let Some(reason) = self.reserve_reason(actual, &budget) {
@@ -2570,12 +2589,13 @@ impl Daemon {
                 bail!("{reason}");
             }
         }
-        let size = super::super::usage_queue::choice_for_substitute(
-            a.a.agent,
+        let size = super::super::sizes::launch_choice(super::super::sizes::substitute_choice(
+            &self.size_table(),
+            picked,
             actual,
-            None,
-            substitute.map_or("", |(_, why)| why),
-        );
+            choice,
+            substitute.map_or("", |(_, why, _)| why),
+        ));
         let folder = Path::new(&n.folder);
         let prompt = attempt_prompt(
             &n.name,
@@ -2596,7 +2616,11 @@ impl Daemon {
             crate::budget::agent_name(actual)
         );
         let session = if let Some(launcher) = self.explore.launcher.get() {
-            launcher(self, actual, folder, &a.base, &a.base_commit, stem, prompt)?
+            let session = launcher(self, actual, folder, &a.base, &a.base_commit, stem, prompt)?;
+            if let Some(choice) = size.as_ref() {
+                self.record_size(&session, actual, choice, folder, None);
+            }
+            session
         } else {
             let d = self;
             let agent = actual;
@@ -2952,10 +2976,11 @@ impl Daemon {
                                 "the night's total budget was used up".to_owned()
                             })
                         } else {
-                            let (d, id, title, rec) =
-                                (self.clone(), id.to_owned(), n.title.clone(), a.clone());
+                            let routed = self.attempt_route(plan, a)?;
+                            let (d, id, title, rec, queue_route) =
+                                (self.clone(), id.to_owned(), n.title.clone(), a.clone(), routed.clone());
                             queued = tokio::task::spawn_blocking(move || {
-                                d.usage_for_attempt(&id, &title, &rec)
+                                d.usage_for_attempt(&id, &title, &rec, &queue_route)
                             })
                             .await??;
                             match queued.as_ref() {
@@ -2978,9 +3003,13 @@ impl Daemon {
                                         .clone()
                                         .unwrap_or_else(|| "queued start ended".into()),
                                 ),
-                                None => self
-                                    .agent_near(a.a.agent, share, true)
-                                    .map(|w| format!("skipped: {w}")),
+                                None => {
+                                    let why = self.agent_near(routed.0, share, true)
+                                        .map(|w| format!("skipped: {w}"));
+                                    // Use the same rule for checking usage and launching.
+                                    substitute = Some((routed.0, String::new(), Some(routed)));
+                                    why
+                                }
                             }
                         };
                         if let Some(why) = skip {
@@ -2993,7 +3022,9 @@ impl Daemon {
                             continue;
                         }
                         let (d, row, p, rec) = (self.clone(), n.clone(), plan.clone(), a.clone());
-                        let actual = substitute.as_ref().map_or(a.a.agent, |(agent, _)| *agent);
+                        // Waiting attempts either claimed a queued decision or made
+                        // a fresh decision above. Do not consult an edited rule again.
+                        let actual = substitute.as_ref().context("no routing decision")?.0;
                         let launched = tokio::task::spawn_blocking(move || {
                             d.launch_attempt(
                                 &row,
@@ -3001,7 +3032,7 @@ impl Daemon {
                                 &rec,
                                 substitute
                                     .as_ref()
-                                    .map(|(agent, why)| (*agent, why.as_str())),
+                                    .map(|(agent, why, routed)| (*agent, why.as_str(), routed.as_ref())),
                             )
                         })
                         .await?;

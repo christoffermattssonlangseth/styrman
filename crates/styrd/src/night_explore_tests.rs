@@ -1056,13 +1056,25 @@ async fn an_explore_night_runs_its_attempts_and_writes_the_notebook() {
         "{:?}",
         n.summary.attempts
     );
+    for attempt in &n.summary.attempts {
+        let session = SessionId::from(attempt.session.as_deref().unwrap());
+        assert!(
+            d.size_of(&session).is_none(),
+            "unsized nights use agent defaults"
+        );
+    }
     let nb = n.summary.notebook.clone().unwrap();
     assert_eq!(nb.headline, "Night wide: 1 lead, 1 dead end");
     let lead = &nb.leads[0];
     assert_eq!(lead.title, "Two instead of one");
     assert_eq!(lead.agent, Some(AgentKind::Codex));
     assert_eq!(lead.idea_id.as_deref(), Some("idea-a"));
-    assert_eq!(lead.checks_state.as_deref(), Some("passed"));
+    assert_eq!(
+        lead.checks_state.as_deref(),
+        Some("passed"),
+        "{:?}",
+        lead.checks
+    );
     assert_eq!(lead.result_ids.len(), 1);
     assert_eq!(lead.eval[0].value, 1.0);
     assert_eq!(lead.eval[0].base, Some(1.0));
@@ -1235,6 +1247,77 @@ async fn only_the_nights_own_sessions_get_unattended_answers() {
         ("git push", false)
     );
     assert!(log[1].allowed);
+}
+
+#[tokio::test]
+async fn night_attempt_pins_named_agent_and_keeps_choice_after_substitution() {
+    use styr_core::routing::WorkKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = daemon(&data, Arc::new(|_, _, _, _, _| Some("Done.".into())));
+    write_plan(
+        &r,
+        "routed",
+        "kind: explore\ndirection: Fix typo in README.md.\nagents: { claude: 1, codex: 1 }\nrouting: true\n",
+    );
+    d.configure_routing(
+        Some((
+            WorkKind::DocsTestsSmallFix,
+            AgentKind::Codex,
+            "gpt-6.2-sol".into(),
+            "low".into(),
+        )),
+        false,
+        None,
+    )
+    .unwrap();
+    let id = d.night_lock(Some(&r), "routed").unwrap().summary.id;
+    let attempts = d.explore_row(&id).unwrap().attempts;
+    let rec = attempts
+        .iter()
+        .find(|a| a.a.agent == AgentKind::Claude)
+        .unwrap()
+        .clone();
+    let other = attempts
+        .iter()
+        .find(|a| a.a.agent == AgentKind::Codex)
+        .unwrap();
+    let n = d.night_row(&id).unwrap();
+    let plan = Plan::parse(&n.plan_yaml).unwrap();
+    let plain = Plan::parse(&n.plan_yaml.replace("routing: true", "")).unwrap();
+    let (agent, choice) = d.attempt_route(&plain, &rec).unwrap();
+    assert_eq!(agent, AgentKind::Claude);
+    assert!(crate::daemon::sizes::launch_choice(choice).is_none());
+    assert!(plan.routing);
+    let routed = d.attempt_route(&plan, &rec).unwrap();
+    assert_eq!(routed.0, AgentKind::Claude);
+    assert_eq!(routed.1.model.as_deref(), Some("haiku"));
+    // A second attempt (e.g. a comparison) keeps its own provider too.
+    let codex = d.attempt_route(&plan, other).unwrap();
+    assert_eq!(codex.0, AgentKind::Codex);
+    assert_eq!(codex.1.model.as_deref(), Some("gpt-6.2-sol"));
+    let (session, ..) = d.launch_attempt(&n, &plan, &rec, None).unwrap();
+    let summary = d.summary(&session).unwrap().unwrap();
+    assert_eq!(summary.agent, AgentKind::Claude);
+    assert_eq!(summary.size.unwrap(), routed.1);
+    // A previously deferred attempt retains its original rule even if it changed.
+    d.configure_routing(None, true, None).unwrap();
+    let (session, ..) = d
+        .launch_attempt(
+            &n,
+            &plan,
+            &rec,
+            Some((AgentKind::Codex, "usage limit", Some(&routed))),
+        )
+        .unwrap();
+    let summary = d.summary(&session).unwrap().unwrap();
+    assert_eq!(summary.agent, AgentKind::Codex);
+    let choice = summary.size.unwrap();
+    assert_eq!(choice.model, None);
+    assert_eq!(choice.routing_reason, routed.1.routing_reason);
+    assert!(choice.substitution.unwrap().contains("usage limit"));
 }
 
 #[tokio::test]

@@ -110,6 +110,7 @@ pub(super) fn pack_launch(
         base: None,
         size: super::sizes::SizeRequest::sized(Some(SizeAsk::Large)),
         size_prompt: None,
+        routed: None,
         device: "cli".into(),
         owner: None,
         goal: false,
