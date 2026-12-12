@@ -8,21 +8,139 @@ import SwiftUI
 struct ActiveTask: Identifiable {
     let task: TaskSummary
     let connection: DaemonConnection
+    var initialDetail: TaskDetail? = nil
     var id: String { task.id }
 }
 
 /// Opens one task: a swipe task in the existing deck screen, the rest in `TaskView`.
 struct TaskSheet: View {
     let task: TaskSummary
+    var initialDetail: TaskDetail? = nil
 
     var body: some View {
         if task.kind == .swipe {
-            DeckView(deckId: task.id, titleHint: task.title, viaTasks: true)
+            DeckView(deckId: task.id, titleHint: task.title, viaTasks: true, initialDetail: initialDetail?.asDeckDetail)
         } else {
-            TaskView(taskId: task.id, titleHint: task.title)
+            TaskView(taskId: task.id, titleHint: task.title, initialDetail: initialDetail)
         }
     }
 }
+
+/// Resolves task pushes in either session layout, keeping the request pending while its Mac connects.
+struct TaskNotificationRouting: ViewModifier {
+    @Environment(Machines.self) private var machines
+    let openTask: (ActiveTask) -> Void
+    let openInbox: () -> Void
+
+    private struct Lookup: Equatable {
+        let request: Machines.RequestedTask
+        let connected: [DaemonConnection]
+        let waiting: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.request == rhs.request && lhs.waiting == rhs.waiting
+                && lhs.connected.map(ObjectIdentifier.init) == rhs.connected.map(ObjectIdentifier.init)
+        }
+    }
+
+    private var lookup: Lookup? {
+        guard let request = machines.requestedTask else { return nil }
+        let candidates = machines.connections(forTask: request).filter { $0.humanTasksSupported != false }
+        return Lookup(
+            request: request,
+            connected: candidates.filter { $0.state == .connected },
+            waiting: candidates.contains { $0.state != .connected && $0.state != .unauthorized }
+        )
+    }
+
+    func body(content: Content) -> some View {
+        let lookup = lookup
+        content.task(id: lookup) {
+            guard let lookup else { return }
+            let deadline = lookup.request.tappedAt.addingTimeInterval(TaskLookupPolicy.timeout)
+            while !Task.isCancelled {
+                if Date() >= deadline {
+                    // Never opened in time: forget the tap rather than pop a sheet up much later.
+                    if machines.requestedTask == lookup.request { machines.requestedTask = nil }
+                    return
+                }
+                let (decision, active) = await resolve(lookup)
+                // A newer tap or a connection change can arrive while the detail is loading.
+                guard !Task.isCancelled, self.lookup == lookup else { return }
+                switch decision {
+                case .open:
+                    machines.requestedTask = nil
+                    if let active { openTask(active) } else { openInbox() }
+                    return
+                case .inbox:
+                    machines.requestedTask = nil
+                    openInbox()
+                    return
+                case .wait:
+                    let left = deadline.timeIntervalSinceNow
+                    try? await Task.sleep(for: .seconds(max(0.1, min(3, left))))
+                }
+            }
+        }
+    }
+
+    private func resolve(_ lookup: Lookup) async -> (TaskLookupPolicy.Decision, ActiveTask?) {
+        let found = await withTaskGroup(of: (Int, TaskLookupPolicy.Result, TaskDetail?).self) { group in
+            for (index, connection) in lookup.connected.enumerated() {
+                group.addTask { [id = lookup.request.id] in
+                    do {
+                        let detail = try await connection.fetchTask(id)
+                        return (index, .found(open: detail.summary.isOpen), detail)
+                    } catch {
+                        return (index, TaskLookupPolicy.result(for: error), nil)
+                    }
+                }
+            }
+            var all: [(Int, TaskLookupPolicy.Result, TaskDetail?)] = []
+            for await item in group { all.append(item) }
+            return all.sorted { $0.0 < $1.0 }
+        }
+        let decision = TaskLookupPolicy.decide(
+            found.map(\.1), offline: lookup.waiting, machineNamed: lookup.request.machine != nil
+        )
+        guard decision == .open,
+              let hit = found.first(where: { $0.1 == .found(open: true) }), let detail = hit.2 else {
+            return (decision, nil)
+        }
+        let connection = lookup.connected[hit.0]
+        return (decision, ActiveTask(task: detail.summary, connection: connection, initialDetail: detail))
+    }
+}
+
+/// What a task push does after asking the Macs about the task. Only "not there" or "closed"
+/// goes to the Inbox; timeouts, 5xx and dropped links keep the request and try again.
+enum TaskLookupPolicy {
+    static let timeout: TimeInterval = 60
+
+    enum Result: Equatable, Sendable {
+        case found(open: Bool)
+        case notFound
+        case failed
+    }
+
+    enum Decision: Equatable, Sendable { case open, inbox, wait }
+
+    static func result(for error: Error) -> Result {
+        if case QuickAnswer.Failure.status(404, _) = error { return .notFound }
+        return .failed
+    }
+
+    /// `offline`: a candidate Mac is not connected yet. `machineNamed`: the push said which Mac,
+    /// so a 404 from it is final even if others are offline.
+    static func decide(_ results: [Result], offline: Bool, machineNamed: Bool) -> Decision {
+        if results.contains(.found(open: true)) { return .open }
+        if results.contains(.found(open: false)) { return .inbox }
+        if results.contains(.failed) { return .wait }
+        if offline && !(machineNamed && !results.isEmpty) { return .wait }
+        return .inbox
+    }
+}
+
 
 // MARK: - Claim rules
 

@@ -204,6 +204,31 @@ struct SessionListView: View {
         #endif
     }
 
+    /// Presents a task. A task row or a push can arrive while another sheet is up: close those
+    /// first and present on the next run loop, so the tap is not lost.
+    private func openTask(_ active: ActiveTask) {
+        let other = showInbox || activeDeck != nil || handoffTask != nil || showUsage || showMorningBrief
+        showInbox = false
+        activeDeck = nil
+        handoffTask = nil
+        showUsage = false
+        showMorningBrief = false
+        if other {
+            DispatchQueue.main.async { activeTask = active }
+        } else {
+            activeTask = active
+        }
+    }
+
+    private func openInboxFromTask() {
+        if activeTask != nil {
+            activeTask = nil
+            DispatchQueue.main.async { showInbox = true }
+        } else {
+            showInbox = true
+        }
+    }
+
     /// Opening a session from the list: on its own on the Mac, on top on the phone.
     private func show(_ id: String) {
         #if targetEnvironment(macCatalyst)
@@ -249,7 +274,7 @@ struct SessionListView: View {
                             },
                             openTask: { task, conn in
                                 showInbox = false
-                                activeTask = ActiveTask(task: task, connection: conn)
+                                openTask(ActiveTask(task: task, connection: conn))
                             }
                         )
                             .toolbar {
@@ -267,10 +292,11 @@ struct SessionListView: View {
                         .macSheet(width: 540, height: 700)
                 }
                 .waitingSheet(item: $activeTask) { active in
-                    TaskSheet(task: active.task)
+                    TaskSheet(task: active.task, initialDetail: active.initialDetail)
                         .environment(active.connection)
                         .macSheet(width: 540, height: 700)
                 }
+                .modifier(TaskNotificationRouting(openTask: openTask, openInbox: openInboxFromTask))
                 .waitingSheet(item: $handoffTask) { active in
                     TaskHandoffSheet(task: active.task)
                         .environment(active.connection)
@@ -307,7 +333,7 @@ struct SessionListView: View {
                             },
                             openTask: { task, conn in
                                 showMorningBrief = false
-                                activeTask = ActiveTask(task: task, connection: conn)
+                                openTask(ActiveTask(task: task, connection: conn))
                             }
                         )
                     }
@@ -574,7 +600,7 @@ struct SessionListView: View {
                     myPersonId: entry.connection.currentTeamPerson?.id,
                     teamMode: entry.connection.teamModeSupported
                 ) {
-                    activeTask = ActiveTask(task: entry.task, connection: entry.connection)
+                    openTask(ActiveTask(task: entry.task, connection: entry.connection))
                 }
                 .taskRowActions(entry.task, connection: entry.connection,
                                 handOff: { handoffTask = ActiveTask(task: entry.task, connection: entry.connection) },

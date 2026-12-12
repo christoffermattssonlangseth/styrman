@@ -148,7 +148,7 @@ final class DeckController {
     }
 
     /// Loads `DeckDetail` and downloads all crop + context images in parallel into memory.
-    func load() async {
+    func load(initialDetail: DeckDetail? = nil) async {
         guard !isFixture else { return }
         guard let connection else {
             loadError = "Not connected to a Mac."
@@ -160,9 +160,14 @@ final class DeckController {
         loadedImages = 0
         totalImages = 0
         do {
-            let fetched = viaTasks
-                ? try await connection.fetchTask(deckId).asDeckDetail
-                : try await connection.fetchDeck(deckId)
+            let fetched: DeckDetail
+            if let initialDetail {
+                fetched = initialDetail
+            } else {
+                fetched = viaTasks
+                    ? try await connection.fetchTask(deckId).asDeckDetail
+                    : try await connection.fetchDeck(deckId)
+            }
             self.detail = fetched
             self.items = fetched.items
             self.currentIndex = fetched.firstUnansweredIndex
@@ -375,6 +380,7 @@ struct DeckView: View {
     var previewDrag: CGSize = .zero
     /// Opened from the task queue: talk to `/v1/tasks` (works for every swipe task).
     var viaTasks: Bool = false
+    var initialDetail: DeckDetail? = nil
 
     @State private var controller: DeckController?
     @State private var dragOffset: CGSize = .zero
@@ -457,7 +463,7 @@ struct DeckView: View {
             if controller == nil {
                 let ctrl = DeckController(deckId: deckId, connection: connection, viaTasks: viaTasks)
                 controller = ctrl
-                await ctrl.load()
+                await ctrl.load(initialDetail: initialDetail)
             }
         }
         .onDisappear {

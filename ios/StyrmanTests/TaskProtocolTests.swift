@@ -6,6 +6,50 @@ import Testing
 /// type, queue order, form validation, claim rules and the 404 fallback.
 @Suite("TaskProtocol")
 struct TaskProtocolTests {
+    @Test func taskPushUsesRequestAndMachine() throws {
+        let task = try #require(Machines.RequestedTask(
+            category: "TASK", payload: ["request": "t1", "machine": "mac-2"]
+        ))
+        #expect(task.id == "t1")
+        #expect(task.machine == "mac-2")
+    }
+
+    @Test func taskPushCanUseExplicitTaskField() throws {
+        let task = try #require(Machines.RequestedTask(
+            category: "", payload: ["task": "t1", "machine": ""]
+        ))
+        #expect(task.id == "t1")
+        #expect(task.machine == nil)
+    }
+
+    @Test func taskPushLeavesOtherPayloadsToExistingRoutes() {
+        #expect(Machines.RequestedTask(category: "TASK", payload: ["session": "s1"]) == nil)
+        #expect(Machines.RequestedTask(category: "TASK", payload: ["request": ""]) == nil)
+        #expect(Machines.RequestedTask(category: "DECK", payload: ["request": "d1"]) == nil)
+    }
+
+    @Test func deckPushWithTaskKeyIsNotATaskPush() {
+        #expect(Machines.RequestedTask(category: "DECK", payload: ["task": "t1", "request": "d1"]) == nil)
+    }
+
+    @Test func lookupOnlyTreats404AsGone() {
+        #expect(TaskLookupPolicy.result(for: QuickAnswer.Failure.status(404, "x")) == .notFound)
+        #expect(TaskLookupPolicy.result(for: QuickAnswer.Failure.status(503, "x")) == .failed)
+        #expect(TaskLookupPolicy.result(for: URLError(.timedOut)) == .failed)
+    }
+
+    @Test func lookupDecisions() {
+        typealias P = TaskLookupPolicy
+        #expect(P.decide([.found(open: true), .failed], offline: true, machineNamed: false) == .open)
+        #expect(P.decide([.found(open: false)], offline: false, machineNamed: false) == .inbox)
+        #expect(P.decide([.failed], offline: false, machineNamed: true) == .wait)
+        #expect(P.decide([.notFound], offline: false, machineNamed: false) == .inbox)
+        #expect(P.decide([.notFound], offline: true, machineNamed: false) == .wait)
+        #expect(P.decide([.notFound], offline: true, machineNamed: true) == .inbox)
+        #expect(P.decide([], offline: true, machineNamed: true) == .wait)
+        #expect(P.decide([], offline: false, machineNamed: false) == .inbox)
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
         try TasksJSON.decoder.decode(type, from: Data(json.utf8))
     }
