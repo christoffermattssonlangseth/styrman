@@ -1650,7 +1650,7 @@ impl Daemon {
                 .filter_map(|r| Some((r.id, r.agent_pid?)))
                 .collect()
         };
-        for id in self.agent_replaced.update(&live, agent_replaced::pid_replaced) {
+        for id in self.agent_replaced.update(&live, agent_replaced::image_of, agent_replaced::stat) {
             let _ = self.bus.send(BusMsg::SessionChanged(id));
         }
         Ok(())
@@ -4712,7 +4712,7 @@ mod tests {
         d.set_sharing(&native, true).unwrap();
         // Wait until the process has exec'd the copy, so its image path is known.
         for _ in 0..100 {
-            if agent_replaced::facts_of(child.id()).running_path.is_some_and(|p| p.ends_with("sleep")) {
+            if matches!(agent_replaced::image_of(child.id()), agent_replaced::Image::At(p) if p.ends_with("sleep")) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));

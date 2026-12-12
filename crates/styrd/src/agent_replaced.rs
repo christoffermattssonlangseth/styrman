@@ -1,4 +1,4 @@
-//! Notice when a running agent's program was replaced or moved after it started.
+//! Notice when a running agent's own program was moved or replaced under it.
 //!
 //! A package manager that upgrades an agent (Homebrew: Codex 0.173.0 → 0.175.0)
 //! renames the old install folder. Processes started before keep running, but they
@@ -6,10 +6,24 @@
 //! fails. Restarting the session on the new program (it resumes the same
 //! conversation) fixes it; this module tells the app to offer that.
 //!
-//! Cheap by design: per live session, one `proc_pidpath` and one `sysctl` plus two
-//! `stat`s every 30 s; no child processes. macOS only; elsewhere nothing is flagged.
+//! The rule is about the running *image* (`proc_pidpath`), not the path the agent
+//! was started as: Claude's installer moves a symlink to a new version while old
+//! sessions keep running the old, still present, file, and that is fine. On first
+//! sight of a (session, pid) the image path and its (device, inode) are recorded.
+//! Later the session is flagged when the image path differs from that baseline
+//! (renamed or moved), or when the baseline path is gone or holds another file.
+//! Once flagged it stays flagged for that pid (Homebrew may delete the folder
+//! afterwards); a new pid (restart) starts over. A failed lookup changes nothing.
+//!
+//! Limitation: the baseline lives in memory. After a daemon restart there is none,
+//! so a session already moved is only caught when the image path has a component
+//! ending in `.upgrading` (Homebrew's marker); otherwise the current state is
+//! taken as the baseline.
+//!
+//! Cheap by design: per live session, one `proc_pidpath` and one `stat` every
+//! 30 s; no child processes. macOS only; elsewhere nothing is flagged.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use styr_core::ids::SessionId;
@@ -17,101 +31,162 @@ use styr_core::ids::SessionId;
 /// A file's identity: device and inode.
 pub type FileId = (u64, u64);
 
-/// What is known about one process's program.
-#[derive(Debug, Clone, Default)]
-pub struct Facts {
-    /// Where the running image is now (`proc_pidpath`, which follows renames);
-    /// `None` when the process is alive but the lookup failed.
-    pub running_path: Option<PathBuf>,
-    /// The file the running image is, by that path; `None` when it can't be read.
-    pub running_id: Option<FileId>,
-    /// The path the process was executed from (what `ps` shows); `None` if unknown.
-    pub exec_path: Option<PathBuf>,
-    /// The file at the exec-time path today; `None` when it's gone.
-    pub exec_id: Option<FileId>,
+/// The result of looking at a path on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    Id(FileId),
+    /// Definitely not there.
+    Gone,
+    /// Could not tell (permissions, I/O error).
+    Unknown,
 }
 
-/// Whether the program was replaced or moved since the process started.
-pub fn replaced(f: &Facts) -> bool {
-    // Alive, but the kernel can't say where its image is.
-    if f.running_path.is_none() {
-        return true;
+/// Where a process's image is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Image {
+    /// The process no longer exists.
+    Dead,
+    /// Alive, but the kernel would not say.
+    Unknown,
+    At(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Baseline {
+    pub path: PathBuf,
+    pub id: FileId,
+}
+
+/// What is remembered about one session's agent process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub pid: u32,
+    pub baseline: Option<Baseline>,
+    pub flagged: bool,
+}
+
+fn marked_upgrading(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".upgrading"))
+}
+
+/// The new state of one process given what is known about it now. `prev` is the
+/// earlier entry for the session (ignored when its pid differs). Pure apart from
+/// `stat`.
+pub fn decide(
+    prev: Option<&Entry>,
+    pid: u32,
+    now: Option<&Path>,
+    stat: impl Fn(&Path) -> Lookup,
+) -> Entry {
+    let mut e = match prev {
+        Some(p) if p.pid == pid => p.clone(),
+        _ => Entry { pid, baseline: None, flagged: false },
+    };
+    if e.flagged {
+        return e;
     }
-    // Without the exec-time path there is nothing to compare with.
-    if f.exec_path.is_none() {
-        return false;
+    let Some(now) = now else { return e };
+    match &e.baseline {
+        None => {
+            if marked_upgrading(now) {
+                e.flagged = true;
+            } else if let Lookup::Id(id) = stat(now) {
+                e.baseline = Some(Baseline { path: now.to_path_buf(), id });
+            }
+        }
+        Some(b) => {
+            if now != b.path {
+                e.flagged = true;
+            } else {
+                match stat(&b.path) {
+                    Lookup::Gone => e.flagged = true,
+                    Lookup::Id(id) if id != b.id => e.flagged = true,
+                    _ => {}
+                }
+            }
+        }
     }
-    match (f.exec_id, f.running_id) {
-        // The path it was started from no longer exists, or the image is unreadable.
-        (None, _) | (_, None) => true,
-        // Something else is at the old path now, or the image sits elsewhere.
-        (Some(exec), Some(running)) => exec != running,
-    }
+    e
 }
 
 /// The sessions flagged right now.
 #[derive(Default)]
 pub struct Replaced {
-    flagged: Mutex<HashSet<SessionId>>,
+    entries: Mutex<HashMap<SessionId, Entry>>,
 }
 
 impl Replaced {
     pub fn is_flagged(&self, id: &SessionId) -> bool {
-        self.flagged.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_some_and(|e| e.flagged)
     }
 
-    /// Re-decide for the given live sessions (`probe` takes the agent's pid).
-    /// Sessions not listed are forgotten. Returns the sessions whose flag changed.
+    /// Re-decide for the given live sessions (agent pids). Sessions not listed, or
+    /// whose process is gone, are forgotten. Returns the sessions whose flag changed.
     pub fn update(
         &self,
         live: &[(SessionId, u32)],
-        probe: impl Fn(u32) -> bool,
+        image_of: impl Fn(u32) -> Image,
+        stat: impl Fn(&Path) -> Lookup,
     ) -> Vec<SessionId> {
-        let now: HashSet<SessionId> = live
-            .iter()
-            .filter(|(_, pid)| probe(*pid))
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut flagged = self.flagged.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = flagged.symmetric_difference(&now).cloned().collect();
-        *flagged = now;
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next: HashMap<SessionId, Entry> = HashMap::new();
+        let mut changed = Vec::new();
+        for (id, pid) in live {
+            let prev = entries.get(id);
+            let was = prev.is_some_and(|e| e.flagged);
+            let entry = match image_of(*pid) {
+                Image::Dead => None,
+                Image::Unknown => Some(decide(prev, *pid, None, &stat)),
+                Image::At(p) => Some(decide(prev, *pid, Some(&p), &stat)),
+            };
+            if entry.as_ref().is_some_and(|e| e.flagged) != was {
+                changed.push(id.clone());
+            }
+            if let Some(e) = entry {
+                next.insert(id.clone(), e);
+            }
+        }
+        // Flagged sessions that are no longer live: report once.
+        for (id, e) in entries.iter() {
+            if e.flagged && !live.iter().any(|(l, _)| l == id) {
+                changed.push(id.clone());
+            }
+        }
+        *entries = next;
         changed
     }
 }
 
-/// Whether the process `pid` runs a program that was replaced or moved since it
-/// started. Not alive, or not macOS: false.
-pub fn pid_replaced(pid: u32) -> bool {
+/// Where the process `pid`'s image is, as the kernel knows it now.
+pub fn image_of(pid: u32) -> Image {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: kill with signal 0 only checks that the process exists.
         let alive = (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        alive && replaced(&facts_of(pid))
+        if !alive {
+            return Image::Dead;
+        }
+        running_image_path(pid).map_or(Image::Unknown, Image::At)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = pid;
-        false
+        Image::Dead
     }
 }
 
-#[cfg(target_os = "macos")]
-fn file_id(path: &Path) -> Option<FileId> {
+/// `stat` a path (following symlinks).
+pub fn stat(path: &Path) -> Lookup {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino()))
-}
-
-#[cfg(target_os = "macos")]
-pub fn facts_of(pid: u32) -> Facts {
-    let running_path = running_image_path(pid);
-    let exec_path = exec_time_path(pid);
-    Facts {
-        running_id: running_path.as_deref().and_then(file_id),
-        exec_id: exec_path.as_deref().and_then(file_id),
-        running_path,
-        exec_path,
+    match std::fs::metadata(path) {
+        Ok(m) => Lookup::Id((m.dev(), m.ino())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Lookup::Gone,
+        Err(_) => Lookup::Unknown,
     }
 }
 
@@ -130,93 +205,105 @@ fn running_image_path(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf)))
 }
 
-/// KERN_PROCARGS2: the path the process was executed from.
-#[cfg(target_os = "macos")]
-fn exec_time_path(pid: u32) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
-    let mut size: libc::size_t = 0;
-    // SAFETY: a size query with a null buffer.
-    let rc = unsafe {
-        libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0)
-    };
-    if rc != 0 || size < 5 {
-        return None;
-    }
-    let mut buf = vec![0u8; size];
-    // SAFETY: the buffer is `size` bytes long.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    buf.truncate(size);
-    // An int argc, then the exec path, NUL-terminated.
-    let rest = buf.get(4..)?;
-    let end = rest.iter().position(|b| *b == 0)?;
-    if end == 0 {
-        return None;
-    }
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&rest[..end])))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
-    fn facts(running: Option<&str>, exec: Option<&str>, run_id: Option<FileId>, exec_id: Option<FileId>) -> Facts {
-        Facts {
-            running_path: running.map(PathBuf::from),
-            exec_path: exec.map(PathBuf::from),
-            running_id: run_id,
-            exec_id,
-        }
+    /// A fake disk: path -> lookup; missing paths are Gone.
+    fn disk(files: &[(&str, Lookup)]) -> impl Fn(&Path) -> Lookup {
+        let m: HashMap<PathBuf, Lookup> =
+            files.iter().map(|(p, l)| (PathBuf::from(p), *l)).collect();
+        move |p| m.get(p).copied().unwrap_or(Lookup::Gone)
+    }
+
+    const A: Lookup = Lookup::Id((1, 7));
+    const B: Lookup = Lookup::Id((1, 9));
+
+    fn first(pid: u32, path: &str, d: &impl Fn(&Path) -> Lookup) -> Entry {
+        decide(None, pid, Some(Path::new(path)), d)
     }
 
     #[test]
-    fn untouched_is_not_replaced() {
-        let f = facts(Some("/a/codex"), Some("/a/codex"), Some((1, 7)), Some((1, 7)));
-        assert!(!replaced(&f));
+    fn first_sight_takes_a_baseline_and_does_not_flag() {
+        let d = disk(&[("/v/OLD/claude", A)]);
+        let e = first(1, "/v/OLD/claude", &d);
+        assert!(!e.flagged);
+        assert_eq!(e.baseline, Some(Baseline { path: "/v/OLD/claude".into(), id: (1, 7) }));
     }
 
     #[test]
-    fn a_symlinked_start_path_to_the_same_file_is_not_replaced() {
-        let f = facts(Some("/Caskroom/codex"), Some("/bin/codex"), Some((1, 7)), Some((1, 7)));
-        assert!(!replaced(&f));
+    fn a_symlink_moving_to_a_new_version_is_not_flagged() {
+        // Claude's installer: ~/.local/bin/claude now points at versions/NEW, but
+        // this session runs versions/OLD, which is still in place.
+        let before = disk(&[("/v/OLD/claude", A)]);
+        let e = first(1, "/v/OLD/claude", &before);
+        let after = disk(&[("/v/OLD/claude", A), ("/v/NEW/claude", B)]);
+        let e = decide(Some(&e), 1, Some(Path::new("/v/OLD/claude")), &after);
+        assert!(!e.flagged);
     }
 
     #[test]
-    fn the_start_path_gone_means_replaced() {
-        // Homebrew renamed the install folder: the image lives at `.upgrading`.
-        let f = facts(Some("/c/0.173.0.upgrading/codex"), Some("/c/0.173.0/codex"), Some((1, 7)), None);
-        assert!(replaced(&f));
+    fn a_renamed_folder_is_flagged_and_stays_flagged() {
+        let d = disk(&[("/c/0.173.0/codex", A)]);
+        let e = first(1, "/c/0.173.0/codex", &d);
+        let renamed = disk(&[("/c/0.173.0.upgrading/codex", A)]);
+        let e = decide(Some(&e), 1, Some(Path::new("/c/0.173.0.upgrading/codex")), &renamed);
+        assert!(e.flagged);
+        // Even if the image path went back, or things vanish, it stays.
+        let e = decide(Some(&e), 1, Some(Path::new("/c/0.173.0/codex")), &disk(&[]));
+        assert!(e.flagged);
     }
 
     #[test]
-    fn another_file_at_the_start_path_means_replaced() {
-        let f = facts(Some("/c/old/codex"), Some("/c/codex"), Some((1, 7)), Some((1, 9)));
-        assert!(replaced(&f));
-        let other_device = facts(Some("/x"), Some("/x"), Some((1, 7)), Some((2, 7)));
-        assert!(replaced(&other_device));
+    fn the_old_path_gone_or_another_file_is_flagged() {
+        let d = disk(&[("/c/codex", A)]);
+        let e = first(1, "/c/codex", &d);
+        let gone = decide(Some(&e), 1, Some(Path::new("/c/codex")), &disk(&[]));
+        assert!(gone.flagged);
+        let other = decide(Some(&e), 1, Some(Path::new("/c/codex")), &disk(&[("/c/codex", B)]));
+        assert!(other.flagged);
+        let other_dev =
+            decide(Some(&e), 1, Some(Path::new("/c/codex")), &disk(&[("/c/codex", Lookup::Id((2, 7)))]));
+        assert!(other_dev.flagged);
     }
 
     #[test]
-    fn an_unreadable_image_means_replaced() {
-        assert!(replaced(&facts(None, Some("/a"), None, Some((1, 7)))));
-        assert!(replaced(&facts(Some("/a"), Some("/a"), None, Some((1, 7)))));
+    fn unknown_lookups_keep_the_previous_state() {
+        let d = disk(&[("/c/codex", A)]);
+        let e = first(1, "/c/codex", &d);
+        // No image path.
+        assert_eq!(decide(Some(&e), 1, None, &d), e);
+        // stat fails on the baseline.
+        let unk = disk(&[("/c/codex", Lookup::Unknown)]);
+        assert_eq!(decide(Some(&e), 1, Some(Path::new("/c/codex")), &unk), e);
+        // No baseline yet and stat fails: still none, not flagged.
+        let n = decide(None, 1, Some(Path::new("/c/codex")), &unk);
+        assert!(!n.flagged && n.baseline.is_none());
+        // A flagged entry is not cleared by an unknown.
+        let f = Entry { flagged: true, ..e };
+        assert!(decide(Some(&f), 1, None, &unk).flagged);
     }
 
     #[test]
-    fn an_unknown_start_path_is_not_enough() {
-        assert!(!replaced(&facts(Some("/a"), None, Some((1, 7)), None)));
+    fn a_new_pid_resets_the_baseline_and_the_flag() {
+        let d = disk(&[("/c/codex", A)]);
+        let e = first(1, "/c/codex", &d);
+        let flagged = decide(Some(&e), 1, Some(Path::new("/c/codex")), &disk(&[]));
+        assert!(flagged.flagged);
+        let fresh = decide(Some(&flagged), 2, Some(Path::new("/c/codex")), &d);
+        assert!(!fresh.flagged);
+        assert_eq!(fresh.pid, 2);
+        assert_eq!(fresh.baseline.unwrap().id, (1, 7));
+    }
+
+    #[test]
+    fn upgrading_on_first_sight_flags_but_only_with_that_marker() {
+        let d = disk(&[("/c/0.173.0.upgrading/codex", A), ("/c/0.173.0/codex", A)]);
+        assert!(first(1, "/c/0.173.0.upgrading/codex", &d).flagged);
+        assert!(!first(1, "/c/0.173.0/codex", &d).flagged);
+        // A path that merely looks different (relative exec path) is not a reason.
+        assert!(!first(1, "/c/upgrading-notes/codex", &d).flagged);
     }
 
     #[test]
@@ -224,17 +311,27 @@ mod tests {
         let r = Replaced::default();
         let (a, b) = (SessionId::new("a"), SessionId::new("b"));
         let live = [(a.clone(), 1), (b.clone(), 2)];
-        assert!(r.update(&live, |_| false).is_empty());
-        assert_eq!(r.update(&live, |pid| pid == 2), vec![b.clone()]);
+        let img = |pid: u32| Image::At(PathBuf::from(format!("/p/{pid}/x")));
+        let ok = |_: &Path| A;
+        assert!(r.update(&live, img, ok).is_empty());
+        // Session b's file vanishes.
+        let b_gone = |p: &Path| if p.starts_with("/p/2") { Lookup::Gone } else { A };
+        assert_eq!(r.update(&live, img, b_gone), vec![b.clone()]);
         assert!(r.is_flagged(&b) && !r.is_flagged(&a));
         // Unchanged: nothing to report.
-        assert!(r.update(&live, |pid| pid == 2).is_empty());
-        // Restarted on the new program: cleared.
-        assert_eq!(r.update(&live, |_| false), vec![b.clone()]);
+        assert!(r.update(&live, img, b_gone).is_empty());
+        // Restarted (new pid): cleared.
+        let live2 = [(a.clone(), 1), (b.clone(), 3)];
+        assert_eq!(r.update(&live2, img, ok), vec![b.clone()]);
         // A flagged session that ends is forgotten, and reported once.
-        r.update(&live, |pid| pid == 2);
-        assert_eq!(r.update(&[(a.clone(), 1)], |_| false), vec![b.clone()]);
+        r.update(&live2, img, |p: &Path| if p.starts_with("/p/3") { Lookup::Gone } else { A });
+        assert!(r.is_flagged(&b));
+        assert_eq!(r.update(&[(a.clone(), 1)], img, ok), vec![b.clone()]);
         assert!(!r.is_flagged(&b));
+        // A dead process is forgotten too.
+        r.update(&live2, img, ok);
+        let dead = |pid: u32| if pid == 3 { Image::Dead } else { img(pid) };
+        assert!(r.update(&live2, dead, ok).is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -268,11 +365,14 @@ mod tests {
             let (mut kept, _) = spawn_copy(&root.path().join("kept"));
             wait_for_image(moved.id());
             wait_for_image(kept.id());
-            assert!(!pid_replaced(moved.id()), "before the rename");
-            assert!(!pid_replaced(kept.id()));
+            let (m, k) = (SessionId::new("moved"), SessionId::new("kept"));
+            let live = [(m.clone(), moved.id()), (k.clone(), kept.id())];
+            let r = Replaced::default();
+            assert!(r.update(&live, image_of, stat).is_empty(), "baseline taken");
             std::fs::rename(root.path().join("0.173.0"), root.path().join("0.173.0.upgrading")).unwrap();
-            assert!(pid_replaced(moved.id()), "after the rename");
-            assert!(!pid_replaced(kept.id()), "untouched copy");
+            assert_eq!(r.update(&live, image_of, stat), vec![m.clone()]);
+            assert!(r.is_flagged(&m), "after the rename");
+            assert!(!r.is_flagged(&k), "untouched copy");
             let _ = moved.kill();
             let _ = kept.kill();
             let _ = moved.wait();
@@ -286,7 +386,7 @@ mod tests {
             let pid = child.id();
             child.kill().unwrap();
             child.wait().unwrap();
-            assert!(!pid_replaced(pid));
+            assert_eq!(image_of(pid), Image::Dead);
         }
     }
 }
