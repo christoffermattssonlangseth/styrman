@@ -392,7 +392,7 @@ styr allow off        # every request asks you again (on: back)
 
 Always-allow rules are for personal mode. In [team mode](#team-mode), workspace rules decide instead.
 
-On a rule for a repo's main checkout, turn on **Also in this repo's worktrees** to apply it in verified linked worktrees, including those outside the main checkout folder. This is off by default for each rule. Nights that opt into workspace rules also use this setting when their plan folder is a linked worktree. File approvals stay inside the active checkout.
+On a rule for a repo's main checkout, turn on **Also in this repo's worktrees** to apply it in verified linked worktrees, including those outside the main checkout folder. This is off by default for each rule. Once it is on, the rule also covers any worktree an agent creates itself with `git worktree add`, wherever it puts it. Nights that opt into workspace rules also use this setting when their plan folder is a linked worktree. File approvals stay inside the active checkout.
 
 ### Review a change
 

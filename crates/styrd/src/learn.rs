@@ -870,9 +870,10 @@ impl Daemon {
         g.store.insert_audit(&AuditEntry::new(
             AuditKind::AllowRule,
             format!(
-                "always-allow rule {id} added: {} in {}",
+                "always-allow rule {id} added: {} in {}{}",
                 label(kind, key, &repo_name(repo)),
-                repo_name(repo)
+                repo_name(repo),
+                if worktrees { ", linked worktrees on" } else { "" }
             ),
         ))?;
         Ok(())
@@ -884,6 +885,17 @@ impl Daemon {
             g.store.set_allow_rule_worktrees(id, on)?,
             "no always-allow rule {id}"
         );
+        if let Some(rule) = g.store.allow_rules()?.into_iter().find(|rule| rule.id == id) {
+            g.store.insert_audit(&AuditEntry::new(
+                AuditKind::AllowRule,
+                format!(
+                    "always-allow rule {id}: {} in {}, linked worktrees {}",
+                    label(&rule.kind, &rule.key, &repo_name(&rule.repo)),
+                    repo_name(&rule.repo),
+                    if on { "on" } else { "off" }
+                ),
+            ))?;
+        }
         Ok(())
     }
 
@@ -1176,10 +1188,6 @@ mod tests {
             entries
                 .iter()
                 .any(|entry| entry.detail.contains("in repo (worktree external)"))
-        );
-        assert!(
-            entries.iter().any(|entry| entry.detail
-                == format!("always-allow rule {root_rule}: linked worktrees on"))
         );
     }
 

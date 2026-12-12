@@ -728,6 +728,27 @@ async fn allowed_often_it_offers_a_rule_that_then_answers_for_you() {
         panic!()
     };
     assert!(!rules[0].worktrees);
+    // Each switch is audited with the rule and repo it changed.
+    let Response::Audit { entries } = d
+        .call(Request::Audit {
+            since_ms: 0,
+            limit: 100,
+            person: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    for state in ["on", "off"] {
+        assert!(
+            entries.iter().any(|e| {
+                e.detail.starts_with(&format!("always-allow rule {id}: "))
+                    && e.detail.contains(" in ")
+                    && e.detail.ends_with(&format!(", linked worktrees {state}"))
+            }),
+            "{entries:?}"
+        );
+    }
     d.call(Request::SetLearnApprovals { on: false }).await;
     let pending = spawn_hook(&d, command_hook("s-learn", &cwd, "cargo test"));
     let req = next_request(&mut ws).await;

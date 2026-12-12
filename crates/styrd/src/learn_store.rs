@@ -5,7 +5,6 @@
 use super::Store;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-use styr_core::audit::{AuditEntry, AuditKind};
 
 const SCHEMA_LEARN: &str = r#"
 CREATE TABLE IF NOT EXISTS approval_history (
@@ -154,7 +153,8 @@ impl Store {
             .exists(params![repo, kind, key])?)
     }
 
-    /// Add a rule (adding one that exists is a no-op); its id.
+    /// Add a rule; its id. Adding one that exists keeps it, and turns its
+    /// worktrees flag on if asked (never off: an older app sends `false`).
     pub(crate) fn add_allow_rule(
         &mut self,
         repo: &str,
@@ -164,8 +164,10 @@ impl Store {
         worktrees: bool,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO allow_rules (repo, kind, key, created_ms, worktrees)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO allow_rules (repo, kind, key, created_ms, worktrees)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo, kind, key) DO UPDATE SET
+               worktrees = worktrees OR excluded.worktrees",
             params![repo, kind, key, now_ms, worktrees],
         )?;
         Ok(self.conn.query_row(
@@ -175,21 +177,12 @@ impl Store {
         )?)
     }
 
+    /// Turn a rule's worktrees flag on or off; whether the rule exists.
     pub(crate) fn set_allow_rule_worktrees(&mut self, id: i64, on: bool) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let updated = tx.execute(
+        Ok(self.conn.execute(
             "UPDATE allow_rules SET worktrees = ?1 WHERE id = ?2",
             params![on, id],
-        )? != 0;
-        if updated {
-            let state = if on { "on" } else { "off" };
-            self.insert_audit(&AuditEntry::new(
-                AuditKind::AllowRule,
-                format!("always-allow rule {id}: linked worktrees {state}"),
-            ))?;
-        }
-        tx.commit()?;
-        Ok(updated)
+        )? != 0)
     }
 
     /// Remove a rule; the removed one, if it existed.
@@ -301,6 +294,23 @@ mod tests {
         assert!(s.has_allow_rule("/r", "execute", "cargo test").unwrap());
         assert_eq!(s.allow_rules().unwrap().len(), 1);
         assert!(s.allow_rules().unwrap()[0].worktrees);
+        // Adding again can turn the flag on, never off, and keeps the rule's id and age.
+        let other = s
+            .add_allow_rule("/r", "edit", "edit-in-repo", 7, false)
+            .unwrap();
+        assert_eq!(
+            s.add_allow_rule("/r", "edit", "edit-in-repo", 8, true)
+                .unwrap(),
+            other
+        );
+        let rule = s
+            .allow_rules()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == other)
+            .unwrap();
+        assert_eq!((rule.created_ms, rule.worktrees), (7, true));
+        s.delete_allow_rule(other).unwrap();
         assert_eq!(s.delete_allow_rule(id).unwrap().unwrap().key, "cargo test");
         assert!(s.delete_allow_rule(id).unwrap().is_none());
         assert!(!s.has_allow_rule("/r", "execute", "cargo test").unwrap());
