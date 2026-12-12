@@ -14,6 +14,7 @@ ConversationStyle.key = ConversationStyle.defaultValue
 ConversationStyle.workbenchKey = false
 HiddenDecks.key = ""
 ProjectFilter.selectionKey = ""
+QuickPrompt.key = QuickPrompt.defaultValue
 ReplyFont.key = ReplyFont.defaultValue
 TerminalLook.sizeKey = TerminalLook.Size.standard
 TextFirst.key = TextFirst.defaultOn

@@ -2200,6 +2200,9 @@ struct Composer: View, Equatable {
     var agentTargets: [String] = []
     @Environment(\.scenePhase) private var scenePhase
     @State private var focusRequest = 0
+    @AppStorage(QuickPrompt.key) private var quickPrompt = QuickPrompt.defaultValue
+    @State private var editingQuickPrompt = false
+    @State private var quickPromptDraft = ""
     @State private var inputFocused = false
     @State private var text = ""
     @FocusState private var focused: Bool
@@ -2476,6 +2479,39 @@ struct Composer: View, Equatable {
         !focusBlocked && (focused || inputFocused) && AgentNavigation.shouldSwitch(text: text, forced: false)
     }
 
+    /// One tap sends the saved quick prompt; the text in the box is left alone.
+    private var quickPromptButton: some View {
+        let prompt = QuickPrompt.text(quickPrompt)
+        return Button {
+            if connection.sendPrompt(session: sessionId, text: prompt) { armStopDelay() }
+        } label: {
+            Text(prompt)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1).truncationMode(.tail)
+                .frame(maxWidth: 140)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Theme.bubble, in: Capsule())
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(status == .done || sending)
+        .contextMenu {
+            Button { quickPromptDraft = prompt; editingQuickPrompt = true } label: {
+                Label("Edit quick prompt…", systemImage: "pencil")
+            }
+        }
+        .alert("Quick prompt", isPresented: $editingQuickPrompt) {
+            TextField("All good?", text: $quickPromptDraft)
+            Button("Save") { quickPrompt = QuickPrompt.edited(quickPromptDraft, keeping: prompt) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Sent with one tap, without touching what you have typed.")
+        }
+        .accessibilityLabel("Send quick prompt: \(prompt)")
+    }
+
     private var composerContent: some View {
         VStack(alignment: .leading, spacing: 6) {
             if status == .done {
@@ -2483,10 +2519,15 @@ struct Composer: View, Equatable {
             }
             // Single rounded pill: one line when empty, growing upward as you type.
             VStack(alignment: .leading, spacing: 4) {
-                if let usage, !usage.windows.isEmpty {
-                    UsageLine(provider: usage)
-                        .padding(.horizontal, 12).padding(.top, 6)
+                // Always there (with or without usage), so the box keeps its height.
+                HStack(spacing: 8) {
+                    if let usage, !usage.windows.isEmpty {
+                        UsageLine(provider: usage)
+                    }
+                    Spacer(minLength: 8)
+                    quickPromptButton
                 }
+                .padding(.horizontal, 12).padding(.top, 6)
                 // Pasted and attached files inside the box, above your text (outside it
                 // they floated over the conversation, off to the left).
                 if !attachments.isEmpty {
