@@ -478,7 +478,7 @@ impl Daemon {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "task deadline scan failed");
-                    return;
+                    Some(Duration::from_secs(30))
                 }
             };
             tokio::select! {

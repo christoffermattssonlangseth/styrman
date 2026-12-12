@@ -448,8 +448,9 @@ impl Daemon {
         Ok(n)
     }
 
-    /// A night by id (or a unique start of one, 4+ characters), else the newest one
-    /// called `name` in `folder`.
+    /// A night by id, else the newest one called `name` in `folder`, else a unique
+    /// start of an id (4+ characters). The name in the caller's repo wins over an id
+    /// prefix so `stop`/`apply` never reach another repo's night by accident.
     fn find_night(&self, folder: Option<&Path>, name_or_id: &str) -> Result<Option<NightRow>> {
         let g = self.lock();
         if let Some(n) = g.store.night(name_or_id)? {
@@ -457,6 +458,13 @@ impl Daemon {
         }
         let all = g.store.nights(None)?;
         drop(g);
+        if let Some(folder) = folder {
+            let f = plan_folder(folder);
+            let f = f.to_string_lossy();
+            if let Some(n) = all.iter().find(|n| n.folder == f && n.name == name_or_id) {
+                return Ok(Some(n.clone()));
+            }
+        }
         if name_or_id.len() >= 4 {
             let m: Vec<&NightRow> = all
                 .iter()
@@ -466,14 +474,7 @@ impl Daemon {
                 return Ok(Some(m[0].clone()));
             }
         }
-        let Some(folder) = folder else {
-            return Ok(None);
-        };
-        let folder = plan_folder(folder);
-        let f = folder.to_string_lossy();
-        Ok(all
-            .into_iter()
-            .find(|n| n.folder == f && n.name == name_or_id))
+        Ok(None)
     }
 
     pub async fn night_ipc(
