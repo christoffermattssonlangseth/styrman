@@ -1182,6 +1182,45 @@ impl Store {
         Ok(())
     }
 
+    /// Move persisted crew links and night starters together. An attempt linked
+    /// during the handoff will either be moved here or read the new starter.
+    pub(crate) fn save_fresh_successor(
+        &mut self,
+        old: &SessionId,
+        new: &SessionId,
+    ) -> Result<Vec<SessionId>> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![format!("fresh_successor.{old}"), new.as_str()],
+        )?;
+        let starter = night_store::NIGHT_STARTER_KEY;
+        tx.execute(
+            "UPDATE meta SET value = ?1 WHERE value = ?2 AND substr(key, 1, length(?3)) = ?3",
+            params![new.as_str(), old.as_str(), starter],
+        )?;
+        let prefix = crate::peers::HELPER_OF_KEY;
+        let moved = tx
+            .prepare(
+                "UPDATE meta SET value = ?1
+                 WHERE value = ?2 AND substr(key, 1, length(?3)) = ?3 AND key != ?4
+                 RETURNING substr(key, length(?3) + 1)",
+            )?
+            .query_map(
+                params![
+                    new.as_str(),
+                    old.as_str(),
+                    prefix,
+                    format!("{prefix}{new}")
+                ],
+                |r| r.get::<_, String>(0).map(|id| SessionId::from(id.as_str())),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(moved)
+    }
+
     /// Delete a session and (by cascade) its history. Returns whether it existed.
     pub fn delete_session(&mut self, id: &SessionId) -> Result<bool> {
         Ok(self

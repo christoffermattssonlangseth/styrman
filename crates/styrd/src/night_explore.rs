@@ -2696,6 +2696,35 @@ impl Daemon {
                 },
             )?
         };
+        // Read the stored starter at launch, since the lead may have handed off
+        // while this attempt was waiting or while its worktree was being prepared.
+        // A starter that has ended (no handoff) or stopped sharing leaves the
+        // attempt top-level, where phones still show it.
+        let starter = self
+            .lock()
+            .store
+            .meta(&format!("{}{}", crate::store::night_store::NIGHT_STARTER_KEY, n.id))
+            .ok()
+            .flatten()
+            .map(|s| SessionId::from(s.as_str()));
+        let starter_live = starter.is_some_and(|s| {
+            self.summary(&s)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.shared && s.status != styr_core::status::SessionStatus::Done)
+        });
+        let linked = if starter_live {
+            self.lock().store.link_night_attempt(&n.id, &session)
+        } else {
+            Ok(false)
+        };
+        match linked {
+            Ok(true) => self.notify_session_changed(&session),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, %session, "couldn't save who started this night attempt");
+            }
+        }
         let record = self
             .session_branch_record(&session)?
             .context("the attempt's session has no own branch")?;

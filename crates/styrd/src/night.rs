@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use styr_core::event::now_ms;
+use styr_core::ids::SessionId;
 use styr_core::night::{
     DryRunTask, NightCheck, NightDetail, NightKind, NightRequest, NightResponse, NightStage,
     NightState, NightSummary, NightVariant, Verdict,
@@ -488,9 +489,21 @@ impl Daemon {
                 folder: f,
                 name_or_id,
                 at_ms,
-            } => NightResponse::Detail {
-                detail: Box::new(self.night_start(folder(f).as_deref(), &name_or_id, at_ms)?),
-            },
+                launch_id,
+            } => {
+                let starter = launch_id
+                    .as_deref()
+                    .and_then(|launch| self.session_of_launch(launch))
+                    .map(|session| session.id);
+                NightResponse::Detail {
+                    detail: Box::new(self.night_start_from_session(
+                        folder(f).as_deref(),
+                        &name_or_id,
+                        at_ms,
+                        starter.as_ref(),
+                    )?),
+                }
+            }
             NightRequest::List { folder: f } => NightResponse::List {
                 nights: self.night_list(folder(f).as_deref())?,
             },
@@ -900,6 +913,16 @@ impl Daemon {
         name_or_id: &str,
         at_ms: Option<i64>,
     ) -> Result<NightDetail> {
+        self.night_start_from_session(folder, name_or_id, at_ms, None)
+    }
+
+    fn night_start_from_session(
+        self: &Arc<Self>,
+        folder: Option<&Path>,
+        name_or_id: &str,
+        at_ms: Option<i64>,
+        starter: Option<&SessionId>,
+    ) -> Result<NightDetail> {
         let locked = self.night_lock(folder, name_or_id)?;
         let s = &locked.summary;
         if s.state != NightState::Locked || s.start_at_ms.is_some() {
@@ -916,10 +939,22 @@ impl Daemon {
             .map(plan::clock)
             .transpose()?
             .map(|(h, m)| plan::next_local(h, m, start));
-        let row = self.update_night(&s.id, |n| {
-            n.start_at_ms = Some(start);
-            n.stop_at_ms = stop;
-        })?;
+        let row = {
+            let g = self.lock();
+            let mut row = g.store.night(&s.id)?.context("locked night is missing")?;
+            if row.state != NightState::Locked || row.start_at_ms.is_some() {
+                bail!(
+                    "night {} has already started ({})",
+                    row.name,
+                    row.state.as_str()
+                );
+            }
+            row.start_at_ms = Some(start);
+            row.stop_at_ms = stop;
+            let starter = starter.map(|id| Self::fresh_successor_in(&g.store, id));
+            g.store.save_night_start(&row, starter.as_ref())?;
+            row
+        };
         self.spawn_night(&row.id);
         Ok(self.full_detail(&row))
     }

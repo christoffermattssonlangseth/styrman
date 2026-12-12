@@ -641,3 +641,191 @@ async fn task_wait_and_notify_through_ipc_and_a_fake_terminal() {
     assert!(text.contains(&task.id) && text.contains("answers.jsonl"));
     d.stop().await;
 }
+
+async fn next_tasks_changed(ws: &mut Ws) -> Value {
+    while let Some(v) = try_text(ws, 3000).await {
+        if v["type"] == "tasks_changed" {
+            return v;
+        }
+    }
+    panic!("no tasks_changed within 3s");
+}
+
+/// The next text frame as JSON, skipping other frames; None on timeout.
+async fn try_text(ws: &mut Ws, ms: u64) -> Option<Value> {
+    use futures_util::StreamExt;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(ms), ws.next()).await {
+            Err(_) => return None,
+            Ok(None) => panic!("closed"),
+            Ok(Some(m)) => {
+                if let tokio_tungstenite::tungstenite::Message::Text(t) = m.unwrap() {
+                    return serde_json::from_str(t.as_str()).ok();
+                }
+            }
+        }
+    }
+}
+
+/// Drain frames until the phone has been quiet for `ms`; return the number of `tasks_changed`.
+async fn count_tasks_changed(ws: &mut Ws, ms: u64) -> usize {
+    let mut n = 0;
+    while let Some(v) = try_text(ws, ms).await {
+        n += usize::from(v["type"] == "tasks_changed");
+    }
+    n
+}
+
+fn pick_folder(name: &str, items: usize) -> tempfile::TempDir {
+    let f = tempfile::tempdir().unwrap();
+    let items: Vec<Value> = (0..items)
+        .map(|i| json!({"id":format!("i{i}"),"options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}))
+        .collect();
+    std::fs::write(f.path().join("items.json"), serde_json::to_vec(&items).unwrap()).unwrap();
+    let _ = name;
+    f
+}
+
+fn pick_options() -> TaskOptions {
+    TaskOptions {
+        kind: TaskType::Pick,
+        route: TaskRoute::Me,
+        due_ms: None,
+        notify: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_queue_changes_are_pushed_to_phones_and_coalesced() {
+    let d = Daemon::start().await;
+    let (ws_url, token) = paired_phone(&d).await;
+    let base = http_base(&ws_url);
+    let http = reqwest::Client::new();
+    let mut ws = connect(&ws_url, &token).await.unwrap();
+    // Initial hello/sessions frames, then quiet.
+    assert_eq!(count_tasks_changed(&mut ws, 600).await, 0);
+
+    let folder = pick_folder("burst", 12);
+    let Response::HumanTask { task } = d
+        .call(Request::HumanTaskCreate {
+            folder: folder.path().into(),
+            options: pick_options(),
+            labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected task")
+    };
+    // Create: one message, no task data or ids.
+    let m = next_tasks_changed(&mut ws).await;
+    assert_eq!(m, json!({"type":"tasks_changed"}));
+    assert_eq!(count_tasks_changed(&mut ws, 700).await, 0);
+
+    // Answer one: pushed.
+    let answers = format!("{base}/v1/tasks/{}/answers", task.id);
+    http.post(&answers)
+        .bearer_auth(&token)
+        .json(&json!({"id":"i0","answer":"a"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    next_tasks_changed(&mut ws).await;
+    assert_eq!(count_tasks_changed(&mut ws, 700).await, 0);
+
+    // A burst of 11 answers inside well under a second is coalesced.
+    for i in 1..12 {
+        http.post(&answers)
+            .bearer_auth(&token)
+            .json(&json!({"id":format!("i{i}"),"answer":"b"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let burst = count_tasks_changed(&mut ws, 900).await;
+    assert!((1..=3).contains(&burst), "burst sent {burst} messages");
+
+    // Cancel: pushed.
+    let folder = pick_folder("cancel", 1);
+    let Response::HumanTask { task } = d
+        .call(Request::HumanTaskCreate {
+            folder: folder.path().into(),
+            options: pick_options(),
+            labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected task")
+    };
+    count_tasks_changed(&mut ws, 700).await;
+    d.call(Request::HumanTaskCancel {
+        id: task.id,
+        launch_id: None,
+    })
+    .await;
+    assert!(count_tasks_changed(&mut ws, 700).await >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claiming_and_releasing_a_task_pushes_a_queue_change() {
+    let d = Daemon::start().await;
+    let Response::PersonAdded { person: ann } = d
+        .call(Request::AddPerson {
+            name: "Ann".into(),
+            role: "owner".into(),
+        })
+        .await
+    else {
+        panic!("expected person")
+    };
+    d.call(Request::SetTeamMode {
+        mode: "team".into(),
+    })
+    .await;
+    let Response::Pairing { code, urls, .. } = d
+        .call(Request::CreatePairingFor {
+            person: ann.id.clone(),
+        })
+        .await
+    else {
+        panic!("expected pairing")
+    };
+    let base = http_base(&urls[0]);
+    let phone: styr_core::phone::PairResponse = pair(&d, &base, &code)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let folder = pick_folder("claim", 1);
+    let Response::HumanTask { task } = d
+        .call(Request::HumanTaskCreate {
+            folder: folder.path().into(),
+            options: pick_options(),
+            labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected task")
+    };
+    let mut ws = connect(&urls[0], &phone.token).await.unwrap();
+    count_tasks_changed(&mut ws, 800).await;
+    let http = reqwest::Client::new();
+    for (verb, _) in [("claim", 0), ("unclaim", 1)] {
+        http.post(format!("{base}/v1/tasks/{}/{verb}", task.id))
+            .bearer_auth(&phone.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(count_tasks_changed(&mut ws, 800).await, 1, "{verb}");
+    }
+}

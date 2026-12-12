@@ -401,6 +401,7 @@ pub(crate) fn run(cmd: NightCmd) -> Result<()> {
                     folder: Some(here()?),
                     name_or_id: name,
                     at_ms,
+                    launch_id: super::launch_id(),
                 },
                 false,
             )?)?;

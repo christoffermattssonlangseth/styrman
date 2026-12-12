@@ -618,6 +618,13 @@ fn human_task_wire_shapes() {
         let msg: styr_core::phone::ServerMsg = serde_json::from_value(shape.clone()).unwrap();
         assert_eq!(serde_json::to_value(msg).unwrap(), shape);
     }
+    for shape in [
+        json!({"type":"tasks_changed"}),
+        json!({"type":"tasks_changed","ids":["t1"]}),
+    ] {
+        let msg: styr_core::phone::ServerMsg = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(msg).unwrap(), shape);
+    }
     let old_brief = serde_json::to_value(styr_core::morning::MorningBrief::default()).unwrap();
     assert!(old_brief.get("tasks").is_none());
     let mut brief = old_brief;

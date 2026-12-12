@@ -750,6 +750,13 @@ fn error(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({"error": msg}))).into_response()
 }
 
+fn is_task_kind(kind: styr_core::team::ClaimKind) -> bool {
+    matches!(
+        kind,
+        styr_core::team::ClaimKind::Task | styr_core::team::ClaimKind::Deck
+    )
+}
+
 fn team_reply<T: serde::Serialize>(result: Result<T, crate::daemon::team::TeamError>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
@@ -907,8 +914,15 @@ async fn claims_claim(
         Ok(d) => d,
         Err(r) => return r,
     };
-    tokio::task::spawn_blocking(move || team_reply(st.daemon.claim_item(&device, req)))
-        .await
+    tokio::task::spawn_blocking(move || {
+        let task = is_task_kind(req.item_kind);
+        let r = st.daemon.claim_item(&device, req);
+        if task && r.is_ok() {
+            st.daemon.tasks_queue_changed();
+        }
+        team_reply(r)
+    })
+    .await
         .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not claim item"))
 }
 
@@ -922,11 +936,12 @@ async fn claims_unclaim(
         Err(r) => return r,
     };
     tokio::task::spawn_blocking(move || {
-        team_reply(
-            st.daemon
-                .unclaim_item(&device, req)
-                .map(|cleared| serde_json::json!({ "cleared": cleared })),
-        )
+        let task = is_task_kind(req.item_kind);
+        let r = st.daemon.unclaim_item(&device, req);
+        if task && matches!(r, Ok(true)) {
+            st.daemon.tasks_queue_changed();
+        }
+        team_reply(r.map(|cleared| serde_json::json!({ "cleared": cleared })))
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not unclaim item"))
@@ -956,6 +971,7 @@ async fn claims_handoff(
         Err(r) => return r,
     };
     let daemon = st.daemon.clone();
+    let task_kind = is_task_kind(req.item_kind);
     let (claim, target_id, actor_id, actor_name) =
         match tokio::task::spawn_blocking(move || daemon.hand_off_item(&device, req)).await {
             Ok(Ok(res)) => res,
@@ -964,6 +980,9 @@ async fn claims_handoff(
             }
             Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not hand off item"),
         };
+    if task_kind {
+        st.daemon.tasks_queue_changed();
+    }
     if target_id != actor_id {
         let n = if claim.item_kind == styr_core::team::ClaimKind::Task {
             crate::daemon::task::task_handoff_notification(&claim.item_id)
@@ -1829,6 +1848,8 @@ impl Connection {
                     Ok(BusMsg::SessionChanged(id)) => self.on_session_changed(tx, id).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
+                    // No ids: a phone must not learn ids of tasks it may not see.
+                    Ok(BusMsg::HumanTasksChanged) => send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
                     Ok(BusMsg::NotesChanged) => send(tx, &self.daemon.notes_message()?).await?,
                     Ok(BusMsg::UsageQueueChanged) => {
@@ -1879,6 +1900,7 @@ impl Connection {
                         tracing::warn!(device = %self.device, "phone lagged {n} messages; resyncing");
                         self.send_sessions(tx).await?;
                         send(tx, &self.daemon.tasks_message()?).await?;
+                        send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?;
                         send(tx, &self.daemon.ideas_message()?).await?;
                         send(tx, &self.daemon.notes_message()?).await?;
                         for (shell, owner) in std::mem::take(&mut self.shells) {

@@ -98,13 +98,17 @@ pub(super) async fn claim(
         let Ok(kind) = st.daemon.task_claim_kind(&id) else {
             return error(StatusCode::NOT_FOUND, "task not found");
         };
-        team_reply(st.daemon.claim_item(
+        let r = st.daemon.claim_item(
             &device,
             ClaimItemRequest {
                 item_kind: kind,
                 item_id: id,
             },
-        ))
+        );
+        if r.is_ok() {
+            st.daemon.tasks_queue_changed();
+        }
+        team_reply(r)
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not update claim"))
@@ -122,17 +126,17 @@ pub(super) async fn unclaim(
         let Ok(kind) = st.daemon.task_claim_kind(&id) else {
             return error(StatusCode::NOT_FOUND, "task not found");
         };
-        team_reply(
-            st.daemon
-                .unclaim_item(
-                    &device,
-                    UnclaimItemRequest {
-                        item_kind: kind,
-                        item_id: id,
-                    },
-                )
-                .map(|cleared| serde_json::json!({"cleared":cleared})),
-        )
+        let r = st.daemon.unclaim_item(
+            &device,
+            UnclaimItemRequest {
+                item_kind: kind,
+                item_id: id,
+            },
+        );
+        if matches!(r, Ok(true)) {
+            st.daemon.tasks_queue_changed();
+        }
+        team_reply(r.map(|cleared| serde_json::json!({"cleared":cleared})))
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not update claim"))
@@ -174,6 +178,7 @@ pub(super) async fn handoff(
         Ok(Err(crate::daemon::team::TeamError(status, message))) => return error(status, &message),
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not hand off task"),
     };
+    st.daemon.tasks_queue_changed();
     if target != actor {
         let n = crate::daemon::task::task_handoff_notification(&id);
         tokio::spawn(async move {

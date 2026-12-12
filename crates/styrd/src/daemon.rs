@@ -23,6 +23,8 @@ use tokio::sync::broadcast;
 #[allow(clippy::large_enum_variant)] // short-lived broadcast values
 pub enum BusMsg {
     TasksChanged,
+    /// The people-task queue changed (`ServerMsg::TasksChanged`); throttled.
+    HumanTasksChanged,
     IdeasChanged,
     NotesChanged,
     /// A recurring job or one of its runs changed (docs/jobs.md).
@@ -1378,8 +1380,12 @@ impl Daemon {
         (asker != *id && g.store.session(&asker).ok().flatten().is_some()).then_some(asker)
     }
 
-    pub(crate) fn set_fresh_successor(&self, old: &SessionId, new: &SessionId) -> Result<()> {
-        self.lock().store.set_meta(&format!("fresh_successor.{old}"), new.as_str())
+    pub(crate) fn set_fresh_successor(
+        &self,
+        old: &SessionId,
+        new: &SessionId,
+    ) -> Result<Vec<SessionId>> {
+        self.lock().store.save_fresh_successor(old, new)
     }
 
     pub(crate) fn fresh_successor(&self, id: &SessionId) -> SessionId {
@@ -3937,6 +3943,7 @@ impl Daemon {
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r)
                     .map(|deck| {
+                        self.tasks_queue_changed();
                         // Only "<source> · <n> to review": no title, folder or names leave the
                         // Mac through Apple or the relay.
                         let n = crate::push::Notification {

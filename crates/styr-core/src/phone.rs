@@ -806,6 +806,13 @@ pub enum ServerMsg {
         tasks: Vec<Task>,
         paused: bool,
     },
+    /// The people-task queue (`GET /v1/tasks`) may have changed: refetch it.
+    /// `ids` is for a future per-phone filtered push; the daemon sends none,
+    /// so a phone never learns the id of a task it may not see.
+    TasksChanged {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+    },
     Hello {
         protocol: u32,
         daemon_version: String,
