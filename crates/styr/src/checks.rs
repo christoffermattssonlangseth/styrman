@@ -156,19 +156,39 @@ fn quiet_execute() -> Result<bool> {
         .tempdir_in(&logs)?
         .keep();
     prune_logs_best_effort(&logs, &log_dir, 50);
-    let mut out = CheckStdout(std::io::stdout().lock());
+    let mut out = CheckStdout(std::io::stdout().lock(), false);
     quiet_run(&root, &config, &log_dir, &mut out)
 }
 
-struct CheckStdout(std::io::StdoutLock<'static>);
+/// Stdout for check summaries. When the reader goes away (`styr check | head`),
+/// the checks keep running and the exit code still says whether they passed.
+struct CheckStdout(std::io::StdoutLock<'static>, bool);
 
 impl std::io::Write for CheckStdout {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        crate::quiet_broken_pipe(std::io::Write::write(&mut self.0, buf))
+        if self.1 {
+            return Ok(buf.len());
+        }
+        match std::io::Write::write(&mut self.0, buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                self.1 = true;
+                Ok(buf.len())
+            }
+            result => result,
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        crate::quiet_broken_pipe(std::io::Write::flush(&mut self.0))
+        if self.1 {
+            return Ok(());
+        }
+        match std::io::Write::flush(&mut self.0) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                self.1 = true;
+                Ok(())
+            }
+            result => result,
+        }
     }
 }
 
