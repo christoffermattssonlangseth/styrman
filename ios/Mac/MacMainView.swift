@@ -34,6 +34,7 @@ struct MacMainView: View {
         max(WaitingRequest.all(in: machines).count, machines.sessions.filter { $0.status == .needsApproval || $0.status == .waiting }.count)
             + machines.digestItems.count
             + machines.branchInbox.count + machines.jobInbox.count
+            + machines.openTasks.count
     }
 
     private var windowTitle: String {

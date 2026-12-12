@@ -133,6 +133,13 @@ final class DaemonConnection {
     var openDecks: [DeckSummary] { decks.filter { $0.state == .open } }
     /// Tasks for people on this Mac (`GET /v1/tasks`: my queue plus team tasks).
     var humanTasks: [TaskSummary] = []
+    /// Closed tasks fetched with "Show older", beyond the page `humanTasks` holds.
+    var olderClosedTasks: [TaskSummary] = []
+    /// A "Show older" answer had no next cursor (or a 400): there is nothing more (or the Mac can't page).
+    var olderClosedExhausted = false
+    var loadingOlderClosed = false
+    /// The daemon's `next_closed_before` for the next "Show older"; nil before the first.
+    var olderClosedCursor: String?
     /// Whether this Mac has the task queue: nil until asked, false for an older Mac
     /// (404), whose card decks then list on their own as before.
     var humanTasksSupported: Bool?

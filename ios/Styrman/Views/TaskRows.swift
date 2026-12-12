@@ -12,7 +12,9 @@ struct ActiveTask: Identifiable {
     var id: String { task.id }
 }
 
+#if !os(macOS)
 /// Opens one task: a swipe task in the existing deck screen, the rest in `TaskView`.
+/// (The native Mac app has `MacTaskSheet`.)
 struct TaskSheet: View {
     let task: TaskSummary
     var initialDetail: TaskDetail? = nil
@@ -25,6 +27,7 @@ struct TaskSheet: View {
         }
     }
 }
+#endif
 
 /// Resolves task pushes in either session layout, keeping the request pending while its Mac connects.
 struct TaskNotificationRouting: ViewModifier {
@@ -345,12 +348,14 @@ struct TaskGroupHeader: View {
 }
 
 /// Claim / Release / Hand off as a row's swipe actions and context menu (team mode
-/// only), plus an optional Hide.
+/// only), plus an optional Hide. Swipe actions only work in a `List`; rows in a
+/// scroll view (the Inbox) set `visibleMenu` for a "…" button with the same actions.
 struct TaskRowActions: ViewModifier {
     let task: TaskSummary
     let connection: DaemonConnection
     let handOff: () -> Void
     var hide: (() -> Void)? = nil
+    var visibleMenu = false
 
     func body(content: Content) -> some View {
         let actions = connection.taskClaimActions(task)
@@ -379,31 +384,77 @@ struct TaskRowActions: ViewModifier {
                         .tint(.gray)
                 }
             }
-            .contextMenu {
-                if actions.claim {
-                    Button("Claim", systemImage: "person.badge.plus") {
-                        Task { await connection.toggleTaskClaim(task, claim: true) }
+            .contextMenu { menuItems(actions) }
+            .overlay(alignment: .topTrailing) {
+                if visibleMenu, actions.any || hide != nil {
+                    Menu { menuItems(actions) } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(width: 32, height: 28)
+                            .contentShape(Rectangle())
                     }
-                }
-                if actions.release {
-                    Button("Release", systemImage: "person.badge.minus") {
-                        Task { await connection.toggleTaskClaim(task, claim: false) }
-                    }
-                }
-                if actions.handOff {
-                    Button("Hand off…", systemImage: "arrow.right.circle", action: handOff)
-                }
-                if let hide {
-                    Button("Hide", systemImage: "eye.slash", action: hide)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .padding(.top, 2)
+                    .padding(.trailing, 2)
+                    .accessibilityLabel("Task actions")
                 }
             }
+    }
+
+    @ViewBuilder
+    private func menuItems(_ actions: TaskClaimActions) -> some View {
+        if actions.claim {
+            Button("Claim", systemImage: "person.badge.plus") {
+                Task { await connection.toggleTaskClaim(task, claim: true) }
+            }
+        }
+        if actions.release {
+            Button("Release", systemImage: "person.badge.minus") {
+                Task { await connection.toggleTaskClaim(task, claim: false) }
+            }
+        }
+        if actions.handOff {
+            Button("Hand off…", systemImage: "arrow.right.circle", action: handOff)
+        }
+        if let hide {
+            Button("Hide", systemImage: "eye.slash", action: hide)
+        }
     }
 }
 
 extension View {
     func taskRowActions(_ task: TaskSummary, connection: DaemonConnection, handOff: @escaping () -> Void,
-                        hide: (() -> Void)? = nil) -> some View {
-        modifier(TaskRowActions(task: task, connection: connection, handOff: handOff, hide: hide))
+                        hide: (() -> Void)? = nil, visibleMenu: Bool = false) -> some View {
+        modifier(TaskRowActions(task: task, connection: connection, handOff: handOff, hide: hide,
+                                visibleMenu: visibleMenu))
+    }
+}
+
+/// The last row of the closed tasks: fetches the next, older page.
+struct TaskShowOlderRow: View {
+    let loading: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if loading { ProgressView().controlSize(.small) }
+                Text("Show older")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(loading)
+        .accessibilityLabel("Show older closed tasks")
     }
 }
 
@@ -545,7 +596,7 @@ struct TaskHandoffSheet: View {
                 }
             }
             .navigationTitle("Hand off")
-            .navigationBarTitleDisplayMode(.inline)
+            .taskInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }

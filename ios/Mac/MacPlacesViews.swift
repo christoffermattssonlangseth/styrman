@@ -43,7 +43,9 @@ struct MacInboxView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if waiting.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty {
+                MacTaskSection()
+                if waiting.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty
+                    && machines.openTasks.isEmpty && machines.closedTasks.isEmpty {
                     ContentUnavailableView(
                         "All Caught Up",
                         systemImage: "checkmark.circle",

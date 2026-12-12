@@ -256,6 +256,9 @@ targets:
       - path: Styrman/Views/ChecksRow.swift
       - path: Styrman/Views/ActivityPanel.swift
       - path: Styrman/Views/CostViews.swift
+      - path: Styrman/Views/TaskView.swift
+      - path: Styrman/Views/TaskRows.swift
+      - path: Styrman/Views/ClaimViews.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).mac

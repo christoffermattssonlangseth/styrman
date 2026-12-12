@@ -5,11 +5,15 @@
 import Foundation
 
 extension DaemonConnection {
-    func fetchTasks() async throws -> [TaskSummary] {
-        let (data, status) = try await httpCall("v1/tasks", timeout: 15, ephemeral: true)
+    func fetchTasks(query: [URLQueryItem] = []) async throws -> [TaskSummary] {
+        try await fetchTaskPage(query: query).tasks
+    }
+
+    func fetchTaskPage(query: [URLQueryItem] = []) async throws -> TaskList {
+        let (data, status) = try await httpCall("v1/tasks", query: query, timeout: 15, ephemeral: true)
         humanTasksSupported = TasksSupport.after(status: status, was: humanTasksSupported)
         guard status == 200 else { throw Self.taskFailure(status, data) }
-        return try TasksJSON.decoder.decode(TaskList.self, from: data).tasks
+        return try TasksJSON.decoder.decode(TaskList.self, from: data)
     }
 
     func fetchTask(_ id: String) async throws -> TaskDetail {
@@ -94,8 +98,40 @@ extension DaemonConnection {
             let fresh = try await fetchTasks()
             if fresh != humanTasks { humanTasks = fresh }
         } catch {
-            if humanTasksSupported == false { humanTasks = [] }
+            if humanTasksSupported == false { humanTasks = []; olderClosedTasks = [] }
             // Otherwise a transient failure: keep what we had.
+        }
+    }
+
+    /// The closed tasks listed here: the queue's page plus what "Show older" fetched.
+    var closedTasks: [TaskSummary] {
+        let page = humanTasks.filter { !$0.isOpen }
+        let ids = Set(page.map(\.id))
+        return page + olderClosedTasks.filter { !ids.contains($0.id) }
+    }
+
+    /// "Show older" on the closed tasks is offered for this Mac.
+    var canShowOlderClosedTasks: Bool {
+        humanTasksSupported == true
+            && TaskPaging.canShowOlder(closedShown: closedTasks.count, exhausted: olderClosedExhausted)
+    }
+
+    /// Fetches the next page of closed tasks: the first with no cursor, then the
+    /// daemon's `next_closed_before`. No cursor back (an older daemon ignores the
+    /// parameters), or a 400, ends the paging; another failure keeps the row.
+    func loadOlderClosedTasks() async {
+        guard !loadingOlderClosed, state == .connected else { return }
+        loadingOlderClosed = true
+        defer { loadingOlderClosed = false }
+        do {
+            let page = try await fetchTaskPage(query: TaskPaging.query(cursor: olderClosedCursor))
+            olderClosedTasks += TaskPaging.newClosed(page.tasks, known: Set(closedTasks.map(\.id)))
+            olderClosedCursor = page.nextClosedBefore
+            if page.nextClosedBefore == nil { olderClosedExhausted = true }
+        } catch QuickAnswer.Failure.status(400, _) {
+            olderClosedExhausted = true
+        } catch {
+            lastError = error.localizedDescription
         }
     }
 

@@ -194,6 +194,7 @@
 		9E3345586A3227F7AEBEB746 /* SessionEventCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9305409ADC8C88178B12E75 /* SessionEventCache.swift */; };
 		9ED66E21B5E3DA0E70F364E6 /* ModelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0B96ABF8B49C638533AAE57 /* ModelView.swift */; };
 		9EDA38C5A6EFFB07351E5D6E /* ClaimProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F48645AF769A7CC03AF152A /* ClaimProtocol.swift */; };
+		A2A7C7800F826942FDFE640C /* ClaimViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 895FC6EAE3EAAD8F7CF017C6 /* ClaimViews.swift */; };
 		A8E466578293CA7ED3E90314 /* DiffView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCECD309CC4A5AD3E872D83F /* DiffView.swift */; };
 		AAE8FA6A95DED034EADEE1A8 /* ChecksAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D3A7239A77227952F8F88B1 /* ChecksAPI.swift */; };
 		AC0FEEDC368BD3D2720DCE22 /* Budget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CE0CD04F38C153B1937EAD2 /* Budget.swift */; };
@@ -213,6 +214,7 @@
 		BBA04172289233D820009F40 /* MacSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04A815AC4C4ECF919E0363EB /* MacSettingsView.swift */; };
 		BBC9CDA0A32D4D241232D823 /* AllowRules.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9A3A5209CB8EA87462AA0F6 /* AllowRules.swift */; };
 		BBDA58BBE30FF728BBC71560 /* ReplyMarkdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02135AE5E7ED4FE40F1D82A3 /* ReplyMarkdown.swift */; };
+		BD31C9E3C8CF35B24F94F433 /* MacTaskViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 302D98D0BD3807E9F68E46C2 /* MacTaskViews.swift */; };
 		BD4ABAB806E9A37B9509F786 /* WorkbenchEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BFE665FB17CED259C2FE39E /* WorkbenchEditor.swift */; };
 		BDE45DF7CDBA8C9EF541BCDE /* Machines.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24B2EA045ABA8B01BFBCE84E /* Machines.swift */; };
 		BFA35B4FBACFE2CEEEEA6E10 /* WorkActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3C980EE6C6EFAA8345B5A4B /* WorkActivity.swift */; };
@@ -221,9 +223,11 @@
 		C3652FC026C8ECC02AEAEA0C /* CrewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B88CFA0570E68BBB2FEA8A3 /* CrewView.swift */; };
 		C47A92580795F243412ECA1A /* NightsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE249A226A5282C0806F86F0 /* NightsView.swift */; };
 		C67EEA09D6B770D8DB770E69 /* MacShellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52B64D6F3EFFBA51D063F62B /* MacShellView.swift */; };
+		C6880C42ADFD6F75DCF44682 /* TaskRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AAE39F4E12A095F79D201E6 /* TaskRows.swift */; };
 		C755936490CEB0C8E5EAF146 /* CommandView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD80E64FC2FA1B37D8E7F557 /* CommandView.swift */; };
 		C80D7DE90F2DEEBBE2695F0A /* UsageStart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2858D242B245E9C67E67AB84 /* UsageStart.swift */; };
 		C86D35F2D931C7AF7435C9D3 /* BackgroundGrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7244684DDF3DDB8F888BBA93 /* BackgroundGrace.swift */; };
+		CAE6D7561C56D7C4A6AC34AF /* TaskPagingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A33EE616CE9D6531A26BAAC /* TaskPagingTests.swift */; };
 		CB4F6383A961C1DC7C0E4EFB /* SessionOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83F231773782022E94736828 /* SessionOrder.swift */; };
 		CBE23F066E04C564E93DCB76 /* TerminalWaiting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50302E8310390E8436DF850A /* TerminalWaiting.swift */; };
 		CC3A79B92F967604DE9ED400 /* DemoFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 403240DDCD185603E39DCF2B /* DemoFiles.swift */; };
@@ -258,6 +262,7 @@
 		E30E53A9A11B15D50CA33B40 /* LiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56426288A6A544796DA60352 /* LiveActivity.swift */; };
 		E33C37A8EC621D1E7EE77DC0 /* UsageStart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2858D242B245E9C67E67AB84 /* UsageStart.swift */; };
 		E38D4D57B5B5AF95DE18B8D1 /* NightsAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EAB76CDA574F9DEFE35F6A3 /* NightsAPI.swift */; };
+		E3CB7D2E90C1F621BA22BB44 /* TaskView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F1FE99CAFCFD1AD8A8CBB05 /* TaskView.swift */; };
 		E4BAA9CBBDFEE62F1DE5D7AA /* MacInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1688F05C3DFB1ECA2AF2AE9B /* MacInspectorView.swift */; };
 		E4D90F048F4487220A55E4F7 /* ResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78DECB0CB788CFE52C68642B /* ResultsView.swift */; };
 		E4F080EFA7EF49002C3B3A96 /* Credentials.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00AE6AE82221B500B2447089 /* Credentials.swift */; };
@@ -395,6 +400,7 @@
 		2B27AED31838D3975D0DCEFA /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
 		2C5647A67574DB7C5E369840 /* DaemonConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonConnection.swift; sourceTree = "<group>"; };
 		2E49DA9ED5215F5EAC4C4839 /* SignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignIn.swift; sourceTree = "<group>"; };
+		302D98D0BD3807E9F68E46C2 /* MacTaskViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacTaskViews.swift; sourceTree = "<group>"; };
 		30F899A04051C4685657251F /* DigestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DigestTests.swift; sourceTree = "<group>"; };
 		387A99DB17AD59419C085645 /* TaskProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskProtocol.swift; sourceTree = "<group>"; };
 		3B5EEAAAAA4F2D13310CE186 /* RevertSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RevertSheet.swift; sourceTree = "<group>"; };
@@ -482,6 +488,7 @@
 		97245BCC9BDC2D62701E30E6 /* StyrmanMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StyrmanMacApp.swift; sourceTree = "<group>"; };
 		9799CB207FE4E99C65F078B8 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		9A0EFECC2598262BB3C5DE41 /* StyrmanTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = StyrmanTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		9A33EE616CE9D6531A26BAAC /* TaskPagingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskPagingTests.swift; sourceTree = "<group>"; };
 		9A494FA97E73F2292F21D283 /* SessionDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionDetailView.swift; sourceTree = "<group>"; };
 		9A8D20DC82A73636715E6DB5 /* MacChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacChrome.swift; sourceTree = "<group>"; };
 		9D3C1C3A435EB8D18D7934D1 /* DaemonConnection+NightFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DaemonConnection+NightFixture.swift"; sourceTree = "<group>"; };
@@ -550,7 +557,7 @@
 		FD80E64FC2FA1B37D8E7F557 /* CommandView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandView.swift; sourceTree = "<group>"; };
 		FDE8058200A0612937D40DB6 /* CrewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrewModelTests.swift; sourceTree = "<group>"; };
 		FF0582DA8DBD46F72F27C106 /* TerminalScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalScreen.swift; sourceTree = "<group>"; };
-		"TEMP_50ED50CA-C1DB-4E44-8B95-4B3652FA0CB4" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		"TEMP_8D60E029-3F5A-4482-B730-E22F4A82ACE4" /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -635,6 +642,7 @@
 				556412E029711B49AE885FC1 /* MacPlacesViews.swift */,
 				04A815AC4C4ECF919E0363EB /* MacSettingsView.swift */,
 				52B64D6F3EFFBA51D063F62B /* MacShellView.swift */,
+				302D98D0BD3807E9F68E46C2 /* MacTaskViews.swift */,
 				765C2E488DE7F02FCB0993BE /* StyrmanMac.entitlements */,
 				97245BCC9BDC2D62701E30E6 /* StyrmanMacApp.swift */,
 			);
@@ -716,6 +724,7 @@
 				C573D76366C45B723E8849D4 /* ShellProtocolTests.swift */,
 				1EC1FA29F634E2511F6E206E /* SignInTests.swift */,
 				B2B7874B3D3EEB182613AD3B /* SnapshotTests.swift */,
+				9A33EE616CE9D6531A26BAAC /* TaskPagingTests.swift */,
 				17D8B20D1F6F5343E87CAF62 /* TaskProtocolTests.swift */,
 				7747DD17A7067EF87238C92F /* TeamModeTests.swift */,
 				05A2012C3673883AC8E05867 /* TextFirstTests.swift */,
@@ -896,10 +905,10 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		"TEMP_3650ED57-E517-49F0-9CA4-8DC07A115189" /* ios */ = {
+		"TEMP_57145FA5-CE34-43DD-A692-EEF38B0F424E" /* ios */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_50ED50CA-C1DB-4E44-8B95-4B3652FA0CB4" /* Signing.xcconfig */,
+				"TEMP_8D60E029-3F5A-4482-B730-E22F4A82ACE4" /* Signing.xcconfig */,
 			);
 			path = ios;
 			sourceTree = "<group>";
@@ -1156,6 +1165,7 @@
 				AAE8FA6A95DED034EADEE1A8 /* ChecksAPI.swift in Sources */,
 				1D239A3D2749494CF66BF969 /* ChecksRow.swift in Sources */,
 				9EDA38C5A6EFFB07351E5D6E /* ClaimProtocol.swift in Sources */,
+				A2A7C7800F826942FDFE640C /* ClaimViews.swift in Sources */,
 				5F0545624C5598785041EB06 /* ClaimsAPI.swift in Sources */,
 				755800BC4663BA5D08E78F29 /* CodeReview.swift in Sources */,
 				17E2B474BC4F2BCB81C943E2 /* CostViews.swift in Sources */,
@@ -1188,6 +1198,7 @@
 				07F2B3CF114B2B275908087E /* MacPlacesViews.swift in Sources */,
 				BBA04172289233D820009F40 /* MacSettingsView.swift in Sources */,
 				C67EEA09D6B770D8DB770E69 /* MacShellView.swift in Sources */,
+				BD31C9E3C8CF35B24F94F433 /* MacTaskViews.swift in Sources */,
 				2A6A11BD7CFC900B8A108AB0 /* MacVoice.swift in Sources */,
 				EB041057198E37027C4F773E /* Machines.swift in Sources */,
 				1EBCB80398ECE67F4780B9A2 /* MarkdownDocument.swift in Sources */,
@@ -1219,6 +1230,8 @@
 				90B9200A4775DF09F2456BE1 /* StyrmanMacApp.swift in Sources */,
 				9B29F0E77816C4644E4C1BA0 /* SyntaxColor.swift in Sources */,
 				964A327D6994E687799B09BD /* TaskProtocol.swift in Sources */,
+				C6880C42ADFD6F75DCF44682 /* TaskRows.swift in Sources */,
+				E3CB7D2E90C1F621BA22BB44 /* TaskView.swift in Sources */,
 				D9DD2AD4F87C109D20A11704 /* TasksAPI.swift in Sources */,
 				106BF0022256A2518199710F /* TeamAPI.swift in Sources */,
 				D975012FA2C1C1B6382D719E /* TeamModels.swift in Sources */,
@@ -1279,6 +1292,7 @@
 				D03828549DF6B95A65D102CA /* ShellProtocolTests.swift in Sources */,
 				DFF16AB56F7CA89170286F14 /* SignInTests.swift in Sources */,
 				9666CF3CA0148EA6D3CAA4AC /* SnapshotTests.swift in Sources */,
+				CAE6D7561C56D7C4A6AC34AF /* TaskPagingTests.swift in Sources */,
 				F10806DDFA147F993223C2B7 /* TaskProtocolTests.swift in Sources */,
 				0F630524F8AF8C1AA780A203 /* TeamModeTests.swift in Sources */,
 				45C39786438EC3201EAFEF76 /* TextFirstTests.swift in Sources */,
@@ -1686,7 +1700,7 @@
 		};
 		BAA986BF9E9D340762FAAD97 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_50ED50CA-C1DB-4E44-8B95-4B3652FA0CB4" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_8D60E029-3F5A-4482-B730-E22F4A82ACE4" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -1801,7 +1815,7 @@
 		};
 		ED1BF44AF1A5A2C8867941FD /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_50ED50CA-C1DB-4E44-8B95-4B3652FA0CB4" /* Signing.xcconfig */;
+			baseConfigurationReference = "TEMP_8D60E029-3F5A-4482-B730-E22F4A82ACE4" /* Signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;

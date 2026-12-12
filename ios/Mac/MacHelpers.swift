@@ -163,3 +163,10 @@ enum MacHelpers {
         }
     }
 }
+
+extension View {
+    /// Room for a sheet shared with iOS (the Mac Catalyst app sizes these the same way).
+    func macSheet(width: CGFloat = 540, height: CGFloat = 560) -> some View {
+        frame(minWidth: min(width, 420), idealWidth: width, minHeight: min(height, 360), idealHeight: height)
+    }
+}

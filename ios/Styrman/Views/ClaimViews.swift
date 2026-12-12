@@ -222,7 +222,7 @@ struct ClaimDetailSheet: View {
             }
             .background(Theme.canvas)
             .navigationTitle(itemTitle)
-            .navigationBarTitleDisplayMode(.inline)
+            .taskInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }

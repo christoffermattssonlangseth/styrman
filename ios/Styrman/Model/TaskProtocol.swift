@@ -245,15 +245,24 @@ struct TaskSummary: Decodable, Sendable, Identifiable, Equatable {
 
 struct TaskList: Decodable, Sendable, Equatable {
     let tasks: [TaskSummary]
+    /// The opaque cursor ("ms:id") for the next page of closed tasks; absent when there are no more.
+    let nextClosedBefore: String?
 
-    init(tasks: [TaskSummary]) { self.tasks = tasks }
+    init(tasks: [TaskSummary], nextClosedBefore: String? = nil) {
+        self.tasks = tasks
+        self.nextClosedBefore = nextClosedBefore
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tasks = try c.decodeIfPresent(Lossy<TaskSummary>.self, forKey: .tasks)?.values ?? []
+        nextClosedBefore = (try? c.decodeIfPresent(String.self, forKey: .nextClosedBefore)) ?? nil
     }
 
-    private enum CodingKeys: String, CodingKey { case tasks }
+    private enum CodingKeys: String, CodingKey {
+        case tasks
+        case nextClosedBefore = "next_closed_before"
+    }
 }
 
 /// A pick option or one side of a compare: text and/or an image (fetched by index and slot).
@@ -700,6 +709,33 @@ enum TaskOrdering {
         }
         if a.createdMs != b.createdMs { return a.createdMs > b.createdMs }
         return a.id < b.id
+    }
+}
+
+/// Closed tasks past the first page: "Show older" asks `GET /v1/tasks` with
+/// `closed_limit` (the first time, newest closed first) and then `closed_before`, the
+/// opaque `next_closed_before` the daemon sent, verbatim. No cursor in the answer
+/// means there is no more (an older daemon ignores the parameters and sends none).
+enum TaskPaging {
+    /// What a daemon lists of the closed tasks by default.
+    static let pageSize = 20
+
+    /// The closed tasks in `fetched` that aren't in `known` yet.
+    static func newClosed(_ fetched: [TaskSummary], known: Set<String>) -> [TaskSummary] {
+        var seen = known
+        return fetched.filter { !$0.isOpen && seen.insert($0.id).inserted }
+    }
+
+    /// Whether "Show older" is offered: a full first page, and nothing said it was the end.
+    static func canShowOlder(closedShown: Int, exhausted: Bool) -> Bool {
+        !exhausted && closedShown >= pageSize
+    }
+
+    /// The first page sends no cursor; later ones send the daemon's, unchanged.
+    static func query(cursor: String?) -> [URLQueryItem] {
+        var items = [URLQueryItem(name: "closed_limit", value: String(pageSize))]
+        if let cursor { items.append(URLQueryItem(name: "closed_before", value: cursor)) }
+        return items
     }
 }
 

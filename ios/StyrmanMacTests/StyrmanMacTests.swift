@@ -23,6 +23,12 @@ struct StyrmanMacTests {
         #expect(plain.detail == nil)
     }
 
+    @Test func swipeTaskChoicesFollowTheTaskLabels() {
+        #expect(MacSwipeChoices.choices(nil).map(\.label) == ["yes", "no"])
+        let labels = DeckLabels(right: "keep", left: "drop", up: "later")
+        #expect(MacSwipeChoices.choices(labels).map(\.label) == ["keep", "drop", "later"])
+    }
+
     @Test func workspaceRuleHelperWorksOnMacOS() {
         #expect(WorkspaceRuleHelper.suggestedPrefix(for: "cargo test --workspace") == "cargo test")
         #expect(WorkspaceRuleHelper.hasShellChaining("cargo test && rm -rf /"))

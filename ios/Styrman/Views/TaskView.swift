@@ -6,8 +6,47 @@
 
 import PDFKit
 import SwiftUI
-import UIKit
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+typealias TaskPlatformImage = UIImage
+#else
+import AppKit
+typealias TaskPlatformImage = NSImage
+#endif
+
+extension Image {
+    init(taskImage: TaskPlatformImage) {
+        #if canImport(UIKit)
+        self.init(uiImage: taskImage)
+        #else
+        self.init(nsImage: taskImage)
+        #endif
+    }
+}
+
+extension View {
+    /// An inline navigation title on iOS; the native Mac app has no such setting.
+    @ViewBuilder
+    func taskInlineTitle() -> some View {
+        #if os(macOS)
+        self
+        #else
+        navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+}
+
+extension ToolbarItemPlacement {
+    /// "Done" at the trailing end of the top bar (iOS), or the confirm button of a Mac sheet.
+    static var taskDone: ToolbarItemPlacement {
+        #if os(macOS)
+        .confirmationAction
+        #else
+        .topBarTrailing
+        #endif
+    }
+}
 
 @MainActor
 @Observable
@@ -23,7 +62,7 @@ final class TaskController {
     private(set) var sending = false
     var sendError: String?
     /// In-memory images by "item-slot".
-    private(set) var images: [String: UIImage] = [:]
+    private(set) var images: [String: TaskPlatformImage] = [:]
     private(set) var failedImages: Set<String> = []
     /// An approval's file, in memory only.
     private(set) var attachment: (item: Int, data: Data, mime: String?)?
@@ -38,7 +77,7 @@ final class TaskController {
     }
 
     /// Already loaded (tests, previews): no network.
-    init(fixture: TaskDetail, images: [String: UIImage] = [:]) {
+    init(fixture: TaskDetail, images: [String: TaskPlatformImage] = [:]) {
         self.taskId = fixture.id
         self.detail = fixture
         self.images = images
@@ -56,7 +95,7 @@ final class TaskController {
 
     nonisolated static func key(_ n: Int, _ slot: Int) -> String { "\(n)-\(slot)" }
 
-    func image(_ n: Int, slot: Int) -> UIImage? { images[Self.key(n, slot)] }
+    func image(_ n: Int, slot: Int) -> TaskPlatformImage? { images[Self.key(n, slot)] }
     func imageFailed(_ n: Int, slot: Int) -> Bool { failedImages.contains(Self.key(n, slot)) }
 
     func load(initialDetail: TaskDetail? = nil) async {
@@ -102,11 +141,11 @@ final class TaskController {
         guard !wanted.isEmpty else { return }
         for (i, slot) in wanted { imageLoads.insert(Self.key(i, slot)) }
         let id = taskId
-        await withTaskGroup(of: (String, UIImage?).self) { group in
+        await withTaskGroup(of: (String, TaskPlatformImage?).self) { group in
             for (i, slot) in wanted {
                 group.addTask {
                     let data = try? await connection.fetchTaskAsset(id, item: i, slot: slot).data
-                    return (Self.key(i, slot), data.flatMap(UIImage.init(data:)))
+                    return (Self.key(i, slot), data.flatMap(TaskPlatformImage.init(data:)))
                 }
             }
             for await (key, image) in group {
@@ -206,9 +245,9 @@ struct TaskView: View {
             }
             .background(Theme.canvas.ignoresSafeArea())
             .navigationTitle(ctrl?.detail?.summary.title ?? titleHint ?? "Task")
-            .navigationBarTitleDisplayMode(.inline)
+            .taskInlineTitle()
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .taskDone) {
                     Button("Done") { dismiss() }
                         .keyboardShortcut(.cancelAction)
                 }
@@ -433,14 +472,14 @@ struct TaskUnsupportedView: View {
 
 /// One in-memory task image, or a placeholder while it loads.
 private struct TaskImage: View {
-    let image: UIImage?
+    let image: TaskPlatformImage?
     let failed: Bool
     var height: CGFloat = 220
 
     var body: some View {
         Group {
             if let image {
-                Image(uiImage: image)
+                Image(taskImage: image)
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: height)
@@ -466,7 +505,7 @@ struct TaskPickView: View {
     let multiple: Bool
     let answer: JSONValue?
     let sending: Bool
-    let image: (Int) -> UIImage?
+    let image: (Int) -> TaskPlatformImage?
     let failed: (Int) -> Bool
     let submit: (JSONValue) async -> Bool
 
@@ -554,7 +593,7 @@ struct TaskCompareView: View {
     let a: TaskOption
     let b: TaskOption
     let answer: JSONValue?
-    let image: (Int) -> UIImage?
+    let image: (Int) -> TaskPlatformImage?
     let failed: (Int) -> Bool
     let submit: (JSONValue) async -> Bool
 
@@ -676,7 +715,9 @@ struct TaskFormView: View {
                 .textFieldStyle(.roundedBorder)
         case .number:
             TextField("Number", text: textBinding(field.id))
+                #if !os(macOS)
                 .keyboardType(.decimalPad)
+                #endif
                 .textFieldStyle(.roundedBorder)
         case .choice(let options):
             Picker(field.label, selection: Binding(
@@ -840,9 +881,9 @@ struct TaskAttachmentPreview: View {
             Group {
                 if type.conforms(to: .pdf), let doc = PDFDocument(data: data) {
                     TaskPDFView(document: doc)
-                } else if type.conforms(to: .image), let image = UIImage(data: data) {
+                } else if type.conforms(to: .image), let image = TaskPlatformImage(data: data) {
                     ScrollView([.horizontal, .vertical]) {
-                        Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: 1200)
+                        Image(taskImage: image).resizable().scaledToFit().frame(maxWidth: 1200)
                     }
                 } else if type.conforms(to: .text), let text = String(data: data, encoding: .utf8) {
                     ScrollView {
@@ -863,7 +904,7 @@ struct TaskAttachmentPreview: View {
                 }
             }
             .navigationTitle(name)
-            .navigationBarTitleDisplayMode(.inline)
+            .taskInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -873,13 +914,59 @@ struct TaskAttachmentPreview: View {
                         .accessibilityLabel("Share")
                 }
             }
+            #if os(macOS)
+            .background(TaskSharePicker(isPresented: $sharing, data: data, name: name, type: type))
+            #else
             .sheet(isPresented: $sharing) {
                 TaskShareSheet(data: data, name: name, type: type)
             }
+            #endif
         }
     }
 }
 
+#if os(macOS)
+private struct TaskPDFView: NSViewRepresentable {
+    let document: PDFDocument
+
+    func makeNSView(context: Context) -> PDFView {
+        let v = PDFView()
+        v.autoScales = true
+        v.document = document
+        return v
+    }
+
+    func updateNSView(_ nsView: PDFView, context: Context) {
+        if nsView.document !== document { nsView.document = document }
+    }
+}
+
+/// The system share picker over in-memory bytes (nothing written by the app),
+/// shown from an invisible anchor when `isPresented` turns on.
+private struct TaskSharePicker: NSViewRepresentable {
+    @Binding var isPresented: Bool
+    let data: Data
+    let name: String
+    let type: UTType
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        guard isPresented else { return }
+        let provider = NSItemProvider()
+        provider.suggestedName = name
+        let bytes = data
+        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .all) { done in
+            done(bytes, nil)
+            return nil
+        }
+        DispatchQueue.main.async {
+            isPresented = false
+            NSSharingServicePicker(items: [provider]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
+        }
+    }
+}
+#else
 private struct TaskPDFView: UIViewRepresentable {
     let document: PDFDocument
 
@@ -914,3 +1001,4 @@ private struct TaskShareSheet: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
+#endif

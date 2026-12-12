@@ -377,7 +377,23 @@ final class Machines {
 
     /// Closed tasks the Macs still list (done, cancelled, expired), newest first.
     var closedTasks: [(task: TaskSummary, connection: DaemonConnection)] {
-        tasks { !$0.isOpen }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        return all.filter { $0.state == .connected && $0.humanTasksSupported == true }
+            .flatMap { c in c.closedTasks.map { (task: $0, connection: c) } }
+            .sorted { TaskOrdering.precedes($0.task, $1.task, nowMs: now) }
+    }
+
+    /// Some connected Mac has more closed tasks to fetch.
+    var canShowOlderClosedTasks: Bool {
+        all.contains { $0.state == .connected && $0.canShowOlderClosedTasks }
+    }
+
+    var loadingOlderClosedTasks: Bool { all.contains { $0.loadingOlderClosed } }
+
+    func showOlderClosedTasks() async {
+        for c in all where c.state == .connected && c.canShowOlderClosedTasks {
+            await c.loadOlderClosedTasks()
+        }
     }
 
     private func tasks(_ keep: (TaskSummary) -> Bool) -> [(task: TaskSummary, connection: DaemonConnection)] {

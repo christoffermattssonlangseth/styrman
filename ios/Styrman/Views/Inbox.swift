@@ -374,7 +374,8 @@ struct InboxView: View {
                                                     withAnimation {
                                                         hiddenDeckIds = HiddenDecks.adding(entry.task.id, to: hiddenDeckIds)
                                                     }
-                                                })
+                                                },
+                                                visibleMenu: true)
                                 TaskClaimBar(task: entry.task) {
                                     handoffTask = ActiveTask(task: entry.task, connection: entry.connection)
                                 }
@@ -393,6 +394,11 @@ struct InboxView: View {
                                         openTaskEntry(entry.task, entry.connection)
                                     }
                                     .opacity(0.8)
+                                }
+                                if machines.canShowOlderClosedTasks {
+                                    TaskShowOlderRow(loading: machines.loadingOlderClosedTasks) {
+                                        Task { await machines.showOlderClosedTasks() }
+                                    }
                                 }
                             }
                         }
