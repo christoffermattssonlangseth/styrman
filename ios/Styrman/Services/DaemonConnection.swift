@@ -440,6 +440,7 @@ final class DaemonConnection {
         teamPeople = []
         teamWorkspaces = []
         adminRequests = []
+        resetOlderClosedTasks()
         state = .unpaired
         machines?.drop(self)
     }
@@ -661,6 +662,7 @@ final class DaemonConnection {
             send(.getUsageQueue)
             self.host = host
             self.warnings = warnings
+            resetOlderClosedTasks()
             state = .connected
             // Re-subscribe once the list (sent right after hello) says what's still
             // shared: a subscribe to one that's gone is an "unknown session" error.

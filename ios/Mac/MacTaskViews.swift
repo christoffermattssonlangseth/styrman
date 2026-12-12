@@ -128,6 +128,7 @@ struct MacSwipeTaskView: View {
     @State private var loadError: String?
     @State private var sendError: String?
     @State private var busyItem: String?
+    @State private var showHandoff = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -144,6 +145,13 @@ struct MacSwipeTaskView: View {
             content
         }
         .background(Theme.canvas)
+        .sheet(isPresented: $showHandoff) {
+            if let summary = detail?.summary {
+                TaskHandoffSheet(task: summary) { claim in self.detail?.summary.claim = claim }
+                    .environment(connection)
+                    .macSheet(width: 460, height: 520)
+            }
+        }
         .task {
             if let initialDetail { detail = initialDetail; return }
             do { detail = try await connection.fetchTask(taskId) } catch { loadError = error.localizedDescription }
@@ -167,7 +175,7 @@ struct MacSwipeTaskView: View {
                     }
                     ProgressView(value: Double(answered), total: Double(max(1, detail.items.count)))
                         .tint(Theme.accent)
-                    TaskClaimBar(task: detail.summary, handOff: {}) { claim in self.detail?.summary.claim = claim }
+                    TaskClaimBar(task: detail.summary, handOff: { showHandoff = true }) { claim in self.detail?.summary.claim = claim }
                     if !detail.summary.isOpen {
                         Label("This task is \(TaskSummaryRow.stateText(detail.summary.state).lowercased()): answers can't change.",
                               systemImage: "lock")

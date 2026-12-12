@@ -98,7 +98,7 @@ extension DaemonConnection {
             let fresh = try await fetchTasks()
             if fresh != humanTasks { humanTasks = fresh }
         } catch {
-            if humanTasksSupported == false { humanTasks = []; olderClosedTasks = [] }
+            if humanTasksSupported == false { humanTasks = []; resetOlderClosedTasks() }
             // Otherwise a transient failure: keep what we had.
         }
     }
@@ -124,15 +124,29 @@ extension DaemonConnection {
         loadingOlderClosed = true
         defer { loadingOlderClosed = false }
         do {
-            let page = try await fetchTaskPage(query: TaskPaging.query(cursor: olderClosedCursor))
-            olderClosedTasks += TaskPaging.newClosed(page.tasks, known: Set(closedTasks.map(\.id)))
-            olderClosedCursor = page.nextClosedBefore
-            if page.nextClosedBefore == nil { olderClosedExhausted = true }
+            // The first paged answer (newest closed first) mostly repeats the default
+            // page (newest created first), so keep going until something new shows.
+            for _ in 0..<5 {
+                let page = try await fetchTaskPage(query: TaskPaging.query(cursor: olderClosedCursor))
+                let fresh = TaskPaging.newClosed(page.tasks, known: Set(closedTasks.map(\.id)))
+                olderClosedTasks += fresh
+                olderClosedCursor = page.nextClosedBefore
+                if page.nextClosedBefore == nil { olderClosedExhausted = true }
+                if !fresh.isEmpty || olderClosedExhausted { break }
+            }
         } catch QuickAnswer.Failure.status(400, _) {
             olderClosedExhausted = true
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    /// Forgets what "Show older" fetched, so paging starts over (a new connection
+    /// may be a different or upgraded daemon).
+    func resetOlderClosedTasks() {
+        olderClosedTasks = []
+        olderClosedCursor = nil
+        olderClosedExhausted = false
     }
 
     /// The people a task can be handed to here: members (not viewers) of its
