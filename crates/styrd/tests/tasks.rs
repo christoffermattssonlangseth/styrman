@@ -398,8 +398,7 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
         .unwrap();
     assert_eq!(claim.claimed_by, ann);
     assert!(queue(bo_token.clone()).await.is_empty());
-    let mut refresh = connect(&ws_url, &bo_token).await.unwrap();
-    count_tasks_changed(&mut refresh, 500).await;
+    // A workspace change disconnects every phone, so connect afterwards.
     d.call(Request::SetWorkspacePerson {
         workspace: "Review".into(),
         person: ann.clone(),
@@ -407,6 +406,8 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
         remove: true,
     })
     .await;
+    let mut refresh = connect(&ws_url, &bo_token).await.unwrap();
+    count_tasks_changed(&mut refresh, 500).await;
     let cleared: Value = http
         .post(format!("{approval_url}/unclaim"))
         .bearer_auth(&bo_token)
