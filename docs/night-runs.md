@@ -348,6 +348,8 @@ Per lead:
   (explore: attempts and the notebook), `styr night stop <id>`, `styr night report <id>`,
   `styr night apply <id> <variant|lead>`, `styr night confirm <id> <lead>`,
   `styr night discard <id> <lead> [--dead-end]` (leads numbered from 1).
+  Where the CLI takes a night ID, you can also pass a name to select the most recent
+  run with that name in the current repository.
 - HTTP for the app: `GET /v1/nights`, `GET /v1/nights/{id}` (plan, state, per-variant progress, verdicts),
   `POST /v1/nights/{id}/{lock|start|stop}`, `POST /v1/nights/{id}/apply {variant}`,
   `POST /v1/nights/{id}/confirm {lead}` (explore → a confirm plan draft),

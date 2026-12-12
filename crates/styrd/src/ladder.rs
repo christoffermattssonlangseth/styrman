@@ -1093,10 +1093,12 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_ladder_uses_fresh_base_and_publishes_checks() {
-        let tmp = tempfile::Builder::new()
-            .prefix("test-ladder-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .unwrap();
+        let Some(tmp) = crate::isolated_test_home(concat!(
+            module_path!(),
+            "::standalone_ladder_uses_fresh_base_and_publishes_checks"
+        )) else {
+            return;
+        };
         let repo = tmp.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir_all(repo.join(".styrman")).unwrap();
         worktrees::git(&repo, &["init", "-q", "-b", "main"]).unwrap();
@@ -1202,10 +1204,12 @@ mod tests {
 
     #[tokio::test]
     async fn failure_with_no_retry_leaves_the_session_running() {
-        let tmp = tempfile::Builder::new()
-            .prefix("test-ladder-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .unwrap();
+        let Some(tmp) = crate::isolated_test_home(concat!(
+            module_path!(),
+            "::failure_with_no_retry_leaves_the_session_running"
+        )) else {
+            return;
+        };
         let repo = tmp.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir_all(repo.join(".styrman")).unwrap();
         worktrees::git(&repo, &["init", "-q", "-b", "main"]).unwrap();

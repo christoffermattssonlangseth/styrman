@@ -6,6 +6,8 @@ pub(crate) mod launch;
 mod pty;
 
 // Keep the hook protocol and agent wrapper outside the CLI stdout policy.
+// Unit tests use the standard macros so libtest can capture their output.
+#[cfg(not(test))]
 macro_rules! print {
     ($($arg:tt)*) => {
         $crate::write_stdout(format_args!($($arg)*))
@@ -13,6 +15,7 @@ macro_rules! print {
     };
 }
 
+#[cfg(not(test))]
 macro_rules! println {
     () => {
         $crate::stdout_line(format_args!("")).expect("failed printing to stdout")
@@ -2133,6 +2136,11 @@ fn write_stdout(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
     quiet_broken_pipe(out.write_fmt(args))?;
     // Some commands use print! with no trailing newline.
     quiet_broken_pipe(out.flush())
+}
+
+fn flush_stdout() -> std::io::Result<()> {
+    use std::io::{self, Write};
+    quiet_broken_pipe(io::stdout().flush())
 }
 
 fn stdout_line(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {

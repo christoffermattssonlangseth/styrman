@@ -120,7 +120,7 @@ fn ask(question: &str, yes: bool) -> bool {
         return false;
     }
     print!("  {question} [Y/n] ");
-    let _ = std::io::stdout().flush();
+    let _ = crate::flush_stdout();
     let mut s = String::new();
     let _ = std::io::stdin().lock().read_line(&mut s);
     !matches!(s.trim().to_lowercase().as_str(), "n" | "no")
@@ -1036,7 +1036,7 @@ fn ask_no(question: &str, yes: bool) -> bool {
         return false;
     }
     print!("  {question} [y/N] ");
-    let _ = std::io::stdout().flush();
+    let _ = crate::flush_stdout();
     let mut s = String::new();
     let _ = std::io::stdin().lock().read_line(&mut s);
     matches!(s.trim().to_lowercase().as_str(), "y" | "yes")

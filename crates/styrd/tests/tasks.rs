@@ -4,6 +4,7 @@ use common::*;
 use serde_json::{Value, json};
 use styr_core::{
     deck::DeckLabels,
+    event::now_ms,
     ipc::{Request, Response},
     task::{TaskOptions, TaskRoute, TaskType},
 };
@@ -397,6 +398,48 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
         .unwrap();
     assert_eq!(claim.claimed_by, ann);
     assert!(queue(bo_token.clone()).await.is_empty());
+    // A workspace change disconnects every phone, so connect afterwards.
+    d.call(Request::SetWorkspacePerson {
+        workspace: "Review".into(),
+        person: ann.clone(),
+        approver: false,
+        remove: true,
+    })
+    .await;
+    let mut refresh = connect(&ws_url, &bo_token).await.unwrap();
+    count_tasks_changed(&mut refresh, 500).await;
+    let cleared: Value = http
+        .post(format!("{approval_url}/unclaim"))
+        .bearer_auth(&bo_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared, json!({"cleared":false}));
+    assert_eq!(
+        next_tasks_changed(&mut refresh).await,
+        json!({"type":"tasks_changed"})
+    );
+    drop(refresh);
+    d.call(Request::SetWorkspacePerson {
+        workspace: "Review".into(),
+        person: ann.clone(),
+        approver: false,
+        remove: false,
+    })
+    .await;
+    http.post(format!("{approval_url}/claim"))
+        .bearer_auth(&ann_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
     let claim: InboxClaim = http
         .post(format!("{approval_url}/handoff"))
         .bearer_auth(&ann_token)
@@ -828,4 +871,153 @@ async fn claiming_and_releasing_a_task_pushes_a_queue_change() {
             .unwrap();
         assert_eq!(count_tasks_changed(&mut ws, 800).await, 1, "{verb}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_due_time_refreshes_the_phone_without_closing_the_task() {
+    let d = Daemon::start().await;
+    let (ws_url, token) = paired_phone(&d).await;
+    let mut ws = connect(&ws_url, &token).await.unwrap();
+    let folder = pick_folder("due", 1);
+    let due = now_ms() + 1800;
+    let Response::HumanTask { task } = d
+        .call(Request::HumanTaskCreate {
+            folder: folder.path().into(),
+            options: TaskOptions {
+                due_ms: Some(due),
+                ..pick_options()
+            },
+            labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected task");
+    };
+    assert_eq!(
+        next_tasks_changed(&mut ws).await,
+        json!({"type":"tasks_changed"})
+    );
+    assert_eq!(
+        next_tasks_changed(&mut ws).await,
+        json!({"type":"tasks_changed"})
+    );
+    assert!(now_ms() >= due);
+    let queue: Value = reqwest::Client::new()
+        .get(format!("{}/v1/tasks", http_base(&ws_url)))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queue["tasks"][0]["id"], task.id);
+    assert_eq!(queue["tasks"][0]["state"], "open");
+    assert_eq!(count_tasks_changed(&mut ws, 500).await, 0);
+    drop(ws);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_tasks_can_be_paged_without_losing_ties_or_open_tasks() {
+    let d = Daemon::start().await;
+    let (ws_url, token) = paired_phone(&d).await;
+    let folder = pick_folder("closed", 1);
+    let labels = DeckLabels::parse("right=yes,left=no").unwrap();
+    let mut closed = Vec::new();
+    let closed_ms = now_ms() - 60_000;
+    for _ in 0..22 {
+        let Response::HumanTask { task } = d
+            .call(Request::HumanTaskCreate {
+                folder: folder.path().into(),
+                options: pick_options(),
+                labels: labels.clone(),
+                launch_id: None,
+            })
+            .await
+        else {
+            panic!("expected task");
+        };
+        let Response::HumanTask { task } = d
+            .call(Request::HumanTaskCancel {
+                id: task.id,
+                launch_id: None,
+            })
+            .await
+        else {
+            panic!("expected cancelled task");
+        };
+        // Give every closed task the same close time to exercise the id tie-breaker.
+        let path = d
+            .paths
+            .data_dir
+            .join("decks")
+            .join(format!("{}.json", task.id));
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["closed_ms"] = json!(closed_ms);
+        let update = path.with_extension("tmp");
+        std::fs::write(&update, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::rename(update, path).unwrap();
+        closed.push(task.id);
+    }
+    let Response::HumanTask { task: open } = d
+        .call(Request::HumanTaskCreate {
+            folder: folder.path().into(),
+            options: pick_options(),
+            labels,
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected open task");
+    };
+    let http = reqwest::Client::new();
+    let url = format!("{}/v1/tasks", http_base(&ws_url));
+    let get = |limit: Option<usize>, before: Option<String>| {
+        let mut url = reqwest::Url::parse(&url).unwrap();
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("closed_limit", &limit.to_string());
+        }
+        if let Some(before) = before {
+            url.query_pairs_mut().append_pair("closed_before", &before);
+        }
+        let request = http.get(url).bearer_auth(&token);
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let legacy = get(None, None).await;
+    assert_eq!(legacy["tasks"].as_array().unwrap().len(), 21);
+    assert_eq!(legacy["tasks"][0]["id"], open.id);
+    assert!(legacy.get("next_closed_before").is_none());
+    let open_only = get(Some(0), None).await;
+    assert_eq!(open_only["tasks"].as_array().unwrap().len(), 1);
+    let first = get(Some(21), None).await;
+    assert_eq!(first["tasks"].as_array().unwrap().len(), 22);
+    assert_eq!(first["tasks"][0]["id"], open.id);
+    let cursor = first["next_closed_before"].as_str().unwrap();
+    let second = get(None, Some(cursor.into())).await;
+    assert_eq!(second["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(second["tasks"][0]["id"], open.id);
+    assert!(second.get("next_closed_before").is_none());
+    let paged: Vec<_> = [&first, &second]
+        .into_iter()
+        .flat_map(|page| page["tasks"].as_array().unwrap().iter().skip(1))
+        .map(|task| task["id"].as_str().unwrap())
+        .collect();
+    closed.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(paged, closed.iter().map(String::as_str).collect::<Vec<_>>());
+    d.stop().await;
 }

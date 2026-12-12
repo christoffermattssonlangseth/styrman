@@ -121,9 +121,14 @@ fn repo(dir: &Path) {
 
 async fn night(d: &Daemon, req: NightRequest) -> Result<NightResponse, String> {
     let c = styr_core::ipc::Client::new(&d.paths.socket).with_timeout(None);
-    let r = tokio::task::spawn_blocking(move || c.call(&Request::Night { night: req }))
-        .await
-        .unwrap();
+    let r = tokio::task::spawn_blocking(move || {
+        c.call(&Request::Night {
+            night: req,
+            folder: None,
+        })
+    })
+    .await
+    .unwrap();
     match r {
         Ok(Response::Night { night }) => Ok(night),
         Ok(Response::Error { message }) => Err(message),
@@ -211,7 +216,12 @@ fn night_start_records_the_agent_caller_and_accepts_legacy_requests() {
     for (request, starter) in [(agent, Some(lead.as_str())), (legacy, None)] {
         let Response::Night {
             night: NightResponse::Detail { detail },
-        } = client.call(&Request::Night { night: request }).unwrap()
+        } = client
+            .call(&Request::Night {
+                night: request,
+                folder: None,
+            })
+            .unwrap()
         else {
             panic!("expected a scheduled night");
         };
@@ -226,6 +236,68 @@ fn night_start_records_the_agent_caller_and_accepts_legacy_requests() {
             .unwrap();
         assert_eq!(saved.as_deref(), starter);
     }
+}
+
+#[tokio::test]
+async fn night_names_resolve_to_the_latest_run_in_the_callers_repo() {
+    let store = styrd::store::Store::open_in_memory().unwrap();
+    let d = styrd::Daemon::open(store, vec![]).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let local_repo = local.path().canonicalize().unwrap();
+    let other_repo = other.path().canonicalize().unwrap();
+    repo(&local_repo);
+    repo(&other_repo);
+    let first = d.night_lock(Some(&local_repo), "faster").unwrap();
+    let stopped = d
+        .handle(Request::Night {
+            night: NightRequest::Stop { id: "faster".into() },
+            folder: Some(local_repo.join("app")),
+        })
+        .await;
+    let Response::Night {
+        night: NightResponse::Detail { detail: stopped },
+    } = stopped else {
+        panic!("expected stopped night: {stopped:?}");
+    };
+    assert_eq!(stopped.summary.id, first.summary.id);
+    assert_eq!(stopped.summary.state, NightState::Stopped);
+
+    let latest = d.night_lock(Some(local_repo.as_path()), "faster").unwrap();
+    let elsewhere = d.night_lock(Some(other_repo.as_path()), "faster").unwrap();
+    assert_ne!(first.summary.id, latest.summary.id);
+    for (folder, lookup, expected) in [
+        (Some(local_repo.as_path()), "faster", &latest.summary.id),
+        (Some(other_repo.as_path()), "faster", &elsewhere.summary.id),
+        (Some(other_repo.as_path()), first.summary.id.as_str(), &first.summary.id),
+        (None, first.summary.id.as_str(), &first.summary.id),
+    ] {
+        let response = d
+            .handle(Request::Night {
+                night: NightRequest::Get { id: lookup.into() },
+                folder: folder.map(Path::to_owned),
+            })
+            .await;
+        let Response::Night {
+            night: NightResponse::Detail { detail },
+        } = response else {
+            panic!("expected night detail: {response:?}");
+        };
+        assert_eq!(&detail.summary.id, expected);
+    }
+    let report = d
+        .handle(Request::Night {
+            night: NightRequest::Report { id: "faster".into() },
+            folder: Some(local_repo),
+        })
+        .await;
+    let Response::Error { message } = report else {
+        panic!("expected missing report: {report:?}");
+    };
+    assert!(
+        message.contains("night faster has no report yet (locked)"),
+        "{message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
