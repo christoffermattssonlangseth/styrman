@@ -159,6 +159,7 @@ pub async fn run_with_adapters(
         }
         // Start the notifier alongside listeners, not after slow maintenance.
         let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
+        let task_deadlines = tokio::spawn(daemon.clone().run_task_deadlines(stop_rx.clone()));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let api = tokio::spawn(api::run_listeners_ready(
             daemon.clone(), api_cfg, stop_rx.clone(), initial, Some(ready_tx),
@@ -235,6 +236,7 @@ pub async fn run_with_adapters(
         let (result, ()) = tokio::join!(serve, maintenance);
         let _ = api.await;
         let _ = notifier.await;
+        let _ = task_deadlines.await;
         // Every change to the prompt queues is in the store before stopping.
         daemon.flush_queues();
         daemon.shells.shutdown();
@@ -243,4 +245,33 @@ pub async fn run_with_adapters(
     let _ = std::fs::remove_file(&paths.socket);
     tracing::info!("styrd stopped");
     result
+}
+
+// Run tests that exercise home-directory validation in their own process.
+// Changing HOME inside the test runner would race unrelated tests.
+#[cfg(test)]
+fn isolated_test_home(test: &str) -> Option<tempfile::TempDir> {
+    let (_, test) = test.split_once("::").unwrap();
+    const CHILD: &str = "STYR_TEST_ISOLATED_HOME";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        let home = std::env::var_os("HOME").unwrap();
+        return Some(tempfile::tempdir_in(home).unwrap());
+    }
+    let home = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(CHILD, test)
+        .env("HOME", home.path())
+        .env("STYR_HOME", home.path().join(".styrman"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "isolated {test}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    None
 }

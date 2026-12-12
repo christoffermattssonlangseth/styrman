@@ -12,7 +12,8 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use styr_core::{
     deck::{
@@ -28,6 +29,11 @@ const MAX_OPEN: usize = 500;
 const MAX_OPEN_PER_POSTER: usize = 100;
 const MAX_NOTIFY_ATTEMPTS: u8 = 5;
 
+pub(crate) struct ClosedTaskPage {
+    pub limit: usize,
+    pub before: Option<(i64, String)>,
+}
+
 #[derive(Default)]
 pub(super) struct Tasks {
     // Serialize task writes and claim mutations without holding the daemon lock
@@ -38,7 +44,8 @@ pub(super) struct Tasks {
     counts: Mutex<HashMap<String, (std::time::SystemTime, u64, usize)>>,
     last_prune: Mutex<Option<i64>>,
     pushes: Mutex<HashMap<String, Vec<TaskSummary>>>,
-    changed: std::sync::Arc<Mutex<ChangeGate>>,
+    changed: Arc<Mutex<ChangeGate>>,
+    deadlines_changed: tokio::sync::Notify,
 }
 
 /// Throttle for `BusMsg::HumanTasksChanged`: the first change goes out at
@@ -418,6 +425,11 @@ impl Daemon {
     /// Call after the change is stored. Sends no task data or ids; bursts
     /// are coalesced to at most one message per `CHANGED_GAP`.
     pub(crate) fn tasks_queue_changed(&self) {
+        self.tasks.deadlines_changed.notify_one();
+        self.broadcast_tasks_changed();
+    }
+
+    fn broadcast_tasks_changed(&self) {
         {
             let mut gate = self.tasks.changed.lock().unwrap();
             if gate.cooling {
@@ -443,6 +455,72 @@ impl Daemon {
                 let _ = bus.send(super::BusMsg::HumanTasksChanged);
             }
         });
+    }
+
+    pub(crate) async fn run_task_deadlines(
+        self: Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut checked_through = now_ms();
+        while !*stop.borrow() {
+            let daemon = self.clone();
+            let scan =
+                tokio::task::spawn_blocking(move || daemon.scan_task_deadlines(checked_through))
+                    .await;
+            let delay = match scan {
+                Ok(Ok((through, next))) => {
+                    checked_through = through;
+                    next.map(|ms| Duration::from_millis(ms.saturating_sub(now_ms()).max(0) as u64))
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not check task deadlines");
+                    Some(Duration::from_secs(30))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "task deadline scan failed");
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = stop.wait_for(|v| *v) => return,
+                _ = self.tasks.deadlines_changed.notified() => {},
+                _ = async {
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
+            }
+        }
+    }
+
+    fn scan_task_deadlines(&self, checked_through: i64) -> Result<(i64, Option<i64>)> {
+        let _operation = self.tasks.operation.lock().unwrap();
+        let now = now_ms();
+        let mut next = None;
+        let mut became_due = false;
+        for mut r in self.task_records()? {
+            if !r.is_human_task() || r.cancelled || r.closed_state.is_some() {
+                continue;
+            }
+            let expiry = r.expiry_ms();
+            let due = r.task.as_ref().and_then(|options| options.due_ms);
+            if expiry <= now || due.is_some_and(|ms| checked_through < ms && ms <= now) {
+                let count = self.task_count(&r, false);
+                self.close_observed(&mut r, count)?;
+                if r.closed_state.is_some() {
+                    continue;
+                }
+                became_due = true;
+            }
+            let deadline = due.filter(|ms| *ms > now).unwrap_or(expiry).min(expiry);
+            next = Some(next.map_or(deadline, |ms: i64| ms.min(deadline)));
+        }
+        if became_due {
+            self.broadcast_tasks_changed();
+        }
+        Ok((now, next))
     }
 
     // Legacy decks can also be reached through the human-task API. Keep that
@@ -778,7 +856,7 @@ impl Daemon {
             r.closed_state = Some(state);
             r.closed_ms = Some(r.closed_ms.unwrap_or_else(|| {
                 match state {
-                    DeckState::Expired => r.created_ms.saturating_add(7 * 86400_000),
+                    DeckState::Expired => r.expiry_ms(),
                     DeckState::Done if r.task.is_none() => self
                         .legacy_task_answers(r, false)
                         .2
@@ -844,6 +922,15 @@ impl Daemon {
         person: Option<&Person>,
         local: bool,
     ) -> Result<Vec<TaskSummary>> {
+        Ok(self.task_queue_page(person, local, None)?.0)
+    }
+
+    pub(crate) fn task_queue_page(
+        &self,
+        person: Option<&Person>,
+        local: bool,
+        page: Option<ClosedTaskPage>,
+    ) -> Result<(Vec<TaskSummary>, Option<String>)> {
         // Record files are replaced atomically. Read the queue snapshot without
         // the operation lock; otherwise every answer/claim waits for all file I/O.
         let mut records = vec![];
@@ -889,16 +976,32 @@ impl Daemon {
             if r.visible(&g.store, person.as_ref())? {
                 let mut summary = r.summary_with_count(&g.store, count)?;
                 summary.notice = notice;
-                result.push(summary);
+                result.push((summary, r.closed_ms.unwrap_or(r.created_ms)));
             }
         }
-        let (mut open, mut closed): (Vec<_>, Vec<_>) =
-            result.into_iter().partition(|r| r.state == DeckState::Open);
+        let (open, mut closed): (Vec<_>, Vec<_>) = result
+            .into_iter()
+            .partition(|(r, _)| r.state == DeckState::Open);
+        let mut open: Vec<_> = open.into_iter().map(|(r, _)| r).collect();
         open.sort_by_key(|r| (r.due_ms.unwrap_or(i64::MAX), r.created_ms, r.id.clone()));
-        closed.sort_by_key(|r| (std::cmp::Reverse(r.created_ms), r.id.clone()));
-        closed.truncate(20);
-        open.extend(closed);
-        Ok(open)
+        let mut next = None;
+        if let Some(ClosedTaskPage { limit, before }) = page {
+            // The id breaks ties when multiple tasks closed in the same millisecond.
+            closed.sort_by(|(a, a_ms), (b, b_ms)| (b_ms, &b.id).cmp(&(a_ms, &a.id)));
+            if let Some((ms, id)) = before {
+                closed.retain(|(task, time)| (*time, &task.id) < (ms, &id));
+            }
+            if limit > 0 && closed.len() > limit {
+                let (task, ms) = &closed[limit - 1];
+                next = Some(format!("{ms}:{}", task.id));
+            }
+            closed.truncate(limit);
+        } else {
+            closed.sort_by_key(|(r, _)| (std::cmp::Reverse(r.created_ms), r.id.clone()));
+            closed.truncate(20);
+        }
+        open.extend(closed.into_iter().map(|(r, _)| r));
+        Ok((open, next))
     }
     pub(crate) fn task_claim_kind(&self, id: &str) -> Result<ClaimKind> {
         Ok(self.task_record(id)?.claim_kind())
@@ -1239,7 +1342,7 @@ impl Daemon {
             }
             let closed = r.closed_ms.unwrap_or_else(|| {
                 if state == DeckState::Expired {
-                    r.created_ms + 7 * 86400_000
+                    r.expiry_ms()
                 } else if state == DeckState::Done && r.task.is_none() {
                     self.legacy_task_answers(&r, false)
                         .2
@@ -1264,17 +1367,15 @@ impl Daemon {
             {
                 // Clear the claim (and its cascading notes) before unlinking
                 // the record. A store error must not leave an orphan claim.
-                if self
-                    .lock()
-                    .store
-                    .clear_claim(r.claim_kind(), &r.id)
-                    .is_err()
-                {
+                let Ok(cleared) = self.lock().store.clear_claim(r.claim_kind(), &r.id) else {
                     continue;
-                }
-                if std::fs::remove_file(dir.join(format!("{}.json", r.id))).is_ok() {
+                };
+                let removed = std::fs::remove_file(dir.join(format!("{}.json", r.id))).is_ok();
+                if removed {
                     self.remove_pending(&r.id);
                     self.tasks.counts.lock().unwrap().remove(&r.id);
+                }
+                if cleared || removed {
                     self.tasks_queue_changed();
                 }
             } else if r.closed_ms.is_none() {
@@ -2459,6 +2560,44 @@ mod tests {
             );
             d.notify_completed_tasks();
         }
+    }
+
+    #[tokio::test]
+    async fn deadline_timer_persists_expiry_without_a_queue_read() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "expiry",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Compare), labels())
+            .unwrap();
+        let mut record = d.task_record(&task.id).unwrap();
+        record.created_ms = now_ms() - 7 * 86400_000 + 900;
+        d.save_deck(&record).unwrap();
+
+        let mut changes = d.bus.subscribe();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let timer = tokio::spawn(d.clone().run_task_deadlines(stopped));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    changes.recv().await.unwrap(),
+                    super::super::BusMsg::HumanTasksChanged
+                ) {
+                    let saved = d.task_record(&task.id).unwrap();
+                    if saved.closed_state == Some(DeckState::Expired) {
+                        assert_eq!(saved.closed_ms, Some(record.expiry_ms()));
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timer should persist expiry and broadcast the change");
+        stop.send(true).unwrap();
+        timer.await.unwrap();
     }
 
     #[test]

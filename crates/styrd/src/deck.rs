@@ -430,6 +430,10 @@ impl<T> Record<T> {
     pub(super) fn is_human_task(&self) -> bool {
         self.task.is_some() || self.human_task
     }
+    pub(super) fn expiry_ms(&self) -> i64 {
+        self.created_ms.saturating_add(7 * 86400_000)
+    }
+
     pub(super) fn progress(&self, answered: usize) -> DeckProgress {
         let total = self.items.len();
         let state = if let Some(state) = self.closed_state {
@@ -438,8 +442,7 @@ impl<T> Record<T> {
             DeckState::Cancelled
         } else if answered >= total || self.notified {
             DeckState::Done
-        } else if self.is_human_task() && now_ms() >= self.created_ms.saturating_add(7 * 86400_000)
-        {
+        } else if self.is_human_task() && now_ms() >= self.expiry_ms() {
             DeckState::Expired
         } else {
             DeckState::Open

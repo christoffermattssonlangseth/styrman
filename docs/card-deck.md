@@ -232,8 +232,8 @@ longer restricts the original queue; an eligible member can claim the task again
 The queue puts open tasks first, ordered by earliest due time (overdue first),
 then creation time; tasks without a due time follow dated ones. A route may
 hold at most 500 open tasks, with at most 100 open human tasks per poster
-across routes. The latest 20 closed tasks in your queue remain
-available for reference until their retention period ends. The morning brief and digest include tasks for
+across routes. The queue includes up to 20 closed tasks by default.
+Older closed tasks can be paged until their retention period ends. The morning brief and digest include tasks for
 the authenticated person's queue; the CLI brief shows the sole or first owner's queue.
 Task notifications coalesce posts per route for about two minutes, with a
 shared collapse id. They contain only a generic "Styrman" title, a count of
@@ -251,6 +251,12 @@ workspace). The phone must keep assets in memory only
 ### Additive HTTP and protocol (device token)
 
 - `GET /v1/tasks` → `{"tasks":[TaskSummary]}` (my queue plus eligible unclaimed team tasks, including legacy swipe decks).
+  Supply `closed_limit` (0–100, default 20) to page through closed tasks. When either
+  pagination parameter is supplied, closed tasks are ordered newest first by close time,
+  with the task id breaking ties. For older records without a stored close time, the
+  creation time is used. If another closed page is available, the response also includes
+  a `next_closed_before` string. Pass that string as the `closed_before` query parameter
+  for the next page. All visible open tasks are included first on every page.
 - `GET /v1/tasks/{id}` → TaskDetail; an inaccessible task is not found.
 - `GET /v1/tasks/{id}/items/{n}/image?slot=0` → image bytes (n and slot are zero-based;
   swipe: image 0, context 1; pick: option index; compare: A 0, B 1).
@@ -262,8 +268,8 @@ workspace). The phone must keep assets in memory only
 - `POST /v1/tasks/{id}/handoff` `{"to_person_id":"p-2","note":"optional"}` → InboxClaim.
 - WebSocket `{"type":"tasks_changed"}` (daemon → phone; optional `ids`, omitted when empty): the
   task queue changed (a task was posted, answered, claimed, released, handed off, cancelled,
-  closed, expired or deleted), so refetch `GET /v1/tasks`. It carries no task data and the daemon
-  sends no ids, so a phone learns nothing about a task it may not see. The first change goes out
+  closed or deleted, or it became overdue or expired), so refetch `GET /v1/tasks`. It carries
+  no task data and the daemon sends no ids, so a phone learns nothing about a task it may not see. The first change goes out
   at once, a burst is coalesced (at most about 2 per second). Older apps ignore the unknown type.
 
 Claims are team-mode only; the existing claim/permission restrictions apply.

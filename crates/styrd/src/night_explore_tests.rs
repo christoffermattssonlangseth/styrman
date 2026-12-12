@@ -986,12 +986,15 @@ async fn ladder_night_retries_from_same_base_with_note() {
     let replacement = d.session_of_launch(replacement_launch).unwrap().id;
     crew.set((lead, replacement.clone())).unwrap();
     let NightResponse::Detail { detail: started } = d
-        .night_ipc(NightRequest::Start {
-            folder: Some(r.to_string_lossy().into_owned()),
-            name_or_id: "ladder".into(),
-            at_ms: None,
-            launch_id: Some(lead_launch.into()),
-        })
+        .night_ipc(
+            NightRequest::Start {
+                folder: Some(r.to_string_lossy().into_owned()),
+                name_or_id: "ladder".into(),
+                at_ms: None,
+                launch_id: Some(lead_launch.into()),
+            },
+            None,
+        )
         .await
         .unwrap()
     else {

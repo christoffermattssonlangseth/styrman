@@ -621,12 +621,8 @@ mod tests {
     use styr_core::forms::EXAMPLE;
     use styr_core::size::TaskSize;
 
-    fn fixture() -> (tempfile::TempDir, PathBuf) {
-        let temp = tempfile::Builder::new()
-            .prefix("test-forms-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .unwrap();
-        let top = temp.path().canonicalize().unwrap();
+    fn fixture(temp: &Path) -> PathBuf {
+        let top = temp.canonicalize().unwrap();
         let repo = top.join("repo");
         std::fs::create_dir_all(repo.join(DIRECTORY)).unwrap();
         super::super::worktrees::git(&repo, &["init", "-q", "-b", "main"]).unwrap();
@@ -647,7 +643,7 @@ mod tests {
             ],
         )
         .unwrap();
-        (temp, repo)
+        repo
     }
 
     fn write(repo: &Path, contents: &str) -> FormRef {
@@ -667,7 +663,13 @@ mod tests {
 
     #[tokio::test]
     async fn review_accept_and_persist_run_through_shared_launcher() {
-        let (temp, repo) = fixture();
+        let Some(temp) = crate::isolated_test_home(concat!(
+            module_path!(),
+            "::review_accept_and_persist_run_through_shared_launcher"
+        )) else {
+            return;
+        };
+        let repo = fixture(temp.path());
         let db = temp.path().join("store.db");
         let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
         let before = write(&repo, EXAMPLE);
@@ -769,7 +771,13 @@ mod tests {
 
     #[tokio::test]
     async fn team_roles_picker_and_failed_launch() {
-        let (_temp, repo) = fixture();
+        let Some(temp) = crate::isolated_test_home(concat!(
+            module_path!(),
+            "::team_roles_picker_and_failed_launch"
+        )) else {
+            return;
+        };
+        let repo = fixture(temp.path());
         let mut store = Store::open_in_memory().unwrap();
         store.add_workspace("lab", "Lab", &repo, 1).unwrap();
         for (person, role, member) in [
@@ -912,10 +920,16 @@ mod tests {
 
     #[tokio::test]
     async fn forms_are_not_laddered_unless_they_opt_in() {
-        let (_temp, repo) = fixture();
+        let Some(temp) = crate::isolated_test_home(concat!(
+            module_path!(),
+            "::forms_are_not_laddered_unless_they_opt_in"
+        )) else {
+            return;
+        };
+        let repo = fixture(temp.path());
         // A detached HEAD would fail a ladder's symbolic-ref lookup.
         super::super::worktrees::git(&repo, &["checkout", "-q", "--detach"]).unwrap();
-        let db = _temp.path().join("store.db");
+        let db = temp.path().join("store.db");
         let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
         d.configure_routing(
             Some((

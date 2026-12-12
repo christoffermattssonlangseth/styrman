@@ -898,8 +898,9 @@ impl Daemon {
                 .0
                 .active_claim(&g.store)?
                 .is_none()
+                && g.store.clear_claim(ClaimKind::Task, item_id)?
             {
-                g.store.clear_claim(ClaimKind::Task, item_id)?;
+                self.tasks_queue_changed();
             }
         }
         if let Some(existing) = g.store.get_claim(req.item_kind, item_id)?
@@ -960,8 +961,9 @@ impl Daemon {
                 .0
                 .active_claim(&g.store)?
                 .is_none()
+                && g.store.clear_claim(ClaimKind::Task, item_id)?
             {
-                g.store.clear_claim(ClaimKind::Task, item_id)?;
+                self.tasks_queue_changed();
             }
         }
         let Some(existing) = g.store.get_claim(req.item_kind, item_id)? else {
@@ -1030,8 +1032,9 @@ impl Daemon {
                 .0
                 .active_claim(&g.store)?
                 .is_none()
+                && g.store.clear_claim(ClaimKind::Task, item_id)?
             {
-                g.store.clear_claim(ClaimKind::Task, item_id)?;
+                self.tasks_queue_changed();
             }
         }
         let now = now_ms();
@@ -1126,8 +1129,9 @@ impl Daemon {
                 .0
                 .active_claim(&g.store)?
                 .is_none()
+                && g.store.clear_claim(ClaimKind::Task, item_id)?
             {
-                g.store.clear_claim(ClaimKind::Task, item_id)?;
+                self.tasks_queue_changed();
             }
         }
         let existing = g.store.get_claim(req.item_kind, item_id)?;

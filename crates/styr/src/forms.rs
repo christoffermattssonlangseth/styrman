@@ -93,11 +93,11 @@ pub(crate) fn require_accept_terminal(kind: &str) -> Result<()> {
 
 pub(crate) fn confirm_accept(yes: bool) -> Result<bool> {
     if yes {
-        io::stdout().flush()?;
+        crate::flush_stdout()?;
         return Ok(true);
     }
     print!("Accept? [y/N] ");
-    io::stdout().flush()?;
+    crate::flush_stdout()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(matches!(
@@ -327,6 +327,31 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), "accept jobs yourself in a terminal");
         }
+    }
+
+    #[test]
+    fn cli_print_macros_use_libtest_capture() {
+        const CHILD: &str = "STYR_TEST_CAPTURE_STDOUT";
+        const MESSAGE: &str = "CLI output capture sentinel";
+        if std::env::var_os(CHILD).is_some() {
+            print!("{MESSAGE}");
+            println!("{MESSAGE}");
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "forms::tests::cli_print_macros_use_libtest_capture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains(MESSAGE), "{stdout}");
     }
 
     #[test]

@@ -66,7 +66,10 @@ fn call(req: NightRequest, wait: bool) -> Result<NightResponse> {
     } else {
         client().with_timeout(Some(std::time::Duration::from_secs(30)))
     };
-    match c.call(&Request::Night { night: req }) {
+    match c.call(&Request::Night {
+        night: req,
+        folder: std::env::current_dir().ok(),
+    }) {
         Ok(Response::Night { night }) => Ok(night),
         Ok(Response::Error { message, .. }) => bail!("{message}"),
         Ok(other) => bail!("unexpected response: {other:?}"),

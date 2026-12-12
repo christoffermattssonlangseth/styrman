@@ -451,10 +451,12 @@ impl Daemon {
     /// A night by id (or a unique start of one, 4+ characters), else the newest one
     /// called `name` in `folder`.
     fn find_night(&self, folder: Option<&Path>, name_or_id: &str) -> Result<Option<NightRow>> {
-        let all = self.lock().store.nights(None)?;
-        if let Some(n) = all.iter().find(|n| n.id == name_or_id) {
-            return Ok(Some(n.clone()));
+        let g = self.lock();
+        if let Some(n) = g.store.night(name_or_id)? {
+            return Ok(Some(n));
         }
+        let all = g.store.nights(None)?;
+        drop(g);
         if name_or_id.len() >= 4 {
             let m: Vec<&NightRow> = all
                 .iter()
@@ -467,13 +469,35 @@ impl Daemon {
         let Some(folder) = folder else {
             return Ok(None);
         };
+        let folder = plan_folder(folder);
         let f = folder.to_string_lossy();
         Ok(all
             .into_iter()
             .find(|n| n.folder == f && n.name == name_or_id))
     }
 
-    pub async fn night_ipc(self: &Arc<Self>, req: NightRequest) -> Result<NightResponse> {
+    pub async fn night_ipc(
+        self: &Arc<Self>,
+        mut req: NightRequest,
+        cwd: Option<&Path>,
+    ) -> Result<NightResponse> {
+        match (&mut req, cwd) {
+            (
+                NightRequest::Get { id }
+                | NightRequest::Stop { id }
+                | NightRequest::Report { id }
+                | NightRequest::Apply { id, .. }
+                | NightRequest::Confirm { id, .. }
+                | NightRequest::Lead { id, .. },
+                Some(cwd),
+            ) => {
+                *id = self
+                    .find_night(Some(cwd), id)?
+                    .with_context(|| format!("no night run {id}"))?
+                    .id;
+            }
+            _ => {}
+        }
         let folder = |f: Option<String>| f.map(|f| plan_folder(Path::new(&f)));
         Ok(match req {
             NightRequest::Check { folder: f, name } => NightResponse::Check {

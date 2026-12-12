@@ -393,6 +393,8 @@ pub enum Request {
     /// Night runs (`styr night …`), see docs/night-runs.md.
     Night {
         night: crate::night::NightRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
     },
     /// Recurring jobs (`styr jobs …`), see docs/jobs.md.
     Forms { forms: crate::forms::FormsRequest },

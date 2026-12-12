@@ -3867,8 +3867,8 @@ impl Daemon {
             Request::ApproveResult { id, version, by } => self
                 .approve_result(&id, version, &by, None)
                 .map(|detail| Response::ResultDetail { detail }),
-            Request::Night { night } => self
-                .night_ipc(night)
+            Request::Night { night, folder } => self
+                .night_ipc(night, folder.as_deref())
                 .await
                 .map(|night| Response::Night { night }),
             Request::Branch { session, action } => {

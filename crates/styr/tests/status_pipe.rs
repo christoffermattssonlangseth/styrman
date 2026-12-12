@@ -25,6 +25,9 @@ fn run(args: &[&str], configure: impl FnOnce(&mut Command)) -> Output {
                 pending: vec![],
             },
         }),
+        "forms" => Some(Response::Forms {
+            forms: styr_core::forms::FormsResponse::List { forms: vec![] },
+        }),
         _ => None,
     };
     let server = reply.map(|reply| {
@@ -86,6 +89,7 @@ fn other_cli_output_exits_quietly_when_stdout_has_no_reader() {
         &["ping"][..],
         &["brief"][..],
         &["jobs"][..],
+        &["forms"][..],
     ] {
         let output = run(args, |_| {});
         assert!(output.status.success(), "{args:?}: {output:?}");

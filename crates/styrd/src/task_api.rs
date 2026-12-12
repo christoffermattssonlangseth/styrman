@@ -1,5 +1,6 @@
 //! Additive phone HTTP API for human tasks.
 use super::{AppState, Need, authed, error, team_reply};
+use crate::daemon::task::ClosedTaskPage;
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -11,13 +12,56 @@ use styr_core::{
     team::{ClaimItemRequest, HandOffRequest, UnclaimItemRequest},
 };
 
-pub(super) async fn list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(serde::Deserialize)]
+pub(super) struct ListQuery {
+    closed_limit: Option<usize>,
+    closed_before: Option<String>,
+}
+
+pub(super) async fn list(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Response {
     let (_, person) = match authed(&st, &headers, Need::Read, None) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    match tokio::task::spawn_blocking(move || st.daemon.task_queue(person.as_ref(), false)).await {
-        Ok(Ok(tasks)) => Json(serde_json::json!({"tasks":tasks})).into_response(),
+    let page = if q.closed_limit.is_some() || q.closed_before.is_some() {
+        let limit = q.closed_limit.unwrap_or(20);
+        if limit > 100 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "closed_limit must be between 0 and 100",
+            );
+        }
+        let before = if let Some(cursor) = q.closed_before {
+            let Some((ms, id)) = cursor.split_once(':') else {
+                return error(StatusCode::BAD_REQUEST, "invalid closed_before cursor");
+            };
+            let Ok(ms) = ms.parse() else {
+                return error(StatusCode::BAD_REQUEST, "invalid closed_before cursor");
+            };
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return error(StatusCode::BAD_REQUEST, "invalid closed_before cursor");
+            }
+            Some((ms, id.to_owned()))
+        } else {
+            None
+        };
+        Some(ClosedTaskPage { limit, before })
+    } else {
+        None
+    };
+    match tokio::task::spawn_blocking(move || {
+        st.daemon.task_queue_page(person.as_ref(), false, page)
+    })
+    .await
+    {
+        Ok(Ok((tasks, Some(next)))) => {
+            Json(serde_json::json!({"tasks":tasks,"next_closed_before":next})).into_response()
+        }
+        Ok(Ok((tasks, None))) => Json(serde_json::json!({"tasks":tasks})).into_response(),
         _ => error(StatusCode::INTERNAL_SERVER_ERROR, "could not read tasks"),
     }
 }
