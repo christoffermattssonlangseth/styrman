@@ -21,6 +21,7 @@ pub mod morning;
 pub mod night;
 pub mod paths;
 pub mod phone;
+pub mod project;
 pub mod results;
 pub mod resume;
 pub mod routing;

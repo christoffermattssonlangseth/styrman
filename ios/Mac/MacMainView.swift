@@ -17,6 +17,9 @@ struct MacMainView: View {
     @State private var terminal = MacShellTabs()
     @State private var showTerminal = false
     @State private var newSessionAfterTerminal = false
+    @State private var startingProject: MachineProject?
+    @State private var renamingProject: MachineProject?
+    @AppStorage(ProjectFilter.selectionKey) private var selectedProjectKey = ""
 
     init(nightFixture: [NightDetail]? = nil) {
         self.nightFixture = nightFixture
@@ -28,6 +31,11 @@ struct MacMainView: View {
     }
     private var activeSummary: SessionSummary? {
         activeSessionId.flatMap { activeConnection?.session($0) }
+    }
+
+    private var selectedProject: MachineProject? {
+        guard !selectedProjectKey.isEmpty else { return nil }
+        return machines.all.lazy.flatMap { MachineProject.on($0) }.first { $0.id == selectedProjectKey }
     }
 
     private var waitingCount: Int {
@@ -162,6 +170,11 @@ struct MacMainView: View {
         .waitingSheet(isPresented: $state.showNewSession) {
             MacNewSessionSheet()
         }
+        .waitingSheet(item: $startingProject) { project in
+            MacNewSessionSheet(project: project)
+        }
+        .renameProject($renamingProject)
+        .projectErrors(on: machines.all)
         .waitingSheet(isPresented: $state.showUsage) {
             MacUsageSheet()
                 .environment(activeConnection ?? machines.current)
@@ -216,6 +229,8 @@ struct MacMainView: View {
 
     var sidebar: some View {
         @Bindable var state = appState
+        let selected = selectedProject
+        let filter = ProjectFilter(projectID: selected?.project.id)
         return List(selection: $state.selection) {
             Section("Places") {
                 Label("Inbox", systemImage: waitingCount > 0 ? "tray.full" : "tray")
@@ -233,8 +248,10 @@ struct MacMainView: View {
                     .tag(MacSelection.nights)
             }
 
+            projectSection(selected: selected, filter: filter)
+
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
-                let activeSessions = conn.sessions.filter { $0.status != .done }
+                let activeSessions = filter.sessions(in: conn.sessions).filter { $0.status != .done }
                 let leads = activeSessions.filter { $0.helperOf == nil }
                 Section {
                     ForEach(conn.usageStarts.filter { $0.state.pending || $0.state == .launching }) { start in
@@ -277,7 +294,7 @@ struct MacMainView: View {
                 }
             }
 
-            let doneSessions = machines.sessions.filter { $0.status == .done && $0.helperOf == nil }
+            let doneSessions = filter.sessions(in: machines.sessions).filter { $0.status == .done && $0.helperOf == nil }
             if !doneSessions.isEmpty {
                 Section(isExpanded: $showDone) {
                     ForEach(doneSessions) { s in
@@ -290,6 +307,52 @@ struct MacMainView: View {
             }
         }
         .listStyle(.sidebar)
+    }
+
+    @ViewBuilder
+    private func projectSection(selected: MachineProject?, filter: ProjectFilter) -> some View {
+        let groups = machines.all.map { MachineProject.on($0) }.filter { !$0.isEmpty }
+        if !groups.isEmpty {
+            Section("Projects") {
+                projectRow("All", selected: selected == nil) { selectedProjectKey = "" }
+                ForEach(groups, id: \.first?.id) { group in
+                    if machines.several, let machine = group.first?.connection {
+                        Text(machine.host)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(group) { item in
+                        projectRow(item.project.name, selected: selected?.id == item.id) {
+                            selectedProjectKey = item.id
+                        }
+                        .contextMenu {
+                            ProjectMenu(item: item, rename: { renamingProject = item },
+                                        start: { startingProject = item })
+                        }
+                    }
+                }
+                let waiting = selected == nil ? 0 : filter.waitingElsewhere(
+                    in: WaitingRequest.all(in: machines).map(\.session)
+                )
+                if waiting > 0 {
+                    Button("\(waiting) waiting elsewhere") { selectedProjectKey = "" }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                }
+            }
+        }
+    }
+
+    private func projectRow(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Label(title, systemImage: selected ? "checkmark.circle.fill" : "folder")
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func sidebarSessionRow(
@@ -348,6 +411,7 @@ struct MacMainView: View {
                 renameText = s.name ?? ""
                 appState.renaming = s
             }
+            PinProjectButton(path: s.cwd, connection: conn)
             if let cwd = s.cwd, MacHelpers.localFolderExists(cwd) {
                 Divider()
                 Button("Open Folder in Finder") { MacHelpers.openInFinder(cwd) }

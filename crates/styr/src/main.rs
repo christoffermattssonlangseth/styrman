@@ -211,6 +211,11 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<RulesCmd>,
     },
+    /// List, add, rename or remove this machine's pinned projects.
+    Projects {
+        #[command(subcommand)]
+        action: Option<ProjectsCmd>,
+    },
     /// Your always-allow rules (approvals that learn): list them, `rm <n>` one,
     /// extend one to linked worktrees, or turn them `off` / `on` everywhere.
     /// The app offers new ones after you
@@ -597,6 +602,40 @@ enum WorkspaceRuleAction {
     Deny { target: String },
     /// Remove a workspace approval rule by ID.
     Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum ProjectsCmd {
+    /// Pin a repo or folder (defaults to the current folder).
+    Add {
+        path: Option<std::path::PathBuf>,
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Rename a project by its number or name.
+    Rename { project: String, new: String },
+    /// Remove a pin by its number or name.
+    Rm { project: String },
+}
+
+fn listed_projects() -> Result<Vec<styr_core::project::Project>> {
+    match call(Request::Projects)? {
+        Response::Projects { projects } => Ok(projects),
+        other => bail!("unexpected response from styrd: {other:?}"),
+    }
+}
+
+fn project_id(project: &str) -> Result<String> {
+    let projects = listed_projects()?;
+    if let Ok(number) = project.parse::<usize>()
+        && let Some(pin) = number.checked_sub(1).and_then(|index| projects.get(index))
+    {
+        return Ok(pin.id.clone());
+    }
+    let mut matching = projects.into_iter().filter(|pin| pin.name == project);
+    let pin = matching.next().with_context(|| format!("No project named {project:?}"))?;
+    anyhow::ensure!(matching.next().is_none(), "More than one project named {project:?}. Use its number from `styr projects`.");
+    Ok(pin.id)
 }
 
 #[derive(Subcommand)]
@@ -1108,6 +1147,37 @@ fn main() -> Result<()> {
                         println!("Removed rule.");
                     }
                 }
+            }
+        },
+        Cmd::Projects { action } => match action {
+            None => {
+                let projects = listed_projects()?;
+                if projects.is_empty() {
+                    println!("No projects pinned. Use `styr projects add` to pin this folder.");
+                }
+                for (i, pin) in projects.iter().enumerate() {
+                    println!("{}  {}  {}  ({} open)", i + 1, pin.name, pin.root, pin.sessions_open);
+                }
+            }
+            Some(ProjectsCmd::Add { path, name }) => {
+                let path = match path {
+                    Some(path) => path.canonicalize()?,
+                    None => std::env::current_dir()?,
+                };
+                let path = path.into_os_string().into_string()
+                    .map_err(|_| anyhow::anyhow!("Project folder is not valid UTF-8"))?;
+                expect_ok(call(Request::AddProject { path, name })?)?;
+                println!("Project pinned.");
+            }
+            Some(ProjectsCmd::Rename { project, new }) => {
+                let id = project_id(&project)?;
+                expect_ok(call(Request::RenameProject { id, name: new })?)?;
+                println!("Project renamed.");
+            }
+            Some(ProjectsCmd::Rm { project }) => {
+                let id = project_id(&project)?;
+                expect_ok(call(Request::RemoveProject { id })?)?;
+                println!("Project removed.");
             }
         },
         Cmd::Allow { action } => {

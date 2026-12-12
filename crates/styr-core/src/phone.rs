@@ -212,6 +212,23 @@ impl PushPlatform {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    Projects,
+    AddProject {
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RenameProject {
+        id: String,
+        name: String,
+    },
+    RemoveProject {
+        id: String,
+    },
+    MoveProject {
+        id: String,
+        to: usize,
+    },
     Forms { id: String, request: crate::forms::PhoneFormRequest },
     ListSessions,
     GetUsage,
@@ -709,6 +726,9 @@ pub struct UsagePace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Projects {
+        projects: Vec<crate::project::Project>,
+    },
     Forms { id: String, reply: crate::forms::FormsResponse },
     SessionBranches {
         branches: Vec<crate::branches::SessionBranch>,
@@ -843,6 +863,8 @@ pub enum ServerMsg {
         /// This device may open its own terminal here (`OpenShell`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shell_supported: bool,
+        #[serde(default)]
+        projects_supported: bool,
     },
     Sessions {
         sessions: Vec<SessionSummary>,

@@ -33,6 +33,23 @@ pub const WRAPPER_LEVEL_FULL: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    Projects,
+    AddProject {
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RenameProject {
+        id: String,
+        name: String,
+    },
+    RemoveProject {
+        id: String,
+    },
+    MoveProject {
+        id: String,
+        to: usize,
+    },
     /// The personal always-allow rules (`Response::AllowRules`).
     AllowRules,
     /// Remove an always-allow rule by its id.
@@ -641,6 +658,9 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
+    Projects {
+        projects: Vec<crate::project::Project>,
+    },
     Branch {
         review: crate::branches::BranchResult,
     },
@@ -1045,6 +1065,8 @@ impl LadderHistory {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub id: SessionId,
     pub agent: AgentKind,
     pub native_id: String,

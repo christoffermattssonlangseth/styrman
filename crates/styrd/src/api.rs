@@ -1622,7 +1622,7 @@ struct Connection {
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
     /// Sessions the client has been told about (so removals are only sent for those).
-    known: HashSet<SessionId>,
+    known: HashMap<SessionId, Option<String>>,
     /// Terminals of your own shown on this connection (their frames come here).
     shells: HashMap<String, String>,
     /// Slow jobs (git, usage, models) run off the loop and send their replies here,
@@ -1686,7 +1686,7 @@ impl Connection {
             stop: st.stop,
             device,
             subs: HashMap::new(),
-            known: HashSet::new(),
+            known: HashMap::new(),
             shells: HashMap::new(),
             jobs,
             done: Some(done),
@@ -1813,10 +1813,11 @@ impl Connection {
                 lan_cert,
                 resume_supported: true,
                 shell_supported: self.daemon.check(&self.device, Need::Shell, None).is_ok(),
+                projects_supported: true,
             },
         )
         .await?;
-        self.send_sessions(tx).await?;
+        self.send_sessions(tx, self.daemon.has_projects()).await?;
         let mut beat = tokio::time::interval(HEARTBEAT);
         beat.tick().await;
         // Anything from the phone (incl. pongs to our pings) proves it's still there. A
@@ -1846,6 +1847,7 @@ impl Connection {
                             }
                     }
                     Ok(BusMsg::SessionChanged(id)) => self.on_session_changed(tx, id).await?,
+                    Ok(BusMsg::ProjectsChanged) => self.send_sessions(tx, true).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
                     // No ids: a phone must not learn ids of tasks it may not see.
@@ -1898,7 +1900,7 @@ impl Connection {
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(device = %self.device, "phone lagged {n} messages; resyncing");
-                        self.send_sessions(tx).await?;
+                        self.send_sessions(tx, true).await?;
                         send(tx, &self.daemon.tasks_message()?).await?;
                         send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?;
                         send(tx, &self.daemon.ideas_message()?).await?;
@@ -1935,7 +1937,7 @@ impl Connection {
         }
     }
 
-    async fn send_sessions(&mut self, tx: &mut Tx) -> anyhow::Result<()> {
+    async fn send_sessions(&mut self, tx: &mut Tx, with_projects: bool) -> anyhow::Result<()> {
         let mut sessions = self.daemon.summaries(false)?;
         let scope = self
             .daemon
@@ -1943,26 +1945,68 @@ impl Connection {
         for summary in &mut sessions {
             hide_out_of_scope_branch(summary, &scope);
         }
-        self.known = sessions.iter().map(|s| s.id.clone()).collect();
-        send(tx, &ServerMsg::Sessions { sessions }).await
+        self.known = sessions
+            .iter()
+            .map(|s| (s.id.clone(), s.project.clone()))
+            .collect();
+        let projects = (with_projects && self.daemon.check(&self.device, Need::Read, None).is_ok())
+            .then(|| self.daemon.projects_for_sessions(&sessions));
+        send(tx, &ServerMsg::Sessions { sessions }).await?;
+        if let Some(projects) = projects {
+            send(tx, &ServerMsg::Projects { projects }).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_projects(&self, tx: &mut Tx) -> anyhow::Result<()> {
+        self.orchestration_reply(
+            tx,
+            self.daemon.projects(false).map(|projects| ServerMsg::Projects { projects }),
+        )
+        .await
+    }
+
+    // Successful mutations are sent to the requester and other phones by the bus.
+    async fn project_update(&self, tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                send(
+                    tx,
+                    &ServerMsg::Error {
+                        message: format!("{error:#}"),
+                        id: Some("projects".into()),
+                    },
+                )
+                .await
+            }
+        }
     }
 
     async fn on_session_changed(&mut self, tx: &mut Tx, id: SessionId) -> anyhow::Result<()> {
         match self.daemon.summary(&id)? {
             Some(mut s) if s.shared => {
+                // A lead can move folders while running. Its helpers may now
+                // have a different project even if they sent no update.
+                if self.known.get(&id).is_some_and(|prior| *prior != s.project) {
+                    return self.send_sessions(tx, true).await;
+                }
                 if s.own_branch.is_some() {
                     let scope = self
                         .daemon
                         .jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
                     hide_out_of_scope_branch(&mut s, &scope);
                 }
-                self.known.insert(id);
+                self.known.insert(id, s.project.clone());
                 send(tx, &ServerMsg::SessionUpdated { session: s }).await
             }
-            _ => {
+            summary => {
                 self.subs.remove(&id);
-                if self.known.remove(&id) {
+                if let Some(prior) = self.known.remove(&id) {
                     send(tx, &ServerMsg::SessionRemoved { id }).await?;
+                    if prior.is_some() && summary.is_none() {
+                        self.send_sessions(tx, true).await?;
+                    }
                 }
                 Ok(())
             }
@@ -2028,6 +2072,13 @@ impl Connection {
     async fn on_client(&mut self, tx: &mut Tx, msg: ClientMsg) -> anyhow::Result<()> {
         let device = self.device.as_str().to_owned();
         let (need, session, cwd) = need(&msg);
+        let project_root = match &msg {
+            ClientMsg::RenameProject { id, .. }
+            | ClientMsg::RemoveProject { id }
+            | ClientMsg::MoveProject { id, .. } => self.daemon.project_root(id),
+            _ => None,
+        };
+        let cwd = project_root.as_deref().unwrap_or(cwd);
         let mut checks = vec![(need, session)];
         if let ClientMsg::SetBrief { send_to, .. } = &msg {
             // A goal brief is sent to every member as a message.
@@ -2047,6 +2098,13 @@ impl Connection {
                     && let ServerMsg::Error { id, .. } = &mut reply
                 {
                     *id = Some(request.clone());
+                }
+                if matches!(
+                    msg,
+                    ClientMsg::AddProject { .. } | ClientMsg::RenameProject { .. }
+                    | ClientMsg::RemoveProject { .. } | ClientMsg::MoveProject { .. }
+                ) && let ServerMsg::Error { id, .. } = &mut reply {
+                    *id = Some("projects".into());
                 }
                 return send(tx, &reply).await;
             }
@@ -2494,7 +2552,24 @@ impl Connection {
                 self.task_reply(tx, self.daemon.set_worker(&session, on))
                     .await
             }
-            ClientMsg::ListSessions => self.send_sessions(tx).await,
+            ClientMsg::ListSessions => self.send_sessions(tx, false).await,
+            ClientMsg::Projects => self.send_projects(tx).await,
+            ClientMsg::AddProject { path, name } => {
+                self.project_update(tx, self.daemon.add_project(&path, name.as_deref()))
+                    .await
+            }
+            ClientMsg::RenameProject { id, name } => {
+                self.project_update(tx, self.daemon.rename_project(&id, &name))
+                    .await
+            }
+            ClientMsg::RemoveProject { id } => {
+                self.project_update(tx, self.daemon.remove_project(&id))
+                    .await
+            }
+            ClientMsg::MoveProject { id, to } => {
+                self.project_update(tx, self.daemon.move_project(&id, to))
+                    .await
+            }
             ClientMsg::SetNotifications {
                 on,
                 finished,
@@ -3202,6 +3277,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::Forms { request: styr_core::forms::PhoneFormRequest::Run { form, .. }, .. } => (Need::Start, None, &form.repo),
         ClientMsg::Forms { .. } => (Need::Read, None, ""),
         ClientMsg::ListSessions
+        | ClientMsg::Projects
         | ClientMsg::GetUsage
         | ClientMsg::GetUsageQueue
         | ClientMsg::DecideStart { .. }
@@ -3257,6 +3333,10 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::ShellResize { .. }
         | ClientMsg::CloseShell { .. } => (Need::Shell, None, ""),
         ClientMsg::CreateFolder { parent, .. } => (Need::Start, None, parent),
+        ClientMsg::AddProject { path, .. } => (Need::Start, None, path),
+        ClientMsg::RenameProject { .. }
+        | ClientMsg::RemoveProject { .. }
+        | ClientMsg::MoveProject { .. } => (Need::Start, None, ""),
         ClientMsg::AddTask { folder, .. } => (Need::Start, None, folder),
         ClientMsg::UpdateTask { .. }
         | ClientMsg::CancelTask { .. }

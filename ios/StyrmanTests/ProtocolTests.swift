@@ -37,6 +37,38 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(summary.ladder?.steps.last?.tokenUsage == nil)
     }
 
+    @Test func projectsDecodeAndFilterSessionFamilies() throws {
+        let wire = #"""
+        {"type":"projects","projects":[
+          {"id":"p","name":"Work","root":"/repo","sessions_open":2},
+          {"id":"q","root":"/other"}
+        ]}
+        """#
+        guard case .projects(let projects) = try decode(ServerMsg.self, wire) else {
+            Issue.record("Expected projects")
+            return
+        }
+        #expect(projects.map(\.id) == ["p", "q"])
+        #expect(projects.map(\.name) == ["Work", "other"])
+        #expect(projects.map(\.sessionsOpen) == [2, 0])
+
+        let lead = try decode(SessionSummary.self, #"{"id":"L","agent":"claude","native_id":"l","shared":true,"status":"working","created_ms":0,"updated_ms":0,"last_seq":0,"project":"p"}"#)
+        let helper = try decode(SessionSummary.self, #"{"id":"H","agent":"codex","native_id":"h","shared":true,"status":"needs_approval","created_ms":0,"updated_ms":0,"last_seq":0,"helper_of":"L","project":"p"}"#)
+        let elsewhere = try decode(SessionSummary.self, #"{"id":"E","agent":"claude","native_id":"e","shared":true,"status":"needs_approval","created_ms":0,"updated_ms":0,"last_seq":0,"project":"q"}"#)
+        let old = try decode(SessionSummary.self, #"{"id":"O","agent":"claude","native_id":"o","shared":true,"status":"needs_approval","created_ms":0,"updated_ms":0,"last_seq":0}"#)
+        #expect(old.project == nil)
+        #expect(helper.helperOf == lead.id)
+        let sessions = [old, lead, helper, elsewhere]
+        let all = ProjectFilter(projectID: nil)
+        #expect(all.sessions(in: sessions) == sessions)
+        #expect(all.waitingElsewhere(in: sessions) == 0)
+        let selected = ProjectFilter(projectID: projects[0].id)
+        #expect(selected.sessions(in: sessions) == [lead, helper])
+        #expect(selected.waitingElsewhere(in: sessions) == 2)
+        #expect(selected.waitingElsewhere(in: sessions + [elsewhere]) == 3)
+        #expect(ProjectFilter(projectID: "q").sessions(in: sessions) == [elsewhere])
+    }
+
     @Test func toolCallDecodes() throws {
         let e = try decode(Event.self, event(7, #"""
         {"type":"tool_call","call":"toolu_1",
@@ -83,20 +115,20 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func serverMessagesDecode() throws {
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac"}"#)
-        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _) = hello else { Issue.record("not hello"); return }
+        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _) = hello else { Issue.record("not hello"); return }
         #expect(!resumeSupported)
         #expect((p, d, h) == (1, "D", "mac"))
         #expect(w.isEmpty, "warnings are optional")
         #expect(!usageSupported)
         let warned = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","warnings":["Claude Code 2.2.0 hasn't been checked"]}"#)
-        guard case .hello(_, _, _, _, let w2, _, _, _, _) = warned else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, let w2, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
         #expect(w2.count == 1)
         let fp = String(repeating: "ab", count: 32)
         let lanHello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","lan_urls":["wss://192.168.1.20:4720/v1/ws","wss://8.8.8.8:4720/v1/ws","ws://10.0.0.2:4720/v1/ws"],"lan_cert":"\#(fp)"}"#)
-        guard case .hello(_, _, _, _, _, _, let lan, _, _) = lanHello else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, _, _, let lan, _, _, _) = lanHello else { Issue.record("not hello"); return }
         #expect(lan?.urls.map(\.absoluteString) == ["wss://192.168.1.20:4720/v1/ws"], "only wss on private addresses")
         #expect(lan?.cert == fp)
-        guard case .hello(_, _, _, _, _, _, let none, _, _) = hello else { return }
+        guard case .hello(_, _, _, _, _, _, let none, _, _, _) = hello else { return }
         #expect(none == nil)
         let sessions = try decode(ServerMsg.self, #"""
         {"type":"sessions","sessions":[{"id":"01S","agent":"claude","native_id":"abc","cwd":"/Users/dev/work/styrman",

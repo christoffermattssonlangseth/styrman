@@ -253,6 +253,13 @@ struct MacNewSessionSheet: View {
     @State private var prompt = ""
     @State private var worktree = false
     @State private var size: TaskSize?
+    var project: MachineProject?
+
+    init(project: MachineProject? = nil) {
+        self.project = project
+        _selectedMachine = State(initialValue: project?.connection)
+        _folder = State(initialValue: project?.project.root)
+    }
 
     private var conn: DaemonConnection { selectedMachine ?? machines.current }
 
@@ -317,13 +324,21 @@ struct MacNewSessionSheet: View {
         .padding(20)
         .frame(width: 460, height: 360)
         .onAppear {
-            selectedMachine = machines.shortcutConnection
-            folder = machines.shortcutFolder
+            if project == nil {
+                selectedMachine = machines.shortcutConnection
+                folder = machines.shortcutFolder
+            }
             if folder == "~" { folder = conn.folders?.home }
             conn.listFolders(folder)
             conn.getSizes()
             if agent == nil { agent = conn.folders?.agents.first }
             if folder == nil { folder = conn.folders?.home }
+        }
+        .onChange(of: conn.state) { _, state in
+            if state == .connected, project != nil {
+                conn.listFolders(folder)
+                conn.getSizes()
+            }
         }
         .onChange(of: listing?.agents) { _, agents in
             if agent == nil { agent = agents?.first }

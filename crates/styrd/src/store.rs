@@ -486,6 +486,7 @@ impl Store {
         // Approvals that learn are created and upgraded on open, without
         // using a schema version.
         learn_store::init(&conn)?;
+        project_store::init(&conn)?;
         // Checks runs ("Done, checked"), see checks_store.rs. Created if missing
         // rather than as a numbered version: a new table needs no data migration.
         conn.execute_batch(checks_store::SCHEMA)?;
@@ -1967,6 +1968,8 @@ pub(crate) mod night_explore_store;
 #[path = "claim_store.rs"]
 pub(crate) mod claim_store;
 
+#[path = "project_store.rs"]
+mod project_store;
 #[path = "learn_store.rs"]
 pub(crate) mod learn_store;
 

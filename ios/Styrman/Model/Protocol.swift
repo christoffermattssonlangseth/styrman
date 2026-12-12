@@ -110,6 +110,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var effort: String? = nil
     /// The session that started this one to ask it something: this is its helper.
     var helperOf: String? = nil
+    var project: String? = nil
     /// An agent in another project that asked this session something: shown, not nested under.
     var askedBy: String? = nil
     /// The name you gave it (Rename), shown in place of its title.
@@ -140,6 +141,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
         case activity, mode, outdated, effort, behind
         case helperOf = "helper_of"
+        case project
         case askedBy = "asked_by"
         case name, worker
         case spokeMs = "spoke_ms"
@@ -176,6 +178,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         outdated = (try? c.decodeIfPresent(Bool.self, forKey: .outdated)) ?? false
         behind = (try? c.decodeIfPresent(Bool.self, forKey: .behind)) ?? false
         effort = (try? c.decodeIfPresent(String.self, forKey: .effort)) ?? nil
+        project = try c.decodeIfPresent(String.self, forKey: .project)
         helperOf = (try? c.decodeIfPresent(String.self, forKey: .helperOf)) ?? nil
         askedBy = (try? c.decodeIfPresent(String.self, forKey: .askedBy)) ?? nil
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
@@ -563,8 +566,9 @@ struct SessionBranchResult: Decodable, Sendable {
 // MARK: - Server → phone
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false)
     case sessions([SessionSummary])
+    case projects([PinnedProject])
     case usage([UsageProvider], Budget?)
     case sessionUpdated(SessionSummary)
     case sessionRemoved(id: String)
@@ -645,6 +649,7 @@ enum ServerMsg: Decodable, Sendable {
     case unknown(type: String)
 
     private enum K: String, CodingKey {
+        case projects, projectsSupported = "projects_supported"
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
@@ -674,10 +679,12 @@ enum ServerMsg: Decodable, Sendable {
                 lan: LanRoute(urls: (try? c.decodeIfPresent([String].self, forKey: .lanURLs)) ?? [],
                               cert: try? c.decodeIfPresent(String.self, forKey: .lanCert)),
                 resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false,
-                shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false)
+                shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false,
+                projectsSupported: try c.decodeIfPresent(Bool.self, forKey: .projectsSupported) ?? false)
         case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
         case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
+        case "projects": self = .projects(try c.decodeIfPresent([PinnedProject].self, forKey: .projects) ?? [])
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
         case "session_updated": self = .sessionUpdated(try c.decode(SessionSummary.self, forKey: .session))
         case "session_removed": self = .sessionRemoved(id: try c.decode(String.self, forKey: .id))
@@ -789,6 +796,11 @@ enum ServerMsg: Decodable, Sendable {
 
 enum ClientMsg: Encodable, Sendable {
     case listSessions
+    case projects
+    case addProject(path: String, name: String? = nil)
+    case renameProject(id: String, name: String)
+    case removeProject(id: String)
+    case moveProject(id: String, to: Int)
     case getUsage
     case getUsageQueue
     case decideStart(id: String, choice: UsageStartChoice)
@@ -940,6 +952,23 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(on, forKey: .on)
             try c.encode(finished, forKey: .finished)
             try c.encodeIfPresent(reminderMinutes, forKey: .reminderMinutes)
+        case .projects:
+            try c.encode("projects", forKey: .type)
+        case .addProject(let path, let name):
+            try c.encode("add_project", forKey: .type)
+            try c.encode(path, forKey: .path)
+            try c.encodeIfPresent(name, forKey: .name)
+        case .renameProject(let id, let name):
+            try c.encode("rename_project", forKey: .type)
+            try c.encode(id, forKey: .id)
+            try c.encode(name, forKey: .name)
+        case .removeProject(let id):
+            try c.encode("remove_project", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .moveProject(let id, let to):
+            try c.encode("move_project", forKey: .type)
+            try c.encode(id, forKey: .id)
+            try c.encode(to, forKey: .to)
         case .listSessions:
             try c.encode("list_sessions", forKey: .type)
         case .subscribe(let s, let since):

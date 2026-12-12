@@ -411,6 +411,29 @@ individual lines.
 - Each comment names the file and line: the new file's line number, or *removed line N* (the old file's number) for a deleted line, with the quoted lines in a `diff` block. In the conversation the review shows formatted, as your message.
 - If the session has ended or doesn't take messages from Styrman, Send review says so and keeps your comments.
 
+## Projects
+
+Pin a repo or regular folder with **Pin as project** in a session's menu or in
+the iPhone, iPad, or Mac Catalyst new-session folder picker. Choose a project
+chip or select a project in the native Mac sidebar to see its sessions. **All**
+shows every session. When approvals are waiting outside your selection, tap
+**waiting elsewhere** to return to All.
+
+A project includes sessions in its folder and, for Git repos, in verified linked
+worktrees, including worktrees created by your agents. Pinning from a linked
+worktree pins its main checkout. With nested projects, the deepest matching root
+wins. Helpers follow their lead's project when it belongs to one.
+
+Use the project's menu to rename it, remove the pin, or choose **New session
+here** to open the agent picker with its machine and folder selected. Pins and
+their order live on each machine. Removing a pin leaves its files and sessions
+in place. Projects are independent of team workspace permissions.
+
+In the terminal, use `styr projects` to see the pins and their open session
+counts. Add the current folder with `styr projects add`, or specify a path and
+an optional `--name`. Use `styr projects rename <number|name> <new>` and
+`styr projects rm <number|name>` to manage existing pins.
+
 ## Shared notes
 
 Each repo has a notebook every agent shares: short notes that Claude, Codex and agy are all given when they start in that repo, after the notes for everywhere. Use them for what every agent should know: a decision ("we use rustls, not openssl"), a gotcha ("the API tests need `STYR_TEST_PORT`"), a command that must not be run ("never run hook_e2e: it hangs").

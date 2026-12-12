@@ -85,6 +85,9 @@ final class DaemonConnection {
     @ObservationIgnored private var sessionById: [String: SessionSummary] = [:]
     /// The Mac has sent its session list since connecting (empty means really empty).
     private(set) var sessionsLoaded = false
+    private(set) var projects: [PinnedProject] = []
+    private(set) var projectsSupported = false
+    var projectError: String?
     private(set) var host: String = ""
     /// Notes from the Mac (e.g. an agent version Styrman hasn't been checked with).
     private(set) var usageSupported = false
@@ -649,7 +652,9 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported):
+            self.projectsSupported = projectsSupported
+            projects = []
             self.shellSupported = shellSupported
             if shellSupported {
                 send(.listShells)
@@ -699,6 +704,8 @@ final class DaemonConnection {
             }
             Task { [weak self] in await self?.refreshTeamState() }
             Task { [weak self] in await self?.refreshDecks() }
+        case .projects(let list):
+            projects = list
         case .sessions(let list):
             for s in list { reconcileMovedPrompts(s) }
             sessions = list.sorted { $0.updatedMs > $1.updatedMs }
@@ -930,6 +937,11 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            if id == "projects" {
+                projectError = message
+                if TeamAPIError.isReauthMessage(message) { needsReauth = true }
+                break
+            }
             if let id, id.hasPrefix("form-") {
                 failForm(id, message)
                 if TeamAPIError.isReauthMessage(message) { needsReauth = true }
@@ -1814,6 +1826,11 @@ final class DaemonConnection {
     }
 
     /// Make a folder inside `parent`; the picker then shows (and can select) it.
+    func editProjects(_ message: ClientMsg) {
+        guard state == .connected, projectsSupported else { return }
+        send(message) { [weak self] in self?.projectError = "The project change didn't reach the Mac. Try again." }
+    }
+
     func createFolder(in parent: String, named name: String) {
         guard state == .connected else { return }
         send(.createFolder(parent: parent, name: name))

@@ -30,6 +30,9 @@ struct SessionListView: View {
     @State private var showSettings = false
     @State private var showAbout = false
     @State private var showNewSession = false
+    @State private var startingProject: MachineProject?
+    @State private var renamingProject: MachineProject?
+    @AppStorage(ProjectFilter.selectionKey) private var selectedProjectKey = ""
     @State private var showUsage = false
     @State private var showInbox = false
     @State private var showPipeline = false
@@ -93,16 +96,20 @@ struct SessionListView: View {
 
     // Every machine's sessions together (worked out once per change, in Machines):
     // what needs you comes first wherever it runs.
-    private var all: [SessionSummary] { machines.sessions }
-    private var needsYou: [SessionSummary] { machines.grouped.needsYou }
-    private var working: [SessionSummary] { machines.grouped.working }
+    private var selectedProject: MachineProject? {
+        guard !selectedProjectKey.isEmpty else { return nil }
+        return machines.all.lazy.flatMap { MachineProject.on($0) }.first { $0.id == selectedProjectKey }
+    }
+    private var projectFilter: ProjectFilter { ProjectFilter(projectID: selectedProject?.project.id) }
+    private var all: [SessionSummary] { projectFilter.sessions(in: machines.sessions) }
+    private var orderedSessions: [SessionSummary] { projectFilter.sessions(in: order.ordered(machines.sessions)) }
     /// Everything not done, in one list: where something happened last on top
     /// (each row shows whether it works or waits for you).
     private var active: [SessionSummary] {
-        let ids = Set((needsYou + working).map(\.id))
+        let ids = Set((machines.grouped.needsYou + machines.grouped.working).map(\.id))
         return all.filter { ids.contains($0.id) }
     }
-    private var done: [SessionSummary] { machines.grouped.done }
+    private var done: [SessionSummary] { projectFilter.sessions(in: machines.grouped.done) }
     /// Now, for what counts as quiet: moves on with each change to the list, so a
     /// session settles into Quiet the next time anything updates.
     private var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
@@ -352,6 +359,11 @@ struct SessionListView: View {
                 .waitingSheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
                 .waitingSheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
                 .waitingSheet(isPresented: $showNewSession) { NewSessionView(prefillCurrentFolder: isMacSidebar).macSheet(width: 520, height: 580) }
+                .waitingSheet(item: $startingProject) { project in
+                    NewSessionView(project: project).macSheet(width: 520, height: 580)
+                }
+                .renameProject($renamingProject)
+                .projectErrors(on: machines.all)
                 .waitingSheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
                 .refreshable {
                     machines.retryAll()
@@ -476,6 +488,7 @@ struct SessionListView: View {
             #endif
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
+            projectChips
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
                 ForEach(conn.usageStarts.filter { $0.state.pending || $0.state == .launching }) { start in
                     UsageStartRow(start: start) { conn.decideUsageStart(start.id, choice: $0) }
@@ -534,7 +547,7 @@ struct SessionListView: View {
             }
             if !machines.isDemo && order.mode == .fixed {
                 // One list in your order: nothing moves unless you move it.
-                let tops = order.ordered(all)
+                let tops = orderedSessions
                 let topIds = Set(tops.map(\.id))
                 // Ones quiet for a while fold away at the bottom (tap to open).
                 let split = QuietSessions.split(tops + all.filter { !topIds.contains($0.id) }, nowMs: nowMs)
@@ -556,7 +569,7 @@ struct SessionListView: View {
         // Only sessions moving (joining, leaving, changing section) animate.
         .animation(.snappy, value: machines.layout)
         .overlay {
-            if all.isEmpty && machines.all.contains(where: { $0.state == .connected && $0.sessionsLoaded }) {
+            if machines.sessions.isEmpty && selectedProject == nil && machines.all.contains(where: { $0.state == .connected && $0.sessionsLoaded }) {
                 ContentUnavailableView {
                     Label { Text("No shared sessions") } icon: { WheelMark(size: 56) }
                 } description: {
@@ -693,7 +706,7 @@ struct SessionListView: View {
     /// The sessions in the order the list shows them (folded sections and helpers left out).
     private var shownOrder: [String] {
         if !machines.isDemo && order.mode == .fixed {
-            let tops = order.ordered(all)
+            let tops = orderedSessions
             let topIds = Set(tops.map(\.id))
             return SessionLine.lines(tops + all.filter { !topIds.contains($0.id) }, open: openHelpers, shut: shutHelpers)
                 .compactMap { if case .session(let s, _) = $0 { s.id } else { nil } }
@@ -785,7 +798,7 @@ struct SessionListView: View {
 
     /// Kept live in the background, approvals first so their cards can show them.
     private var activeIds: [String] {
-        let all = working + needsYou
+        let all = machines.grouped.working + machines.grouped.needsYou
         let asking = all.filter { $0.status == .needsApproval }
         return (asking + all.filter { $0.status != .needsApproval }).prefix(8).map(\.id)
     }
@@ -797,8 +810,66 @@ struct SessionListView: View {
         showUsage = false
         showInbox = false
         showNewSession = false
+        startingProject = nil
         path = [id]
         machines.requestedSession = nil
+    }
+
+    @ViewBuilder
+    private var projectChips: some View {
+        let groups = machines.all.map { MachineProject.on($0) }.filter { !$0.isEmpty }
+        if !groups.isEmpty {
+            let selected = selectedProject
+            ScrollView(.horizontal) {
+                HStack(alignment: .bottom, spacing: 12) {
+                    projectChip("All", selected: selected == nil) { selectedProjectKey = "" }
+                    ForEach(groups, id: \.first?.id) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            if machines.several, let machine = group.first?.connection {
+                                Text(machine.host)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 6) {
+                                ForEach(group) { item in
+                                    projectChip(item.project.name, selected: selected?.id == item.id) {
+                                        selectedProjectKey = item.id
+                                    }
+                                    .contextMenu {
+                                        ProjectMenu(item: item, rename: { renamingProject = item },
+                                                    start: { startingProject = item })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            .plainRow()
+            let waiting = selected == nil ? 0 : projectFilter.waitingElsewhere(
+                in: WaitingRequest.all(in: machines).map(\.session)
+            )
+            if waiting > 0 {
+                Button("\(waiting) waiting elsewhere") { selectedProjectKey = "" }
+                    .font(.footnote)
+                    .plainRow()
+            }
+            if selected != nil, all.isEmpty {
+                Text("No shared sessions in this project")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .plainRow()
+            }
+        }
+    }
+
+    private func projectChip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .tint(selected ? Color.accentColor : Color.secondary)
+            .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -1042,6 +1113,7 @@ struct SessionListView: View {
         .contextMenu {
             Button { show(s.id) } label: { Label("Open", systemImage: "arrow.up.forward.app") }
             Button { renaming = s } label: { Label("Rename…", systemImage: "pencil") }
+            PinProjectButton(path: s.cwd, connection: connection)
             if let cwd = s.cwd, MacDesktopActions.localFolderExists(cwd) {
                 Divider()
                 Button { MacDesktopActions.openInFinder(cwd) } label: {
@@ -1166,6 +1238,7 @@ struct SessionListView: View {
                 Divider()
             }
             Button { renaming = s } label: { Label("Rename…", systemImage: "pencil") }
+            PinProjectButton(path: s.cwd, connection: connection)
             if s.canEnd {
                 Button(role: .destructive) { ending = s } label: {
                     Label("End session", systemImage: "stop.circle")

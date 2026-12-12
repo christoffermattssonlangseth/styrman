@@ -563,6 +563,7 @@ mod tests {
             .unwrap();
         store.set_shared(&rec.id, true, 100).unwrap();
         SessionSummary {
+            project: None,
             id: rec.id,
             agent: AgentKind::Claude,
             native_id: native.into(),

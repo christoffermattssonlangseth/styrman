@@ -793,3 +793,95 @@ fn long_session_commands_are_additive() {
     assert!(summary.long_session.is_none());
     assert!(summary.fresh_state_folder.is_none());
 }
+
+#[test]
+fn projects_wire_shape() {
+    use styr_core::phone::ServerMsg;
+    use styr_core::project::Project;
+
+    let messages = [
+        (ClientMsg::Projects, json!({"type": "projects"})),
+        (
+            ClientMsg::AddProject {
+                path: "/repo".into(),
+                name: Some("Work".into()),
+            },
+            json!({"type": "add_project", "path": "/repo", "name": "Work"}),
+        ),
+        (
+            ClientMsg::RenameProject {
+                id: "p".into(),
+                name: "New name".into(),
+            },
+            json!({"type": "rename_project", "id": "p", "name": "New name"}),
+        ),
+        (
+            ClientMsg::RemoveProject { id: "p".into() },
+            json!({"type": "remove_project", "id": "p"}),
+        ),
+        (
+            ClientMsg::MoveProject {
+                id: "p".into(),
+                to: 0,
+            },
+            json!({"type": "move_project", "id": "p", "to": 0}),
+        ),
+    ];
+    for (message, value) in messages {
+        assert_eq!(serde_json::to_value(&message).unwrap(), value);
+        assert_eq!(serde_json::from_value::<ClientMsg>(value).unwrap(), message);
+    }
+    assert!(matches!(
+        serde_json::from_value::<ClientMsg>(json!({"type": "add_project", "path": "/repo"}))
+            .unwrap(),
+        ClientMsg::AddProject { name: None, .. }
+    ));
+    let project = Project {
+        id: "p".into(),
+        name: "Work".into(),
+        root: "/repo".into(),
+        sessions_open: 2,
+    };
+    let wire = json!({"type": "projects", "projects": [{"id": "p", "name": "Work", "root": "/repo", "sessions_open": 2}]});
+    assert_eq!(
+        serde_json::to_value(ServerMsg::Projects {
+            projects: vec![project.clone()]
+        })
+        .unwrap(),
+        wire
+    );
+    let ServerMsg::Projects { projects } = serde_json::from_value(wire).unwrap() else {
+        panic!()
+    };
+    assert_eq!(projects, [project]);
+    assert_eq!(
+        serde_json::to_value(Request::Projects).unwrap(),
+        json!({"op": "projects"})
+    );
+}
+
+#[test]
+fn project_is_optional_on_a_session_summary() {
+    use styr_core::ipc::SessionSummary;
+    let bare = json!({
+        "id": "s", "agent": "claude", "native_id": "native", "cwd": "/repo",
+        "shared": true, "status": "waiting", "created_ms": 1, "updated_ms": 2, "last_seq": 3
+    });
+    let mut session: SessionSummary = serde_json::from_value(bare).unwrap();
+    assert_eq!(session.project, None);
+    assert!(
+        serde_json::to_value(&session)
+            .unwrap()
+            .get("project")
+            .is_none()
+    );
+    session.project = Some("p".into());
+    let wire = serde_json::to_value(&session).unwrap();
+    assert_eq!(wire["project"], "p");
+    assert_eq!(
+        serde_json::from_value::<SessionSummary>(wire)
+            .unwrap()
+            .project,
+        session.project
+    );
+}

@@ -29,6 +29,7 @@ pub enum BusMsg {
     NotesChanged,
     /// A recurring job or one of its runs changed (docs/jobs.md).
     JobsChanged,
+    ProjectsChanged,
     UsageQueueChanged,
     BriefsChanged,
     PipelineWake,
@@ -71,6 +72,8 @@ pub(crate) mod handoff;
 mod ideas;
 #[path = "learn.rs"]
 pub(crate) mod learn;
+#[path = "projects.rs"]
+mod projects;
 #[path = "morning.rs"]
 pub(crate) mod morning;
 #[path = "notes.rs"]
@@ -177,6 +180,7 @@ pub struct Daemon {
 
 struct Inner {
     store: Store,
+    projects: projects::Projects,
     trackers: HashMap<SessionId, StatusTracker>,
     /// Ended sessions have no visible activity or pending requests. Replay
     /// their full tracker only if a hook/event changes them again.
@@ -281,6 +285,7 @@ impl Daemon {
         #[cfg(test)]
         crate::test_limits::allow_parallel_test_files();
         let mut inner = Inner {
+            projects: projects::Projects::new(store.projects()?),
             store,
             trackers: HashMap::new(),
             deferred_ended: HashSet::new(),
@@ -1192,6 +1197,7 @@ impl Daemon {
             .unwrap_or(styr_core::SessionStatus::Waiting);
         let activity = tracker.and_then(|t| t.activity());
         SessionSummary {
+            project: None,
             id: rec.id.clone(),
             agent: rec.native.agent,
             native_id: rec.native.native_id,
@@ -1273,7 +1279,7 @@ impl Daemon {
     pub fn summaries(&self, include_unshared: bool) -> Result<Vec<SessionSummary>> {
         let prices = self.token_prices();
         let parents = self.helper_parents();
-        let g = self.lock();
+        let mut g = self.lock();
         let rows = g.store.summary_rows()?;
         // One query each, instead of one per session.
         let auto_by_session: HashMap<SessionId, long_sessions::AutoFresh> = g
@@ -1319,10 +1325,12 @@ impl Daemon {
             })
             .ok();
         let mut autos = Vec::new();
-        let list: Vec<SessionSummary> = rows
+        let has_projects = !g.projects.is_empty();
+        let mut family = HashMap::new();
+        let mut list: Vec<SessionSummary> = rows
             .into_iter()
-            .filter(|r| include_unshared || r.record.shared)
-            .map(|r| {
+            .filter(|r| has_projects || include_unshared || r.record.shared)
+            .filter_map(|r| {
                 let mut s = Self::summary_base(&g, r.record);
                 Self::summary_metadata(&mut s, r.branch, r.form_title, r.size);
                 let valid = |asker: &SessionId| *asker != s.id && folders.contains_key(asker);
@@ -1351,6 +1359,12 @@ impl Daemon {
                     .cloned()
                     .or_else(|| r.started_by.filter(valid))
                     .or_else(|| prompted.filter(same_folder));
+                if has_projects {
+                    family.insert(s.id.clone(), s.helper_of.clone());
+                }
+                if !include_unshared && !s.shared {
+                    return None;
+                }
                 s.name = r.name;
                 autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_default());
                 s.checks = checks.remove(&s.id);
@@ -1378,9 +1392,16 @@ impl Daemon {
                         }
                     }
                 }
-                s
+                Some(s)
             })
             .collect();
+        if has_projects {
+            for s in &mut list {
+                s.project = g.projects.membership(&s.id, |id| {
+                    Some((folders.get(id)?.as_deref(), family.get(id)?.as_ref()))
+                });
+            }
+        }
         drop(g);
         Ok(list
             .into_iter()
@@ -1495,7 +1516,25 @@ impl Daemon {
                 None
             }
         };
-        Ok(s.map(|s| self.with_capabilities(s)))
+        Ok(s.map(|s| {
+            let mut s = self.with_capabilities(s);
+            if self.has_projects() {
+                let mut family = HashMap::new();
+                family.insert(s.id.clone(), (s.cwd.clone(), s.helper_of.clone()));
+                let mut parent = s.helper_of.clone();
+                while let Some(id) = parent.filter(|id| !family.contains_key(id)) {
+                    let record = self.lock().store.session(&id).ok().flatten();
+                    let Some(record) = record else { break };
+                    parent = self.helper_of(&id);
+                    family.insert(id, (record.cwd, parent.clone()));
+                }
+                s.project = self.lock().projects.membership(&s.id, |id| {
+                    let (folder, parent) = family.get(id)?;
+                    Some((folder.as_deref(), parent.as_ref()))
+                });
+            }
+            s
+        }))
     }
 
     pub fn notify_session_changed(&self, id: &SessionId) {
@@ -3411,6 +3450,17 @@ impl Daemon {
                     .and_then(|id| self.propose_note(&id, &text))
                     .map(|note| Response::Notes { notes: vec![note] })
             }
+            Request::Projects => self
+                .projects(true)
+                .map(|projects| Response::Projects { projects }),
+            Request::AddProject { path, name } => self
+                .add_project(&path, name.as_deref())
+                .map(|()| Response::Ok),
+            Request::RenameProject { id, name } => {
+                self.rename_project(&id, &name).map(|()| Response::Ok)
+            }
+            Request::RemoveProject { id } => self.remove_project(&id).map(|()| Response::Ok),
+            Request::MoveProject { id, to } => self.move_project(&id, to).map(|()| Response::Ok),
             Request::AllowRules => self
                 .allow_rules()
                 .map(|(rules, enabled)| Response::AllowRules { rules, enabled }),

@@ -23,7 +23,15 @@ struct NewSessionView: View {
 
     var prefillCurrentFolder = false
 
-    init(prefillCurrentFolder: Bool = false) { self.prefillCurrentFolder = prefillCurrentFolder }
+    var project: MachineProject?
+
+    init(prefillCurrentFolder: Bool = false, project: MachineProject? = nil) {
+        self.prefillCurrentFolder = prefillCurrentFolder
+        self.project = project
+        _machine = State(initialValue: project?.connection)
+        _folder = State(initialValue: project?.project.root)
+        _browsing = State(initialValue: project?.project.root)
+    }
 
     private var connection: DaemonConnection { machine ?? machines.current }
 
@@ -156,6 +164,7 @@ struct NewSessionView: View {
                         } label: {
                             Label("Use \(listing.display(listing.path))", systemImage: folder == listing.path ? "checkmark.circle.fill" : "circle")
                         }
+                        PinProjectButton(path: listing.path, connection: connection)
                         ForEach(listing.entries) { e in
                             folderRow(name: e.name, path: e.path, repo: e.isRepo, canOpen: true)
                         }
@@ -252,7 +261,7 @@ struct NewSessionView: View {
                 }
             }
             .onAppear {
-                if prefillCurrentFolder {
+                if project == nil, prefillCurrentFolder {
                     machine = machines.shortcutConnection
                     folder = machines.shortcutFolder
                     if folder == "~" { folder = connection.folders?.home }
@@ -262,13 +271,16 @@ struct NewSessionView: View {
             }
             // A machine still connecting drops the request: ask again once it's there.
             .onChange(of: connection.state) { _, state in
-                if state == .connected, connection.folders == nil { connection.listFolders(browsing) }
+                if state == .connected, project != nil || connection.folders == nil {
+                    connection.listFolders(browsing)
+                }
             }
             .onChange(of: listing?.path) { _, path in
                 showFiles = false
                 if selectNext, let path { folder = path; selectNext = false }
                 if prefillCurrentFolder, folder == nil { folder = listing?.home }
             }
+            .projectErrors(on: [connection])
             .alert("New folder", isPresented: $askNewFolder) {
                 TextField("Name", text: $newFolderName)
                     .textInputAutocapitalization(.never)
