@@ -1483,14 +1483,11 @@ fn main() -> Result<()> {
             sized,
         } => {
             let text = text.join(" ");
-            let launch_id = std::env::var("STYR_LAUNCH_ID")
-                .ok()
-                .filter(|s| !s.is_empty());
             let wait_secs = (!no_wait).then_some(timeout);
             let r = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
                 .with_timeout(None)
                 .call(&Request::Ask {
-                    launch_id,
+                    launch_id: launch_id(),
                     to,
                     text,
                     wait_secs,
