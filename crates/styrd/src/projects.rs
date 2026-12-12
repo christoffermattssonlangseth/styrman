@@ -12,7 +12,7 @@ use styr_core::project::Project;
 
 pub(super) struct Projects {
     pins: Vec<Project>,
-    by_folder: HashMap<PathBuf, Option<String>>,
+    by_folder: HashMap<PathBuf, String>,
 }
 
 impl Projects {
@@ -30,7 +30,7 @@ impl Projects {
     fn folder_project(&mut self, folder: Option<&Path>) -> Option<String> {
         let folder = folder.filter(|p| p.is_absolute())?;
         if let Some(project) = self.by_folder.get(folder) {
-            return project.clone();
+            return Some(project.clone());
         }
         let cwd = folder
             .canonicalize()
@@ -38,21 +38,32 @@ impl Projects {
         let main = cwd
             .ancestors()
             .filter(|dir| dir.join(".git").is_file())
-            .find_map(learn::linked_worktree_of)
-            .map(|(root, _)| root);
+            .find_map(|checkout| {
+                let (root, _) = learn::linked_worktree_of(checkout)?;
+                let relative = cwd.strip_prefix(checkout).ok()?;
+                Some((root.join(relative), root))
+            });
+        let external = main
+            .as_ref()
+            .is_some_and(|(_, root)| !cwd.starts_with(root));
         let project = self
             .pins
             .iter()
-            .filter(|p| cwd.starts_with(&p.root) || main.as_deref() == Some(Path::new(&p.root)))
-            .max_by_key(|p| {
-                (
-                    Path::new(&p.root).components().count(),
-                    cwd.starts_with(&p.root),
-                )
+            .filter_map(|p| {
+                let pin = Path::new(&p.root);
+                let direct = cwd.starts_with(pin);
+                let mapped = main
+                    .as_ref()
+                    .is_some_and(|(mapped, root)| pin.starts_with(root) && mapped.starts_with(pin));
+                // An external checkout follows the pins in its main checkout.
+                (direct || mapped)
+                    .then_some((p, (external && mapped, pin.components().count(), direct)))
             })
-            .map(|p| p.id.clone());
+            .max_by_key(|(_, priority)| *priority)
+            .map(|(p, _)| p.id.clone())?;
+        // A missing folder or incomplete worktree may resolve on the next lookup.
         self.by_folder.insert(folder.to_path_buf(), project.clone());
-        project
+        Some(project)
     }
 
     /// The lead's membership takes precedence so families stay together.
@@ -121,15 +132,6 @@ impl Daemon {
             pin.sessions_open = counts.remove(pin.id.as_str()).unwrap_or_default();
         }
         pins
-    }
-
-    pub(crate) fn project_root(&self, id: &str) -> Option<String> {
-        self.lock()
-            .projects
-            .pins
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.root.clone())
     }
 
     pub(crate) fn add_project(&self, path: &str, label: Option<&str>) -> Result<()> {

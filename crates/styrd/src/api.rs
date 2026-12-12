@@ -2072,13 +2072,6 @@ impl Connection {
     async fn on_client(&mut self, tx: &mut Tx, msg: ClientMsg) -> anyhow::Result<()> {
         let device = self.device.as_str().to_owned();
         let (need, session, cwd) = need(&msg);
-        let project_root = match &msg {
-            ClientMsg::RenameProject { id, .. }
-            | ClientMsg::RemoveProject { id }
-            | ClientMsg::MoveProject { id, .. } => self.daemon.project_root(id),
-            _ => None,
-        };
-        let cwd = project_root.as_deref().unwrap_or(cwd);
         let mut checks = vec![(need, session)];
         if let ClientMsg::SetBrief { send_to, .. } = &msg {
             // A goal brief is sent to every member as a message.
@@ -3256,8 +3249,10 @@ fn changes_msg(session: SessionId, c: crate::changes::Changes) -> ServerMsg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Need<'a> {
     Read,
-    /// A terminal of your own: the strongest permission (see `Daemon::check_phone_targets`).
+    /// A terminal of your own (see `Daemon::check_phone_targets`).
     Shell,
+    /// Change machine-wide settings as the owner.
+    Manage,
     Start,
     TaskEdit,
     Prompt,
@@ -3333,10 +3328,10 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::ShellResize { .. }
         | ClientMsg::CloseShell { .. } => (Need::Shell, None, ""),
         ClientMsg::CreateFolder { parent, .. } => (Need::Start, None, parent),
-        ClientMsg::AddProject { path, .. } => (Need::Start, None, path),
-        ClientMsg::RenameProject { .. }
+        ClientMsg::AddProject { .. }
+        | ClientMsg::RenameProject { .. }
         | ClientMsg::RemoveProject { .. }
-        | ClientMsg::MoveProject { .. } => (Need::Start, None, ""),
+        | ClientMsg::MoveProject { .. } => (Need::Manage, None, ""),
         ClientMsg::AddTask { folder, .. } => (Need::Start, None, folder),
         ClientMsg::UpdateTask { .. }
         | ClientMsg::CancelTask { .. }

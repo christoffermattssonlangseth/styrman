@@ -2877,11 +2877,12 @@ impl Daemon {
                     }
                     continue;
                 }
-                Need::Read | Need::TaskEdit | Need::Approve | Need::Propose => {
+                Need::Read | Need::TaskEdit | Need::Approve | Need::Propose | Need::Manage => {
                     let action = match need {
                         Need::Read => Action::Read,
                         Need::TaskEdit => Action::StartSession { cwd },
                         Need::Propose => Action::ProposeNote,
+                        Need::Manage => Action::Manage,
                         _ => Action::Approve {
                             session_owner: None,
                         },
