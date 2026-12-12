@@ -19,6 +19,7 @@ pub(crate) struct BranchRecord {
     pub tree: PathBuf,
     pub base_commit: String,
     pub checked_tip: Option<String>,
+    /// Tip and digest of the blocking report already shown to the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) blocked_review: Option<String>,
 }
@@ -510,8 +511,16 @@ impl Daemon {
                 "Not applied: the checks fail ({verdict}). Look at them, then apply again to apply anyway."
             ));
         }
+        // A repeat Apply accepts the report we already showed for this tip.
+        // Rerunning the reviewer could produce different findings for the same diff.
+        let override_review = row
+            .blocked_review
+            .as_deref()
+            .and_then(|report_id| report_id.split_once(':'))
+            .is_some_and(|(reviewed_tip, _)| reviewed_tip == tip);
         let (operation, report) = if let Some(review) = review
             && self.review_on_apply(None)?
+            && !override_review
         {
             drop(operation);
             let report = review(repo, &row.base_commit, &tip);
@@ -533,16 +542,13 @@ impl Daemon {
             let report = report?;
             if report.blocks_apply {
                 let digest = hex::encode(Sha256::digest(report.text.as_bytes()));
-                let report_id = format!("{tip}:{digest}");
-                if row.blocked_review.as_ref() != Some(&report_id) {
-                    row.blocked_review = Some(report_id);
-                    row.info.ready = true;
-                    self.lock().store.save_session_branch(row)?;
-                    return Ok(format!(
-                        "Not applied: the review found a sure high or critical issue. Fix it and recheck, or apply again to apply anyway.\n{}",
-                        report.text
-                    ));
-                }
+                row.blocked_review = Some(format!("{tip}:{digest}"));
+                row.info.ready = true;
+                self.lock().store.save_session_branch(row)?;
+                return Ok(format!(
+                    "Not applied: the review found a sure high or critical issue. Fix it and recheck, or apply again to apply anyway.\n{}",
+                    report.text
+                ));
             }
             (operation, format!("\n{}", report.text))
         } else {
@@ -829,35 +835,76 @@ mod tests {
         d.review_on_apply(Some(true)).unwrap();
         let row = start(&d, &path);
         std::fs::write(row.tree.join("tracked"), "agent\n").unwrap();
-        let apply = |text: &str| {
+        let calls = std::cell::Cell::new(0);
+        let apply = || {
             d.review_session_branch_with(
                 &row.info.session,
                 BranchAction::Apply,
                 None,
                 &[],
                 Some(&|_, _, _| {
+                    let call = calls.get();
+                    calls.set(call + 1);
                     Ok(ApplyReview {
-                        text: text.into(),
+                        text: format!("fake sure high finding {call}"),
                         blocks_apply: true,
                     })
                 }),
             )
             .unwrap()
         };
-        let blocked = apply("fake sure high finding");
+        let blocked = apply();
         assert!(blocked.message.contains("apply again to apply anyway"));
-        assert!(blocked.message.contains("fake sure high finding"));
+        assert!(blocked.message.contains("fake sure high finding 0"));
         assert_eq!(blocked.branch.review, None);
         assert!(row.tree.exists());
         assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
 
-        let changed_report = apply("a different sure high finding");
-        assert_eq!(changed_report.branch.review, None);
-        assert!(changed_report.message.contains("a different sure high finding"));
-        let applied = apply("a different sure high finding");
-        assert!(applied.message.contains("a different sure high finding"));
+        let applied = apply();
         assert_eq!(applied.branch.review, Some(JobReview::Merged));
+        assert_eq!(calls.get(), 1);
         assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "agent\n");
+    }
+
+    #[tokio::test]
+    async fn recheck_invalidates_review_override() {
+        for move_tip in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().canonicalize().unwrap();
+            repo(&path);
+            let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+            d.review_on_apply(Some(true)).unwrap();
+            let row = start(&d, &path);
+            let id = &row.info.session;
+            std::fs::write(row.tree.join("tracked"), "agent\n").unwrap();
+            let apply = || {
+                d.review_session_branch_with(
+                    id,
+                    BranchAction::Apply,
+                    None,
+                    &[],
+                    Some(&|_, _, _| {
+                        Ok(ApplyReview {
+                            text: "same sure high finding".into(),
+                            blocks_apply: true,
+                        })
+                    }),
+                )
+            };
+            let blocked = apply().unwrap();
+            assert!(blocked.message.contains("apply again to apply anyway"));
+            if move_tip {
+                std::fs::write(row.tree.join("tracked"), "later\n").unwrap();
+                commit_left_over(&row.tree, "Later").unwrap();
+                assert!(apply().unwrap_err().to_string().contains("recheck"));
+            }
+            d.review_session_branch(id, BranchAction::Recheck, None)
+                .unwrap();
+            let blocked = apply().unwrap();
+            assert!(blocked.message.contains("apply again to apply anyway"));
+            assert_eq!(blocked.branch.review, None);
+            assert_eq!(apply().unwrap().branch.review, Some(JobReview::Merged));
+        }
     }
 
     #[tokio::test]
