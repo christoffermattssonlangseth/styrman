@@ -2317,6 +2317,13 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
                 ))?;
             }
         }
+        if s.agent_updated {
+            stdout_line(format_args!(
+                "{:<10} {} was updated: restart it",
+                "",
+                agent_label(s.agent)
+            ))?;
+        }
         if let Some(c) = &s.size {
             if let Some(reason) = &c.routing_reason {
                 stdout_line(format_args!("{:<10} {reason}", ""))?;
@@ -2329,6 +2336,17 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
         }
     }
     Ok(())
+}
+
+/// The agent's name in a sentence ("Claude Code was updated").
+fn agent_label(agent: styr_core::ids::AgentKind) -> &'static str {
+    use styr_core::ids::AgentKind;
+    match agent {
+        AgentKind::Claude => "Claude Code",
+        AgentKind::Codex => "Codex",
+        AgentKind::Antigravity => "agy",
+        AgentKind::Pty => "the agent",
+    }
 }
 
 /// "haiku/low", "opus", "-": the model (and effort) a session runs with.

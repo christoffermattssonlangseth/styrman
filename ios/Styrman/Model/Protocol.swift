@@ -106,6 +106,9 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     /// Its wrapper is older than the Mac's Styrman: restarting it (reopenSession)
     /// brings the live terminal.
     var behind: Bool = false
+    /// The agent's program was replaced or moved after this session started (an
+    /// upgrade): its tool calls may fail until it restarts (reopenSession).
+    var agentUpdated: Bool = false
     /// The reasoning effort chosen from the phone, if any.
     var effort: String? = nil
     /// The session that started this one to ask it something: this is its helper.
@@ -140,6 +143,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case nativeId = "native_id", createdMs = "created_ms", updatedMs = "updated_ms", lastSeq = "last_seq"
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
         case activity, mode, outdated, effort, behind
+        case agentUpdated = "agent_updated"
         case helperOf = "helper_of"
         case project
         case askedBy = "asked_by"
@@ -177,6 +181,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         mode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? nil
         outdated = (try? c.decodeIfPresent(Bool.self, forKey: .outdated)) ?? false
         behind = (try? c.decodeIfPresent(Bool.self, forKey: .behind)) ?? false
+        agentUpdated = (try? c.decodeIfPresent(Bool.self, forKey: .agentUpdated)) ?? false
         effort = (try? c.decodeIfPresent(String.self, forKey: .effort)) ?? nil
         project = try c.decodeIfPresent(String.self, forKey: .project)
         helperOf = (try? c.decodeIfPresent(String.self, forKey: .helperOf)) ?? nil

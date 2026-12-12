@@ -56,6 +56,8 @@ pub enum BusMsg {
 
 #[path = "agent_watch.rs"]
 pub mod agent_watch;
+#[path = "agent_replaced.rs"]
+pub(crate) mod agent_replaced;
 #[path = "audit.rs"]
 pub mod audit;
 #[path = "briefs.rs"]
@@ -159,6 +161,8 @@ pub struct Daemon {
     /// Read-aloud audio for the phone (Kokoro on this Mac).
     pub speech: crate::speech::Speech,
     pub(crate) agent_watch: agent_watch::AgentWatch,
+    /// Sessions whose agent program was replaced under them (`agent_replaced.rs`).
+    pub(crate) agent_replaced: agent_replaced::Replaced,
     /// Sessions out of budget (budget.json) and their pushes.
     pub(crate) budget: Mutex<crate::budget::BudgetMem>,
     /// The project's checks after turns that changed it (`daemon/checks.rs`).
@@ -357,6 +361,7 @@ impl Daemon {
             follower: Default::default(),
             speech: Default::default(),
             agent_watch: Default::default(),
+            agent_replaced: Default::default(),
             budget: Default::default(),
             checks: Default::default(),
             jobs: Default::default(),
@@ -1222,6 +1227,7 @@ impl Daemon {
             effort: None,
             outdated: false,
             behind: false,
+            agent_updated: false,
             out_of_budget: None,
             checks: None,
             own_branch: None,
@@ -1259,6 +1265,7 @@ impl Daemon {
             s.outdated = level < styr_core::ipc::WRAPPER_LEVEL_FULL;
             s.behind = level < styr_core::ipc::WRAPPER_LEVEL;
         }
+        s.agent_updated = self.agent_replaced.is_flagged(&s.id);
         s.long_session = self.long_session_state(&s);
         s.auto_fresh = auto.enabled;
         s.fresh_state_folder = auto.state_folder;
@@ -1621,7 +1628,32 @@ impl Daemon {
 
     pub fn reap_dead_sessions(&self) -> Result<usize> {
         self.lock().store.prune_handoff_context(now_ms())?;
-        self.reap_dead_sessions_after(WRAPPER_GONE_AFTER)
+        let n = self.reap_dead_sessions_after(WRAPPER_GONE_AFTER)?;
+        if let Err(e) = self.refresh_agent_replaced() {
+            tracing::warn!("checking for updated agents: {e:#}");
+        }
+        Ok(n)
+    }
+
+    /// Flag the live sessions whose agent program was replaced or moved since the
+    /// process started, and tell the phones when a session's flag changes.
+    pub(crate) fn refresh_agent_replaced(&self) -> Result<()> {
+        let live: Vec<(SessionId, u32)> = {
+            let g = self.lock();
+            g.store
+                .sessions()?
+                .into_iter()
+                .filter(|r| {
+                    g.trackers.get(&r.id).map(|t| t.status())
+                        != Some(styr_core::SessionStatus::Done)
+                })
+                .filter_map(|r| Some((r.id, r.agent_pid?)))
+                .collect()
+        };
+        for id in self.agent_replaced.update(&live, agent_replaced::pid_replaced) {
+            let _ = self.bus.send(BusMsg::SessionChanged(id));
+        }
+        Ok(())
     }
 
     /// `gone_after`: how long a wrapper with no agent pid must be away.
@@ -4656,6 +4688,58 @@ mod tests {
         )
         .unwrap();
         d.set_sharing(&native, shared).unwrap()
+    }
+
+    /// A session whose agent's folder was renamed under it (as Homebrew does on an
+    /// upgrade) shows `agent_updated`, and the phones are told when that flips. A
+    /// daemon-level test: the reaper loop that calls this runs every 30 s.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_moved_agent_program_flags_the_session_and_notifies() {
+        let d = daemon();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("0.173.0");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy("/bin/sleep", dir.join("sleep")).unwrap();
+        let mut child = std::process::Command::new(dir.join("sleep")).arg("30").spawn().unwrap();
+        let native = NativeSessionRef::new(AgentKind::Codex, "moved");
+        let update = SessionUpdate {
+            cwd: Some(std::env::current_dir().unwrap()),
+            agent_pid: Some(child.id()),
+            ..SessionUpdate::for_native(native.clone())
+        };
+        let (id, _) = d.ingest(&update, EventSource::Daemon, vec![]).unwrap();
+        d.set_sharing(&native, true).unwrap();
+        // Wait until the process has exec'd the copy, so its image path is known.
+        for _ in 0..100 {
+            if agent_replaced::facts_of(child.id()).running_path.is_some_and(|p| p.ends_with("sleep")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut bus = d.subscribe();
+        d.refresh_agent_replaced().unwrap();
+        assert!(!d.summary(&id).unwrap().unwrap().agent_updated);
+
+        std::fs::rename(&dir, root.path().join("0.173.0.upgrading")).unwrap();
+        d.refresh_agent_replaced().unwrap();
+        let s = d.summary(&id).unwrap().unwrap();
+        assert!(s.agent_updated);
+        assert_eq!(serde_json::to_value(&s).unwrap()["agent_updated"], true);
+        let mut told = false;
+        while let Ok(msg) = bus.try_recv() {
+            told |= matches!(msg, BusMsg::SessionChanged(changed) if changed == id);
+        }
+        assert!(told, "the phones hear about the change");
+        // Unchanged on the next pass: no second notice.
+        d.refresh_agent_replaced().unwrap();
+        assert!(bus.try_recv().is_err());
+
+        let _ = child.kill();
+        let _ = child.wait();
+        // The process is gone: not flagged any more.
+        d.refresh_agent_replaced().unwrap();
+        assert!(!d.summary(&id).unwrap().unwrap().agent_updated);
     }
 
     fn reopen_fixture(d: &Daemon, native: &str, shared: bool) -> (SessionId, NativeSessionRef) {

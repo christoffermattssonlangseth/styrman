@@ -69,6 +69,16 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(ProjectFilter(projectID: "q").sessions(in: sessions) == [elsewhere])
     }
 
+    @Test func agentUpdatedDecodesWithAFalseDefault() throws {
+        let base = #""id":"A","agent":"codex","native_id":"a","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0"#
+        let updated = try decode(SessionSummary.self, "{\(base),\"agent_updated\":true}")
+        let plain = try decode(SessionSummary.self, "{\(base)}")
+        let odd = try decode(SessionSummary.self, "{\(base),\"agent_updated\":\"yes\"}")
+        #expect(updated.agentUpdated)
+        #expect(!plain.agentUpdated)
+        #expect(!odd.agentUpdated)
+    }
+
     @Test func toolCallDecodes() throws {
         let e = try decode(Event.self, event(7, #"""
         {"type":"tool_call","call":"toolu_1",

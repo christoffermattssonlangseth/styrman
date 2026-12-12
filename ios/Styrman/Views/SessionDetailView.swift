@@ -439,6 +439,9 @@ struct SessionDetailView: View {
                 if let summary, let out = summary.outOfBudget {
                     OutOfBudgetBanner(summary: summary, out: out)
                 }
+                if let summary, summary.agentUpdated {
+                    AgentUpdatedNote(summary: summary)
+                }
                 if familyHeader, let summary {
                     SessionCrewHeader(summary: summary)
                 }
@@ -901,6 +904,20 @@ struct SessionDetailView: View {
                                 Text(summary.status == .working || summary.status == .needsApproval
                                      ? "Once it's done: it's working now."
                                      : "Resumes this conversation in an up-to-date terminal.")
+                            } icon: {
+                                Image(systemName: "arrow.clockwise.circle")
+                            }
+                        }
+                        .disabled(summary.status == .working || summary.status == .needsApproval)
+                    }
+                    if summary.agentUpdated && summary.inTerminalWrapper {
+                        // The agent was upgraded under this session: the same conversation on the new one.
+                        Button { connection.reopenSession(sessionId) } label: {
+                            Label {
+                                Text("Restart: \(summary.agent.displayName) was updated")
+                                Text(summary.status == .working || summary.status == .needsApproval
+                                     ? "Once it's done: it's working now."
+                                     : "Resumes this conversation on the new version.")
                             } icon: {
                                 Image(systemName: "arrow.clockwise.circle")
                             }
@@ -3580,6 +3597,45 @@ private struct OldTerminalNote: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.white.opacity(0.06))
+    }
+}
+
+/// At the top of a session whose agent was updated underneath it: why tool calls
+/// may fail, and a way to resume the same conversation on the new version.
+private struct AgentUpdatedNote: View {
+    @Environment(DaemonConnection.self) private var connection
+    let summary: SessionSummary
+    @State private var asked = false
+
+    var body: some View {
+        let busy = summary.status == .working || summary.status == .needsApproval
+        VStack(alignment: .leading, spacing: 8) {
+            if summary.inTerminalWrapper {
+                Label("\(summary.agent.displayName) was updated. Restart this session to keep working: it resumes the same conversation.",
+                      systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote)
+                Button {
+                    asked = true
+                    connection.reopenSession(summary.id)
+                } label: {
+                    Label(asked ? "Restarting…" : "Restart", systemImage: "arrow.clockwise")
+                        .font(.footnote.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy || asked)
+                if busy {
+                    Text("Once it's done: it's working now.").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Label("\(summary.agent.displayName) was updated. Restart it from its terminal.",
+                      systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial)
+        .accessibilityIdentifier("agent-updated-note")
     }
 }
 

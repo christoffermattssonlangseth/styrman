@@ -795,6 +795,24 @@ fn long_session_commands_are_additive() {
 }
 
 #[test]
+fn agent_updated_wire_shape() {
+    use styr_core::ipc::SessionSummary;
+    let base = json!({"id":"S","agent":"codex","native_id":"n","shared":true,
+        "status":"waiting","created_ms":1,"updated_ms":2,"last_seq":3});
+    // An old daemon never sends it: false, and false is not sent.
+    let mut summary: SessionSummary = serde_json::from_value(base.clone()).unwrap();
+    assert!(!summary.agent_updated);
+    assert!(serde_json::to_value(&summary).unwrap().get("agent_updated").is_none());
+    // Set: a plain boolean.
+    summary.agent_updated = true;
+    assert_eq!(serde_json::to_value(&summary).unwrap()["agent_updated"], json!(true));
+    let mut with = base;
+    with["agent_updated"] = json!(true);
+    let parsed: SessionSummary = serde_json::from_value(with).unwrap();
+    assert!(parsed.agent_updated);
+}
+
+#[test]
 fn projects_wire_shape() {
     use styr_core::phone::ServerMsg;
     use styr_core::project::Project;

@@ -587,6 +587,7 @@ mod tests {
             effort: None,
             outdated: false,
             behind: false,
+            agent_updated: false,
             out_of_budget: None,
             checks: None,
             own_branch: None,

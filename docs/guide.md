@@ -50,6 +50,8 @@ With a hardware keyboard, opening or switching conversations puts the cursor in 
 
 This uses PATH rather than shell aliases on purpose: cmux's shell integration removes aliases before every prompt and puts its own wrappers first on PATH. Its wrappers then look up the next `claude`/`agy`/`codex` on the PATH, find Styrman's launcher, and both stay in the chain. Styrman makes sure cmux's wrapper runs only once, whichever comes first on PATH.
 
+**When the agent is updated under a running session.** If Homebrew (or another installer) replaces or moves an agent's program while a session is running, that session keeps the old process, which can no longer start its helpers: every tool call fails with "No such file or directory". Every 30 seconds Styrman compares the path each session's process was started from with where its program is now (no `--version` runs), and flags a session whose program was replaced or moved. The app then shows "<Agent> was updated" at the top of that session with a **Restart** button (also in the "…" menu), and `styr status` adds "<agent> was updated: restart it" under it. Restart resumes the same conversation on the new version; it needs the session to run in a `styr <agent>` terminal and to be idle, otherwise the note says to restart it from its terminal. This is detected on macOS only.
+
 Sessions started some other way still show up on the phone, but read-only (for agy) or with messages going through the hook route (Claude). The phone tells you which.
 
 ### Pair your phone (or Mac)
