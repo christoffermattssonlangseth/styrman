@@ -35,15 +35,15 @@ pub fn print_start(s: &QueuedStart) -> std::io::Result<()> {
         StartState::Canceled => "Canceled".into(),
         StartState::Failed => "Failed to start".into(),
     };
-    super::status_line(format_args!("{}  {} · {status}", s.id, s.title))?;
+    super::stdout_line(format_args!("{}  {} · {status}", s.id, s.title))?;
     if let Some(note) = &s.note {
-        super::status_line(format_args!("  {note}"))?;
+        super::stdout_line(format_args!("  {note}"))?;
     }
     if s.state != StartState::Started {
-        super::status_line(format_args!("  {}", s.reason))?;
+        super::stdout_line(format_args!("  {}", s.reason))?;
     }
     if s.state.pending() {
-        super::status_line(format_args!(
+        super::stdout_line(format_args!(
             "  Cancel with styr status --cancel-start {}",
             s.id
         ))?;
@@ -67,7 +67,7 @@ pub fn show(json: bool) -> Result<()> {
         bail!("unexpected response");
     };
     if json {
-        super::status_line(format_args!("{}", serde_json::to_string_pretty(&starts)?))?;
+        super::stdout_line(format_args!("{}", serde_json::to_string_pretty(&starts)?))?;
     } else {
         for s in &starts {
             print_start(s)?;

@@ -1,6 +1,27 @@
 //! `styr`: the Styrman CLI. Agent launcher (`styr claude …`), hook helper
 //! (`styr hook <agent> <event>`) and inspection commands.
 
+pub(crate) mod hook;
+pub(crate) mod launch;
+mod pty;
+
+// Keep the hook protocol and agent wrapper outside the CLI stdout policy.
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::write_stdout(format_args!($($arg)*))
+            .expect("failed printing to stdout")
+    };
+}
+
+macro_rules! println {
+    () => {
+        $crate::stdout_line(format_args!("")).expect("failed printing to stdout")
+    };
+    ($($arg:tt)*) => {
+        $crate::stdout_line(format_args!($($arg)*)).expect("failed printing to stdout")
+    };
+}
+
 mod audit;
 mod checks;
 mod cmux_access;
@@ -8,14 +29,11 @@ mod codex_hooks;
 mod deck;
 mod human_task;
 mod fixes;
-pub(crate) mod hook;
-pub(crate) mod launch;
 mod menu_probe;
 mod net;
 mod jobs;
 mod forms;
 mod night;
-mod pty;
 mod restart;
 mod results;
 mod service;
@@ -926,7 +944,15 @@ fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("hook") {
         hook::main(&argv[2..]);
     }
-    match Cli::parse().cmd {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if !error.use_stderr() => {
+            quiet_broken_pipe(error.print())?;
+            std::process::exit(error.exit_code());
+        }
+        Err(error) => error.exit(),
+    };
+    match cli.cmd {
         Cmd::Hook { .. } => unreachable!("handled above"),
         Cmd::Launch(mut args) => {
             let name = args.remove(0);
@@ -1273,7 +1299,7 @@ fn main() -> Result<()> {
                 bail!("unexpected response");
             };
             if json {
-                status_line(format_args!("{}", serde_json::to_string_pretty(&sessions)?))?;
+                stdout_line(format_args!("{}", serde_json::to_string_pretty(&sessions)?))?;
             } else {
                 print_sessions(&sessions, all)?;
                 let _ = usage_cli::show(false);
@@ -1281,7 +1307,7 @@ fn main() -> Result<()> {
                     client().call(&Request::Diagnostics)
                 {
                     for w in warnings {
-                        status_line(format_args!("\nnote: {w}"))?;
+                        stdout_line(format_args!("\nnote: {w}"))?;
                     }
                 }
             }
@@ -1457,11 +1483,14 @@ fn main() -> Result<()> {
             sized,
         } => {
             let text = text.join(" ");
+            let launch_id = std::env::var("STYR_LAUNCH_ID")
+                .ok()
+                .filter(|s| !s.is_empty());
             let wait_secs = (!no_wait).then_some(timeout);
             let r = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
                 .with_timeout(None)
                 .call(&Request::Ask {
-                    launch_id: launch_id(),
+                    launch_id,
                     to,
                     text,
                     wait_secs,
@@ -2092,19 +2121,31 @@ fn resolve_session(prefix: &str) -> Result<SessionId> {
     Ok(first.id)
 }
 
-fn status_line(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
-    use std::io::{self, Write};
-
-    match writeln!(io::stdout().lock(), "{args}") {
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+// Apply only to writes and flushes on CLI stdout.
+fn quiet_broken_pipe<T>(result: std::io::Result<T>) -> std::io::Result<T> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
         result => result,
     }
+}
+
+fn write_stdout(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    use std::io::{self, Write};
+
+    let mut out = io::stdout().lock();
+    quiet_broken_pipe(out.write_fmt(args))?;
+    // Some commands use print! with no trailing newline.
+    quiet_broken_pipe(out.flush())
+}
+
+fn stdout_line(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    write_stdout(format_args!("{args}\n"))
 }
 
 #[allow(clippy::print_literal)] // header row mirrors the data row format
 fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()> {
     if sessions.is_empty() {
-        status_line(format_args!(
+        stdout_line(format_args!(
             "{}",
             if all {
                 "no sessions yet"
@@ -2115,7 +2156,7 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
         return Ok(());
     }
     let now = now_ms();
-    status_line(format_args!(
+    stdout_line(format_args!(
         "{:<10} {:<12} {:<15} {:<7} {:>8}  {:<16} {}",
         "ID", "AGENT", "STATUS", "SHARED", "UPDATED", "MODEL", "CWD"
     ))?;
@@ -2131,7 +2172,7 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
         if s.own_branch.is_some() {
             cwd.push_str(" [own branch]");
         }
-        status_line(format_args!(
+        stdout_line(format_args!(
             "{:<10} {:<12} {:<15} {:<7} {:>8}  {:<16} {}",
             &s.id.as_str()[s.id.as_str().len().saturating_sub(8)..],
             s.agent.to_string(),
@@ -2143,7 +2184,7 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
         ))?;
         if let Some(ladder) = &s.ladder {
             if let Some(label) = ladder.label() {
-                status_line(format_args!("{:<10} {label}", ""))?;
+                stdout_line(format_args!("{:<10} {label}", ""))?;
             }
             for (index, step) in ladder.steps.iter().enumerate() {
                 let cost = step
@@ -2168,7 +2209,7 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
                         )
                     })
                     .unwrap_or_else(|| "cost unavailable".into());
-                status_line(format_args!(
+                stdout_line(format_args!(
                     "{:<10} step {}: {} · {} · {}",
                     "",
                     index + 1,
@@ -2180,9 +2221,9 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
         }
         if let Some(c) = &s.size {
             if let Some(reason) = &c.routing_reason {
-                status_line(format_args!("{:<10} {reason}", ""))?;
+                stdout_line(format_args!("{:<10} {reason}", ""))?;
             }
-            status_line(format_args!(
+            stdout_line(format_args!(
                 "{:<10} {}",
                 "",
                 c.substitution.as_deref().unwrap_or(&c.why)

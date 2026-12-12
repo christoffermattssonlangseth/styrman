@@ -156,8 +156,20 @@ fn quiet_execute() -> Result<bool> {
         .tempdir_in(&logs)?
         .keep();
     prune_logs_best_effort(&logs, &log_dir, 50);
-    let mut out = std::io::stdout().lock();
+    let mut out = CheckStdout(std::io::stdout().lock());
     quiet_run(&root, &config, &log_dir, &mut out)
+}
+
+struct CheckStdout(std::io::StdoutLock<'static>);
+
+impl std::io::Write for CheckStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        crate::quiet_broken_pipe(std::io::Write::write(&mut self.0, buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        crate::quiet_broken_pipe(std::io::Write::flush(&mut self.0))
+    }
 }
 
 fn prune_logs_best_effort(logs: &std::path::Path, current: &std::path::Path, keep: usize) {
