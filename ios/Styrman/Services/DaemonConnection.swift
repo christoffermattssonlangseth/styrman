@@ -49,7 +49,10 @@ final class DaemonConnection {
         troubleTimer = nil
         troubled = false
         trackTrouble()
-        if !isFixture { retryNow() }
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        retryNow()
     }
 
     private func trackTrouble() {
