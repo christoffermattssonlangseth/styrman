@@ -71,14 +71,23 @@ struct AllowRulesSection: View {
                 }
                 ForEach(connection.allowRules) { rule in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(LocalizedStringKey(rule.label))
-                            .font(.callout)
-                            .foregroundStyle(connection.learnApprovals ? Theme.textPrimary : Theme.textSecondary)
-                        Text("in \(rule.repoName)")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(LocalizedStringKey(rule.label))
+                                .font(.callout)
+                                .foregroundStyle(connection.learnApprovals ? Theme.textPrimary : Theme.textSecondary)
+                            Text("in \(rule.repoName)")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                        if rule.supportsWorktrees {
+                            Toggle("Also in this repo's worktrees", isOn: Binding(
+                                get: { rule.worktrees },
+                                set: { connection.setAllowRuleWorktrees(rule, on: $0) }
+                            ))
+                            .disabled(connection.state != .connected)
+                        }
                     }
-                    .accessibilityElement(children: .combine)
                     .swipeActions {
                         Button("Remove", role: .destructive) { connection.deleteAllowRule(rule) }
                     }

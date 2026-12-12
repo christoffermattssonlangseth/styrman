@@ -6,6 +6,55 @@ use styr_core::Command;
 use styr_core::event::*;
 use styr_core::ids::*;
 use styr_core::ipc::{Request, Response};
+use styr_core::phone::{AllowRule, ClientMsg};
+
+#[test]
+fn allow_rule_worktrees_wire_shape() {
+    let old = json!({
+        "id": 3, "repo": "/r", "repo_name": "r", "kind": "execute",
+        "key": "cargo test", "label": "`cargo test`", "created_ms": 1
+    });
+    let mut rule: AllowRule = serde_json::from_value(old.clone()).unwrap();
+    assert!(!rule.worktrees);
+    rule.worktrees = true;
+    let mut new = old;
+    new["worktrees"] = json!(true);
+    assert_eq!(serde_json::to_value(rule).unwrap(), new);
+
+    let old_add =
+        json!({"type": "add_allow_rule", "repo": "/r", "kind": "execute", "key": "cargo test"});
+    let add: ClientMsg = serde_json::from_value(old_add.clone()).unwrap();
+    assert!(matches!(
+        add,
+        ClientMsg::AddAllowRule {
+            worktrees: false,
+            ..
+        }
+    ));
+    let mut new_add = old_add;
+    new_add["worktrees"] = json!(true);
+    assert!(matches!(
+        serde_json::from_value(new_add).unwrap(),
+        ClientMsg::AddAllowRule {
+            worktrees: true,
+            ..
+        }
+    ));
+
+    let toggle = json!({"type": "set_allow_rule_worktrees", "id": 3, "on": true});
+    assert_eq!(
+        serde_json::to_value(ClientMsg::SetAllowRuleWorktrees { id: 3, on: true }).unwrap(),
+        toggle
+    );
+    assert!(matches!(
+        serde_json::from_value(toggle).unwrap(),
+        ClientMsg::SetAllowRuleWorktrees { id: 3, on: true }
+    ));
+    assert_eq!(
+        serde_json::to_value(Request::SetAllowRuleWorktrees { id: 3, on: false }).unwrap(),
+        json!({"op": "set_allow_rule_worktrees", "id": 3, "on": false})
+    );
+}
 
 fn roundtrip(kind: &EventKind, expected: serde_json::Value) {
     let v = serde_json::to_value(kind).unwrap();

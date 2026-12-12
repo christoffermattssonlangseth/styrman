@@ -39,6 +39,10 @@ pub enum Request {
     DeleteAllowRule {
         id: i64,
     },
+    SetAllowRuleWorktrees {
+        id: i64,
+        on: bool,
+    },
     SetLearnApprovals {
         on: bool,
     },

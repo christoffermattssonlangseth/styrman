@@ -1,13 +1,13 @@
 //! SQLite persistence for approvals that learn: how often the user allowed or
 //! denied each kind of request per repo, and their always-allow rules. The tables
-//! are created if missing on every open (`SCHEMA_LEARN` is idempotent), with no
-//! schema version of their own.
+//! are created and upgraded on open, with no schema version of their own.
 
 use super::Store;
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use styr_core::audit::{AuditEntry, AuditKind};
 
-pub(crate) const SCHEMA_LEARN: &str = r#"
+const SCHEMA_LEARN: &str = r#"
 CREATE TABLE IF NOT EXISTS approval_history (
     repo                TEXT NOT NULL,
     kind                TEXT NOT NULL,
@@ -24,9 +24,25 @@ CREATE TABLE IF NOT EXISTS allow_rules (
     kind       TEXT NOT NULL,
     key        TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
+    worktrees  INTEGER NOT NULL DEFAULT 0,
     UNIQUE (repo, kind, key)
 );
 "#;
+
+pub(crate) fn init(conn: &rusqlite::Connection) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA_LEARN)?;
+    let has_worktrees = tx
+        .prepare("SELECT 1 FROM pragma_table_info('allow_rules') WHERE name = 'worktrees'")?
+        .exists([])?;
+    if !has_worktrees {
+        tx.execute_batch(
+            "ALTER TABLE allow_rules ADD COLUMN worktrees INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 /// The user's answers to one kind of request in one repo.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,6 +60,7 @@ pub(crate) struct StoredAllowRule {
     pub kind: String,
     pub key: String,
     pub created_ms: i64,
+    pub worktrees: bool,
 }
 
 impl Store {
@@ -113,7 +130,8 @@ impl Store {
 
     pub(crate) fn allow_rules(&self) -> Result<Vec<StoredAllowRule>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, repo, kind, key, created_ms FROM allow_rules ORDER BY repo, kind, key, id",
+            "SELECT id, repo, kind, key, created_ms, worktrees
+             FROM allow_rules ORDER BY repo, kind, key, id",
         )?;
         Ok(stmt
             .query_map([], |r| {
@@ -123,6 +141,7 @@ impl Store {
                     kind: r.get(2)?,
                     key: r.get(3)?,
                     created_ms: r.get(4)?,
+                    worktrees: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -142,16 +161,35 @@ impl Store {
         kind: &str,
         key: &str,
         now_ms: i64,
+        worktrees: bool,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO allow_rules (repo, kind, key, created_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![repo, kind, key, now_ms],
+            "INSERT OR IGNORE INTO allow_rules (repo, kind, key, created_ms, worktrees)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![repo, kind, key, now_ms, worktrees],
         )?;
         Ok(self.conn.query_row(
             "SELECT id FROM allow_rules WHERE repo = ?1 AND kind = ?2 AND key = ?3",
             params![repo, kind, key],
             |r| r.get(0),
         )?)
+    }
+
+    pub(crate) fn set_allow_rule_worktrees(&mut self, id: i64, on: bool) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE allow_rules SET worktrees = ?1 WHERE id = ?2",
+            params![on, id],
+        )? != 0;
+        if updated {
+            let state = if on { "on" } else { "off" };
+            self.insert_audit(&AuditEntry::new(
+                AuditKind::AllowRule,
+                format!("always-allow rule {id}: linked worktrees {state}"),
+            ))?;
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Remove a rule; the removed one, if it existed.
@@ -191,7 +229,7 @@ mod tests {
                 .record_decision("/r", "execute", "cargo test", true, 1)
                 .unwrap();
             store
-                .add_allow_rule("/r", "execute", "cargo test", 1)
+                .add_allow_rule("/r", "execute", "cargo test", 1, false)
                 .unwrap();
             // Opening again keeps what's there.
             let store = Store::init(store.conn).unwrap();
@@ -231,15 +269,38 @@ mod tests {
     }
 
     #[test]
+    fn existing_rules_keep_their_scope_after_upgrade() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE allow_rules DROP COLUMN worktrees;
+             INSERT INTO allow_rules (id, repo, kind, key, created_ms)
+             VALUES (1, '/r', 'execute', 'cargo test', 10);",
+            )
+            .unwrap();
+        let mut store = Store::init(store.conn).unwrap();
+        let rule = &store.allow_rules().unwrap()[0];
+        assert_eq!((rule.id, rule.created_ms, rule.worktrees), (1, 10, false));
+        assert!(store.set_allow_rule_worktrees(1, true).unwrap());
+        let store = Store::init(store.conn).unwrap();
+        assert!(store.allow_rules().unwrap()[0].worktrees);
+    }
+
+    #[test]
     fn rules_add_once_list_and_delete() {
         let mut s = Store::open_in_memory().unwrap();
-        let id = s.add_allow_rule("/r", "execute", "cargo test", 5).unwrap();
+        let id = s
+            .add_allow_rule("/r", "execute", "cargo test", 5, true)
+            .unwrap();
         assert_eq!(
-            s.add_allow_rule("/r", "execute", "cargo test", 6).unwrap(),
+            s.add_allow_rule("/r", "execute", "cargo test", 6, false)
+                .unwrap(),
             id
         );
         assert!(s.has_allow_rule("/r", "execute", "cargo test").unwrap());
         assert_eq!(s.allow_rules().unwrap().len(), 1);
+        assert!(s.allow_rules().unwrap()[0].worktrees);
         assert_eq!(s.delete_allow_rule(id).unwrap().unwrap().key, "cargo test");
         assert!(s.delete_allow_rule(id).unwrap().is_none());
         assert!(!s.has_allow_rule("/r", "execute", "cargo test").unwrap());

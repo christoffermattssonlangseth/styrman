@@ -386,10 +386,13 @@ Styrman counts how you answer approvals, per repo. When you've allowed the same 
 ```sh
 styr allow            # your rules, numbered
 styr allow rm 2       # remove rule 2
+styr allow worktrees on 2  # include linked worktrees for rule 2 (off: exclude)
 styr allow off        # every request asks you again (on: back)
 ```
 
 Always-allow rules are for personal mode. In [team mode](#team-mode), workspace rules decide instead.
+
+On a rule for a repo's main checkout, turn on **Also in this repo's worktrees** to apply it in verified linked worktrees, including those outside the main checkout folder. This is off by default for each rule. Nights that opt into workspace rules also use this setting when their plan folder is a linked worktree. File approvals stay inside the active checkout.
 
 ### Review a change
 

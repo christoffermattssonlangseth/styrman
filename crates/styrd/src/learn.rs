@@ -134,6 +134,76 @@ pub(crate) fn repo_root(folder: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Verify both links between the checkout and its Git worktree metadata.
+pub(crate) fn linked_worktree_of(checkout: &Path) -> Option<(PathBuf, String)> {
+    let gitfile = checkout.canonicalize().ok()?.join(".git");
+    if !gitfile.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let contents = std::fs::read_to_string(&gitfile).ok()?;
+    let gitdir = gitfile
+        .parent()?
+        .join(
+            contents
+                .strip_prefix("gitdir: ")?
+                .trim_end_matches(['\r', '\n']),
+        )
+        .canonicalize()
+        .ok()?;
+    let worktrees = gitdir.parent()?;
+    let main_git = worktrees.parent()?;
+    if !gitdir.is_dir()
+        || worktrees.file_name()? != "worktrees"
+        || main_git.file_name()? != ".git"
+        || !main_git.is_dir()
+    {
+        return None;
+    }
+    let resolve_link = |name| {
+        let link = gitdir.join(name);
+        if !link.metadata().ok()?.is_file() {
+            return None;
+        }
+        let target = std::fs::read_to_string(link).ok()?;
+        gitdir
+            .join(target.trim_end_matches(['\r', '\n']))
+            .canonicalize()
+            .ok()
+    };
+    if resolve_link("commondir")? != main_git || resolve_link("gitdir")? != gitfile {
+        return None;
+    }
+    // A bare repository can itself be named ".git".
+    let config_file = main_git.join("config");
+    if config_file.is_file()
+        && let Ok(config) = std::fs::read_to_string(config_file)
+    {
+        let mut core = false;
+        for line in config
+            .lines()
+            .map(|line| line.split(['#', ';']).next().unwrap_or("").trim())
+        {
+            if line.starts_with('[') {
+                core = line.eq_ignore_ascii_case("[core]");
+            } else if core {
+                let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+                if key.trim_end().eq_ignore_ascii_case("bare")
+                    && !matches!(
+                        value.trim().trim_matches('"').to_ascii_lowercase().as_str(),
+                        "false" | "no" | "off" | "0" | ""
+                    )
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((
+        main_git.parent()?.to_path_buf(),
+        gitdir.file_name()?.to_string_lossy().into_owned(),
+    ))
+}
+
 pub(crate) fn repo_name(repo: &str) -> String {
     Path::new(repo)
         .file_name()
@@ -615,6 +685,7 @@ fn rule_out(rule: crate::store::learn_store::StoredAllowRule) -> AllowRule {
         kind: rule.kind,
         key: rule.key,
         created_ms: rule.created_ms,
+        worktrees: rule.worktrees,
     }
 }
 
@@ -709,30 +780,50 @@ impl Daemon {
         };
         let repo = repo_root(&folder);
         let repo_str = repo.to_string_lossy();
-        let Some(rule) = store
-            .allow_rules()?
-            .into_iter()
-            .find(|r| r.repo == repo_str && rule_matches(&r.kind, &r.key, tool, &repo))
-        else {
-            return Ok(None);
+        let rules = store.allow_rules()?;
+        let exact = rules
+            .iter()
+            .find(|r| r.repo == repo_str && rule_matches(&r.kind, &r.key, tool, &repo));
+        let (rule, worktree) = if let Some(rule) = exact {
+            (rule, None)
+        } else {
+            if !rules.iter().any(|r| r.worktrees) {
+                return Ok(None);
+            }
+            let Some((main, name)) = linked_worktree_of(&repo) else {
+                return Ok(None);
+            };
+            let Some(rule) = rules.iter().find(|r| {
+                r.worktrees
+                    && Path::new(&r.repo) == main
+                    && rule_matches(&r.kind, &r.key, tool, &repo)
+            }) else {
+                return Ok(None);
+            };
+            (rule, Some(name))
         };
         let Some(outcome) = allow_once(options) else {
             return Ok(None);
         };
-        let rule = rule_out(rule);
+        let name = repo_name(&rule.repo);
+        let label = label(&rule.kind, &rule.key, &name);
+        let scope = match worktree {
+            Some(worktree) => format!("{name} (worktree {worktree})"),
+            None => name,
+        };
         store.insert_audit(
             &AuditEntry::new(
                 AuditKind::Approve,
                 format!(
-                    "auto-allowed by your rule {} in {}: {}",
-                    rule.label, rule.repo_name, tool.title
+                    "auto-allowed by your rule {label} in {scope}: {}",
+                    tool.title
                 ),
             )
             .session(session.as_str()),
         )?;
         Ok(Some((
             outcome,
-            format!("Allowed by your rule: {} in {}", rule.label, rule.repo_name),
+            format!("Allowed by your rule: {label} in {scope}"),
             false,
         )))
     }
@@ -751,7 +842,13 @@ impl Daemon {
     }
 
     /// Make an offer an always-allow rule.
-    pub(crate) fn add_allow_rule(&self, repo: &str, kind: &str, key: &str) -> Result<()> {
+    pub(crate) fn add_allow_rule(
+        &self,
+        repo: &str,
+        kind: &str,
+        key: &str,
+        worktrees: bool,
+    ) -> Result<()> {
         ensure!(
             may_learn(kind, key),
             "Styrman never always-allows {kind} `{key}`"
@@ -769,7 +866,7 @@ impl Daemon {
         let mut g = self.lock();
         let id = g
             .store
-            .add_allow_rule(repo, kind, key, styr_core::event::now_ms())?;
+            .add_allow_rule(repo, kind, key, styr_core::event::now_ms(), worktrees)?;
         g.store.insert_audit(&AuditEntry::new(
             AuditKind::AllowRule,
             format!(
@@ -778,6 +875,15 @@ impl Daemon {
                 repo_name(repo)
             ),
         ))?;
+        Ok(())
+    }
+
+    pub(crate) fn set_allow_rule_worktrees(&self, id: i64, on: bool) -> Result<()> {
+        let mut g = self.lock();
+        ensure!(
+            g.store.set_allow_rule_worktrees(id, on)?,
+            "no always-allow rule {id}"
+        );
         Ok(())
     }
 
@@ -855,6 +961,226 @@ mod tests {
             input: json!({}),
             locations: vec![],
         }
+    }
+
+    #[test]
+    fn personal_allow_rules_can_cover_verified_linked_worktrees() {
+        use std::{fs, process::Command};
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+
+        fn git(dir: &Path, args: &[&str]) {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "protocol.file.allow=always",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        let other = base.join("other");
+        for repo in [&root, &other] {
+            fs::create_dir(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            fs::write(repo.join("tracked.txt"), "test\n").unwrap();
+            git(repo, &["add", "tracked.txt"]);
+            git(repo, &["commit", "-qm", "Initial"]);
+        }
+        let internal = root.join(".git/styrman-worktrees/internal");
+        fs::create_dir(internal.parent().unwrap()).unwrap();
+        let external = base.join("external");
+        let other_tree = base.join("other-tree");
+        for (repo, tree) in [
+            (&root, &internal),
+            (&root, &external),
+            (&other, &other_tree),
+        ] {
+            git(
+                repo,
+                &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+            );
+        }
+        let symlink = base.join("alias");
+        std::os::unix::fs::symlink(&external, &symlink).unwrap();
+        let forged = base.join("forged");
+        fs::create_dir(&forged).unwrap();
+        fs::copy(external.join(".git"), forged.join(".git")).unwrap();
+        let stale = base.join("stale");
+        fs::create_dir(&stale).unwrap();
+        fs::write(
+            stale.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                root.join(".git/worktrees/missing").display()
+            ),
+        )
+        .unwrap();
+        let mismatched = base.join("mismatched");
+        let gitdir = root.join(".git/worktrees/mismatched");
+        fs::create_dir(&mismatched).unwrap();
+        fs::create_dir(&gitdir).unwrap();
+        fs::write(
+            mismatched.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        fs::write(
+            gitdir.join("commondir"),
+            other.join(".git").as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            gitdir.join("gitdir"),
+            mismatched.join(".git").as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        git(
+            &root,
+            &[
+                "submodule",
+                "add",
+                "--quiet",
+                other.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        let unrelated = base.join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        let bare_parent = base.join("bare");
+        fs::create_dir(&bare_parent).unwrap();
+        let bare = bare_parent.join(".git");
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                root.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let bare_tree = base.join("bare-tree");
+        git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                bare_tree.to_str().unwrap(),
+            ],
+        );
+
+        let mut store = Store::open_in_memory().unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "linked-rule");
+        let (session, _) = store
+            .upsert_session(&SessionUpdate::for_native(native), 1)
+            .unwrap();
+        store.set_shared(&session.id, true, 1).unwrap();
+        let options = [PermissionOption {
+            id: "allow".into(),
+            kind: OptionKind::AllowOnce,
+            label: "Allow once".into(),
+        }];
+        let decide = |store: &Store, checkout: &Path, tool: &ToolInfo| {
+            Daemon::learned_decision(store, &session.id, Some(checkout), tool, &options).unwrap()
+        };
+        let build = bash("cargo test");
+        let root_rule = store
+            .add_allow_rule(root.to_str().unwrap(), "execute", "cargo test", 1, false)
+            .unwrap();
+        assert!(decide(&store, &internal, &build).is_none());
+        assert!(store.set_allow_rule_worktrees(root_rule, true).unwrap());
+        store
+            .add_allow_rule(
+                bare_parent.to_str().unwrap(),
+                "execute",
+                "cargo test",
+                1,
+                true,
+            )
+            .unwrap();
+
+        for (checkout, name) in [
+            (&internal, "internal"),
+            (&external, "external"),
+            (&symlink, "external"),
+        ] {
+            let (outcome, notice, _) = decide(&store, checkout, &build).expect("worktree rule");
+            assert_eq!(
+                outcome,
+                PermissionOutcome::Selected {
+                    option: "allow".into(),
+                    kind: OptionKind::AllowOnce,
+                }
+            );
+            assert_eq!(
+                notice,
+                format!("Allowed by your rule: `cargo test` in repo (worktree {name})")
+            );
+        }
+        for checkout in [
+            &forged,
+            &stale,
+            &mismatched,
+            &root.join("sub"),
+            &other_tree,
+            &bare_tree,
+            &unrelated,
+        ] {
+            assert!(decide(&store, checkout, &build).is_none(), "{checkout:?}");
+        }
+
+        store
+            .add_allow_rule(root.to_str().unwrap(), "edit", EDIT_IN_REPO, 1, true)
+            .unwrap();
+        assert!(decide(&store, &internal, &edit(&internal.join("tracked.txt"))).is_some());
+        assert!(decide(&store, &internal, &edit(&root.join("tracked.txt"))).is_none());
+
+        // An exact rule takes precedence when both rules cover the request.
+        store
+            .add_allow_rule(
+                internal.to_str().unwrap(),
+                "execute",
+                "cargo test",
+                1,
+                false,
+            )
+            .unwrap();
+        let (_, notice, _) = decide(&store, &internal, &build).unwrap();
+        assert_eq!(notice, "Allowed by your rule: `cargo test` in internal");
+        assert!(store.set_allow_rule_worktrees(root_rule, false).unwrap());
+        assert!(decide(&store, &external, &build).is_none());
+
+        let entries = store.audit_entries(0, 100, None).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.detail.contains("in repo (worktree external)"))
+        );
+        assert!(
+            entries.iter().any(|entry| entry.detail
+                == format!("always-allow rule {root_rule}: linked worktrees on"))
+        );
     }
 
     #[test]

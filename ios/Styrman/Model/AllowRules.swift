@@ -18,10 +18,26 @@ struct AllowRule: Codable, Hashable, Identifiable, Sendable {
     /// In words (Markdown): "`cargo test`", "edits inside styrman", "`WebFetch`".
     let label: String
     let createdMs: Int64
+    let worktrees: Bool
+    let supportsWorktrees: Bool
 
     enum CodingKeys: String, CodingKey {
-        case id, repo, kind, key, label
+        case id, repo, kind, key, label, worktrees
         case repoName = "repo_name", createdMs = "created_ms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int64.self, forKey: .id)
+        repo = try c.decode(String.self, forKey: .repo)
+        repoName = try c.decode(String.self, forKey: .repoName)
+        kind = try c.decode(String.self, forKey: .kind)
+        key = try c.decode(String.self, forKey: .key)
+        label = try c.decode(String.self, forKey: .label)
+        createdMs = try c.decode(Int64.self, forKey: .createdMs)
+        let scope = try c.decodeIfPresent(Bool.self, forKey: .worktrees)
+        worktrees = scope ?? false
+        supportsWorktrees = scope != nil
     }
 }
 

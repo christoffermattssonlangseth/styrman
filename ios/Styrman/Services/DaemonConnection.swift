@@ -1199,6 +1199,11 @@ final class DaemonConnection {
         send(.deleteAllowRule(id: rule.id))
     }
 
+    func setAllowRuleWorktrees(_ rule: AllowRule, on: Bool) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        send(.setAllowRuleWorktrees(id: rule.id, on: on))
+    }
+
     func setLearnApprovals(_ on: Bool) {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
         learnApprovals = on

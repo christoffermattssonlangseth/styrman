@@ -357,6 +357,62 @@ fn rules(allow: &[&str], workspace: bool) -> Unattended {
     }
 }
 
+#[test]
+fn night_personal_rules_can_follow_a_linked_plan_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (main, linked) = attempt_repo(tmp.path());
+    let attempt = tmp.path().join("attempt");
+    sh(
+        &linked,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            attempt.to_str().unwrap(),
+        ],
+    );
+    let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    let id = store
+        .add_allow_rule(main.to_str().unwrap(), "edit", "edit-in-repo", 1, false)
+        .unwrap();
+    let mut s = NightSession {
+        night: "night".into(),
+        attempt: 0,
+        agent: AgentKind::Claude,
+        worktree: attempt.clone(),
+        folder: linked.clone(),
+        rules: rules(&[], true),
+    };
+    let session = SessionId::new("night-session");
+    let edit = |path| {
+        tool(
+            ToolKind::Edit,
+            "Edit",
+            serde_json::json!({"file_path": path}),
+        )
+    };
+    let inside = edit(attempt.join("a.txt"));
+    let verdict = |s: &NightSession, store: &Store, tool: &ToolInfo| {
+        d.night_workspace_verdict(store, s, &session, tool).unwrap()
+    };
+    assert_eq!(verdict(&s, &store, &inside), None);
+    assert!(store.set_allow_rule_worktrees(id, true).unwrap());
+    assert_eq!(verdict(&s, &store, &inside), Some(true));
+    assert_eq!(verdict(&s, &store, &edit(main.join("a.txt"))), None);
+    assert_eq!(verdict(&s, &store, &edit(linked.join("a.txt"))), None);
+
+    s.rules = rules(&[], false);
+    assert_eq!(verdict(&s, &store, &inside), None);
+    s.rules = rules(&[], true);
+    assert!(store.set_allow_rule_worktrees(id, false).unwrap());
+    store
+        .add_allow_rule(linked.to_str().unwrap(), "edit", "edit-in-repo", 2, false)
+        .unwrap();
+    assert_eq!(verdict(&s, &store, &inside), Some(true));
+}
+
 // ------------------------------------------------------------------ pure parts
 
 #[test]

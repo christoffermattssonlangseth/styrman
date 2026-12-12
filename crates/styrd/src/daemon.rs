@@ -3415,6 +3415,9 @@ impl Daemon {
                 .allow_rules()
                 .map(|(rules, enabled)| Response::AllowRules { rules, enabled }),
             Request::DeleteAllowRule { id } => self.delete_allow_rule(id).map(|()| Response::Ok),
+            Request::SetAllowRuleWorktrees { id, on } => {
+                self.set_allow_rule_worktrees(id, on).map(|()| Response::Ok)
+            }
             Request::SetLearnApprovals { on } => {
                 self.set_learn_approvals(on).map(|()| Response::Ok)
             }

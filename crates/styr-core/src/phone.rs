@@ -102,6 +102,9 @@ pub struct AllowRule {
     /// In words (Markdown): "`cargo test`", "edits inside styrman", "`WebFetch`".
     pub label: String,
     pub created_ms: i64,
+    /// Also apply in verified linked worktrees of `repo`.
+    #[serde(default)]
+    pub worktrees: bool,
 }
 
 /// The user allowed the same kind of request in a repo often and never denied
@@ -377,9 +380,15 @@ pub enum ClientMsg {
         repo: String,
         kind: String,
         key: String,
+        #[serde(default)]
+        worktrees: bool,
     },
     DeleteAllowRule {
         id: i64,
+    },
+    SetAllowRuleWorktrees {
+        id: i64,
+        on: bool,
     },
     /// "Not now": don't offer this one again for a while.
     SnoozeAllowSuggestion {

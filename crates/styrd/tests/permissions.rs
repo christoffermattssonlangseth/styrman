@@ -704,6 +704,30 @@ async fn allowed_often_it_offers_a_rule_that_then_answers_for_you() {
         panic!()
     };
     assert_eq!(rules.len(), 1);
+    let id = rules[0].id;
+    assert!(!rules[0].worktrees);
+    send(
+        &mut ws,
+        json!({"type": "set_allow_rule_worktrees", "id": id, "on": true}),
+    )
+    .await;
+    loop {
+        if let ServerMsg::AllowRules { rules, enabled } = recv(&mut ws).await {
+            assert!(enabled);
+            assert_eq!(rules[0].id, id);
+            assert!(rules[0].worktrees);
+            break;
+        }
+    }
+    assert!(matches!(
+        d.call(Request::SetAllowRuleWorktrees { id, on: false })
+            .await,
+        Response::Ok
+    ));
+    let Response::AllowRules { rules, .. } = d.call(Request::AllowRules).await else {
+        panic!()
+    };
+    assert!(!rules[0].worktrees);
     d.call(Request::SetLearnApprovals { on: false }).await;
     let pending = spawn_hook(&d, command_hook("s-learn", &cwd, "cargo test"));
     let req = next_request(&mut ws).await;

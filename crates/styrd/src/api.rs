@@ -2365,10 +2365,15 @@ impl Connection {
                 self.orchestration_reply(tx, self.daemon.allow_rules_message())
                     .await
             }
-            ClientMsg::AddAllowRule { repo, kind, key } => {
+            ClientMsg::AddAllowRule {
+                repo,
+                kind,
+                key,
+                worktrees,
+            } => {
                 let reply = self
                     .daemon
-                    .add_allow_rule(&repo, &kind, &key)
+                    .add_allow_rule(&repo, &kind, &key, worktrees)
                     .and_then(|()| self.daemon.allow_rules_message());
                 self.orchestration_reply(tx, reply).await
             }
@@ -2376,6 +2381,13 @@ impl Connection {
                 let reply = self
                     .daemon
                     .delete_allow_rule(id)
+                    .and_then(|()| self.daemon.allow_rules_message());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::SetAllowRuleWorktrees { id, on } => {
+                let reply = self
+                    .daemon
+                    .set_allow_rule_worktrees(id, on)
                     .and_then(|()| self.daemon.allow_rules_message());
                 self.orchestration_reply(tx, reply).await
             }
@@ -3253,6 +3265,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         // Always-allow rules answer the owner's approvals.
         ClientMsg::AddAllowRule { .. }
         | ClientMsg::DeleteAllowRule { .. }
+        | ClientMsg::SetAllowRuleWorktrees { .. }
         | ClientMsg::SnoozeAllowSuggestion { .. }
         | ClientMsg::SetLearnApprovals { .. } => (Need::Approve, None, ""),
         // Notes too (they are rules now); members may only propose one.

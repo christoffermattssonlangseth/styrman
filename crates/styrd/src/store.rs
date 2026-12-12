@@ -483,10 +483,9 @@ impl Store {
             tx.commit()?;
         }
 
-        // Approvals that learn (decision counts per repo, always-allow rules): new
-        // tables only, created if missing on every open rather than behind a
-        // schema version, so this never competes with another change for a number.
-        conn.execute_batch(learn_store::SCHEMA_LEARN)?;
+        // Approvals that learn are created and upgraded on open, without
+        // using a schema version.
+        learn_store::init(&conn)?;
         // Checks runs ("Done, checked"), see checks_store.rs. Created if missing
         // rather than as a numbered version: a new table needs no data migration.
         conn.execute_batch(checks_store::SCHEMA)?;

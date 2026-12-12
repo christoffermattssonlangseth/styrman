@@ -212,7 +212,8 @@ enum Cmd {
         action: Option<RulesCmd>,
     },
     /// Your always-allow rules (approvals that learn): list them, `rm <n>` one,
-    /// or turn them `off` / `on` everywhere. The app offers new ones after you
+    /// extend one to linked worktrees, or turn them `off` / `on` everywhere.
+    /// The app offers new ones after you
     /// allowed the same kind of request in a repo many times.
     Allow {
         #[command(subcommand)]
@@ -602,10 +603,22 @@ enum WorkspaceRuleAction {
 enum AllowCmd {
     /// Remove a rule by its number in `styr allow`.
     Rm { number: usize },
+    /// Include or exclude linked worktrees for a rule by its number in `styr allow`.
+    Worktrees {
+        #[arg(value_enum)]
+        scope: WorktreeScope,
+        number: usize,
+    },
     /// Stop answering requests by your rules (and offering new ones).
     Off,
     /// Answer requests by your rules again.
     On,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum WorktreeScope {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -1113,8 +1126,9 @@ fn main() -> Result<()> {
                         );
                     }
                     for (n, rule) in rules.iter().enumerate() {
+                        let worktrees = if rule.worktrees { "on" } else { "off" };
                         println!(
-                            "{:>3}. {} in {}  ({})",
+                            "{:>3}. {} in {}  ({}) [worktrees: {worktrees}]",
                             n + 1,
                             rule.label,
                             rule.repo_name,
@@ -1128,6 +1142,15 @@ fn main() -> Result<()> {
                     };
                     expect_ok(call(Request::DeleteAllowRule { id: rule.id })?)?;
                     println!("Removed: {} in {}", rule.label, rule.repo_name);
+                }
+                Some(AllowCmd::Worktrees { scope, number }) => {
+                    let Some(rule) = number.checked_sub(1).and_then(|i| rules.get(i)) else {
+                        bail!("no rule {number} (see `styr allow`)");
+                    };
+                    let on = matches!(scope, WorktreeScope::On);
+                    expect_ok(call(Request::SetAllowRuleWorktrees { id: rule.id, on })?)?;
+                    let state = if on { "on" } else { "off" };
+                    println!("Linked worktrees {state} for rule {number}.");
                 }
                 Some(AllowCmd::Off) => {
                     expect_ok(call(Request::SetLearnApprovals { on: false })?)?;

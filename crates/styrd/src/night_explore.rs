@@ -2216,13 +2216,27 @@ impl Daemon {
         if !crate::daemon::learn::enabled(store)? {
             return Ok(None);
         }
+        use crate::daemon::learn::{linked_worktree_of, rule_matches};
         let folder = s.folder.to_string_lossy();
-        Ok(store
-            .allow_rules()?
+        let rules = store.allow_rules()?;
+        if rules
+            .iter()
+            .any(|r| r.repo == folder && rule_matches(&r.kind, &r.key, tool, &s.worktree))
+        {
+            return Ok(Some(true));
+        }
+        if !rules.iter().any(|r| r.worktrees) {
+            return Ok(None);
+        }
+        let Some((main, _)) = linked_worktree_of(&s.folder) else {
+            return Ok(None);
+        };
+        Ok(rules
             .iter()
             .any(|r| {
-                r.repo == folder
-                    && crate::daemon::learn::rule_matches(&r.kind, &r.key, tool, &s.worktree)
+                r.worktrees
+                    && Path::new(&r.repo) == main
+                    && rule_matches(&r.kind, &r.key, tool, &s.worktree)
             })
             .then_some(true))
     }

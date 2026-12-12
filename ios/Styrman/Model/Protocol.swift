@@ -861,8 +861,9 @@ enum ClientMsg: Encodable, Sendable {
     case postSailRun(session: String, miles: Double, coins: Int)
     case getAllowRules
     /// Make a suggestion an always-allow rule.
-    case addAllowRule(repo: String, kind: String, key: String)
+    case addAllowRule(repo: String, kind: String, key: String, worktrees: Bool = false)
     case deleteAllowRule(id: Int64)
+    case setAllowRuleWorktrees(id: Int64, on: Bool)
     /// "Not now": the Mac offers it again only after more approvals.
     case snoozeAllowSuggestion(repo: String, kind: String, key: String)
     /// Always-allow rules (and their offers) on or off on this machine.
@@ -916,7 +917,7 @@ enum ClientMsg: Encodable, Sendable {
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
-        case repo, key, pinned, job, run, sha256, worktree, action
+        case repo, key, pinned, job, run, sha256, worktree, worktrees, action
         case miles, coins, size, choice, bias, replacement, offer, fresh, enabled
         case tzOffsetMinutes = "tz_offset_minutes"
         case stateFolder = "state_folder"
@@ -1163,12 +1164,17 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(miles, forKey: .miles); try c.encode(coins, forKey: .coins)
         case .getAllowRules:
             try c.encode("get_allow_rules", forKey: .type)
-        case .addAllowRule(let repo, let kind, let key):
+        case .addAllowRule(let repo, let kind, let key, let worktrees):
             try c.encode("add_allow_rule", forKey: .type)
             try c.encode(repo, forKey: .repo); try c.encode(kind, forKey: .kind); try c.encode(key, forKey: .key)
+            if worktrees { try c.encode(worktrees, forKey: .worktrees) }
         case .deleteAllowRule(let id):
             try c.encode("delete_allow_rule", forKey: .type)
             try c.encode(id, forKey: .id)
+        case .setAllowRuleWorktrees(let id, let on):
+            try c.encode("set_allow_rule_worktrees", forKey: .type)
+            try c.encode(id, forKey: .id)
+            try c.encode(on, forKey: .on)
         case .snoozeAllowSuggestion(let repo, let kind, let key):
             try c.encode("snooze_allow_suggestion", forKey: .type)
             try c.encode(repo, forKey: .repo); try c.encode(kind, forKey: .kind); try c.encode(key, forKey: .key)

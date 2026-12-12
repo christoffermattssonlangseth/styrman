@@ -37,11 +37,14 @@ struct AllowRulesTests {
         guard case .allowRules(let rules, let enabled) = try decode(#"""
             {"type":"allow_rules","enabled":false,"rules":[
               {"id":3,"repo":"/r/styrman","repo_name":"styrman","kind":"edit","key":"edit-in-repo","label":"edits inside styrman","created_ms":1},
+              {"id":4,"repo":"/r/styrman","repo_name":"styrman","kind":"execute","key":"cargo test","label":"cargo test","created_ms":2,"worktrees":true},
               {"id":"broken"}]}
             """#)
         else { Issue.record("not allow_rules"); return }
         #expect(!enabled)
-        #expect(rules.map(\.id) == [3])
+        #expect(rules.map(\.id) == [3, 4])
+        #expect(rules.map(\.worktrees) == [false, true])
+        #expect(rules.map(\.supportsWorktrees) == [false, true])
         #expect(rules.first?.label == "edits inside styrman")
     }
 
@@ -49,6 +52,12 @@ struct AllowRulesTests {
         let add = try encode(.addAllowRule(repo: "/r", kind: "execute", key: "cargo test"))
         #expect(add["type"] as? String == "add_allow_rule")
         #expect(add["repo"] as? String == "/r" && add["kind"] as? String == "execute" && add["key"] as? String == "cargo test")
+        #expect(add["worktrees"] == nil)
+        let addWithWorktrees = try encode(.addAllowRule(repo: "/r", kind: "execute", key: "cargo test", worktrees: true))
+        #expect(addWithWorktrees["worktrees"] as? Bool == true)
+        let toggle = try encode(.setAllowRuleWorktrees(id: 9, on: false))
+        #expect(toggle["type"] as? String == "set_allow_rule_worktrees")
+        #expect(toggle["id"] as? Int == 9 && toggle["on"] as? Bool == false)
         let del = try encode(.deleteAllowRule(id: 9))
         #expect(del["type"] as? String == "delete_allow_rule" && del["id"] as? Int == 9)
         #expect(try encode(.snoozeAllowSuggestion(repo: "/r", kind: "execute", key: "k"))["type"] as? String == "snooze_allow_suggestion")
