@@ -265,6 +265,10 @@ struct SessionListView: View {
                 .navigationTitle("Styrman")
                 #if !targetEnvironment(macCatalyst)
                 .toolbar { toolbar }
+                // A solid bar: rows scroll away under it instead of showing through
+                // behind the floating glass buttons.
+                .toolbarBackground(Theme.canvas, for: .navigationBar)
+                .toolbarBackgroundVisibility(.visible, for: .navigationBar)
                 #endif
                 .waitingSheet(isPresented: $showUsage) { UsageView().macSheet(width: 520, height: 560) }
                 .waitingSheet(isPresented: $showInbox) {
