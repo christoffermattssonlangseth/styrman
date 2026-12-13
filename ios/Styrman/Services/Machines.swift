@@ -37,10 +37,15 @@ final class Machines {
         let machine: String?
         /// When the push was tapped; an unresolved request is dropped a minute later.
         let tappedAt: Date = Date()
+        /// The "Claim" button was used: claim the task once it is found, then show it.
+        let claim: Bool
 
-        init?(category: String, payload: [AnyHashable: Any]) {
+        /// `action` is the notification action identifier: "TASK_CLAIM" claims,
+        /// anything else ("TASK_OPEN", a tap on the body) just opens.
+        init?(category: String, payload: [AnyHashable: Any], action: String? = nil) {
             let task = payload["task"] as? String
-            guard category == "TASK" || (task != nil && category != "DECK"),
+            self.claim = action == "TASK_CLAIM"
+            guard category == "TASK" || category == "TASK_DUE" || (task != nil && category != "DECK"),
                   let id = (task?.isEmpty == false ? task : nil) ?? (payload["request"] as? String),
                   !id.isEmpty else { return nil }
             self.id = id

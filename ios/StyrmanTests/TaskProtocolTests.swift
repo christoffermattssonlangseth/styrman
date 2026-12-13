@@ -28,6 +28,22 @@ struct TaskProtocolTests {
         #expect(Machines.RequestedTask(category: "DECK", payload: ["request": "d1"]) == nil)
     }
 
+    @Test func taskActionsRouteToOpenOrClaim() throws {
+        let payload: [AnyHashable: Any] = ["request": "t1", "machine": "mac-2"]
+        for category in ["TASK", "TASK_DUE"] {
+            let open = try #require(Machines.RequestedTask(category: category, payload: payload, action: "TASK_OPEN"))
+            #expect(open.id == "t1" && open.machine == "mac-2" && !open.claim)
+            let claim = try #require(Machines.RequestedTask(category: category, payload: payload, action: "TASK_CLAIM"))
+            #expect(claim.id == "t1" && claim.machine == "mac-2" && claim.claim)
+            // A tap on the body behaves like Open.
+            let tap = try #require(Machines.RequestedTask(
+                category: category, payload: payload, action: "com.apple.UNNotificationDefaultActionIdentifier"))
+            #expect(!tap.claim)
+        }
+        #expect(Machines.RequestedTask(category: "TASK_DUE", payload: [:], action: "TASK_CLAIM") == nil)
+        #expect(Machines.RequestedTask(category: "DECK", payload: ["request": "d1"], action: "TASK_CLAIM") == nil)
+    }
+
     @Test func deckPushWithTaskKeyIsNotATaskPush() {
         #expect(Machines.RequestedTask(category: "DECK", payload: ["task": "t1", "request": "d1"]) == nil)
     }
