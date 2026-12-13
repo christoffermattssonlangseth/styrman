@@ -880,11 +880,18 @@ private struct InboxCard: View {
 
     private var replyBar: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if sent {
-                Label("Sent", systemImage: "checkmark.circle.fill")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(Theme.live)
-                    .transition(.opacity)
+            HStack(spacing: 8) {
+                QuickPromptButton(disabled: !session.acceptsPrompts) { prompt in
+                    if connection.sendPrompt(session: session.id, text: prompt) {
+                        withAnimation(.snappy(duration: 0.2)) { sent = true }
+                    }
+                }
+                if sent {
+                    Label("Sent", systemImage: "checkmark.circle.fill")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Theme.live)
+                        .transition(.opacity)
+                }
             }
             HStack(alignment: .bottom, spacing: 8) {
                 MessageField(placeholder: "Reply to \(session.agent.displayName)…", text: $reply,

@@ -2200,9 +2200,6 @@ struct Composer: View, Equatable {
     var agentTargets: [String] = []
     @Environment(\.scenePhase) private var scenePhase
     @State private var focusRequest = 0
-    @AppStorage(QuickPrompt.key) private var quickPrompt = QuickPrompt.defaultValue
-    @State private var editingQuickPrompt = false
-    @State private var quickPromptDraft = ""
     @State private var inputFocused = false
     @State private var text = ""
     @FocusState private var focused: Bool
@@ -2481,35 +2478,9 @@ struct Composer: View, Equatable {
 
     /// One tap sends the saved quick prompt; the text in the box is left alone.
     private var quickPromptButton: some View {
-        let prompt = QuickPrompt.text(quickPrompt)
-        return Button {
+        QuickPromptButton(disabled: status == .done || sending) { prompt in
             if connection.sendPrompt(session: sessionId, text: prompt) { armStopDelay() }
-        } label: {
-            Text(prompt)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1).truncationMode(.tail)
-                .frame(maxWidth: 140)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Theme.bubble, in: Capsule())
-                .padding(.vertical, 5)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(status == .done || sending)
-        .contextMenu {
-            Button { quickPromptDraft = prompt; editingQuickPrompt = true } label: {
-                Label("Edit quick prompt…", systemImage: "pencil")
-            }
-        }
-        .alert("Quick prompt", isPresented: $editingQuickPrompt) {
-            TextField("All good?", text: $quickPromptDraft)
-            Button("Save") { quickPrompt = QuickPrompt.edited(quickPromptDraft, keeping: prompt) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Sent with one tap, without touching what you have typed.")
-        }
-        .accessibilityLabel("Send quick prompt: \(prompt)")
     }
 
     private var composerContent: some View {

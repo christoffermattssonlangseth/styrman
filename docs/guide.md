@@ -40,7 +40,7 @@ Without a terminal to answer in, `--fix` skips the questions; `styr doctor --fix
 
 The iPhone and Mac apps: `cd ios && xcodegen && open Styrman.xcodeproj`, then Run on your iPhone, or choose scheme **Styrman** and destination **My Mac (Mac Catalyst)** to run the Mac app (session list on the left, open session on the right; Return sends, Shift-Return starts a new line, `⌘N` new session, `⌘,` settings). To build under your own Apple developer account, put your team and bundle id in `ios/Signing.local.xcconfig` (see `ios/Signing.xcconfig`). Releasing to TestFlight: [`docs/testflight.md`](testflight.md).
 
-The small capsule in the composer's top row (next to the usage line) sends a saved quick prompt, "All good?" by default, with one tap and without touching your draft; long-press it (right-click on the Mac) and choose **Edit quick prompt…** to change it (an empty edit keeps the old text).
+The small capsule in the composer's top row (next to the usage line) sends a saved quick prompt, "All good?" by default, with one tap and without touching your draft; long-press it (right-click on the Mac) and choose **Edit quick prompt…** to change it (an empty edit keeps the old text). The same key, with the same saved prompt, is also above the reply field on Inbox and brief replies.
 
 With a hardware keyboard, opening or switching conversations puts the cursor in the message composer. Use `⌘←` / `⌘→` to move to the previous or next agent in the same folder when the composer is empty; with a draft they move the text caret instead. `⌘⌥←` / `⌘⌥→` always switch agents. These commands are also in the Mac's **Go** menu and the Workbench command palette.
 

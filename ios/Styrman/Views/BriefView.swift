@@ -709,11 +709,18 @@ private struct BriefMemberRow: View {
 
     private var replyBar: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if sent {
-                Label("Sent", systemImage: "checkmark.circle.fill")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(Theme.live)
-                    .transition(.opacity)
+            HStack(spacing: 8) {
+                QuickPromptButton(disabled: !member.acceptsPrompts) { prompt in
+                    if connection.sendPrompt(session: member.id, text: prompt) {
+                        withAnimation(.snappy(duration: 0.2)) { sent = true }
+                    }
+                }
+                if sent {
+                    Label("Sent", systemImage: "checkmark.circle.fill")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Theme.live)
+                        .transition(.opacity)
+                }
             }
             HStack(alignment: .bottom, spacing: 8) {
                 MessageField(placeholder: "Reply to \(member.agent.displayName)…", text: $reply,
