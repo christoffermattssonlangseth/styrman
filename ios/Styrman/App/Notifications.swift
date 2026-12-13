@@ -97,6 +97,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                                                 options: [.authenticationRequired], icon: .init(systemImageName: "checkmark"))
         let adminDeny = UNNotificationAction(identifier: "ADMIN_DENY", title: "Deny",
                                              options: [.destructive], icon: .init(systemImageName: "xmark"))
+        // Both open the app: the task screen needs the connection, and a claim is made
+        // once the Mac holding the task is connected (see TaskNotificationRouting).
+        let taskOpen = UNNotificationAction(identifier: "TASK_OPEN", title: "Open",
+                                            options: [.foreground], icon: .init(systemImageName: "arrow.up.forward.app"))
+        let taskClaim = UNNotificationAction(identifier: "TASK_CLAIM", title: "Claim",
+                                             options: [.foreground, .authenticationRequired],
+                                             icon: .init(systemImageName: "hand.raised"))
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "TURN_REPLY", actions: [reply], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Finished", options: []),
@@ -118,8 +125,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             UNNotificationCategory(identifier: "SHARED", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "DECK", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Cards to review", options: []),
-            UNNotificationCategory(identifier: "TASK", actions: [], intentIdentifiers: [],
+            UNNotificationCategory(identifier: "TASK", actions: [taskOpen, taskClaim], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Task for you", options: []),
+            UNNotificationCategory(identifier: "TASK_DUE", actions: [taskOpen, taskClaim], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Task due", options: []),
             UNNotificationCategory(identifier: "HANDOFF", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Handed you an item", options: []),
             UNNotificationCategory(identifier: "JOB", actions: [], intentIdentifiers: [],
@@ -307,7 +316,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             }
             return
         }
-        if let task = Machines.RequestedTask(category: content.categoryIdentifier, payload: info) {
+        if let task = Machines.RequestedTask(category: content.categoryIdentifier, payload: info, action: action) {
             await MainActor.run {
                 self.pendingTask = task
                 self.openPendingTask()

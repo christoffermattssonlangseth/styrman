@@ -111,6 +111,14 @@ struct TaskNotificationRouting: ViewModifier {
             return (decision, nil)
         }
         let connection = lookup.connected[hit.0]
+        if lookup.request.claim, detail.summary.isOpen {
+            // A failed claim (someone got it first) lands in `lastError`, the usual notice;
+            // the task is shown either way, as it now stands.
+            await connection.toggleTaskClaim(detail.summary, claim: true)
+            if let fresh = try? await connection.fetchTask(detail.summary.id) {
+                return (decision, ActiveTask(task: fresh.summary, connection: connection, initialDetail: fresh))
+            }
+        }
         return (decision, ActiveTask(task: detail.summary, connection: connection, initialDetail: detail))
     }
 }
