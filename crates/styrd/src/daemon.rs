@@ -4016,6 +4016,16 @@ impl Daemon {
                         answers_path: Some(answers_path),
                     })
             }
+            req @ (Request::HumanTaskQueue { .. }
+            | Request::HumanTaskClaim { .. }
+            | Request::HumanTaskUnclaim { .. }
+            | Request::HumanTaskHandoff { .. }) => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || crate::ipc::human_task(&d, req))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+            }
             Request::HumanTaskCancel { id, launch_id } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || d.cancel_task(&id, launch_id.as_deref()))

@@ -1,7 +1,8 @@
 //! Unix-socket server for `styr` (CLI and hook helper).
 
 use crate::daemon::Daemon;
-use anyhow::{Context, Result, bail};
+use crate::daemon::{task::ClosedTaskPage, team::ClaimActor};
+use anyhow::{Context, Result, bail, ensure};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -15,6 +16,48 @@ const MAX_SOCKET_PATH: usize = 103;
 
 /// styrd's socket, once bound (a night's jail keeps agent-written code off it).
 pub(crate) static SOCKET: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn human_task(daemon: &Arc<Daemon>, req: Request) -> Result<Response> {
+    let actor = ClaimActor::LocalOwner;
+    if let Request::HumanTaskClaim { launch_id, .. }
+    | Request::HumanTaskUnclaim { launch_id, .. }
+    | Request::HumanTaskHandoff { launch_id, .. } = &req
+    {
+        // Claims act as the owner person: only from the owner's own shell.
+        ensure!(
+            launch_id.is_none(),
+            "only the machine owner may claim, release or hand off tasks (run it from your own shell)"
+        );
+    }
+    let result = match req {
+        Request::HumanTaskQueue { closed } => {
+            ensure!(
+                closed.is_none_or(|limit| limit <= 100),
+                "closed_limit must be between 0 and 100"
+            );
+            let page = closed.map(|limit| ClosedTaskPage {
+                limit,
+                before: None,
+            });
+            let (tasks, next_closed_before) = daemon.task_queue_page(None, true, page)?;
+            return Ok(Response::HumanTaskQueue {
+                tasks,
+                next_closed_before,
+            });
+        }
+        Request::HumanTaskClaim { id, .. } => daemon
+            .claim_task(actor, id)
+            .map(|claim| Response::HumanTaskClaim { claim }),
+        Request::HumanTaskUnclaim { id, .. } => daemon
+            .unclaim_task(actor, id)
+            .map(|cleared| Response::HumanTaskUnclaimed { cleared }),
+        Request::HumanTaskHandoff { id, to, note, .. } => daemon
+            .hand_off_task(actor, id, to, note)
+            .map(|claim| Response::HumanTaskClaim { claim }),
+        _ => bail!("unexpected human task request"),
+    };
+    result.map_err(|error| anyhow::Error::msg(error.1))
+}
 
 pub fn bind(socket: &Path) -> Result<UnixListener> {
     if socket.as_os_str().len() > MAX_SOCKET_PATH {

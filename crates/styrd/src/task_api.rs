@@ -1,16 +1,14 @@
 //! Additive phone HTTP API for human tasks.
 use super::{AppState, Need, authed, error, team_reply};
 use crate::daemon::task::ClosedTaskPage;
+use crate::daemon::team::ClaimActor;
 use axum::{
     Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use styr_core::{
-    task::TaskAnswer,
-    team::{ClaimItemRequest, HandOffRequest, UnclaimItemRequest},
-};
+use styr_core::task::TaskAnswer;
 
 #[derive(serde::Deserialize)]
 pub(super) struct ListQuery {
@@ -139,20 +137,7 @@ pub(super) async fn claim(
         Err(r) => return r,
     };
     tokio::task::spawn_blocking(move || {
-        let Ok(kind) = st.daemon.task_claim_kind(&id) else {
-            return error(StatusCode::NOT_FOUND, "task not found");
-        };
-        let r = st.daemon.claim_item(
-            &device,
-            ClaimItemRequest {
-                item_kind: kind,
-                item_id: id,
-            },
-        );
-        if r.is_ok() {
-            st.daemon.tasks_queue_changed();
-        }
-        team_reply(r)
+        team_reply(st.daemon.claim_task(ClaimActor::Device(&device), id))
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not update claim"))
@@ -167,20 +152,11 @@ pub(super) async fn unclaim(
         Err(r) => return r,
     };
     tokio::task::spawn_blocking(move || {
-        let Ok(kind) = st.daemon.task_claim_kind(&id) else {
-            return error(StatusCode::NOT_FOUND, "task not found");
-        };
-        let r = st.daemon.unclaim_item(
-            &device,
-            UnclaimItemRequest {
-                item_kind: kind,
-                item_id: id,
-            },
-        );
-        if matches!(r, Ok(true)) {
-            st.daemon.tasks_queue_changed();
-        }
-        team_reply(r.map(|cleared| serde_json::json!({"cleared":cleared})))
+        team_reply(
+            st.daemon
+                .unclaim_task(ClaimActor::Device(&device), id)
+                .map(|cleared| serde_json::json!({"cleared":cleared})),
+        )
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not update claim"))
@@ -200,34 +176,12 @@ pub(super) async fn handoff(
         Ok(a) => a,
         Err(r) => return r,
     };
-    let d = st.daemon.clone();
-    let task_id = id.clone();
-    let (claim, target, actor, _) = match tokio::task::spawn_blocking(move || {
-        let kind = d.task_claim_kind(&task_id).map_err(|_| {
-            crate::daemon::team::TeamError(StatusCode::NOT_FOUND, "task not found".into())
-        })?;
-        d.hand_off_item(
-            &device,
-            HandOffRequest {
-                item_kind: kind,
-                item_id: task_id,
-                to_person_id: h.to_person_id,
-                note: h.note,
-            },
+    tokio::task::spawn_blocking(move || {
+        team_reply(
+            st.daemon
+                .hand_off_task(ClaimActor::Device(&device), id, h.to_person_id, h.note),
         )
     })
     .await
-    {
-        Ok(Ok(c)) => c,
-        Ok(Err(crate::daemon::team::TeamError(status, message))) => return error(status, &message),
-        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not hand off task"),
-    };
-    st.daemon.tasks_queue_changed();
-    if target != actor {
-        let n = crate::daemon::task::task_handoff_notification(&id);
-        tokio::spawn(async move {
-            st.daemon.push_to_person(&target, &n).await;
-        });
-    }
-    Json(claim).into_response()
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not hand off task"))
 }

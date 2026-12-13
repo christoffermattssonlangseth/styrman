@@ -443,6 +443,28 @@ pub enum Request {
     HumanTaskStatus {
         id: String,
     },
+    HumanTaskQueue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        closed: Option<usize>,
+    },
+    HumanTaskClaim {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
+    HumanTaskUnclaim {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
+    HumanTaskHandoff {
+        id: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     /// Open a card deck from a folder with `items.json` (`styr deck`).
     DeckCreate {
         folder: std::path::PathBuf,
@@ -674,6 +696,17 @@ pub enum Response {
         task: crate::task::TaskSummary,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers_path: Option<PathBuf>,
+    },
+    HumanTaskQueue {
+        tasks: Vec<crate::task::TaskSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_closed_before: Option<String>,
+    },
+    HumanTaskClaim {
+        claim: crate::team::InboxClaim,
+    },
+    HumanTaskUnclaimed {
+        cleared: bool,
     },
     Deck {
         deck: crate::deck::DeckSummary,

@@ -208,6 +208,77 @@ pub(crate) fn cancel(id: String) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn queue(json: bool, closed: Option<usize>) -> Result<()> {
+    let Response::HumanTaskQueue {
+        tasks,
+        next_closed_before,
+    } = super::call(Request::HumanTaskQueue { closed })?
+    else {
+        bail!("unexpected response");
+    };
+    if json {
+        let mut output = serde_json::json!({ "tasks": tasks });
+        if let Some(cursor) = next_closed_before {
+            output["next_closed_before"] = cursor.into();
+        }
+        println!("{output}");
+        return Ok(());
+    }
+
+    if tasks.is_empty() {
+        println!("No tasks.");
+    }
+    for task in tasks {
+        let route = match task.route {
+            TaskRoute::Me => "me".into(),
+            TaskRoute::Person(id) => format!("person/{id}"),
+            TaskRoute::Team(id) => format!("team/{id}"),
+        };
+        let due = task
+            .due_ms
+            .map(styr_core::deck::rfc3339_ms)
+            .unwrap_or_else(|| "-".into());
+        let claimant = task
+            .claim
+            .map(|claim| format!("{:?} ({})", claim.claimed_by_name, claim.claimed_by))
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "{}  {:?}  {:?}  {:?}  route {}  due {}  {}/{} answered  claim {}",
+            task.id,
+            task.kind,
+            task.state,
+            task.title,
+            route,
+            due,
+            task.answered,
+            task.total,
+            claimant,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn claim(request: Request) -> Result<()> {
+    let Response::HumanTaskClaim { claim } = super::call(request)? else {
+        bail!("unexpected response");
+    };
+    println!("{}: claimed by {:?}", claim.item_id, claim.claimed_by_name);
+    Ok(())
+}
+
+pub(crate) fn unclaim(id: String) -> Result<()> {
+    let Response::HumanTaskUnclaimed { cleared } = super::call(Request::HumanTaskUnclaim {
+        id: id.clone(),
+        launch_id: super::launch_id(),
+    })?
+    else {
+        bail!("unexpected response");
+    };
+    let status = if cleared { "unclaimed" } else { "no claim" };
+    println!("{id}: {status}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +415,46 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn people_task_queue_commands_parse() {
+        use super::super::{Cli, Cmd, TaskCmd};
+        use clap::Parser;
+        let action = |args: &[&str]| {
+            let parsed =
+                Cli::try_parse_from(["styr", "task"].into_iter().chain(args.iter().copied()))
+                    .unwrap();
+            let Cmd::Task {
+                action: Some(action),
+                ..
+            } = parsed.cmd
+            else {
+                panic!("expected task subcommand");
+            };
+            action
+        };
+        assert!(matches!(
+            action(&["queue"]),
+            TaskCmd::Queue {
+                json: false,
+                closed: None
+            }
+        ));
+        assert!(matches!(
+            action(&["queue", "--json", "--closed", "0"]),
+            TaskCmd::Queue {
+                json: true,
+                closed: Some(0)
+            }
+        ));
+        assert!(matches!(action(&["claim", "abc"]), TaskCmd::Claim { id } if id == "abc"));
+        assert!(matches!(action(&["unclaim", "abc"]), TaskCmd::Unclaim { id } if id == "abc"));
+        assert!(matches!(
+            action(&["handoff", "abc", "--to", "Ann Smith", "--note", "Please review"]),
+            TaskCmd::Handoff { id, to, note: Some(note) }
+                if id == "abc" && to == "Ann Smith" && note == "Please review"
+        ));
+        assert!(Cli::try_parse_from(["styr", "task", "handoff", "abc"]).is_err());
     }
 }

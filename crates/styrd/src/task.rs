@@ -2,12 +2,14 @@
 use super::{
     Daemon,
     deck::{Record, append_answer, image_path, mime},
+    team::{ClaimActor, TeamError},
 };
 use crate::{
     policy::{Mode, Person, Role},
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
+use axum::http::StatusCode;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -21,7 +23,7 @@ use styr_core::{
     },
     event::now_ms,
     task::*,
-    team::ClaimKind,
+    team::{ClaimItemRequest, ClaimKind, HandOffRequest, InboxClaim, UnclaimItemRequest},
 };
 
 const RETAIN_MS: i64 = 30 * 86400_000;
@@ -875,17 +877,10 @@ impl Daemon {
                     options.route = TaskRoute::Person(owners[0].id.clone());
                 }
                 TaskRoute::Person(name) => {
-                    let matches: Vec<_> = g
-                        .store
-                        .people()?
-                        .into_iter()
-                        .filter(|p| p.id == *name || p.name == *name)
-                        .collect();
-                    ensure!(
-                        matches.len() == 1 && matches[0].role >= Role::Member,
-                        "select one member by name or id"
-                    );
-                    *name = matches[0].id.clone();
+                    let person = Self::task_person(&g.store, name)?
+                        .filter(|p| p.role >= Role::Member)
+                        .context("select one member by name or id")?;
+                    *name = person.id;
                     {
                         let p = poster.as_deref().context("unknown poster")?;
                         ensure!(
@@ -1043,6 +1038,18 @@ impl Daemon {
         }
         Ok((summary, r.folder.join("answers.jsonl")))
     }
+    pub(super) fn task_person(store: &Store, name: &str) -> Result<Option<Person>> {
+        let mut matches = store
+            .people()?
+            .into_iter()
+            .filter(|p| p.id == name || p.name == name);
+        Ok(matches.next().filter(|_| matches.next().is_none()))
+    }
+
+    pub(super) fn task_queue_owner(store: &Store) -> Result<Option<Person>> {
+        Ok(store.people()?.into_iter().find(|p| p.role == Role::Owner))
+    }
+
     pub(crate) fn task_queue(
         &self,
         person: Option<&Person>,
@@ -1090,10 +1097,7 @@ impl Daemon {
         // The daemon lock protects the in-memory/SQLite claim and visibility merge.
         let g = self.lock();
         let person = if local && g.store.team_mode()? == Mode::Team {
-            g.store
-                .people()?
-                .into_iter()
-                .find(|p| p.role == Role::Owner)
+            Self::task_queue_owner(&g.store)?
         } else {
             person.cloned()
         };
@@ -1132,6 +1136,73 @@ impl Daemon {
     pub(crate) fn task_claim_kind(&self, id: &str) -> Result<ClaimKind> {
         Ok(self.task_record(id)?.claim_kind())
     }
+
+    fn task_claim_kind_for_action(&self, id: &str) -> Result<ClaimKind, TeamError> {
+        self.task_claim_kind(id)
+            .map_err(|_| TeamError(StatusCode::NOT_FOUND, "task not found".into()))
+    }
+
+    pub(crate) fn claim_task(
+        &self,
+        actor: ClaimActor<'_>,
+        id: String,
+    ) -> Result<InboxClaim, TeamError> {
+        let claim = self.claim_item_as(
+            actor,
+            ClaimItemRequest {
+                item_kind: self.task_claim_kind_for_action(&id)?,
+                item_id: id,
+            },
+        )?;
+        self.tasks_queue_changed();
+        Ok(claim)
+    }
+
+    pub(crate) fn unclaim_task(
+        &self,
+        actor: ClaimActor<'_>,
+        id: String,
+    ) -> Result<bool, TeamError> {
+        let cleared = self.unclaim_item_as(
+            actor,
+            UnclaimItemRequest {
+                item_kind: self.task_claim_kind_for_action(&id)?,
+                item_id: id,
+            },
+        )?;
+        if cleared {
+            self.tasks_queue_changed();
+        }
+        Ok(cleared)
+    }
+
+    pub(crate) fn hand_off_task(
+        self: &Arc<Self>,
+        actor: ClaimActor<'_>,
+        id: String,
+        to: String,
+        note: Option<String>,
+    ) -> Result<InboxClaim, TeamError> {
+        let (claim, target, actor, _) = self.hand_off_item_as(
+            actor,
+            HandOffRequest {
+                item_kind: self.task_claim_kind_for_action(&id)?,
+                item_id: id.clone(),
+                to_person_id: to,
+                note,
+            },
+        )?;
+        self.tasks_queue_changed();
+        if target != actor {
+            let d = self.clone();
+            let notification = task_handoff_notification(&id);
+            tokio::spawn(async move {
+                d.push_to_person(&target, &notification).await;
+            });
+        }
+        Ok(claim)
+    }
+
     // Snapshot file state before taking the daemon lock. The task operation
     // guard also serializes claims with answers/cancellation.
     pub(super) fn task_claim_snapshot(&self, id: &str) -> Result<(Record<TaskItem>, usize)> {

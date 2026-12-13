@@ -241,6 +241,21 @@ access). Legacy decks retain their original team visibility and claim kind.
 If a claimant loses workspace membership or becomes a viewer, the claim no
 longer restricts the original queue; an eligible member can claim the task again.
 
+Run these commands from the owner's shell.
+
+```sh
+styr task queue [--json] [--closed N]
+styr task claim <id>
+styr task unclaim <id>
+styr task handoff <id> --to <person name or id> [--note <text>]
+```
+
+In team mode these commands act as the sole or first owner, like the CLI morning
+brief. The queue also works in personal mode. Claiming, unclaiming, and handing
+off require team mode, and an agent session cannot run them. Quote person names and notes that contain spaces.
+`--closed N` accepts 0–100 and lists the latest N tasks by close time. With
+`--json`, the queue uses the same response shape as `GET /v1/tasks`.
+
 The queue puts open tasks first, ordered by earliest due time (overdue first),
 then creation time; tasks without a due time follow dated ones. A route may
 hold at most 500 open tasks, with at most 100 open human tasks per poster

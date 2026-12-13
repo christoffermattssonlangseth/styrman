@@ -13,6 +13,24 @@ use styr_core::team::*;
 #[derive(Debug)]
 pub(crate) struct TeamError(pub StatusCode, pub String);
 
+#[derive(Clone, Copy)]
+pub(crate) enum ClaimActor<'a> {
+    Device(&'a str),
+    LocalOwner,
+}
+
+impl ClaimActor<'_> {
+    fn resolve(self, store: &Store) -> Result<Person, TeamError> {
+        match self {
+            Self::Device(device) => team_actor(store, device, false),
+            Self::LocalOwner => {
+                require_team_mode(store)?;
+                Daemon::task_queue_owner(store)?.ok_or_else(|| denied("no team owner found"))
+            }
+        }
+    }
+}
+
 impl From<anyhow::Error> for TeamError {
     fn from(error: anyhow::Error) -> Self {
         tracing::warn!(%error, "team operation failed");
@@ -849,6 +867,14 @@ impl Daemon {
         device: &str,
         req: ClaimItemRequest,
     ) -> Result<InboxClaim, TeamError> {
+        self.claim_item_as(ClaimActor::Device(device), req)
+    }
+
+    pub(super) fn claim_item_as(
+        &self,
+        actor: ClaimActor<'_>,
+        req: ClaimItemRequest,
+    ) -> Result<InboxClaim, TeamError> {
         let item_id = req.item_id.trim();
         if item_id.is_empty() {
             return Err(invalid("item_id is empty"));
@@ -864,7 +890,7 @@ impl Daemon {
             None
         };
         let g = self.lock();
-        let actor = team_actor(&g.store, device, false)?;
+        let actor = actor.resolve(&g.store)?;
         Self::check_claim_role(&actor, req.item_kind, "claim items")?;
         if let Some((r, count)) = &snapshot {
             if r.progress(*count).state != DeckState::Open
@@ -927,6 +953,14 @@ impl Daemon {
         device: &str,
         req: UnclaimItemRequest,
     ) -> Result<bool, TeamError> {
+        self.unclaim_item_as(ClaimActor::Device(device), req)
+    }
+
+    pub(super) fn unclaim_item_as(
+        &self,
+        actor: ClaimActor<'_>,
+        req: UnclaimItemRequest,
+    ) -> Result<bool, TeamError> {
         let item_id = req.item_id.trim();
         if item_id.is_empty() {
             return Err(invalid("item_id is empty"));
@@ -942,7 +976,7 @@ impl Daemon {
             None
         };
         let g = self.lock();
-        let actor = team_actor(&g.store, device, false)?;
+        let actor = actor.resolve(&g.store)?;
         Self::check_claim_role(&actor, req.item_kind, "unclaim items")?;
         if req.item_kind == ClaimKind::Task
             && !snapshot
@@ -1060,6 +1094,14 @@ impl Daemon {
         device: &str,
         req: HandOffRequest,
     ) -> Result<(InboxClaim, String, String, String), TeamError> {
+        self.hand_off_item_as(ClaimActor::Device(device), req)
+    }
+
+    pub(super) fn hand_off_item_as(
+        &self,
+        actor: ClaimActor<'_>,
+        req: HandOffRequest,
+    ) -> Result<(InboxClaim, String, String, String), TeamError> {
         let item_id = req.item_id.trim();
         if item_id.is_empty() {
             return Err(invalid("item_id is empty"));
@@ -1075,7 +1117,8 @@ impl Daemon {
             None
         };
         let mut g = self.lock();
-        let actor = team_actor(&g.store, device, false)?;
+        let local = matches!(actor, ClaimActor::LocalOwner);
+        let actor = actor.resolve(&g.store)?;
         Self::check_claim_role(&actor, req.item_kind, "hand off items")?;
         if let Some((r, count)) = &snapshot {
             if r.progress(*count).state != DeckState::Open
@@ -1102,10 +1145,14 @@ impl Daemon {
                 "open task not found".into(),
             ));
         }
-        let target = g
-            .store
-            .person(req.to_person_id.trim())?
-            .ok_or_else(|| TeamError(StatusCode::NOT_FOUND, "teammate not found".into()))?;
+        let target = if local {
+            Self::task_person(&g.store, &req.to_person_id)?
+                .ok_or_else(|| invalid("select one member by name or id"))?
+        } else {
+            g.store
+                .person(req.to_person_id.trim())?
+                .ok_or_else(|| TeamError(StatusCode::NOT_FOUND, "teammate not found".into()))?
+        };
         if req.item_kind == ClaimKind::Task
             && !snapshot
                 .as_ref()
@@ -1183,13 +1230,18 @@ impl Daemon {
     }
 }
 
-fn team_actor(store: &Store, device: &str, owner: bool) -> Result<Person, TeamError> {
+fn require_team_mode(store: &Store) -> Result<(), TeamError> {
     if store.team_mode()? != Mode::Team {
         return Err(TeamError(
             StatusCode::NOT_FOUND,
             "team mode is not enabled".into(),
         ));
     }
+    Ok(())
+}
+
+fn team_actor(store: &Store, device: &str, owner: bool) -> Result<Person, TeamError> {
+    require_team_mode(store)?;
     let person = store
         .person_for_device(device)?
         .ok_or_else(|| denied("this device isn't linked to a person"))?;

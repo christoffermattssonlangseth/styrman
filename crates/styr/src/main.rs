@@ -741,6 +741,26 @@ enum TaskCmd {
     Done { id: String, summary: Option<String> },
     /// Mark an assigned task failed.
     Fail { id: String, why: String },
+    /// Show the owner's people-task queue.
+    Queue {
+        #[arg(long)]
+        json: bool,
+        /// Include up to N recently closed tasks (0–100, default 20).
+        #[arg(long, value_name = "N")]
+        closed: Option<usize>,
+    },
+    /// Claim a people task as the owner.
+    Claim { id: String },
+    /// Return a claimed people task to its original route.
+    Unclaim { id: String },
+    /// Hand off a people task to a teammate.
+    Handoff {
+        id: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
 }
 
 fn absolute_folder(folder: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
@@ -1311,6 +1331,20 @@ fn main() -> Result<()> {
             None => human_task::create(folder, kind, to, team, due, notify, labels, json)?,
             Some(TaskCmd::Wait { id, timeout, json }) => human_task::wait(id, timeout, json)?,
             Some(TaskCmd::Cancel { id }) => human_task::cancel(id)?,
+            Some(TaskCmd::Queue { json, closed }) => human_task::queue(json, closed)?,
+            Some(TaskCmd::Claim { id }) => human_task::claim(Request::HumanTaskClaim {
+                id,
+                launch_id: launch_id(),
+            })?,
+            Some(TaskCmd::Unclaim { id }) => human_task::unclaim(id)?,
+            Some(TaskCmd::Handoff { id, to, note }) => {
+                human_task::claim(Request::HumanTaskHandoff {
+                    id,
+                    to,
+                    note,
+                    launch_id: launch_id(),
+                })?
+            }
 
             Some(TaskCmd::Add { folder, text }) => {
                 let folder = absolute_folder(folder)?.to_string_lossy().into_owned();

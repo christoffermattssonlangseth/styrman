@@ -9,6 +9,288 @@ use styr_core::{
     task::{TaskOptions, TaskRoute, TaskType},
 };
 
+async fn post_pick_task(
+    d: &Daemon,
+    root: &std::path::Path,
+    name: &str,
+    route: TaskRoute,
+    due_ms: Option<i64>,
+) -> String {
+    let folder = root.join(name);
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(
+        folder.join("items.json"),
+        r#"[{"id":"one","options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}]"#,
+    )
+    .unwrap();
+    let Response::HumanTask { task, .. } = d
+        .call(Request::HumanTaskCreate {
+            folder,
+            options: TaskOptions {
+                kind: TaskType::Pick,
+                route,
+                due_ms,
+                notify: None,
+            },
+            labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected a task");
+    };
+    task.id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_task_queue_and_claims_through_ipc() {
+    let d = Daemon::start().await;
+    let add_person = |name: &'static str, role: &'static str| {
+        let d = &d;
+        async move {
+            let Response::PersonAdded { person } = d
+                .call(Request::AddPerson {
+                    name: name.into(),
+                    role: role.into(),
+                })
+                .await
+            else {
+                panic!("expected a person");
+            };
+            person.id
+        }
+    };
+    let owner = add_person("Owner", "owner").await;
+    let member = add_person("Ann Smith", "member").await;
+    let root = tempfile::tempdir().unwrap();
+    d.call(Request::AddWorkspace {
+        path: root.path().into(),
+        name: Some("Review".into()),
+    })
+    .await;
+    for person in [&owner, &member] {
+        d.call(Request::SetWorkspacePerson {
+            workspace: "Review".into(),
+            person: person.clone(),
+            approver: false,
+            remove: false,
+        })
+        .await;
+    }
+    d.call(Request::SetTeamMode {
+        mode: "team".into(),
+    })
+    .await;
+    d.call(Request::HumanTaskRouting {
+        enabled: Some(true),
+        launch_id: None,
+    })
+    .await;
+    let post = |name, route, due| post_pick_task(&d, root.path(), name, route, due);
+    let due = now_ms() + 2 * 60 * 60 * 1000;
+    let review = TaskRoute::Team("Review".into());
+    let late = post("late", review.clone(), Some(due + 1_000)).await;
+    let undated = post("undated", TaskRoute::Me, None).await;
+    let early = post("early", review, Some(due)).await;
+    let closed = post("closed", TaskRoute::Me, Some(due - 1_000)).await;
+    let private = post("private", TaskRoute::Person("Ann Smith".into()), None).await;
+    d.call(Request::HumanTaskCancel {
+        id: closed.clone(),
+        launch_id: None,
+    })
+    .await;
+    add_person("Second owner", "owner").await;
+
+    let Response::Pairing { code, urls, .. } = d
+        .call(Request::CreatePairingFor {
+            person: owner.clone(),
+        })
+        .await
+    else {
+        panic!("expected pairing");
+    };
+    let phone: styr_core::phone::PairResponse = pair(&d, &http_base(&urls[0]), &code)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut ws = connect(&urls[0], &phone.token).await.unwrap();
+    count_tasks_changed(&mut ws, 500).await;
+
+    let queue = |closed| {
+        let d = &d;
+        async move {
+            let Response::HumanTaskQueue { tasks, .. } =
+                d.call(Request::HumanTaskQueue { closed }).await
+            else {
+                panic!("expected a queue");
+            };
+            tasks
+        }
+    };
+    let ids = |tasks: Vec<styr_core::task::TaskSummary>| {
+        tasks.into_iter().map(|t| t.id).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(queue(None).await),
+        vec![early.clone(), late.clone(), undated.clone(), closed.clone()]
+    );
+    assert_eq!(ids(queue(Some(1)).await), ids(queue(None).await));
+    assert_eq!(
+        ids(queue(Some(0)).await),
+        vec![early.clone(), late.clone(), undated.clone()]
+    );
+
+    let Response::HumanTaskClaim { claim } = d
+        .call(Request::HumanTaskClaim {
+            id: early.clone(),
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected a claim");
+    };
+    assert_eq!(claim.claimed_by, owner);
+    next_tasks_changed(&mut ws).await;
+    assert_eq!(queue(None).await[0].claim, Some(claim));
+    assert!(matches!(
+        d.call(Request::HumanTaskUnclaim {
+            id: early.clone(),
+            launch_id: None
+        })
+        .await,
+        Response::HumanTaskUnclaimed { cleared: true }
+    ));
+    next_tasks_changed(&mut ws).await;
+    assert!(queue(None).await[0].claim.is_none());
+    assert!(matches!(
+        d.call(Request::HumanTaskUnclaim {
+            id: early.clone(),
+            launch_id: None
+        })
+        .await,
+        Response::HumanTaskUnclaimed { cleared: false }
+    ));
+
+    let Response::HumanTaskClaim { claim } = d
+        .call(Request::HumanTaskHandoff {
+            id: early.clone(),
+            to: "Ann Smith".into(),
+            note: Some("Please review".into()),
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected a handoff");
+    };
+    assert_eq!(claim.claimed_by, member);
+    let note = claim.notes.last().unwrap();
+    assert_eq!(note.text, "Please review");
+    assert_eq!(note.author_id, owner);
+    next_tasks_changed(&mut ws).await;
+    assert_eq!(
+        ids(queue(Some(0)).await),
+        vec![late.clone(), undated.clone()]
+    );
+
+    let Response::HumanTaskClaim { claim } = d
+        .call(Request::HumanTaskHandoff {
+            id: late.clone(),
+            to: member.clone(),
+            note: None,
+            launch_id: None,
+        })
+        .await
+    else {
+        panic!("expected a handoff by id");
+    };
+    assert_eq!(claim.claimed_by, member);
+    assert!(claim.notes.is_empty());
+    let client = styr_core::ipc::Client::new(&d.paths.socket);
+    let request = Request::HumanTaskClaim {
+        id: early.clone(),
+        launch_id: Some("agent-launch".into()),
+    };
+    let agent = tokio::task::spawn_blocking(move || client.call(&request))
+        .await
+        .unwrap();
+    assert!(
+        matches!(agent, Err(styr_core::ipc::IpcError::Remote(message)) if message.starts_with("only the machine owner")),
+        "an agent session must not claim as the owner"
+    );
+    assert_eq!(ids(queue(None).await), vec![undated, closed]);
+    let Response::Pairing { code, .. } = d.call(Request::CreatePairingFor { person: member }).await
+    else {
+        panic!("expected pairing");
+    };
+    let member_phone: styr_core::phone::PairResponse = pair(&d, &http_base(&urls[0]), &code)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_queue = reqwest::Client::new()
+        .get(format!("{}/v1/tasks", http_base(&urls[0])))
+        .bearer_auth(member_phone.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let tasks = serde_json::from_value(member_queue["tasks"].clone()).unwrap();
+    assert_eq!(ids(tasks), vec![early, late, private]);
+    drop(ws);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_task_queue_works_but_claims_require_team_mode() {
+    use styr_core::ipc::{Client, IpcError};
+
+    let d = Daemon::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let id = post_pick_task(&d, root.path(), "personal", TaskRoute::Me, None).await;
+    let Response::HumanTaskQueue { tasks, .. } =
+        d.call(Request::HumanTaskQueue { closed: None }).await
+    else {
+        panic!("expected a queue");
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].id, id);
+
+    for request in [
+        Request::HumanTaskClaim {
+            id: id.clone(),
+            launch_id: None,
+        },
+        Request::HumanTaskUnclaim {
+            id: id.clone(),
+            launch_id: None,
+        },
+        Request::HumanTaskHandoff {
+            id,
+            to: "Ann".into(),
+            note: None,
+            launch_id: None,
+        },
+    ] {
+        let client = Client::new(&d.paths.socket);
+        let result = tokio::task::spawn_blocking(move || client.call(&request))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Err(IpcError::Remote(message)) if message == "team mode is not enabled")
+        );
+    }
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_phone_api_and_legacy_deck_share_answers() {
     let d = Daemon::start().await;
@@ -736,7 +1018,11 @@ fn pick_folder(name: &str, items: usize) -> tempfile::TempDir {
     let items: Vec<Value> = (0..items)
         .map(|i| json!({"id":format!("i{i}"),"options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}))
         .collect();
-    std::fs::write(f.path().join("items.json"), serde_json::to_vec(&items).unwrap()).unwrap();
+    std::fs::write(
+        f.path().join("items.json"),
+        serde_json::to_vec(&items).unwrap(),
+    )
+    .unwrap();
     let _ = name;
     f
 }
