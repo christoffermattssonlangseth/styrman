@@ -473,8 +473,12 @@ struct SessionDetailView: View {
             // push the oldest out at the top: that moves what you're reading. Counted
             // in the rows drawn: text first folds steps and remarks into a turn's work
             // line, so counting the history's rows drew extra rows in at the top.
-            .onChange(of: rowCount(timeline, summary: summary)) { old, new in
-                if !atBottom, new > old { shown += new - old }
+            // Watched in its own view: reading the rows here made this whole view re-run
+            // with every rebuild of the timeline.
+            .background {
+                RowGrowthWatcher(timeline: timeline, textFirst: textFirst, status: summary?.status) { added in
+                    if !atBottom { shown += added }
+                }
             }
             // Switching sessions without recreating the ScrollView: land at the bottom.
             .onChange(of: sessionId) { _, _ in
@@ -519,11 +523,6 @@ struct SessionDetailView: View {
         .equatable()
         .environment(\.terminalLook, terminalLook)
         .environment(\.terminalFont, terminalSize.font)
-    }
-
-    /// How many rows the conversation has in the current look (what `shown` counts).
-    private func rowCount(_ timeline: SessionTimeline, summary: SessionSummary?) -> Int {
-        ConversationRows.rowCount(timeline, textFirst: textFirst, status: summary?.status)
     }
 
     /// The session whose goal brief this one shares: its asker, if it's a helper.
@@ -1079,6 +1078,23 @@ struct SessionDetailView: View {
                 }
             }
         }
+    }
+}
+
+/// Reports how many rows the conversation gained (in the current look). It is the
+/// only reader of the row lists besides `ConversationRows`, so the session view's
+/// body doesn't depend on them.
+private struct RowGrowthWatcher: View {
+    let timeline: SessionTimeline
+    let textFirst: Bool
+    let status: SessionStatus?
+    let grew: (Int) -> Void
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            .onChange(of: ConversationRows.rowCount(timeline, textFirst: textFirst, status: status)) { old, new in
+                if new > old { grew(new - old) }
+            }
     }
 }
 
