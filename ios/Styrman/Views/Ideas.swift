@@ -362,7 +362,7 @@ struct IdeasList: View {
         }
         .padding(.vertical, 2)
         .swipeActions {
-            Button("Delete", role: .destructive) { store.remove(idea) }
+            Button("Delete", role: .destructive) { store.remove(idea) }.tint(.red)
         }
     }
 

@@ -110,6 +110,7 @@ struct NotesSections: View {
                 Button(role: .destructive) { connection.deleteNote(note) } label: {
                     Label("Delete", systemImage: "trash")
                 }
+                .tint(.red)
             }
         }
         .swipeActions(edge: .leading) {

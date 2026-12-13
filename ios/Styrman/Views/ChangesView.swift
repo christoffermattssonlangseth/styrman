@@ -229,7 +229,7 @@ struct ChangesSheet: View {
                 .accessibilityLabel("Comment on \(c.place.replacingOccurrences(of: "`", with: "")): \(c.text)")
                 .accessibilityHint("Edit the comment")
                 .swipeActions {
-                    Button("Delete", role: .destructive) { review.comments.removeAll { $0.id == c.id } }
+                    Button("Delete", role: .destructive) { review.comments.removeAll { $0.id == c.id } }.tint(.red)
                 }
                 .contextMenu {
                     Button("Edit", systemImage: "pencil") {

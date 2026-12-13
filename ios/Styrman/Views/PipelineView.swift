@@ -134,6 +134,7 @@ struct PipelineView: View {
                                     } label: {
                                         Label("Cancel", systemImage: "xmark.circle")
                                     }
+                                    .tint(.red)
                                 }
                             }
                             .onMove { source, destination in
@@ -244,6 +245,7 @@ struct PipelineView: View {
             } label: {
                 Label("Cancel", systemImage: "xmark.circle")
             }
+            .tint(.red)
         }
     }
 

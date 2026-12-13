@@ -1220,6 +1220,7 @@ struct SessionListView: View {
             Button(s.status == .done ? "Remove" : "Stop sharing", role: .destructive) {
                 connection.stopSharing(s.id)
             }
+            .tint(.red)
             if s.canEnd {
                 Button("End") { ending = s }.tint(.orange)
             }

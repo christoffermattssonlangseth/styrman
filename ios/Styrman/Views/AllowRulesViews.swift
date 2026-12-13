@@ -89,7 +89,7 @@ struct AllowRulesSection: View {
                         }
                     }
                     .swipeActions {
-                        Button("Remove", role: .destructive) { connection.deleteAllowRule(rule) }
+                        Button("Remove", role: .destructive) { connection.deleteAllowRule(rule) }.tint(.red)
                     }
                     .contextMenu {
                         Button("Remove", systemImage: "trash", role: .destructive) { connection.deleteAllowRule(rule) }

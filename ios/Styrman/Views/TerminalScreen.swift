@@ -509,7 +509,7 @@ struct TerminalsSheet: View {
                                     }
                                 }
                                 .swipeActions {
-                                    Button("Close", role: .destructive) { machine.closeShell(shell.id) }
+                                    Button("Close", role: .destructive) { machine.closeShell(shell.id) }.tint(.red)
                                 }
                                 .contextMenu {
                                     Button("Close terminal", systemImage: "xmark.circle", role: .destructive) {
