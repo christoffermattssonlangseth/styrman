@@ -1,7 +1,12 @@
 //! CLI for folder-backed tasks (the pipeline task commands are unchanged).
 use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
 use std::{
-    path::PathBuf,
+    collections::BTreeMap,
+    fmt::Write,
+    fs::File,
+    io::{BufRead, BufReader, ErrorKind},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use styr_core::{
@@ -54,7 +59,7 @@ pub(crate) fn create(
         due_ms: due.as_deref().map(due_ms).transpose()?,
         notify: notify.as_deref().map(super::resolve_session).transpose()?,
     };
-    let Response::HumanTask { task } = super::call(Request::HumanTaskCreate {
+    let Response::HumanTask { task, .. } = super::call(Request::HumanTaskCreate {
         folder,
         options,
         labels,
@@ -72,43 +77,36 @@ pub(crate) fn create(
 }
 
 fn wait_status(
-    mut status: impl FnMut() -> Result<TaskSummary>,
+    mut status: impl FnMut() -> Result<(TaskSummary, Option<PathBuf>)>,
     timeout: Duration,
     interval: Duration,
-) -> Result<(TaskSummary, bool)> {
+) -> Result<(TaskSummary, Option<PathBuf>, bool)> {
     let started = Instant::now();
     loop {
-        let task = status()?;
+        let (task, answers_path) = status()?;
         let timed_out = started.elapsed() >= timeout;
         if task.state != DeckState::Open || timed_out {
             let timed_out = timed_out && task.state == DeckState::Open;
-            return Ok((task, timed_out));
+            return Ok((task, answers_path, timed_out));
         }
         std::thread::sleep(interval.min(timeout.saturating_sub(started.elapsed())));
     }
 }
 
 pub(crate) fn wait(id: String, timeout: u64, json: bool) -> Result<()> {
-    let (task, timed_out) = wait_status(
+    let (task, answers_path, timed_out) = wait_status(
         || {
-            let Response::HumanTask { task } =
+            let Response::HumanTask { task, answers_path } =
                 super::call(Request::HumanTaskStatus { id: id.clone() })?
             else {
                 bail!("unexpected response");
             };
-            Ok(task)
+            Ok((task, answers_path))
         },
         Duration::from_secs(timeout),
         Duration::from_millis(500),
     )?;
-    if json {
-        println!("{}", serde_json::to_string(&task)?);
-    } else {
-        println!(
-            "{}: {}/{} answered ({:?})",
-            task.id, task.answered, task.total, task.state
-        );
-    }
+    print!("{}", wait_output(&task, answers_path.as_deref(), json)?);
     if task.state == DeckState::Done {
         return Ok(());
     }
@@ -124,8 +122,82 @@ pub(crate) fn wait(id: String, timeout: u64, json: bool) -> Result<()> {
     );
 }
 
+fn read_answers(path: Option<&Path>) -> Result<Vec<Value>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut answers = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.with_context(|| format!("reading {}", path.display()))?;
+        if let Ok(Value::Object(answer)) = serde_json::from_str::<Value>(&line) {
+            answers.push(Value::Object(answer));
+        }
+    }
+    Ok(answers)
+}
+
+fn wait_output(task: &TaskSummary, path: Option<&Path>, json: bool) -> Result<String> {
+    let answers = read_answers(path)?;
+    if json {
+        let mut result = serde_json::to_value(task)?;
+        result["answers_path"] = serde_json::to_value(path)?;
+        result["answers"] = Value::Array(answers);
+        return Ok(format!("{result}\n"));
+    }
+
+    let mut output = format!(
+        "{}: {}/{} answered ({:?})\n",
+        task.id, task.answered, task.total, task.state
+    );
+    let mut current = BTreeMap::new();
+    for line in &answers {
+        let Some(id) = line["id"].as_str() else {
+            continue;
+        };
+        if let Some(answer) = line.get("answer") {
+            if answer.is_null() {
+                current.remove(id);
+            } else {
+                current.insert(id, answer);
+            }
+        } else if let Some(label) = line.get("label") {
+            if label.as_str() == Some(styr_core::deck::UNSET) {
+                current.remove(id);
+            } else {
+                current.insert(id, label);
+            }
+        }
+    }
+    const MAX_LISTED: usize = 10;
+    for (id, answer) in current.iter().take(MAX_LISTED) {
+        let id = short_answer(&Value::from(*id));
+        let answer = short_answer(answer);
+        writeln!(output, "  {id}: {answer}")?;
+    }
+    if let Some(path) = path {
+        if current.len() > MAX_LISTED {
+            writeln!(output, "  (more in {})", path.display())?;
+        }
+    }
+    Ok(output)
+}
+
+fn short_answer(value: &Value) -> String {
+    let text = value.to_string();
+    if let Some((end, _)) = text.char_indices().nth(160) {
+        format!("{}…", &text[..end])
+    } else {
+        text
+    }
+}
+
 pub(crate) fn cancel(id: String) -> Result<()> {
-    let Response::HumanTask { task } = super::call(Request::HumanTaskCancel {
+    let Response::HumanTask { task, .. } = super::call(Request::HumanTaskCancel {
         id,
         launch_id: super::launch_id(),
     })?
@@ -159,14 +231,17 @@ mod tests {
     #[test]
     fn wait_polls_until_done_or_timeout() {
         let mut polls = 0;
-        let (s, timeout) = wait_status(
+        let (s, _, timeout) = wait_status(
             || {
                 polls += 1;
-                Ok(task(if polls == 3 {
-                    DeckState::Done
-                } else {
-                    DeckState::Open
-                }))
+                Ok((
+                    task(if polls == 3 {
+                        DeckState::Done
+                    } else {
+                        DeckState::Open
+                    }),
+                    None,
+                ))
             },
             Duration::from_secs(1),
             Duration::from_millis(1),
@@ -175,8 +250,8 @@ mod tests {
         assert_eq!(polls, 3);
         assert_eq!(s.state, DeckState::Done);
         assert!(!timeout);
-        let (s, timeout) = wait_status(
-            || Ok(task(DeckState::Open)),
+        let (s, _, timeout) = wait_status(
+            || Ok((task(DeckState::Open), None)),
             Duration::from_millis(5),
             Duration::from_millis(1),
         )
@@ -189,6 +264,29 @@ mod tests {
         );
         assert!(due_ms("yesterday").is_err());
     }
+
+    #[test]
+    fn wait_json_includes_answer_log_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("answers.jsonl");
+        let lines = [
+            serde_json::json!({"id":"x","answer":"a","at":"t","by":"human"}),
+            serde_json::json!({"id":"x","answer":null,"at":"t","by":"human"}),
+            serde_json::json!({"id":"y","label":"yes","at":"t","by":"human"}),
+        ];
+        let log = format!("{}\n{}\n{}\n{{", lines[0], lines[1], lines[2]);
+        std::fs::write(&path, log).unwrap();
+        let task = task(DeckState::Done);
+        let json: Value =
+            serde_json::from_str(&wait_output(&task, Some(&path), true).unwrap()).unwrap();
+        assert_eq!(json["id"], task.id);
+        assert_eq!(json["answers_path"], serde_json::json!(path));
+        assert_eq!(json["answers"], serde_json::json!(lines));
+        let plain = wait_output(&task, Some(&path), false).unwrap();
+        assert!(plain.contains(r#""y": "yes""#));
+        assert!(!plain.contains(r#""x":"#));
+    }
+
     #[test]
     fn human_task_and_pipeline_cli_coexist() {
         use clap::Parser;

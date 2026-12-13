@@ -601,9 +601,21 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
     match category {
         None => true,
         Some(
-            "PERMISSION" | "PERMISSION_REMINDER" | "QUESTION" | "TURN_FAILED" | "ADMIN"
-            | "AGENT_UPDATE" | "DECK" | "TASK" | "HANDOFF" | "BRIEF" | "BUDGET" | "JOB"
-            | "USAGE_DECISION" | "USAGE_RESULT",
+            "PERMISSION"
+            | "PERMISSION_REMINDER"
+            | "QUESTION"
+            | "TURN_FAILED"
+            | "ADMIN"
+            | "AGENT_UPDATE"
+            | "DECK"
+            | "TASK"
+            | "TASK_DUE"
+            | "HANDOFF"
+            | "BRIEF"
+            | "BUDGET"
+            | "JOB"
+            | "USAGE_DECISION"
+            | "USAGE_RESULT",
         ) => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
@@ -666,12 +678,17 @@ impl Daemon {
                 self.can_receive_admin(&d.id)
             } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
                 self.can_receive_usage(&d.id, n.request.as_deref())
-            } else if n.category == Some("TASK") {
+            } else if matches!(n.category, Some("TASK" | "TASK_DUE")) {
                 let daemon = self.clone();
                 let device = d.id.clone();
                 let id = n.request.clone();
+                let due = n.category == Some("TASK_DUE");
                 tokio::task::spawn_blocking(move || {
-                    id.is_some_and(|id| daemon.can_receive_task_push(&device, &id).unwrap_or(false))
+                    id.is_some_and(|id| {
+                        daemon
+                            .can_receive_task_push(&device, &id, due)
+                            .unwrap_or(false)
+                    })
                 })
                 .await
                 .unwrap_or(false)
@@ -793,12 +810,17 @@ impl Daemon {
             if !self.direct_push_allowed(&d.id, n.category) {
                 continue;
             }
-            if n.category == Some("TASK") {
+            if matches!(n.category, Some("TASK" | "TASK_DUE")) {
                 let daemon = self.clone();
                 let device = d.id.clone();
                 let id = n.request.clone();
+                let due = n.category == Some("TASK_DUE");
                 if !tokio::task::spawn_blocking(move || {
-                    id.is_some_and(|id| daemon.can_receive_task_push(&device, &id).unwrap_or(false))
+                    id.is_some_and(|id| {
+                        daemon
+                            .can_receive_task_push(&device, &id, due)
+                            .unwrap_or(false)
+                    })
                 })
                 .await
                 .unwrap_or(false)
@@ -1126,6 +1148,8 @@ mod tests {
         assert!(wants(&needs_you, Some("PERMISSION_REMINDER")));
         assert!(!wants(&off, Some("PERMISSION_REMINDER")));
         assert!(wants(&needs_you, Some("TURN_FAILED")));
+        assert!(wants(&needs_you, Some("TASK_DUE")));
+        assert!(!wants(&off, Some("TASK_DUE")));
         assert!(!wants(&needs_you, Some("TURN")));
         assert!(!wants(&needs_you, Some("SHARED")));
         // A job run that's ready or failed waits for you: not a finished turn.

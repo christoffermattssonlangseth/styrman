@@ -23,7 +23,7 @@ async fn task_phone_api_and_legacy_deck_share_answers() {
     .unwrap();
     std::fs::write(folder.path().join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
     let labels = DeckLabels::parse("right=yes,left=no").unwrap();
-    let Response::HumanTask { task } = d
+    let Response::HumanTask { task, .. } = d
         .call(Request::HumanTaskCreate {
             folder: folder.path().into(),
             options: TaskOptions {
@@ -107,7 +107,7 @@ async fn task_phone_api_and_legacy_deck_share_answers() {
             .count(),
         1
     );
-    let Response::HumanTask { task } = d.call(Request::HumanTaskStatus { id: task.id }).await
+    let Response::HumanTask { task, .. } = d.call(Request::HumanTaskStatus { id: task.id }).await
     else {
         panic!("expected task")
     };
@@ -254,7 +254,7 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
             )
             .unwrap();
             std::fs::write(folder.join("report.txt"), b"private review").unwrap();
-            let Response::HumanTask { task } = d
+            let Response::HumanTask { task, .. } = d
                 .call(Request::HumanTaskCreate {
                     folder,
                     options: TaskOptions {
@@ -625,7 +625,7 @@ async fn task_wait_and_notify_through_ipc_and_a_fake_terminal() {
         .iter()
         .find(|s| s.native_id == "fake-task-agent")
         .unwrap();
-    let Response::HumanTask { task } = d
+    let Response::HumanTask { task, .. } = d
         .call(Request::HumanTaskCreate {
             folder: folder.path().into(),
             options: TaskOptions {
@@ -644,7 +644,7 @@ async fn task_wait_and_notify_through_ipc_and_a_fake_terminal() {
     let status = || Request::HumanTaskStatus {
         id: task.id.clone(),
     };
-    let Response::HumanTask { task: open } = d.call(status()).await else {
+    let Response::HumanTask { task: open, .. } = d.call(status()).await else {
         panic!("status");
     };
     assert_eq!(open.state, DeckState::Open);
@@ -670,10 +670,21 @@ async fn task_wait_and_notify_through_ipc_and_a_fake_terminal() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let Response::HumanTask { task: done } = d.call(status()).await else {
+    let Response::HumanTask {
+        task: done,
+        answers_path: Some(answers_path),
+    } = d.call(status()).await
+    else {
         panic!("status");
     };
     assert_eq!(done.state, DeckState::Done);
+    assert_eq!(
+        answers_path,
+        folder.path().canonicalize().unwrap().join("answers.jsonl")
+    );
+    let line: Value =
+        serde_json::from_str(&std::fs::read_to_string(answers_path).unwrap()).unwrap();
+    assert_eq!(line["answer"], "b");
     let Response::TypePrompt { text } = tokio::time::timeout(Duration::from_secs(10), wrapper)
         .await
         .unwrap()
@@ -682,6 +693,7 @@ async fn task_wait_and_notify_through_ipc_and_a_fake_terminal() {
         panic!("expected terminal notification");
     };
     assert!(text.contains(&task.id) && text.contains("answers.jsonl"));
+    assert!(text.contains(r#""one": "b""#));
     d.stop().await;
 }
 
@@ -749,7 +761,7 @@ async fn task_queue_changes_are_pushed_to_phones_and_coalesced() {
     assert_eq!(count_tasks_changed(&mut ws, 600).await, 0);
 
     let folder = pick_folder("burst", 12);
-    let Response::HumanTask { task } = d
+    let Response::HumanTask { task, .. } = d
         .call(Request::HumanTaskCreate {
             folder: folder.path().into(),
             options: pick_options(),
@@ -794,7 +806,7 @@ async fn task_queue_changes_are_pushed_to_phones_and_coalesced() {
 
     // Cancel: pushed.
     let folder = pick_folder("cancel", 1);
-    let Response::HumanTask { task } = d
+    let Response::HumanTask { task, .. } = d
         .call(Request::HumanTaskCreate {
             folder: folder.path().into(),
             options: pick_options(),
@@ -847,7 +859,7 @@ async fn claiming_and_releasing_a_task_pushes_a_queue_change() {
         .await
         .unwrap();
     let folder = pick_folder("claim", 1);
-    let Response::HumanTask { task } = d
+    let Response::HumanTask { task, .. } = d
         .call(Request::HumanTaskCreate {
             folder: folder.path().into(),
             options: pick_options(),
@@ -880,7 +892,7 @@ async fn task_due_time_refreshes_the_phone_without_closing_the_task() {
     let mut ws = connect(&ws_url, &token).await.unwrap();
     let folder = pick_folder("due", 1);
     let due = now_ms() + 1800;
-    let Response::HumanTask { task } = d
+    let Response::HumanTask { task, .. } = d
         .call(Request::HumanTaskCreate {
             folder: folder.path().into(),
             options: TaskOptions {
@@ -930,7 +942,7 @@ async fn closed_tasks_can_be_paged_without_losing_ties_or_open_tasks() {
     let mut closed = Vec::new();
     let closed_ms = now_ms() - 60_000;
     for _ in 0..22 {
-        let Response::HumanTask { task } = d
+        let Response::HumanTask { task, .. } = d
             .call(Request::HumanTaskCreate {
                 folder: folder.path().into(),
                 options: pick_options(),
@@ -941,7 +953,7 @@ async fn closed_tasks_can_be_paged_without_losing_ties_or_open_tasks() {
         else {
             panic!("expected task");
         };
-        let Response::HumanTask { task } = d
+        let Response::HumanTask { task, .. } = d
             .call(Request::HumanTaskCancel {
                 id: task.id,
                 launch_id: None,
@@ -963,7 +975,7 @@ async fn closed_tasks_can_be_paged_without_losing_ties_or_open_tasks() {
         std::fs::rename(update, path).unwrap();
         closed.push(task.id);
     }
-    let Response::HumanTask { task: open } = d
+    let Response::HumanTask { task: open, .. } = d
         .call(Request::HumanTaskCreate {
             folder: folder.path().into(),
             options: pick_options(),

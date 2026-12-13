@@ -3999,16 +3999,22 @@ impl Daemon {
                         let _ = tokio::task::spawn_blocking(move || d.notify_task(&id)).await;
                         me.push_task(&summary).await;
                     });
-                    Response::HumanTask { task }
+                    Response::HumanTask {
+                        task,
+                        answers_path: None,
+                    }
                 })
             }
             Request::HumanTaskStatus { id } => {
                 let d = self.clone();
-                tokio::task::spawn_blocking(move || d.task_status(&id))
+                tokio::task::spawn_blocking(move || d.task_status_with_path(&id))
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r)
-                    .map(|task| Response::HumanTask { task })
+                    .map(|(task, answers_path)| Response::HumanTask {
+                        task,
+                        answers_path: Some(answers_path),
+                    })
             }
             Request::HumanTaskCancel { id, launch_id } => {
                 let d = self.clone();
@@ -4016,7 +4022,10 @@ impl Daemon {
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r)
-                    .map(|task| Response::HumanTask { task })
+                    .map(|task| Response::HumanTask {
+                        task,
+                        answers_path: None,
+                    })
             }
             Request::HumanTaskRouting { enabled, launch_id } => {
                 let d = self.clone();

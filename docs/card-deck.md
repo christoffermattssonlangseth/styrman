@@ -110,18 +110,30 @@ item prompts or `task.json` is also a legacy deck and works with the existing sw
 Use `styr deck` to always post a legacy deck.
 
 A due time is RFC 3339 including the timezone (e.g. `2026-12-12T09:00:00+01:00`),
-or Unix epoch milliseconds. Due times do not cancel work.
+or Unix epoch milliseconds. A task stays open when it becomes overdue. It expires
+seven days after the later of creation and its due time. A task without a due
+time expires seven days after creation.
+
+Open tasks get a `TASK_DUE` push about one hour before they are due if they were
+created more than an hour ahead. They get another when they become overdue.
+Each notice is sent at most once across daemon restarts. The claimant receives
+it when there is one. Otherwise, it follows the task's posting route and
+recipient rules. `TASK` and `TASK_DUE` pushes carry the task ID in `request`.
+
 The wait command polls the daemon and exits when all items are answered, a deck
-is cancelled, expires, or its timeout elapses (default 600 seconds); non-completion exits
-nonzero. It prints the latest TaskSummary (with `--json`) rather than the
-individual answers, which the posting tool reads from the original folder.
+is cancelled or expires, or its timeout elapses (default 600 seconds). It exits
+nonzero if the task did not complete. Plain output includes a short list of current answers. With `--json`,
+the task summary includes `answers_path` and an `answers` array containing the
+objects from `answers.jsonl` in log order, including edits and undos.
+
 `--notify <session>` must resolve the posting agent's own shared, prompt-capable
-Styrman session. On completion the daemon sends one short prompt pointing to
-the answer file via the normal queued prompt path, including if the posting
-tool edits the log itself. It also reports cancellation or expiry. Delivery
-and permanent failure (the session ended or disappeared) are persisted, so
-no repeated prompts or retries for gone sessions. The file and wait command
-remain the source of truth. Open human tasks expire after seven days;
+Styrman session. The daemon sends a prompt on completion, cancellation or expiry,
+including if the posting tool edits the log itself. It also sends a one-time notice
+if the task becomes overdue while open. Completion and overdue prompts include
+the answer file path and up to about 4 KB of current answers. The daemon records
+completion delivery and permanent failure (the session ended or disappeared).
+The file and wait command remain the source of truth.
+
 `styr task cancel <id>` closes an open task (owner or poster only).
 Closed tasks cannot be answered again. Closed task records and their
 claims/notes are pruned after 30 days, leaving the original folder and
@@ -307,6 +319,6 @@ swipe is presented as cancelled; ordinary legacy decks do not expire.
 
 ### Later phases
 
-Generic app screens (including native Mac), markup/drawing, watched drop folders,
+Markup/drawing, watched drop folders,
 HTTP/agent-tool posting, quality controls (gold items, agreement, random order,
 provenance), and the training loop with night runs remain follow-up work.

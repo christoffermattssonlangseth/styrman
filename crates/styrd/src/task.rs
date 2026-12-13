@@ -28,6 +28,37 @@ const RETAIN_MS: i64 = 30 * 86400_000;
 const MAX_OPEN: usize = 500;
 const MAX_OPEN_PER_POSTER: usize = 100;
 const MAX_NOTIFY_ATTEMPTS: u8 = 5;
+const HOUR_MS: i64 = 3_600_000;
+const PROMPT_ANSWERS_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deadline {
+    DueSoon,
+    Overdue,
+}
+
+struct DeadlineNotice {
+    id: String,
+    deadline: Deadline,
+    poster: Option<styr_core::ids::SessionId>,
+}
+
+impl DeadlineNotice {
+    fn notification(&self) -> crate::push::Notification {
+        crate::push::Notification {
+            title: "Styrman".into(),
+            body: match self.deadline {
+                Deadline::DueSoon => "A task is due in 1 hour",
+                Deadline::Overdue => "A task is overdue",
+            }
+            .into(),
+            session: None,
+            category: Some("TASK_DUE"),
+            collapse_id: Some(format!("task-due-{}", self.id)),
+            request: Some(self.id.clone()),
+        }
+    }
+}
 
 pub(crate) struct ClosedTaskPage {
     pub limit: usize,
@@ -344,6 +375,27 @@ impl Record<TaskItem> {
         }
         answers
     }
+
+    fn answer_excerpt(&self) -> String {
+        let path = self.folder.join("answers.jsonl");
+        let answers = self.current();
+        let mut excerpt = format!("Answers are in {}.", path.display());
+        let mut remaining = PROMPT_ANSWERS_BYTES;
+        for item in &self.items {
+            let Some(answer) = answers.get(&item.id) else {
+                continue;
+            };
+            let line = format!("\n{}: {answer}", Value::from(item.id.as_str()));
+            if line.len() > remaining {
+                excerpt.push_str(&line[..line.floor_char_boundary(remaining)]);
+                excerpt.push_str(&format!("\n(more in {})", path.display()));
+                break;
+            }
+            excerpt.push_str(&line);
+            remaining -= line.len();
+        }
+        excerpt
+    }
     fn summary_with_count(&self, store: &Store, count: usize) -> Result<TaskSummary> {
         let progress = self.progress(count);
         let opt = self.options();
@@ -459,17 +511,36 @@ impl Daemon {
 
     pub(crate) async fn run_task_deadlines(
         self: Arc<Self>,
-        mut stop: tokio::sync::watch::Receiver<bool>,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) {
-        let mut checked_through = now_ms();
+        self.run_task_deadlines_with_push(stop, |daemon, notification| {
+            tokio::spawn(async move {
+                daemon.push_to_devices(&notification, true).await;
+            });
+        })
+        .await;
+    }
+
+    async fn run_task_deadlines_with_push(
+        self: Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+        push: impl Fn(Arc<Self>, crate::push::Notification),
+    ) {
         while !*stop.borrow() {
             let daemon = self.clone();
             let scan =
-                tokio::task::spawn_blocking(move || daemon.scan_task_deadlines(checked_through))
-                    .await;
+                tokio::task::spawn_blocking(move || daemon.scan_task_deadlines(now_ms())).await;
             let delay = match scan {
-                Ok(Ok((through, next))) => {
-                    checked_through = through;
+                Ok(Ok((next, notices))) => {
+                    for notice in notices {
+                        push(self.clone(), notice.notification());
+                        if let Some(session) = notice.poster {
+                            let daemon = self.clone();
+                            tokio::task::spawn_blocking(move || {
+                                daemon.notify_task_overdue(&notice.id, &session);
+                            });
+                        }
+                    }
                     next.map(|ms| Duration::from_millis(ms.saturating_sub(now_ms()).max(0) as u64))
                 }
                 Ok(Err(error)) => {
@@ -495,32 +566,76 @@ impl Daemon {
         }
     }
 
-    fn scan_task_deadlines(&self, checked_through: i64) -> Result<(i64, Option<i64>)> {
+    fn scan_task_deadlines(&self, now: i64) -> Result<(Option<i64>, Vec<DeadlineNotice>)> {
         let _operation = self.tasks.operation.lock().unwrap();
-        let now = now_ms();
         let mut next = None;
-        let mut became_due = false;
+        let mut notices = Vec::new();
         for mut r in self.task_records()? {
             if !r.is_human_task() || r.cancelled || r.closed_state.is_some() {
                 continue;
             }
-            let expiry = r.expiry_ms();
-            let due = r.task.as_ref().and_then(|options| options.due_ms);
-            if expiry <= now || due.is_some_and(|ms| checked_through < ms && ms <= now) {
-                let count = self.task_count(&r, false);
-                self.close_observed(&mut r, count)?;
-                if r.closed_state.is_some() {
-                    continue;
+            match self.observe_task_deadline(&mut r, now) {
+                Ok((deadline, notice)) => {
+                    next = next.into_iter().chain(deadline).min();
+                    notices.extend(notice);
                 }
-                became_due = true;
+                Err(error) => {
+                    tracing::warn!(task = %r.id, %error, "could not observe task deadline");
+                    next = next.into_iter().chain([now.saturating_add(30_000)]).min();
+                }
             }
-            let deadline = due.filter(|ms| *ms > now).unwrap_or(expiry).min(expiry);
-            next = Some(next.map_or(deadline, |ms: i64| ms.min(deadline)));
         }
-        if became_due {
+        if notices.iter().any(|n| n.deadline == Deadline::Overdue) {
             self.broadcast_tasks_changed();
         }
-        Ok((now, next))
+        Ok((next, notices))
+    }
+
+    fn observe_task_deadline(
+        &self,
+        r: &mut Record<TaskItem>,
+        now: i64,
+    ) -> Result<(Option<i64>, Option<DeadlineNotice>)> {
+        let expiry = r.expiry_ms();
+        let options = r.options();
+        let due = options.due_ms;
+        let reminder = due
+            .map(|ms| ms.saturating_sub(HOUR_MS))
+            .filter(|ms| r.created_ms < *ms && !r.due_soon_sent);
+        let deadline = match due {
+            Some(ms) if now >= ms && !r.overdue_sent => Some(Deadline::Overdue),
+            Some(ms) if now < ms && reminder.is_some_and(|at| now >= at) => Some(Deadline::DueSoon),
+            _ => None,
+        };
+        if expiry <= now || deadline.is_some() {
+            let count = self.task_count(r, false);
+            self.close_observed(r, count)?;
+            if r.closed_state.is_some() {
+                return Ok((None, None));
+            }
+        }
+        let notice = if let Some(deadline) = deadline {
+            match deadline {
+                Deadline::DueSoon => r.due_soon_sent = true,
+                Deadline::Overdue => r.overdue_sent = true,
+            }
+            // Reserve the notice on disk before dispatch so a restart can't repeat it.
+            self.save_deck(r)?;
+            Some(DeadlineNotice {
+                id: r.id.clone(),
+                deadline,
+                poster: options.notify.filter(|_| deadline == Deadline::Overdue),
+            })
+        } else {
+            None
+        };
+        let next = reminder
+            .into_iter()
+            .chain(due)
+            .chain([expiry])
+            .filter(|ms| *ms > now)
+            .min();
+        Ok((next, notice))
     }
 
     // Legacy decks can also be reached through the human-task API. Keep that
@@ -568,6 +683,8 @@ impl Daemon {
                 notified: r.notified,
                 notify_failed: r.notify_failed,
                 notify_attempts: r.notify_attempts,
+                due_soon_sent: r.due_soon_sent,
+                overdue_sent: r.overdue_sent,
                 human_task: r.human_task,
                 poster: r.poster,
                 sender: r.sender,
@@ -823,6 +940,8 @@ impl Daemon {
             notified: false,
             notify_failed: false,
             notify_attempts: 0,
+            due_soon_sent: false,
+            overdue_sent: false,
             human_task: true,
             poster,
             sender,
@@ -901,6 +1020,13 @@ impl Daemon {
         })
     }
     pub fn task_status(self: &std::sync::Arc<Self>, id: &str) -> Result<TaskSummary> {
+        self.task_status_with_path(id).map(|(summary, _)| summary)
+    }
+
+    pub(super) fn task_status_with_path(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<(TaskSummary, PathBuf)> {
         let operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
         let (count, notice) = self.task_count_and_notice(&r, true);
@@ -915,7 +1041,7 @@ impl Daemon {
         {
             self.schedule_notify(id);
         }
-        Ok(summary)
+        Ok((summary, r.folder.join("answers.jsonl")))
     }
     pub(crate) fn task_queue(
         &self,
@@ -1216,6 +1342,21 @@ impl Daemon {
         });
     }
 
+    fn notify_task_overdue(&self, id: &str, session: &styr_core::ids::SessionId) {
+        let Ok(r) = self.task_record(id) else {
+            return;
+        };
+        let message = format!("Human task {id} is overdue. {}", r.answer_excerpt());
+        if let Err(error) = self.send_prompt(
+            session,
+            &message,
+            "cli".into(),
+            Some(format!("task-overdue-{id}")),
+        ) {
+            tracing::debug!(task = id, %error, "could not notify task poster");
+        }
+    }
+
     fn notify_task_with(
         &self,
         id: &str,
@@ -1260,10 +1401,7 @@ impl Daemon {
             .filter(|_| !r.notified && !r.notify_failed)
         {
             let message = match state {
-                DeckState::Done => format!(
-                    "Human task {id} is done. Answers are in {}.",
-                    r.folder.join("answers.jsonl").display()
-                ),
+                DeckState::Done => format!("Human task {id} is done. {}", r.answer_excerpt()),
                 DeckState::Cancelled => format!("Human task {id} was cancelled."),
                 DeckState::Expired => format!("Human task {id} expired."),
                 DeckState::Open => unreachable!(),
@@ -1473,15 +1611,27 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn can_receive_task_push(&self, device: &str, id: &str) -> Result<bool> {
-        self.task_push_recipient(device, id, false)
+    pub(crate) fn can_receive_task_push(
+        &self,
+        device: &str,
+        id: &str,
+        deadline: bool,
+    ) -> Result<bool> {
+        self.task_push_recipient(device, id, false, deadline)
     }
 
     pub(crate) fn can_receive_post_push(&self, device: &str, id: &str) -> bool {
-        self.task_push_recipient(device, id, true).unwrap_or(false)
+        self.task_push_recipient(device, id, true, false)
+            .unwrap_or(false)
     }
 
-    fn task_push_recipient(&self, device: &str, id: &str, exclude_sender: bool) -> Result<bool> {
+    fn task_push_recipient(
+        &self,
+        device: &str,
+        id: &str,
+        post: bool,
+        deadline: bool,
+    ) -> Result<bool> {
         let r = self.task_record(id)?;
         let count = self.task_count(&r, false);
         let g = self.lock();
@@ -1491,7 +1641,7 @@ impl Daemon {
         if g.store.team_mode()? == Mode::Team && g.store.reauth_required(device)? {
             return Ok(false);
         }
-        if exclude_sender
+        if (post || (deadline && r.active_claim(&g.store)?.is_none()))
             && r.sender.is_some()
             && r.sender.as_deref() == person.as_ref().map(|p| p.id.as_str())
             && !matches!(r.options().route, TaskRoute::Person(ref recipient)
@@ -1949,14 +2099,17 @@ mod tests {
         assert!(queue(&outsider).is_empty());
         assert!(!d.can_receive_post_push("owner", &team.id));
         assert!(d.can_receive_post_push("ann", &team.id));
+        assert!(!d.can_receive_task_push("owner", &team.id, true).unwrap());
+        assert!(d.can_receive_task_push("ann", &team.id, true).unwrap());
+        assert!(!d.can_receive_task_push("other", &team.id, true).unwrap());
         let _team_batch = d.enqueue_task_push("team", &team).unwrap();
         assert!(d.enqueue_task_push("team", &later).is_none());
         let _named_batch = d.enqueue_task_push("named", &named).unwrap();
         assert_eq!(d.tasks.pushes.lock().unwrap()["team"].len(), 2);
         assert_eq!(d.tasks.pushes.lock().unwrap()["named"].len(), 1);
-        assert!(d.can_receive_task_push("ann", &named.id).unwrap());
-        assert!(!d.can_receive_task_push("bo", &named.id).unwrap());
-        assert!(!d.can_receive_task_push("other", &team.id).unwrap());
+        assert!(d.can_receive_task_push("ann", &named.id, false).unwrap());
+        assert!(!d.can_receive_task_push("bo", &named.id, false).unwrap());
+        assert!(!d.can_receive_task_push("other", &team.id, false).unwrap());
         assert!(d.task_detail(&named.id, Some(&bo)).is_err());
         assert!(
             d.task_answer(&team.id, answer("x", json!("a")), "other", Some(&outsider))
@@ -2014,8 +2167,10 @@ mod tests {
         assert!(handoff(&outsider).is_err());
         assert_eq!(handoff(&bo).unwrap().0.claimed_by, "bo");
         assert!(!queue(&ann).contains(&team.id));
-        assert!(!d.can_receive_task_push("ann", &team.id).unwrap());
-        assert!(d.can_receive_task_push("bo", &team.id).unwrap());
+        assert!(!d.can_receive_task_push("ann", &team.id, false).unwrap());
+        assert!(d.can_receive_task_push("bo", &team.id, false).unwrap());
+        assert!(!d.can_receive_task_push("ann", &team.id, true).unwrap());
+        assert!(d.can_receive_task_push("bo", &team.id, true).unwrap());
         assert!(
             d.task_answer(&team.id, answer("x", json!("a")), "ann", Some(&ann))
                 .is_err()
@@ -2062,7 +2217,7 @@ mod tests {
         assert_eq!(claim(&ann, &team.id).unwrap().claimed_by, "ann");
         d.task_answer(&named.id, answer("x", json!("same")), "ann", Some(&ann))
             .unwrap();
-        assert!(!d.can_receive_task_push("ann", &named.id).unwrap());
+        assert!(!d.can_receive_task_push("ann", &named.id, false).unwrap());
         let log = std::fs::read_to_string(root.path().join("named/answers.jsonl")).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&log).unwrap()["by"], "Ann");
         let n = task_notification(&named, 1, "batch", false);
@@ -2435,14 +2590,14 @@ mod tests {
             d.handle(create(None)).await,
             Response::HumanTask { .. }
         ));
-        let Response::HumanTask { task } = d.handle(create(Some("fake-launch".into()))).await
+        let Response::HumanTask { task, .. } = d.handle(create(Some("fake-launch".into()))).await
         else {
             panic!("expected own-session notification");
         };
         let status = || Request::HumanTaskStatus {
             id: task.id.clone(),
         };
-        let Response::HumanTask { task: open } = d.handle(status()).await else {
+        let Response::HumanTask { task: open, .. } = d.handle(status()).await else {
             panic!("status");
         };
         assert_eq!(open.state, DeckState::Open);
@@ -2457,17 +2612,18 @@ mod tests {
         let response =
             tokio::time::timeout(std::time::Duration::from_secs(1), d.handle(status())).await;
         drop(gate);
-        let Response::HumanTask { task: done } = response.expect("status must not wait for notify")
+        let Response::HumanTask {
+            task: done,
+            answers_path: Some(answers_path),
+        } = response.expect("status must not wait for notify")
         else {
             panic!("status");
         };
         assert_eq!(done.state, DeckState::Done);
-        std::fs::write(path.join("answers.jsonl"), "").unwrap();
-        assert!(
-            d.task_answer(&task.id, answer("x", json!("a")), "phone", None)
-                .is_err()
+        assert_eq!(
+            answers_path,
+            path.canonicalize().unwrap().join("answers.jsonl")
         );
-        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Done);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while !d.task_record(&task.id).unwrap().notified {
             assert!(
@@ -2481,6 +2637,13 @@ mod tests {
             .await
             .unwrap();
         assert!(p.text.contains(&task.id) && p.text.contains("answers.jsonl"));
+        assert!(p.text.contains(r#""x": "b""#));
+        std::fs::write(path.join("answers.jsonl"), "").unwrap();
+        assert!(
+            d.task_answer(&task.id, answer("x", json!("a")), "phone", None)
+                .is_err()
+        );
+        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Done);
         d.notify_completed_tasks();
         assert!(
             d.wait_for_prompt(&session, std::time::Duration::from_millis(30))
@@ -2596,6 +2759,255 @@ mod tests {
         })
         .await
         .expect("timer should persist expiry and broadcast the change");
+        stop.send(true).unwrap();
+        timer.await.unwrap();
+    }
+
+    #[test]
+    fn expiry_extends_from_due_only_when_later_than_creation() {
+        let (root, d) = setup();
+        let created = now_ms() - 10 * 86400_000;
+        let week = 7 * 86400_000;
+        for (i, due) in [None, Some(created - 1), Some(now_ms() + 1_000)]
+            .into_iter()
+            .enumerate()
+        {
+            let path = folder(
+                root.path(),
+                &format!("expiry-{i}"),
+                json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+            );
+            let task = d
+                .create_task(
+                    &path,
+                    TaskOptions {
+                        due_ms: due,
+                        ..options(TaskType::Compare)
+                    },
+                    labels(),
+                )
+                .unwrap();
+            let mut r = d.task_record(&task.id).unwrap();
+            r.created_ms = created;
+            d.save_deck(&r).unwrap();
+            assert_eq!(r.expiry_ms(), due.unwrap_or(created).max(created) + week);
+            assert_eq!(
+                d.task_status(&task.id).unwrap().state,
+                if i < 2 {
+                    DeckState::Expired
+                } else {
+                    DeckState::Open
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn deadline_scan_skips_due_soon_for_short_lead_times_and_closed_tasks() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "short-lead",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let due = now_ms() + HOUR_MS;
+        let task = d
+            .create_task(
+                &path,
+                TaskOptions {
+                    due_ms: Some(due),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+            )
+            .unwrap();
+        let (next, notices) = d.scan_task_deadlines(due - 1).unwrap();
+        assert_eq!(next, Some(due));
+        assert!(notices.is_empty());
+        let (_, notices) = d.scan_task_deadlines(due).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].deadline == Deadline::Overdue);
+        assert!(notices[0].poster.is_none());
+        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Open);
+
+        let completed = d
+            .create_task(
+                &folder(
+                    root.path(),
+                    "answered-offline",
+                    json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+                ),
+                TaskOptions {
+                    due_ms: Some(due),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+            )
+            .unwrap();
+        let r = d.task_record(&completed.id).unwrap();
+        std::fs::write(
+            r.folder.join("answers.jsonl"),
+            r#"{"id":"x","answer":"a","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        assert!(d.scan_task_deadlines(due).unwrap().1.is_empty());
+        assert_eq!(
+            d.task_record(&completed.id).unwrap().closed_state,
+            Some(DeckState::Done)
+        );
+    }
+
+    #[test]
+    fn answer_excerpt_caps_large_utf8_answers() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "long-answer",
+            json!([{"id":"x","fields":[{"id":"note","label":"Note","type":"text"}]}]),
+        );
+        let task = d
+            .create_task(&path, options(TaskType::Form), labels())
+            .unwrap();
+        let value = json!({"note": "📝".repeat(PROMPT_ANSWERS_BYTES)});
+        d.task_answer(&task.id, answer("x", value), "phone", None)
+            .unwrap();
+        let r = d.task_record(&task.id).unwrap();
+        let result = r.answer_excerpt();
+        let file = r.folder.join("answers.jsonl");
+        let prefix = format!("Answers are in {}.", file.display());
+        let suffix = format!("\n(more in {})", file.display());
+        let excerpt = result
+            .strip_prefix(&prefix)
+            .unwrap()
+            .strip_suffix(&suffix)
+            .unwrap();
+        assert!(excerpt.len() <= PROMPT_ANSWERS_BYTES);
+        assert!(excerpt.len() >= PROMPT_ANSWERS_BYTES - 3);
+        assert!(excerpt.contains("📝"));
+    }
+
+    #[tokio::test]
+    async fn deadline_pushes_and_overdue_poster_prompt_survive_restart_without_repeats() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let fake_push = move |_: Arc<Daemon>, n: crate::push::Notification| {
+            send.send(crate::push::relay_request("fake", "sandbox", &n))
+                .unwrap();
+        };
+
+        let open = || {
+            let d = Daemon::open(Store::open(&data.join("test.db")).unwrap(), vec![]).unwrap();
+            d.reload_push(Some(&data)).unwrap();
+            d
+        };
+        let d = open();
+        let native = NativeSessionRef::new(AgentKind::Claude, "fake-task-poster");
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "fake-launch");
+        let path = folder(
+            root.path(),
+            "due",
+            json!([
+                {"id":"x","a":{"text":"A"},"b":{"text":"B"}},
+                {"id":"y","a":{"text":"A"},"b":{"text":"B"}}
+            ]),
+        );
+        let due = now_ms() + HOUR_MS / 2;
+        let task = d
+            .create_task_as(
+                &path,
+                TaskOptions {
+                    due_ms: Some(due),
+                    notify: Some(session.clone()),
+                    ..options(TaskType::Compare)
+                },
+                labels(),
+                Some("fake-launch"),
+            )
+            .unwrap();
+        let mut r = d.task_record(&task.id).unwrap();
+        r.created_ms -= HOUR_MS;
+        d.save_deck(&r).unwrap();
+        d.task_answer(&task.id, answer("x", json!("b")), "phone", None)
+            .unwrap();
+
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let timer = tokio::spawn(
+            d.clone()
+                .run_task_deadlines_with_push(stopped, fake_push.clone()),
+        );
+        let soon = tokio::time::timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(soon["category"], "TASK_DUE");
+        assert_eq!(soon["request"], task.id);
+        assert_eq!(soon["body"], "A task is due in 1 hour");
+        assert_eq!(d.scan_task_deadlines(now_ms()).unwrap().0, Some(due));
+        assert!(d.scan_task_deadlines(now_ms()).unwrap().1.is_empty());
+
+        // Move the persisted fixture past its deadline and wake the timer.
+        {
+            let _operation = d.tasks.operation.lock().unwrap();
+            let mut r = d.task_record(&task.id).unwrap();
+            r.task.as_mut().unwrap().due_ms = Some(now_ms() - 1);
+            d.save_deck(&r).unwrap();
+        }
+        d.tasks_queue_changed();
+        let overdue = tokio::time::timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(overdue["body"], "A task is overdue");
+        assert_eq!(overdue["request"], task.id);
+        assert_eq!(overdue["category"], "TASK_DUE");
+        assert_eq!(overdue["collapse_id"], soon["collapse_id"]);
+        let prompt = d
+            .wait_for_prompt(&session, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(
+            prompt
+                .text
+                .contains(&format!("Human task {} is overdue.", task.id))
+        );
+        assert!(
+            prompt
+                .text
+                .contains(&r.folder.join("answers.jsonl").display().to_string())
+        );
+        assert!(prompt.text.contains(r#""x": "b""#));
+        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Open);
+        stop.send(true).unwrap();
+        timer.await.unwrap();
+        drop(d);
+
+        let restarted = open();
+        let saved = restarted.task_record(&task.id).unwrap();
+        assert!(saved.due_soon_sent && saved.overdue_sent);
+        assert!(
+            restarted
+                .scan_task_deadlines(now_ms())
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let timer =
+            tokio::spawn(restarted.run_task_deadlines_with_push(stopped, fake_push.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), received.recv())
+                .await
+                .is_err()
+        );
         stop.send(true).unwrap();
         timer.await.unwrap();
     }
@@ -2945,7 +3357,7 @@ mod tests {
                 &format!("cancel-{expires}"),
                 json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
             );
-            let Response::HumanTask { task } = d
+            let Response::HumanTask { task, .. } = d
                 .handle(Request::HumanTaskCreate {
                     folder: path,
                     options: TaskOptions {
@@ -2971,7 +3383,7 @@ mod tests {
                 let mut r = d.task_record(&task.id).unwrap();
                 r.created_ms -= 7 * 86400_000 + 1;
                 d.save_deck(&r).unwrap();
-                let Response::HumanTask { task } = d
+                let Response::HumanTask { task, .. } = d
                     .handle(Request::HumanTaskStatus {
                         id: task.id.clone(),
                     })
@@ -2981,7 +3393,8 @@ mod tests {
                 };
                 assert_eq!(task.state, DeckState::Expired);
             } else {
-                let Response::HumanTask { task } = d.handle(cancel("poster-launch")).await else {
+                let Response::HumanTask { task, .. } = d.handle(cancel("poster-launch")).await
+                else {
                     panic!("cancel");
                 };
                 assert_eq!(task.state, DeckState::Cancelled);

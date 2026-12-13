@@ -672,6 +672,8 @@ pub enum Response {
     },
     HumanTask {
         task: crate::task::TaskSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers_path: Option<PathBuf>,
     },
     Deck {
         deck: crate::deck::DeckSummary,

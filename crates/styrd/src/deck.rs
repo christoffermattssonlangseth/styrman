@@ -45,6 +45,10 @@ pub(super) struct Record<T = ItemSpec> {
     pub(super) notify_failed: bool,
     #[serde(default, skip_serializing_if = "zero_attempts")]
     pub(super) notify_attempts: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) due_soon_sent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) overdue_sent: bool,
     /// A plain swipe posted through `styr task` remains readable by legacy deck clients.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) human_task: bool,
@@ -431,7 +435,12 @@ impl<T> Record<T> {
         self.task.is_some() || self.human_task
     }
     pub(super) fn expiry_ms(&self) -> i64 {
-        self.created_ms.saturating_add(7 * 86400_000)
+        self.task
+            .as_ref()
+            .and_then(|task| task.due_ms)
+            .unwrap_or(self.created_ms)
+            .max(self.created_ms)
+            .saturating_add(7 * 86400_000)
     }
 
     pub(super) fn progress(&self, answered: usize) -> DeckProgress {
@@ -561,6 +570,8 @@ impl Daemon {
             notified: false,
             notify_failed: false,
             notify_attempts: 0,
+            due_soon_sent: false,
+            overdue_sent: false,
             human_task,
             poster: None,
             sender: None,
