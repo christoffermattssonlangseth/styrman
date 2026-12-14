@@ -78,6 +78,21 @@ Approval notifications get **Allow once** and **Deny** buttons (long-press the n
 
 Every notification is made specific the same way: the subtitle is your latest message to that session (so two Codex sessions in one folder read differently), and the body is the command it wants to run or the first line of its reply. All of that comes from the Mac over Tailscale, never through Apple or the relay.
 
+### Slack notifications
+
+Create a Slack app from scratch, add the `chat:write` bot scope under **OAuth & Permissions**, and install it in your workspace. Invite the bot to the channel and copy the channel ID and the bot token. [Slack app dashboard](https://api.slack.com/apps).
+
+```sh
+styr slack set --token "$SLACK_BOT_TOKEN" --channel C0123456789
+styr slack status
+styr slack test
+styr slack off
+```
+
+Slack gets approval requests, one reminder for requests still open after three minutes, questions, failed turns, and job alerts. Add `--finished` to `styr slack set` to include long finished turns and newly shared sessions. Alerts for a session go into one channel thread. Restarting the daemon or changing the Slack destination starts new threads. The channel receives one-way messages and works without phone push configured.
+
+Slack receives short alerts by default, including the agent and folder or job names. Add `--details` to share command titles, question text, reply excerpts, and job summaries or failure details with Slack. In team mode, the channel follows the same recipient rules as the first active owner. The bot token is stored in `slack.json` in the daemon's data directory with mode `0600`. Changes take effect without restarting the daemon.
+
 ## Antigravity (agy)
 
 `styr setup` also installs a `styrman` plugin for agy and a user-level `/styr` skill. With `alias agy='styr agy'`, agy works just like Claude Code:
@@ -772,7 +787,7 @@ Design details and the reasoning behind them are in [`docs/design.md`](design.md
 | **Browsers** | Any request carrying an `Origin` header is refused, so a web page on the Mac (including a DNS-rebinding page) can't use the API. |
 | **Local** | The Unix socket is 0600 in a 0700 directory. The database, APNs key and config are 0600. |
 | **Fail-open** | `styr hook` exits 0 and prints nothing unless the daemon answers. If `styrd` is down, every agent behaves exactly as it would without Styrman. |
-| **Third parties** | The only one is Apple's push service, which sees "Claude · repo" text unless you turn details on. There's no relay and no account. |
+| **Third parties** | The direct connection needs no relay or Styrman account. Apple's push service sees "Claude · repo" text unless you turn details on. Slack receives the alerts you enable if you configure the integration. |
 
 
 ### Fresh sessions and cache-aware resume

@@ -609,11 +609,19 @@ impl Daemon {
             };
             person
         };
+        self.person_can_receive_job_push(&person, request)
+    }
+
+    pub(super) fn person_can_receive_job_push(
+        &self,
+        person: &Person,
+        request: Option<&str>,
+    ) -> Result<bool> {
         let Some(id) = request.and_then(|r| r.strip_prefix("job-")) else {
             return Ok(false);
         };
         let repo = self.job_run_repo(id)?;
-        Ok(in_scope(&self.jobs_scope(Some(&person))?, &repo))
+        Ok(in_scope(&self.jobs_scope(Some(person))?, &repo))
     }
 
     /// Who a run's session belongs to: `actor`, else in team mode the owner.

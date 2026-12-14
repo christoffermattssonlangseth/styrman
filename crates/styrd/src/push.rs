@@ -68,6 +68,12 @@ pub struct Notification {
 }
 
 impl Notification {
+    pub(crate) fn permission_request(&self) -> Option<&str> {
+        self.request
+            .as_deref()
+            .filter(|_| matches!(self.category, Some("PERMISSION" | "PERMISSION_REMINDER")))
+    }
+
     pub fn payload(&self) -> serde_json::Value {
         let mut aps = serde_json::json!({
             "alert": {"title": self.title, "body": self.body},
@@ -639,6 +645,7 @@ impl Daemon {
         detailed: Option<&Notification>,
         include_connected: bool,
     ) -> Vec<(String, SendResult)> {
+        self.push_to_slack(n, detailed);
         self.push_to_devices_filtered(n, detailed, include_connected, |_| true)
             .await
     }
@@ -701,7 +708,7 @@ impl Daemon {
                 })
             } else {
                 self.can_receive_notification(
-                    &d.id, n.session.as_ref(), n.request.as_deref().filter(|_| matches!(n.category, Some("PERMISSION" | "PERMISSION_REMINDER"))),
+                    &d.id, n.session.as_ref(), n.permission_request(),
                 ).unwrap_or_else(|error| {
                     tracing::warn!(%error, device = %d.id, "could not resolve notification recipients");
                     false
@@ -909,7 +916,11 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
         ) {
             continue;
         }
-        if daemon.pusher().is_none() {
+        if daemon.pusher().is_none()
+            && !daemon
+                .data_dir_path()
+                .is_some_and(|dir| daemon.slack.enabled(&dir))
+        {
             continue;
         }
         let Ok(Some(summary)) = daemon.summary(&ev.session) else {
@@ -994,6 +1005,9 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
                     tokio::time::sleep_until(started + Duration::from_secs(minute * 60)).await;
                     if !d.request_open(&session, &request) {
                         break;
+                    }
+                    if Duration::from_secs(minute * 60) == PERMISSION_REMINDER_DELAY {
+                        d.push_to_slack(&reminder, None);
                     }
                     let results = d
                         .push_to_devices_filtered(&reminder, None, true, |device| {

@@ -40,6 +40,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 - **💬 Keep it moving.** Read the live conversation (replies in serif or sans, at your phone's text size) and every tool call, and send the next prompt. It's typed into the real terminal session. Drafts and unsent messages survive reconnects, and prompts queued for an agent survive a daemon restart.
 - **🖼️ See what they made.** Agents can show you a plot, a screenshot or a PDF right in the conversation (`styr show`), and any PDF or image named in a reply opens on tap. Zoom, share or save.
 - **🔔 Only the pings that matter.** A notification when an agent needs approval or finishes a long turn, with Allow and Deny — or a reply when a turn finishes — right on it. Long-press one on the iPhone to read the whole answer and tap a next step, see the full command before allowing it (or deny and say why), or pick an answer to a question; the card fetches it straight from your Mac, so the push itself carries only an id. A widget shows who's working (and a Live Activity, if you switch it on).
+- **Slack notifications.** Send approval, question, error, and job alerts to a Slack channel, with one thread per session. [Setup and privacy options](docs/guide.md#slack-notifications).
 - **🎙️ Talk, listen, or go hands-free.** Dictate a prompt on a walk, and have replies read aloud, each agent in its own voice. For natural voices, run `styr voice setup`: the open-source [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) model then reads English replies, made on your Mac (Apple Silicon). Turn on **Walk mode** (headphones only) to stay hands-free: replies are read aloud, dictation starts and sends after a pause (`cancel` drops it), while approvals are only read out and never approved by voice.
 - **⌨️ Your own terminal.** Open a shell on any of your machines from the app, in a session's folder or at home, with esc, tab, ctrl and the arrows a tap away. It's yours alone: not shared with agents or other people, and the Styrman audit log excludes what you type. Your shell keeps its normal command history.
 - **📁 Browse your files.** Look through a machine's folders from the app, read-only: git badges, code with syntax colouring, Markdown, images, PDFs and CSV tables. Share a file, copy its path, or tap **Ask about this** to put `@file` in the session's message box. Secrets like `.env` and SSH keys are never shown; in team mode people see only their workspaces.
@@ -90,7 +91,7 @@ Keep using `claude`, `codex` and `agy` exactly as you do now. Sessions stay priv
 ## Private by design
 
 - **Your Mac, your tailnet.** The phone talks straight to your Mac over Tailscale. There's no Styrman server, no account and no cloud copy of your code.
-- **Only one third party.** Apple's push service sees "Claude · repo", and nothing more unless you turn details on.
+- **Short push alerts.** Apple's push service sees "Claude · repo", and nothing more unless you turn details on. If you configure Slack, Slack also receives the alerts you enable.
 - **Fails open.** If Styrman is down, your agents behave exactly as they would without it.
 - **Nothing is approved behind your back.** Every permission waits for a real answer, unless you made a rule for it yourself; each one is visible, removable, and noted in the conversation when it answers.
 

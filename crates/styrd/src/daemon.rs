@@ -111,6 +111,8 @@ pub(crate) mod task;
 pub(crate) mod forms;
 #[path = "jobs.rs"]
 pub(crate) mod jobs;
+#[path = "slack.rs"]
+pub mod slack;
 #[path = "ladder.rs"]
 pub(crate) mod ladder;
 #[path = "night.rs"]
@@ -154,6 +156,7 @@ pub struct Daemon {
     pending_shares: Mutex<HashMap<String, bool>>,
     pub(crate) peer_state: crate::peers::Peers,
     pusher: std::sync::RwLock<Option<Arc<crate::push::Pusher>>>,
+    pub(crate) slack: slack::Slack,
     data_dir: Mutex<Option<std::path::PathBuf>>,
     token_prices: Mutex<tokens::PriceCache>,
     token_refresh: Mutex<HashSet<SessionId>>,
@@ -358,6 +361,7 @@ impl Daemon {
             pending_shares: Mutex::new(HashMap::new()),
             peer_state: Default::default(),
             pusher: Default::default(),
+            slack: Default::default(),
             data_dir: Mutex::new(None),
             token_prices: Mutex::new(tokens::PriceCache::default()),
             token_refresh: Mutex::new(HashSet::new()),
@@ -3269,6 +3273,15 @@ impl Daemon {
         let Some(person) = person else {
             return Ok(false);
         };
+        Self::person_can_receive_notification(&g, &person, session, request)
+    }
+
+    fn person_can_receive_notification(
+        g: &Inner,
+        person: &policy::Person,
+        session: Option<&SessionId>,
+        request: Option<&str>,
+    ) -> Result<bool> {
         let Some(session) = session else {
             return Ok(true);
         };
@@ -3277,7 +3290,7 @@ impl Daemon {
         let approver = !workspaces.is_empty()
             && workspaces
                 .iter()
-                .all(|w| policy::WorkspaceAccess::for_person(Some(w), &person).approver);
+                .all(|w| policy::WorkspaceAccess::for_person(Some(w), person).approver);
         // The session's owner counts only while they're an active member of its workspaces.
         let owner_active = |id: &str| -> Result<bool> {
             Ok(!workspaces.is_empty()
@@ -3293,7 +3306,7 @@ impl Daemon {
         let Some(request) = request else {
             return Ok(steer);
         };
-        let Some((tool, _)) = Self::pending_permission(&g, session, &RequestId::from(request))?
+        let Some((tool, _)) = Self::pending_permission(g, session, &RequestId::from(request))?
         else {
             return Ok(false);
         };
