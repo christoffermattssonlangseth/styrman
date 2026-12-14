@@ -299,13 +299,14 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
     assert!(tokens.iter().all(|token| !saved.contains(token)));
 
     // There have been 14 failed lookups. The 30th still returns the common
-    // 404, and a valid token on a fresh open deck is also throttled after it.
+    // 404, later wrong links get 429, and a valid link still works.
     for _ in 14..30 {
         assert_not_found(http.get(format!("{base}/s/nope")).send().await.unwrap()).await;
     }
-    let limited = http.get(link(7)).send().await.unwrap();
+    let limited = http.get(format!("{base}/s/nope")).send().await.unwrap();
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_headers(&limited);
+    assert_eq!(http.get(link(7)).send().await.unwrap().status(), StatusCode::OK);
     let js = http.get(format!("{base}/s/_/app.js")).send().await.unwrap();
     assert_eq!(js.status(), StatusCode::OK);
 }

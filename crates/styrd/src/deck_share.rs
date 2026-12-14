@@ -192,9 +192,6 @@ impl ShareStore {
 
     fn charge(&self, hash: &str) -> bool {
         let mut limits = self.current_limits();
-        if limits.misses >= MAX_MISSES {
-            return false;
-        }
         let count = limits.requests.entry(hash.to_owned()).or_default();
         if *count >= MAX_REQUESTS {
             return false;
@@ -416,9 +413,9 @@ async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Ne
     let Some(store) = daemon.deck_shares.get() else {
         return not_found();
     };
-    if store.current_limits().misses >= MAX_MISSES {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
+    // Wrong links share one budget (then 429). A valid link has its own and is
+    // never blocked by others' guessing: internet scanners would otherwise lock
+    // real annotators out, and a 256-bit token can't be guessed anyway.
     let Some(id) = store.active_deck(&hash) else {
         return store.miss();
     };
@@ -655,7 +652,8 @@ mod tests {
             assert_eq!(store.miss().status(), StatusCode::NOT_FOUND);
         }
         assert_eq!(store.miss().status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(!store.charge("second"));
+        // Guessing doesn't use up a valid link's budget.
+        assert!(store.charge("second"));
         store.limits.lock().unwrap().began -= MINUTE;
         assert!(store.charge("first"));
         assert_eq!(store.miss().status(), StatusCode::NOT_FOUND);
