@@ -434,6 +434,17 @@ impl Daemon {
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
         {
+            // `styr ask` starts with a peer prompt and omits launch handoffs.
+            if !include_handoffs
+                && let Some(sender) = device
+                    .as_str()
+                    .strip_prefix(crate::peers::AGENT_DEVICE_PREFIX)
+                && sender != "mac"
+            {
+                self.peer_state
+                    .runaway
+                    .initial_message(&SessionId::from(sender), &session);
+            }
             self.terminals.enqueue(
                 &session,
                 crate::prompts::QueuedPrompt {

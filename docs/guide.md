@@ -381,6 +381,10 @@ styr net [restart]            # how the phone reaches this Mac; restart Tailscal
 
 Sessions that are never shared stay invisible: only their start and end are recorded (for `styr status --all`). If an agent's process dies without saying goodbye (closed window, crash), its session is marked done within 30 s.
 
+### Messages between agents
+
+Agent sessions can reach each other with `styr ask` or `styr send`. A pair can exchange up to eight messages total, counting both directions. Further messages are refused until someone replies in either session from the terminal, phone, or Mac app. Each sender can send ten messages and start three helpers per ten minutes. The daily limits are 60 messages per sending session and 200 across all agent sessions in a rolling 24 hours. Daily capacity returns as messages age out. The first refusal for an exchange or daily limit adds a warning to the sessions involved and sends a push to the owner.
+
 ### Approvals that learn
 
 Styrman counts how you answer approvals, per repo. When you've allowed the same kind of request in a repo five times and never denied it, the app offers it right under the card you just answered (and in the Inbox): *You've allowed `cargo test` 6 times in styrman. Always allow it here?*

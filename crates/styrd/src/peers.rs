@@ -7,9 +7,12 @@
 //! the phone in both sessions, and approvals stay exactly as they are.
 //!
 //! Guards: shared sessions only, no asking yourself, no loops (B can't ask A back
-//! while A is waiting on B), a maximum chain depth, and a rate limit per sender.
+//! while A is waiting on B), a maximum chain depth, and rate limits. Across
+//! turns, a pair needs human input to continue past the exchange limit.
 
 use crate::daemon::{BusMsg, Daemon};
+use crate::push::Notification;
+use crate::runaway::{Admission, GLOBAL_LIMIT, Limit, PAIR_LIMIT, Runaway, SENDER_LIMIT};
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -36,6 +39,7 @@ pub const HELPER_OF_KEY: &str = "helper_of.";
 
 #[derive(Default)]
 pub struct Peers {
+    pub(crate) runaway: Runaway,
     /// Session answering an ask → the session that asked (and is waiting).
     pending: Mutex<HashMap<SessionId, SessionId>>,
     sent: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -80,6 +84,12 @@ fn repo(s: &SessionSummary) -> String {
 
 fn who(s: &SessionSummary) -> String {
     format!("{} ({})", agent_label(s.agent), repo(s))
+}
+
+fn peer_session_label(s: &SessionSummary) -> String {
+    let id = s.id.as_str();
+    let suffix = id.get(id.len().saturating_sub(8)..).unwrap_or(id);
+    format!("{} ({suffix})", agent_label(s.agent))
 }
 
 /// What the receiving agent reads.
@@ -139,14 +149,15 @@ impl Daemon {
     }
 
     fn note(&self, s: &SessionSummary, text: String) {
+        self.peer_notice(s, Level::Info, text);
+    }
+
+    fn peer_notice(&self, s: &SessionSummary, level: Level, text: String) {
         let native = styr_core::ids::NativeSessionRef::new(s.agent, s.native_id.clone());
         let _ = self.ingest(
             &SessionUpdate::for_native(native),
             EventSource::Daemon,
-            vec![EventKind::Notice {
-                level: Level::Info,
-                text,
-            }],
+            vec![EventKind::Notice { level, text }],
         );
     }
 
@@ -163,7 +174,7 @@ impl Daemon {
     ) -> Result<AskOutcome> {
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "nothing to ask");
-        let from = launch.and_then(|l| self.session_of_launch(l));
+        let from = launch.map(|l| self.peer_sender(l)).transpose()?;
         let key = from
             .as_ref()
             .map_or_else(|| "mac".to_owned(), |s| s.id.to_string());
@@ -181,7 +192,6 @@ impl Daemon {
                 }
                 // None of that agent in the asker's folder: start one there, with
                 // the message as its first prompt.
-                self.count_send(&key, true)?;
                 let message = labelled(from.as_ref(), text);
                 let mut bus = self.subscribe();
                 let launch = crate::daemon::usage_queue::SessionLaunch {
@@ -212,8 +222,17 @@ impl Daemon {
                     read_only: false,
                 };
                 let daemon = self.clone();
+                let sender = from.clone();
+                let rate_key = key.clone();
                 let id = match tokio::task::spawn_blocking(move || {
-                    daemon.submit_usage_session(launch, false, false)
+                    let admission =
+                        daemon.admit_peer_message(sender.as_ref(), None, agent_label(agent))?;
+                    daemon.count_send(&rate_key, true)?;
+                    let result = daemon.submit_usage_session(launch, false, false)?;
+                    if let Some(admission) = admission {
+                        admission.commit();
+                    }
+                    Ok::<_, anyhow::Error>(result)
                 })
                 .await??
                 {
@@ -285,13 +304,10 @@ impl Daemon {
                 );
             }
         }
-        self.count_send(&key, false)?;
-
         // Listen before sending, so the reply can't slip past.
         let mut bus = self.subscribe();
         let message = labelled(from.as_ref(), text);
-        self.send_prompt(&target.id, &message, device, None)
-            .with_context(|| format!("couldn't reach {}", who(&target)))?;
+        self.deliver_peer_prompt(from.as_ref(), &target, &key, &message, device)?;
         if let Some(f) = &from {
             self.note(f, format!("Asked {}: {}", who(&target), text));
         }
@@ -302,6 +318,106 @@ impl Daemon {
         Ok(self
             .await_reply(&mut bus, from.as_ref(), &target, &message, limit, None)
             .await)
+    }
+
+    fn peer_sender(&self, launch: &str) -> Result<SessionSummary> {
+        self.session_of_launch(launch)
+            .context("share this agent session before messaging another agent")
+    }
+
+    pub(crate) fn send_peer_prompt(
+        self: &Arc<Self>,
+        launch: &str,
+        target: &SessionId,
+        text: &str,
+    ) -> Result<crate::prompts::Delivery> {
+        let from = self.peer_sender(launch)?;
+        anyhow::ensure!(&from.id != target, "an agent cannot send a prompt to itself");
+        let target = self
+            .summary(target)?
+            .filter(|s| s.shared)
+            .context("unknown session")?;
+        let device = DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", from.id));
+        anyhow::ensure!(!text.trim().is_empty(), "empty prompt");
+        self.deliver_peer_prompt(Some(&from), &target, from.id.as_str(), text, device)
+    }
+
+    fn deliver_peer_prompt(
+        self: &Arc<Self>,
+        from: Option<&SessionSummary>,
+        target: &SessionSummary,
+        key: &str,
+        text: &str,
+        device: DeviceId,
+    ) -> Result<crate::prompts::Delivery> {
+        let admission = self.admit_peer_message(from, Some(target), "")?;
+        self.count_send(key, false)?;
+        let result = self
+            .send_prompt(&target.id, text, device, None)
+            .with_context(|| format!("couldn't reach {}", who(target)))?;
+        if let Some(admission) = admission {
+            admission.commit();
+        }
+        Ok(result)
+    }
+
+    fn admit_peer_message(
+        self: &Arc<Self>,
+        from: Option<&SessionSummary>,
+        target: Option<&SessionSummary>,
+        starting: &str,
+    ) -> Result<Option<Admission<'_>>> {
+        let Some(from) = from else {
+            return Ok(None);
+        };
+        let stop = match self
+            .peer_state
+            .runaway
+            .admit(&from.id, target.map(|s| &s.id))
+        {
+            Ok(admission) => return Ok(Some(admission)),
+            Err(stop) => stop,
+        };
+        let sender = peer_session_label(from);
+        let recipient = target.map_or_else(|| format!("new {starting} session"), peer_session_label);
+        let (reason, pause) = match stop.limit {
+            Limit::Pair => (
+                format!("{sender} and {recipient} have exchanged {PAIR_LIMIT} messages with no person in between."),
+                "Messaging paused until you reply in one of them.",
+            ),
+            Limit::Sender => (
+                format!("{sender} reached its {SENDER_LIMIT}-message limit in 24 hours while messaging {recipient}."),
+                "Messaging paused until older messages leave the 24-hour window.",
+            ),
+            Limit::Global => (
+                format!("Agents reached the {GLOBAL_LIMIT}-message limit in 24 hours while {sender} was messaging {recipient}."),
+                "Messaging paused until older messages leave the 24-hour window.",
+            ),
+        };
+        if stop.notify {
+            let body = format!("{reason} {pause}");
+            for session in std::iter::once(from).chain(target) {
+                self.peer_notice(session, Level::Warning, body.clone());
+            }
+            let note = Notification {
+                title: "Agent messaging paused".into(),
+                body,
+                session: Some(from.id.clone()),
+                // In team mode AGENT_UPDATE uses the existing owner-only push route.
+                category: Some(if self.mode() == crate::policy::Mode::Personal {
+                    "TURN_FAILED"
+                } else {
+                    "AGENT_UPDATE"
+                }),
+                collapse_id: None,
+                request: None,
+            };
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                daemon.push_to_devices(&note, true).await;
+            });
+        }
+        bail!("stopped: {reason} Tell the user what you need and wait for them.")
     }
 
     /// Rate limits per sender: messages, and fewer new sessions started.

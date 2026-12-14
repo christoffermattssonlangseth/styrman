@@ -331,6 +331,12 @@ pub enum Request {
         session: SessionId,
         text: String,
     },
+    /// Queue a prompt from an agent in a Styrman terminal (`styr send`).
+    SendPeerPrompt {
+        session: SessionId,
+        text: String,
+        launch_id: String,
+    },
     /// Shared sessions an agent can talk to (`styr peers`). `launch_id`: the asking
     /// terminal, left out of the list.
     Peers {

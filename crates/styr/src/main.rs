@@ -1985,7 +1985,15 @@ fn main() -> Result<()> {
         Cmd::Send { session, text } => {
             let id = resolve_session(&session)?;
             let text = text.join(" ");
-            match call(Request::SendPrompt { session: id, text })? {
+            let request = match launch_id() {
+                Some(launch_id) => Request::SendPeerPrompt {
+                    session: id,
+                    text,
+                    launch_id,
+                },
+                None => Request::SendPrompt { session: id, text },
+            };
+            match call(request)? {
                 Response::PromptAccepted { delivered: true } => println!("delivered"),
                 Response::PromptAccepted { delivered: false } => {
                     println!("queued: delivered when the agent next stops")
