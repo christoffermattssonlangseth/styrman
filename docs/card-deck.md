@@ -363,6 +363,13 @@ An unknown or out-of-scope task returns `404`. Invalid or revoked posting
 credentials return `401`. POST and DELETE also return `401` for paired device
 credentials.
 
+For retryable posts, send an optional `Idempotency-Key` header with 1–255
+visible ASCII bytes. For 24 hours, resending the byte-identical body with the
+same key and posting token returns the original `201` response and task ID,
+even after a daemon restart or after the task closes. The retries use one open
+task slot and create one task. Reusing the key with a different body returns
+`409 Conflict`. A different posting token has its own keys.
+
 The JSON body requires `type` (`pick`, `compare`, `form`, `approve` or
 `swipe`), `title`, `source` and `items`. Use the item objects from
 [Items and answers](#items-and-answers). Optional `files` maps relative paths to

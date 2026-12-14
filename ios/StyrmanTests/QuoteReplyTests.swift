@@ -56,4 +56,61 @@ struct QuoteReplyTests {
         #expect(reopened.text(for: "alpha") == "Existing draft")
         #expect(reopened.quote(for: "beta") == "Second reply")
     }
+
+    @MainActor @Test func queuedQuoteKeepsItsTextAndPromptIDAfterRelaunchAndRetry() throws {
+        let suite = "QuoteOutboxTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let credentials = Credentials(
+            wsURL: try #require(URL(string: "ws://localhost/v1/ws")),
+            token: "test", deviceId: suite, host: "Test Mac"
+        )
+        let text = QuoteReply.compose(excerpt: "First line\n👩🏽‍💻", text: "What about this?")
+        var offline: DaemonConnection? = DaemonConnection(credentials: credentials, outboxDefaults: defaults)
+        #expect(offline?.sendPrompt(session: "s", text: text) == true)
+        let queued = try #require(offline?.existingTimeline(for: "s")?.pending.first)
+        #expect(queued.outbox)
+        offline = nil
+
+        let peer = QuotePromptReceiver()
+        let reopened = DaemonConnection(local: peer, credentials: credentials, outboxDefaults: defaults)
+        let timeline = try #require(reopened.existingTimeline(for: "s"))
+        timeline.isLive = true // The history is caught up and the subscription is ready.
+        reopened.resendPendingPrompts(session: "s")
+        #expect(timeline.pending.first?.unconfirmed == true)
+        peer.acceptsPrompts = true
+        reopened.resendPendingPrompts(session: "s")
+
+        #expect(peer.prompts.count == 2)
+        for prompt in peer.prompts {
+            #expect(prompt.session == "s")
+            #expect(prompt.text == text)
+            #expect(prompt.id == queued.wireId)
+        }
+        #expect(timeline.pending.first?.queued == true)
+        #expect(!timeline.hasResendable)
+    }
+}
+
+@MainActor
+private final class QuotePromptReceiver: LocalDaemon {
+    let host = "Test Mac"
+    var acceptsPrompts = false
+    var prompts: [(session: String, text: String, id: String?)] = []
+
+    func start(on connection: DaemonConnection) {}
+
+    func send(_ message: ClientMsg, on connection: DaemonConnection) -> Bool {
+        guard case .sendPrompt(let session, let text, let id) = message else { return false }
+        prompts.append((session, text, id))
+        if acceptsPrompts {
+            connection.receiveLocal(.promptQueued(session: session, text: text, position: 1, id: id))
+        }
+        return acceptsPrompts
+    }
+
+    func request(_ path: String, query: [URLQueryItem], method: String, body: Data?,
+                 on connection: DaemonConnection) throws -> (Data, Int) {
+        (Data(), 404)
+    }
 }

@@ -2,15 +2,17 @@
 use super::{AppState, Need, authed, bearer, error, team_reply};
 use crate::daemon::task::{
     ClosedTaskPage,
-    posting::{PostTask, PostingToken, TOKEN_PREFIX},
+    posting::{PostKey, PostOutcome, PostTask, PostingToken, TOKEN_PREFIX},
 };
 use crate::daemon::team::ClaimActor;
 use axum::{
     Json,
+    body::{Body, Bytes},
     extract::{FromRequest, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use sha2::{Digest, Sha256};
 use styr_core::task::TaskAnswer;
 
 async fn posting_auth(st: &AppState, headers: &HeaderMap) -> Result<PostingToken, Response> {
@@ -35,25 +37,59 @@ pub(super) async fn post(State(st): State<AppState>, request: Request) -> Respon
         Ok(token) => token,
         Err(response) => return response,
     };
+    let (request, key) = if request.headers().contains_key("idempotency-key") {
+        let mut keys = request.headers().get_all("idempotency-key").iter();
+        let key = keys
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .filter(|key| !key.trim().is_empty() && key.len() <= 255 && keys.next().is_none());
+        let Some(key) = key.map(str::to_owned) else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "send one Idempotency-Key of 1–255 visible ASCII bytes",
+            );
+        };
+        let (parts, body) = request.into_parts();
+        let bytes = match Bytes::from_request(Request::from_parts(parts.clone(), body), &st).await {
+            Ok(bytes) => bytes,
+            Err(rejection) => return rejection.into_response(),
+        };
+        let body_hash = Sha256::digest(&bytes).into();
+        (
+            Request::from_parts(parts, Body::from(bytes)),
+            Some(PostKey { key, body_hash }),
+        )
+    } else {
+        (request, None)
+    };
     let Json(task) = match Json::<PostTask>::from_request(request, &st).await {
         Ok(task) => task,
         Err(rejection) => return rejection.into_response(),
     };
     let daemon = st.daemon.clone();
-    match tokio::task::spawn_blocking(move || daemon.post_task(token, task)).await {
-        Ok(Ok(summary)) => {
-            let push = summary.clone();
-            tokio::spawn(async move { st.daemon.push_task(&push).await });
-            (
-                StatusCode::CREATED,
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(summary),
-            )
-                .into_response()
-        }
-        Ok(Err(err)) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not post task"),
-    }
+    let summary =
+        match tokio::task::spawn_blocking(move || daemon.post_task(token, task, key)).await {
+            Ok(Ok(PostOutcome::Created(summary))) => {
+                let push = summary.clone();
+                tokio::spawn(async move { st.daemon.push_task(&push).await });
+                summary
+            }
+            Ok(Ok(PostOutcome::Replayed(summary))) => summary,
+            Ok(Ok(PostOutcome::Conflict)) => {
+                return error(
+                    StatusCode::CONFLICT,
+                    "Idempotency-Key was already used with a different request body",
+                );
+            }
+            Ok(Err(err)) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not post task"),
+        };
+    (
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(summary),
+    )
+        .into_response()
 }
 
 async fn posted_detail(st: AppState, headers: HeaderMap, id: String, cancel: bool) -> Response {
@@ -253,4 +289,79 @@ pub(super) async fn handoff(
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not hand off task"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{daemon::Daemon, store::Store};
+    use styr_core::ipc::{Request as IpcRequest, Response as IpcResponse};
+
+    #[tokio::test]
+    async fn keyed_post_replays_the_original_response_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let daemon =
+                Daemon::open(Store::open(&dir.path().join("store.db")).unwrap(), vec![]).unwrap();
+            daemon.reload_push(Some(dir.path())).unwrap();
+            let (_, stop) = tokio::sync::watch::channel(false);
+            AppState { daemon, stop }
+        };
+        let st = open();
+        let IpcResponse::TaskTokenCreated { token, .. } = st
+            .daemon
+            .handle(IpcRequest::TaskTokenCreate {
+                name: "test".into(),
+                launch_id: None,
+            })
+            .await
+        else {
+            panic!("expected posting credentials")
+        };
+        let request = |body: &str| {
+            Request::builder()
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", "post-retry")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        let payload = r#"{"type":"pick","title":"Review","source":"Poster","items":[{"id":"one","options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}]}"#;
+        let (first, retry) = tokio::join!(
+            post(State(st.clone()), request(payload)),
+            post(State(st.clone()), request(payload)),
+        );
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(retry.status(), StatusCode::CREATED);
+        let first = axum::body::to_bytes(first.into_body(), 4096).await.unwrap();
+        let retry = axum::body::to_bytes(retry.into_body(), 4096).await.unwrap();
+        assert_eq!(first, retry);
+        let summary: styr_core::task::TaskSummary = serde_json::from_slice(&first).unwrap();
+        let credentials = st.daemon.authenticate_task_token(&token).unwrap().unwrap();
+        assert!(
+            st.daemon
+                .posted_task(&credentials, &summary.id, true)
+                .unwrap()
+                .is_some()
+        );
+        drop(st);
+
+        let st = open();
+        let replay = post(State(st.clone()), request(payload)).await;
+        assert_eq!(replay.status(), StatusCode::CREATED);
+        assert_eq!(
+            axum::body::to_bytes(replay.into_body(), 4096)
+                .await
+                .unwrap(),
+            first
+        );
+        let conflict = post(State(st), request(&format!("{payload} "))).await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("posted-tasks"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
 }

@@ -676,6 +676,7 @@ final class SessionTimeline {
                 }
             }
             let previousTurn = followUpTurns.activeStart
+            let previousReplayOutcome = followUpTurns.replayedOutcome
             let replyID: String?
             if case .assistantMessage(let id, _, _) = e.kind, let index = messageIndex[id] {
                 replyID = newItems[index].id
@@ -683,7 +684,9 @@ final class SessionTimeline {
                 replyID = nil
             }
             followUpTurns.record(e, replyID: replyID)
-            if followUpTurns.activeStart != previousTurn { followUpTurnChanged = true }
+            if followUpTurns.activeStart != previousTurn || followUpTurns.replayedOutcome != previousReplayOutcome {
+                followUpTurnChanged = true
+            }
             newLastSeq = e.seq
         }
 

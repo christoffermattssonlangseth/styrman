@@ -282,10 +282,11 @@ final class DaemonConnection {
     @ObservationIgnored weak var machines: Machines?
 
     @ObservationIgnored private var local: (any LocalDaemon)?
+    @ObservationIgnored private var outboxDefaults = UserDefaults.standard
     var isDemo: Bool { local != nil }
 
     /// `nil` credentials: a connection about to be paired.
-    init(credentials: Credentials?) {
+    init(credentials: Credentials?, outboxDefaults: UserDefaults = .standard) {
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 15
@@ -297,13 +298,14 @@ final class DaemonConnection {
         eph.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.ephemeralSession = URLSession(configuration: eph, delegate: pinner, delegateQueue: nil)
         self.credentials = credentials
+        self.outboxDefaults = outboxDefaults
         self.host = credentials?.host ?? ""
         self.state = credentials == nil ? .unpaired : .offline("Not connected yet")
         restoreOutbox()
     }
 
-    convenience init(local: any LocalDaemon) {
-        self.init(credentials: nil)
+    convenience init(local: any LocalDaemon, credentials: Credentials? = nil, outboxDefaults: UserDefaults = .standard) {
+        self.init(credentials: credentials, outboxDefaults: outboxDefaults)
         self.local = local
         host = local.host
         state = .connected
@@ -346,15 +348,15 @@ final class DaemonConnection {
                 .map { Unsent(session: sid, id: $0.id, text: $0.text, unconfirmed: $0.unconfirmed) }
         }
         if all.isEmpty {
-            UserDefaults.standard.removeObject(forKey: key)
+            outboxDefaults.removeObject(forKey: key)
         } else if let data = try? JSONEncoder().encode(all) {
-            UserDefaults.standard.set(data, forKey: key)
+            outboxDefaults.set(data, forKey: key)
         }
     }
 
     private func restoreOutbox() {
         guard let key = outboxKey else { return }
-        let defaults = UserDefaults.standard
+        let defaults = outboxDefaults
         if defaults.data(forKey: key) == nil, let old = defaults.data(forKey: Self.oldOutboxKey) {
             defaults.set(old, forKey: key)
             defaults.removeObject(forKey: Self.oldOutboxKey)
@@ -418,7 +420,7 @@ final class DaemonConnection {
             let machine = creds.deviceId
             queueCacheWork { await $0.forget(machine: machine) }
             try? CredentialStore.change { $0.remove(creds.deviceId) }
-            UserDefaults.standard.removeObject(forKey: "outbox-\(creds.deviceId)")
+            outboxDefaults.removeObject(forKey: "outbox-\(creds.deviceId)")
         }
         credentials = nil
         sessions = []
@@ -802,10 +804,7 @@ final class DaemonConnection {
                 }
                 // Its history is in (what the agent took is off the pending list): send
                 // what's left over from before the connection came back.
-                if tl.hasResendable {
-                    for p in tl.takeResendable() { transmit(session: sid, tl, p) }
-                    saveOutbox()
-                }
+                resendPendingPrompts(session: sid)
             }
         case .event(let e):
             applyEvents([e], session: e.session, frame: frame)
@@ -2049,6 +2048,13 @@ final class DaemonConnection {
         let id = tl.addPending(text)
         if let p = tl.pending.first(where: { $0.id == id }) { transmit(session: session, tl, p) }
         return true
+    }
+
+    /// Once the subscription has caught up, send prompts still in the outbox.
+    func resendPendingPrompts(session: String) {
+        guard let tl = existingTimeline(for: session), tl.isLive, tl.hasResendable else { return }
+        for prompt in tl.takeResendable() { transmit(session: session, tl, prompt) }
+        saveOutbox()
     }
 
     /// Send a pending prompt with its id; unconfirmed if the Mac doesn't answer.

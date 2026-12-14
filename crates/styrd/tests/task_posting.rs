@@ -4,7 +4,7 @@ use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::http_base;
 use hmac::{Hmac, KeyInit, Mac};
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
@@ -74,6 +74,168 @@ fn pick() -> Value {
         "type":"pick","title":"Review","source":"Poster", "due":"2027-01-03T09:00:00+01:00",
         "items":[{"id":"one","options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}]
     })
+}
+
+fn keyed_post(http: &Client, url: &str, token: &str, key: &str, body: &Value) -> RequestBuilder {
+    http.post(url)
+        .bearer_auth(token)
+        .header("Idempotency-Key", key)
+        .json(body)
+}
+
+async fn created_response(request: RequestBuilder) -> reqwest::Response {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response
+}
+
+#[tokio::test]
+async fn lost_post_response_replays_across_restart_and_after_closure() {
+    let mut d = TestDaemon::start();
+    let http = Client::new();
+    let (base, phone) = pair(&d, &http).await;
+    let url = format!("{base}/v1/tasks");
+    let (token, _) = create_token(&d, "retrying poster");
+    let body = pick();
+    // The client receives the status but loses the response body and task ID.
+    drop(created_response(keyed_post(&http, &url, &token, "lost", &body)).await);
+    let task: Value = created_response(keyed_post(&http, &url, &token, "lost", &body))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let id = task["id"].as_str().unwrap();
+    let closed: Value = http
+        .delete(format!("{url}/{id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(closed["state"], "cancelled");
+    d.restart();
+    let (base, _) = pairing(&d).await;
+    let url = format!("{base}/v1/tasks");
+    let replayed: Value = created_response(keyed_post(&http, &url, &token, "lost", &body))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replayed, task);
+    assert_eq!(replayed["state"], "open");
+    let queue: Value = http
+        .get(format!("{url}?closed_limit=10"))
+        .bearer_auth(&phone)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cards = queue["tasks"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["id"], id);
+    assert_eq!(cards[0]["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn concurrent_posts_with_the_same_key_share_one_task_and_one_closure() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let callback_url = format!("http://{}/closed", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/closed",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                tx.send((headers, body)).unwrap();
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let d = TestDaemon::start();
+    let http = Client::new();
+    let (base, phone) = pair(&d, &http).await;
+    let url = format!("{base}/v1/tasks");
+    let (token, signing_key) = create_token(&d, "concurrent poster");
+    let mut body = pick();
+    body["callback_url"] = json!(callback_url);
+    let mut posts = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let request = keyed_post(&http, &url, &token, "concurrent", &body);
+        posts.spawn(async move {
+            created_response(request)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap()
+        });
+    }
+    let task = posts.join_next().await.unwrap().unwrap();
+    while let Some(retry) = posts.join_next().await {
+        assert_eq!(retry.unwrap(), task);
+    }
+    let id = task["id"].as_str().unwrap();
+    let queue: Value = http
+        .get(&url)
+        .bearer_auth(&phone)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queue["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_dir(d.paths.data_dir.join("posted-tasks"))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    let mut changed = body.clone();
+    changed["title"] = json!("Another task");
+    let conflict = keyed_post(&http, &url, &token, "concurrent", &changed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert!(
+        conflict
+            .text()
+            .await
+            .unwrap()
+            .contains("different request body")
+    );
+
+    for _ in 0..2 {
+        http.delete(format!("{url}/{id}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let callback = next_callback(&mut rx, &signing_key).await;
+    assert_eq!(callback["id"], id);
+    assert_eq!(callback["state"], "cancelled");
+    assert!(
+        timeout(Duration::from_millis(400), rx.recv())
+            .await
+            .is_err()
+    );
+    receiver.abort();
 }
 
 async fn post_task(http: &Client, url: &str, token: &str, body: &Value) -> reqwest::Response {
@@ -226,10 +388,29 @@ async fn posting_credentials_are_local_and_scoped_to_their_own_tasks() {
 
     // Each token has its own open-task cap; other tokens are not blocked by it.
     let (busy, _) = create_token(&d, "busy");
-    for _ in 0..50 {
+    let body = pick();
+    let first: Value = created_response(keyed_post(&http, &url, &busy, "slot", &body))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let (distinct, _) = create_token(&d, "different scope");
+    let other_task: Value = created_response(keyed_post(&http, &url, &distinct, "slot", &body))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(other_task["id"], first["id"]);
+    for _ in 0..49 {
         posted_id(&http, &url, &busy, &pick()).await;
     }
     assert_eq!(post_task(&http, &url, &busy, &pick()).await.status(), 400);
+    let at_cap: Value = created_response(keyed_post(&http, &url, &busy, "slot", &body))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(at_cap, first);
     posted_id(&http, &url, &other, &pick()).await;
 }
 

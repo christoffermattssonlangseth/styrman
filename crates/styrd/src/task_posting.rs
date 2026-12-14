@@ -33,6 +33,23 @@ pub(crate) struct PostingToken {
     signing_key: [u8; 32],
 }
 
+pub(crate) struct PostKey {
+    pub key: String,
+    pub body_hash: [u8; 32],
+}
+
+pub(crate) enum PostOutcome {
+    Created(TaskSummary),
+    Replayed(TaskSummary),
+    Conflict,
+}
+
+pub(super) struct NewPosting {
+    pub id: String,
+    pub posting: Posting,
+    pub keyed: bool,
+}
+
 fn signing_key(secret: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"Styrman task callback signing key\0");
@@ -233,6 +250,49 @@ impl Daemon {
         self: &Arc<Self>,
         token: PostingToken,
         task: PostTask,
+        key: Option<PostKey>,
+    ) -> Result<PostOutcome> {
+        let id = RequestId::generate().to_string();
+        let Some(key) = key else {
+            return self
+                .create_posted_task(token, task, id, false)
+                .map(PostOutcome::Created);
+        };
+        // Keep the reservation, upload and publication together for concurrent
+        // retries. Task creation still takes the ordinary task operation lock.
+        let _posting = self.tasks.post_retries.lock().unwrap();
+        let retry = self.lock().store.reserve_task_post(
+            &token.id,
+            &key.key,
+            &key.body_hash,
+            &id,
+            now_ms(),
+        )?;
+        if retry.body_hash.as_slice() != key.body_hash {
+            return Ok(PostOutcome::Conflict);
+        }
+        let id = retry.task_id;
+        let record = self.decks_dir()?.join(format!("{id}.json"));
+        // The atomic record rename commits the post. A saved response without
+        // that record belongs to an interrupted upload and can be rebuilt.
+        if record.try_exists()? {
+            let response = retry.response.context("missing response for posted task")?;
+            return Ok(PostOutcome::Replayed(serde_json::from_str(&response)?));
+        }
+        self.remove_posted_folder(&id)?;
+        let result = self.create_posted_task(token, task, id.clone(), true);
+        if result.is_err() && matches!(record.try_exists(), Ok(false)) {
+            self.lock().store.discard_task_post_reservation(&id)?;
+        }
+        result.map(PostOutcome::Created)
+    }
+
+    fn create_posted_task(
+        self: &Arc<Self>,
+        token: PostingToken,
+        task: PostTask,
+        id: String,
+        keyed: bool,
     ) -> Result<TaskSummary> {
         let PostTask {
             kind,
@@ -285,7 +345,6 @@ impl Daemon {
             })
             .transpose()?;
 
-        let id = RequestId::generate().to_string();
         let root = self.posted_tasks_dir()?;
         let folder = root.join(&id);
         let record = self.decks_dir()?.join(format!("{id}.json"));
@@ -312,7 +371,11 @@ impl Daemon {
                 options,
                 labels,
                 None,
-                Some((id.clone(), posting)),
+                Some(NewPosting {
+                    id: id.clone(),
+                    posting,
+                    keyed,
+                }),
             )
         })();
         if result.is_err()
@@ -612,8 +675,12 @@ mod tests {
         });
         spec["files"]["../../outside"] = json!(STANDARD.encode("unsafe"));
         assert!(
-            d.post_task(credentials(), serde_json::from_value(spec.clone()).unwrap())
-                .is_err()
+            d.post_task(
+                credentials(),
+                serde_json::from_value(spec.clone()).unwrap(),
+                None
+            )
+            .is_err()
         );
         assert_eq!(
             fs::read_dir(d.posted_tasks_dir().unwrap()).unwrap().count(),
@@ -624,9 +691,12 @@ mod tests {
             .unwrap()
             .remove("../../outside");
 
-        let summary = d
-            .post_task(credentials(), serde_json::from_value(spec).unwrap())
-            .unwrap();
+        let PostOutcome::Created(summary) = d
+            .post_task(credentials(), serde_json::from_value(spec).unwrap(), None)
+            .unwrap()
+        else {
+            panic!("expected a new task")
+        };
         let folder = d.posted_tasks_dir().unwrap().join(&summary.id);
         assert_eq!(
             fs::read(folder.join("assets/review.txt")).unwrap(),
@@ -668,10 +738,15 @@ mod tests {
             "files": {"review.txt":STANDARD.encode("review me")},
             "callback_url": "http://localhost/closed",
         });
-        let summary = d
-            .post_task(credentials(), serde_json::from_value(spec).unwrap())
+        let PostOutcome::Created(summary) = d
+            .post_task(credentials(), serde_json::from_value(spec).unwrap(), None)
+            .unwrap()
+        else {
+            panic!("expected a new task")
+        };
+        d.posted_task(&credentials(), &summary.id, true)
+            .unwrap()
             .unwrap();
-        d.posted_task(&credentials(), &summary.id, true).unwrap().unwrap();
         assert_eq!(d.callback_candidates().unwrap().0, [summary.id.clone()]);
 
         d.lock().store.revoke_task_token("poster").unwrap();

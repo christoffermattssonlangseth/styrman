@@ -33,13 +33,23 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 pub(crate) fn git_for(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
-    git_for_with_stderr(dir, args, limit).map(|(stdout, _)| stdout)
+    run_git(dir, args, limit, None).map(|(stdout, _)| stdout)
 }
 
 pub(crate) fn git_for_with_stderr(
     dir: &Path,
     args: &[&str],
     limit: Duration,
+) -> Result<(String, Vec<u8>)> {
+    // Checks distinguish unreadable-path warnings from line-ending notices.
+    run_git(dir, args, limit, Some("C"))
+}
+
+fn run_git(
+    dir: &Path,
+    args: &[&str],
+    limit: Duration,
+    locale: Option<&str>,
 ) -> Result<(String, Vec<u8>)> {
     let mut child = Command::new("git")
         .arg("-C")
@@ -48,6 +58,7 @@ pub(crate) fn git_for_with_stderr(
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0") // reading: don't even refresh the index
         .env("GIT_TERMINAL_PROMPT", "0") // no one is there to type a password
+        .envs(locale.map(|locale| ("LC_ALL", locale)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

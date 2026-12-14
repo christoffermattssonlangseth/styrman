@@ -76,6 +76,7 @@ pub(super) struct Tasks {
     // Serialize task writes and claim mutations without holding the daemon lock
     // during file I/O. Always acquire this before the daemon lock.
     pub(super) operation: Mutex<()>,
+    post_retries: Mutex<()>,
     pending: Mutex<Option<HashSet<String>>>,
     notifying: Mutex<()>,
     counts: Mutex<HashMap<String, (std::time::SystemTime, u64, usize)>>,
@@ -794,7 +795,7 @@ impl Daemon {
         mut options: TaskOptions,
         labels: DeckLabels,
         launch_id: Option<&str>,
-        posting: Option<(String, posting::Posting)>,
+        posting: Option<posting::NewPosting>,
     ) -> Result<TaskSummary> {
         let _operation = self.tasks.operation.lock().unwrap();
         self.init_pending()?;
@@ -948,12 +949,20 @@ impl Daemon {
             ensure!(options.route == TaskRoute::Me, "routing requires team mode");
         }
         drop(g);
-        let token = posting.as_ref().map(|(_, p)| p.token_id.as_str());
-        let check_poster = if token.is_some() { None } else { poster.as_deref() };
+        let token = posting.as_ref().map(|p| p.posting.token_id.as_str());
+        let check_poster = if token.is_some() {
+            None
+        } else {
+            poster.as_deref()
+        };
         self.check_task_limits(&options.route, check_poster, token)?;
-        let (id, posting) = match posting {
-            Some((id, posting)) => (id, Some(posting)),
-            None => (styr_core::ids::RequestId::generate().to_string(), None),
+        let (id, posting, keyed) = match posting {
+            Some(posting::NewPosting { id, posting, keyed }) => (id, Some(posting), keyed),
+            None => (
+                styr_core::ids::RequestId::generate().to_string(),
+                None,
+                false,
+            ),
         };
         let r = Record {
             id,
@@ -984,6 +993,16 @@ impl Daemon {
             closed_state: None,
             posting,
         };
+        let response = if keyed {
+            let g = self.lock();
+            let summary = r.summary_with_count(&g.store, 0)?;
+            // Save the original response before publishing the card, so even
+            // a restart immediately after publication can replay it.
+            g.store.save_task_post_response(&summary)?;
+            Some(summary)
+        } else {
+            None
+        };
         self.save_deck(&r)?;
         self.tasks_queue_changed();
         if r.options().notify.is_some() {
@@ -999,7 +1018,10 @@ impl Daemon {
         let count = self.task_count(&r, false);
         let mut r = r;
         self.close_observed(&mut r, count)?;
-        r.summary_with_count(&self.lock().store, count)
+        match response {
+            Some(summary) => Ok(summary),
+            None => r.summary_with_count(&self.lock().store, count),
+        }
     }
     /// Once completion/expiry is observed it is terminal, even if a poster
     /// subsequently edits the external answer log. Called under operation.
