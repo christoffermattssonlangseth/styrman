@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
+use styr_core::adapter::AgentAdapter;
 use styr_core::ids::AgentKind;
 use styr_core::ipc::{Client, Request, Response, SessionSummary};
 use styr_core::paths::Paths;
@@ -21,22 +23,23 @@ use styr_core::paths::Paths;
 pub struct TestDaemon {
     pub paths: Paths,
     _dir: tempfile::TempDir,
+    adapters: Option<Vec<Arc<dyn AgentAdapter>>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
 }
 
 impl TestDaemon {
     pub fn start() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::in_dir(dir.path());
-        let mut d = Self {
-            paths,
-            _dir: dir,
-            stop: None,
-            thread: None,
-        };
-        d.spawn();
-        d
+        let mut daemon = Self::stopped();
+        daemon.spawn();
+        daemon
+    }
+
+    pub fn start_with_adapters(adapters: Vec<Arc<dyn AgentAdapter>>) -> Self {
+        let mut daemon = Self::stopped();
+        daemon.adapters = Some(adapters);
+        daemon.spawn();
+        daemon
     }
 
     /// A home directory for a daemon that is not running (for fail-open tests).
@@ -45,6 +48,7 @@ impl TestDaemon {
         Self {
             paths: Paths::in_dir(dir.path()),
             _dir: dir,
+            adapters: None,
             stop: None,
             thread: None,
         }
@@ -53,14 +57,17 @@ impl TestDaemon {
     fn spawn(&mut self) {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let paths = self.paths.clone();
+        let adapters = self.adapters.clone();
         let thread = std::thread::spawn(move || {
+            let adapters = adapters.unwrap_or_else(styrd::default_adapters);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
-            rt.block_on(styrd::run_with(
+            rt.block_on(styrd::run_with_adapters(
                 paths,
                 styrd::api::ApiConfig::loopback_ephemeral(),
+                adapters,
                 async {
                     let _ = rx.await;
                 },

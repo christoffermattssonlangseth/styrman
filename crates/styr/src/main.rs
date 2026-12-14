@@ -41,6 +41,7 @@ mod restart;
 mod results;
 mod service;
 mod setup;
+mod slack;
 mod unread_menus;
 mod usage_cli;
 mod voice;
@@ -521,6 +522,11 @@ enum Cmd {
     Push {
         #[command(subcommand)]
         action: PushCmd,
+    },
+    /// Send notifications to a Slack channel.
+    Slack {
+        #[command(subcommand)]
+        action: slack::SlackCmd,
     },
     /// List paired phones, or revoke one.
     Devices {
@@ -1599,6 +1605,7 @@ fn main() -> Result<()> {
             println!("forgot {n} session{}", if n == 1 { "" } else { "s" });
         }
         Cmd::Push { action } => push(action)?,
+        Cmd::Slack { action } => slack::run(action)?,
         Cmd::Service { action } => match action {
             ServiceCmd::Install => service::install()?,
             ServiceCmd::Uninstall => service::uninstall()?,

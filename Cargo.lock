@@ -2462,8 +2462,10 @@ dependencies = [
  "styr-adapter-codex",
  "styr-core",
  "styr-testkit",
+ "styrd",
  "tempfile",
  "time",
+ "tokio",
  "unicode-width",
  "vt100",
 ]

@@ -21,6 +21,8 @@ vt100 = "0.18.1"
 unicode-width = "0.2.3"
 
 tempfile = "3.27.0"
+styrd = { path = "../styrd" }
+tokio = { version = "1.54.1", features = ["rt"] }
 
 [dev-dependencies]
 styr-testkit = { path = "../styr-testkit" }
