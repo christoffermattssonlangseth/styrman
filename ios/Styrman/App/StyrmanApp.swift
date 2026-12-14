@@ -229,6 +229,7 @@ struct StyrmanApp: App {
                     #if targetEnvironment(macCatalyst)
                     machines.setActive(false)
                     #else
+                    machines.appEnteredBackground()
                     // A short trip to another app keeps the connection (no reconnect).
                     grace.get(for: machines).enteredBackground()
                     #endif

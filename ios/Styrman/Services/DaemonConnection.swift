@@ -15,6 +15,36 @@ protocol LocalDaemon {
                  on connection: DaemonConnection) throws -> (Data, Int)
 }
 
+/// The WebSocket operations used by the connection loop.
+@MainActor
+protocol DaemonSocket: AnyObject, Sendable {
+    var statusCode: Int? { get }
+    func resume()
+    func close()
+    func receiveText() async throws -> String?
+    func write(_ text: String, completion: @escaping @Sendable (Bool) -> Void)
+    func ping(completion: @escaping @Sendable (Bool) -> Void)
+}
+
+extension URLSessionWebSocketTask: DaemonSocket {
+    var statusCode: Int? { (response as? HTTPURLResponse)?.statusCode }
+
+    func close() { cancel(with: .goingAway, reason: nil) }
+
+    func receiveText() async throws -> String? {
+        guard case .string(let text) = try await receive() else { return nil }
+        return text
+    }
+
+    func write(_ text: String, completion: @escaping @Sendable (Bool) -> Void) {
+        send(.string(text)) { completion($0 == nil) }
+    }
+
+    func ping(completion: @escaping @Sendable (Bool) -> Void) {
+        sendPing { completion($0 == nil) }
+    }
+}
+
 @MainActor
 @Observable
 final class DaemonConnection {
@@ -41,10 +71,13 @@ final class DaemonConnection {
     @ObservationIgnored private var humanTasksRefresh: Task<Void, Never>?
     @ObservationIgnored var humanTasksRefreshDelay: Duration = .milliseconds(300)
 
-    /// The app came back to the front: a connection that dropped while it was away
-    /// gets a fresh quiet period, and a waiting retry runs now.
     func appResumed() {
-        guard state != .connected, state != .unauthorized, state != .unpaired else { return }
+        foreground = true
+        if state == .connected {
+            if let task, probeID == nil { probe(task) }
+            return
+        }
+        guard state != .unauthorized, state != .unpaired else { return }
         troubleTimer?.cancel()
         troubleTimer = nil
         troubled = false
@@ -52,7 +85,17 @@ final class DaemonConnection {
         #if DEBUG
         if isFixture { return }
         #endif
-        retryNow()
+        if task != nil { reconnectImmediately() } else { retryNow() }
+    }
+
+    func appEnteredBackground() {
+        foreground = false
+        stopHeartbeat()
+    }
+
+    func networkPathChanged() {
+        guard loop != nil, state != .unauthorized else { return }
+        reconnectImmediately()
     }
 
     private func trackTrouble() {
@@ -258,7 +301,19 @@ final class DaemonConnection {
     private static let recentLimit = 12
     /// Connected anew: subscribe again when the session list arrives.
     @ObservationIgnored private var resubscribe = false
-    @ObservationIgnored private var task: URLSessionWebSocketTask?
+    @ObservationIgnored private var task: (any DaemonSocket)?
+    /// Injected sockets exercise live WebSocket handling without reaching a daemon's HTTP API.
+    @ObservationIgnored private let makeSocket: (@MainActor (URLRequest) -> any DaemonSocket)?
+    @ObservationIgnored private let eventCache: SessionEventCache
+    #if os(iOS)
+    @ObservationIgnored private var foreground = false
+    #else
+    @ObservationIgnored private var foreground = true
+    #endif
+    @ObservationIgnored private var heartbeat: Task<Void, Never>?
+    @ObservationIgnored private var probeID: UUID?
+    @ObservationIgnored var heartbeatInterval: Duration = .seconds(25)
+    @ObservationIgnored var pingTimeout: Duration = .seconds(3)
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var retryDelay: Task<Void, Never>?
     @ObservationIgnored private var backoff: Duration = .seconds(1)
@@ -286,7 +341,11 @@ final class DaemonConnection {
     var isDemo: Bool { local != nil }
 
     /// `nil` credentials: a connection about to be paired.
-    init(credentials: Credentials?, outboxDefaults: UserDefaults = .standard) {
+    init(credentials: Credentials?, outboxDefaults: UserDefaults = .standard,
+         eventCache: SessionEventCache = .shared,
+         makeSocket: (@MainActor (URLRequest) -> any DaemonSocket)? = nil) {
+        self.eventCache = eventCache
+        self.makeSocket = makeSocket
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 15
@@ -340,12 +399,15 @@ final class DaemonConnection {
     /// Before several machines: the one Mac's outbox.
     private static let oldOutboxKey = "outbox"
 
-    /// Keep what hasn't reached the Mac yet (written offline, or not confirmed).
+    /// Keep each prompt on disk until the Mac acknowledges or refuses it.
     func saveOutbox() {
+        #if DEBUG
+        if isFixture { return }
+        #endif
         guard let key = outboxKey else { return }
         let all = timelines.flatMap { sid, tl in
-            tl.pending.filter { $0.outbox || $0.unconfirmed }
-                .map { Unsent(session: sid, id: $0.id, text: $0.text, unconfirmed: $0.unconfirmed) }
+            tl.pending.filter { !$0.queued && !$0.delivered && $0.failed == nil }
+                .map { Unsent(session: sid, id: $0.id, text: $0.text, unconfirmed: !$0.outbox) }
         }
         if all.isEmpty {
             outboxDefaults.removeObject(forKey: key)
@@ -410,6 +472,7 @@ final class DaemonConnection {
         pipelinePaused = true
         restoreOutbox()
         machines?.adopt(self)
+        state = .connecting
         connect()
     }
 
@@ -458,7 +521,10 @@ final class DaemonConnection {
     // MARK: Connection lifecycle
 
     func connect() {
-        guard credentials != nil, loop == nil else { return }
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard credentials != nil, loop == nil, state != .unauthorized else { return }
         loop = Task { [weak self] in await self?.run() }
     }
 
@@ -474,24 +540,94 @@ final class DaemonConnection {
 
     func disconnect() {
         guard !isDemo else { return }
+        stopLoop()
+        if credentials != nil, state != .unauthorized {
+            state = .offline("Disconnected")
+            troubleTimer?.cancel()
+            troubleTimer = nil
+            troubled = false
+        }
+    }
+
+    private func stopLoop() {
         retryDelay?.cancel()
         retryDelay = nil
         backoff = .seconds(1)
         loop?.cancel()
         loop = nil
-        task?.cancel(with: .goingAway, reason: nil)
+        task?.close()
+        clearConnection()
+    }
+
+    private func clearConnection() {
+        stopHeartbeat()
         task = nil
+        activeURL = nil
+        route = nil
         subscriptions.removeAll()
         openingShell = false
-        queueCacheWork { await $0.flushAll() }
         sessionsLoaded = false
-        timelines.values.forEach { $0.isLive = false }
-        if credentials != nil, state != .unauthorized {
-            state = .offline("Disconnected")
-            // We let go on purpose (app in the background): not a problem to show.
-            troubleTimer?.cancel()
-            troubleTimer = nil
-            troubled = false
+        queueCacheWork { await $0.flushAll() }
+        for tl in timelines.values {
+            tl.isLive = false
+            tl.markInFlightUnconfirmed()
+        }
+        saveOutbox()
+        if !permissionAnswers.isEmpty {
+            let answers = permissionAnswers
+            permissionAnswers.removeAll()
+            lastError = "Couldn't confirm your answer reached the Mac. Check the request before trying again."
+            for answer in answers.values { answer.failed() }
+        }
+    }
+
+    private func reconnectImmediately() {
+        state = .connecting
+        stopLoop()
+        connect()
+    }
+
+    private func stopHeartbeat() {
+        heartbeat?.cancel()
+        heartbeat = nil
+        probeID = nil
+    }
+
+    private func scheduleHeartbeat(for socket: any DaemonSocket) {
+        guard foreground else { return }
+        let interval = heartbeatInterval
+        heartbeat = Task { [weak self, weak socket] in
+            do { try await Task.sleep(for: interval) } catch { return }
+            guard !Task.isCancelled, let socket else { return }
+            self?.probe(socket)
+        }
+    }
+
+    private func probe(_ socket: any DaemonSocket) {
+        stopHeartbeat()
+        let id = UUID()
+        probeID = id
+        let timeout = pingTimeout
+        heartbeat = Task { [weak self, weak socket] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let socket else { return }
+            self?.finishProbe(id, socket: socket, ok: false)
+        }
+        socket.ping { [weak self, weak socket] ok in
+            Task { @MainActor in
+                guard let socket else { return }
+                self?.finishProbe(id, socket: socket, ok: ok)
+            }
+        }
+    }
+
+    private func finishProbe(_ id: UUID, socket: any DaemonSocket, ok: Bool) {
+        guard probeID == id, task === socket else { return }
+        stopHeartbeat()
+        if ok {
+            scheduleHeartbeat(for: socket)
+        } else {
+            reconnectImmediately()
         }
     }
 
@@ -527,44 +663,28 @@ final class DaemonConnection {
         var req = URLRequest(url: url)
         if let timeout { req.timeoutInterval = timeout }
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
-        let t = session.webSocketTask(with: req)
-        // The default is 1 MiB: a bigger message (a long history from an older Mac
-        // app) would drop the connection, and again on every reconnect.
-        t.maximumMessageSize = 16 * 1024 * 1024
-        task = t
-        t.resume()
+        let socket: any DaemonSocket
+        if let makeSocket {
+            socket = makeSocket(req)
+        } else {
+            let webSocket = session.webSocketTask(with: req)
+            // Older daemons can send a large history in a single frame.
+            webSocket.maximumMessageSize = 16 * 1024 * 1024
+            socket = webSocket
+        }
+        task = socket
+        socket.resume()
         var greeted = false
-        // Heartbeat: a silently dead connection (network switch, Tailscale reconnect)
-        // otherwise looks "connected" while nothing arrives. No pong in 10 s → reconnect.
-        let heartbeat = Task { [weak t] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                guard let t, !Task.isCancelled else { return }
-                let pong = PongFlag()
-                t.sendPing { error in if error == nil { pong.set() } }
-                try? await Task.sleep(for: .seconds(10))
-                if Task.isCancelled { return }
-                if !pong.isSet {
-                    t.cancel(with: .goingAway, reason: nil) // receive() throws → reconnect
-                    return
-                }
-            }
-        }
-        defer {
-            heartbeat.cancel()
-            if task === t { task = nil }
-        }
         do {
             while !Task.isCancelled {
-                let msg = try await t.receive()
+                let text = try await socket.receiveText()
                 guard !Task.isCancelled else { return greeted }
-                guard case .string(let text) = msg else { continue }
                 // Decode off the main actor so big history pages don't stall switching.
-                // One unreadable message must not drop the connection (it would come
-                // back on reconnect and drop it again, forever).
-                guard let (decoded, frame) = await frameDecoder.decode(text) else { continue }
+                // Skip an unreadable frame so it can't cause repeated reconnects.
+                guard let text, let (decoded, frame) = await frameDecoder.decode(text) else { continue }
                 guard !Task.isCancelled else { return greeted }
                 if case .hello = decoded {
+                    if !greeted { scheduleHeartbeat(for: socket) }
                     greeted = true
                     activeURL = url
                     route = url == creds.wsURL ? .tailscale : .localNetwork
@@ -573,21 +693,14 @@ final class DaemonConnection {
             }
         } catch {
             guard !Task.isCancelled else { return greeted }
-            if let http = t.response as? HTTPURLResponse, http.statusCode == 401 {
+            if socket.statusCode == 401 {
                 state = .unauthorized
-            } else if !Task.isCancelled {
+            } else {
                 state = .offline(greeted ? "Connection lost" : "Can't reach \(creds.host)")
             }
+            socket.close()
         }
-        sessionsLoaded = false
-        subscriptions.removeAll()
-        queueCacheWork { await $0.flushAll() }
-        for tl in timelines.values {
-            tl.isLive = false
-            tl.markInFlightUnconfirmed()
-        }
-        saveOutbox()
-        if activeURL == url { activeURL = nil; route = nil }
+        clearConnection()
         return greeted
     }
 
@@ -611,8 +724,8 @@ final class DaemonConnection {
             failed?()
             return
         }
-        task.send(.string(text)) { error in
-            guard error != nil, let failed else { return }
+        task.write(text) { ok in
+            guard !ok, let failed else { return }
             Task { @MainActor in failed() }
         }
     }
@@ -707,8 +820,10 @@ final class DaemonConnection {
                 pendingDigestSinceMs = nil
                 send(.getDigest(sinceMs: sinceMs))
             }
-            Task { [weak self] in await self?.refreshTeamState() }
-            Task { [weak self] in await self?.refreshDecks() }
+            if makeSocket == nil {
+                Task { [weak self] in await self?.refreshTeamState() }
+                Task { [weak self] in await self?.refreshDecks() }
+            }
         case .projects(let list):
             projects = list
         case .sessions(let list):
@@ -1045,7 +1160,10 @@ final class DaemonConnection {
                 break
             }
             // A refused message says so on its own bubble, with Retry.
-            if let id, timelines.values.contains(where: { $0.markFailed(id: id, message) }) { break }
+            if let id, timelines.values.contains(where: { $0.markFailed(id: id, message) }) {
+                saveOutbox()
+                break
+            }
             lastError = message
             // Only a commit's own failure stops its spinner.
             if !message.hasPrefix("unknown session") {
@@ -1490,7 +1608,7 @@ final class DaemonConnection {
         subscriptions[id] = since
         send(.subscribe(session: id, sinceSeq: since)) { [weak self, weak socket] in
             guard let self, let socket, self.task === socket else { return }
-            self.subscriptions.removeValue(forKey: id)
+            socket.close() // Retry the subscription on a fresh socket.
         }
     }
 
@@ -1502,9 +1620,9 @@ final class DaemonConnection {
 
     private func queueCacheWork(_ operation: @escaping @Sendable (SessionEventCache) async -> Void) {
         let previous = cacheWork
-        cacheWork = Task.detached {
+        cacheWork = Task.detached { [eventCache] in
             _ = await previous?.value
-            await operation(.shared)
+            await operation(eventCache)
         }
     }
 
@@ -1520,7 +1638,8 @@ final class DaemonConnection {
         cacheLoads[id] = Task { [weak self, weak timeline] in
             _ = await previous?.value
             guard !Task.isCancelled else { return }
-            let events = await SessionEventCache.shared.load(key)
+            guard let cache = self?.eventCache else { return }
+            let events = await cache.load(key)
             guard !Task.isCancelled, let self, let timeline, self.timelines[id] === timeline else { return }
             self.cacheLoads.removeValue(forKey: id)
             if let last = events.last, !self.sessionsLoaded ||
@@ -1547,8 +1666,17 @@ final class DaemonConnection {
     private func applyEvents(_ events: [Event], session id: String, frame: Data) {
         guard let tl = timelines[id], tl.isLive || subscriptions[id] != nil else { return }
         let before = tl.lastSeq
+        let pendingCount = tl.pending.count
         tl.apply(events)
+        if pendingCount != tl.pending.count { saveOutbox() }
         let after = tl.lastSeq
+        if !permissionAnswers.isEmpty {
+            for event in events where event.seq > before {
+                if case .permissionResolved(let request, _, _) = event.kind {
+                    permissionAnswers.removeValue(forKey: .init(session: id, request: request))
+                }
+            }
+        }
         guard after > before, let key = cacheKey(id) else { return }
         queueCacheWork { await $0.append(frame, to: key, after: before, through: after) }
     }
@@ -2046,6 +2174,7 @@ final class DaemonConnection {
             return true
         }
         let id = tl.addPending(text)
+        saveOutbox()
         if let p = tl.pending.first(where: { $0.id == id }) { transmit(session: session, tl, p) }
         return true
     }
@@ -2053,21 +2182,25 @@ final class DaemonConnection {
     /// Once the subscription has caught up, send prompts still in the outbox.
     func resendPendingPrompts(session: String) {
         guard let tl = existingTimeline(for: session), tl.isLive, tl.hasResendable else { return }
-        for prompt in tl.takeResendable() { transmit(session: session, tl, prompt) }
+        let prompts = tl.takeResendable()
         saveOutbox()
+        for prompt in prompts { transmit(session: session, tl, prompt) }
     }
 
     /// Send a pending prompt with its id; unconfirmed if the Mac doesn't answer.
     private func transmit(session: String, _ tl: SessionTimeline, _ p: SessionTimeline.PendingPrompt) {
         let id = p.id
-        send(.sendPrompt(session: session, text: p.text, id: p.wireId)) { [weak self] in
+        let socket = task
+        send(.sendPrompt(session: session, text: p.text, id: p.wireId)) { [weak self, weak socket] in
+            guard let self, self.task === socket else { return }
             tl.markUnconfirmed(id)
-            self?.saveOutbox()
+            self.saveOutbox()
         }
-        Task { @MainActor [weak tl, weak self] in
+        Task { @MainActor [weak tl, weak self, weak socket] in
             try? await Task.sleep(for: .seconds(15))
+            guard let self, self.task === socket else { return }
             tl?.markUnconfirmed(id)
-            self?.saveOutbox()
+            self.saveOutbox()
         }
     }
 
@@ -2107,7 +2240,7 @@ final class DaemonConnection {
 
     /// Crash and hang reports iOS gave the app: to the Mac, then off the phone.
     func sendDiagnostics() {
-        guard let creds = credentials else { return }
+        guard makeSocket == nil, let creds = credentials else { return }
         let files = Diagnostics.waiting()
         guard !files.isEmpty else { return }
         let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
@@ -2132,18 +2265,41 @@ final class DaemonConnection {
     func retryPrompt(session: String, _ id: UUID) -> Bool {
         let tl = timeline(for: session)
         guard state == .connected, tl.isLive, let p = tl.prepareRetry(id) else { return false }
+        saveOutbox()
         transmit(session: session, tl, p)
         return true
     }
 
-    /// Answer a permission request. The card closes when the daemon's
-    /// `permission_resolved` event arrives; returns false if not connected.
+    private struct PermissionAnswerKey: Hashable {
+        let session: String
+        let request: String
+    }
+
+    private struct PermissionAnswer {
+        let id = UUID()
+        let failed: @MainActor () -> Void
+    }
+
+    @ObservationIgnored private var permissionAnswers: [PermissionAnswerKey: PermissionAnswer] = [:]
+
+    /// The card closes when the daemon's permission_resolved event arrives.
     @discardableResult
     func resolvePermission(session: String, request: String, option: String,
                            failed: @escaping @MainActor () -> Void = {}) -> Bool {
-        guard state == .connected else { return false }
+        guard state == .connected, task != nil || isDemo else {
+            lastError = "Your answer wasn't sent. Reconnect to your Mac and try again."
+            return false
+        }
+        let key = PermissionAnswerKey(session: session, request: request)
+        let answer = PermissionAnswer(failed: failed)
+        if task != nil { permissionAnswers[key] = answer }
         send(.resolvePermission(session: session, request: request, option: option)) { [weak self] in
-            self?.lastError = "Your answer didn't reach the Mac. Try again, or answer in the terminal."
+            guard let self else { return }
+            if !self.isDemo {
+                guard self.permissionAnswers[key]?.id == answer.id else { return }
+                self.permissionAnswers.removeValue(forKey: key)
+            }
+            self.lastError = "Your answer didn't reach the Mac. Try again, or answer in the terminal."
             failed()
         }
         return true
@@ -2154,10 +2310,11 @@ final class DaemonConnection {
     /// Replace this device's bearer token after reauthentication and reconnect.
     func replaceCredentials(_ updated: Credentials) throws {
         try CredentialStore.change { $0.update(updated) }
+        disconnect()
         credentials = updated
         host = updated.host
         needsReauth = false
-        disconnect()
+        state = .connecting
         connect()
     }
 
@@ -2331,6 +2488,8 @@ final class DaemonConnection {
 
     /// Offline connection seeded with fixture data (no socket, no Keychain, no outbox I/O).
     init(fixtureCredentials: Credentials) {
+        makeSocket = nil
+        eventCache = .shared
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -2416,14 +2575,6 @@ private actor FrameDecoder {
               let message = try? decoder.decode(ServerMsg.self, from: data) else { return nil }
         return (message, data)
     }
-}
-
-/// Set from URLSession's callback thread, read by the heartbeat.
-private final class PongFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    func set() { lock.withLock { value = true } }
-    var isSet: Bool { lock.withLock { value } }
 }
 
 extension LanRoute {
