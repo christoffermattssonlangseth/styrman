@@ -39,6 +39,13 @@ fn fake_transcript_warns_after_stop_and_configuration_is_editable() {
         include_bytes!("../../styrd/tests/fixtures/long-session-claude.jsonl"),
     )
     .unwrap();
+    // The fixture was recorded on claude-opus-5-5: measure it against 200k as
+    // when it was recorded (the default window is now 1M).
+    d.client()
+        .call(&Request::LongSessionConfig {
+            set: Some(("window:claude-opus-5-5".into(), "200000".into())),
+        })
+        .unwrap();
     let mut agent = ClaudeScript::new("long-session-fake", dir.path().to_string_lossy());
     hook(&d, &transcript, agent.start());
     hook(&d, &transcript, agent.prompt("/styr"));

@@ -47,6 +47,12 @@ impl Default for Config {
                 ("claude-opus", 200_000),
                 ("claude-sonnet", 200_000),
                 ("claude-haiku", 200_000),
+                // The 5.x families and Fable/Mythos have a 1M window by default.
+                ("claude-opus-5", 1_000_000),
+                ("claude-sonnet-5", 1_000_000),
+                ("claude-haiku-5", 1_000_000),
+                ("claude-fable", 1_000_000),
+                ("claude-mythos", 1_000_000),
                 ("opus", 200_000),
                 ("sonnet", 200_000),
                 ("haiku", 200_000),
@@ -462,12 +468,14 @@ impl Daemon {
         let mut dismissed = self.dismissed(id);
         let mut reasons = vec![];
         let mut context_hit = false;
+        let mut context_unknown = false;
         let mut warned_pct = None;
         if let Some(window) = cfg.window(model.as_deref()) {
             let pct = 100. * n as f64 / window as f64;
             if pct > 100. {
                 // More tokens than the window: the table is wrong for this
                 // model. Say nothing about context and never auto-fresh on it.
+                context_unknown = true;
                 let first = !std::mem::replace(
                     &mut self.entries().entry(id.clone()).or_default().window_logged,
                     true,
@@ -504,6 +512,12 @@ impl Daemon {
         {
             cost_hit = true;
             reasons.push(format!("last turn estimated at ${cost:.2}"));
+        }
+        if reasons.is_empty() && context_unknown {
+            // This turn says nothing either way: keep the current warning (and
+            // its sent notice) rather than clearing it, or the next turn back
+            // under the window would count as a new crossing and notify again.
+            return Ok(());
         }
         let warning = (!reasons.is_empty()).then(|| {
             format!(
@@ -2025,6 +2039,10 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.window(Some("claude-opus-4-7[1m]")), Some(1_000_000));
         assert_eq!(c.window(Some("claude-opus-4-7")), Some(200_000));
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-5-2"] {
+            assert_eq!(c.window(Some(model)), Some(1_000_000), "{model}");
+        }
+        assert_eq!(c.window(Some("claude-haiku-4-5")), Some(200_000));
     }
 
     #[tokio::test]
@@ -2032,6 +2050,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon();
         d.reload_push(Some(dir.path())).unwrap();
+        // The fixture was recorded on claude-opus-5-5; measure it against 200k
+        // as when it was recorded (the default is now 1M).
+        d.long_session_config(Some(("window:claude-opus-5-5".into(), "200000".into())))
+            .unwrap();
         let id = fake_session(&d, dir.path(), "transcript", false);
         let path = dir.path().join("fake.jsonl");
         std::fs::write(
@@ -2187,5 +2209,20 @@ mod tests {
         turn(&d, &id, 420_000, 420_000); // $2.10 at the default $2.00
         let w = warning(&d, &id).unwrap();
         assert!(w.contains("$2.10") && !w.contains("context"), "{w}");
+    }
+
+    #[tokio::test]
+    async fn a_turn_beyond_the_window_keeps_the_warning_and_does_not_notify_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let id = fake_session(&d, dir.path(), "flap", false);
+        turn(&d, &id, 124_000, 0); // 62%: warns once
+        assert!(warning(&d, &id).unwrap().contains("62%"));
+        assert_eq!(notices(&d, &id), 1);
+        turn(&d, &id, 210_000, 0); // 105%: the table is wrong, so this turn says nothing
+        assert!(d.lock().store.meta(&format!("long_warning.{id}")).unwrap().is_some());
+        turn(&d, &id, 190_000, 0); // 95%: still the same warning episode
+        assert!(warning(&d, &id).unwrap().contains("95%"));
+        assert_eq!(notices(&d, &id), 1, "no second notice after a turn beyond the window");
     }
 }

@@ -2314,6 +2314,11 @@ async fn phone_dismisses_a_long_session_warning() {
     let dir = tempfile::tempdir().unwrap();
     let transcript = dir.path().join("fake.jsonl");
     std::fs::write(&transcript, include_bytes!("fixtures/long-session-claude.jsonl")).unwrap();
+    // Recorded on claude-opus-5-5: measure against 200k as when it was recorded.
+    d.call(Request::LongSessionConfig {
+        set: Some(("window:claude-opus-5-5".into(), "200000".into())),
+    })
+    .await;
     let mut agent = ClaudeScript::new("dismiss-api", dir.path().to_string_lossy());
     for (event, mut payload) in [
         agent.start(),
