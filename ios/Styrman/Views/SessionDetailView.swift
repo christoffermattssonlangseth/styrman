@@ -1359,7 +1359,7 @@ struct TimelineRow: View {
 }
 
 /// Play / stop reading one reply.
-/// An agent's reply with Claude-app-style actions under it: copy, and play/stop.
+/// An agent's reply with actions underneath for copying, reading aloud, and quoting on iPhone.
 /// While it's being read, a bar in the agent's colour marks it.
 struct ReplyView: View {
     let id: String
@@ -1411,6 +1411,13 @@ struct ReplyView: View {
                 ) {
                     speaker.toggle(displayText, id: id, agent: agent)
                 }
+                #if os(iOS) && !targetEnvironment(macCatalyst)
+                if let quoteDrafts {
+                    ActionIcon(symbol: "quote.opening", label: "Quote", tint: .secondary) {
+                        quoteDrafts.stageQuote(ReplyText.quoteText(displayText, terminal: terminal), for: sid)
+                    }
+                }
+                #endif
             }
             .padding(.leading, -8)
 

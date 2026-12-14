@@ -11,7 +11,6 @@ struct ReplyText: View {
     private let preview: Prepared?
     private let revealed: Int?
     private let onQuote: ((String) -> Void)?
-    @State private var choosingQuote = false
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
@@ -35,18 +34,21 @@ struct ReplyText: View {
     var body: some View {
         let prepared = preview ?? Self.prepared(raw, terminal: terminal)
         let blocks = revealed.map(prepared.prefix) ?? prepared.blocks
+        #if targetEnvironment(macCatalyst) || os(macOS)
         if let onQuote {
-            replyBlocks(blocks, quoteReply: { onQuote(prepared.plainText) })
-                .contextMenu {
-                    Button("Quote", systemImage: "quote.opening") { onQuote(prepared.plainText) }
-                    Button("Quote Selection…") { choosingQuote = true }
-                }
-                .sheet(isPresented: $choosingQuote) {
-                    ReplyQuoteSelection(text: prepared.plainText, onQuote: onQuote)
-                }
+            ReplyQuoteMenu(content: replyBlocks(blocks), text: { prepared.plainText }, onQuote: onQuote)
         } else {
             replyBlocks(blocks)
         }
+        #else
+        replyBlocks(blocks, quoteReply: onQuote.map { quote in
+            { quote(prepared.plainText) }
+        })
+        #endif
+    }
+
+    static func quoteText(_ raw: String, terminal: Bool) -> String {
+        prepared(raw, terminal: terminal).plainText
     }
 
     private func replyBlocks(_ blocks: [Block], quoteReply: (() -> Void)? = nil) -> some View {
@@ -541,6 +543,25 @@ struct QuotePreview: View {
     }
 }
 
+#if targetEnvironment(macCatalyst) || os(macOS)
+private struct ReplyQuoteMenu<Content: View>: View {
+    let content: Content
+    let text: () -> String
+    let onQuote: (String) -> Void
+    @State private var choosingQuote = false
+
+    var body: some View {
+        content
+            .contextMenu {
+                Button("Quote", systemImage: "quote.opening") { onQuote(text()) }
+                Button("Quote Selection…") { choosingQuote = true }
+            }
+            .sheet(isPresented: $choosingQuote) {
+                ReplyQuoteSelection(text: text(), onQuote: onQuote)
+            }
+    }
+}
+
 /// SwiftUI's selectable Text owns its selection. Open a single native text view
 /// on demand so the conversation can keep its existing renderer and row costs.
 private struct ReplyQuoteSelection: View {
@@ -637,4 +658,5 @@ private struct QuoteSelectionText: UIViewRepresentable {
         }
     }
 }
+#endif
 #endif
