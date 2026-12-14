@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use styr_core::adapter::RawHook;
 use styr_core::event::{
     Event, EventKind, EventSource, Level, OptionKind, PermissionOption, PermissionOutcome,
-    Resolver, ToolInfo, ToolKind, now_ms,
+    Resolver, ToolInfo, ToolKind, TurnEndReason, now_ms,
 };
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
@@ -669,5 +669,92 @@ async fn phone_heartbeat_reaps_silent_connection_and_keeps_pong_peer_live() {
     }
     drop(active);
     drop(silent);
+    server.stop().await;
+}
+
+fn closed_requests(events: &[Event]) -> Vec<RequestId> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::PermissionResolved {
+                request,
+                outcome: PermissionOutcome::Cancelled,
+                by: Resolver::Daemon,
+            } => Some(request.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_with_an_unanswered_question_closes_it_in_the_history() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_script, id) = share(&server, "interrupted", home.path()).await;
+    let update = SessionUpdate::for_native(native("interrupted"));
+    server
+        .daemon
+        .ingest(&update, EventSource::Hook, vec![fake_request("asked", "AskUserQuestion")])
+        .unwrap();
+    // Answered (or interrupted) in the terminal: no answer of its own, the turn ends.
+    server
+        .daemon
+        .ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::Interrupted,
+                last_message: None,
+            }],
+        )
+        .unwrap();
+    let events = server.daemon.events(&id, 0, 1000).unwrap();
+    assert_eq!(closed_requests(&events), [RequestId::from("asked")]);
+    let closed = events
+        .iter()
+        .position(|e| matches!(e.kind, EventKind::PermissionResolved { .. }))
+        .unwrap();
+    assert!(matches!(events[closed + 1].kind, EventKind::TurnEnded { .. }));
+    let mut phone = server.connect().await;
+    assert!(phone.hello().await.is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn startup_closes_questions_an_older_daemon_dropped_at_turn_end() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_script, id) = share(&server, "old-history", home.path()).await;
+    server.stop().await;
+    // History as an older daemon left it: a request, then the turn end, no answer.
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .append(&id, EventSource::Hook, fake_request("dropped", "AskUserQuestion"), now_ms())
+            .unwrap();
+        store
+            .append(
+                &id,
+                EventSource::Hook,
+                EventKind::TurnEnded {
+                    turn: None,
+                    reason: TurnEndReason::Interrupted,
+                    last_message: None,
+                },
+                now_ms(),
+            )
+            .unwrap();
+    }
+    let server = Server::open(&db);
+    let events = server.daemon.events(&id, 0, 1000).unwrap();
+    assert_eq!(closed_requests(&events), [RequestId::from("dropped")]);
+    // A second start finds nothing more to close.
+    server.stop().await;
+    let server = Server::open(&db);
+    let events = server.daemon.events(&id, 0, 1000).unwrap();
+    assert_eq!(closed_requests(&events).len(), 1);
     server.stop().await;
 }

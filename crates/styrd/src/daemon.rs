@@ -324,7 +324,23 @@ impl Daemon {
             }
             let kinds = inner.store.event_kinds(&rec.id)?;
             let mut tracker = StatusTracker::replay(&kinds);
-            let dangling: Vec<_> = tracker.open_requests().cloned().collect();
+            // Requests the history never closed: the open ones, plus any a turn
+            // end dropped without a closing event (older daemons did that).
+            let mut dangling: std::collections::BTreeSet<_> =
+                tracker.open_requests().cloned().collect();
+            let mut unanswered = std::collections::BTreeSet::new();
+            for kind in &kinds {
+                match kind {
+                    EventKind::PermissionRequested { request, .. } => {
+                        unanswered.insert(request.clone());
+                    }
+                    EventKind::PermissionResolved { request, .. } => {
+                        unanswered.remove(request);
+                    }
+                    _ => {}
+                }
+            }
+            dangling.extend(unanswered);
             for request in dangling {
                 let kind = EventKind::PermissionResolved {
                     request,
@@ -1040,6 +1056,29 @@ impl Daemon {
                     }
                 }
                 _ => {}
+            }
+            if matches!(
+                kind,
+                EventKind::TurnEnded { .. }
+                    | EventKind::SessionEnded { .. }
+                    | EventKind::SessionStarted { .. }
+            ) {
+                // The tracker drops a turn's unanswered requests here; say so in
+                // the history too, or the app keeps them open (an interrupted
+                // question in the terminal never gets its own answer).
+                let open: Vec<_> = tracker.open_requests().cloned().collect();
+                for request in open {
+                    let closed = EventKind::PermissionResolved {
+                        request,
+                        outcome: PermissionOutcome::Cancelled,
+                        by: Resolver::Daemon,
+                    };
+                    tracker.apply(&closed);
+                    if shared || always_persisted(&closed) {
+                        let ev = inner.store.append(&rec.id, EventSource::Daemon, closed, now)?;
+                        seqs.push(ev.seq);
+                    }
+                }
             }
             tracker.apply(&kind);
             if let EventKind::UserMessage { text, .. } = &kind
