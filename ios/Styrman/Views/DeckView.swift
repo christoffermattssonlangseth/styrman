@@ -383,6 +383,7 @@ struct DeckView: View {
     var initialDetail: DeckDetail? = nil
 
     @State private var controller: DeckController?
+    @State private var sharing = DeckSharing()
     @State private var dragOffset: CGSize = .zero
     @State private var isAnimatingOut: Bool = false
 
@@ -432,6 +433,17 @@ struct DeckView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
+                    let shareTitle = activeController?.detail?.title ?? titleHint
+                    Button {
+                        guard let shareTitle else { return }
+                        Task { await sharing.share(deckId, title: shareTitle, on: connection) }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("Share link")
+                    .disabled(sharing.busy || shareTitle == nil)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                         .keyboardShortcut(.cancelAction)
                 }
@@ -453,6 +465,7 @@ struct DeckView: View {
             }
             #endif
         }
+        .modifier(DeckSharingPresentation(sharing: sharing, deckId: deckId, connection: connection))
         .task {
             if fixtureController != nil {
                 if previewDrag != .zero {
@@ -1076,7 +1089,12 @@ struct DeckGroupHeader: View {
 struct DeckSummaryRow: View {
     let deck: DeckSummary
     let machine: String?
+    let connection: DaemonConnection
+    var isHidden = false
+    var visibilityAction: (() -> Void)? = nil
     let open: () -> Void
+
+    @State private var sharing = DeckSharing()
 
     var body: some View {
         Button(action: open) {
@@ -1118,7 +1136,198 @@ struct DeckSummaryRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Card deck: \(deck.summaryLine)")
+        .contextMenu {
+            Button("Share link…", systemImage: "square.and.arrow.up") {
+                Task { await sharing.share(deck.id, title: deck.title, on: connection) }
+            }
+            .disabled(sharing.busy)
+            Button("Stop sharing", role: .destructive) {
+                sharing.confirmStop = true
+            }
+            .disabled(sharing.busy)
+            if let visibilityAction {
+                if isHidden {
+                    Button("Show again", systemImage: "eye") {
+                        visibilityAction()
+                    }
+                } else {
+                    Button("Hide", systemImage: "eye.slash") {
+                        visibilityAction()
+                    }
+                }
+            }
+        }
+        .modifier(DeckSharingPresentation(sharing: sharing, deckId: deck.id, connection: connection))
     }
+}
+
+@MainActor
+@Observable
+private final class DeckSharing {
+    struct Link: Identifiable {
+        let id = UUID()
+        let title: String
+        let response: DeckShareResponse
+    }
+
+    var link: Link?
+    var confirmStop = false
+    var showError = false
+    private(set) var errorMessage = ""
+    private(set) var busy = false
+
+    func share(_ id: String, title: String, on connection: DaemonConnection) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let response = try await connection.shareDeck(id)
+            link = Link(title: title, response: response)
+        } catch {
+            report(error)
+        }
+    }
+
+    func unshare(_ id: String, on connection: DaemonConnection) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let response = try await connection.unshareDeck(id)
+            if !response.revoked {
+                errorMessage = "Couldn't stop sharing this deck."
+                showError = true
+            }
+        } catch {
+            report(error)
+        }
+    }
+
+    private func report(_ error: Error) {
+        errorMessage = error.localizedDescription
+        showError = true
+    }
+}
+
+private struct DeckSharingPresentation: ViewModifier {
+    @Bindable var sharing: DeckSharing
+    let deckId: String
+    let connection: DaemonConnection
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $sharing.link) { link in
+                DeckShareSheet(deckId: deckId, connection: connection, link: link)
+            }
+            .alert("Stop sharing?", isPresented: $sharing.confirmStop) {
+                Button("Cancel", role: .cancel) {}
+                Button("Stop sharing", role: .destructive) {
+                    Task { await sharing.unshare(deckId, on: connection) }
+                }
+            } message: {
+                Text("Links to this deck will stop working.")
+            }
+            .alert("Deck sharing", isPresented: $sharing.showError) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(sharing.errorMessage)
+            }
+    }
+}
+
+private struct DeckShareSheet: View {
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
+
+    let deckId: String
+    let connection: DaemonConnection
+    let link: DeckSharing.Link
+
+    @State private var updatedLink: DeckShareResponse?
+    @State private var shareAnyway = false
+    @State private var enabling = false
+    @State private var approvalURL: URL?
+    @State private var errorMessage = ""
+    @State private var showError = false
+
+    private var response: DeckShareResponse { updatedLink ?? link.response }
+
+    var body: some View {
+        Group {
+            if response.funnel == .off && !shareAnyway {
+                VStack(spacing: Theme.Spacing.md) {
+                    Text("Internet access is off, so the link only works on this Mac. Turn it on?")
+                    Button(approvalURL == nil ? "Turn on" : "Retry") {
+                        Task { await enableFunnel() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    if let approvalURL {
+                        Button("Open Tailscale") { openURL(approvalURL) }
+                    }
+                    Button("Share anyway") { shareAnyway = true }
+                    Button("Cancel", role: .cancel) { dismiss() }
+                    if enabling { ProgressView() }
+                }
+                .padding()
+                .disabled(enabling)
+            } else {
+                VStack(spacing: 0) {
+                    if response.funnel == .unknown {
+                        Text("This Mac may need Tailscale Funnel.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding()
+                    }
+                    DeckActivitySheet(url: response.url, title: link.title)
+                }
+            }
+        }
+        .interactiveDismissDisabled(enabling)
+        .alert("Deck sharing", isPresented: $showError) {
+            if let approvalURL {
+                Button("Open Tailscale") { openURL(approvalURL) }
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage)
+        }
+    }
+
+    private func enableFunnel() async {
+        guard !enabling else { return }
+        enabling = true
+        approvalURL = nil
+        defer { enabling = false }
+        do {
+            _ = try await connection.enableDeckFunnel()
+            // The first link may be a loopback URL. Get the link with Funnel enabled.
+            updatedLink = try await connection.shareDeck(deckId)
+        } catch {
+            approvalURL = (error as? DeckFunnelApproval)?.url
+            errorMessage = error.localizedDescription
+            showError = true
+        }
+    }
+}
+
+private struct DeckActivitySheet: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+
+    let url: URL
+    let title: String
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(
+            activityItems: ["Label this deck: \(title)", url],
+            applicationActivities: nil
+        )
+        controller.completionWithItemsHandler = { [dismiss] _, _, _, _ in
+            dismiss()
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 #if !targetEnvironment(macCatalyst)

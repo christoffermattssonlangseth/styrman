@@ -332,7 +332,8 @@ struct InboxView: View {
                             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                                 DeckSummaryRow(
                                     deck: entry.deck,
-                                    machine: machines.several ? entry.connection.host : nil
+                                    machine: machines.several ? entry.connection.host : nil,
+                                    connection: entry.connection
                                 ) {
                                     if let openDeck {
                                         openDeck(entry.deck, entry.connection)
@@ -431,7 +432,8 @@ struct InboxView: View {
                                 ForEach(doneDeckEntries, id: \.deck.id) { entry in
                                     DeckSummaryRow(
                                         deck: entry.deck,
-                                        machine: machines.several ? entry.connection.host : nil
+                                        machine: machines.several ? entry.connection.host : nil,
+                                        connection: entry.connection
                                     ) {
                                         if let openDeck {
                                             openDeck(entry.deck, entry.connection)
@@ -449,7 +451,14 @@ struct InboxView: View {
                                 ForEach(hiddenDeckEntries, id: \.deck.id) { entry in
                                     DeckSummaryRow(
                                         deck: entry.deck,
-                                        machine: machines.several ? entry.connection.host : nil
+                                        machine: machines.several ? entry.connection.host : nil,
+                                        connection: entry.connection,
+                                        isHidden: true,
+                                        visibilityAction: {
+                                            withAnimation {
+                                                hiddenDeckIds = HiddenDecks.removing(entry.deck.id, from: hiddenDeckIds)
+                                            }
+                                        }
                                     ) {
                                         if let openDeck {
                                             openDeck(entry.deck, entry.connection)
@@ -458,13 +467,6 @@ struct InboxView: View {
                                         }
                                     }
                                     .opacity(0.8)
-                                    .contextMenu {
-                                        Button("Show again", systemImage: "eye") {
-                                            withAnimation {
-                                                hiddenDeckIds = HiddenDecks.removing(entry.deck.id, from: hiddenDeckIds)
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }

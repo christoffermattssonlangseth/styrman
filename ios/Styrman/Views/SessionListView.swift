@@ -516,7 +516,11 @@ struct SessionListView: View {
                 ForEach(shownDecks, id: \.deck.id) { entry in
                     DeckSummaryRow(
                         deck: entry.deck,
-                        machine: machines.several ? entry.connection.host : nil
+                        machine: machines.several ? entry.connection.host : nil,
+                        connection: entry.connection,
+                        visibilityAction: {
+                            withAnimation { hiddenDeckIds = HiddenDecks.adding(entry.deck.id, to: hiddenDeckIds) }
+                        }
                     ) {
                         activeDeck = ActiveDeck(id: entry.deck.id, titleHint: entry.deck.title, connection: entry.connection)
                     }
@@ -525,11 +529,6 @@ struct SessionListView: View {
                             withAnimation { hiddenDeckIds = HiddenDecks.adding(entry.deck.id, to: hiddenDeckIds) }
                         }
                         .tint(.gray)
-                    }
-                    .contextMenu {
-                        Button("Hide", systemImage: "eye.slash") {
-                            withAnimation { hiddenDeckIds = HiddenDecks.adding(entry.deck.id, to: hiddenDeckIds) }
-                        }
                     }
                     .plainRow(top: 4, bottom: 4)
                 }

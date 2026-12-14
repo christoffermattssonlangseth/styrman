@@ -55,6 +55,44 @@ extension DaemonConnection {
         return try DeckJSON.decoder.decode(DeckSummary.self, from: data)
     }
 
+    func shareDeck(_ id: String, expiresDays: Int = 7) async throws -> DeckShareResponse {
+        let body = try DeckJSON.encoder.encode(DeckShareRequest(expiresDays: expiresDays))
+        let (data, status) = try await httpCall(
+            "v1/decks/\(id)/share",
+            method: "POST",
+            body: body,
+            timeout: 15,
+            ephemeral: true
+        )
+        guard status == 200 else { throw Self.deckFailure(status, data, sharing: true) }
+        return try DeckJSON.decoder.decode(DeckShareResponse.self, from: data)
+    }
+
+    func enableDeckFunnel() async throws -> DeckFunnelResponse {
+        let (data, status) = try await httpCall(
+            "v1/decks/share/funnel",
+            method: "POST",
+            timeout: 30,
+            ephemeral: true
+        )
+        if status == 409, let approval = try? DeckJSON.decoder.decode(DeckFunnelApproval.self, from: data) {
+            throw approval
+        }
+        guard status == 200 else { throw Self.deckFailure(status, data, sharing: true) }
+        return try DeckJSON.decoder.decode(DeckFunnelResponse.self, from: data)
+    }
+
+    func unshareDeck(_ id: String) async throws -> DeckUnshareResponse {
+        let (data, status) = try await httpCall(
+            "v1/decks/\(id)/unshare",
+            method: "POST",
+            timeout: 15,
+            ephemeral: true
+        )
+        guard status == 200 else { throw Self.deckFailure(status, data, sharing: true) }
+        return try DeckJSON.decoder.decode(DeckUnshareResponse.self, from: data)
+    }
+
     /// Silently refreshes `decks` on this connection when connected.
     func refreshDecks() async {
         #if DEBUG
@@ -70,11 +108,14 @@ extension DaemonConnection {
         await refreshHumanTasks()
     }
 
-    private static func deckFailure(_ status: Int, _ data: Data) -> Error {
+    private static func deckFailure(_ status: Int, _ data: Data, sharing: Bool = false) -> Error {
         let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
         switch status {
         case 404 where message == nil:
-            return QuickAnswer.Failure.status(status, "This Mac doesn't support card decks yet. Update Styrman on the Mac.")
+            let update = sharing
+                ? "Update Styrman on the Mac to share decks."
+                : "This Mac doesn't support card decks yet. Update Styrman on the Mac."
+            return QuickAnswer.Failure.status(status, update)
         case 403:
             return QuickAnswer.Failure.status(status, message ?? "You aren't allowed to do that.")
         default:
