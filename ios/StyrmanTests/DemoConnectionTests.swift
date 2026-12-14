@@ -193,6 +193,21 @@ struct DaemonReconnectTests {
         #expect(first.closed)
     }
 
+    @Test func pathChangesDoNotRestartAnAttemptInFlight() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        // Still waiting for hello: a flapping network must not restart the attempt.
+        for _ in 0..<5 { connection.networkPathChanged() }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(test.sockets.count == 1)
+        #expect(!test.sockets[0].closed)
+        test.sockets[0].hello()
+        try await wait { connection.state == .connected }
+    }
+
     @Test func pathChangeWhileConnectedKeepsAHealthySocket() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }

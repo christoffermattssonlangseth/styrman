@@ -102,7 +102,13 @@ final class DaemonConnection {
             if let task, probeID == nil { probe(task) }
             return
         }
-        reconnectImmediately()
+        // Waiting out a backoff: try now. An attempt already in flight is left to finish
+        // (or fall back to the local network); restarting it on every update meant a
+        // flapping Tailscale kept the app from ever reaching the fallback.
+        if let retryDelay {
+            backoff = .seconds(1)
+            retryDelay.cancel()
+        }
     }
 
     private func trackTrouble() {
@@ -659,16 +665,37 @@ final class DaemonConnection {
         }
     }
 
+    /// The last connection that got as far as `hello` went over the local network:
+    /// try that first next time instead of waiting for Tailscale to time out.
+    @ObservationIgnored private var preferLocal = false
+
+    private func runLocal(_ creds: Credentials, _ lan: LanRoute) async -> Bool {
+        pinner.pin(lan)
+        for url in lan.urls where !Task.isCancelled {
+            if await runOnce(creds, url: url, timeout: 4) { return true }
+            if state == .unauthorized { break }
+        }
+        return false
+    }
+
     private func run() async {
         while !Task.isCancelled, let creds = credentials {
             state = .connecting
-            var ok = await runOnce(creds, url: creds.wsURL)
-            // Tailscale unreachable: try the Mac on the local network.
-            if !ok, !Task.isCancelled, state != .unauthorized, let lan = LanRoute(credentials: creds) {
-                pinner.pin(lan)
-                for url in lan.urls where !Task.isCancelled {
-                    ok = await runOnce(creds, url: url, timeout: 4)
-                    if ok || state == .unauthorized { break }
+            let lan = LanRoute(credentials: creds)
+            var ok = false
+            var triedLocal = false
+            if preferLocal, let lan {
+                triedLocal = true
+                ok = await runLocal(creds, lan)
+                if !ok { preferLocal = false }
+            }
+            if !ok, !Task.isCancelled, state != .unauthorized {
+                ok = await runOnce(creds, url: creds.wsURL)
+                if ok { preferLocal = false }
+                // Tailscale unreachable: try the Mac on the local network.
+                if !ok, !triedLocal, !Task.isCancelled, state != .unauthorized, let lan {
+                    ok = await runLocal(creds, lan)
+                    if ok { preferLocal = true }
                 }
             }
             if Task.isCancelled || state == .unauthorized { break }
