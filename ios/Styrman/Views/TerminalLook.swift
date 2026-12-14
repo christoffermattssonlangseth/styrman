@@ -179,9 +179,10 @@ struct TerminalReplyRow: View {
     let raw: String
     let agent: AgentKind
     let isLatest: Bool
+    var quoteDrafts: ComposerDrafts? = nil
 
     var body: some View {
-        ReplyView(id: id, raw: raw, agent: agent, isLatest: isLatest)
+        ReplyView(id: id, raw: raw, agent: agent, isLatest: isLatest, quoteDrafts: quoteDrafts)
     }
 }
 #endif

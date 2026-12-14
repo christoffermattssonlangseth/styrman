@@ -37,6 +37,8 @@ struct SessionDetailView: View {
     @State private var showModel = false
     @State private var showUsage = false
     @State private var showClaimSheet = false
+    @State private var demoDrafts = ComposerDrafts(defaults: nil)
+    private var drafts: ComposerDrafts { connection.isDemo ? demoDrafts : .standard }
     @State private var composerPrefill: String?
     @State private var composerFocusGeneration = 0
     @State private var renaming: SessionSummary?
@@ -515,7 +517,8 @@ struct SessionDetailView: View {
         // view (a session's status line, any session's update, the input bar).
         ConversationRows(timeline: timeline, sessionId: sessionId, agent: agent, status: summary?.status,
                          cwd: summary?.cwd, latestReplyId: latestReplyId, textFirst: textFirst,
-                         terminalLook: terminalLook, shown: shown) { keep in
+                         terminalLook: terminalLook, shown: shown,
+                         quoteDrafts: summary?.acceptsPrompts == true && summary?.status != .done ? drafts : nil) { keep in
             // A few messages more, and the one you were at stays put.
             keepAt = keep
             shown += Self.earlier
@@ -1042,7 +1045,7 @@ struct SessionDetailView: View {
                              model: summary.hasLiveControls && summary.status != .done
                                  ? ModelText.current(summary, in: connection.models[sessionId] ?? []) : nil,
                              chooseModel: { showModel = true },
-                             prefill: $composerPrefill,
+                             prefill: $composerPrefill, drafts: drafts,
                              focusBlocked: composerBlocked, focusGeneration: composerFocusGeneration, previousAgent: agentAction(-1), nextAgent: agentAction(1),
                              agentTargets: [agentTarget(-1) ?? "", agentTarget(1) ?? ""])
                         // Redrawn only when what it shows changes: not for every event of
@@ -1114,6 +1117,7 @@ struct ConversationRows: View, Equatable {
     let terminalLook: Bool
     /// How many of the latest rows to draw.
     let shown: Int
+    var quoteDrafts: ComposerDrafts? = nil
     /// "Show earlier": the row on top now, to keep in place.
     let showEarlier: (String?) -> Void
 
@@ -1126,7 +1130,7 @@ struct ConversationRows: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.timeline === b.timeline && a.sessionId == b.sessionId && a.agent == b.agent && a.status == b.status
             && a.cwd == b.cwd && a.latestReplyId == b.latestReplyId && a.textFirst == b.textFirst
-            && a.terminalLook == b.terminalLook && a.shown == b.shown
+            && a.terminalLook == b.terminalLook && a.shown == b.shown && a.quoteDrafts === b.quoteDrafts
     }
 
     var body: some View {
@@ -1156,7 +1160,8 @@ struct ConversationRows: View, Equatable {
                     switch row {
                     case .item(let item):
                         TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
-                                    latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
+                                    latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges,
+                                    quoteDrafts: quoteDrafts).id(item.id)
                     case .work(let id, let items):
                         WorkLine(items: items, cwd: cwd, sessionId: sessionId, agent: agent,
                                  duration: TextRow.turnDuration(for: id, in: textRows),
@@ -1169,7 +1174,8 @@ struct ConversationRows: View, Equatable {
                 switch row {
                 case .item(let item):
                     TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
-                                latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges).id(item.id)
+                                latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges,
+                                quoteDrafts: quoteDrafts).id(item.id)
                 case .tools(let id, let tools) where terminalLook:
                     // A terminal shows every call, not a summary of the run.
                     LazyVStack(alignment: .leading, spacing: 4) {
@@ -1249,6 +1255,7 @@ struct TimelineRow: View {
     var openAsks: Set<String> = []
     /// Asks and their replies, paired.
     var exchanges: [PeerExchange] = []
+    var quoteDrafts: ComposerDrafts? = nil
     @Environment(\.terminalLook) private var terminal
     /// Optional: the steps sheet ("Running") draws these rows too, without it.
     @Environment(Machines.self) private var machines: Machines?
@@ -1296,10 +1303,10 @@ struct TimelineRow: View {
                 }
             }
         case .assistant(let id, let text, _) where terminal:
-            TerminalReplyRow(id: id, raw: text, agent: agent, isLatest: id == latestReplyId)
+            TerminalReplyRow(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, quoteDrafts: quoteDrafts)
                 .environment(\.replySessionId, sessionId)
         case .assistant(let id, let text, _):
-            ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, sessionId: sessionId)
+            ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, sessionId: sessionId, quoteDrafts: quoteDrafts)
         case .tool(_, let tool) where terminal:
             TerminalToolRow(item: tool, cwd: cwd, agent: agent)
         case .tool(_, let tool):
@@ -1353,7 +1360,7 @@ struct TimelineRow: View {
 }
 
 /// Play / stop reading one reply.
-/// An agent's reply with Claude-app-style actions under it: copy, and play/stop.
+/// An agent's reply with actions underneath for copying, reading aloud, and quoting on iPhone.
 /// While it's being read, a bar in the agent's colour marks it.
 struct ReplyView: View {
     let id: String
@@ -1361,6 +1368,7 @@ struct ReplyView: View {
     let agent: AgentKind
     var isLatest = true
     var sessionId: String = ""
+    var quoteDrafts: ComposerDrafts? = nil
     @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     @Environment(\.replySessionId) private var envSessionId
     @State private var speaker = Speaker.shared
@@ -1382,7 +1390,9 @@ struct ReplyView: View {
             && (summary?.acceptsPrompts ?? false)
 
         VStack(alignment: .leading, spacing: 6) {
-            ReplyText(raw: displayText, selectable: true)
+            ReplyText(raw: displayText, selectable: true, onQuote: quoteDrafts.map { drafts in
+                { drafts.stageQuote($0, for: sid) }
+            })
             // Under every reply, as in the Claude app (a long-press selects text).
             HStack(spacing: 2) {
                 ActionIcon(
@@ -1402,6 +1412,13 @@ struct ReplyView: View {
                 ) {
                     speaker.toggle(displayText, id: id, agent: agent)
                 }
+                #if os(iOS) && !targetEnvironment(macCatalyst)
+                if let quoteDrafts {
+                    ActionIcon(symbol: "quote.opening", label: "Quote", tint: .secondary) {
+                        quoteDrafts.stageQuote(ReplyText.quoteText(displayText, terminal: terminal), for: sid)
+                    }
+                }
+                #endif
             }
             .padding(.leading, -8)
 
@@ -2208,6 +2225,7 @@ struct Composer: View, Equatable {
     var chooseModel: () -> Void = {}
     /// One-shot text to place in the composer and focus (e.g. "Ask…" from the session menu).
     @Binding var prefill: String?
+    var drafts: ComposerDrafts = .standard
     var focusBlocked = false
     var focusGeneration = 0
     @Environment(\.conversationFocusGeneration) private var outerFocusGeneration
@@ -2267,22 +2285,20 @@ struct Composer: View, Equatable {
             && a.usage?.windows.count == b.usage?.windows.count
             && a.model == b.model && a._prefill.wrappedValue == b._prefill.wrappedValue
             && a.focusBlocked == b.focusBlocked && a.focusGeneration == b.focusGeneration
-            && a.agentTargets == b.agentTargets
+            && a.agentTargets == b.agentTargets && a.drafts === b.drafts
     }
 
     /// Text goes even while the Mac isn't connected (it waits on the phone);
     /// attachments must be uploaded first.
     private var canSend: Bool {
         status != .done && !sending
-            && (attachments.isEmpty ? !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    : connection.state == .connected)
+            && (attachments.isEmpty ? !isEmpty : connection.state == .connected)
     }
 
-    /// What you were writing, kept per session until it's sent.
-    private var draftKey: String { "draft.\(sessionId)" }
+    private var quote: String? { drafts.quote(for: sessionId) }
 
     private var isEmpty: Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty && quote == nil
     }
 
     private var showsStop: Bool {
@@ -2319,8 +2335,12 @@ struct Composer: View, Equatable {
         takesTranscript = false
         dictation?.stop()
         walk?.boxSent()
+        let sentQuote = quote
+        let message = QuoteReply.compose(excerpt: sentQuote, text: text)
         guard !attachments.isEmpty else {
-            if connection.sendPrompt(session: sessionId, text: text) {
+            if connection.sendPrompt(session: sessionId, text: message) {
+                drafts.clearSentQuote(sentQuote, for: sessionId)
+                drafts.saveText("", for: sessionId)
                 text = ""
                 armStopDelay()
             }
@@ -2330,7 +2350,7 @@ struct Composer: View, Equatable {
         sendingFor = sessionId
         let target = sessionId
         let files = attachments
-        let message = text
+        let textAtSend = text
         Task {
             defer { sending = false }
             var paths: [String] = []
@@ -2343,14 +2363,16 @@ struct Composer: View, Equatable {
                 }
             }
             if connection.sendPrompt(session: target, text: AttachedFiles.compose(message, paths: paths)) {
+                drafts.clearSentQuote(sentQuote, for: target)
                 // Switched away meanwhile: the box now holds the other session's
                 // draft, so only the sent session's saved draft goes.
+                if drafts.text(for: target) == textAtSend {
+                    drafts.saveText("", for: target)
+                }
                 if sendingFor == target {
-                    text = ""
+                    if text == textAtSend { text = "" }
                     attachments = []
                     armStopDelay()
-                } else if !connection.isDemo {
-                    UserDefaults.standard.removeObject(forKey: "draft.\(target)")
                 }
             }
         }
@@ -2511,16 +2533,23 @@ struct Composer: View, Equatable {
                let activity = checkoutActivity {
                 CheckoutWarning(peers: activity.peers, startInOwnBranch: connection.sessionBranchesSupported ? {
                     if let agent = connection.session(sessionId)?.agent {
-                        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let prompt = QuoteReply.compose(excerpt: quote, text: text)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
                         if connection.startSession(agent: agent, cwd: activity.cwd,
                                                    prompt: prompt.isEmpty ? nil : prompt, worktree: true) {
-                            // The text went to the new session: don't leave it here too.
+                            // The text (and quote) went to the new session: don't leave them here too.
                             text = ""
+                            drafts.removeQuote(for: sessionId)
                         }
                     }
                 } : nil)
                 .frame(maxWidth: terminal ? .infinity : Theme.readingWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
+            }
+            if let quote {
+                QuotePreview(excerpt: quote) { drafts.removeQuote(for: sessionId) }
+                    .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
+                    .frame(maxWidth: .infinity)
             }
             // Single rounded pill: one line when empty, growing upward as you type.
             VStack(alignment: .leading, spacing: 4) {
@@ -2562,7 +2591,7 @@ struct Composer: View, Equatable {
                         .padding(.vertical, 7)
                         .disabled(status == .done)
                         .onAppear {
-                            if !connection.isDemo, text.isEmpty, let d = UserDefaults.standard.string(forKey: draftKey) { text = d }
+                            if text.isEmpty { text = drafts.text(for: sessionId) }
                             if let incoming = prefill {
                                 text = AskAnother.prefilled(incoming, draft: text)
                                 focused = true
@@ -2602,16 +2631,10 @@ struct Composer: View, Equatable {
                             dictation?.stop()
                             beforeDictation = ""
                             attachments = []
-                            text = connection.isDemo ? "" : UserDefaults.standard.string(forKey: draftKey) ?? ""
+                            text = drafts.text(for: sessionId)
                         }
                         .onChange(of: text) { _, t in
-                            guard !connection.isDemo else { return }
-                            let d = UserDefaults.standard
-                            if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                d.removeObject(forKey: draftKey)
-                            } else {
-                                d.set(t, forKey: draftKey)
-                            }
+                            drafts.saveText(t, for: sessionId)
                         }
 
                 }
