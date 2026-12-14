@@ -24,6 +24,7 @@ use std::time::Duration;
 use styr_core::audit::{AuditEntry, AuditKind};
 use styr_core::event::{Event, OptionKind};
 use styr_core::ids::{RequestId, SessionId};
+use styr_core::ipc::{CheckoutActivity, SessionSummary};
 use styr_core::phone::{ClientMsg, PHONE_PROTOCOL, PairRequest, ServerMsg};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -1641,6 +1642,8 @@ struct Connection {
     subs: HashMap<SessionId, u64>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashMap<SessionId, Option<String>>,
+    checkout_inputs: HashMap<SessionId, crate::daemon::checkouts::CheckoutInput>,
+    checkout_activity: HashMap<SessionId, CheckoutActivity>,
     /// Terminals of your own shown on this connection (their frames come here).
     shells: HashMap<String, String>,
     /// Slow jobs (git, usage, models) run off the loop and send their replies here,
@@ -1705,6 +1708,8 @@ impl Connection {
             device,
             subs: HashMap::new(),
             known: HashMap::new(),
+            checkout_inputs: HashMap::new(),
+            checkout_activity: HashMap::new(),
             shells: HashMap::new(),
             jobs,
             done: Some(done),
@@ -1832,6 +1837,7 @@ impl Connection {
                 resume_supported: true,
                 shell_supported: self.daemon.check(&self.device, Need::Shell, None).is_ok(),
                 projects_supported: true,
+                checkout_peers_supported: true,
             },
         )
         .await?;
@@ -1957,11 +1963,14 @@ impl Connection {
 
     async fn send_sessions(&mut self, tx: &mut Tx, with_projects: bool) -> anyhow::Result<()> {
         let mut sessions = self.daemon.summaries(false)?;
+        self.checkout_inputs = self.daemon.checkout_inputs(&sessions).unwrap_or_default();
+        self.refresh_checkout_activity().await;
         let scope = self
             .daemon
             .jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
         for summary in &mut sessions {
             hide_out_of_scope_branch(summary, &scope);
+            self.add_checkout_activity(summary);
         }
         self.known = sessions
             .iter()
@@ -1974,6 +1983,36 @@ impl Connection {
             send(tx, &ServerMsg::Projects { projects }).await?;
         }
         Ok(())
+    }
+
+    async fn refresh_checkout_activity(&mut self) -> Vec<SessionId> {
+        let daemon = self.daemon.clone();
+        let device = self.device.clone();
+        let inputs = self.checkout_inputs.clone();
+        let next =
+            tokio::task::spawn_blocking(move || daemon.phone_checkout_activity(&device, &inputs))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+        let changed = self
+            .checkout_activity
+            .keys()
+            .chain(
+                next.keys()
+                    .filter(|id| !self.checkout_activity.contains_key(*id)),
+            )
+            .filter(|id| self.checkout_activity.get(*id) != next.get(*id))
+            .cloned()
+            .collect();
+        self.checkout_activity = next;
+        changed
+    }
+
+    fn add_checkout_activity(&self, summary: &mut SessionSummary) {
+        if summary.status == styr_core::SessionStatus::Waiting {
+            summary.checkout_activity = self.checkout_activity.get(&summary.id).cloned();
+        }
     }
 
     async fn send_projects(&self, tx: &mut Tx) -> anyhow::Result<()> {
@@ -2002,33 +2041,68 @@ impl Connection {
     }
 
     async fn on_session_changed(&mut self, tx: &mut Tx, id: SessionId) -> anyhow::Result<()> {
-        match self.daemon.summary(&id)? {
-            Some(mut s) if s.shared => {
-                // A lead can move folders while running. Its helpers may now
-                // have a different project even if they sent no update.
-                if self.known.get(&id).is_some_and(|prior| *prior != s.project) {
-                    return self.send_sessions(tx, true).await;
-                }
-                if s.own_branch.is_some() {
-                    let scope = self
-                        .daemon
-                        .jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
-                    hide_out_of_scope_branch(&mut s, &scope);
-                }
-                self.known.insert(id, s.project.clone());
-                send(tx, &ServerMsg::SessionUpdated { session: s }).await
+        let summary = self.daemon.summary(&id)?;
+        if let Some(s) = &summary
+            && s.shared
+            && self.known.get(&id).is_some_and(|prior| *prior != s.project)
+        {
+            // A lead can move folders while running. Its helpers may now
+            // have a different project even if they sent no update.
+            return self.send_sessions(tx, true).await;
+        }
+        let input = summary
+            .as_ref()
+            .and_then(|s| self.daemon.checkout_input(s).ok().flatten());
+        let mut affected = Vec::new();
+        if self.checkout_inputs.get(&id) != input.as_ref() {
+            if let Some(input) = input {
+                self.checkout_inputs.insert(id.clone(), input);
+            } else {
+                self.checkout_inputs.remove(&id);
+            }
+            affected = self.refresh_checkout_activity().await;
+        }
+        match summary {
+            Some(s) if s.shared => {
+                self.known.insert(id.clone(), s.project.clone());
+                self.send_session_update(tx, s).await?;
             }
             summary => {
                 self.subs.remove(&id);
                 if let Some(prior) = self.known.remove(&id) {
-                    send(tx, &ServerMsg::SessionRemoved { id }).await?;
+                    send(tx, &ServerMsg::SessionRemoved { id: id.clone() }).await?;
                     if prior.is_some() && summary.is_none() {
-                        self.send_sessions(tx, true).await?;
+                        return self.send_sessions(tx, true).await;
                     }
                 }
-                Ok(())
             }
         }
+        for affected_id in affected {
+            if affected_id != id
+                && self.known.contains_key(&affected_id)
+                && let Some(s) = self.daemon.summary(&affected_id)?
+                && s.shared
+                && s.status == styr_core::SessionStatus::Waiting
+            {
+                self.send_session_update(tx, s).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_session_update(
+        &self,
+        tx: &mut Tx,
+        mut summary: SessionSummary,
+    ) -> anyhow::Result<()> {
+        if summary.own_branch.is_some() {
+            let scope = self
+                .daemon
+                .jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
+            hide_out_of_scope_branch(&mut summary, &scope);
+        }
+        self.add_checkout_activity(&mut summary);
+        send(tx, &ServerMsg::SessionUpdated { session: summary }).await
     }
 
     /// Send everything after the last delivered seq, in pages.
@@ -2810,6 +2884,15 @@ impl Connection {
                 });
                 Ok(())
             }
+            ClientMsg::GetCheckoutPeers { id, cwd } => {
+                let daemon = self.daemon.clone();
+                let device = self.device.clone();
+                self.spawn_job(move || {
+                    let peers = daemon.launch_checkout_peers(&device, &cwd).unwrap_or_default();
+                    vec![ServerMsg::CheckoutPeers { id, peers }]
+                });
+                Ok(())
+            }
             ClientMsg::Unsubscribe { session } => {
                 self.subs.remove(&session);
                 Ok(())
@@ -3307,6 +3390,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetNotifications { .. }
         | ClientMsg::RegisterActivityToken { .. }
         | ClientMsg::ListFolders { .. }
+        | ClientMsg::GetCheckoutPeers { .. }
         // Which repos a person sees is narrowed in the handler.
         | ClientMsg::GetSessionBranches
         | ClientMsg::GetJobs { .. }

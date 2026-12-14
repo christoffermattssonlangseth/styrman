@@ -1035,6 +1035,7 @@ struct SessionDetailView: View {
                 if summary.acceptsPrompts {
                     Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName,
                              folder: summary.cwd,
+                             checkoutActivity: summary.checkoutActivity,
                              walk: walk, voiceControls: voiceControls,
                              canStop: summary.hasLiveControls,
                              usage: connection.usage?.first { $0.agent == summary.agent },
@@ -2193,6 +2194,7 @@ struct Composer: View, Equatable {
     /// The session's folder (for ideas kept for it). Passed in: reading the session
     /// list here redrew the box whenever any session changed.
     var folder: String? = nil
+    var checkoutActivity: CheckoutActivity? = nil
     /// Walk mode: it starts dictation here, and has the box send or drop it.
     let walk: WalkMode?
     let voiceControls: () -> WalkMode
@@ -2259,6 +2261,7 @@ struct Composer: View, Equatable {
     /// out: they change with `agentTargets`, `walk` and `sessionId`, which are compared.
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.sessionId == b.sessionId && a.status == b.status && a.agent == b.agent && a.folder == b.folder
+            && a.checkoutActivity == b.checkoutActivity
             && a.walk === b.walk && a.canStop == b.canStop
             && a.usage?.id == b.usage?.id && a.usage?.observedAtMs == b.usage?.observedAtMs
             && a.usage?.windows.count == b.usage?.windows.count
@@ -2503,6 +2506,21 @@ struct Composer: View, Equatable {
         VStack(alignment: .leading, spacing: 6) {
             if status == .done {
                 Text("This session has ended.").font(.caption).foregroundStyle(.secondary)
+            }
+            if status == .waiting, connection.state == .connected, connection.sessionsLoaded,
+               let activity = checkoutActivity {
+                CheckoutWarning(peers: activity.peers, startInOwnBranch: connection.sessionBranchesSupported ? {
+                    if let agent = connection.session(sessionId)?.agent {
+                        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if connection.startSession(agent: agent, cwd: activity.cwd,
+                                                   prompt: prompt.isEmpty ? nil : prompt, worktree: true) {
+                            // The text went to the new session: don't leave it here too.
+                            text = ""
+                        }
+                    }
+                } : nil)
+                .frame(maxWidth: terminal ? .infinity : Theme.readingWidth, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
             // Single rounded pill: one line when empty, growing upward as you type.
             VStack(alignment: .leading, spacing: 4) {

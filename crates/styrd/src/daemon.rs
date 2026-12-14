@@ -100,6 +100,8 @@ pub(crate) mod resume;
 
 #[path = "checks.rs"]
 pub(crate) mod checks;
+#[path = "checkouts.rs"]
+pub(crate) mod checkouts;
 #[path = "deck.rs"]
 pub(crate) mod deck;
 #[path = "task.rs"]
@@ -167,6 +169,7 @@ pub struct Daemon {
     pub(crate) budget: Mutex<crate::budget::BudgetMem>,
     /// The project's checks after turns that changed it (`daemon/checks.rs`).
     pub(crate) checks: checks::Checks,
+    checkout_roots: checkouts::Roots,
     /// Recurring jobs' runs and watch folders (`daemon/jobs.rs`).
     pub(crate) jobs: jobs::Jobs,
     /// Explore nights' running sessions and their unattended rules (`night_explore.rs`).
@@ -337,6 +340,7 @@ impl Daemon {
         let (bus, _) = broadcast::channel(1024);
         let daemon = Arc::new(Self {
             inner: Mutex::new(inner),
+            checkout_roots: Default::default(),
             resume_drafts: Mutex::new(HashMap::new()),
             bus,
             auth: crate::auth::Auth::default(),
@@ -1212,6 +1216,7 @@ impl Daemon {
             shared: rec.shared,
             worker: rec.worker,
             status,
+            checkout_activity: None,
             created_ms: rec.created_ms,
             updated_ms: rec.updated_ms,
             last_seq: rec.last_seq,
@@ -3578,6 +3583,14 @@ impl Daemon {
             Request::ListSessions { include_unshared } => self
                 .summaries(include_unshared)
                 .map(|sessions| Response::Sessions { sessions }),
+            Request::ListCheckoutSessions { include_unshared } => {
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || daemon.checkout_groups(include_unshared))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .map(|checkouts| Response::CheckoutSessions { checkouts })
+            }
             Request::Ingest {
                 session,
                 source,

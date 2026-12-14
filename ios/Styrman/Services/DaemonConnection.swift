@@ -239,6 +239,8 @@ final class DaemonConnection {
     var claims: [InboxClaim] = []
     /// The first message of a session being started, shown as pending once it opens.
     @ObservationIgnored private var startPrompt: String?
+    @ObservationIgnored private var checkoutPeersSupported = false
+    @ObservationIgnored private var checkoutRequests: [String: AsyncStream<[CheckoutPeer]>.Continuation] = [:]
     /// APNs device token (hex), sent to the daemon on every connection.
     @ObservationIgnored var pushToken: String? {
         didSet { if state == .connected { registerPush() } }
@@ -652,7 +654,8 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported):
+            self.checkoutPeersSupported = checkoutPeersSupported
             self.projectsSupported = projectsSupported
             projects = []
             self.shellSupported = shellSupported
@@ -739,6 +742,11 @@ final class DaemonConnection {
                 }
             } else {
                 for id in watched.union(preloaded).union(recent) where ids.contains(id) { subscribe(id) }
+            }
+        case .checkoutPeers(let id, let peers):
+            if let reply = checkoutRequests.removeValue(forKey: id) {
+                reply.yield(peers)
+                reply.finish()
             }
         case .sessionUpdated(let s):
             reconcileMovedPrompts(s)
@@ -1855,6 +1863,25 @@ final class DaemonConnection {
                            compare: startPrompt == nil ? nil : compare,
                            goal: startPrompt != nil && goal, worktree: worktree, size: size))
         return true
+    }
+
+    /// Advisory only. A lost or slow preview falls through to the ordinary start.
+    func checkoutPeers(beforeStartingIn cwd: String) async -> [CheckoutPeer] {
+        guard state == .connected, checkoutPeersSupported else { return [] }
+        let id = UUID().uuidString
+        let (replies, reply) = AsyncStream<[CheckoutPeer]>.makeStream()
+        checkoutRequests[id] = reply
+        send(.getCheckoutPeers(id: id, cwd: cwd))
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(1))
+            reply.finish()
+        }
+        defer {
+            timeout.cancel()
+            checkoutRequests.removeValue(forKey: id)
+        }
+        var iterator = replies.makeAsyncIterator()
+        return await iterator.next() ?? []
     }
 
     /// Send a prompt; it shows as pending until the agent picks it up.

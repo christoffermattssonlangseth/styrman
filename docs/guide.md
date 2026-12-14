@@ -244,6 +244,8 @@ Omit `--base` to start from the repository's checked-out branch. Styrman creates
 `styrman-worktrees` folder. The session runs there and has an **own branch** marker.
 An idle or ended session with commits appears in the Inbox until you review the branch.
 
+On iPhone and Mac Catalyst, **New session** warns if another visible session is already working in the selected checkout. Choose **Start anyway** or **Start in its own branch**. An idle session shows the same warning by the composer. **Send** still takes one tap, and **Start in its own branch** opens a new session with the composer text. The composer hides the warning offline. Run `styr status --checkout` to group sessions by Git worktree and see where two or more are working. Add `--all` to include unshared sessions in the local report.
+
 Open **Changes** to check, apply or discard the branch. Checking stops the agent, commits
 leftover changes on its branch, and runs the project's configured checks. Use **Check branch**
 or `styr branch recheck` to see the verdict before applying. Apply also checks any work that

@@ -171,6 +171,10 @@ pub enum Request {
         #[serde(default)]
         include_unshared: bool,
     },
+    ListCheckoutSessions {
+        #[serde(default)]
+        include_unshared: bool,
+    },
     /// Append already-normalized events (protocol adapters, tests, the fake agent).
     Ingest {
         session: SessionUpdate,
@@ -782,6 +786,9 @@ pub enum Response {
     Sessions {
         sessions: Vec<SessionSummary>,
     },
+    CheckoutSessions {
+        checkouts: Vec<CheckoutGroup>,
+    },
     Ingested {
         session: SessionId,
         seqs: Vec<u64>,
@@ -1130,6 +1137,9 @@ pub struct SessionSummary {
     #[serde(default)]
     pub worker: bool,
     pub status: SessionStatus,
+    /// Advisory activity scoped to the phone receiving this summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_activity: Option<CheckoutActivity>,
     pub created_ms: TimestampMs,
     pub updated_ms: TimestampMs,
     pub last_seq: u64,
@@ -1201,6 +1211,27 @@ pub struct SessionSummary {
     pub auto_fresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_state_folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutPeer {
+    pub id: SessionId,
+    pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutActivity {
+    pub cwd: PathBuf,
+    pub peers: Vec<CheckoutPeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckoutGroup {
+    pub root: Option<PathBuf>,
+    pub working: usize,
+    pub sessions: Vec<SessionSummary>,
 }
 
 /// An exit code plus stderr text for `styr hook` to finish with.

@@ -11,7 +11,7 @@ use crate::Command;
 use crate::event::Event;
 use crate::ids::AgentKind;
 use crate::ids::SessionId;
-use crate::ipc::SessionSummary;
+use crate::ipc::{CheckoutPeer, SessionSummary};
 use serde::{Deserialize, Serialize};
 
 pub const PHONE_PROTOCOL: u32 = 1;
@@ -614,6 +614,11 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
+    /// Advisory launch preview for a folder, correlated by the client's id.
+    GetCheckoutPeers {
+        id: String,
+        cwd: String,
+    },
     GetSessionBranches,
     ReviewSessionBranch {
         session: SessionId,
@@ -865,6 +870,8 @@ pub enum ServerMsg {
         shell_supported: bool,
         #[serde(default)]
         projects_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checkout_peers_supported: bool,
     },
     Sessions {
         sessions: Vec<SessionSummary>,
@@ -874,6 +881,10 @@ pub enum ServerMsg {
     },
     SessionRemoved {
         id: SessionId,
+    },
+    CheckoutPeers {
+        id: String,
+        peers: Vec<CheckoutPeer>,
     },
     /// A page of history (oldest first) in answer to `subscribe`.
     Events {

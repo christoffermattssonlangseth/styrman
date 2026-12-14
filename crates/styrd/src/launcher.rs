@@ -164,6 +164,15 @@ pub(crate) fn folder_entries(dir: &Path, hide_library: bool) -> Result<Vec<Folde
 }
 
 impl Daemon {
+    /// Advisory preview of the checkout that a non-isolated phone launch would use.
+    pub(crate) fn launch_checkout_peers(
+        &self,
+        device: &str,
+        cwd: &str,
+    ) -> Result<Vec<styr_core::ipc::CheckoutPeer>> {
+        self.checkout_peers_for_cwd(device, Path::new(cwd))
+    }
+
     /// Folders for the phone's picker: subfolders of `path` (default: home), plus the
     /// folders recent sessions ran in.
     pub fn list_folders(&self, path: Option<&str>) -> Result<FolderListing> {

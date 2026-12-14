@@ -305,6 +305,9 @@ enum Cmd {
     },
     /// List sessions known to styrd.
     Status {
+        /// Group sessions by Git checkout and flag simultaneous work.
+        #[arg(long, conflicts_with_all = ["queued", "cancel_start"])]
+        checkout: bool,
         /// Show queued starts and recent routing decisions.
         #[arg(long)]
         queued: bool,
@@ -1437,6 +1440,34 @@ fn main() -> Result<()> {
         Cmd::Status {
             queued: true, json, ..
         } => usage_cli::show(json)?,
+        Cmd::Status { checkout: true, all, json, .. } => {
+            let Response::CheckoutSessions { checkouts } = call(Request::ListCheckoutSessions {
+                include_unshared: all,
+            })? else {
+                bail!("unexpected response");
+            };
+            if json {
+                stdout_line(format_args!("{}", serde_json::to_string_pretty(&checkouts)?))?;
+            } else if checkouts.is_empty() {
+                print_sessions(&[], all)?;
+            } else {
+                for (i, group) in checkouts.iter().enumerate() {
+                    if i != 0 {
+                        stdout_line(format_args!(""))?;
+                    }
+                    if let Some(root) = &group.root {
+                        if group.working > 1 {
+                            stdout_line(format_args!("{} [{} working]", root.display(), group.working))?;
+                        } else {
+                            stdout_line(format_args!("{}", root.display()))?;
+                        }
+                    } else {
+                        stdout_line(format_args!("No Git checkout"))?;
+                    }
+                    print_sessions(&group.sessions, all)?;
+                }
+            }
+        }
         Cmd::Status { all, json, .. } => {
             let Response::Sessions { sessions } = call(Request::ListSessions {
                 include_unshared: all,

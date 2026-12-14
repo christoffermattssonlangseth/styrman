@@ -292,6 +292,7 @@
 		F5D0D4F8B03AEDC21491B774 /* ReplyMarkdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02135AE5E7ED4FE40F1D82A3 /* ReplyMarkdown.swift */; };
 		F5F3B6EEE88DDF89226005B1 /* FormsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 673DAF3218DF15402E0E86D0 /* FormsView.swift */; };
 		F71F5BB461BDFCA9CBB08C01 /* BackgroundGraceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2A613CF6A0896AA0DBCB6C /* BackgroundGraceTests.swift */; };
+		F7C63BA6C1083FD7E991F8B7 /* CheckoutWarning.swift in Sources */ = {isa = PBXBuildFile; fileRef = 345607C48DDFAC6ADCBB0675 /* CheckoutWarning.swift */; };
 		F7DAEB408231CFB5BC40E109 /* SessionListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D0ACD1C6115207E5344249C /* SessionListView.swift */; };
 		F7DD90E73063888785E6D8D6 /* TeamAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A9779CEDA2AA2C5A32CBFA7 /* TeamAPI.swift */; };
 		F7EF8CAC6FD6E051FADE5DC7 /* TaskRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AAE39F4E12A095F79D201E6 /* TaskRows.swift */; };
@@ -410,6 +411,7 @@
 		2E49DA9ED5215F5EAC4C4839 /* SignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignIn.swift; sourceTree = "<group>"; };
 		302D98D0BD3807E9F68E46C2 /* MacTaskViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacTaskViews.swift; sourceTree = "<group>"; };
 		30F899A04051C4685657251F /* DigestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DigestTests.swift; sourceTree = "<group>"; };
+		345607C48DDFAC6ADCBB0675 /* CheckoutWarning.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CheckoutWarning.swift; sourceTree = "<group>"; };
 		387A99DB17AD59419C085645 /* TaskProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskProtocol.swift; sourceTree = "<group>"; };
 		3B5EEAAAAA4F2D13310CE186 /* RevertSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RevertSheet.swift; sourceTree = "<group>"; };
 		3C268F387D88E0B7E466FB65 /* ReauthSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReauthSheet.swift; sourceTree = "<group>"; };
@@ -838,6 +840,7 @@
 				04D0C3EA2ADF12D067355C9A /* BriefView.swift */,
 				C1CE1A3D32E96D8B05A4C022 /* BudgetView.swift */,
 				4BF41EF17F772721F413BA82 /* ChangesView.swift */,
+				345607C48DDFAC6ADCBB0675 /* CheckoutWarning.swift */,
 				9189912064BD3FBA4223C3DF /* ChecksRow.swift */,
 				895FC6EAE3EAAD8F7CF017C6 /* ClaimViews.swift */,
 				FD80E64FC2FA1B37D8E7F557 /* CommandView.swift */,
@@ -1340,6 +1343,7 @@
 				7EE4FD00555935D371B63621 /* Budget.swift in Sources */,
 				E5522C0E4D1486BD865160D4 /* BudgetView.swift in Sources */,
 				7266636D52A1EDC23A40CD0D /* ChangesView.swift in Sources */,
+				F7C63BA6C1083FD7E991F8B7 /* CheckoutWarning.swift in Sources */,
 				88A479FE521B82B869583315 /* ChecksAPI.swift in Sources */,
 				7C228675975D2712AB1DA97F /* ChecksRow.swift in Sources */,
 				CD3A0C33DE85B81770D567A3 /* ClaimProtocol.swift in Sources */,

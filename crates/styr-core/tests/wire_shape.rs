@@ -6,7 +6,36 @@ use styr_core::Command;
 use styr_core::event::*;
 use styr_core::ids::*;
 use styr_core::ipc::{Request, Response};
-use styr_core::phone::{AllowRule, ClientMsg};
+use styr_core::phone::{AllowRule, ClientMsg, ServerMsg};
+
+#[test]
+fn checkout_activity_is_additive() {
+    let legacy = json!({
+        "type": "session_updated",
+        "session": {"id":"idle", "agent":"claude", "native_id":"n", "cwd":"/repo",
+                    "shared":true, "status":"waiting", "created_ms":0, "updated_ms":0, "last_seq":0}
+    });
+    let ServerMsg::SessionUpdated { session } = serde_json::from_value(legacy.clone()).unwrap()
+    else {
+        panic!("expected session update")
+    };
+    assert!(session.checkout_activity.is_none());
+    let encoded = serde_json::to_value(ServerMsg::SessionUpdated { session }).unwrap();
+    assert!(encoded["session"].get("checkout_activity").is_none());
+
+    let peers = json!([{"id":"peer", "agent":"codex", "name":"Refactor"}]);
+    let activity = json!({"cwd":"/repo", "peers":peers});
+    let mut current = legacy;
+    current["session"]["checkout_activity"] = activity.clone();
+    let update: ServerMsg = serde_json::from_value(current).unwrap();
+    assert_eq!(serde_json::to_value(update).unwrap()["session"]["checkout_activity"], activity);
+    let reply = json!({"type":"checkout_peers", "id":"preview", "peers":peers});
+    let decoded: ServerMsg = serde_json::from_value(reply.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+    let request = json!({"type":"get_checkout_peers", "id":"preview", "cwd":"/repo"});
+    let decoded: ClientMsg = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+}
 
 #[test]
 fn task_posting_token_ipc() {
