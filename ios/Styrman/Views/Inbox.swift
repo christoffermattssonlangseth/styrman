@@ -97,22 +97,86 @@ enum InboxFilter {
         openPermissions: Set<String> = [],
         cleared: InboxCleared
     ) -> [SessionSummary] {
+        visible(sessions, cleared: cleared) { openPermissions.contains($0.id) }
+    }
+
+    static func visible(
+        _ sessions: [SessionSummary],
+        cleared: InboxCleared,
+        hasOpenPermission: (SessionSummary) -> Bool
+    ) -> [SessionSummary] {
         sessions
-            .filter { s in
-                s.shared
-                    && s.status != .done
-                    && s.status.needsUser
-                    && !cleared.isCleared(sessionId: s.id, updatedMs: s.updatedMs)
-                    // Helpers and workers answer other agents: here only when they ask you.
-                    && ((s.helperOf == nil && !s.worker) || s.status == .needsApproval || openPermissions.contains(s.id))
+            .compactMap { s -> (session: SessionSummary, urgent: Bool)? in
+                guard s.shared, s.status != .done, s.status.needsUser,
+                      !cleared.isCleared(sessionId: s.id, updatedMs: s.updatedMs) else { return nil }
+                let urgent = hasOpenPermission(s) || s.status == .needsApproval
+                // Helpers and workers answer other agents: here only when they ask you.
+                guard (s.helperOf == nil && !s.worker) || urgent else { return nil }
+                return (s, urgent)
             }
             .sorted { a, b in
-                let aUrgent = openPermissions.contains(a.id) || a.status == .needsApproval
-                let bUrgent = openPermissions.contains(b.id) || b.status == .needsApproval
-                if aUrgent != bUrgent { return aUrgent }
-                if a.updatedMs != b.updatedMs { return a.updatedMs > b.updatedMs }
-                return a.id < b.id
+                if a.urgent != b.urgent { return a.urgent }
+                if a.session.updatedMs != b.session.updatedMs { return a.session.updatedMs > b.session.updatedMs }
+                return a.session.id < b.session.id
             }
+            .map(\.session)
+    }
+}
+
+@MainActor
+struct InboxProjection {
+    let anyTeamMode: Bool
+    let items: [SessionSummary]
+    let openPermissions: [String: PermissionItem]
+    let openDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)]
+    let hiddenDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)]
+    let openTaskEntries: [(task: TaskSummary, connection: DaemonConnection)]
+    let hiddenTaskEntries: [(task: TaskSummary, connection: DaemonConnection)]
+
+    init(machines: Machines, cleared: InboxCleared, hiddenDeckIds: String, claimFilter: InboxClaimFilter) {
+        let connected = machines.all.filter { $0.state == .connected }
+        let anyTeamMode = connected.contains { $0.teamModeSupported }
+        self.anyTeamMode = anyTeamMode
+
+        var permissions: [String: PermissionItem] = [:]
+        let sessions = InboxFilter.visible(connected.flatMap(\.sessions), cleared: cleared) { session in
+            let connection = machines.connection(for: session.id)
+            // A live request can arrive before the summary changes to Needs Approval.
+            guard let permission = connection.existingTimeline(for: session.id)?.openPermissions.last else {
+                return false
+            }
+            permissions[session.id] = permission
+            return true
+        }
+        openPermissions = permissions
+        items = anyTeamMode ? sessions.filter { session in
+            let connection = machines.connection(for: session.id)
+            return claimFilter.matches(
+                claim: connection.claim(for: .session, itemId: session.id),
+                myPersonId: connection.currentTeamPerson?.id
+            )
+        } : sessions
+
+        let hidden = HiddenDecks.ids(hiddenDeckIds)
+        let decks = machines.untaskedOpenDecks
+        openDeckEntries = decks.filter { entry in
+            !hidden.contains(entry.deck.id)
+                && (!anyTeamMode || claimFilter.matches(
+                    claim: entry.connection.claim(for: .deck, itemId: entry.deck.id),
+                    myPersonId: entry.connection.currentTeamPerson?.id
+                ))
+        }
+        hiddenDeckEntries = decks.filter { hidden.contains($0.deck.id) }
+
+        let tasks = machines.openTasks
+        openTaskEntries = tasks.filter { entry in
+            !hidden.contains(entry.task.id)
+                && (!anyTeamMode || claimFilter.matches(
+                    claim: entry.task.claim,
+                    myPersonId: entry.connection.currentTeamPerson?.id
+                ))
+        }
+        hiddenTaskEntries = tasks.filter { hidden.contains($0.task.id) }
     }
 }
 
@@ -140,48 +204,7 @@ struct InboxView: View {
     @State private var selectedBranchConnection: DaemonConnection?
     @State private var selectedJobConnection: DaemonConnection?
 
-    private var anyTeamMode: Bool {
-        machines.all.contains { $0.state == .connected && $0.teamModeSupported }
-    }
-
-    private var connectedSessions: [SessionSummary] {
-        machines.all
-            .filter { $0.state == .connected }
-            .flatMap(\.sessions)
-    }
-
-    private var openPermissionIds: Set<String> {
-        var ids = Set<String>()
-        for s in connectedSessions {
-            let tl = machines.connection(for: s.id).timeline(for: s.id)
-            if !tl.openPermissions.isEmpty {
-                ids.insert(s.id)
-            }
-        }
-        return ids
-    }
-
-    private var items: [SessionSummary] {
-        let base = InboxFilter.visible(
-            connectedSessions,
-            openPermissions: openPermissionIds,
-            cleared: cleared
-        )
-        guard anyTeamMode else { return base }
-        return base.filter { s in
-            let conn = machines.connection(for: s.id)
-            return claimFilter.matches(
-                claim: conn.claim(for: .session, itemId: s.id),
-                myPersonId: conn.currentTeamPerson?.id
-            )
-        }
-    }
-
-    private var digestEntries: [(item: DigestItem, session: SessionSummary?)] {
-        machines.digestItems
-    }
-
-    private var pendingAdminEntries: [(request: AdminRequest, connection: DaemonConnection)] {
+    private func pendingAdminEntries(anyTeamMode: Bool) -> [(request: AdminRequest, connection: DaemonConnection)] {
         machines.all
             .filter { $0.state == .connected && $0.isTeamOwner }
             .flatMap { c in
@@ -196,49 +219,6 @@ struct InboxView: View {
                     .map { (request: $0, connection: c) }
             }
             .sorted { $0.request.createdMs > $1.request.createdMs }
-    }
-
-    private var openDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
-        machines.untaskedOpenDecks.filter { entry in
-            !HiddenDecks.ids(hiddenDeckIds).contains(entry.deck.id)
-            && (!anyTeamMode || claimFilter.matches(
-                claim: entry.connection.claim(for: .deck, itemId: entry.deck.id),
-                myPersonId: entry.connection.currentTeamPerson?.id
-            ))
-        }
-    }
-
-    /// Open decks put away with Hide.
-    private var hiddenDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
-        machines.untaskedOpenDecks.filter { HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
-    }
-
-    private var doneDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)] {
-        machines.untaskedRecentDoneDecks
-    }
-
-    /// Open tasks for people (decks among them on newer Macs), in queue order.
-    private var openTaskEntries: [(task: TaskSummary, connection: DaemonConnection)] {
-        machines.openTasks.filter { entry in
-            !HiddenDecks.ids(hiddenDeckIds).contains(entry.task.id)
-            && (!anyTeamMode || claimFilter.matches(
-                claim: entry.task.claim,
-                myPersonId: entry.connection.currentTeamPerson?.id
-            ))
-        }
-    }
-
-    private var hiddenTaskEntries: [(task: TaskSummary, connection: DaemonConnection)] {
-        machines.openTasks.filter { HiddenDecks.ids(hiddenDeckIds).contains($0.task.id) }
-    }
-
-    /// Tasks closed lately (the Macs keep the latest few listed), to look back or reopen.
-    private var closedTaskEntries: [(task: TaskSummary, connection: DaemonConnection)] {
-        machines.closedTasks
-    }
-
-    private var noTaskEntries: Bool {
-        openTaskEntries.isEmpty && closedTaskEntries.isEmpty
     }
 
     private func openTaskEntry(_ task: TaskSummary, _ connection: DaemonConnection) {
@@ -264,8 +244,28 @@ struct InboxView: View {
     }
 
     var body: some View {
+        let projection = InboxProjection(
+            machines: machines, cleared: cleared, hiddenDeckIds: hiddenDeckIds, claimFilter: claimFilter
+        )
+        let anyTeamMode = projection.anyTeamMode
+        let items = projection.items
+        let branchInbox = machines.branchInbox
+        let jobInbox = machines.jobInbox
+        let jobFileInbox = machines.jobFileInbox
+        let allowSuggestionEntries = self.allowSuggestionEntries
+        let noteProposalEntries = self.noteProposalEntries
+        let digestEntries = machines.digestItems
+        let pendingAdminEntries = self.pendingAdminEntries(anyTeamMode: anyTeamMode)
+        let openDeckEntries = projection.openDeckEntries
+        let doneDeckEntries = machines.untaskedRecentDoneDecks
+        let hiddenDeckEntries = projection.hiddenDeckEntries
+        let openTaskEntries = projection.openTaskEntries
+        let closedTaskEntries = machines.closedTasks
+        let hiddenTaskEntries = projection.hiddenTaskEntries
+        let noTaskEntries = openTaskEntries.isEmpty && closedTaskEntries.isEmpty
+
         Group {
-            if !anyTeamMode && items.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty && noTaskEntries && hiddenTaskEntries.isEmpty {
                 emptyState
             } else {
@@ -287,7 +287,7 @@ struct InboxView: View {
                             NoteProposalCard(connection: entry.connection, note: entry.note,
                                              machine: machines.several ? entry.connection.host : nil)
                         }
-                        if items.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty && machines.jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        if items.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty && openTaskEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"
@@ -298,13 +298,13 @@ struct InboxView: View {
                             )
                             .padding(.top, 48)
                         }
-                        ForEach(machines.jobFileInbox, id: \.key) { entry in
+                        ForEach(jobFileInbox, id: \.key) { entry in
                             JobsFileBanner(connection: entry.connection, pending: entry.pending,
                                            machine: machines.several ? entry.connection.host : nil)
                                 .padding(Theme.Spacing.lg)
                                 .styrmanCard(accentBar: Theme.attention)
                         }
-                        ForEach(machines.branchInbox, id: \.key) { entry in
+                        ForEach(branchInbox, id: \.key) { entry in
                             Button {
                                 selectedBranchConnection = entry.connection
                                 selectedBranch = entry.branch
@@ -317,7 +317,7 @@ struct InboxView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        ForEach(machines.jobInbox, id: \.key) { entry in
+                        ForEach(jobInbox, id: \.key) { entry in
                             Button {
                                 selectedJobConnection = entry.connection
                                 selectedJob = entry.run
@@ -484,13 +484,14 @@ struct InboxView: View {
                             .environment(entry.connection)
                         }
                         if !digestEntries.isEmpty && claimFilter == .all {
-                            digestSection
+                            digestSection(digestEntries)
                         }
                         ForEach(items) { session in
                             let connection = machines.connection(for: session.id)
                             let machineName = machines.several && !connection.host.isEmpty ? connection.host : nil
                             InboxCard(
                                 session: session,
+                                permission: projection.openPermissions[session.id],
                                 machine: machineName,
                                 open: { open(session.id) },
                                 markDone: {
@@ -591,7 +592,7 @@ struct InboxView: View {
         }
     }
 
-    private var digestSection: some View {
+    private func digestSection(_ digestEntries: [(item: DigestItem, session: SessionSummary?)]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("While you were away")
@@ -673,6 +674,7 @@ private struct InboxCard: View {
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let session: SessionSummary
+    let permission: PermissionItem?
     let machine: String?
     let open: () -> Void
     let markDone: () -> Void
@@ -683,19 +685,8 @@ private struct InboxCard: View {
     @State private var sent = false
     @State private var pickedStepsFor: String? = nil
 
-    private var timeline: SessionTimeline {
-        connection.timeline(for: session.id)
-    }
-
-    private var openPermission: PermissionItem? {
-        timeline.openPermissions.last
-    }
-
     private var latestAnswer: String? {
-        for item in timeline.items.reversed() {
-            if case .assistant(_, let text, _) = item { return text }
-        }
-        return nil
+        connection.existingTimeline(for: session.id)?.latestReply?.text
     }
 
     /// The project's checks after this reply: a failure until they pass again;
@@ -725,7 +716,6 @@ private struct InboxCard: View {
     }
 
     var body: some View {
-        let permission = openPermission
         let tint = Theme.color(for: session.agent)
 
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
