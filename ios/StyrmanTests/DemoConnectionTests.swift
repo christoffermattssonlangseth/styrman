@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import Styrman
 
@@ -60,5 +61,325 @@ struct DemoConnectionTests {
         let fresh = try await DemoConnection.machines().current.fetchDeck(deck.id)
         #expect(fresh.answered == 0)
         #expect(fresh.state == .open)
+    }
+}
+
+@MainActor
+struct DaemonReconnectTests {
+    @Test func resumeKeepsAHealthySocketButReplacesOneThatStopsPonging() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.pingTimeout = .milliseconds(50)
+        connection.heartbeatInterval = .seconds(60)
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        first.hello()
+        try await wait { connection.state == .connected }
+
+        connection.appEnteredBackground()
+        connection.appResumed()
+        #expect(first.pings.count == 1)
+        let pong = try #require(first.pings.first)
+        pong(true)
+        try await Task.sleep(for: .milliseconds(90))
+        #expect(!first.closed)
+        #expect(connection.state == .connected)
+
+        connection.appEnteredBackground()
+        connection.appResumed()
+        try #require(first.pings.count == 2)
+        try await wait { test.sockets.count == 2 }
+        #expect(first.closed)
+        #expect(connection.state == .connecting)
+        #expect(!connection.troubled)
+
+        test.sockets[1].hello()
+        try await wait { connection.state == .connected }
+        first.pings[1](false) // A callback from the closed socket can arrive late.
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(test.sockets.count == 2)
+        #expect(!connection.troubled)
+    }
+
+    @Test func heartbeatPausesInBackgroundAndDetectsSilentDeathInForeground() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.heartbeatInterval = .milliseconds(50)
+        connection.pingTimeout = .milliseconds(80)
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        first.hello()
+        try await wait { connection.state == .connected }
+        connection.appEnteredBackground()
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(first.pings.isEmpty)
+        #expect(connection.state == .connected)
+
+        connection.appResumed()
+        let pong = try #require(first.pings.first)
+        pong(true)
+        try await wait { first.pings.count == 2 }
+        // The periodic probe fails without a receive error from the old socket.
+        first.pings[1](false)
+        try await wait { test.sockets.count == 2 }
+        #expect(first.closed)
+        #expect(connection.state == .connecting)
+    }
+
+    @Test func pathChangeInterruptsBackoffAndOnlyShowsTroubleAfterTheGracePeriod() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.troubleDelay = .milliseconds(250)
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        test.sockets[0].close()
+        try await wait {
+            if case .offline = connection.state { return true }
+            return false
+        }
+        #expect(!connection.troubled)
+        connection.networkPathChanged()
+        try await wait(timeout: .milliseconds(500)) { test.sockets.count == 2 }
+        #expect(connection.state == .connecting)
+        try await wait { connection.troubled }
+        test.sockets[1].hello()
+        try await wait { connection.state == .connected }
+        #expect(!connection.troubled)
+    }
+
+    @Test func reconnectResumesBothTimelinesAndSendsOnlyPromptsStillPending() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.watch("a")
+        connection.watch("b")
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        first.hello()
+        first.sessions(a: 1, b: 2)
+        try await wait { first.messages(of: "subscribe").count == 2 }
+        first.push(Self.replay("a", events: [Self.event("a", 1, "a1")]))
+        first.push(Self.replay("b", events: [Self.event("b", 1, "b1"), Self.event("b", 2, "b2")]))
+        first.subscribed("a", at: 1)
+        first.subscribed("b", at: 2)
+        let a = connection.timeline(for: "a")
+        let b = connection.timeline(for: "b")
+        try await wait { a.isLive && b.isLive }
+
+        #expect(connection.sendPrompt(session: "a", text: "Arrived before disconnect"))
+        let arrived = try #require(a.pending.first?.wireId)
+        #expect(first.commands(of: "send_prompt").count == 1)
+        connection.networkPathChanged()
+        #expect(!a.isLive && !b.isLive)
+        #expect(connection.sendPrompt(session: "a", text: "Written offline"))
+        let offline = try #require(a.pending.last?.wireId)
+
+        try await wait { test.sockets.count == 2 }
+        let second = test.sockets[1]
+        second.hello()
+        second.sessions(a: 4, b: 3)
+        try await wait { second.messages(of: "subscribe").count == 2 }
+        for (session, cursor) in [("a", 1), ("b", 2)] {
+            let frame = try #require(second.messages(of: "subscribe").first { $0["session"] as? String == session })
+            #expect(frame["since_seq"] as? Int == cursor)
+        }
+
+        let accepted = Self.event("a", 2, "Arrived before disconnect", promptID: arrived)
+        let overlap = Self.event("a", 3, "a3")
+        second.push(Self.replay("a", events: [accepted, overlap]))
+        second.subscribed("a", at: 3)
+        second.subscribed("a", at: 3)
+        second.push(Self.live(overlap))
+        second.push(Self.live(Self.event("a", 4, "a4")))
+        second.push(Self.replay("b", events: [Self.event("b", 3, "b3")]))
+        second.subscribed("b", at: 3)
+        try await wait { a.lastSeq == 4 && b.isLive }
+
+        let sent = second.commands(of: "send_prompt")
+        #expect(sent.count == 1)
+        #expect(sent.first?["id"] as? String == offline)
+        #expect(a.pending.map(\.wireId) == [offline])
+        #expect(a.items.count == 4)
+        #expect(b.lastSeq == 3)
+        #expect(b.items.count == 3)
+
+        let reopened = DaemonConnection(credentials: test.credentials, outboxDefaults: test.defaults,
+                                        eventCache: test.cache)
+        #expect(reopened.existingTimeline(for: "a")?.pending.first?.wireId == offline)
+        #expect(reopened.existingTimeline(for: "a")?.pending.first?.unconfirmed == true)
+        second.push(#"{"type":"prompt_queued","session":"a","text":"Written offline","position":1,"id":"\#(offline)"}"#)
+        try await wait { a.pending.first?.queued == true }
+        #expect(test.defaults.data(forKey: "outbox-\(test.credentials.deviceId)") == nil)
+    }
+
+    @Test func offlineApprovalReportsFailureAndAnInterruptedSendIsUnconfirmed() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        #expect(!connection.resolvePermission(session: "a", request: "r1", option: "allow"))
+        #expect(connection.lastError?.contains("wasn't sent") == true)
+        connection.lastError = nil
+
+        connection.watch("a")
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        first.hello()
+        first.sessions(a: 0, b: 0)
+        try await wait { first.messages(of: "subscribe").count == 1 }
+        first.subscribed("a", at: 0)
+        let timeline = connection.timeline(for: "a")
+        try await wait { timeline.isLive }
+
+        var confirmedAnswerFailed = false
+        let sentFirstAnswer = connection.resolvePermission(session: "a", request: "r0", option: "allow",
+                                                           failed: { confirmedAnswerFailed = true })
+        #expect(sentFirstAnswer)
+        first.push(Self.live(#"""
+            {"session":"a","seq":1,"at_ms":1,"source":"daemon","kind":{
+              "type":"permission_resolved","request":"r0",
+              "outcome":{"outcome":"selected","option":"allow","kind":"allow_once"},
+              "by":{"by":"phone","device":"test"}
+            }}
+            """#))
+        try await wait { timeline.lastSeq == 1 }
+
+        var failed = false
+        let sentSecondAnswer = connection.resolvePermission(session: "a", request: "r1", option: "allow",
+                                                            failed: { failed = true })
+        #expect(sentSecondAnswer)
+        #expect(first.commands(of: "resolve_permission").count == 2)
+        connection.networkPathChanged()
+        #expect(!confirmedAnswerFailed)
+        #expect(failed)
+        #expect(connection.lastError?.contains("Couldn't confirm") == true)
+        try await wait { test.sockets.count == 2 }
+        test.sockets[1].hello()
+        try await wait { connection.state == .connected }
+        #expect(test.sockets[1].commands(of: "resolve_permission").isEmpty)
+    }
+
+    private func wait(timeout: Duration = .seconds(2), until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(condition())
+    }
+
+    private static func event(_ session: String, _ seq: Int, _ text: String, promptID: String? = nil) -> String {
+        let prompt = promptID.map { #","prompt_id":"\#($0)""# } ?? ""
+        let origin = promptID == nil ? "terminal" : "remote"
+        return #"{"session":"\#(session)","seq":\#(seq),"at_ms":\#(seq),"source":"hook","kind":{"type":"user_message","text":"\#(text)","origin":{"from":"\#(origin)"}\#(prompt)}}"#
+    }
+
+    private static func replay(_ session: String, events: [String]) -> String {
+        #"{"type":"events","session":"\#(session)","events":[\#(events.joined(separator: ","))]}"#
+    }
+
+    private static func live(_ event: String) -> String {
+        #"{"type":"event","event":\#(event)}"#
+    }
+}
+
+@MainActor
+private final class TestConnection {
+    let credentials: Credentials
+    let defaults: UserDefaults
+    let cache: SessionEventCache
+    private let suite = "DaemonReconnectTests.\(UUID().uuidString)"
+    private(set) var sockets: [TestSocket] = []
+    lazy var connection = DaemonConnection(credentials: credentials, outboxDefaults: defaults,
+                                           eventCache: cache, makeSocket: { [unowned self] _ in
+        let socket = TestSocket()
+        sockets.append(socket)
+        return socket
+    })
+
+    init() throws {
+        defaults = try #require(UserDefaults(suiteName: suite))
+        credentials = Credentials(wsURL: try #require(URL(string: "ws://test.invalid/v1/ws")),
+                                  token: "test", deviceId: suite, host: "Test Mac")
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        cache = SessionEventCache(root: root, sessionLimit: 0)
+    }
+
+    func cleanUp() {
+        connection.disconnect()
+        defaults.removePersistentDomain(forName: suite)
+    }
+}
+
+@MainActor
+private final class TestSocket: DaemonSocket {
+    var statusCode: Int? { nil }
+    private(set) var closed = false
+    private(set) var pings: [@Sendable (Bool) -> Void] = []
+    private var writes: [[String: Any]] = []
+    private var incoming: [String] = []
+    private var reader: CheckedContinuation<String?, any Error>?
+
+    func resume() {}
+
+    func close() {
+        closed = true
+        reader?.resume(throwing: CancellationError())
+        reader = nil
+    }
+
+    func receiveText() async throws -> String? {
+        if closed { throw CancellationError() }
+        if !incoming.isEmpty { return incoming.removeFirst() }
+        return try await withCheckedThrowingContinuation { reader = $0 }
+    }
+
+    func write(_ text: String, completion: @escaping @Sendable (Bool) -> Void) {
+        if let message = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
+            writes.append(message)
+        }
+        completion(!closed)
+    }
+
+    func ping(completion: @escaping @Sendable (Bool) -> Void) {
+        pings.append(completion)
+    }
+
+    func messages(of type: String) -> [[String: Any]] {
+        writes.filter { $0["type"] as? String == type }
+    }
+
+    func commands(of type: String) -> [[String: Any]] {
+        messages(of: "command").compactMap { $0["command"] as? [String: Any] }
+            .filter { $0["type"] as? String == type }
+    }
+
+    func push(_ frame: String) {
+        if let reader {
+            self.reader = nil
+            reader.resume(returning: frame)
+        } else {
+            incoming.append(frame)
+        }
+    }
+
+    func hello() {
+        push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac"}"#)
+    }
+
+    func sessions(a: Int, b: Int) {
+        let rows = [("a", a), ("b", b)].map { id, seq in
+            #"{"id":"\#(id)","agent":"codex","native_id":"\#(id)","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":\#(seq)}"#
+        }
+        push(#"{"type":"sessions","sessions":[\#(rows.joined(separator: ","))]}"#)
+    }
+
+    func subscribed(_ session: String, at seq: Int) {
+        push(#"{"type":"subscribed","session":"\#(session)","last_seq":\#(seq)}"#)
     }
 }

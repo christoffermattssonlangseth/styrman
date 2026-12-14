@@ -3,6 +3,9 @@
 // sessions together, and each session talks to its own machine.
 
 import Foundation
+#if os(iOS)
+import Network
+#endif
 import Observation
 
 @MainActor
@@ -145,8 +148,13 @@ final class Machines {
                                        last: conn.lastTerminalFolder, home: conn.folders?.home)
     }
 
-    /// Whether the app is in front (only then are the machines connected).
+    /// Whether connections are enabled, including during iOS background grace.
     @ObservationIgnored private var active = false
+    #if os(iOS)
+    @ObservationIgnored private var foreground = false
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var lastPath: NWPath?
+    #endif
     /// Sessions whose machine is known before its list arrives (opened from a
     /// notification as the app starts).
     @ObservationIgnored private var owners: [String: DaemonConnection] = [:]
@@ -287,6 +295,9 @@ final class Machines {
         all.removeAll { r in replaced.contains { $0 === r } }
         if !all.contains(where: { $0 === c }) { all.append(c) }
         c.pushToken = pushToken
+        #if os(iOS)
+        if foreground { c.appResumed() }
+        #endif
         if current.credentials == nil || replaced.contains(where: { $0 === current }) { current = c }
         adding = false
         sessionsChanged()
@@ -428,11 +439,40 @@ final class Machines {
     /// (each then notifies instead).
     func setActive(_ on: Bool) {
         active = on
+        #if os(iOS)
+        if !on { appEnteredBackground() }
+        #endif
         for c in all { if on { c.connect() } else { c.disconnect() } }
     }
 
-    /// The app is back in front: connections that dropped meanwhile start a fresh quiet period.
-    func appResumed() { all.forEach { $0.appResumed() } }
+    #if os(iOS)
+    func appResumed() {
+        foreground = true
+        startPathMonitor()
+        all.forEach { $0.appResumed() }
+    }
+
+    func appEnteredBackground() {
+        foreground = false
+        all.forEach { $0.appEnteredBackground() }
+    }
+
+    private func startPathMonitor() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let previous = self.lastPath
+                self.lastPath = path
+                guard self.active, let previous, previous != path else { return }
+                self.all.forEach { $0.networkPathChanged() }
+            }
+        }
+        monitor.start(queue: .main)
+        pathMonitor = monitor
+    }
+    #endif
 
     func retryAll() { all.forEach { $0.retryNow() } }
 
