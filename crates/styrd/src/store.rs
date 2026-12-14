@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use styr_core::event::{Event, EventKind, EventSource, TimestampMs};
-use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
+use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
@@ -1451,6 +1451,26 @@ impl Store {
 
     /// All event kinds of a session, oldest first (for rebuilding status on start).
     /// Rows that don't decode are skipped and logged.
+    /// Requests with no `PermissionResolved` in their session's history, across
+    /// all sessions (one indexed scan of the request events).
+    pub(crate) fn unanswered_requests(&self) -> Result<Vec<(SessionId, RequestId)>> {
+        let mut st = self.conn.prepare(
+            "SELECT q.session_id, json_extract(q.body, '$.request') AS r FROM events q
+             WHERE q.kind = 'permission_requested' AND r IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM events a
+                   WHERE a.session_id = q.session_id AND a.kind = 'permission_resolved'
+                     AND json_extract(a.body, '$.request') = r)
+             ORDER BY q.session_id, q.seq",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                SessionId::new(r.get::<_, String>(0)?),
+                RequestId::from(r.get::<_, String>(1)?),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn event_kinds(&self, session: &SessionId) -> Result<Vec<EventKind>> {
         let mut st = self
             .conn

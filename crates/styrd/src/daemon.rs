@@ -318,6 +318,18 @@ impl Daemon {
         inner.store.fail_interrupted_tasks(now)?;
         let mut relink = Vec::new();
         inner.deferred_ended = inner.store.completed_sessions()?;
+        // Ended sessions skip the replay below, so close their unanswered
+        // requests here (older daemons left them open; the app keeps showing them).
+        for (session, request) in inner.store.unanswered_requests()? {
+            if inner.deferred_ended.contains(&session) {
+                let kind = EventKind::PermissionResolved {
+                    request,
+                    outcome: PermissionOutcome::Cancelled,
+                    by: Resolver::Daemon,
+                };
+                inner.store.append(&session, EventSource::Daemon, kind, now)?;
+            }
+        }
         for rec in inner.store.sessions()? {
             if inner.deferred_ended.contains(&rec.id) {
                 let mut tracker = StatusTracker::default();

@@ -758,3 +758,30 @@ async fn startup_closes_questions_an_older_daemon_dropped_at_turn_end() {
     assert_eq!(closed_requests(&events).len(), 1);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn startup_closes_questions_left_open_in_an_ended_session() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_script, id) = share(&server, "ended-history", home.path()).await;
+    server.stop().await;
+    // An older daemon's history: a question, a restart, then the session ended.
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .append(&id, EventSource::Hook, fake_request("left", "AskUserQuestion"), now_ms())
+            .unwrap();
+        store
+            .append(&id, EventSource::Hook, EventKind::SessionEnded { reason: None }, now_ms())
+            .unwrap();
+    }
+    let server = Server::open(&db);
+    let events = server.daemon.events(&id, 0, 1000).unwrap();
+    assert_eq!(closed_requests(&events), [RequestId::from("left")]);
+    server.stop().await;
+    let server = Server::open(&db);
+    let events = server.daemon.events(&id, 0, 1000).unwrap();
+    assert_eq!(closed_requests(&events).len(), 1);
+    server.stop().await;
+}
