@@ -2847,10 +2847,21 @@ impl Daemon {
         (Option<policy::Person>, policy::Mode),
         (crate::api::Need<'a>, Option<&'a SessionId>, policy::Denied),
     > {
+        Self::check_phone_targets_in(&self.lock(), device, checks, cwd)
+    }
+
+    fn check_phone_targets_in<'a>(
+        g: &Inner,
+        device: &str,
+        checks: impl IntoIterator<Item = (crate::api::Need<'a>, Option<&'a SessionId>)>,
+        cwd: &str,
+    ) -> Result<
+        (Option<policy::Person>, policy::Mode),
+        (crate::api::Need<'a>, Option<&'a SessionId>, policy::Denied),
+    > {
         use crate::api::Need;
         use policy::{Action, Denied, WorkspaceAccess, WorkspaceAction};
 
-        let g = self.lock();
         let mut checks = checks.into_iter().peekable();
         let first = checks.peek().copied().unwrap_or((Need::Read, None));
         let mode = g
@@ -2947,7 +2958,7 @@ impl Daemon {
                     let session = session.ok_or_else(|| denied(Denied::new("missing session")))?;
                     let action = match need {
                         Need::Permission(request) => {
-                            let (tool, _) = Self::pending_permission(&g, session, request)
+                            let (tool, _) = Self::pending_permission(g, session, request)
                                 .map_err(|_| {
                                     denied(Denied::new("couldn't look up the permission request"))
                                 })?

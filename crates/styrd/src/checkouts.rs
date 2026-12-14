@@ -1,6 +1,7 @@
 //! Advisory checkout activity, based on the agent's latest reported directory.
 
 use super::{Daemon, Inner};
+use crate::api::Need;
 use crate::policy::{Mode, Role};
 use crate::store::SessionRecord;
 use anyhow::Result;
@@ -213,28 +214,19 @@ impl Daemon {
             return Ok(HashSet::new());
         }
         let g = self.lock();
-        let Some(person) = g.store.active_phone_person(device)? else {
+        let Ok((person, mode)) = Self::check_phone_targets_in(&g, device, [(Need::Read, None)], "")
+        else {
             return Ok(HashSet::new());
         };
-        let person = if g.store.team_mode()? == Mode::Personal {
-            None
-        } else {
-            let Some(person) = person else {
-                return Ok(HashSet::new());
-            };
-            if g.store.reauth_required(device)? {
-                return Ok(HashSet::new());
-            }
-            (person.role != Role::Owner).then_some(person)
-        };
+        let member = person.filter(|p| mode == Mode::Team && p.role != Role::Owner);
         let mut visible = HashSet::new();
         for id in candidates {
             if !g.store.session(id)?.is_some_and(|s| s.shared) {
                 continue;
             }
-            if let Some(person) = &person {
-                // Session snapshots list shared sessions across workspaces.
-                // Checkout hints also require access to the agent's folders.
+            if let Some(person) = &member {
+                // Shared sessions are listed across workspaces. A checkout hint reveals where
+                // agents are working, so team non-owners need membership in every session workspace.
                 let (workspaces, _) = Self::session_workspaces(&g.store, id)?;
                 if workspaces.is_empty()
                     || !workspaces

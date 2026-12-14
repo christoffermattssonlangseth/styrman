@@ -345,6 +345,7 @@ async fn checkout_activity_tracks_live_peers_and_canonical_worktrees() {
         vec![EventKind::SharingChanged { shared: false }],
     );
     assert!(updated(&mut ws, &idle).await.checkout_activity.is_none());
+    assert!(launch_peers(&mut ws, &repo).await.is_empty());
     let (_, sessions) = snapshot(&url, &phone).await;
     assert!(
         sessions
@@ -372,7 +373,7 @@ async fn checkout_activity_respects_nested_workspace_membership_and_revocation()
         };
         person.id
     };
-    add_person("Owner", "owner");
+    let owner = add_person("Owner", "owner");
     let member = add_person("Member", "member");
     for (name, path) in [("Main", &repo), ("Restricted", &restricted)] {
         assert_eq!(
@@ -401,7 +402,6 @@ async fn checkout_activity_respects_nested_workspace_membership_and_revocation()
         );
     };
     membership("Main", false);
-    membership("Restricted", false);
     assert!(matches!(
         call(
             &daemon,
@@ -426,8 +426,17 @@ async fn checkout_activity_respects_nested_workspace_membership_and_revocation()
             EventKind::TurnStarted { turn: None },
         ],
     );
+    assert_eq!(
+        call(
+            &daemon,
+            Request::RenameSession {
+                session: peer.clone(),
+                name: "Restricted worker".into(),
+            }
+        ),
+        Response::Ok
+    );
     let (url, phone) = pair_phone(&daemon, Some(&member)).await;
-    let (mut ws, sessions) = snapshot(&url, &phone).await;
     let hint = |sessions: Vec<SessionSummary>| {
         sessions
             .into_iter()
@@ -435,28 +444,64 @@ async fn checkout_activity_respects_nested_workspace_membership_and_revocation()
             .unwrap()
             .checkout_activity
     };
+    let (mut ws, sessions) = snapshot(&url, &phone).await;
+    assert!(sessions.iter().any(|session| session.id == peer));
+    assert!(
+        hint(sessions).is_none(),
+        "an out-of-workspace peer must not contribute a name or count"
+    );
+    assert!(launch_peers(&mut ws, &repo).await.is_empty());
+    drop(ws);
+
+    membership("Restricted", false);
+    let (mut ws, sessions) = snapshot(&url, &phone).await;
     let peers = hint(sessions).unwrap().peers;
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].id, peer);
+    assert_eq!(peers[0].name.as_deref(), Some("Restricted worker"));
     assert_eq!(launch_peers(&mut ws, &repo).await, peers);
 
     // The full session list includes shared sessions outside this member's
     // workspace. Only checkout peers in their workspace may affect the hint.
     membership("Restricted", true);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(Ok(frame)) = ws.next().await {
-            if frame.is_close() {
-                break;
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(frame)) if frame.is_close() => break true,
+                Some(Ok(_)) => {}
+                _ => break false,
             }
         }
     })
-    .await
-    .expect("workspace revocation must disconnect the old phone stream");
+    .await;
+    assert!(
+        matches!(closed, Ok(true)),
+        "workspace revocation must close the old phone stream: {closed:?}"
+    );
     let (mut ws, sessions) = snapshot(&url, &phone).await;
     assert!(sessions.iter().any(|session| session.id == peer));
     assert!(
         hint(sessions).is_none(),
-        "a hidden peer must not contribute a name or count"
+        "the first snapshot after workspace revocation must clear the hint"
     );
     assert!(launch_peers(&mut ws, &repo).await.is_empty());
+
+    let (owner_url, owner_phone) = pair_phone(&daemon, Some(&owner)).await;
+    let (mut owner_ws, sessions) = snapshot(&owner_url, &owner_phone).await;
+    assert_eq!(hint(sessions).unwrap().peers, peers);
+    assert_eq!(launch_peers(&mut owner_ws, &repo).await, peers);
+
+    assert!(matches!(
+        call(
+            &daemon,
+            Request::SetTeamMode {
+                mode: "personal".into()
+            }
+        ),
+        Response::TeamMode { .. }
+    ));
+    let (personal_url, personal_phone) = pair_phone(&daemon, None).await;
+    let (mut personal_ws, sessions) = snapshot(&personal_url, &personal_phone).await;
+    assert_eq!(hint(sessions).unwrap().peers, peers);
+    assert_eq!(launch_peers(&mut personal_ws, &repo).await, peers);
 }
