@@ -1,19 +1,25 @@
 // A reply's text with its tables drawn as tables (inline Markdown has none).
 
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 struct ReplyText: View {
     private let raw: String
     private let selectable: Bool
     private let preview: Prepared?
     private let revealed: Int?
+    private let onQuote: ((String) -> Void)?
+    @State private var choosingQuote = false
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
 
-    init(raw: String, selectable: Bool = false) {
+    init(raw: String, selectable: Bool = false, onQuote: ((String) -> Void)? = nil) {
         self.raw = raw
         self.selectable = selectable
+        self.onQuote = onQuote
         preview = nil
         revealed = nil
     }
@@ -21,6 +27,7 @@ struct ReplyText: View {
     init(preview: Prepared, revealed: Int?) {
         raw = ""
         selectable = false
+        onQuote = nil
         self.preview = preview
         self.revealed = revealed
     }
@@ -28,6 +35,21 @@ struct ReplyText: View {
     var body: some View {
         let prepared = preview ?? Self.prepared(raw, terminal: terminal)
         let blocks = revealed.map(prepared.prefix) ?? prepared.blocks
+        if let onQuote {
+            replyBlocks(blocks, quoteReply: { onQuote(prepared.plainText) })
+                .contextMenu {
+                    Button("Quote", systemImage: "quote.opening") { onQuote(prepared.plainText) }
+                    Button("Quote Selection…") { choosingQuote = true }
+                }
+                .sheet(isPresented: $choosingQuote) {
+                    ReplyQuoteSelection(text: prepared.plainText, onQuote: onQuote)
+                }
+        } else {
+            replyBlocks(blocks)
+        }
+    }
+
+    private func replyBlocks(_ blocks: [Block], quoteReply: (() -> Void)? = nil) -> some View {
         VStack(alignment: .leading, spacing: terminal ? 3 : 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
@@ -45,7 +67,8 @@ struct ReplyText: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #else
-                    InlineSelectableText(text: text, replyFont: replyFont)
+                    InlineSelectableText(text: text, replyFont: replyFont,
+                                         quoteReply: quoteReply, quoteSelection: onQuote)
                     #endif
                 case .text(let text):
                     #if targetEnvironment(macCatalyst) || os(macOS)
@@ -98,6 +121,19 @@ struct ReplyText: View {
             self.blocks = blocks
             self.lengths = lengths
             count = lengths.reduce(0, +)
+        }
+
+        fileprivate var plainText: String {
+            blocks.map { block in
+                switch block {
+                case .text(let text): String(text.characters)
+                case .code(let code): code
+                case .table(let header, let rows, _):
+                    ([header] + rows).map { row in
+                        row.map { String($0.characters) }.joined(separator: "\t")
+                    }.joined(separator: "\n")
+                }
+            }.joined(separator: "\n\n")
         }
 
         fileprivate var hasTable: Bool {
@@ -390,6 +426,8 @@ struct TableBlock: View {
 struct InlineSelectableText: UIViewRepresentable {
     let text: AttributedString
     var replyFont: ReplyFont = .defaultValue
+    var quoteReply: (() -> Void)? = nil
+    var quoteSelection: ((String) -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -399,6 +437,8 @@ struct InlineSelectableText: UIViewRepresentable {
         let v = UITextView()
         v.delegate = context.coordinator
         context.coordinator.open = context.environment.openURL
+        context.coordinator.quoteReply = quoteReply
+        context.coordinator.quoteSelection = quoteSelection
         v.isEditable = false
         v.isSelectable = true
         v.isScrollEnabled = false
@@ -413,6 +453,8 @@ struct InlineSelectableText: UIViewRepresentable {
 
     func updateUIView(_ v: UITextView, context: Context) {
         context.coordinator.open = context.environment.openURL
+        context.coordinator.quoteReply = quoteReply
+        context.coordinator.quoteSelection = quoteSelection
         updateText(v, coordinator: context.coordinator)
     }
 
@@ -445,11 +487,154 @@ final class LinkTaps: NSObject, UITextViewDelegate {
     var dynamicTypeSize: DynamicTypeSize?
     var replyFont: ReplyFont?
     var measuredSize: CGSize?
+    var quoteReply: (() -> Void)?
+    var quoteSelection: ((String) -> Void)?
+
+    func textView(_ textView: UITextView, editMenuForTextInRanges ranges: [NSValue],
+                  suggestedActions: [UIMenuElement]) -> UIMenu? {
+        guard let quoteReply, let quoteSelection else { return nil }
+        var actions: [UIMenuElement] = [
+            UIAction(title: "Quote", image: UIImage(systemName: "quote.opening")) { _ in quoteReply() }
+        ]
+        if let excerpt = QuoteReply.selection(in: textView.text ?? "", ranges: ranges.map(\.rangeValue)) {
+            actions.append(UIAction(title: "Quote Selection") { _ in quoteSelection(excerpt) })
+        }
+        return UIMenu(children: actions + suggestedActions)
+    }
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,
                   defaultAction: UIAction) -> UIAction? {
         guard case .link(let url) = textItem.content, let open else { return defaultAction }
         return UIAction { _ in open(url) }
+    }
+}
+#endif
+
+struct QuotePreview: View {
+    let excerpt: String
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "quote.opening").accessibilityHidden(true)
+            ViewThatFits(in: .vertical) {
+                excerptText
+                ScrollView { excerptText }
+            }
+            .frame(maxHeight: 100)
+            Button(action: remove) {
+                Image(systemName: "xmark.circle.fill")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove quote")
+        }
+        .font(.callout)
+        .padding(8)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.control))
+    }
+
+    private var excerptText: some View {
+        Text(verbatim: excerpt)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+    }
+}
+
+/// SwiftUI's selectable Text owns its selection. Open a single native text view
+/// on demand so the conversation can keep its existing renderer and row costs.
+private struct ReplyQuoteSelection: View {
+    let text: String
+    let onQuote: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Select text to quote").font(.headline)
+            QuoteSelectionText(text: text) { selection = $0 }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Quote Selection") {
+                    guard let selection else { return }
+                    onQuote(selection)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selection == nil)
+            }
+        }
+        .padding(16)
+        #if os(macOS)
+        .frame(minWidth: 480, idealWidth: 600, minHeight: 240, idealHeight: 400)
+        #endif
+    }
+}
+
+#if os(macOS)
+private struct QuoteSelectionText: NSViewRepresentable {
+    let text: String
+    let onSelection: (String?) -> Void
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        guard let view = scroll.documentView as? NSTextView else { return scroll }
+        view.string = text
+        view.font = .systemFont(ofSize: NSFont.systemFontSize)
+        view.isEditable = false
+        view.textContainerInset = NSSize(width: 4, height: 6)
+        view.delegate = context.coordinator
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.onSelection = onSelection
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelection: onSelection) }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var onSelection: (String?) -> Void
+
+        init(onSelection: @escaping (String?) -> Void) { self.onSelection = onSelection }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView else { return }
+            onSelection(QuoteReply.selection(in: view.string, ranges: view.selectedRanges.map(\.rangeValue)))
+        }
+    }
+}
+#else
+private struct QuoteSelectionText: UIViewRepresentable {
+    let text: String
+    let onSelection: (String?) -> Void
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.text = text
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.isEditable = false
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.onSelection = onSelection
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelection: onSelection) }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var onSelection: (String?) -> Void
+
+        init(onSelection: @escaping (String?) -> Void) { self.onSelection = onSelection }
+
+        func textViewDidChangeSelection(_ view: UITextView) {
+            onSelection(QuoteReply.selection(in: view.text ?? "", ranges: [view.selectedRange]))
+        }
     }
 }
 #endif

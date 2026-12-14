@@ -19,6 +19,8 @@ struct MacConversationView: View {
     @State private var atBottom = true
     @State private var watchedTarget: (id: String, connection: DaemonConnection)?
     @State private var selectedWorkItems: MacWorkPopoverPayload?
+    @State private var demoDrafts = ComposerDrafts(defaults: nil)
+    private var drafts: ComposerDrafts { connection.isDemo ? demoDrafts : .standard }
 
     private var timeline: SessionTimeline { connection.timeline(for: sessionId) }
     private var summary: SessionSummary? { connection.session(sessionId) }
@@ -49,6 +51,7 @@ struct MacConversationView: View {
         let tl = timeline
         let sum = summary
         let busy = sum?.status == .working || sum?.status == .needsApproval
+        let quoteDrafts = sum?.acceptsPrompts != false && sum?.status != .done ? drafts : nil
         let history = tl.conversationHistory
         let textRows = textFirst && !terminalLook ? timeline.textRows(working: busy) : nil
         let displayRows: [DisplayRow] = textRows == nil ? history.rows : []
@@ -118,7 +121,7 @@ struct MacConversationView: View {
                             ForEach(textRows.suffix(shown)) { row in
                                 switch row {
                                 case .item(let item):
-                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent)
+                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent, quoteDrafts: quoteDrafts)
                                         .id(item.id)
                                 case .work(let id, let items):
                                     MacWorkFoldRow(
@@ -140,7 +143,7 @@ struct MacConversationView: View {
                             ForEach(displayRows.suffix(shown)) { row in
                                 switch row {
                                 case .item(let item):
-                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent)
+                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent, quoteDrafts: quoteDrafts)
                                         .id(item.id)
                                 case .tools(let id, let tools) where terminalLook:
                                     LazyVStack(alignment: .leading, spacing: 4) {
@@ -302,9 +305,11 @@ struct MacConversationView: View {
                     agent: agent,
                     status: sum?.status ?? .unknown,
                     canStop: (sum?.status == .working || sum?.status == .needsApproval) && sum?.hasLiveControls == true,
+                    drafts: drafts,
                     previousAgent: agentAction(-1), nextAgent: agentAction(1),
                     agentTargets: [agentTarget(-1) ?? "", agentTarget(1) ?? ""]
                 )
+                .id(sessionId)
             } else {
                 HStack {
                     Image(systemName: "eye")
@@ -385,8 +390,15 @@ private struct MacTimelineRow: View {
     let cwd: String?
     let sessionId: String
     let agent: AgentKind
+    let quoteDrafts: ComposerDrafts?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.terminalLook) private var terminal
+
+    private func replyText(_ text: String) -> some View {
+        ReplyText(raw: text, selectable: true, onQuote: quoteDrafts.map { drafts in
+            { drafts.stageQuote($0, for: sessionId) }
+        })
+    }
 
     var body: some View {
         switch item {
@@ -398,7 +410,7 @@ private struct MacTimelineRow: View {
         case .tool(_, let t) where terminal:
             TerminalToolRow(item: t, cwd: cwd, agent: agent)
         case .assistant(_, let text, _) where terminal:
-            ReplyText(raw: text, selectable: true)
+            replyText(text)
         case .permission(_, let p) where terminal && p.isQuestion:
             QuestionCard(item: p, sessionId: sessionId)
         case .permission(_, let p) where terminal && p.isOpen:
@@ -421,7 +433,7 @@ private struct MacTimelineRow: View {
 
         case .assistant(_, let text, _):
             VStack(alignment: .leading, spacing: 6) {
-                ReplyText(raw: text, selectable: true)
+                replyText(text)
                 HStack(spacing: 8) {
                     Button {
                         NSPasteboard.general.clearContents()
@@ -901,6 +913,7 @@ struct MacComposerView: View {
     let agent: AgentKind
     let status: SessionStatus
     let canStop: Bool
+    let drafts: ComposerDrafts
     var previousAgent: (() -> Void)? = nil
     var nextAgent: (() -> Void)? = nil
     /// Where the two go (empty for none); the keyboard commands follow these.
@@ -910,13 +923,21 @@ struct MacComposerView: View {
     @State private var attachments: [MacPastedImage] = []
     @State private var sending = false
 
-    private var canSend: Bool {
-        status != .done && !sending
-            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+    private var quote: String? { drafts.quote(for: sessionId) }
+
+    private var isEmpty: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty && quote == nil
     }
+
+    private var canSend: Bool { status != .done && !sending && !isEmpty }
 
     var body: some View {
         VStack(spacing: 6) {
+            if let quote {
+                QuotePreview(excerpt: quote) { drafts.removeQuote(for: sessionId) }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+            }
             if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -951,7 +972,10 @@ struct MacComposerView: View {
                     Text("❯").font(terminalFont).foregroundStyle(Theme.color(for: agent)).padding(.bottom, 12)
                 }
                 MacComposerTextView(
-                    text: $text,
+                    text: Binding(get: { text }, set: {
+                        text = $0
+                        drafts.saveText($0, for: sessionId)
+                    }),
                     placeholder: "Reply to \(agent.displayName)… (⏎ to send, ⇧⏎ for new line)",
                     terminal: terminal,
                     onSend: { send() },
@@ -971,7 +995,7 @@ struct MacComposerView: View {
                         .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
                 )
 
-                if canStop && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty {
+                if canStop && isEmpty {
                     Button {
                         connection.interrupt(sessionId)
                     } label: {
@@ -999,19 +1023,21 @@ struct MacComposerView: View {
                                   previous: previousAgent, next: nextAgent)
         }
         .background(terminal ? AnyShapeStyle(Theme.canvas) : AnyShapeStyle(.bar))
+        .onAppear { text = drafts.text(for: sessionId) }
     }
 
     private func send() {
         guard canSend else { return }
-        let draft = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = text
+        let sentQuote = quote
         let pendingImages = attachments
-        text = ""
-        attachments = []
 
         if pendingImages.isEmpty {
-            _ = connection.sendPrompt(session: sessionId, text: draft)
+            submit(QuoteReply.compose(excerpt: sentQuote, text: draft), draft: draft, quote: sentQuote)
             return
         }
+
+        attachments = []
 
         sending = true
         Task {
@@ -1026,11 +1052,19 @@ struct MacComposerView: View {
                     }
                 }
             }
-            let combined = (paths + (draft.isEmpty ? [] : [draft])).joined(separator: "\n")
-            if !combined.isEmpty {
-                _ = connection.sendPrompt(session: sessionId, text: combined)
-            }
+            let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = typed.isEmpty ? [] : [typed]
+            let lines = sentQuote == nil ? paths + body : body + paths
+            submit(QuoteReply.compose(excerpt: sentQuote, text: lines.joined(separator: "\n")),
+                   draft: draft, quote: sentQuote)
         }
+    }
+
+    private func submit(_ message: String, draft: String, quote: String?) {
+        guard connection.sendPrompt(session: sessionId, text: message) else { return }
+        drafts.clearSentQuote(quote, for: sessionId)
+        if drafts.text(for: sessionId) == draft { drafts.saveText("", for: sessionId) }
+        if text == draft { text = "" }
     }
 }
 
