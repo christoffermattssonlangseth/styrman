@@ -15,6 +15,34 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 }
 
 @Suite struct ProtocolTests {
+    @Test func checkoutActivityDecodesAndFormatsTheWarning() throws {
+        let legacy = #"{"id":"idle","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0}"#
+        #expect(try decode(SessionSummary.self, legacy).checkoutActivity == nil)
+        let wire = #"""
+        {"type":"session_updated","session":{"id":"idle","agent":"claude","native_id":"n","shared":true,
+         "status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0,
+         "checkout_activity":{"cwd":"/repo/src","peers":[{"id":"01ABC12345678","agent":"codex","name":"Refactor"}]}}}
+        """#
+        guard case .sessionUpdated(let session) = try decode(ServerMsg.self, wire),
+              let activity = session.checkoutActivity else {
+            Issue.record("Expected checkout activity")
+            return
+        }
+        #expect(activity.cwd == "/repo/src")
+        #expect(activity.peers.first?.id == "01ABC12345678")
+        #expect(CheckoutWarning.message(for: activity.peers) == "Refactor is working in this checkout")
+
+        let preview = #"{"type":"checkout_peers","id":"preview","peers":[{"id":"01ABC12345678","agent":"codex"}]}"#
+        guard case .checkoutPeers(let id, let peers) = try decode(ServerMsg.self, preview) else {
+            Issue.record("Expected a launch preview")
+            return
+        }
+        #expect(id == "preview")
+        #expect(CheckoutWarning.message(for: peers) == "Codex 12345678 is working in this checkout")
+        #expect(CheckoutWarning.message(for: peers + activity.peers) == "2 sessions are working in this checkout")
+        #expect(CheckoutWarning.message(for: []) == nil)
+    }
+
     @Test func expiredHumanTaskStateDecodes() throws {
         #expect(try decode(DeckState.self, #""expired""#) == .expired)
     }
@@ -125,20 +153,20 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func serverMessagesDecode() throws {
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac"}"#)
-        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _) = hello else { Issue.record("not hello"); return }
+        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _) = hello else { Issue.record("not hello"); return }
         #expect(!resumeSupported)
         #expect((p, d, h) == (1, "D", "mac"))
         #expect(w.isEmpty, "warnings are optional")
         #expect(!usageSupported)
         let warned = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","warnings":["Claude Code 2.2.0 hasn't been checked"]}"#)
-        guard case .hello(_, _, _, _, let w2, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
         #expect(w2.count == 1)
         let fp = String(repeating: "ab", count: 32)
         let lanHello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","lan_urls":["wss://192.168.1.20:4720/v1/ws","wss://8.8.8.8:4720/v1/ws","ws://10.0.0.2:4720/v1/ws"],"lan_cert":"\#(fp)"}"#)
-        guard case .hello(_, _, _, _, _, _, let lan, _, _, _) = lanHello else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
         #expect(lan?.urls.map(\.absoluteString) == ["wss://192.168.1.20:4720/v1/ws"], "only wss on private addresses")
         #expect(lan?.cert == fp)
-        guard case .hello(_, _, _, _, _, _, let none, _, _, _) = hello else { return }
+        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _) = hello else { return }
         #expect(none == nil)
         let sessions = try decode(ServerMsg.self, #"""
         {"type":"sessions","sessions":[{"id":"01S","agent":"claude","native_id":"abc","cwd":"/Users/dev/work/styrman",

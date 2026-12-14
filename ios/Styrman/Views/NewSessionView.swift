@@ -20,6 +20,8 @@ struct NewSessionView: View {
     @State private var showFiles = false
     /// Select the folder that the next listing is about (just created).
     @State private var selectNext = false
+    @State private var checkoutCheck: Task<Void, Never>?
+    @State private var checkoutWarning: String?
 
     var prefillCurrentFolder = false
 
@@ -232,6 +234,7 @@ struct NewSessionView: View {
                     }
                 }
             }
+            .disabled(checkoutCheck != nil)
             .scrollContentBackground(.hidden)
             .background(Theme.canvas)
             .navigationTitle("New session")
@@ -243,20 +246,9 @@ struct NewSessionView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Start") {
-                        if let agent, let folder,
-                           connection.startSession(
-                               agent: agent,
-                               cwd: folder,
-                               prompt: firstMessage,
-                               compare: effectiveCompare,
-                               goal: effectiveGoal,
-                               worktree: worktree,
-                               size: size
-                           ) {
-                            dismiss()
-                        }
+                        prepareStart()
                     }
-                    .disabled(agent == nil || folder == nil || connection.state != .connected)
+                    .disabled(agent == nil || folder == nil || connection.state != .connected || checkoutCheck != nil)
                     .keyboardShortcut(.defaultAction)
                 }
             }
@@ -271,9 +263,27 @@ struct NewSessionView: View {
             }
             // A machine still connecting drops the request: ask again once it's there.
             .onChange(of: connection.state) { _, state in
+                if state != .connected {
+                    checkoutCheck?.cancel()
+                    checkoutCheck = nil
+                    checkoutWarning = nil
+                }
                 if state == .connected, project != nil || connection.folders == nil {
                     connection.listFolders(browsing)
                 }
+            }
+            .onDisappear { checkoutCheck?.cancel() }
+            .alert("Checkout in use", isPresented: Binding(
+                get: { checkoutWarning != nil },
+                set: { if !$0 { checkoutWarning = nil } }
+            ), presenting: checkoutWarning) { _ in
+                Button("Start anyway") { start(worktree: false) }
+                if connection.sessionBranchesSupported {
+                    Button("Start in its own branch") { start(worktree: true) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { warning in
+                Text(warning)
             }
             .onChange(of: listing?.path) { _, path in
                 showFiles = false
@@ -301,6 +311,33 @@ struct NewSessionView: View {
             .onChange(of: agent) { _, newAgent in
                 if compare == newAgent { compare = nil }
             }
+        }
+    }
+
+    private func prepareStart() {
+        guard checkoutCheck == nil, let folder else { return }
+        if worktree {
+            start(worktree: true)
+            return
+        }
+        checkoutCheck = Task {
+            let peers = await connection.checkoutPeers(beforeStartingIn: folder)
+            guard !Task.isCancelled else { return }
+            checkoutCheck = nil
+            if let message = CheckoutWarning.message(for: peers) {
+                checkoutWarning = message
+            } else {
+                start(worktree: false)
+            }
+        }
+    }
+
+    private func start(worktree: Bool) {
+        if let agent, let folder,
+           connection.startSession(agent: agent, cwd: folder, prompt: firstMessage,
+                                   compare: effectiveCompare, goal: effectiveGoal,
+                                   worktree: worktree, size: size) {
+            dismiss()
         }
     }
 

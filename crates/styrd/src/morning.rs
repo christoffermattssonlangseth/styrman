@@ -573,6 +573,7 @@ mod tests {
             shared: true,
             worker: false,
             status: SessionStatus::Waiting,
+            checkout_activity: None,
             created_ms: 100,
             updated_ms: 100,
             last_seq: 0,

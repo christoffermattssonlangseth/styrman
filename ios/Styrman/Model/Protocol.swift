@@ -81,6 +81,17 @@ struct LongSessionState: Codable, Hashable, Sendable {
     }
 }
 
+struct CheckoutPeer: Codable, Hashable, Sendable {
+    let id: String
+    let agent: AgentKind
+    let name: String?
+}
+
+struct CheckoutActivity: Codable, Hashable, Sendable {
+    let cwd: String
+    let peers: [CheckoutPeer]
+}
+
 struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let agent: AgentKind
@@ -90,6 +101,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     let model: String?
     let shared: Bool
     let status: SessionStatus
+    var checkoutActivity: CheckoutActivity? = nil
     let createdMs: Int64
     let updatedMs: Int64
     let lastSeq: UInt64
@@ -140,6 +152,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
+        case checkoutActivity = "checkout_activity"
         case nativeId = "native_id", createdMs = "created_ms", updatedMs = "updated_ms", lastSeq = "last_seq"
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
         case activity, mode, outdated, effort, behind
@@ -171,6 +184,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         model = try c.decodeIfPresent(String.self, forKey: .model)
         shared = try c.decode(Bool.self, forKey: .shared)
         status = try c.decode(SessionStatus.self, forKey: .status)
+        checkoutActivity = try? c.decodeIfPresent(CheckoutActivity.self, forKey: .checkoutActivity)
         createdMs = try c.decode(Int64.self, forKey: .createdMs)
         updatedMs = try c.decode(Int64.self, forKey: .updatedMs)
         lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
@@ -571,11 +585,12 @@ struct SessionBranchResult: Decodable, Sendable {
 // MARK: - Server → phone
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false)
     case sessions([SessionSummary])
     case projects([PinnedProject])
     case usage([UsageProvider], Budget?)
     case sessionUpdated(SessionSummary)
+    case checkoutPeers(id: String, peers: [CheckoutPeer])
     case sessionRemoved(id: String)
     case events(session: String, events: [Event])
     case subscribed(session: String, lastSeq: UInt64)
@@ -655,6 +670,7 @@ enum ServerMsg: Decodable, Sendable {
 
     private enum K: String, CodingKey {
         case projects, projectsSupported = "projects_supported"
+        case checkoutPeersSupported = "checkout_peers_supported", peers
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
@@ -685,13 +701,15 @@ enum ServerMsg: Decodable, Sendable {
                               cert: try? c.decodeIfPresent(String.self, forKey: .lanCert)),
                 resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false,
                 shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false,
-                projectsSupported: try c.decodeIfPresent(Bool.self, forKey: .projectsSupported) ?? false)
+                projectsSupported: try c.decodeIfPresent(Bool.self, forKey: .projectsSupported) ?? false,
+                checkoutPeersSupported: try c.decodeIfPresent(Bool.self, forKey: .checkoutPeersSupported) ?? false)
         case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
         case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
         case "projects": self = .projects(try c.decodeIfPresent([PinnedProject].self, forKey: .projects) ?? [])
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
         case "session_updated": self = .sessionUpdated(try c.decode(SessionSummary.self, forKey: .session))
+        case "checkout_peers": self = .checkoutPeers(id: try c.decode(String.self, forKey: .id), peers: try c.decode([CheckoutPeer].self, forKey: .peers))
         case "session_removed": self = .sessionRemoved(id: try c.decode(String.self, forKey: .id))
         case "events": self = .events(session: try c.decode(String.self, forKey: .session), events: try c.decode(Lossy<Event>.self, forKey: .events).values)
         case "subscribed": self = .subscribed(session: try c.decode(String.self, forKey: .session), lastSeq: try c.decode(UInt64.self, forKey: .lastSeq))
@@ -820,6 +838,7 @@ enum ClientMsg: Encodable, Sendable {
     /// brief. `goal`: the first message becomes the new session's goal brief.
     /// `size`: the task's size, picking the agent's model and effort (nil: its default).
     case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false, size: TaskSize? = nil)
+    case getCheckoutPeers(id: String, cwd: String)
     case getSessionBranches
     case reviewSessionBranch(session: String, action: SessionBranchAction)
     case createFolder(parent: String, name: String)
@@ -1087,6 +1106,10 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("review_session_branch", forKey: .type)
             try c.encode(session, forKey: .session)
             try c.encode(action, forKey: .action)
+        case .getCheckoutPeers(let id, let cwd):
+            try c.encode("get_checkout_peers", forKey: .type)
+            try c.encode(id, forKey: .id)
+            try c.encode(cwd, forKey: .cwd)
         case .startSession(let agent, let cwd, let prompt, let compare, let goal, let worktree, let size):
             try c.encode("start_session", forKey: .type)
             try c.encode(agent.rawValue, forKey: .agent)

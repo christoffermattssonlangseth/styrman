@@ -108,6 +108,7 @@ pub struct SessionRecord {
     pub id: SessionId,
     pub native: NativeSessionRef,
     pub cwd: Option<PathBuf>,
+    pub current_cwd: Option<PathBuf>,
     pub transcript_path: Option<PathBuf>,
     pub model: Option<String>,
     pub title: Option<String>,
@@ -928,6 +929,7 @@ impl Store {
             id: SessionId(r.get("id")?),
             native: NativeSessionRef::new(agent, r.get::<_, String>("native_id")?),
             cwd: r.get::<_, Option<String>>("cwd")?.map(PathBuf::from),
+            current_cwd: r.get::<_, Option<String>>("current_cwd")?.map(PathBuf::from),
             transcript_path: r
                 .get::<_, Option<String>>("transcript_path")?
                 .map(PathBuf::from),
