@@ -146,11 +146,8 @@ enum TextRow: Identifiable {
         return turnDuration(at: index, in: rows)
     }
 
-    static func turnSeq(for workId: String, in rows: [TextRow]) -> UInt64? {
-        guard let index = rows.firstIndex(where: {
-            if case .work(let id, _) = $0 { return id == workId }
-            return false
-        }), index > 0 else { return nil }
+    static func turnSeq(at index: Int, in rows: [TextRow]) -> UInt64? {
+        guard rows.indices.contains(index), index > 0, case .work = rows[index] else { return nil }
         guard case .item(.user(let uid, _, _, _)) = rows[index - 1] else { return nil }
         let digits = uid.hasPrefix("e") ? String(uid.dropFirst()) : uid
         return UInt64(digits)
@@ -170,7 +167,7 @@ enum TextRow: Identifiable {
 #if !os(macOS)
 /// One quiet line representing everything the agent did during a turn (tools and
 /// in-between remarks). Tap opens a sheet showing the folded items in order.
-struct WorkLine: View {
+struct WorkLine: View, Equatable {
     let items: [TimelineItem]
     let cwd: String?
     var sessionId: String? = nil
@@ -183,6 +180,11 @@ struct WorkLine: View {
     // conversation could come up without them, and tapping "Running" crashed.
     @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     @Environment(Machines.self) private var machines: Machines?
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.items == b.items && a.cwd == b.cwd && a.sessionId == b.sessionId && a.agent == b.agent
+            && a.duration == b.duration && a.turnSeq == b.turnSeq && a.running == b.running
+    }
 
     private var tools: [ToolItem] {
         items.compactMap {

@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import SwiftUI
 import Testing
+import UIKit
 @testable import Styrman
 
 /// What a working agent's events redraw: a long session's conversation at most 4
@@ -83,6 +84,90 @@ import Testing
         #expect(t.latestReply?.text == "Done.")
     }
 
+    @Test func growingReplyDoesNotInvalidateItsIdentity() throws {
+        let t = try timeline(tools: 3)
+        let arrived = try fires({ _ = t.latestReplyID }, when: {
+            t.apply([try event(50, #"{"type":"assistant_message","message":"m","text":"Still","mode":"delta"}"#)])
+        })
+        #expect(arrived.fired)
+        #expect(t.latestReplyID == "50")
+
+        let grew = try fires({ _ = t.latestReplyID }, when: {
+            t.apply([try event(51, #"{"type":"assistant_message","message":"m","text":" working.","mode":"delta"}"#)])
+        })
+        #expect(!grew.fired)
+        #expect(t.latestReply?.text == "Still working.")
+        let reset = fires({ _ = t.latestReplyID }, when: { t.resetHistory() })
+        #expect(reset.fired)
+        #expect(t.latestReplyID == nil)
+    }
+
+    @Test func livePreviewOnlyInvalidatesTheTail() throws {
+        let t = try timeline(tools: SessionTimeline.throttledAbove + 10)
+        _ = t.conversationHistory
+        let history = fires({ _ = t.conversationHistory }, when: { t.showPreview("Checking") })
+        let tail = fires({ _ = t.preview }, when: { t.showPreview("Checking the retry limit") })
+        #expect(!history.fired)
+        #expect(tail.fired)
+    }
+
+    @Test func heldToolChangesDoNotInvalidateLongHistoryBeforeReveal() async throws {
+        let t = try timeline(tools: SessionTimeline.throttledAbove + 10)
+        t.isLive = true
+        let count = t.conversationHistory.items.count
+        try await Task.sleep(for: .milliseconds(50))
+        let seq = UInt64(SessionTimeline.throttledAbove + 20)
+        let redraw = try fires({ _ = t.conversationHistory }, when: {
+            t.apply([
+                try toolCall(seq),
+                try event(seq + 1, #"{"type":"tool_call","call":"c\#(seq)","tool":{"name":"Read","kind":"read","title":"Updated","input":{}},"status":"completed"}"#),
+            ])
+        })
+        #expect(t.items.count == count + 1)
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(!redraw.fired)
+        #expect(t.conversationHistory.items.count == count)
+        for _ in 0..<40 where !redraw.fired { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(redraw.fired)
+        let shown = t.conversationHistory.items.last
+        if case .tool(_, let tool) = shown {
+            #expect(tool.tool.title == "Updated")
+        } else {
+            Issue.record("The held tool was not revealed")
+        }
+    }
+
+    @Test func composerControlsObserveContentChangesWithoutWatchingEachCharacter() {
+        let input = ComposerInput()
+        let started = fires({ _ = input.content }, when: { input.text = "\n " })
+        #expect(started.fired)
+        #expect(input.content == .whitespace)
+        let sendable = fires({ _ = input.content }, when: { input.text = "hello" })
+        #expect(sendable.fired)
+        #expect(input.content == .text)
+
+        let field = fires({ _ = input.text }, when: { input.text += " there" })
+        let controls = fires({ _ = input.content }, when: { input.text += "!" })
+        #expect(field.fired)
+        #expect(!controls.fired)
+        let cleared = fires({ _ = input.content }, when: { input.text = "" })
+        #expect(cleared.fired)
+        #expect(input.content == .empty)
+    }
+
+    @Test func messageFieldSizeTracksWrapsTrailingLinesFontAndLimits() {
+        var sizing = MessageFieldSizing()
+        let font = UIFont.systemFont(ofSize: 17)
+        let single = sizing.size(text: "Hello", width: 200, font: font, lines: 1...8)
+        let sameLine = sizing.size(text: "Hello there", width: 200, font: font, lines: 1...8)
+        #expect(single == sameLine)
+        #expect(sizing.size(text: "Hello there", width: 34, font: font, lines: 1...8).height > single.height)
+        #expect(sizing.size(text: "Hello there", width: 200, font: font, lines: 1...8) == single)
+        #expect(sizing.size(text: "Hello there\n", width: 200, font: font, lines: 1...8).height > single.height)
+        #expect(sizing.size(text: "Hello there\n", width: 200, font: font, lines: 1...1) == single)
+        #expect(sizing.size(text: "Hello", width: 200, font: .systemFont(ofSize: 30), lines: 1...8).height > single.height)
+    }
+
     /// Scrolled up, `shown` grows by the rows added so the top row stays put. Text
     /// first folds a working turn's remarks and steps into one line: counting the
     /// history's rows instead drew rows in above what you were reading (a jump).
@@ -97,6 +182,15 @@ import Testing
         #expect(t.conversationHistory.rows.count == historyRows + 2)
         #expect(ConversationRows.rowCount(t, textFirst: true, status: .working) == rows)
         #expect(ConversationRows.rowCount(t, textFirst: false, status: .working) == historyRows + 2)
+    }
+
+    @Test func visibleWorkRowUsesThePromptOutsideTheVisiblePage() throws {
+        let t = try timeline(tools: 2)
+        let rows = t.textRows(working: true)
+        let firstVisible = rows.suffix(1).startIndex
+        #expect(firstVisible > rows.startIndex)
+        #expect(TextRow.turnSeq(at: firstVisible, in: rows) == 1)
+        #expect(TextRow.turnSeq(at: rows.startIndex, in: rows) == nil)
     }
 
     @Test func messageBoxIgnoresRedrawsThatChangeNothingItShows() {
