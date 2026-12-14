@@ -258,6 +258,32 @@ pub(crate) fn queue(json: bool, closed: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn token(action: super::TaskTokenCmd) -> Result<()> {
+    use super::TaskTokenCmd;
+    let launch_id = super::launch_id();
+    let request = match action {
+        TaskTokenCmd::Create { name } => Request::TaskTokenCreate { name, launch_id },
+        TaskTokenCmd::List => Request::TaskTokenList { launch_id },
+        TaskTokenCmd::Revoke { name } => Request::TaskTokenRevoke { name, launch_id },
+    };
+    match super::call(request)? {
+        Response::TaskTokenCreated { token, signing_key } => {
+            println!(
+                "{}",
+                serde_json::json!({"token": token, "signing_key": signing_key})
+            );
+        }
+        Response::TaskTokens { names } => {
+            for name in names {
+                println!("{name}");
+            }
+        }
+        Response::Ok => {}
+        _ => bail!("unexpected response"),
+    }
+    Ok(())
+}
+
 pub(crate) fn claim(request: Request) -> Result<()> {
     let Response::HumanTaskClaim { claim } = super::call(request)? else {
         bail!("unexpected response");
@@ -409,6 +435,13 @@ mod tests {
         );
         assert!(super::super::Cli::try_parse_from(["styr", "task", "add", "do something"]).is_ok());
         assert!(super::super::Cli::try_parse_from(["styr", "task", "list"]).is_ok());
+        assert!(super::super::Cli::try_parse_from(["styr", "task", "token", "list"]).is_ok());
+        for action in ["create", "revoke"] {
+            assert!(
+                super::super::Cli::try_parse_from(["styr", "task", "token", action, "poster"])
+                    .is_ok()
+            );
+        }
         assert!(
             super::super::Cli::try_parse_from([
                 "styr", "task", "./batch", "--type", "form", "--to", "Ann", "--team", "w"
