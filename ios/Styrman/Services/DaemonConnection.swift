@@ -74,7 +74,8 @@ final class DaemonConnection {
     func appResumed() {
         foreground = true
         if state == .connected {
-            if let task, probeID == nil { probe(task) }
+            // Coming back to the app: a dead socket is likely, so reconnect on the first slow ping.
+            if let task, probeID == nil { probe(task, strict: true) }
             return
         }
         guard state != .unauthorized, state != .unpaired else { return }
@@ -314,6 +315,9 @@ final class DaemonConnection {
     @ObservationIgnored private var probeID: UUID?
     @ObservationIgnored var heartbeatInterval: Duration = .seconds(25)
     @ObservationIgnored var pingTimeout: Duration = .seconds(3)
+    /// A periodic ping that timed out once: the next one decides. A slow mobile or
+    /// relayed path shouldn't turn every hiccup into a full reconnect.
+    @ObservationIgnored private var slowPings = 0
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var retryDelay: Task<Void, Never>?
     @ObservationIgnored private var backoff: Duration = .seconds(1)
@@ -561,6 +565,7 @@ final class DaemonConnection {
 
     private func clearConnection() {
         stopHeartbeat()
+        slowPings = 0
         task = nil
         activeURL = nil
         route = nil
@@ -603,7 +608,9 @@ final class DaemonConnection {
         }
     }
 
-    private func probe(_ socket: any DaemonSocket) {
+    /// `strict`: reconnect on the first timeout (used when the app comes back);
+    /// otherwise one timed-out ping is retried before reconnecting.
+    private func probe(_ socket: any DaemonSocket, strict: Bool = false) {
         stopHeartbeat()
         let id = UUID()
         probeID = id
@@ -611,7 +618,7 @@ final class DaemonConnection {
         heartbeat = Task { [weak self, weak socket] in
             do { try await Task.sleep(for: timeout) } catch { return }
             guard let socket else { return }
-            self?.finishProbe(id, socket: socket, ok: false)
+            self?.finishProbe(id, socket: socket, ok: false, timedOut: !strict)
         }
         socket.ping { [weak self, weak socket] ok in
             Task { @MainActor in
@@ -621,12 +628,18 @@ final class DaemonConnection {
         }
     }
 
-    private func finishProbe(_ id: UUID, socket: any DaemonSocket, ok: Bool) {
+    private func finishProbe(_ id: UUID, socket: any DaemonSocket, ok: Bool, timedOut: Bool = false) {
         guard probeID == id, task === socket else { return }
         stopHeartbeat()
         if ok {
+            slowPings = 0
             scheduleHeartbeat(for: socket)
+        } else if timedOut && slowPings == 0 && foreground {
+            // Only slow (no error from the socket): give it one more ping.
+            slowPings = 1
+            probe(socket)
         } else {
+            slowPings = 0
             reconnectImmediately()
         }
     }

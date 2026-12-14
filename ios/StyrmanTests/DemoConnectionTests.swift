@@ -130,6 +130,38 @@ struct DaemonReconnectTests {
         #expect(connection.state == .connecting)
     }
 
+    @Test func oneSlowHeartbeatPingIsRetriedBeforeReconnecting() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.heartbeatInterval = .milliseconds(30)
+        connection.pingTimeout = .milliseconds(60)
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        first.hello()
+        try await wait { connection.state == .connected }
+        // The first ping is the resume probe; answer it so the heartbeat starts.
+        try await wait { first.pings.count == 1 }
+        first.pings[0](true)
+
+        // A periodic ping goes unanswered: one more ping, same socket.
+        try await wait { first.pings.count == 2 }
+        try await wait { first.pings.count == 3 }
+        #expect(!first.closed)
+        #expect(test.sockets.count == 1)
+        // The retry answers: still connected, and the count starts over.
+        first.pings[2](true)
+        try await wait { first.pings.count == 4 }
+        try await wait { first.pings.count == 5 }
+        #expect(test.sockets.count == 1)
+
+        // Two in a row go unanswered: reconnect.
+        try await wait { test.sockets.count == 2 }
+        #expect(first.closed)
+        #expect(first.pings.count == 5)
+    }
+
     @Test func pathChangeInterruptsBackoffAndOnlyShowsTroubleAfterTheGracePeriod() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
