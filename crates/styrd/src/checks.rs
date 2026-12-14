@@ -654,16 +654,19 @@ fn fingerprint_for(root: &Path, require_readable: bool) -> Option<String> {
         "HEAD"
     };
     let read = |args: &[&str]| {
-        let safe_args;
-        let args = if require_readable {
-            safe_args = [&["-c", "core.fsmonitor=false"], args].concat();
-            &safe_args
-        } else {
-            args
-        };
-        let (out, warnings) = crate::changes::git_for_with_stderr(root, args, GIT_TIMEOUT).ok()?;
-        // Git can exit successfully after skipping unreadable files or directories.
-        (!require_readable || warnings.is_empty()).then_some(out)
+        if !require_readable {
+            return git(args).ok();
+        }
+        let safe_args = [&["-c", "core.fsmonitor=false"], args].concat();
+        let (out, warnings) =
+            crate::changes::git_for_with_stderr(root, &safe_args, GIT_TIMEOUT).ok()?;
+        // Git can exit successfully after skipping unreadable directories or
+        // ignore files. Line-ending notices do not affect what Git read.
+        let unreadable = String::from_utf8_lossy(&warnings).lines().any(|line| {
+            line.starts_with("warning: could not open directory ")
+                || line.starts_with("warning: unable to access ")
+        });
+        (!unreadable).then_some(out)
     };
     let diff = if require_readable {
         read(&[
@@ -1984,6 +1987,38 @@ run = "cat tracked; if [ ! -f ../released ]; then touch ../started; while [ ! -f
             .status
             .success();
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn line_ending_warnings_still_allow_a_freshness_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "core.autocrlf", "true"]);
+        git(root, &["config", "core.safecrlf", "warn"]);
+        std::fs::write(root.join("tracked.txt"), "original\r\n").unwrap();
+        git(root, &["add", "tracked.txt"]);
+        git(root, &["commit", "-qm", "initial"]);
+        std::fs::write(root.join("tracked.txt"), "edited\n").unwrap();
+        std::fs::create_dir(root.join(".styrman")).unwrap();
+        std::fs::write(root.join(CONFIG_PATH), "[[check]]\nrun = 'true'\n").unwrap();
+        let (_, warnings) = crate::changes::git_for_with_stderr(
+            root,
+            &["diff", "--binary", "HEAD", "--"],
+            GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&warnings).contains("LF will be replaced by CRLF"));
+
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.checks.use_shell(sh());
+        let run = d
+            .checks_command(root, ChecksAction::Run, None)
+            .unwrap()
+            .last
+            .unwrap();
+        assert_eq!(run.brief.state, ChecksState::Passed);
+        assert_eq!(run.freshness, Some(ChecksFreshness::Matches));
     }
 
     #[test]

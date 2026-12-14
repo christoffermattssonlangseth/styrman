@@ -5,8 +5,9 @@ use futures_util::StreamExt;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use styr_core::event::{EventKind, EventSource, StartKind, TurnEndReason};
-use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
+use styr_core::SessionStatus;
+use styr_core::event::{EventKind, EventSource, StartKind, ToolInfo, ToolKind, TurnEndReason};
+use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{CheckoutPeer, Request, Response, SessionSummary, SessionUpdate};
 use styr_core::phone::{PairResponse, ServerMsg};
 use styr_testkit::TestDaemon;
@@ -28,6 +29,23 @@ fn git(dir: &Path, args: &[&str]) {
 
 fn call(daemon: &TestDaemon, request: Request) -> Response {
     daemon.client().call(&request).unwrap()
+}
+
+fn approval_requested() -> EventKind {
+    EventKind::PermissionRequested {
+        request: RequestId("checkout-approval".into()),
+        call: None,
+        tool: ToolInfo {
+            name: "Edit".into(),
+            kind: ToolKind::Edit,
+            title: "Edit the checkout".into(),
+            input: json!({}),
+            locations: vec![],
+        },
+        reason: None,
+        options: vec![],
+        expires_at_ms: None,
+    }
 }
 
 fn ingest(daemon: &TestDaemon, native: &str, cwd: &Path, events: Vec<EventKind>) -> SessionId {
@@ -159,6 +177,10 @@ async fn checkout_groups_resolve_canonical_worktrees() {
     };
     let idle = register("idle", &alias, true, false);
     let peer = register("peer", &repo, true, true);
+    let update = SessionUpdate::for_native(NativeSessionRef::new(AgentKind::Claude, "peer"));
+    daemon
+        .ingest(&update, EventSource::Hook, vec![approval_requested()])
+        .unwrap();
     let hidden = register("hidden", &src, false, true);
     let linked_id = register("linked", &linked, true, true);
     let nested_id = register("nested", &nested, true, true);
@@ -228,6 +250,22 @@ async fn checkout_activity_tracks_live_peers_and_canonical_worktrees() {
     assert_eq!(hint.peers.len(), 1);
     assert_eq!(hint.peers[0].id, peer);
     assert_eq!(launch_peers(&mut ws, &src).await, hint.peers);
+    ingest(&daemon, "peer", &repo, vec![approval_requested()]);
+    assert_eq!(
+        updated(&mut ws, &peer).await.status,
+        SessionStatus::NeedsApproval
+    );
+    assert_eq!(launch_peers(&mut ws, &src).await, hint.peers);
+    let (_, paused) = snapshot(&url, &phone).await;
+    assert_eq!(
+        paused
+            .iter()
+            .find(|s| s.id == idle)
+            .unwrap()
+            .checkout_activity
+            .as_ref(),
+        Some(&hint),
+    );
     send(
         &mut ws,
         json!({"type": "command", "session": idle,
@@ -402,6 +440,8 @@ async fn checkout_activity_respects_nested_workspace_membership_and_revocation()
     assert_eq!(peers[0].id, peer);
     assert_eq!(launch_peers(&mut ws, &repo).await, peers);
 
+    // The full session list includes shared sessions outside this member's
+    // workspace. Only checkout peers in their workspace may affect the hint.
     membership("Restricted", true);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(Ok(frame)) = ws.next().await {
@@ -413,6 +453,10 @@ async fn checkout_activity_respects_nested_workspace_membership_and_revocation()
     .await
     .expect("workspace revocation must disconnect the old phone stream");
     let (mut ws, sessions) = snapshot(&url, &phone).await;
-    assert!(hint(sessions).is_none());
+    assert!(sessions.iter().any(|session| session.id == peer));
+    assert!(
+        hint(sessions).is_none(),
+        "a hidden peer must not contribute a name or count"
+    );
     assert!(launch_peers(&mut ws, &repo).await.is_empty());
 }

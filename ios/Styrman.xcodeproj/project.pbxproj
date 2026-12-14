@@ -139,6 +139,7 @@
 		62ED5737161F1EBEC75B0C50 /* ResultsProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BC1F6D3E01B391EC09C93DB /* ResultsProtocol.swift */; };
 		6542962E87DA49169ADCCC5B /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B27AED31838D3975D0DCEFA /* PairingView.swift */; };
 		654787435AAED5BC6D8A026B /* UsageReportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C79869119C7AB11623D2FBD6 /* UsageReportTests.swift */; };
+		65CE6D687E743DA148FACD93 /* FollowUpTurns.swift in Sources */ = {isa = PBXBuildFile; fileRef = D061C0F0590354C7743FD48B /* FollowUpTurns.swift */; };
 		669856D233CA81F9AC20331D /* ResumeSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 283412FEEF435C69C0DE57C7 /* ResumeSheet.swift */; };
 		67816A199478DD4080A2AAE7 /* DemoConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0774D189ED6CCC14D8E171 /* DemoConnection.swift */; };
 		679620EC756673D37F73FC31 /* UsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCDF33717CBF4E65531B1021 /* UsageView.swift */; };
@@ -271,6 +272,7 @@
 		DFF16AB56F7CA89170286F14 /* SignInTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1EC1FA29F634E2511F6E206E /* SignInTests.swift */; };
 		E004172377CA9CB08459CE29 /* NextStepParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 741D54A27E59B5631E718E3A /* NextStepParser.swift */; };
 		E03A4B6D854582CE8012D99D /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70FD8EDA21890B223957635D /* Pairing.swift */; };
+		E142E7A3869659BDC1892170 /* FollowUpTurns.swift in Sources */ = {isa = PBXBuildFile; fileRef = D061C0F0590354C7743FD48B /* FollowUpTurns.swift */; };
 		E21A8A49A4594ACEB6B0DE71 /* Notes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80DF485427081BB8A15B2244 /* Notes.swift */; };
 		E2A6943CE85C5D44266EAF76 /* DaemonConnection+NightFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D3C1C3A435EB8D18D7934D1 /* DaemonConnection+NightFixture.swift */; };
 		E2D71B66A73F4B9857FAAD42 /* TerminalLook.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F0634173855CF73D6FBC510 /* TerminalLook.swift */; };
@@ -548,6 +550,7 @@
 		CBB131CE76945C8D20E184AD /* Ideas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ideas.swift; sourceTree = "<group>"; };
 		CCECD309CC4A5AD3E872D83F /* DiffView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffView.swift; sourceTree = "<group>"; };
 		CE249A226A5282C0806F86F0 /* NightsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NightsView.swift; sourceTree = "<group>"; };
+		D061C0F0590354C7743FD48B /* FollowUpTurns.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowUpTurns.swift; sourceTree = "<group>"; };
 		D1CD4E263D7A6E2D03F7AF5C /* DaemonConnection+Fixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DaemonConnection+Fixture.swift"; sourceTree = "<group>"; };
 		D2F35060E7D5A8E161240AF5 /* ActivityLineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityLineTests.swift; sourceTree = "<group>"; };
 		D4D877A57441234BC54A95F1 /* StyrmanWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = StyrmanWidgets.entitlements; sourceTree = "<group>"; };
@@ -686,6 +689,7 @@
 				1C774E57EE5A88A3A63B8CCF /* CrewModel.swift */,
 				1CECEBE8C657CF39013813EA /* DeckProtocol.swift */,
 				5F78BD3CAF6266C00A7D4308 /* Digest.swift */,
+				D061C0F0590354C7743FD48B /* FollowUpTurns.swift */,
 				4136C5B93AE12510C816F726 /* FormsProtocol.swift */,
 				93800A3069978781AB6E06CF /* HiddenDecks.swift */,
 				1575695445BC68301A1B6229 /* Jobs.swift */,
@@ -1220,6 +1224,7 @@
 				51B96A957EBF8F5400AD8991 /* Digest.swift in Sources */,
 				FE0DFE4C56335ABBCB774DA0 /* FilesAPI.swift in Sources */,
 				126AE77A75ED2860CB3F1C5A /* FollowUpDraft.swift in Sources */,
+				65CE6D687E743DA148FACD93 /* FollowUpTurns.swift in Sources */,
 				259558F8861FFE724CE455E4 /* FormsProtocol.swift in Sources */,
 				CD019D63FF84B489A502B916 /* FormsView.swift in Sources */,
 				67E1A6E12C3ED3849F200D4A /* HiddenDecks.swift in Sources */,
@@ -1391,6 +1396,7 @@
 				0DB9C7BE203BA9DE90E55E55 /* FilesAPI.swift in Sources */,
 				488D2CF4EEAE533E68B52ACD /* FilesView.swift in Sources */,
 				6A71CB9467466CD29005FF4D /* FollowUpDraft.swift in Sources */,
+				E142E7A3869659BDC1892170 /* FollowUpTurns.swift in Sources */,
 				50626BE9665BE78BF8EDF333 /* FormsProtocol.swift in Sources */,
 				F5F3B6EEE88DDF89226005B1 /* FormsView.swift in Sources */,
 				08F52DCB408BC6717C496E3B /* HiddenDecks.swift in Sources */,

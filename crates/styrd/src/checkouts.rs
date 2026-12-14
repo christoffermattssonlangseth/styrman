@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use styr_core::SessionStatus::{Waiting, Working};
+use styr_core::SessionStatus::{self, NeedsApproval, Waiting, Working};
 use styr_core::ids::SessionId;
 use styr_core::ipc::{CheckoutActivity, CheckoutGroup, CheckoutPeer, SessionSummary};
 
@@ -64,12 +64,12 @@ pub(crate) struct CheckoutInput {
 
 impl CheckoutInput {
     fn from_session(record: SessionRecord, summary: &SessionSummary) -> Option<Self> {
-        if !record.shared || !matches!(summary.status, Working | Waiting) {
+        if !record.shared || !(summary.status == Waiting || checkout_is_busy(summary.status)) {
             return None;
         }
         Some(Self {
             cwd: current_cwd(record)?,
-            working: (summary.status == Working).then(|| CheckoutPeer {
+            working: checkout_is_busy(summary.status).then(|| CheckoutPeer {
                 id: summary.id.clone(),
                 agent: summary.agent,
                 name: summary.name.clone(),
@@ -78,13 +78,17 @@ impl CheckoutInput {
     }
 }
 
+fn checkout_is_busy(status: SessionStatus) -> bool {
+    matches!(status, Working | NeedsApproval)
+}
+
 fn current_cwd(record: SessionRecord) -> Option<PathBuf> {
     record.current_cwd.or(record.cwd)
 }
 
 impl Daemon {
     pub(crate) fn checkout_input(&self, summary: &SessionSummary) -> Result<Option<CheckoutInput>> {
-        if !summary.shared || !matches!(summary.status, Working | Waiting) {
+        if !summary.shared || !(summary.status == Waiting || checkout_is_busy(summary.status)) {
             return Ok(None);
         }
         Ok(self
@@ -229,6 +233,8 @@ impl Daemon {
                 continue;
             }
             if let Some(person) = &person {
+                // Session snapshots list shared sessions across workspaces.
+                // Checkout hints also require access to the agent's folders.
                 let (workspaces, _) = Self::session_workspaces(&g.store, id)?;
                 if workspaces.is_empty()
                     || !workspaces
@@ -262,7 +268,7 @@ impl Daemon {
                 working: 0,
                 sessions: Vec::new(),
             });
-            group.working += usize::from(session.status == Working);
+            group.working += usize::from(checkout_is_busy(session.status));
             group.sessions.push(session);
         }
         Ok(groups.into_values().collect())
@@ -279,7 +285,7 @@ fn working_sessions(inner: &Inner) -> Result<Vec<SessionRecord>> {
                 && inner
                     .trackers
                     .get(&s.id)
-                    .is_some_and(|t| t.status() == Working)
+                    .is_some_and(|t| checkout_is_busy(t.status()))
         })
         .collect())
 }

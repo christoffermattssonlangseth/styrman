@@ -95,6 +95,26 @@ struct FollowUpDraftTests {
         #expect(timeline.followUpCompletion(for: draft, summary: nil) == .init(replyID: "2", outcome: .finished))
     }
 
+    @MainActor @Test func replayCanFinishADraftWhoseStartWasTrimmed() {
+        let timeline = SessionTimeline(sessionId: "s")
+        let draft = FollowUpDraft(text: "Keep me", turnStart: 2)
+        timeline.restoreHistory([event(50, .assistantMessage(id: "tail", text: "Answer", delta: false))])
+        #expect(timeline.followUpCompletion(for: draft, summary: nil) == nil)
+        timeline.apply([event(51, .turnEnded(reason: "end_turn", lastMessage: "Answer"))])
+        #expect(timeline.followUpCompletion(for: draft, summary: nil) == .init(replyID: nil, outcome: .finished))
+    }
+
+    @Test func trimmedStartCanUseACaughtUpStatusWithoutAdoptingAnotherReply() {
+        var turns = FollowUpTurns()
+        let draft = FollowUpDraft(text: "Keep me", turnStart: 1)
+        #expect(turns.completion(for: draft, caughtUpStatus: .waiting) == nil)
+        turns.record(event(50, .turnStarted), replyID: nil)
+        turns.record(event(51, .assistantMessage(id: "later", text: "Later answer", delta: false)), replyID: "51")
+        #expect(turns.completion(for: draft, caughtUpStatus: .working) == nil)
+        #expect(turns.completion(for: draft, caughtUpStatus: .waiting) == .init(replyID: nil, outcome: .finished))
+        #expect(turns.completion(for: draft, caughtUpStatus: .done) == .init(replyID: nil, outcome: .interrupted))
+    }
+
     @MainActor @Test func persistsUntilReopenedAndKeepsSessionsSeparate() throws {
         let suite = "FollowUpDraftTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
