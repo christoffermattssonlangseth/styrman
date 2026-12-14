@@ -78,6 +78,8 @@ pub(crate) mod learn;
 mod projects;
 #[path = "morning.rs"]
 pub(crate) mod morning;
+#[path = "mail.rs"]
+mod mail;
 #[path = "notes.rs"]
 pub(crate) mod notes;
 #[path = "pipeline.rs"]
@@ -144,6 +146,7 @@ pub struct Daemon {
     pub(crate) phone_disconnect: broadcast::Sender<PhoneDisconnect>,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
     pub(crate) broker: crate::permissions::Broker,
+    mail: mail::Mail,
     pub(crate) prompt_gate: Mutex<()>,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
@@ -351,6 +354,7 @@ impl Daemon {
             lan: Mutex::new((Vec::new(), None)),
             adapters: adapters.into_iter().map(|a| (a.kind(), a)).collect(),
             broker: Default::default(),
+            mail: Default::default(),
             prompt_gate: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
@@ -1082,7 +1086,10 @@ impl Daemon {
                 .map(|cwd| (rec.id.clone(), cwd, seq, now, label))
         });
         drop(g);
-        if session_gone { self.clear_long_session(&rec.id); }
+        if session_gone {
+            self.clear_long_session(&rec.id);
+            self.mail.end_session(&rec.id);
+        }
         // Before the events reach the bus: the notifier then sees the mark.
         for (kind, at) in budget_events {
             self.budget_event(&rec.id, rec.native.agent, &kind, at);
@@ -1572,6 +1579,7 @@ impl Daemon {
             self.pipeline_changed();
         }
         self.terminals.forget(id);
+        self.mail.end_session(id);
         let existed = {
             let mut g = self.lock();
             g.trackers.remove(id);
@@ -2960,6 +2968,11 @@ impl Daemon {
                         }
                         _ => None,
                     };
+                    if action.as_ref().is_some_and(|tool| tool.name == mail::APPROVAL_TOOL)
+                        && mail::team_owner(&g.store).ok().flatten().as_deref() != Some(actor.id.as_str())
+                    {
+                        return Err(denied(Denied::new("only the Mac owner can approve mail access")));
+                    }
                     if actor.role == policy::Role::Owner {
                         continue;
                     }
@@ -3260,6 +3273,9 @@ impl Daemon {
         else {
             return Ok(false);
         };
+        if tool.name == mail::APPROVAL_TOOL {
+            return Ok(mail::team_owner(&g.store)?.as_deref() == Some(person.id.as_str()));
+        }
         // A question is steering: it goes to the owner and the approvers.
         if tool.name == "AskUserQuestion" {
             return Ok(steer);
@@ -3411,6 +3427,14 @@ impl Daemon {
 
     /// Answer one IPC request.
     pub async fn handle(self: &Arc<Self>, req: Request) -> Response {
+        self.handle_from_peer(req, None).await
+    }
+
+    pub(crate) async fn handle_from_peer(
+        self: &Arc<Self>,
+        req: Request,
+        peer_pid: Option<u32>,
+    ) -> Response {
         let result: Result<Response> = match req {
             Request::Audit {
                 since_ms,
@@ -3914,6 +3938,15 @@ impl Daemon {
             Request::AnswerPermission {
                 session,
                 request,
+                ..
+            } if self.permission_record(&session, &request).ok().flatten()
+                .is_some_and(|(tool, _)| tool.name == mail::APPROVAL_TOOL) =>
+            {
+                Err(anyhow::anyhow!("mail access must be approved on the Mac owner's phone"))
+            }
+            Request::AnswerPermission {
+                session,
+                request,
                 option,
             } => self
                 .answer_permission(&session, &request, &option, "mac".into())
@@ -4201,6 +4234,7 @@ impl Daemon {
                 cwd,
                 level,
             } => {
+                self.mail.note_wrapper(&launch_id, peer_pid);
                 let level_changed = self.terminals.note_level(&launch_id, level);
                 if let (Some(agent), Some(cwd)) = (agent, &cwd) {
                     self.terminals.note_wrapper(&launch_id, agent, cwd);
@@ -4402,12 +4436,10 @@ impl Daemon {
                 .map_or(Ok(()), |t| self.set_brief_time(&t))
                 .and_then(|()| self.brief_time())
                 .map(|time| Response::BriefTime { time }),
-            Request::MorningBrief { since_ms } => {
-                let d = self.clone();
-                tokio::task::spawn_blocking(move || d.morning_brief(since_ms, None))
+            Request::Mail { launch_id, request } => self.handle_mail(peer_pid, launch_id, request).await,
+            Request::MorningBrief { since_ms, include_mail } => {
+                self.morning_brief_with_mail(since_ms, None, include_mail && self.mail_peer_is_human(peer_pid))
                     .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| r)
                     .map(|brief| Response::MorningBrief { brief })
             }
             Request::ForgetSessions { ids } => ids

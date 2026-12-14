@@ -1,0 +1,17 @@
+{
+  "id": "g0",
+  "labelIds": ["INBOX", "UNREAD"],
+  "snippet": "Gmail preview &amp; details",
+  "payload": {
+    "mimeType": "multipart/mixed",
+    "headers": [
+      {"name": "From", "value": "=?UTF-8?Q?M=C3=A9lanie?= <sender@example.test>"},
+      {"name": "Subject", "value": "Gmail subject"},
+      {"name": "To", "value": "\"Owner, The\" <gmail@example.test>"}
+    ],
+    "parts": [
+      {"mimeType": "text/html", "body": {"data": "PHA-SGVsbG8gJmFtcDsgPGI-d29ybGQ8L2I-PC9wPjxzY3JpcHQ-aGlkZGVuPC9zY3JpcHQ-"}},
+      {"mimeType": "application/pdf", "filename": "invoice.pdf", "body": {"attachmentId": "never-fetch"}}
+    ]
+  }
+}

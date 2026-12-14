@@ -112,6 +112,9 @@ pub async fn serve(
 }
 
 async fn connection(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
+    // Tokio uses LOCAL_PEEREPID on macOS and SO_PEERCRED on Linux.
+    let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid())
+        .and_then(|pid| u32::try_from(pid).ok());
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read.take(MAX_FRAME_BYTES as u64));
     let mut line = String::new();
@@ -123,7 +126,7 @@ async fn connection(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
             // A hook may wait here for minutes (permission from the phone). If its
             // process goes away meanwhile (EOF), drop the request: that cancels the
             // wait and records the request as answered in the terminal.
-            let handle = daemon.handle(req);
+            let handle = daemon.handle_from_peer(req, peer_pid);
             tokio::pin!(handle);
             let mut probe = [0u8; 1];
             tokio::select! {

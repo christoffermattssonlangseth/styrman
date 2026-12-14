@@ -15,7 +15,8 @@ use styr_core::ids::{AgentKind, SessionId};
 use styr_core::ipc::{AgentCheck, SessionSummary};
 use styr_core::jobs::JobOutcome;
 use styr_core::morning::{
-    BriefBroke, BriefWaiting, BriefWork, BrokeKind, DEFAULT_SPAN_MS, MorningBrief, WaitingKind,
+    BriefBroke, BriefWaiting, BriefWork, BrokeKind, DEFAULT_SPAN_MS, MailNeed, MorningBrief,
+    WaitingKind,
 };
 
 /// A brief never reads further back than this (it reads every event since then).
@@ -161,6 +162,7 @@ pub fn compute(store: &Store, since_ms: i64, now_ms: i64, x: &Extras) -> Result<
         broke,
         jobs: store.job_runs_since(since_ms)?,
         nights: store.brief_nights(since_ms)?,
+        mail: vec![],
         tasks: x
             .tasks
             .iter()
@@ -322,6 +324,7 @@ pub fn worth_pushing(b: &MorningBrief) -> bool {
         || !b.nights.is_empty()
         || !b.waiting.is_empty()
         || !b.tasks.is_empty()
+        || !b.mail.is_empty()
         || b.broke.iter().any(|x| x.kind != BrokeKind::Warning)
 }
 
@@ -336,21 +339,41 @@ pub fn notification(b: &MorningBrief) -> crate::push::Notification {
     }
 }
 
+fn add_mail(brief: &mut MorningBrief, (mail, warnings): (Vec<MailNeed>, Vec<String>)) {
+    brief.mail = mail;
+    brief.broke.extend(warnings.into_iter().map(|detail| BriefBroke {
+        kind: BrokeKind::Warning,
+        session: None,
+        title: "Mail".into(),
+        detail: Some(detail),
+        at_ms: 0,
+    }));
+}
+
 /// Push the morning brief at `styr config brief-time`, once a day.
 pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
     loop {
         let d = daemon.clone();
-        let briefs = tokio::task::spawn_blocking(move || {
+        let base = tokio::task::spawn_blocking(move || {
             // Refresh legacy deck answer caches even when no phone is polling.
             let _ = d.list_decks();
             d.notify_completed_tasks();
             if !d.take_brief_slot(super::now_ms()) {
-                return vec![];
+                return None;
             }
-            d.briefs_for_push().unwrap_or_default()
+            d.morning_brief(None, None).ok()
         })
         .await
         .unwrap_or_default();
+        let briefs = if let Some(base) = base {
+            let mail = daemon.brief_mail(&base).await;
+            let d = daemon.clone();
+            tokio::task::spawn_blocking(move || d.briefs_for_push_from(base, mail).unwrap_or_default())
+                .await
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
         for (person, brief) in briefs {
             if let Some(person) = person {
                 daemon
@@ -369,10 +392,19 @@ pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::R
 
 impl Daemon {
     /// Owners get the full brief; team members only get their own open tasks.
+    #[cfg(test)]
     pub(super) fn briefs_for_push(&self) -> Result<Vec<(Option<String>, MorningBrief)>> {
+        self.briefs_for_push_from(self.morning_brief(None, None)?, Default::default())
+    }
+
+    fn briefs_for_push_from(
+        &self,
+        mut base: MorningBrief,
+        mail: (Vec<MailNeed>, Vec<String>),
+    ) -> Result<Vec<(Option<String>, MorningBrief)>> {
         use crate::policy::{Mode, Role};
-        let base = self.morning_brief(None, None)?;
         if self.lock().store.team_mode()? == Mode::Personal {
+            add_mail(&mut base, mail);
             return Ok(if worth_pushing(&base) {
                 vec![(None, base)]
             } else {
@@ -380,13 +412,19 @@ impl Daemon {
             });
         }
         let people = self.lock().store.people()?;
+        let mail_owner = people.iter().find(|p| p.role == Role::Owner).map(|p| p.id.clone());
+        let mut mail = Some(mail);
         Ok(people
             .into_iter()
             .filter(|p| p.role >= Role::Member)
             .filter_map(|person| {
                 let queue = self.task_queue(Some(&person), false).ok()?;
                 let mut brief = if person.role == Role::Owner {
-                    base.clone()
+                    let mut brief = base.clone();
+                    if mail_owner.as_deref() == Some(&person.id) && let Some(mail) = mail.take() {
+                        add_mail(&mut brief, mail);
+                    }
+                    brief
                 } else {
                     MorningBrief {
                         since_ms: base.since_ms,
@@ -527,6 +565,47 @@ impl Daemon {
             sessions,
         };
         compute(&self.lock().store, since, now, &extras)
+    }
+
+    pub(crate) async fn morning_brief_with_mail(
+        self: &std::sync::Arc<Self>,
+        since_ms: Option<i64>,
+        device: Option<String>,
+        include_mail: bool,
+    ) -> Result<MorningBrief> {
+        let d = self.clone();
+        let brief_device = device.clone();
+        let mut brief = tokio::task::spawn_blocking(move || {
+            d.morning_brief(since_ms, brief_device.as_deref())
+        }).await??;
+        if include_mail && self.brief_mail_visible(device.as_deref())? {
+            let mail = self.brief_mail(&brief).await;
+            if self.brief_mail_visible(device.as_deref())? {
+                add_mail(&mut brief, mail);
+            }
+        }
+        Ok(brief)
+    }
+
+    async fn brief_mail(&self, brief: &MorningBrief) -> (Vec<MailNeed>, Vec<String>) {
+        match self.data_dir() {
+            Some(dir) => self.mail.gather(&dir, brief.since_ms, brief.until_ms).await,
+            None => Default::default(),
+        }
+    }
+
+    fn brief_mail_visible(&self, device: Option<&str>) -> Result<bool> {
+        let Some(device) = device else { return Ok(true) };
+        let g = self.lock();
+        let Some(person) = g.store.active_phone_person(device)? else { return Ok(false) };
+        if g.store.team_mode()? == crate::policy::Mode::Personal {
+            return Ok(true);
+        }
+        Ok(!g.store.reauth_required(device)?
+            && person.is_some_and(|p| {
+                p.role == crate::policy::Role::Owner
+                    && super::mail::team_owner(&g.store).ok().flatten().as_deref() == Some(&p.id)
+            }))
     }
 
     /// `device` (or the CLI, `None`) has seen the brief up to now.

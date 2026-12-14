@@ -306,6 +306,14 @@ pub enum Request {
     MorningBrief {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_ms: Option<i64>,
+        /// Ask the daemon for private mail when the socket peer is a local human.
+        #[serde(default)]
+        include_mail: bool,
+    },
+    Mail {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+        request: crate::mail::MailRequest,
     },
     /// The time of the daily morning-brief push: `Some("08:00")` or `Some("off")`
     /// sets it, `None` only reads it (answered with `BriefTime`).
@@ -841,6 +849,9 @@ pub enum Response {
     },
     MorningBrief {
         brief: crate::morning::MorningBrief,
+    },
+    Mail {
+        reply: crate::mail::MailReply,
     },
     /// The daily morning-brief push time (`"08:00"`), or `None`: off.
     BriefTime {
