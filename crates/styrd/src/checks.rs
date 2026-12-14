@@ -18,6 +18,7 @@
 
 use super::Daemon;
 use crate::store::SessionRecord;
+use crate::store::checks_store::StoredChecksRun;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -27,8 +28,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use styr_core::checks::{
-    CONFIG_PATH, CheckCommand, ChecksAction, ChecksBrief, ChecksReport, ChecksRun, ChecksState,
-    PlanSource,
+    CONFIG_PATH, CheckCommand, ChecksAction, ChecksBrief, ChecksFreshness, ChecksReport, ChecksRun,
+    ChecksState, PlanSource,
 };
 use styr_core::event::{EventKind, EventSource, now_ms};
 use styr_core::ids::{NativeSessionRef, SessionId};
@@ -49,6 +50,8 @@ const MAX_SEND_BACKS: u32 = 2;
 /// How long a turn's end waits for its start's snapshot (taken in the background).
 const START_WAIT: Duration = Duration::from_secs(30);
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+// Leave time to return the run even if a large checkout exceeds the app's wait.
+const FRESHNESS_WAIT: Duration = Duration::from_secs(10);
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 // ---------------------------------------------------------------- config file
@@ -639,6 +642,10 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
 /// A hash of the working tree's state: HEAD, the diff against it, and the
 /// untracked files (name, size, modification time). Read-only (no index writes).
 pub fn fingerprint(root: &Path) -> Option<String> {
+    fingerprint_for(root, false)
+}
+
+fn fingerprint_for(root: &Path, require_readable: bool) -> Option<String> {
     let git = |args: &[&str]| crate::changes::git_for(root, args, GIT_TIMEOUT);
     let head = git(&["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_default();
     let base = if head.trim().is_empty() {
@@ -646,8 +653,32 @@ pub fn fingerprint(root: &Path) -> Option<String> {
     } else {
         "HEAD"
     };
-    let diff = git(&["diff", "--no-color", "--no-ext-diff", "--binary", base]).ok()?;
-    let untracked = git(&["ls-files", "--others", "--exclude-standard", "-z"]).ok()?;
+    let read = |args: &[&str]| {
+        let safe_args;
+        let args = if require_readable {
+            safe_args = [&["-c", "core.fsmonitor=false"], args].concat();
+            &safe_args
+        } else {
+            args
+        };
+        let (out, warnings) = crate::changes::git_for_with_stderr(root, args, GIT_TIMEOUT).ok()?;
+        // Git can exit successfully after skipping unreadable files or directories.
+        (!require_readable || warnings.is_empty()).then_some(out)
+    };
+    let diff = if require_readable {
+        read(&[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            base,
+            "--",
+        ])?
+    } else {
+        read(&["diff", "--no-color", "--no-ext-diff", "--binary", base])?
+    };
+    let untracked = read(&["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut h = Sha256::new();
     h.update(head.trim().as_bytes());
     h.update([0]);
@@ -655,17 +686,40 @@ pub fn fingerprint(root: &Path) -> Option<String> {
     h.update([0]);
     for name in untracked.split('\0').filter(|n| !n.is_empty()).take(5000) {
         h.update(name.as_bytes());
-        if let Ok(m) = std::fs::symlink_metadata(root.join(name)) {
-            h.update(m.len().to_le_bytes());
-            if let Ok(t) = m.modified()
-                && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
-            {
-                h.update(d.as_nanos().to_le_bytes());
+        match std::fs::symlink_metadata(root.join(name)) {
+            Ok(m) => {
+                h.update(m.len().to_le_bytes());
+                if let Ok(t) = m.modified()
+                    && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
+                {
+                    h.update(d.as_nanos().to_le_bytes());
+                }
             }
+            Err(_) if require_readable => return None,
+            Err(_) => {}
         }
         h.update([0]);
     }
     Some(hex::encode(h.finalize()))
+}
+
+fn checkout_fingerprint(root: &Path) -> Option<String> {
+    // Git can otherwise discover a parent repository if this checkout is gone.
+    if repo_root(root)? != root.canonicalize().ok()? {
+        return None;
+    }
+    fingerprint_for(root, true)
+}
+
+fn checkout_freshness(root: &Path, baseline: Option<&str>) -> ChecksFreshness {
+    let Some(baseline) = baseline else {
+        return ChecksFreshness::Unknown;
+    };
+    match checkout_fingerprint(root) {
+        Some(current) if current == baseline => ChecksFreshness::Matches,
+        Some(_) => ChecksFreshness::Changed,
+        None => ChecksFreshness::Unknown,
+    }
 }
 
 // ------------------------------------------------------------------ debounce
@@ -785,13 +839,14 @@ impl Daemon {
     pub(crate) fn recover_checks(&self, stale: Vec<String>) {
         for id in stale {
             let run = self.lock().store.checks_run(&id);
-            let Ok(Some(mut run)) = run else { continue };
+            let Ok(Some(stored)) = run else { continue };
+            let mut run = stored.run;
             if run.brief.state != ChecksState::Running {
                 continue;
             }
             run.brief.state = ChecksState::Error;
             run.brief.summary = "stopped: Styrman restarted".into();
-            if let Err(e) = self.lock().store.save_checks_run(&run, None) {
+            if let Err(e) = self.lock().store.save_checks_run(&run, None, None) {
                 tracing::warn!("couldn't close an interrupted checks run: {e:#}");
                 continue;
             }
@@ -991,8 +1046,10 @@ impl Daemon {
             commands: plan.commands.clone(),
             output: String::new(),
             truncated: false,
+            freshness: None,
         };
-        self.checks_publish(&run, job);
+        self.checks_publish(&run, job, None);
+        let mut baseline = None;
         let out = if plan.commands.is_empty() {
             let mut tail = Tail::new(MAX_LINES);
             tail.push(plan.note.as_deref().unwrap_or("nothing to run"));
@@ -1004,12 +1061,24 @@ impl Daemon {
                 duration: Duration::ZERO,
             }
         } else {
-            execute(
+            let shell = self.checks.shell();
+            let before = checkout_fingerprint(root);
+            let out = execute(
                 root,
                 &plan.commands,
                 Duration::from_secs(plan.timeout_secs),
-                &self.checks.shell(),
-            )
+                &shell,
+            );
+            let finished = match out.state {
+                ChecksState::Passed => true,
+                ChecksState::Failed => matches!(out.failing, Some((_, Some(_)))),
+                _ => false,
+            };
+            if finished {
+                let after = checkout_fingerprint(root);
+                baseline = before.filter(|fp| Some(fp) == after.as_ref());
+            }
+            out
         };
         let (passed, failed) = out.tally.counts();
         let b = &mut run.brief;
@@ -1026,14 +1095,18 @@ impl Daemon {
         );
         run.output = out.tail.text();
         run.truncated = out.tail.truncated();
-        self.checks_publish(&run, job);
+        self.checks_publish(&run, job, baseline.as_deref());
         self.checks_send_back(&run, &out.tail);
         run
     }
 
     /// Keep the run and show it in its session.
-    fn checks_publish(&self, run: &ChecksRun, job: &Job) {
-        if let Err(e) = self.lock().store.save_checks_run(run, job.turn_seq) {
+    fn checks_publish(&self, run: &ChecksRun, job: &Job, baseline: Option<&str>) {
+        if let Err(e) = self
+            .lock()
+            .store
+            .save_checks_run(run, job.turn_seq, baseline)
+        {
             tracing::warn!("couldn't save a checks run: {e:#}");
         }
         if let Some(native) = &job.native
@@ -1106,16 +1179,29 @@ impl Daemon {
     }
 
     /// A run's output, for the phone (only a shared session's own runs).
-    pub fn checks_output(&self, session: &SessionId, run: &str) -> Result<ChecksRun> {
+    pub async fn checks_output(&self, session: &SessionId, run: &str) -> Result<ChecksRun> {
         anyhow::ensure!(
             self.summary(session)?.is_some_and(|s| s.shared),
             "no such run"
         );
-        self.lock()
-            .store
-            .checks_run(run)?
-            .filter(|r| r.session.as_ref() == Some(session))
-            .context("no such run")
+        let stored = self.lock().store.checks_run(run)?;
+        let StoredChecksRun { mut run, baseline } = stored
+            .filter(|r| r.run.session.as_ref() == Some(session))
+            .context("no such run")?;
+        let freshness = if let Some(baseline) = baseline {
+            let root = run.root.clone();
+            let task =
+                tokio::task::spawn_blocking(move || checkout_freshness(&root, Some(&baseline)));
+            tokio::time::timeout(FRESHNESS_WAIT, task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(ChecksFreshness::Unknown)
+        } else {
+            ChecksFreshness::Unknown
+        };
+        run.freshness = Some(freshness);
+        Ok(run)
     }
 
     /// Run a session's checks now (the phone's "Run again"), whatever changed.
@@ -1218,6 +1304,12 @@ impl Daemon {
             (_, true) => Some(format!("off: {CONFIG_PATH} says enabled = false")),
             _ => plan.note.clone(),
         };
+        let last = self.lock().store.latest_checks_of_root(root)?;
+        let running = self.checks.state().repos.running(root);
+        let last = last.map(|StoredChecksRun { mut run, baseline }| {
+            run.freshness = Some(checkout_freshness(&run.root, baseline.as_deref()));
+            run
+        });
         Ok(ChecksReport {
             root: Some(root.to_owned()),
             commands: plan.commands,
@@ -1226,8 +1318,8 @@ impl Daemon {
             enabled,
             note,
             send_back,
-            running: self.checks.state().repos.running(root),
-            last: self.lock().store.latest_checks_of_root(root)?,
+            running,
+            last,
         })
     }
 }
@@ -1638,8 +1730,8 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
         }
     }
 
-    #[test]
-    fn a_turn_that_changes_the_repo_gets_checked() {
+    #[tokio::test]
+    async fn a_turn_that_changes_the_repo_gets_checked() {
         use crate::store::Store;
         use styr_core::event::{Origin, TurnEndReason};
         use styr_core::ids::AgentKind;
@@ -1721,10 +1813,11 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
             summary.checks.as_ref().map(|c| c.state),
             Some(ChecksState::Failed)
         );
-        let run = d.checks_output(&id, &briefs[1].run).unwrap();
+        let run = d.checks_output(&id, &briefs[1].run).await.unwrap();
         assert!(run.output.contains("$ echo"), "{}", run.output);
         assert!(
             d.checks_output(&SessionId::from("other"), &briefs[1].run)
+                .await
                 .is_err()
         );
 
@@ -1756,6 +1849,121 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
         let last = report.last.unwrap();
         assert_eq!(last.brief.state, ChecksState::Passed);
         assert_eq!(last.session, None);
+    }
+
+    #[tokio::test]
+    async fn queued_checks_measure_the_checkout_at_execution_and_reopen() {
+        use crate::store::Store;
+        use styr_core::ids::AgentKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::create_dir(root.join(".styrman")).unwrap();
+        std::fs::write(
+            root.join(CONFIG_PATH),
+            r#"
+timeout = 15
+[[check]]
+run = "cat tracked; if [ ! -f ../released ]; then touch ../started; while [ ! -f ../released ]; do sleep 0.05; done; fi"
+"#,
+        )
+        .unwrap();
+        let tracked = root.join("tracked");
+        std::fs::write(&tracked, "at enqueue\n").unwrap();
+        git(&root, &["add", "-f", CONFIG_PATH, "tracked"]);
+        git(&root, &["commit", "-qm", "init"]);
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let at_enqueue = checkout_fingerprint(&root).unwrap();
+
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.checks.use_shell(sh());
+        let native = NativeSessionRef::new(AgentKind::Claude, "freshness");
+        let update = SessionUpdate {
+            cwd: Some(root.clone()),
+            ..SessionUpdate::for_native(native.clone())
+        };
+        d.ingest(&update, EventSource::Daemon, vec![]).unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.checks_rerun(&session).unwrap();
+        let started = Instant::now();
+        while !dir.path().join("started").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "checks did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        d.checks_rerun(&session).unwrap();
+        std::fs::write(&tracked, "at execution\n").unwrap();
+        let at_execution = checkout_fingerprint(&root).unwrap();
+        assert_ne!(at_enqueue, at_execution);
+        std::fs::write(dir.path().join("released"), "").unwrap();
+
+        let briefs = wait_for_checks(&d, &session, |b| b.len() >= 4);
+        assert_eq!(briefs.len(), 4, "{briefs:?}");
+        let first = &briefs[1].run;
+        let queued = &briefs[3].run;
+        assert_eq!(briefs[1].state, ChecksState::Passed);
+        assert_eq!(briefs[3].state, ChecksState::Passed);
+        assert_eq!(
+            d.checks_output(&session, first).await.unwrap().freshness,
+            Some(ChecksFreshness::Unknown)
+        );
+        let checked = d.checks_output(&session, queued).await.unwrap();
+        assert_eq!(checked.freshness, Some(ChecksFreshness::Matches));
+        assert!(checked.output.lines().any(|line| line == "at execution"));
+        assert_eq!(
+            d.lock().store.checks_run(queued).unwrap().unwrap().baseline,
+            Some(at_execution)
+        );
+
+        std::fs::write(linked.join("tracked"), "edit in linked checkout\n").unwrap();
+        assert_eq!(
+            d.checks_output(&session, queued).await.unwrap().freshness,
+            Some(ChecksFreshness::Matches)
+        );
+        std::fs::write(&tracked, "edit after the check\n").unwrap();
+        assert_eq!(
+            d.checks_output(&session, queued).await.unwrap().freshness,
+            Some(ChecksFreshness::Changed)
+        );
+        let report = d.checks_command(&root, ChecksAction::Show, None).unwrap();
+        assert_eq!(
+            report.last.unwrap().freshness,
+            Some(ChecksFreshness::Changed)
+        );
+
+        let mut legacy = checked;
+        legacy.brief.run = "legacy".into();
+        d.lock().store.save_checks_run(&legacy, None, None).unwrap();
+        assert_eq!(
+            d.checks_output(&session, "legacy").await.unwrap().freshness,
+            Some(ChecksFreshness::Unknown)
+        );
+
+        std::fs::write(root.join(CONFIG_PATH), "[[check]]\nrun = 'kill -TERM $$'\n").unwrap();
+        let report = d.checks_command(&root, ChecksAction::Run, None).unwrap();
+        let interrupted = report.last.unwrap();
+        assert_eq!(interrupted.brief.state, ChecksState::Failed);
+        assert_eq!(interrupted.freshness, Some(ChecksFreshness::Unknown));
+
+        std::fs::rename(&root, dir.path().join("moved")).unwrap();
+        assert_eq!(
+            d.checks_output(&session, queued).await.unwrap().freshness,
+            Some(ChecksFreshness::Unknown)
+        );
     }
 
     fn git(dir: &Path, args: &[&str]) {

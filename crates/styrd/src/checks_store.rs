@@ -4,7 +4,7 @@
 use super::*;
 use styr_core::checks::{CheckCommand, ChecksBrief, ChecksRun, ChecksState};
 
-pub(super) const SCHEMA: &str = "
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS checks_runs (
     id          TEXT PRIMARY KEY NOT NULL,
     session_id  TEXT,
@@ -24,6 +24,17 @@ CREATE TABLE IF NOT EXISTS checks_runs (
 CREATE INDEX IF NOT EXISTS checks_runs_session ON checks_runs(session_id, started_ms);
 CREATE INDEX IF NOT EXISTS checks_runs_root ON checks_runs(root, started_ms);
 ";
+
+pub(super) fn init(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    let has_baseline = conn
+        .prepare("SELECT 1 FROM pragma_table_info('checks_runs') WHERE name = 'baseline'")?
+        .exists([])?;
+    if !has_baseline {
+        conn.execute_batch("ALTER TABLE checks_runs ADD COLUMN baseline TEXT")?;
+    }
+    Ok(())
+}
 
 /// Runs kept per repository; older ones (and their output) are dropped.
 const KEEP_PER_ROOT: i64 = 50;
@@ -52,19 +63,37 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
         commands: serde_json::from_str::<Vec<CheckCommand>>(&commands).unwrap_or_default(),
         output: r.get(11)?,
         truncated: r.get(12)?,
+        freshness: None,
+    })
+}
+
+pub(crate) struct StoredChecksRun {
+    pub run: ChecksRun,
+    pub baseline: Option<String>,
+}
+
+fn stored_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChecksRun> {
+    Ok(StoredChecksRun {
+        run: run_row(r)?,
+        baseline: r.get("baseline")?,
     })
 }
 
 impl Store {
     /// Insert or replace a run (a running one first, then its result).
-    pub fn save_checks_run(&mut self, run: &ChecksRun, turn_seq: Option<u64>) -> Result<()> {
+    pub fn save_checks_run(
+        &mut self,
+        run: &ChecksRun,
+        turn_seq: Option<u64>,
+        baseline: Option<&str>,
+    ) -> Result<()> {
         let b = &run.brief;
         self.conn.execute(
             "INSERT INTO checks_runs (id, session_id, root, turn_seq, state, summary, passed,
-                 failed, started_ms, duration_ms, inferred, commands, output, truncated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 failed, started_ms, duration_ms, inferred, commands, output, truncated, baseline)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET state = ?5, summary = ?6, passed = ?7, failed = ?8,
-                 duration_ms = ?10, output = ?13, truncated = ?14",
+                 duration_ms = ?10, output = ?13, truncated = ?14, baseline = ?15",
             params![
                 b.run,
                 run.session.as_ref().map(|s| s.as_str()),
@@ -80,6 +109,7 @@ impl Store {
                 serde_json::to_string(&run.commands)?,
                 run.output,
                 run.truncated,
+                baseline,
             ],
         )?;
         self.conn.execute(
@@ -90,13 +120,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn checks_run(&self, id: &str) -> Result<Option<ChecksRun>> {
+    pub(crate) fn checks_run(&self, id: &str) -> Result<Option<StoredChecksRun>> {
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT {COLS} FROM checks_runs WHERE id = ?1"),
+                &format!("SELECT {COLS}, baseline FROM checks_runs WHERE id = ?1"),
                 [id],
-                run_row,
+                stored_run_row,
             )
             .optional()?)
     }
@@ -137,16 +167,16 @@ impl Store {
     }
 
     /// A repository's latest run.
-    pub fn latest_checks_of_root(&self, root: &Path) -> Result<Option<ChecksRun>> {
+    pub(crate) fn latest_checks_of_root(&self, root: &Path) -> Result<Option<StoredChecksRun>> {
         Ok(self
             .conn
             .query_row(
                 &format!(
-                    "SELECT {COLS} FROM checks_runs WHERE root = ?1
+                    "SELECT {COLS}, baseline FROM checks_runs WHERE root = ?1
                      ORDER BY started_ms DESC, rowid DESC LIMIT 1"
                 ),
                 [root.to_string_lossy()],
-                run_row,
+                stored_run_row,
             )
             .optional()?)
     }
@@ -193,21 +223,40 @@ mod tests {
             }],
             output: "ok".into(),
             truncated: false,
+            freshness: None,
         }
+    }
+
+    #[test]
+    fn existing_check_rows_have_no_baseline_after_upgrade() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO checks_runs (id, root, state, summary, started_ms)
+             VALUES ('legacy', '/r', 'passed', 'checks pass', 1)",
+            [],
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        init(&store.conn).unwrap(); // Reopening is safe.
+        let legacy = store.checks_run("legacy").unwrap().unwrap();
+        assert_eq!(legacy.run.brief.state, ChecksState::Passed);
+        assert_eq!(legacy.baseline, None);
     }
 
     #[test]
     fn saves_updates_and_finds_latest() {
         let mut s = Store::open_in_memory().unwrap();
-        s.save_checks_run(&run("a", "/r", 1, ChecksState::Running), Some(4))
+        s.save_checks_run(&run("a", "/r", 1, ChecksState::Running), Some(4), None)
             .unwrap();
         let mut done = run("a", "/r", 1, ChecksState::Failed);
         done.brief.failed = Some(2);
         done.output = "boom".into();
-        s.save_checks_run(&done, Some(4)).unwrap();
+        s.save_checks_run(&done, Some(4), Some("tree")).unwrap();
         let got = s.checks_run("a").unwrap().unwrap();
-        assert_eq!(got, done);
-        s.save_checks_run(&run("b", "/r", 2, ChecksState::Running), None)
+        assert_eq!(got.run, done);
+        assert_eq!(got.baseline.as_deref(), Some("tree"));
+        s.save_checks_run(&run("b", "/r", 2, ChecksState::Running), None, None)
             .unwrap();
         assert_eq!(
             s.latest_checks_of_session(&SessionId::from("s1"))
@@ -220,6 +269,7 @@ mod tests {
             s.latest_checks_of_root(Path::new("/r"))
                 .unwrap()
                 .unwrap()
+                .run
                 .brief
                 .run,
             "b"
@@ -236,8 +286,12 @@ mod tests {
     fn keeps_the_newest_runs_per_root() {
         let mut s = Store::open_in_memory().unwrap();
         for i in 0..(KEEP_PER_ROOT + 5) {
-            s.save_checks_run(&run(&format!("r{i}"), "/r", i, ChecksState::Passed), None)
-                .unwrap();
+            s.save_checks_run(
+                &run(&format!("r{i}"), "/r", i, ChecksState::Passed),
+                None,
+                None,
+            )
+            .unwrap();
         }
         assert!(s.checks_run("r0").unwrap().is_none());
         assert!(

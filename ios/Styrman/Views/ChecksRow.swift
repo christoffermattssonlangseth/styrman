@@ -164,6 +164,9 @@ struct ChecksSheet: View {
         }
         .padding(12)
         .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        if let freshness = run.freshness {
+            Text(freshness.label).font(.footnote).foregroundStyle(Theme.textSecondary)
+        }
     }
 
     private func load() async {

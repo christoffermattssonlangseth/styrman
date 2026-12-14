@@ -86,6 +86,25 @@ pub struct ChecksBrief {
     pub inferred: bool,
 }
 
+/// How the checkout looked when the run's details were requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksFreshness {
+    Matches,
+    Changed,
+    Unknown,
+}
+
+impl ChecksFreshness {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Matches => "Checkout matches",
+            Self::Changed => "Checkout has changed since this check",
+            Self::Unknown => "State unknown",
+        }
+    }
+}
+
 /// A run with its output (the sheet behind the row).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecksRun {
@@ -100,6 +119,8 @@ pub struct ChecksRun {
     /// Earlier lines were dropped.
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<ChecksFreshness>,
 }
 
 /// What `styr checks` shows for a folder.

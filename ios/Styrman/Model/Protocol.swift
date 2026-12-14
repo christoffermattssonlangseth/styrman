@@ -349,13 +349,26 @@ struct ChecksRun: Decodable, Sendable {
         let name: String
         let run: String
     }
+    enum Freshness: String, Decodable, Sendable {
+        case matches, changed, unknown
+
+        var label: String {
+            switch self {
+            case .matches: "Checkout matches"
+            case .changed: "Checkout has changed since this check"
+            case .unknown: "State unknown"
+            }
+        }
+    }
+
     let brief: ChecksBrief
     let root: String
     let commands: [Command]
     let output: String
     let truncated: Bool
+    let freshness: Freshness?
 
-    enum CodingKeys: String, CodingKey { case root, commands, output, truncated }
+    enum CodingKeys: String, CodingKey { case root, commands, output, truncated, freshness }
 
     init(from decoder: Decoder) throws {
         brief = try ChecksBrief(from: decoder)
@@ -364,6 +377,7 @@ struct ChecksRun: Decodable, Sendable {
         commands = (try? c.decode([Command].self, forKey: .commands)) ?? []
         output = (try? c.decode(String.self, forKey: .output)) ?? ""
         truncated = (try? c.decode(Bool.self, forKey: .truncated)) ?? false
+        freshness = try? c.decode(Freshness.self, forKey: .freshness)
     }
 }
 

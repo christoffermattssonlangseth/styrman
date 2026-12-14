@@ -488,9 +488,7 @@ impl Store {
         // using a schema version.
         learn_store::init(&conn)?;
         project_store::init(&conn)?;
-        // Checks runs ("Done, checked"), see checks_store.rs. Created if missing
-        // rather than as a numbered version: a new table needs no data migration.
-        conn.execute_batch(checks_store::SCHEMA)?;
+        checks_store::init(&conn)?;
         // Shared notes (what rules became), see notes_store.rs: created if missing,
         // and each scope's rule copied into one note once.
         conn.execute_batch(notes_store::SCHEMA)?;

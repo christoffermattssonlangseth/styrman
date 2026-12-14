@@ -600,6 +600,31 @@ fn checks_shape() {
 }
 
 #[test]
+fn check_run_freshness_is_additive() {
+    use styr_core::checks::{ChecksFreshness, ChecksRun};
+
+    let old = json!({
+        "run": "r", "state": "passed", "summary": "checks pass", "started_ms": 5,
+        "inferred": false, "session": "S", "root": "/r",
+        "commands": [{"name": "tests", "run": "cargo test"}], "output": "ok", "truncated": true
+    });
+    let mut run: ChecksRun = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(run.freshness, None);
+    assert_eq!(serde_json::to_value(&run).unwrap(), old);
+    for (state, wire) in [
+        (ChecksFreshness::Matches, "matches"),
+        (ChecksFreshness::Changed, "changed"),
+        (ChecksFreshness::Unknown, "unknown"),
+    ] {
+        let mut expected = old.clone();
+        expected["freshness"] = json!(wire);
+        run.freshness = Some(state);
+        assert_eq!(serde_json::to_value(&run).unwrap(), expected);
+        assert_eq!(serde_json::from_value::<ChecksRun>(expected).unwrap(), run);
+    }
+}
+
+#[test]
 fn optional_shell_reuse_is_additive() {
     use styr_core::phone::ClientMsg;
     let old = json!({"type": "open_shell", "cwd": "/repo", "cols": 0, "rows": 0});

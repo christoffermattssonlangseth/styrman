@@ -6,7 +6,7 @@ import Foundation
 extension DaemonConnection {
     /// A checks run with the last lines of its output.
     func checksRun(session: String, run: String) async throws -> ChecksRun {
-        let (data, status) = try await httpCall("v1/checks/\(session)/\(run)", timeout: 15)
+        let (data, status) = try await httpCall("v1/checks/\(session)/\(run)", timeout: 15, ephemeral: true)
         guard status == 200 else {
             throw QuickAnswer.Failure.status(status, status == 404
                 ? "The Mac no longer has this run's output."

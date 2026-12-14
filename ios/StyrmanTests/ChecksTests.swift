@@ -36,5 +36,17 @@ private func event(_ seq: UInt64, ms: Int64, source: String = "daemon", _ kind: 
         let run = #"{"run":"r","state":"passed","summary":"checks pass","started_ms":5,"inferred":false,"session":"S","root":"/r","commands":[{"name":"tests","run":"cargo test"}],"output":"ok","truncated":true}"#
         let r = try JSONDecoder().decode(ChecksRun.self, from: Data(run.utf8))
         #expect(r.brief.isPassed && r.commands.first?.run == "cargo test" && r.output == "ok" && r.truncated)
+        #expect(r.freshness == nil)
+
+        let states: [(ChecksRun.Freshness, String)] = [
+            (.matches, "Checkout matches"),
+            (.changed, "Checkout has changed since this check"),
+            (.unknown, "State unknown"),
+        ]
+        for (state, label) in states {
+            let json = run.dropLast() + #","freshness":"\#(state.rawValue)"}"#
+            let detail = try JSONDecoder().decode(ChecksRun.self, from: Data(json.utf8))
+            #expect(detail.freshness == state && detail.freshness?.label == label)
+        }
     }
 }

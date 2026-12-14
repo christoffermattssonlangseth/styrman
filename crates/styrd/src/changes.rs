@@ -33,6 +33,14 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 pub(crate) fn git_for(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    git_for_with_stderr(dir, args, limit).map(|(stdout, _)| stdout)
+}
+
+pub(crate) fn git_for_with_stderr(
+    dir: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<(String, Vec<u8>)> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -86,7 +94,7 @@ pub(crate) fn git_for(dir: &Path, args: &[&str], limit: Duration) -> Result<Stri
     if !status.success() {
         bail!("{}", String::from_utf8_lossy(&stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok((String::from_utf8_lossy(&stdout).into_owned(), stderr))
 }
 
 /// The uncommitted changes in `dir` (a git working tree).

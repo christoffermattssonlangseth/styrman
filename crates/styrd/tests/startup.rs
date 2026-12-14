@@ -57,6 +57,7 @@ fn check(id: &SessionId, paths: &Paths, run: &str, state: ChecksState) -> Checks
         commands: vec![],
         output: "historical output".repeat(100),
         truncated: false,
+        freshness: None,
     }
 }
 
@@ -83,14 +84,23 @@ fn seed(paths: &Paths) -> Vec<SessionId> {
         .set_meta(&format!("helper_of.{}", ids[3]), ids[0].as_str())
         .unwrap();
     store
-        .save_checks_run(&check(&ids[2], paths, "older", ChecksState::Failed), None)
+        .save_checks_run(
+            &check(&ids[2], paths, "older", ChecksState::Failed),
+            None,
+            None,
+        )
         .unwrap();
     store
-        .save_checks_run(&check(&ids[2], paths, "newer", ChecksState::Passed), None)
+        .save_checks_run(
+            &check(&ids[2], paths, "newer", ChecksState::Passed),
+            None,
+            None,
+        )
         .unwrap();
     store
         .save_checks_run(
             &check(&ids[3], paths, "interrupted", ChecksState::Running),
+            None,
             None,
         )
         .unwrap();

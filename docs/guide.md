@@ -188,6 +188,8 @@ task screens are a follow-up; plain swipe batches still work in the deck screen.
 
 When an agent ends a turn and its repository changed during that turn (an edit, a new file, a commit), Styrman runs the project's own checks and shows the result as a row under the reply: **Checking…**, then **✓ Checked: 214 tests pass · 38s** or **✗ Claims done, tests fail: 3 failing**. Tap the row for the commands and the last 200 lines of their output (monospaced), and **Run again** to run them once more. The latest failing result also shows on the session's Inbox card, and in the morning brief under **Broke**.
 
+Opening the details or running `styr checks` compares the current checkout with what Styrman observed before and after the check and shows **Checkout matches**, **Checkout has changed since this check**, or **State unknown**.
+
 **What runs.** `.styrman/checks.toml` in the repository's root, if there is one:
 
 ```toml

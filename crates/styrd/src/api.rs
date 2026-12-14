@@ -1236,8 +1236,8 @@ async fn checks_output(
     if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
         return r;
     }
-    match st.daemon.checks_output(&session, &run) {
-        Ok(run) => Json(run).into_response(),
+    match st.daemon.checks_output(&session, &run).await {
+        Ok(run) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(run)).into_response(),
         Err(_) => error(StatusCode::NOT_FOUND, "no such run"),
     }
 }

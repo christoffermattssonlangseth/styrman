@@ -57,6 +57,9 @@ pub fn run(action: Option<ChecksCmd>, dir: Option<std::path::PathBuf>) -> Result
         println!("{}", last.output);
         println!();
         println!("{}", line(last));
+        if let Some(freshness) = last.freshness {
+            println!("{}", freshness.label());
+        }
         if last.brief.state.is_bad() {
             std::process::exit(1);
         }
@@ -109,6 +112,9 @@ fn print(r: &ChecksReport) {
             line(last),
             crate::ago_at(last.brief.started_ms)
         );
+        if let Some(freshness) = last.freshness {
+            println!("  {}", freshness.label());
+        }
     }
     if r.source == Some(PlanSource::Inferred) {
         println!(
