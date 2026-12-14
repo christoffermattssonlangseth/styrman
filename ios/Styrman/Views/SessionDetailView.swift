@@ -152,8 +152,10 @@ struct SessionDetailView: View {
         let agent = summary?.agent ?? .unknown
         let permission = timeline.openPermissions.last
         let latest = latestReply(timeline)
+        let followUp = followUpDraft(timeline, summary: summary)
         let base = withSessionSheets(
-            conversation(timeline, summary: summary, agent: agent, latestReplyId: latest?.id)
+            conversation(timeline, summary: summary, agent: agent, latestReplyId: latest?.id,
+                         followUpReplyId: followUp?.ready?.replyID)
                 // A PDF or image a reply names: fetched from the Mac and opened full screen.
                 .environment(\.openURL, OpenURLAction { url in
                     guard let path = FileMention.path(of: url) else { return .systemAction }
@@ -244,11 +246,18 @@ struct SessionDetailView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            bottomBar(timeline, summary: summary, permission: permission)
+            bottomBar(timeline, summary: summary, permission: permission, followUp: followUp)
             .environment(\.terminalLook, terminalLook)
             .environment(\.terminalFont, terminalSize.font)
             .environment(\.terminalAccent, Theme.color(for: agent))
             .animation(.snappy, value: permission?.request)
+        }
+        .onChange(of: followUp, initial: true) { _, resolved in
+            // Remember a completion even if the cached history is later evicted.
+            guard let resolved, resolved.ready != nil,
+                  let saved = drafts.followUp(for: sessionId), saved.ready == nil,
+                  saved.turnStart == resolved.turnStart, saved.text == resolved.text else { return }
+            drafts.saveFollowUp(resolved, for: sessionId)
         }
 
         .onAppear {
@@ -341,7 +350,14 @@ struct SessionDetailView: View {
         }
     }
 
-    private func conversation(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind, latestReplyId: String?) -> some View {
+    private func followUpDraft(_ timeline: SessionTimeline, summary: SessionSummary?) -> FollowUpDraft? {
+        guard var draft = drafts.followUp(for: sessionId) else { return nil }
+        draft.ready = timeline.followUpCompletion(for: draft, summary: summary)
+        return draft
+    }
+
+    private func conversation(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind,
+                              latestReplyId: String?, followUpReplyId: String?) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 if !timeline.loaded {
@@ -353,7 +369,8 @@ struct SessionDetailView: View {
                     }
                     .frame(maxWidth: .infinity).padding(.top, 160)
                 } else {
-                    messages(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId)
+                    messages(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId,
+                             followUpReplyId: followUpReplyId)
                         .padding(.horizontal, Theme.Spacing.lg)
                         .padding(.vertical, Theme.Spacing.md)
                         .frame(maxWidth: terminalLook ? .infinity : Theme.readingWidth, alignment: .leading)
@@ -511,14 +528,16 @@ struct SessionDetailView: View {
         }
     }
 
-    private func messages(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind, latestReplyId: String?) -> some View {
+    private func messages(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind,
+                          latestReplyId: String?, followUpReplyId: String?) -> some View {
         // Its own view, compared by value: it redraws when the conversation changes
         // (at most 4 times a second in a big session), not with every redraw of this
         // view (a session's status line, any session's update, the input bar).
         ConversationRows(timeline: timeline, sessionId: sessionId, agent: agent, status: summary?.status,
                          cwd: summary?.cwd, latestReplyId: latestReplyId, textFirst: textFirst,
                          terminalLook: terminalLook, shown: shown,
-                         quoteDrafts: summary?.acceptsPrompts == true && summary?.status != .done ? drafts : nil) { keep in
+                         quoteDrafts: summary?.acceptsPrompts == true && summary?.status != .done ? drafts : nil,
+                         followUpReplyId: followUpReplyId) { keep in
             // A few messages more, and the one you were at stays put.
             keepAt = keep
             shown += Self.earlier
@@ -962,7 +981,8 @@ struct SessionDetailView: View {
             }
     }
 
-    private func bottomBar(_ timeline: SessionTimeline, summary: SessionSummary?, permission: PermissionItem?) -> some View {
+    private func bottomBar(_ timeline: SessionTimeline, summary: SessionSummary?, permission: PermissionItem?,
+                           followUp: FollowUpDraft?) -> some View {
         VStack(spacing: 0) {
             if connection.troubled && connection.state != .unauthorized {
                 ConnectionPill()
@@ -1046,6 +1066,7 @@ struct SessionDetailView: View {
                                  ? ModelText.current(summary, in: connection.models[sessionId] ?? []) : nil,
                              chooseModel: { showModel = true },
                              prefill: $composerPrefill, drafts: drafts,
+                             followUp: followUp, followUpTimeline: timeline,
                              focusBlocked: composerBlocked, focusGeneration: composerFocusGeneration, previousAgent: agentAction(-1), nextAgent: agentAction(1),
                              agentTargets: [agentTarget(-1) ?? "", agentTarget(1) ?? ""])
                         // Redrawn only when what it shows changes: not for every event of
@@ -1056,6 +1077,10 @@ struct SessionDetailView: View {
                             if on, let r = latestReply(timeline) { speaker.speak(r.text, id: r.id, agent: summary.agent) }
                         }
                 } else {
+                    if let followUp {
+                        FollowUpPreview(draft: followUp, discard: { drafts.saveFollowUp(nil, for: sessionId) })
+                            .padding(.horizontal, Theme.Spacing.md)
+                    }
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Label("Read-only", systemImage: "eye")
@@ -1118,6 +1143,7 @@ struct ConversationRows: View, Equatable {
     /// How many of the latest rows to draw.
     let shown: Int
     var quoteDrafts: ComposerDrafts? = nil
+    var followUpReplyId: String? = nil
     /// "Show earlier": the row on top now, to keep in place.
     let showEarlier: (String?) -> Void
 
@@ -1131,6 +1157,7 @@ struct ConversationRows: View, Equatable {
         a.timeline === b.timeline && a.sessionId == b.sessionId && a.agent == b.agent && a.status == b.status
             && a.cwd == b.cwd && a.latestReplyId == b.latestReplyId && a.textFirst == b.textFirst
             && a.terminalLook == b.terminalLook && a.shown == b.shown && a.quoteDrafts === b.quoteDrafts
+            && a.followUpReplyId == b.followUpReplyId
     }
 
     var body: some View {
@@ -1161,7 +1188,7 @@ struct ConversationRows: View, Equatable {
                     case .item(let item):
                         TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
                                     latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges,
-                                    quoteDrafts: quoteDrafts).id(item.id)
+                                    quoteDrafts: quoteDrafts, followUpReady: item.id == followUpReplyId).id(item.id)
                     case .work(let id, let items):
                         WorkLine(items: items, cwd: cwd, sessionId: sessionId, agent: agent,
                                  duration: TextRow.turnDuration(for: id, in: textRows),
@@ -1175,7 +1202,7 @@ struct ConversationRows: View, Equatable {
                 case .item(let item):
                     TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
                                 latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges,
-                                quoteDrafts: quoteDrafts).id(item.id)
+                                quoteDrafts: quoteDrafts, followUpReady: item.id == followUpReplyId).id(item.id)
                 case .tools(let id, let tools) where terminalLook:
                     // A terminal shows every call, not a summary of the run.
                     LazyVStack(alignment: .leading, spacing: 4) {
@@ -1256,6 +1283,7 @@ struct TimelineRow: View {
     /// Asks and their replies, paired.
     var exchanges: [PeerExchange] = []
     var quoteDrafts: ComposerDrafts? = nil
+    var followUpReady = false
     @Environment(\.terminalLook) private var terminal
     /// Optional: the steps sheet ("Running") draws these rows too, without it.
     @Environment(Machines.self) private var machines: Machines?
@@ -1303,10 +1331,12 @@ struct TimelineRow: View {
                 }
             }
         case .assistant(let id, let text, _) where terminal:
-            TerminalReplyRow(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, quoteDrafts: quoteDrafts)
+            TerminalReplyRow(id: id, raw: text, agent: agent, isLatest: id == latestReplyId,
+                             quoteDrafts: quoteDrafts, followUpReady: followUpReady)
                 .environment(\.replySessionId, sessionId)
         case .assistant(let id, let text, _):
-            ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, sessionId: sessionId, quoteDrafts: quoteDrafts)
+            ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, sessionId: sessionId,
+                      quoteDrafts: quoteDrafts, followUpReady: followUpReady)
         case .tool(_, let tool) where terminal:
             TerminalToolRow(item: tool, cwd: cwd, agent: agent)
         case .tool(_, let tool):
@@ -1369,6 +1399,7 @@ struct ReplyView: View {
     var isLatest = true
     var sessionId: String = ""
     var quoteDrafts: ComposerDrafts? = nil
+    var followUpReady = false
     @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     @Environment(\.replySessionId) private var envSessionId
     @State private var speaker = Speaker.shared
@@ -1421,6 +1452,15 @@ struct ReplyView: View {
                 #endif
             }
             .padding(.leading, -8)
+
+            if followUpReady {
+                Label("Follow-up ready", systemImage: "text.bubble")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.quaternary.opacity(0.5), in: Capsule())
+            }
 
             if showSteps {
                 NextStepsBar(steps: parsed.steps, agent: agent) { step in
@@ -2226,6 +2266,8 @@ struct Composer: View, Equatable {
     /// One-shot text to place in the composer and focus (e.g. "Ask…" from the session menu).
     @Binding var prefill: String?
     var drafts: ComposerDrafts = .standard
+    var followUp: FollowUpDraft? = nil
+    var followUpTimeline: SessionTimeline? = nil
     var focusBlocked = false
     var focusGeneration = 0
     @Environment(\.conversationFocusGeneration) private var outerFocusGeneration
@@ -2286,6 +2328,7 @@ struct Composer: View, Equatable {
             && a.model == b.model && a._prefill.wrappedValue == b._prefill.wrappedValue
             && a.focusBlocked == b.focusBlocked && a.focusGeneration == b.focusGeneration
             && a.agentTargets == b.agentTargets && a.drafts === b.drafts
+            && a.followUp == b.followUp && a.followUpTimeline === b.followUpTimeline
     }
 
     /// Text goes even while the Mac isn't connected (it waits on the phone);
@@ -2296,6 +2339,48 @@ struct Composer: View, Equatable {
     }
 
     private var quote: String? { drafts.quote(for: sessionId) }
+
+    private var canPrepareFollowUp: Bool {
+        followUp == nil && (status == .working || status == .needsApproval)
+            && !sending
+            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && followUpTimeline?.activeFollowUpTurn != nil
+    }
+
+    private func prepareFollowUp() {
+        guard canPrepareFollowUp, let turnStart = followUpTimeline?.activeFollowUpTurn,
+              let summary = connection.session(sessionId), summary.acceptsPrompts,
+              summary.status == .working || summary.status == .needsApproval,
+              drafts.followUp(for: sessionId) == nil else { return }
+        takesTranscript = false
+        dictation?.stop()
+        walk?.boxSent()
+        drafts.saveFollowUp(FollowUpDraft(text: text, turnStart: turnStart), for: sessionId)
+        drafts.saveText("", for: sessionId)
+        text = ""
+    }
+
+    private func sendFollowUp(_ draft: FollowUpDraft) {
+        guard !sending, let summary = connection.session(sessionId),
+              summary.acceptsPrompts, summary.status != .done,
+              drafts.followUp(for: sessionId)?.turnStart == draft.turnStart else { return }
+        let sentQuote = quote
+        if connection.sendPrompt(session: sessionId, text: draft.message(quote: sentQuote)) {
+            drafts.clearSentQuote(sentQuote, for: sessionId)
+            drafts.saveFollowUp(nil, for: sessionId)
+            armStopDelay()
+        }
+    }
+
+    private func editFollowUp(_ draft: FollowUpDraft) {
+        guard drafts.followUp(for: sessionId)?.turnStart == draft.turnStart else { return }
+        takesTranscript = false
+        dictation?.stop()
+        text = draft.editing(existingText: text)
+        drafts.saveText(text, for: sessionId)
+        drafts.saveFollowUp(nil, for: sessionId)
+        focused = true
+    }
 
     private var isEmpty: Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty && quote == nil
@@ -2551,6 +2636,20 @@ struct Composer: View, Equatable {
                     .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
                     .frame(maxWidth: .infinity)
             }
+            if let followUp {
+                FollowUpPreview(draft: followUp,
+                                send: status != .done && !sending ? { sendFollowUp(followUp) } : nil,
+                                edit: status != .done && !sending ? { editFollowUp(followUp) } : nil,
+                                discard: { drafts.saveFollowUp(nil, for: sessionId) })
+                    .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
+                    .frame(maxWidth: .infinity)
+            } else if canPrepareFollowUp {
+                Button("Prepare follow-up", action: prepareFollowUp)
+                    .buttonStyle(.borderless)
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: terminal ? .infinity : Theme.readingWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+            }
             // Single rounded pill: one line when empty, growing upward as you type.
             VStack(alignment: .leading, spacing: 4) {
                 // Always there (with or without usage), so the box keeps its height.
@@ -2732,6 +2831,55 @@ struct Composer: View, Equatable {
             let image = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(url.pathExtension.lowercased())
             attachments.append(Attachment(name: Self.unique(url.lastPathComponent, in: attachments), data: data, isImage: image))
         }
+    }
+}
+
+private struct FollowUpPreview: View {
+    let draft: FollowUpDraft
+    var send: (() -> Void)? = nil
+    var edit: (() -> Void)? = nil
+    let discard: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(draft.ready?.outcome.title ?? "Follow-up prepared", systemImage: "text.bubble")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            ViewThatFits(in: .vertical) {
+                draftText
+                ScrollView { draftText }
+            }
+            .frame(maxHeight: 100)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { actions }
+                VStack(alignment: .leading, spacing: 8) { actions }
+            }
+            .font(.footnote.weight(.medium))
+            .buttonStyle(.borderless)
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.control))
+    }
+
+    private var draftText: some View {
+        Text(verbatim: draft.text)
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+    }
+
+    @ViewBuilder private var actions: some View {
+        if draft.ready != nil {
+            Button("Send") { send?() }
+                .disabled(send == nil)
+                .accessibilityLabel("Send follow-up")
+            Button("Edit") { edit?() }
+                .disabled(edit == nil)
+                .accessibilityLabel("Edit follow-up")
+        }
+        Button("Discard", role: .destructive, action: discard)
+            .accessibilityLabel("Discard follow-up")
     }
 }
 

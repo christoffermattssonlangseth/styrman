@@ -51,6 +51,7 @@ final class ComposerDrafts: Observable {
     private let defaults: UserDefaults?
     private var transientText: [String: String] = [:]
     private var quotes: [String: String] = [:]
+    private var followUps: [String: FollowUpDraft] = [:]
     private let observation = ObservationRegistrar()
 
     init(defaults: UserDefaults?) {
@@ -89,6 +90,28 @@ final class ComposerDrafts: Observable {
     func clearSentQuote(_ excerpt: String?, for session: String) {
         guard let excerpt, quote(for: session) == excerpt else { return }
         removeQuote(for: session)
+    }
+
+    func followUp(for session: String) -> FollowUpDraft? {
+        observation.access(self, keyPath: \.followUps)
+        guard let defaults else { return followUps[session] }
+        guard let data = defaults.data(forKey: "draftFollowUp.\(session)") else { return nil }
+        return try? PropertyListDecoder().decode(FollowUpDraft.self, from: data)
+    }
+
+    func saveFollowUp(_ draft: FollowUpDraft?, for session: String) {
+        observation.withMutation(of: self, keyPath: \.followUps) {
+            if let defaults {
+                let key = "draftFollowUp.\(session)"
+                if let draft {
+                    if let data = try? PropertyListEncoder().encode(draft) { defaults.set(data, forKey: key) }
+                } else {
+                    defaults.removeObject(forKey: key)
+                }
+            } else {
+                followUps[session] = draft
+            }
+        }
     }
 
     private func setQuote(_ excerpt: String?, for session: String) {

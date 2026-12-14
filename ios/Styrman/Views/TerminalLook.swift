@@ -180,9 +180,11 @@ struct TerminalReplyRow: View {
     let agent: AgentKind
     let isLatest: Bool
     var quoteDrafts: ComposerDrafts? = nil
+    var followUpReady = false
 
     var body: some View {
-        ReplyView(id: id, raw: raw, agent: agent, isLatest: isLatest, quoteDrafts: quoteDrafts)
+        ReplyView(id: id, raw: raw, agent: agent, isLatest: isLatest, quoteDrafts: quoteDrafts,
+                  followUpReady: followUpReady)
     }
 }
 #endif

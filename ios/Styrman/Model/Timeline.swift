@@ -110,6 +110,24 @@ final class SessionTimeline {
     private var permissionsRevision = 0
     /// Bumped when an agent reply arrives or grows.
     private var repliesRevision = 0
+    @ObservationIgnored private var followUpTurns = FollowUpTurns()
+    // Preparation and readiness only observe turn boundaries, not streamed text.
+    private var followUpTurnRevision = 0
+    var activeFollowUpTurn: UInt64? {
+        _ = followUpTurnRevision
+        return isLive ? followUpTurns.activeStart : nil
+    }
+
+    func followUpCompletion(for draft: FollowUpDraft, summary: SessionSummary?) -> FollowUpDraft.Completion? {
+        if let ready = draft.ready { return ready }
+        _ = followUpTurnRevision
+        if let completion = followUpTurns.completion(for: draft, caughtUpStatus: nil) {
+            return completion
+        }
+        guard let summary, summary.status == .waiting || summary.status == .done || summary.status == .error,
+              isLive, lastSeq == summary.lastSeq else { return nil }
+        return followUpTurns.completion(for: draft, caughtUpStatus: summary.status)
+    }
     private(set) var lastSeq: UInt64 = 0
     private var restoredOffline = false
     /// History caught up and live events flowing.
@@ -613,6 +631,8 @@ final class SessionTimeline {
         shrinkTask?.cancel()
         items = []
         lastSeq = 0
+        followUpTurns = FollowUpTurns()
+        followUpTurnRevision &+= 1
         tasks = []
         thinkingSince = nil
         activity.reset()
@@ -642,6 +662,7 @@ final class SessionTimeline {
         var tasksChanged = false
         var permissionsChanged = false
         var repliesChanged = false
+        var followUpTurnChanged = false
 
         for e in events where e.seq > newLastSeq {
             activity.note(e)
@@ -654,12 +675,22 @@ final class SessionTimeline {
                 default: break
                 }
             }
+            let previousTurn = followUpTurns.activeStart
+            let replyID: String?
+            if case .assistantMessage(let id, _, _) = e.kind, let index = messageIndex[id] {
+                replyID = newItems[index].id
+            } else {
+                replyID = nil
+            }
+            followUpTurns.record(e, replyID: replyID)
+            if followUpTurns.activeStart != previousTurn { followUpTurnChanged = true }
             newLastSeq = e.seq
         }
 
         if itemsChanged { items = newItems }
         if permissionsChanged { permissionsRevision &+= 1 }
         if repliesChanged { repliesRevision &+= 1 }
+        if followUpTurnChanged { followUpTurnRevision &+= 1 }
         if tasksChanged { tasks = newTasks }
         if newLastSeq != lastSeq { lastSeq = newLastSeq }
         if newPreview != preview { preview = newPreview }
