@@ -1001,6 +1001,9 @@ impl Daemon {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                 continue;
             }
+            // Prompt attribution is settled here. A bus consumer can lag behind a
+            // peer send or miss this event altogether during a burst.
+            self.peer_state.runaway.observe(&rec.id, source, &kind);
             match &kind {
                 EventKind::SessionStarted { model, start, .. } => {
                     usage_started = true;
@@ -3967,6 +3970,15 @@ impl Daemon {
                 .map(|n| Response::LaunchShared { sessions: n }),
             Request::SendPrompt { session, text } => self
                 .send_prompt(&session, &text, "cli".into(), None)
+                .map(|d| Response::PromptAccepted {
+                    delivered: d == crate::prompts::Delivery::Delivered,
+                }),
+            Request::SendPeerPrompt {
+                session,
+                text,
+                launch_id,
+            } => self
+                .send_peer_prompt(&launch_id, &session, &text)
                 .map(|d| Response::PromptAccepted {
                     delivered: d == crate::prompts::Delivery::Delivered,
                 }),
