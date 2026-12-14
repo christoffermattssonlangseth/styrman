@@ -2511,7 +2511,12 @@ struct Composer: View, Equatable {
                let activity = checkoutActivity {
                 CheckoutWarning(peers: activity.peers, startInOwnBranch: connection.sessionBranchesSupported ? {
                     if let agent = connection.session(sessionId)?.agent {
-                        _ = connection.startSession(agent: agent, cwd: activity.cwd, prompt: text, worktree: true)
+                        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if connection.startSession(agent: agent, cwd: activity.cwd,
+                                                   prompt: prompt.isEmpty ? nil : prompt, worktree: true) {
+                            // The text went to the new session: don't leave it here too.
+                            text = ""
+                        }
                     }
                 } : nil)
                 .frame(maxWidth: terminal ? .infinity : Theme.readingWidth, alignment: .leading)
