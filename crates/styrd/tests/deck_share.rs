@@ -261,7 +261,36 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
         res.json::<Value>().await.unwrap(),
         json!({"answered":2,"total":2,"state":"done"})
     );
-    assert_not_found(http.get(link(0)).send().await.unwrap()).await;
+    // Several annotators: the deck counts as done, yet the link keeps working,
+    // and each name sees and counts only its own answers.
+    let mine = |who: &str| {
+        let http = http.clone();
+        let url = format!("{}/deck?name={who}", link(0));
+        async move { http.get(url).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let labels = |deck: &Value| -> Vec<Value> {
+        deck["items"].as_array().unwrap().iter().map(|i| i["label"].clone()).collect()
+    };
+    let pat = mine("Pat").await;
+    assert_eq!((pat["answered"].clone(), labels(&pat)), (json!(2), vec![json!("real"), json!("false")]));
+    let sam = mine("Sam").await;
+    assert_eq!((sam["answered"].clone(), labels(&sam)), (json!(0), vec![Value::Null, Value::Null]));
+    let res = http
+        .post(format!("{}/answers", link(0)))
+        .json(&json!({"id":"a", "label":"false", "name":"Sam"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.json::<Value>().await.unwrap(),
+        json!({"answered":1,"total":2,"state":"done"})
+    );
+    let pat = mine("Pat").await;
+    assert_eq!(labels(&pat), vec![json!("real"), json!("false")]);
+    let sam = mine("Sam").await;
+    assert_eq!((sam["answered"].clone(), labels(&sam)), (json!(1), vec![json!("false"), Value::Null]));
+    let blank = http.get(format!("{}/deck?name=%20", link(0))).send().await.unwrap();
+    assert_eq!(blank.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         fs::metadata(&store).unwrap().permissions().mode() & 0o777,
         0o600
@@ -269,9 +298,9 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
     let saved = fs::read_to_string(&store).unwrap();
     assert!(tokens.iter().all(|token| !saved.contains(token)));
 
-    // There have been 15 failed lookups. The 30th still returns the common
+    // There have been 14 failed lookups. The 30th still returns the common
     // 404, and a valid token on a fresh open deck is also throttled after it.
-    for _ in 15..30 {
+    for _ in 14..30 {
         assert_not_found(http.get(format!("{base}/s/nope")).send().await.unwrap()).await;
     }
     let limited = http.get(link(7)).send().await.unwrap();

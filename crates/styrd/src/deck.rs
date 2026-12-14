@@ -665,6 +665,26 @@ impl Daemon {
         })
     }
 
+    /// One annotator's current labels (lines whose `by` matches), for this
+    /// deck's items and labels only. Read through the folder's worker, so a
+    /// slow or unplugged disk times out instead of blocking.
+    pub(super) fn deck_labels_by(&self, id: &str, by: &str) -> Result<HashMap<String, String>> {
+        let r = self.deck_record(id)?;
+        let by = by.to_owned();
+        let labels = self.deck_folders.run(&r.folder, move |path, _deadline| {
+            let text = match std::fs::read_to_string(path.join("answers.jsonl")) {
+                Ok(text) => text,
+                Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.into()),
+            };
+            Ok((styr_core::deck::labels_by(&text, &by), None))
+        })?;
+        Ok(labels
+            .into_iter()
+            .filter(|(id, l)| r.labels.accepts(l) && r.items.iter().any(|i| &i.id == id))
+            .collect())
+    }
+
     /// One swipe (or `unset` to undo), appended to the folder's `answers.jsonl`.
     pub fn answer_deck(&self, id: &str, item: &str, label: &str, by: &str) -> Result<DeckProgress> {
         let _operation = self.tasks.operation.lock().unwrap();

@@ -248,10 +248,10 @@
       e.preventDefault();
       var v = $("name-input").value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40);
       if (!v) return;
-      name = v;
       saveName(v);
-      start();
+      begin(v);
     });
+    $("btn-name").addEventListener("click", askName);
   }
 
   function start() {
@@ -259,14 +259,43 @@
     render();
   }
 
-  function load() {
-    if (!base) return fail();
-    fetch(base + "/deck", { credentials: "omit", cache: "no-store" }).then(function (r) {
+  function getDeck(who) {
+    var url = base + "/deck" + (who ? "?name=" + encodeURIComponent(who) : "");
+    return fetch(url, { credentials: "omit", cache: "no-store" }).then(function (r) {
       if (r.status === 404) throw Object.assign(new Error("gone"), { gone: true });
       if (r.status === 429) throw new Error("Too many requests. Reload in a minute.");
+      if (r.status === 503) throw new Error("The deck's files can't be read right now. Try again in a minute.");
       if (!r.ok) throw new Error("The deck couldn't be loaded (" + r.status + ").");
       return r.json();
-    }).then(function (d) {
+    });
+  }
+
+  // Everyone labels every card: load this person's own answers and progress.
+  function begin(who) {
+    name = who;
+    $("who").textContent = who;
+    history = [];
+    reviewing = false;
+    getDeck(who).then(function (d) {
+      deck.items = d.items || [];
+      deck.answered = d.answered;
+      deck.total = d.total;
+      start();
+    }).catch(function (e) {
+      if (e.gone) return fail();
+      fail(e.message || "No connection. Reload to try again.");
+    });
+  }
+
+  function askName() {
+    $("name-input").value = name || "";
+    show("name-view");
+    $("name-input").focus();
+  }
+
+  function load() {
+    if (!base) return fail();
+    getDeck(null).then(function (d) {
       deck = d;
       deck.items = deck.items || [];
       $("btn-left").textContent = "← " + d.labels.left;
@@ -279,11 +308,10 @@
         $("hint-up").textContent = d.labels.up;
       }
       updateHeader();
-      if (d.state !== "open") return fail("This deck is closed.");
-      name = readName();
-      if (name) return start();
-      show("name-view");
-      $("name-input").focus();
+      if (d.state === "cancelled" || d.state === "expired") return fail("This deck is closed.");
+      var saved = readName();
+      if (saved) return begin(saved);
+      askName();
     }).catch(function (e) {
       if (e.gone) return fail();
       fail(e.message || "No connection. Reload to try again.");

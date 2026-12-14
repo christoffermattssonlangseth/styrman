@@ -171,6 +171,25 @@ pub fn current_labels(jsonl: &str) -> HashMap<String, String> {
     labels
 }
 
+/// Like [`current_labels`], but only the lines one annotator (`by`) wrote.
+pub fn labels_by(jsonl: &str, by: &str) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    for line in jsonl.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(a) = serde_json::from_str::<AnswerLine>(line) else {
+            continue;
+        };
+        if a.by != by {
+            continue;
+        }
+        if a.label == UNSET {
+            labels.remove(&a.id);
+        } else {
+            labels.insert(a.id, a.label);
+        }
+    }
+    labels
+}
+
 /// "At488 · Biochain D".
 pub fn caption(item: &ItemSpec) -> String {
     [item.channel.as_deref(), item.sample.as_deref()]
@@ -208,6 +227,23 @@ pub fn rfc3339_ms(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_by_keeps_only_one_annotators_lines() {
+        let log = [
+            r#"{"id":"a","label":"real","at":"t","by":"Pat (link)"}"#,
+            r#"{"id":"a","label":"false","at":"t","by":"Sam (link)"}"#,
+            r#"{"id":"b","label":"real","at":"t","by":"Pat (link)"}"#,
+            r#"{"id":"b","label":"unset","at":"t","by":"Pat (link)"}"#,
+        ]
+        .join("\n");
+        let pat = labels_by(&log, "Pat (link)");
+        assert_eq!(pat.len(), 1);
+        assert_eq!(pat["a"], "real");
+        assert_eq!(labels_by(&log, "Sam (link)")["a"], "false");
+        assert!(labels_by(&log, "Ann (link)").is_empty());
+        assert_eq!(current_labels(&log)["a"], "false");
+    }
 
     #[test]
     fn labels_parse_and_check() {

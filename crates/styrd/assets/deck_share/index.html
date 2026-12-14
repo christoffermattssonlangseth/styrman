@@ -21,7 +21,7 @@
 
   <section id="name-view" class="panel" hidden>
     <h2>Who's labelling?</h2>
-    <p class="muted">Your name goes next to each answer so the owner knows who labelled what.</p>
+    <p class="muted">Everyone labels every card on their own. Your name goes next to your answers, and you'll see only your own progress. Use the same name to pick up where you left off.</p>
     <form id="name-form">
       <input id="name-input" type="text" maxlength="40" autocomplete="name" placeholder="Your name" required>
       <button type="submit" class="primary">Start</button>
@@ -47,13 +47,14 @@
     <div class="tools">
       <button id="btn-undo" class="link" type="button" disabled>Undo</button>
       <button id="btn-ctx" class="link" type="button" hidden>Show context</button>
+      <button id="btn-name" class="link" type="button">Not <span id="who"></span>?</button>
       <span class="muted keys">Keys: ← → ↑, Z undo, C context</span>
     </div>
   </section>
 
   <section id="done-view" class="panel" hidden>
     <h2>All done</h2>
-    <p class="muted" id="done-text">Every card has an answer. Thank you!</p>
+    <p class="muted" id="done-text">You've labelled every card. Thank you!</p>
     <button id="btn-review" class="link" type="button">Go back over the cards</button>
   </section>
 

@@ -80,7 +80,7 @@ result packages.
 
 ## Share a deck by link
 
-From the machine owner's shell, use the ID of an open deck.
+From the machine owner's shell, use the ID of a deck that isn't cancelled.
 
 ```sh
 styr deck share <id> [--expires 7d] [--base-url URL] [--json]
@@ -100,17 +100,25 @@ Funnel forwards to the separate deck share listener on `127.0.0.1`. Set
 prints the command with the daemon's actual port. By default the link uses
 the machine's Tailscale DNS name and HTTPS port 8443 when available, with a
 loopback URL as the fallback. Supply `--base-url` to specify the public URL.
-Keep the Mac awake, Funnel running and the deck open for the recipient.
+Keep the Mac awake and Funnel running while people label.
 
-Anyone with the link can see the deck's cards and submit answers as
-`<name> (link)` in `answers.jsonl`. A link expires after seven days by default.
-Set a shorter or longer lifetime in hours or days (up to 30 days). Closing the
-deck makes its links unavailable. `styr deck unshare <id>` revokes all its links.
-`styr deck shares` lists link metadata. The token is shown only when the link
-is created and the daemon stores only its hash.
+Anyone with the link can open the deck in a browser, type their name and
+label it by swiping, tapping the buttons or using the arrow keys (Z undoes, C
+shows the context image). Their answers land in `answers.jsonl` as
+`"by": "<name> (link)"`.
 
-This version serves placeholder browser assets. The share API is ready for
-the swipe page.
+Several people can use the same link, and each labels every card on their own:
+the page shows only that name's answers and progress, and typing the same name
+again picks up where it left off. Names aren't verified. Tools reading
+`answers.jsonl` should group by `by` and take each person's last line per id. The
+deck's own count (`styr deck status`, the phone) still takes the last line per
+id from anyone, so it can reach `done` while annotators are still labelling.
+
+A link expires after seven days by default. Set a shorter or longer lifetime in
+hours or days (up to 30 days). A link keeps working once the deck counts as done.
+Cancelling the deck makes its links unavailable, and `styr deck unshare <id>`
+revokes all its links. `styr deck shares` lists link metadata. The token is
+shown only when the link is created and the daemon stores only its hash.
 
 ## Tasks for people
 

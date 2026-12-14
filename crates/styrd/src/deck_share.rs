@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use styr_core::deck::{DeckDetail, DeckState};
+use styr_core::deck::{DeckDetail, DeckProgress, DeckState};
 use styr_core::event::now_ms;
 use styr_core::ipc::{
     DeckShare, MAX_DECK_SHARE_MS, Request as IpcRequest, Response as IpcResponse,
@@ -234,10 +234,7 @@ impl Daemon {
             IpcRequest::DeckShare { id, expires_ms } => {
                 let port = store.port.context("deck share listener unavailable")?;
                 let _operation = self.tasks.operation.lock().unwrap();
-                ensure!(
-                    self.deck_summary(&id)?.state == DeckState::Open,
-                    "deck is closed"
-                );
+                ensure!(usable(self.deck_summary(&id)?.state), "deck is closed");
                 let share = store.create(id, expires_ms)?;
                 tracing::info!(deck = %share.deck_id, "deck link created");
                 Ok(IpcResponse::DeckShared { share, port })
@@ -325,6 +322,18 @@ fn router(daemon: Arc<Daemon>) -> Router {
         .with_state(daemon)
 }
 
+/// Links work while the deck is open, and also once it counts as done: with
+/// several annotators each labels every card, and "done" only means every card
+/// has someone's answer. A cancelled or expired deck ends its links.
+fn usable(state: DeckState) -> bool {
+    matches!(state, DeckState::Open | DeckState::Done)
+}
+
+/// The `by` written for a link answer, which also selects that person's labels.
+fn link_by(name: &str) -> String {
+    format!("{name} (link)")
+}
+
 fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
@@ -371,7 +380,7 @@ async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Ne
     }
     let reader = daemon.clone();
     let detail = match tokio::task::spawn_blocking(move || reader.deck_detail(&id)).await {
-        Ok(Ok(detail)) if detail.summary.state == DeckState::Open => detail,
+        Ok(Ok(detail)) if usable(detail.summary.state) => detail,
         Ok(_) => return store.miss(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -394,17 +403,51 @@ async fn page() -> impl IntoResponse {
     )
 }
 
-async fn detail(Extension(deck): Extension<Arc<AuthorizedDeck>>) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct DetailQuery {
+    name: Option<String>,
+}
+
+/// Without `name`: the deck's title and labels, every item unlabelled. With a
+/// name: that annotator's own labels and progress (each person labels every card).
+async fn detail(
+    State(daemon): State<Arc<Daemon>>,
+    Extension(deck): Extension<Arc<AuthorizedDeck>>,
+    Query(query): Query<DetailQuery>,
+) -> Response {
+    let mine = match query.name.as_deref().map(sanitize_name) {
+        None => Default::default(),
+        Some(None) => return (StatusCode::BAD_REQUEST, "name must be 1–40 characters").into_response(),
+        Some(Some(name)) => {
+            let id = deck.detail.summary.id.clone();
+            match tokio::task::spawn_blocking(move || daemon.deck_labels_by(&id, &link_by(&name))).await {
+                Ok(Ok(labels)) => labels,
+                Ok(Err(_)) => return (StatusCode::SERVICE_UNAVAILABLE, "the deck's folder can't be read right now").into_response(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+    };
     let summary = &deck.detail.summary;
+    let items: Vec<_> = deck
+        .detail
+        .items
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            item.label = mine.get(&item.id).cloned();
+            item
+        })
+        .collect();
     Json(serde_json::json!({
         "title": summary.title,
         "source": summary.source,
         "labels": summary.labels,
         "state": summary.state,
-        "answered": summary.answered,
+        "answered": mine.len(),
         "total": summary.total,
-        "items": deck.detail.items,
+        "items": items,
     }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -469,16 +512,21 @@ async fn answer(
         // by deck cancellation and answers from paired phones.
         if !daemon
             .deck_summary(id)
-            .is_ok_and(|d| d.state == DeckState::Open)
+            .is_ok_and(|d| usable(d.state))
             || store.active_deck(&deck.hash).is_none()
         {
             return store.miss();
         }
-        let by = format!("{name} (link)");
+        let by = link_by(&name);
         match daemon.answer_deck_locked(id, &answer.id, &answer.label, &by) {
             Ok(progress) => {
                 daemon.tasks_queue_changed();
-                Json(progress).into_response()
+                // The page shows the annotator's own progress, not the deck's.
+                let answered = daemon
+                    .deck_labels_by(id, &by)
+                    .map(|mine| mine.len())
+                    .unwrap_or(progress.answered);
+                Json(DeckProgress { answered, ..progress }).into_response()
             }
             Err(_) => (StatusCode::BAD_REQUEST, "could not record answer").into_response(),
         }
