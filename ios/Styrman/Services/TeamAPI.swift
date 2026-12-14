@@ -44,7 +44,8 @@ enum TeamAPI {
             deviceId: r.deviceId,
             host: r.host,
             lanURLs: c.lanURLs,
-            lanCert: c.lanCert
+            lanCert: c.lanCert,
+            tailscaleURLs: c.tailscaleURLs
         )
     }
 

@@ -871,6 +871,10 @@ pub enum ServerMsg {
         lan_urls: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lan_cert: Option<String>,
+        /// The phone API by this Mac's Tailscale address, for when the paired name doesn't
+        /// resolve to it (public DNS can answer a `*.ts.net` name with other addresses).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tailscale_urls: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resume_supported: bool,
         /// This device may open its own terminal here (`OpenShell`).

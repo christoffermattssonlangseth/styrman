@@ -14,6 +14,9 @@ struct Credentials: Codable, Equatable, Sendable {
     /// from the Mac over Tailscale, so only that certificate is trusted.
     var lanURLs: [URL]? = nil
     var lanCert: String? = nil
+    /// The same phone API by the Mac's Tailscale address, learned from the Mac: tried
+    /// when `wsURL`'s name doesn't lead there (public DNS can answer `*.ts.net` names).
+    var tailscaleURLs: [URL]? = nil
 
     /// http(s)://host:port/ of the Mac's phone API.
     var httpBase: URL { Self.httpBase(of: wsURL) }

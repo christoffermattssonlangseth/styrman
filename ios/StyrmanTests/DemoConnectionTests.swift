@@ -193,6 +193,30 @@ struct DaemonReconnectTests {
         #expect(first.closed)
     }
 
+    @Test func whenThePairedNameFailsTheMacsTailscaleAddressIsTried() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        #expect(test.sockets[0].url?.host() == "test.invalid")
+        test.sockets[0].push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac","tailscale_urls":["ws://100.101.102.103:4719/v1/ws","ws://192.168.1.2:4719/v1/ws"]}"#)
+        try await wait { connection.state == .connected }
+        test.sockets[0].close()
+        // The name is tried again first and fails before hello; then the address.
+        try await wait(timeout: .seconds(4)) { test.sockets.count == 2 }
+        #expect(test.sockets[1].url?.host() == "test.invalid")
+        test.sockets[1].close()
+        try await wait { test.sockets.count == 3 }
+        #expect(test.sockets[2].url?.absoluteString == "ws://100.101.102.103:4719/v1/ws")
+        test.sockets[2].hello()
+        try await wait { connection.state == .connected }
+        // It worked by address: next time that goes first.
+        test.sockets[2].close()
+        try await wait(timeout: .seconds(4)) { test.sockets.count == 4 }
+        #expect(test.sockets[3].url?.absoluteString == "ws://100.101.102.103:4719/v1/ws")
+    }
+
     @Test func pathChangesDoNotRestartAnAttemptInFlight() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
@@ -400,8 +424,9 @@ private final class TestConnection {
     private let suite = "DaemonReconnectTests.\(UUID().uuidString)"
     private(set) var sockets: [TestSocket] = []
     lazy var connection = DaemonConnection(credentials: credentials, outboxDefaults: defaults,
-                                           eventCache: cache, makeSocket: { [unowned self] _ in
+                                           eventCache: cache, makeSocket: { [unowned self] request in
         let socket = TestSocket()
+        socket.url = request.url
         sockets.append(socket)
         return socket
     })
@@ -423,6 +448,7 @@ private final class TestConnection {
 @MainActor
 private final class TestSocket: DaemonSocket {
     var statusCode: Int? { nil }
+    var url: URL?
     private(set) var closed = false
     private(set) var pings: [@Sendable (Bool) -> Void] = []
     private var writes: [[String: Any]] = []

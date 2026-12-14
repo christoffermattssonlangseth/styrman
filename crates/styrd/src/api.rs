@@ -318,6 +318,33 @@ fn wss_url(addr: SocketAddr) -> String {
     format!("wss://{addr}/v1/ws")
 }
 
+/// The phone-API URLs whose host is a Tailscale IPv4 address (100.64.0.0/10).
+fn tailscale_ip_urls(urls: &[String]) -> Vec<String> {
+    urls.iter()
+        .filter(|u| {
+            u.strip_prefix("ws://")
+                .and_then(|rest| rest.split(':').next())
+                .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+                .is_some_and(|ip| ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn tailscale_ip_urls_keep_only_tailscale_addresses() {
+    let urls = [
+        "ws://mac.tail.ts.net:4719/v1/ws",
+        "ws://100.126.198.54:4719/v1/ws",
+        "ws://[fd7a:115c:a1e0::1]:4719/v1/ws",
+        "ws://127.0.0.1:4719/v1/ws",
+        "ws://100.200.0.1:4719/v1/ws",
+    ]
+    .map(String::from);
+    assert_eq!(tailscale_ip_urls(&urls), vec!["ws://100.126.198.54:4719/v1/ws"]);
+}
+
 fn ws_url(addr: SocketAddr) -> String {
     match addr {
         SocketAddr::V4(a) => format!("ws://{a}/v1/ws"),
@@ -1905,6 +1932,7 @@ impl Connection {
                 usage_supported: cfg!(target_os = "macos"),
                 lan_urls,
                 lan_cert,
+                tailscale_urls: tailscale_ip_urls(&self.daemon.api_urls()),
                 resume_supported: true,
                 shell_supported: self.daemon.check(&self.device, Need::Shell, None).is_ok(),
                 projects_supported: true,

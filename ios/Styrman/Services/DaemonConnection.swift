@@ -678,6 +678,23 @@ final class DaemonConnection {
         return false
     }
 
+    /// The last Tailscale connection went by the Mac's address, not its name.
+    @ObservationIgnored private var preferTailscaleIP = false
+
+    /// The paired name, then the Mac's Tailscale address (or that first, if it worked last).
+    private func runTailscale(_ creds: Credentials) async -> Bool {
+        var urls = [creds.wsURL] + (creds.tailscaleURLs ?? []).filter { $0 != creds.wsURL }
+        if preferTailscaleIP, urls.count > 1 { urls.append(urls.removeFirst()) }
+        for url in urls where !Task.isCancelled {
+            if await runOnce(creds, url: url) {
+                preferTailscaleIP = url != creds.wsURL
+                return true
+            }
+            if state == .unauthorized { break }
+        }
+        return false
+    }
+
     private func run() async {
         while !Task.isCancelled, let creds = credentials {
             state = .connecting
@@ -690,7 +707,7 @@ final class DaemonConnection {
                 if !ok { preferLocal = false }
             }
             if !ok, !Task.isCancelled, state != .unauthorized {
-                ok = await runOnce(creds, url: creds.wsURL)
+                ok = await runTailscale(creds)
                 if ok { preferLocal = false }
                 // Tailscale unreachable: try the Mac on the local network.
                 if !ok, !triedLocal, !Task.isCancelled, state != .unauthorized, let lan {
@@ -743,7 +760,7 @@ final class DaemonConnection {
                     if !greeted { scheduleHeartbeat(for: socket) }
                     greeted = true
                     activeURL = url
-                    route = url == creds.wsURL ? .tailscale : .localNetwork
+                    route = (creds.lanURLs ?? []).contains(url) ? .localNetwork : .tailscale
                 }
                 handle(decoded, frame: frame)
             }
@@ -758,6 +775,24 @@ final class DaemonConnection {
         }
         clearConnection()
         return greeted
+    }
+
+    /// Keep the Mac's Tailscale-address URLs from `hello` (only `ws://100.64.0.0/10`).
+    private func rememberTailscaleURLs(from frame: Data) {
+        struct Extra: Decodable { let tailscale_urls: [String]? }
+        guard var creds = credentials,
+              let raw = (try? JSONDecoder().decode(Extra.self, from: frame))?.tailscale_urls else { return }
+        let urls = raw.compactMap(URL.init(string:)).filter(Self.isTailscaleIP)
+        guard !urls.isEmpty, creds.tailscaleURLs != urls else { return }
+        creds.tailscaleURLs = urls
+        try? CredentialStore.change { $0.update(creds) }
+        credentials = creds
+    }
+
+    static func isTailscaleIP(_ url: URL) -> Bool {
+        guard url.scheme == "ws", let host = url.host() else { return false }
+        let parts = host.split(separator: ".").compactMap { UInt8($0) }
+        return parts.count == 4 && parts[0] == 100 && parts[1] & 0xc0 == 64
     }
 
     /// Keep the Mac's local-network route (it changes with the Wi-Fi address).
@@ -839,6 +874,7 @@ final class DaemonConnection {
             }
             self.resumeSupported = resumeSupported
             remember(lan)
+            rememberTailscaleURLs(from: frame)
             self.usageSupported = usageSupported
             usageStarts = []
             send(.getUsageQueue)
