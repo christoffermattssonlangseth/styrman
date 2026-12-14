@@ -53,6 +53,9 @@ const DISCOVER_MS: i64 = 5 * 60_000;
 const LATE_MS: i64 = 6 * 3_600_000;
 /// Later than this, a scheduled run counts as run on wake.
 const WAKE_MS: i64 = 2 * 60_000;
+/// Maximum automatic job starts across all repositories in a rolling 24 hours.
+const GLOBAL_MAX_RUNS_PER_DAY: u32 = 150;
+const LIMIT_REASON: &str = "skipped: daily limit reached";
 /// An agent whose window is used past this is near its limit.
 const NEAR_LIMIT: f64 = 0.90;
 const SUMMARY_CHARS: usize = 2_000;
@@ -91,6 +94,10 @@ pub struct Jobs {
     discovered_ms: Mutex<i64>,
     /// Watch jobs held back (a run waiting for review…) already recorded as skipped.
     held: Mutex<HashSet<(String, String)>>,
+    /// A capped watch can keep observing changes without retrying its start.
+    watch_limit_retry: Mutex<HashMap<(String, String), (u32, i64)>>,
+    #[cfg(test)]
+    limit_push: OnceLock<Arc<dyn Fn(Notification) + Send + Sync>>,
     /// Tests: start agents with this instead of a terminal.
     launcher: OnceLock<Launch>,
     /// Tests: an agent near its limit, without reading the usage sources.
@@ -203,6 +210,7 @@ fn settings(def: &JobDef) -> Vec<(&'static str, String)> {
             .unwrap_or_else(|| "the checkout's branch".into()),
     ));
     out.push(("budget", format!("{} min", def.budget)));
+    out.push(("max_runs_per_day", def.max_runs_per_day.to_string()));
     out.push(("enabled", if def.enabled { "yes" } else { "no" }.into()));
     out.push(("ladder", if def.ladder { "yes" } else { "no" }.into()));
     out.push(("ladder_stuck_minutes", def.ladder_stuck_minutes.to_string()));
@@ -612,8 +620,16 @@ impl Daemon {
         let Some(id) = request.and_then(|r| r.strip_prefix("job-")) else {
             return Ok(false);
         };
-        let repo = self.job_run_repo(id)?;
-        Ok(in_scope(&self.jobs_scope(Some(&person))?, &repo))
+        let row = self.job_run_row(id)?;
+        if row
+            .run
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(LIMIT_REASON))
+        {
+            return Ok(person.role == Role::Owner);
+        }
+        Ok(in_scope(&self.jobs_scope(Some(&person))?, &row.run.repo))
     }
 
     /// Who a run's session belongs to: `actor`, else in team mode the owner.
@@ -884,7 +900,7 @@ impl Daemon {
             runs.extend(
                 self.lock()
                     .store
-                    .job_runs(Some(&key), None)?
+                    .job_history(&key, None)?
                     .into_iter()
                     .map(|r| r.run),
             );
@@ -1041,8 +1057,92 @@ impl Daemon {
         r.run.finished_ms = Some(now);
         self.save_run(&r)?;
         tracing::info!(repo, job = %def.name, "job run skipped: {why}");
-        let _ = self.lock().store.prune_job_runs(repo, &def.name, HISTORY);
+        let _ = self
+            .lock()
+            .store
+            .prune_job_runs(repo, &def.name, HISTORY, now);
         Ok(r)
+    }
+
+    /// Check both caps under the same start lock used to admit automatic runs.
+    /// If either cap is full, record the skip before releasing that lock.
+    fn check_job_run_limit(
+        self: &Arc<Self>,
+        repo: &str,
+        def: &JobDef,
+        trigger: RunTrigger,
+        now: i64,
+    ) -> Result<Option<RunRow>> {
+        if trigger == RunTrigger::Manual {
+            return Ok(None);
+        }
+        let (row, first, until) = {
+            let g = self.lock();
+            let local =
+                g.store
+                    .job_limit_until(now, def.max_runs_per_day, Some((repo, &def.name)))?;
+            let global = g
+                .store
+                .job_limit_until(now, GLOBAL_MAX_RUNS_PER_DAY, None)?;
+            let (until, limit) = match (local, global) {
+                (Some(local), Some(global)) if local >= global => (local, def.max_runs_per_day),
+                (_, Some(global)) => (global, GLOBAL_MAX_RUNS_PER_DAY),
+                (Some(local), None) => (local, def.max_runs_per_day),
+                (None, None) => return Ok(None),
+            };
+            let scope = if global == Some(until) && local != Some(until) {
+                "global: "
+            } else {
+                ""
+            };
+            let (_, minute) = LocalZone.local((until + 59_999).div_euclid(60_000) * 60_000);
+            let reason = format!(
+                "{LIMIT_REASON} ({scope}{limit} runs in 24 h); next run allowed at {:02}:{:02}",
+                minute / 60,
+                minute % 60
+            );
+            let mut row = Self::new_run(repo, def, trigger, now);
+            row.run.outcome = JobOutcome::Skipped;
+            row.run.reason = Some(reason);
+            row.run.finished_ms = Some(now);
+            let first = g.store.save_job_limit_skip(&mut row)?;
+            let _ = g.store.prune_job_runs(repo, &def.name, HISTORY, now);
+            (row, first, until)
+        };
+        if trigger == RunTrigger::Watch {
+            locked(&self.jobs.watch_limit_retry).insert(
+                (repo.to_owned(), def.name.clone()),
+                (def.max_runs_per_day, until),
+            );
+        }
+        self.jobs_changed();
+        if first {
+            let request = format!("job-{}", row.run.id);
+            let note = Notification {
+                title: format!("Job daily limit: {}", def.name),
+                body: format!(
+                    "{} · {}",
+                    row.run.repo_name,
+                    row.run.reason.as_deref().unwrap_or_default()
+                ),
+                session: None,
+                category: Some("JOB"),
+                collapse_id: Some(request.clone()),
+                request: Some(request),
+            };
+            #[cfg(test)]
+            if let Some(push) = self.jobs.limit_push.get() {
+                push(note);
+                return Ok(Some(row));
+            }
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let d = self.clone();
+                rt.spawn(async move {
+                    d.push_to_devices(&note, true).await;
+                });
+            }
+        }
+        Ok(Some(row))
     }
 
     fn job_route(&self, def: &JobDef) -> Result<(AgentKind, styr_core::size::SizeChoice)> {
@@ -1136,6 +1236,11 @@ impl Daemon {
             }
             g.store.save_job_run(&row)?;
             drop(g);
+            if row.run.trigger == RunTrigger::Watch && row.run.finished_ms.is_some() {
+                // Preserve the usual handling of canceled or failed queued starts.
+                // A daily-limit refusal already wrote its own skip and bypasses this.
+                self.watch_saw(&row.run.repo, &row.run.job, &row.run.new_files);
+            }
             self.jobs_changed();
         }
         Ok(())
@@ -1178,7 +1283,23 @@ impl Daemon {
             );
         }
         let route = Some((actual, reason, routed));
-        let row = self.start_job_run_with(path, &def, trigger, files, actor, route, Some(id))?;
+        let look = match (&def.trigger, trigger) {
+            (Trigger::Watch { folder, .. }, RunTrigger::Watch) => {
+                Some(watch::snapshot(path, folder))
+            }
+            _ => None,
+        };
+        let row =
+            self.start_job_run_with(path, &def, trigger, files, actor, route, Some(id), now_ms())?;
+        if let Some(look) = look {
+            if row.run.outcome == JobOutcome::Skipped {
+                self.update_watch_seen(repo, name, None, |w| w.keep_pending(&row.run.new_files))?;
+            } else {
+                self.update_watch_seen(repo, name, Some(row.run.started_ms), |w| {
+                    w.seen_as(&look, &row.run.new_files);
+                })?;
+            }
+        }
         row.run.session.context(
             row.run
                 .reason
@@ -1197,9 +1318,10 @@ impl Daemon {
         files: Vec<String>,
         actor: Option<&str>,
     ) -> Result<RunRow> {
-        self.start_job_run_with(repo, def, trigger, files, actor, None, None)
+        self.start_job_run_with(repo, def, trigger, files, actor, None, None, now_ms())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_job_run_with(
         self: &Arc<Self>,
         repo: &Path,
@@ -1209,6 +1331,7 @@ impl Daemon {
         actor: Option<&str>,
         route: Option<(AgentKind, &str, Option<&(AgentKind, styr_core::size::SizeChoice)>)>,
         queued_id: Option<&str>,
+        now: i64,
     ) -> Result<RunRow> {
         let (picked, choice) = match route.and_then(|(_, _, r)| r).cloned() {
             Some(r) => r,
@@ -1232,16 +1355,38 @@ impl Daemon {
         let mut row = {
             // Checked and recorded under one lock: no second run slips in between.
             let _one = locked(&self.jobs.starting);
+            if let Some(skip) = self.check_job_run_limit(&key, def, trigger, now)? {
+                if let Some(id) = queued_id {
+                    // The queue can dispatch before its history row is saved.
+                    let mut row = Self::new_run(&key, def, trigger, now);
+                    row.run.id = id.to_owned();
+                    row.run.agent = actual;
+                    row.run.new_files = files;
+                    row.run.outcome = JobOutcome::Skipped;
+                    row.run.finished_ms = Some(now);
+                    row.run.reason = skip.run.reason;
+                    self.save_run(&row)?;
+                    return Ok(row);
+                }
+                return Ok(skip);
+            }
             if let Some(why) = self.job_blocked(&key, def, actual, false)? {
                 bail!("{} can't run now: {why}", def.name);
             }
+            // The cap check above uses the scheduler's `now`; the run itself is
+            // stamped with the real time, which its waiter compares event times to.
             let mut row = Self::new_run(&key, def, trigger, now_ms());
             if let Some(id) = queued_id {
                 row.run.id = id.to_owned();
             }
             row.run.agent = actual;
             row.run.new_files = files.clone();
-            self.save_run(&row)?;
+            if trigger == RunTrigger::Manual {
+                self.save_run(&row)?;
+            } else {
+                self.lock().store.admit_automatic_job_run(&row)?;
+                self.jobs_changed();
+            }
             row
         };
         match self.prepare_and_launch(repo, def, &mut row, &files, actor, size) {
@@ -2009,7 +2154,7 @@ impl Daemon {
         let _ = self
             .lock()
             .store
-            .prune_job_runs(&row.run.repo, &row.run.job, HISTORY);
+            .prune_job_runs(&row.run.repo, &row.run.job, HISTORY, now_ms());
         let title = match row.run.outcome {
             JobOutcome::Ready => format!("Job ready: {}", row.run.job),
             JobOutcome::Failed => format!("Job failed: {}", row.run.job),
@@ -2234,11 +2379,20 @@ impl Daemon {
             return;
         };
         let look = watch::snapshot(Path::new(repo), folder);
+        let _ = self.update_watch_seen(repo, job, None, |w| w.seen_as(&look, paths));
+    }
+
+    fn update_watch_seen(
+        &self,
+        repo: &str,
+        job: &str,
+        fired: Option<i64>,
+        update: impl FnOnce(&mut watch::Watch),
+    ) -> Result<()> {
         let id = (repo.to_owned(), job.to_owned());
-        let Ok(mut st) = self.lock().store.job_state(repo, job) else {
-            return;
-        };
         let mut ws = locked(&self.jobs.watches);
+        let g = self.lock();
+        let mut st = g.store.job_state(repo, job)?;
         let w = ws.entry(id).or_insert_with(|| {
             watch::Watch::new(
                 st.watch_seen
@@ -2246,10 +2400,12 @@ impl Daemon {
                     .and_then(|s| serde_json::from_str(s).ok()),
             )
         });
-        w.seen_as(&look, paths);
+        update(w);
         st.watch_seen = w.seen.as_ref().and_then(|s| serde_json::to_string(s).ok());
-        drop(ws);
-        let _ = self.lock().store.save_job_state(&st);
+        if let Some(fired) = fired {
+            st.last_fire_ms = Some(fired);
+        }
+        g.store.save_job_state(&st)
     }
 
     /// A run's branch against its base: (stat, diff, truncated).
@@ -2312,6 +2468,7 @@ impl Daemon {
             actor,
             Some((routed.0, "", Some(&routed))),
             None,
+            now_ms(),
         )
     }
 
@@ -2382,23 +2539,29 @@ impl Daemon {
         prev: Option<i64>,
         zone: &dyn Zone,
     ) -> Result<()> {
-        let mut st = self.lock().store.job_state(key, &def.name)?;
+        let id = (key.to_owned(), def.name.clone());
         // Not seen at the previous tick (just added, back after being removed,
         // its file broken or not accepted meanwhile): it starts from now, with
         // no stale next time to run on wake or report as missed.
-        let new = match (st.last_seen_ms, prev) {
-            (None, _) => true,
-            (Some(seen), Some(p)) => seen < p,
-            (Some(_), None) => false,
+        let mut st = {
+            let mut watches = locked(&self.jobs.watches);
+            let g = self.lock();
+            let mut st = g.store.job_state(key, &def.name)?;
+            let new = match (st.last_seen_ms, prev) {
+                (None, _) => true,
+                (Some(seen), Some(p)) => seen < p,
+                (Some(_), None) => false,
+            };
+            if new {
+                st.schedule = None;
+                st.next_due_ms = None;
+                st.watch_seen = None;
+                watches.remove(&id);
+            }
+            st.last_seen_ms = Some(now);
+            g.store.save_job_state(&st)?;
+            st
         };
-        if new {
-            st.schedule = None;
-            st.next_due_ms = None;
-            st.watch_seen = None;
-            locked(&self.jobs.watches).remove(&(key.to_owned(), def.name.clone()));
-        }
-        st.last_seen_ms = Some(now);
-        self.lock().store.save_job_state(&st)?;
         match &def.trigger {
             Trigger::Schedule(s) => {
                 let text = def.schedule_text.clone().unwrap_or_default();
@@ -2415,7 +2578,9 @@ impl Daemon {
                     st.last_fire_ms = Some(now);
                     self.lock().store.save_job_state(&st)?;
                     match what {
-                        Ok(trigger) => self.fire(repo, key, def, trigger, vec![], true, None)?,
+                        Ok(trigger) => {
+                            self.fire(repo, key, def, trigger, vec![], now)?;
+                        }
                         Err(slot) => {
                             let (_, minute) = zone.local(slot);
                             self.record_skip(
@@ -2435,10 +2600,10 @@ impl Daemon {
                 self.lock().store.save_job_state(&st)?;
             }
             Trigger::Watch { folder, min_gap } => {
-                let id = (key.to_owned(), def.name.clone());
                 let look = watch::snapshot(repo, folder);
                 let files = {
                     let mut ws = self.jobs.watches.lock().unwrap_or_else(|p| p.into_inner());
+                    st = self.lock().store.job_state(key, &def.name)?;
                     let w = ws.entry(id.clone()).or_insert_with(|| {
                         watch::Watch::new(
                             st.watch_seen
@@ -2449,84 +2614,37 @@ impl Daemon {
                     let first = w.seen.is_none();
                     let files = w.observe(look, now, st.last_fire_ms, *min_gap as i64 * 60_000);
                     if first {
-                        st.watch_seen = w.seen.as_ref().and_then(|s| serde_json::to_string(s).ok());
-                        self.lock().store.save_job_state(&st)?;
+                        let seen = w.seen.as_ref().and_then(|s| serde_json::to_string(s).ok());
+                        let g = self.lock();
+                        let mut state = g.store.job_state(key, &def.name)?;
+                        state.watch_seen = seen;
+                        g.store.save_job_state(&state)?;
                     }
                     files
                 };
                 let Some(files) = files else { return Ok(()) };
                 if !def.enabled || st.paused {
                     // Files that land while it's off don't pile up for later.
-                    self.watch_consumed(&id, &mut st)?;
+                    self.update_watch_seen(key, &def.name, None, watch::Watch::consumed)?;
                     return Ok(());
                 }
-                let routed = match self.job_route(def) {
-                    Ok(routed) => routed,
-                    Err(error) => {
-                        // Keep the files pending, just as for other watch blockers.
-                        let first = locked(&self.jobs.held).insert(id.clone());
-                        if first {
-                            self.record_skip(
-                                key,
-                                def,
-                                RunTrigger::Watch,
-                                &format!("routing: {error:#}"),
-                            )?;
-                        }
-                        return Ok(());
-                    }
-                };
-                if self
-                    .maybe_queue_job(repo, def, RunTrigger::Watch, &files, None, &routed)?
-                    .is_some()
+                let retry = locked(&self.jobs.watch_limit_retry).get(&id).copied();
+                if retry.is_some_and(|(limit, until)| def.max_runs_per_day == limit && now < until)
                 {
-                    self.watch_consumed(&id, &mut st)?;
-                    st.last_fire_ms = Some(now);
-                    self.lock().store.save_job_state(&st)?;
                     return Ok(());
                 }
-                if let Some(why) = self.job_blocked(key, def, routed.0, true)? {
-                    // Held until it can run; said once.
-                    let mut held = self.jobs.held.lock().unwrap_or_else(|p| p.into_inner());
-                    if held.insert(id.clone()) {
-                        drop(held);
-                        self.record_skip(key, def, RunTrigger::Watch, &why)?;
-                    }
-                    return Ok(());
+                if self.fire(repo, key, def, RunTrigger::Watch, files, now)? {
+                    locked(&self.jobs.held).remove(&id);
+                    locked(&self.jobs.watch_limit_retry).remove(&id);
+                    self.update_watch_seen(key, &def.name, Some(now), watch::Watch::consumed)?;
                 }
-                self.jobs
-                    .held
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&id);
-                self.watch_consumed(&id, &mut st)?;
-                st.last_fire_ms = Some(now);
-                self.lock().store.save_job_state(&st)?;
-                self.fire(
-                    repo,
-                    key,
-                    def,
-                    RunTrigger::Watch,
-                    files,
-                    false,
-                    Some(routed),
-                )?;
             }
         }
         Ok(())
     }
 
-    fn watch_consumed(&self, id: &(String, String), st: &mut JobState) -> Result<()> {
-        let mut ws = self.jobs.watches.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(w) = ws.get_mut(id) {
-            w.consumed();
-            st.watch_seen = w.seen.as_ref().and_then(|s| serde_json::to_string(s).ok());
-        }
-        drop(ws);
-        self.lock().store.save_job_state(st)
-    }
-
-    /// A trigger fired: start a run, or record why it's skipped.
+    /// A trigger fired. Return whether it was admitted so a watcher knows
+    /// whether to consume the changes. A queued watch consumes them at launch.
     fn fire(
         self: &Arc<Self>,
         repo: &Path,
@@ -2534,34 +2652,39 @@ impl Daemon {
         def: &JobDef,
         trigger: RunTrigger,
         files: Vec<String>,
-        check_blocked: bool,
-        routed: Option<(AgentKind, styr_core::size::SizeChoice)>,
-    ) -> Result<()> {
-        let routed = match routed {
-            Some(routed) => routed,
-            None => match self.job_route(def) {
-                Ok(routed) => routed,
-                Err(error) => {
-                    self.record_skip(key, def, trigger, &format!("routing: {error:#}"))?;
-                    return Ok(());
-                }
-            },
-        };
-        if check_blocked
-            && self
-                .maybe_queue_job(repo, def, trigger, &files, None, &routed)?
-                .is_some()
-        {
-            return Ok(());
-        }
+        now: i64,
+    ) -> Result<bool> {
         if self.job_start_pending(key, &def.name)? {
-            return Ok(());
+            return Ok(false);
         }
-        if check_blocked && let Some(why) = self.job_blocked(key, def, routed.0, true)? {
-            self.record_skip(key, def, trigger, &why)?;
-            return Ok(());
+        {
+            let _one = locked(&self.jobs.starting);
+            if self.check_job_run_limit(key, def, trigger, now)?.is_some() {
+                return Ok(false);
+            }
         }
-        self.start_job_run_with(
+        let skip = |why: &str| -> Result<bool> {
+            if trigger != RunTrigger::Watch
+                || locked(&self.jobs.held).insert((key.to_owned(), def.name.clone()))
+            {
+                self.record_skip(key, def, trigger, why)?;
+            }
+            Ok(false)
+        };
+        let routed = match self.job_route(def) {
+            Ok(routed) => routed,
+            Err(error) => return skip(&format!("routing: {error:#}")),
+        };
+        if self
+            .maybe_queue_job(repo, def, trigger, &files, None, &routed)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(why) = self.job_blocked(key, def, routed.0, true)? {
+            return skip(&why);
+        }
+        let row = self.start_job_run_with(
             repo,
             def,
             trigger,
@@ -2569,8 +2692,9 @@ impl Daemon {
             None,
             Some((routed.0, "", Some(&routed))),
             None,
+            now,
         )?;
-        Ok(())
+        Ok(row.run.outcome != JobOutcome::Skipped)
     }
 
     /// `styr jobs …`.
@@ -2646,7 +2770,7 @@ impl Daemon {
                 let runs = self
                     .lock()
                     .store
-                    .job_runs(Some(&repo.to_string_lossy()), name.as_deref())?
+                    .job_history(&repo.to_string_lossy(), name.as_deref())?
                     .into_iter()
                     .map(|r| r.run)
                     .collect();
@@ -2789,7 +2913,11 @@ mod tests {
     /// A daemon whose agents are fake: a session is made, `work` runs in the
     /// worktree, and the turn ends with `reply` (or not, when `reply` is None).
     fn daemon(work: Work, reply: Option<&'static str>) -> Arc<Daemon> {
-        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        daemon_with_store(Store::open_in_memory().unwrap(), work, reply)
+    }
+
+    fn daemon_with_store(store: Store, work: Work, reply: Option<&'static str>) -> Arc<Daemon> {
+        let d = Daemon::open(store, vec![]).unwrap();
         d.checks.use_shell(super::super::checks::Shell {
             program: "/bin/sh".into(),
             login: false,
@@ -2888,6 +3016,7 @@ mod tests {
                 None,
                 Some((routed.0, "", Some(&routed))),
                 None,
+                now_ms(),
             )
             .unwrap();
         assert_eq!(row.run.agent, AgentKind::Claude);
@@ -3168,6 +3297,7 @@ mod tests {
                 None,
                 Some((AgentKind::Claude, "", Some(&unsized_route))),
                 None,
+                now_ms(),
             )
             .unwrap();
         let run = settle(&d, &run.run.id).await;
@@ -3689,6 +3819,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capped_watch_keeps_files_and_rearms_after_a_run_even_across_restart() {
+        use crate::store::jobs_store::RUN_LIMIT_WINDOW_MS;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        let db = tmp.path().join("jobs.sqlite");
+        let key = r.to_str().unwrap();
+        let pushes = Arc::new(Mutex::new(Vec::new()));
+        let open = || {
+            let d = daemon_with_store(Store::open(&db).unwrap(), Arc::new(|_| {}), Some("done"));
+            let pushes = pushes.clone();
+            assert!(
+                d.jobs
+                    .limit_push
+                    .set(Arc::new(move |note| locked(&pushes).push(note)))
+                    .is_ok()
+            );
+            d
+        };
+        let d = open();
+        std::fs::write(
+            r.join(CONFIG_PATH),
+            "[[job]]\nname = \"qc\"\nagent = \"codex\"\nwatch = \"in\"\nmin_gap = 1\nprompt = \"QC.\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(r.join("in")).unwrap();
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let def = Daemon::job_def(&r, "qc").unwrap();
+        let t0 = now_ms();
+        let until = t0 + 240_000;
+        let oldest = until - RUN_LIMIT_WINDOW_MS;
+        {
+            let g = d.lock();
+            for i in 0..24 {
+                let at = if i == 0 {
+                    oldest
+                } else {
+                    oldest + 3_600_000 + i * 60_000
+                };
+                let mut row = Daemon::new_run(key, &def, RunTrigger::Watch, at);
+                row.run.outcome = JobOutcome::NoChange;
+                g.store.save_job_run(&row).unwrap();
+            }
+            // A busy history must not prune the older automatic starts.
+            for i in 0..32 {
+                let mut row = Daemon::new_run(key, &def, RunTrigger::Manual, t0 - 120_000 + i);
+                row.run.outcome = JobOutcome::NoChange;
+                g.store.save_job_run(&row).unwrap();
+            }
+        }
+        let z = cet();
+        d.jobs_tick(t0, &z);
+        std::fs::write(r.join("in/new"), "new").unwrap();
+        d.jobs_tick(t0 + 15_000, &z);
+        d.jobs_tick(t0 + 75_000, &z);
+        d.jobs_tick(t0 + 90_000, &z);
+        {
+            let notes = locked(&pushes);
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].category, Some("JOB"));
+            assert!(notes[0].title.contains("qc"));
+            assert!(notes[0].body.contains("24 runs in 24 h"));
+        }
+        let history = d.lock().store.job_history(key, Some("qc")).unwrap();
+        assert_eq!(history.len(), HISTORY);
+        assert_eq!(history[0].run.outcome, JobOutcome::Skipped);
+        assert!(
+            history[0]
+                .run
+                .reason
+                .as_deref()
+                .unwrap()
+                .starts_with(LIMIT_REASON)
+        );
+        assert_eq!(
+            d.lock()
+                .store
+                .job_limit_until(t0, 24, Some((key, "qc")))
+                .unwrap(),
+            Some(until)
+        );
+        let manual = d.run_job_now(&r, "qc", None).unwrap();
+        assert_eq!(
+            settle(&d, &manual.run.id).await.outcome,
+            JobOutcome::NoChange
+        );
+        drop(d);
+
+        let d = open();
+        d.jobs_tick(t0 + 105_000, &z);
+        d.jobs_tick(until - 1, &z);
+        assert_eq!(locked(&pushes).len(), 1);
+        let rows = d.lock().store.job_runs(Some(key), Some("qc")).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.run.outcome == JobOutcome::Skipped)
+                .count(),
+            1
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.run.trigger == RunTrigger::Watch && r.run.session.is_some())
+        );
+
+        // Exactly the oldest watch start has expired. The manual start did
+        // not use its place, and the original pending file is still there.
+        d.jobs_tick(until, &z);
+        let new_run = d
+            .lock()
+            .store
+            .job_runs(Some(key), Some("qc"))
+            .unwrap()
+            .into_iter()
+            .map(|r| r.run)
+            .find(|r| r.trigger == RunTrigger::Watch && r.session.is_some())
+            .expect("the watch job started again");
+        assert_eq!(new_run.new_files, ["in/new"]);
+        assert_eq!(settle(&d, &new_run.id).await.outcome, JobOutcome::NoChange);
+        d.jobs_tick(until + 15_000, &z);
+        let started: Vec<_> = d
+            .lock()
+            .store
+            .job_runs(Some(key), Some("qc"))
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.run.trigger == RunTrigger::Watch && r.run.session.is_some())
+            .map(|r| r.run.id)
+            .collect();
+        assert_eq!(started, [new_run.id.clone()]);
+        assert_eq!(locked(&pushes).len(), 1);
+        std::fs::write(r.join("in/another"), "new").unwrap();
+        d.jobs_tick(until + 30_000, &z);
+        d.jobs_tick(until + 90_000, &z);
+        d.jobs_tick(until + 105_000, &z);
+        assert_eq!(locked(&pushes).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn global_daily_limit_counts_automatic_runs_across_repos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        let key = r.to_str().unwrap();
+        write_jobs(&r, "");
+        let d = daemon(Arc::new(|_| {}), Some("done"));
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let now = now_ms();
+        let triggers = [RunTrigger::Watch, RunTrigger::Schedule, RunTrigger::Wake];
+        {
+            let g = d.lock();
+            for i in 0..GLOBAL_MAX_RUNS_PER_DAY as usize {
+                let repo = if i % 2 == 0 { "/another/repo" } else { key };
+                let mut def = def.clone();
+                def.name = format!("job-{}", i % 5);
+                let mut row =
+                    Daemon::new_run(repo, &def, triggers[i % triggers.len()], now - 60_000);
+                row.run.outcome = JobOutcome::NoChange;
+                g.store.save_job_run(&row).unwrap();
+            }
+        }
+        assert!(
+            !d.fire(&r, key, &def, RunTrigger::Wake, vec![], now)
+                .unwrap()
+        );
+        let skip = d
+            .lock()
+            .store
+            .job_history(key, Some("deps"))
+            .unwrap()
+            .remove(0)
+            .run;
+        assert_eq!(skip.trigger, RunTrigger::Wake);
+        assert_eq!(skip.outcome, JobOutcome::Skipped);
+        assert!(skip.reason.unwrap().contains("global: 150 runs in 24 h"));
+        let config = d.file_status(&r).unwrap().sha256;
+        let error = d
+            .launch_deferred_job(
+                "deferred",
+                key,
+                "deps",
+                RunTrigger::Schedule,
+                vec![],
+                None,
+                &config,
+                AgentKind::Claude,
+                "fixture",
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("global: 150 runs in 24 h"));
+        assert_eq!(
+            d.job_run_row("deferred").unwrap().run.outcome,
+            JobOutcome::Skipped
+        );
+        let manual = d.run_job_now(&r, "deps", None).unwrap();
+        assert_eq!(
+            settle(&d, &manual.run.id).await.outcome,
+            JobOutcome::NoChange
+        );
+    }
+
+    #[tokio::test]
     async fn listing_shows_jobs_state_errors_and_the_ipc_answers() {
         let tmp = tempfile::tempdir().unwrap();
         let r = repo(tmp.path());
@@ -4132,6 +4465,11 @@ mod tests {
         };
         save("IN", &f.ws.join("app"));
         save("OUT", &f.dir.path().join("elsewhere"));
+        let mut cap = f.d.job_run_row("IN").unwrap();
+        cap.run.id = "LIMIT".into();
+        cap.run.outcome = JobOutcome::Skipped;
+        cap.run.reason = Some(format!("{LIMIT_REASON} (48 runs in 24 h)"));
+        f.d.lock().store.save_job_run(&cap).unwrap();
         let can = |dev: &str, run: &str| {
             f.d.can_receive_job_push(dev, Some(&format!("job-{run}")))
                 .unwrap()
@@ -4141,6 +4479,8 @@ mod tests {
         assert!(!can(&f.sam_dev, "OUT"));
         // The owner sees every run.
         assert!(can(&f.ada_dev, "IN") && can(&f.ada_dev, "OUT"));
+        assert!(can(&f.ada_dev, "LIMIT"));
+        assert!(!can(&f.sam_dev, "LIMIT"));
         assert!(
             f.d.can_receive_job_push(&f.sam_dev, None)
                 .is_ok_and(|ok| !ok)
