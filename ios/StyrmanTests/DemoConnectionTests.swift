@@ -162,6 +162,25 @@ struct DaemonReconnectTests {
         #expect(first.pings.count == 5)
     }
 
+    @Test func pathChangeWhileConnectedKeepsAHealthySocket() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.heartbeatInterval = .seconds(60)
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        first.hello()
+        try await wait { connection.state == .connected }
+        for _ in 0..<5 { connection.networkPathChanged() }
+        #expect(first.pings.count == 1) // one probe, not five
+        first.pings[0](true)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!first.closed)
+        #expect(test.sockets.count == 1)
+        #expect(connection.state == .connected)
+    }
+
     @Test func pathChangeInterruptsBackoffAndOnlyShowsTroubleAfterTheGracePeriod() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
@@ -207,8 +226,12 @@ struct DaemonReconnectTests {
         #expect(connection.sendPrompt(session: "a", text: "Arrived before disconnect"))
         let arrived = try #require(a.pending.first?.wireId)
         #expect(first.commands(of: "send_prompt").count == 1)
+        // A path change only probes a connected socket; the probe fails, so it reconnects.
         connection.networkPathChanged()
-        #expect(!a.isLive && !b.isLive)
+        try #require(first.pings.count == 1)
+        #expect(test.sockets.count == 1)
+        first.pings[0](false)
+        try await wait { !a.isLive && !b.isLive }
         #expect(connection.sendPrompt(session: "a", text: "Written offline"))
         let offline = try #require(a.pending.last?.wireId)
 
@@ -288,6 +311,9 @@ struct DaemonReconnectTests {
         #expect(sentSecondAnswer)
         #expect(first.commands(of: "resolve_permission").count == 2)
         connection.networkPathChanged()
+        try #require(first.pings.count == 1)
+        first.pings[0](false)
+        try await wait { failed }
         #expect(!confirmedAnswerFailed)
         #expect(failed)
         #expect(connection.lastError?.contains("Couldn't confirm") == true)

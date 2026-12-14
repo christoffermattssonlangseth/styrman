@@ -96,6 +96,12 @@ final class DaemonConnection {
 
     func networkPathChanged() {
         guard loop != nil, state != .unauthorized else { return }
+        if state == .connected {
+            // iOS reports path updates often (Tailscale alone sends many) while the socket
+            // is fine. Check it with a ping instead of dropping it; a dead one fails the ping.
+            if let task, probeID == nil { probe(task) }
+            return
+        }
         reconnectImmediately()
     }
 
