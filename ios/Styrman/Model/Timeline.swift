@@ -93,23 +93,28 @@ final class SessionTimeline {
     /// `historyRefresh` instead, which a big session bumps at most 4 times a second:
     /// observing the items redrew the whole conversation for every event.
     @ObservationIgnored private var storedItems: [TimelineItem] = []
-    private(set) var items: [TimelineItem] {
-        get {
-            access(keyPath: \.items)
-            return storedItems
-        }
-        set {
-            withMutation(keyPath: \.items) { storedItems = newValue }
-            itemsRevision &+= 1
+    var items: [TimelineItem] {
+        access(keyPath: \.items)
+        return storedItems
+    }
+
+    private func replaceItems(_ items: [TimelineItem], refreshHistory: Bool) {
+        withMutation(keyPath: \.items) { storedItems = items }
+        itemsRevision &+= 1
+        if refreshHistory {
+            historyItemsRevision &+= 1
             historyChanged()
         }
     }
     @ObservationIgnored private var itemsRevision = 0
+    @ObservationIgnored private var historyItemsRevision = 0
     /// Bumped when an approval or question comes or goes: views showing the open
     /// ones (the waiting bar, the session list) follow this, not every event.
     private var permissionsRevision = 0
     /// Bumped when an agent reply arrives or grows.
     private var repliesRevision = 0
+    /// Reply actions and speech triggers only care when the message identity changes.
+    private(set) var latestReplyID: String?
     @ObservationIgnored private var followUpTurns = FollowUpTurns()
     // Preparation and readiness only observe turn boundaries, not streamed text.
     private var followUpTurnRevision = 0
@@ -506,8 +511,8 @@ final class SessionTimeline {
     /// long session rebuilding these each time made typing and scrolling lag.
     func textRows(working: Bool) -> [TextRow] {
         let history = conversationHistory
-        // Keyed by the history actually built (it can lag `itemsRevision`, see above).
-        let revision = cachedHistory?.items ?? itemsRevision
+        // Keyed by the history actually built, which may lag the newest items.
+        let revision = cachedHistory?.items ?? historyItemsRevision
         let revealed = cachedHistory?.reveals ?? reveals
         if let cachedTextRows, cachedTextRows.items == revision, cachedTextRows.reveals == revealed,
            cachedTextRows.working == working {
@@ -521,7 +526,7 @@ final class SessionTimeline {
     /// Streaming text and status don't change the recorded history.
     var conversationHistory: ConversationHistory {
         _ = historyRefresh
-        let revision = itemsRevision
+        let revision = historyItemsRevision
         let revealed = reveals
         if let cachedHistory, cachedHistory.items == revision, cachedHistory.reveals == revealed {
             return cachedHistory.value
@@ -629,7 +634,7 @@ final class SessionTimeline {
         loaded = false
         restoredOffline = false
         shrinkTask?.cancel()
-        items = []
+        replaceItems([], refreshHistory: true)
         lastSeq = 0
         followUpTurns = FollowUpTurns()
         followUpTurnRevision &+= 1
@@ -647,6 +652,7 @@ final class SessionTimeline {
         lastPreview = nil
         permissionsRevision &+= 1
         repliesRevision &+= 1
+        latestReplyID = nil
     }
 
     /// Apply a batch of events in one mutation of `@Observable` state so history
@@ -659,6 +665,8 @@ final class SessionTimeline {
         var newPreview = preview
         var newStatus = status
         var itemsChanged = false
+        var visibleItemsChanged = false
+        let hadContent = _hasContent
         var tasksChanged = false
         var permissionsChanged = false
         var repliesChanged = false
@@ -669,6 +677,14 @@ final class SessionTimeline {
             if trackTask(e, into: &newTasks) { tasksChanged = true }
             if apply(e, items: &newItems, preview: &newPreview, status: &newStatus, reconcilePending: reconcilePending) {
                 itemsChanged = true
+                if !visibleItemsChanged {
+                    if case .toolCall(let call, _, _, _) = e.kind {
+                        let id = toolIndex[call].map { newItems[$0].id } ?? "\(e.seq)"
+                        visibleItemsChanged = holdUntil[id].map { $0 <= Date() } ?? true
+                    } else {
+                        visibleItemsChanged = true
+                    }
+                }
                 switch e.kind {
                 case .permissionRequested, .permissionResolved: permissionsChanged = true
                 case .assistantMessage: repliesChanged = true
@@ -690,9 +706,18 @@ final class SessionTimeline {
             newLastSeq = e.seq
         }
 
-        if itemsChanged { items = newItems }
+        if itemsChanged {
+            // A held step doesn't change the recorded rows yet. In a long
+            // conversation, rebuild once when it is revealed.
+            replaceItems(newItems, refreshHistory: visibleItemsChanged || !hadContent
+                         || newItems.count <= Self.throttledAbove)
+        }
         if permissionsChanged { permissionsRevision &+= 1 }
-        if repliesChanged { repliesRevision &+= 1 }
+        if repliesChanged {
+            repliesRevision &+= 1
+            let id = latestReply?.id
+            if latestReplyID != id { latestReplyID = id }
+        }
         if followUpTurnChanged { followUpTurnRevision &+= 1 }
         if tasksChanged { tasks = newTasks }
         if newLastSeq != lastSeq { lastSeq = newLastSeq }

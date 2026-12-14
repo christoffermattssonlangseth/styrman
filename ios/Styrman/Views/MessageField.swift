@@ -1,8 +1,49 @@
 import SwiftUI
 import GameController
+import Observation
 #if canImport(UIKit)
 import UIKit
 #endif
+
+/// The field observes the full draft. The composer controls only need to know
+/// when sending, preparing a follow-up, or keyboard navigation becomes available.
+@MainActor @Observable
+final class ComposerInput {
+    var text = "" {
+        didSet {
+            let content: Content
+            if text.isEmpty {
+                content = .empty
+            } else if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                content = .whitespace
+            } else {
+                content = .text
+            }
+            if self.content != content { self.content = content }
+        }
+    }
+
+    enum Content: Equatable {
+        case empty, whitespace, text
+    }
+
+    private(set) var content: Content = .empty
+}
+
+/// Construct the text binding and observe changes for draft persistence here so
+/// neither operation makes the surrounding composer depend on every character.
+struct ComposerDraftField<Field: View>: View {
+    let input: ComposerInput
+    let drafts: ComposerDrafts
+    let sessionId: String
+    @ViewBuilder let field: (Binding<String>) -> Field
+
+    var body: some View {
+        @Bindable var input = input
+        field($input.text)
+            .onChange(of: input.text) { _, text in drafts.saveText(text, for: sessionId) }
+    }
+}
 
 /// A message box that grows with its text: a vertical `TextField` on the phone and
 /// iPad without a hardware keyboard. With a hardware keyboard its own text view
@@ -169,7 +210,8 @@ private struct MacMessageText: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
-        if view.font != inputFont { view.font = inputFont }
+        let font = inputFont
+        if view.font != font { view.font = font }
         if let agentView = view as? AgentMessageTextView {
             agentView.previousAgent = previousAgent
             agentView.nextAgent = nextAgent
@@ -187,8 +229,9 @@ private struct MacMessageText: UIViewRepresentable {
                 view.becomeFirstResponder()
             }
         }
-        view.isEditable = context.environment.isEnabled
-        view.isSelectable = context.environment.isEnabled
+        let enabled = context.environment.isEnabled
+        if view.isEditable != enabled { view.isEditable = enabled }
+        if view.isSelectable != enabled { view.isSelectable = enabled }
         // Never inside SwiftUI's update: see MessageField.
         if view.text != text { coordinator.later { $0.apply(to: view) } }
         // The app asking for focus (a tap on the box, a prefill) puts the cursor here.
@@ -206,21 +249,14 @@ private struct MacMessageText: UIViewRepresentable {
         let width = proposal.width ?? 320
         guard width > 0, width.isFinite else { return nil }
         let font = view.font ?? UIFont.preferredFont(forTextStyle: uiStyle)
-        let measured = (text.isEmpty ? " " : text.hasSuffix("\n") ? text + " " : text) as NSString
-        let height = measured.boundingRect(
-            with: CGSize(width: width, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: font], context: nil
-        ).height
-        let line = font.lineHeight
-        let clamped = min(max(ceil(height), line * CGFloat(lines.lowerBound)), line * CGFloat(lines.upperBound))
-        return CGSize(width: width, height: ceil(clamped))
+        return context.coordinator.sizing.size(text: text, width: width, font: font, lines: lines)
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: MacMessageText
         var wantedFocus = false
         var autoFocusRequest = 0
+        var sizing = MessageFieldSizing()
         init(_ parent: MacMessageText) { self.parent = parent }
 
         func later(_ work: @escaping (Coordinator) -> Void) {
@@ -258,5 +294,32 @@ private struct MacMessageText: UIViewRepresentable {
             return true
             #endif
         }
+    }
+}
+
+/// SwiftUI can propose the same width more than once during an update, including
+/// when the conversation changes underneath the composer.
+struct MessageFieldSizing {
+    private var measurement: (text: String, font: UIFont, lines: ClosedRange<Int>)?
+    private var sizes: [CGFloat: CGSize] = [:]
+
+    mutating func size(text: String, width: CGFloat, font: UIFont, lines: ClosedRange<Int>) -> CGSize {
+        if measurement?.text != text || measurement?.font != font || measurement?.lines != lines {
+            measurement = (text, font, lines)
+            sizes.removeAll(keepingCapacity: true)
+        }
+        if let size = sizes[width] { return size }
+
+        let measured = (text.isEmpty ? " " : text.hasSuffix("\n") ? text + " " : text) as NSString
+        let height = measured.boundingRect(
+            with: CGSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font], context: nil
+        ).height
+        let line = font.lineHeight
+        let clamped = min(max(ceil(height), line * CGFloat(lines.lowerBound)), line * CGFloat(lines.upperBound))
+        let size = CGSize(width: width, height: ceil(clamped))
+        sizes[width] = size
+        return size
     }
 }

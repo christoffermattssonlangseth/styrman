@@ -151,10 +151,10 @@ struct SessionDetailView: View {
         let summary = connection.session(sessionId)
         let agent = summary?.agent ?? .unknown
         let permission = timeline.openPermissions.last
-        let latest = latestReply(timeline)
+        let latestReplyId = timeline.latestReplyID
         let followUp = followUpDraft(timeline, summary: summary)
         let base = withSessionSheets(
-            conversation(timeline, summary: summary, agent: agent, latestReplyId: latest?.id,
+            conversation(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId,
                          followUpReplyId: followUp?.ready?.replyID)
                 // A PDF or image a reply names: fetched from the Mac and opened full screen.
                 .environment(\.openURL, OpenURLAction { url in
@@ -286,14 +286,14 @@ struct SessionDetailView: View {
             confirmEnd = false
             renaming = nil
             let tl = connection.timeline(for: sessionId)
-            baseline = tl.isLive ? .some(latestReply(tl)?.id) : nil
+            baseline = tl.isLive ? .some(tl.latestReplyID) : nil
             syncWatch()
         }
         // Opened before its machine was known (a notification as the app starts):
         // follow it on the machine that turned out to have it.
         .onChange(of: ObjectIdentifier(connection)) { _, _ in syncWatch() }
         .onChange(of: timeline.isLive, initial: true) { _, live in
-            if live, baseline == nil { baseline = .some(latest?.id) }
+            if live, baseline == nil { baseline = .some(latestReplyId) }
         }
         .onDisappear {
             walk?.turnOff()
@@ -307,12 +307,14 @@ struct SessionDetailView: View {
         }
         // Read new replies aloud as they arrive (when switched on; walk mode reads
         // at the end of the turn instead).
-        .onChange(of: latest?.id) { _, id in
-            guard let seen = baseline, let id, id != seen, let latest else { return }
+        .onChange(of: latestReplyId) { _, id in
+            guard let seen = baseline, let id, id != seen else { return }
             baseline = .some(id)
-            if speaker.autoRead, walk?.isOn != true { speaker.speak(latest.text, id: id, agent: agent) }
+            if speaker.autoRead, walk?.isOn != true, let latest = latestReply(timeline), latest.id == id {
+                speaker.speak(latest.text, id: id, agent: agent)
+            }
         }
-        .modifier(walkTriggers(summary: summary, reply: latest, permission: permission))
+        .modifier(walkTriggers(summary: summary, timeline: timeline, replyId: latestReplyId, permission: permission))
         .environment(\.restoreConversationFocus, focusRestorer)
         .onAppear { focusRestorer.action = { composerFocusGeneration += 1 } }
     }
@@ -326,13 +328,17 @@ struct SessionDetailView: View {
 
     /// What walk mode follows: the turn ending (the session waits for you, with its
     /// latest reply), a request to answer on screen, the agent starting again.
-    private func walkTriggers(summary: SessionSummary?, reply: (id: String, text: String)?,
+    private func walkTriggers(summary: SessionSummary?, timeline: SessionTimeline, replyId: String?,
                               permission p: PermissionItem?) -> WalkTriggers {
         WalkTriggers(
-            turnEnded: summary?.status == .waiting ? reply?.id : nil,
+            turnEnded: summary?.status == .waiting ? replyId : nil,
             approval: p?.request,
             working: summary?.status == .working,
-            onTurnEnded: { if let reply { walk?.turnEnded(replyId: reply.id, text: reply.text) } },
+            onTurnEnded: {
+                if let reply = latestReply(timeline), reply.id == replyId {
+                    walk?.turnEnded(replyId: reply.id, text: reply.text)
+                }
+            },
             onApproval: { if let p, let summary { walk?.approvalNeeded(request: p.request, spoken: approvalSpeech(p, summary: summary)) } },
             onWorking: { walk?.agentStarted() })
     }
@@ -411,7 +417,9 @@ struct SessionDetailView: View {
                 if userScrolling { pin.moved(offset: new.offset) }
                 // Height growing under a resting finger is not you scrolling up.
                 let yours = userScrolling && !pin.holdsBottom
-                if new.near || yours || (scrollPhase == .idle && new.height == old.height) { atBottom = new.near }
+                if new.near != atBottom, new.near || yours || (scrollPhase == .idle && new.height == old.height) {
+                    atBottom = new.near
+                }
                 if atBottom, scrollPhase == .idle, new.height > old.height, !new.atEnd {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
@@ -1163,55 +1171,16 @@ struct ConversationRows: View, Equatable {
     var body: some View {
         // Plain, not lazy, in both looks: a lazy stack anchored to the bottom left the
         // scroll position past the content after rows expanded (a blank screen).
-        VStack(alignment: .leading, spacing: terminalLook ? 5 : 12) {
-            // The actions under the latest reply wait until the turn is over: moving them
-            // from reply to reply while it works would shift everything each time.
-            let busy = status == .working || status == .needsApproval
-            let latest = busy ? nil : latestReplyId
-            let history = timeline.conversationHistory
-            // Text first: your message and the agent's answer, the work between them one line.
-            let textRows = textFirst ? timeline.textRows(working: busy) : nil
-            let rows: [DisplayRow] = textRows == nil ? history.rows : []
-            let count = textRows?.count ?? rows.count
-            if count > shown {
-                Button("Show earlier") {
-                    showEarlier(textRows?.suffix(shown).first?.id ?? rows.suffix(shown).first?.id)
-                }
-                    .font(.footnote.weight(.medium))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-            }
-            if let textRows {
-                let lastWork = textRows.last { if case .work = $0 { true } else { false } }?.id
-                ForEach(textRows.suffix(shown)) { row in
-                    switch row {
-                    case .item(let item):
-                        TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
-                                    latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges,
-                                    quoteDrafts: quoteDrafts, followUpReady: item.id == followUpReplyId).id(item.id)
-                    case .work(let id, let items):
-                        WorkLine(items: items, cwd: cwd, sessionId: sessionId, agent: agent,
-                                 duration: TextRow.turnDuration(for: id, in: textRows),
-                                 turnSeq: TextRow.turnSeq(for: id, in: textRows),
-                                 running: status == .working && id == lastWork).id(id)
-                    }
-                }
-            }
-            ForEach(rows.suffix(shown)) { row in
-                switch row {
-                case .item(let item):
-                    TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
-                                latestReplyId: latest, openAsks: history.openAsks, exchanges: history.exchanges,
-                                quoteDrafts: quoteDrafts, followUpReady: item.id == followUpReplyId).id(item.id)
-                case .tools(let id, let tools) where terminalLook:
-                    // A terminal shows every call, not a summary of the run.
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: cwd, agent: agent) }
-                    }
-                    .id(id)
-                case .tools(let id, let tools):
-                    StepsRow(tools: tools, cwd: cwd).id(id)
-                }
+        let busy = status == .working || status == .needsApproval
+        let history = timeline.conversationHistory
+        let textRows = textFirst ? timeline.textRows(working: busy) : nil
+        let rows: [DisplayRow] = textRows == nil ? history.rows : []
+        let count = textRows?.count ?? rows.count
+        VStack(alignment: .leading, spacing: spacing) {
+            if count > 0 {
+                recordedRows(history, textRows: textRows, rows: rows, count: count,
+                             latest: busy ? nil : latestReplyId)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(timeline.pending) { p in
                 PendingPromptRow(prompt: p, retry: connection.state == .connected
@@ -1239,6 +1208,63 @@ struct ConversationRows: View, Equatable {
             }
             Color.clear.frame(height: 1).id("bottom")
         }
+    }
+
+    private var spacing: CGFloat { terminalLook ? 5 : 12 }
+
+    /// Keep a separate layout for recorded rows so a height change in the live
+    /// tail doesn't reflow the stack containing every recorded message.
+    private func recordedRows(_ history: SessionTimeline.ConversationHistory, textRows: [TextRow]?,
+                              rows: [DisplayRow], count: Int, latest: String?) -> some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            if count > shown {
+                Button("Show earlier") {
+                    showEarlier(textRows?.suffix(shown).first?.id ?? rows.suffix(shown).first?.id)
+                }
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            if let textRows {
+                let lastWork = textRows.last { if case .work = $0 { true } else { false } }?.id
+                let visible = textRows.indices.suffix(shown).map { (index: $0, row: textRows[$0]) }
+                ForEach(visible, id: \.row.id) { index, row in
+                    switch row {
+                    case .item(let item):
+                        recordedItem(item, history: history, latest: latest)
+                    case .work(let id, let items):
+                        WorkLine(items: items, cwd: cwd, sessionId: sessionId, agent: agent,
+                                 duration: TextRow.turnDuration(at: index, in: textRows),
+                                 turnSeq: TextRow.turnSeq(at: index, in: textRows),
+                                 running: status == .working && id == lastWork).equatable().id(id)
+                    }
+                }
+            }
+            ForEach(rows.suffix(shown)) { row in
+                switch row {
+                case .item(let item):
+                    recordedItem(item, history: history, latest: latest)
+                case .tools(let id, let tools) where terminalLook:
+                    // A terminal shows every call, not a summary of the run.
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: cwd, agent: agent) }
+                    }
+                    .id(id)
+                case .tools(let id, let tools):
+                    StepsRow(tools: tools, cwd: cwd).equatable().id(id)
+                }
+            }
+        }
+    }
+
+    private func recordedItem(_ item: TimelineItem, history: SessionTimeline.ConversationHistory,
+                              latest: String?) -> some View {
+        let isNotice = if case .notice = item { true } else { false }
+        return TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
+                           latestReplyId: item.id == latest ? latest : nil,
+                           openAsks: isNotice ? history.openAsks : [], exchanges: isNotice ? history.exchanges : [],
+                           quoteDrafts: quoteDrafts, followUpReady: item.id == followUpReplyId)
+            .equatable().id(item.id)
     }
 }
 
@@ -1272,7 +1298,7 @@ func displayTitle(_ tool: ToolInfo, cwd: String?) -> String {
     return tool.title.replacingOccurrences(of: prefix, with: "")
 }
 
-struct TimelineRow: View {
+struct TimelineRow: View, Equatable {
     let item: TimelineItem
     var cwd: String? = nil
     var sessionId: String = ""
@@ -1287,6 +1313,20 @@ struct TimelineRow: View {
     @Environment(\.terminalLook) private var terminal
     /// Optional: the steps sheet ("Running") draws these rows too, without it.
     @Environment(Machines.self) private var machines: Machines?
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        guard a.item == b.item, a.cwd == b.cwd, a.sessionId == b.sessionId, a.agent == b.agent,
+              a.latestReplyId == b.latestReplyId, a.openAsks == b.openAsks, a.exchanges == b.exchanges,
+              a.quoteDrafts === b.quoteDrafts, a.followUpReady == b.followUpReady else { return false }
+        // PermissionItem equality tracks request identity and open/closed state.
+        // A rendered row also needs the tool details, answers and resolution.
+        if case .permission(_, let x) = a.item, case .permission(_, let y) = b.item {
+            return x.tool == y.tool && x.reason == y.reason && x.options == y.options
+                && x.expiresAt == y.expiresAt && x.requestedAt == y.requestedAt
+                && x.resolution?.outcome == y.resolution?.outcome && x.resolution?.by == y.resolution?.by
+        }
+        return true
+    }
 
     var body: some View {
         switch item {
@@ -1413,12 +1453,14 @@ struct ReplyView: View {
         let parsed = NextSteps.split(raw)
         let displayText = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : raw
         let sid = sessionId.isEmpty ? envSessionId : sessionId
-        let summary = sid.isEmpty ? nil : connection?.session(sid)
-        let showSteps = isLatest
-            && !parsed.steps.isEmpty
-            && pickedFor != raw
-            && summary?.status != .working
-            && (summary?.acceptsPrompts ?? false)
+        // Only a reply that can show action buttons needs the session summary.
+        // Observing it in every reply redrew older replies on every status update.
+        let showSteps: Bool = if isLatest, !parsed.steps.isEmpty, pickedFor != raw,
+                                 !sid.isEmpty, let summary = connection?.session(sid) {
+            summary.status != .working && summary.acceptsPrompts
+        } else {
+            false
+        }
 
         VStack(alignment: .leading, spacing: 6) {
             ReplyText(raw: displayText, selectable: true, onQuote: quoteDrafts.map { drafts in
@@ -2279,7 +2321,11 @@ struct Composer: View, Equatable {
     @Environment(\.scenePhase) private var scenePhase
     @State private var focusRequest = 0
     @State private var inputFocused = false
-    @State private var text = ""
+    @State private var input = ComposerInput()
+    private var text: String {
+        get { input.text }
+        nonmutating set { input.text = newValue }
+    }
     @FocusState private var focused: Bool
     private func requestKeyboardFocus() async {
         do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
@@ -2343,7 +2389,7 @@ struct Composer: View, Equatable {
     private var canPrepareFollowUp: Bool {
         followUp == nil && (status == .working || status == .needsApproval)
             && !sending
-            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && input.content == .text
             && followUpTimeline?.activeFollowUpTurn != nil
     }
 
@@ -2383,7 +2429,7 @@ struct Composer: View, Equatable {
     }
 
     private var isEmpty: Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty && quote == nil
+        input.content != .text && attachments.isEmpty && quote == nil
     }
 
     private var showsStop: Bool {
@@ -2599,7 +2645,7 @@ struct Composer: View, Equatable {
     }
 
     private var plainAgentKeys: Bool {
-        !focusBlocked && (focused || inputFocused) && AgentNavigation.shouldSwitch(text: text, forced: false)
+        !focusBlocked && (focused || inputFocused) && input.content == .empty
     }
 
     /// One tap sends the saved quick prompt; the text in the box is left alone.
@@ -2683,10 +2729,12 @@ struct Composer: View, Equatable {
                         Text("❯").font(terminalFont).foregroundStyle(terminalAccent)
                             .padding(.vertical, 7)
                     }
-                    MessageField(placeholder: "Reply to \(agent)…", text: $text, lines: 1...8,
-                                 focus: $focused, onReturn: { if canSend { send() } },
-                                 autoFocusRequest: focusRequest, isComposer: true, inputFocused: $inputFocused,
-                                 previousAgent: focusBlocked ? nil : previousAgent, nextAgent: focusBlocked ? nil : nextAgent)
+                    ComposerDraftField(input: input, drafts: drafts, sessionId: sessionId) { draft in
+                        MessageField(placeholder: "Reply to \(agent)…", text: draft, lines: 1...8,
+                                     focus: $focused, onReturn: { if canSend { send() } },
+                                     autoFocusRequest: focusRequest, isComposer: true, inputFocused: $inputFocused,
+                                     previousAgent: focusBlocked ? nil : previousAgent, nextAgent: focusBlocked ? nil : nextAgent)
+                    }
                         .padding(.vertical, 7)
                         .disabled(status == .done)
                         .onAppear {
@@ -2732,10 +2780,6 @@ struct Composer: View, Equatable {
                             attachments = []
                             text = drafts.text(for: sessionId)
                         }
-                        .onChange(of: text) { _, t in
-                            drafts.saveText(t, for: sessionId)
-                        }
-
                 }
                 .padding(.horizontal, 12).padding(.top, 4)
                 HStack(alignment: .center, spacing: 4) {
@@ -3113,10 +3157,14 @@ struct AgentMessageRow: View {
 /// A run of steps, as the Claude app shows it: one quiet line. "Ran 3 commands,
 /// read a file", a single step's description, or while one runs, "Running". Tap
 /// for the steps, their commands and output.
-struct StepsRow: View {
+struct StepsRow: View, Equatable {
     let tools: [ToolItem]
     let cwd: String?
     @State private var open = false
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.cwd == b.cwd && a.tools == b.tools
+    }
 
     var body: some View {
         let running = tools.last.map { $0.status == .pending || $0.status == .running } ?? false
