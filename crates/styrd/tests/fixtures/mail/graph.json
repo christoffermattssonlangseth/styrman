@@ -1,0 +1,11 @@
+{
+  "id": "graph-good",
+  "subject": "Outlook subject",
+  "from": {"emailAddress": {"name": "Sofia", "address": "sofia@example.test"}},
+  "ccRecipients": [{"emailAddress": {"address": "outlook@example.test"}}],
+  "toRecipients": [],
+  "isRead": false,
+  "inferenceClassification": "focused",
+  "bodyPreview": "Outlook preview",
+  "body": {"contentType": "html", "content": "<p>Message &amp; reply</p><p>Second paragraph</p>"}
+}

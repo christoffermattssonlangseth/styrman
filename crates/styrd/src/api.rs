@@ -2639,10 +2639,8 @@ impl Connection {
                 let d = self.daemon.clone();
                 let device = self.device.to_string();
                 let brief =
-                    tokio::task::spawn_blocking(move || d.morning_brief(since_ms, Some(&device)))
+                    d.morning_brief_with_mail(since_ms, Some(device), true)
                         .await
-                        .map_err(anyhow::Error::from)
-                        .and_then(|r| r)
                         .map(|brief| ServerMsg::MorningBrief { brief });
                 self.orchestration_reply(tx, brief).await
             }

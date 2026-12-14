@@ -32,7 +32,12 @@ pub struct MorningBrief {
     /// Open human tasks other than legacy decks, in due order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<crate::task::TaskSummary>,
+    /// Direct, unread inbox mail. Only the owner receives these headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mail: Vec<MailNeed>,
 }
+
+pub use crate::mail::MailNeed;
 
 /// A night run that finished: its notebook or report in one line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +128,7 @@ impl MorningBrief {
             && self.jobs.is_empty()
             && self.nights.is_empty()
             && self.tasks.is_empty()
+            && self.mail.is_empty()
     }
 
     /// "3 jobs ran: 2 changes to review, 1 failed", or None without runs.
@@ -190,6 +196,11 @@ impl MorningBrief {
         }
         for n in &self.nights {
             parts.push(n.headline.clone());
+        }
+        match self.mail.len() {
+            0 => {}
+            1 => parts.push("1 email needs you".to_owned()),
+            n => parts.push(format!("{n} emails need you")),
         }
         if parts.is_empty() {
             "All quiet".to_owned()

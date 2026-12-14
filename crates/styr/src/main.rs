@@ -35,6 +35,7 @@ mod fixes;
 mod menu_probe;
 mod net;
 mod jobs;
+mod mail;
 mod forms;
 mod night;
 mod restart;
@@ -158,6 +159,11 @@ enum Cmd {
         hours: Option<u32>,
         #[arg(long)]
         json: bool,
+    },
+    /// Search and read connected mailboxes.
+    Mail {
+        #[command(subcommand)]
+        action: mail::MailCmd,
     },
     /// Each agent's budget: % used and reset time per window (5-hour, weekly), from
     /// Karv's export, Codex's logs and the limit messages agents show; source and age of each.
@@ -1016,7 +1022,11 @@ fn client() -> Client {
 }
 
 fn call(req: Request) -> Result<Response> {
-    client().call(&req).map_err(|e| {
+    call_with_timeout(req, Some(std::time::Duration::from_secs(5)))
+}
+
+fn call_with_timeout(req: Request, timeout: Option<std::time::Duration>) -> Result<Response> {
+    client().with_timeout(timeout).call(&req).map_err(|e| {
         if e.is_not_running() {
             anyhow::anyhow!("{e}\nstart it with `styrd` (or load the launchd agent, see README)")
         } else {
@@ -1530,6 +1540,7 @@ fn main() -> Result<()> {
         Cmd::Usage { json, action: None } => usage(json)?,
         Cmd::Agents { json } => agents(json)?,
         Cmd::Brief { hours, json } => brief(hours, json)?,
+        Cmd::Mail { action } => mail::run(action)?,
         Cmd::Config {
             key,
             value,
@@ -2835,7 +2846,13 @@ fn push(action: PushCmd) -> Result<()> {
 /// `styr brief`: the morning brief.
 fn brief(hours: Option<u32>, json: bool) -> Result<()> {
     let since_ms = hours.map(|h| styr_core::event::now_ms() - i64::from(h) * 3600 * 1000);
-    let Response::MorningBrief { brief } = call(Request::MorningBrief { since_ms })? else {
+    let Response::MorningBrief { brief } = call_with_timeout(
+        Request::MorningBrief {
+            since_ms,
+            include_mail: mail::caller().is_none(),
+        },
+        Some(std::time::Duration::from_secs(20)),
+    )? else {
         anyhow::bail!("unexpected reply from styrd");
     };
     if json {
@@ -2897,6 +2914,14 @@ fn brief_text(b: &styr_core::morning::MorningBrief, now_ms: i64) -> String {
                 w.title,
                 ago(now_ms - w.since_ms)
             );
+        }
+    }
+    if !b.mail.is_empty() {
+        let _ = writeln!(out, "\nMail that needs you");
+        for message in &b.mail {
+            let from = mail::from(message);
+            let age = ago(now_ms - message.received_ms);
+            let _ = writeln!(out, "  {from} · {} ({age} ago)\n    {}", message.subject, message.id);
         }
     }
     if !b.tasks.is_empty() {
@@ -3533,6 +3558,7 @@ mod tests {
             jobs: vec![],
             nights: vec![],
             tasks: vec![],
+            mail: vec![],
         };
         let text = brief_text(&b, now);
         assert!(
@@ -3545,6 +3571,22 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Broke"));
+
+        let b = MorningBrief {
+            mail: vec![MailNeed {
+                account: "outlook:owner@example.test".into(),
+                from_name: "Sofia".into(),
+                from_address: "sofia@example.test".into(),
+                subject: "Can you review this?".into(),
+                received_ms: now - 60_000,
+                id: "outlook:owner@example.test:message".into(),
+            }],
+            ..b
+        };
+        let text = brief_text(&b, now);
+        assert!(text.contains("1 email needs you"));
+        assert!(text.contains("Mail that needs you\n  Sofia <sofia@example.test> · Can you review this? (1m ago)"));
+        assert!(text.contains("outlook:owner@example.test:message"));
     }
 
     #[test]
@@ -3556,6 +3598,27 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn mail_commands_parse() {
+        let cli = Cli::try_parse_from(["styr", "mail", "search", "subject:invoice"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Mail { action: mail::MailCmd::Search { limit: 20, account: None, .. } }
+        ));
+        for args in [
+            &["styr", "mail", "add", "gmail", "--client-id", "id", "--client-secret-file", "/tmp/gmail-secret"][..],
+            &["styr", "mail", "add", "outlook", "--client-id", "id", "--tenant", "org"],
+            &["styr", "mail", "list"],
+            &["styr", "mail", "remove", "gmail:person@example.test"],
+            &["styr", "mail", "read", "gmail:person@example.test:message", "--json"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from([
+            "styr", "mail", "add", "gmail", "--client-id", "id", "--client-secret", "secret",
+        ]).is_err());
     }
 
     #[test]
