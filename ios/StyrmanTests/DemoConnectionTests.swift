@@ -162,6 +162,37 @@ struct DaemonReconnectTests {
         #expect(first.pings.count == 5)
     }
 
+    @Test func framesArrivingAfterAPingKeepTheSocketWhileItsPongIsQueued() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.heartbeatInterval = .seconds(60)
+        connection.pingTimeout = .milliseconds(60)
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        first.hello()
+        try await wait { connection.state == .connected }
+        // Coming back probes strictly; the pong never comes, but history keeps arriving.
+        connection.appEnteredBackground()
+        connection.appResumed()
+        try #require(first.pings.count == 1)
+        for _ in 0..<6 {
+            first.sessions(a: 1, b: 1)
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(!first.closed)
+        #expect(test.sockets.count == 1)
+        #expect(connection.state == .connected)
+
+        // Silence after a ping still means a dead socket.
+        connection.appEnteredBackground()
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        #expect(first.closed)
+    }
+
     @Test func pathChangeWhileConnectedKeepsAHealthySocket() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }

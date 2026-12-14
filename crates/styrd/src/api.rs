@@ -58,7 +58,10 @@ async fn until_stopped(stop: &mut watch::Receiver<bool>) {
 }
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const PHONE_IDLE: Duration = Duration::from_secs(60);
-const PHONE_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+// A slow phone (a big history to decode, a weak network) can take a while to read a
+// frame; a gone phone is caught by `PHONE_IDLE` on the reading side. 20 s cut off busy
+// iPhones that then reconnected and asked for the same history again.
+const PHONE_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct ApiConfig {

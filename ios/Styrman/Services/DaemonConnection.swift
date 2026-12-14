@@ -319,6 +319,9 @@ final class DaemonConnection {
     #endif
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
     @ObservationIgnored private var probeID: UUID?
+    /// When the socket last delivered a frame. Frames arriving after a ping prove the
+    /// connection is alive even if its pong is still queued behind them (big history).
+    @ObservationIgnored private var lastFrameAt: ContinuousClock.Instant?
     @ObservationIgnored var heartbeatInterval: Duration = .seconds(25)
     @ObservationIgnored var pingTimeout: Duration = .seconds(3)
     /// A periodic ping that timed out once: the next one decides. A slow mobile or
@@ -621,10 +624,16 @@ final class DaemonConnection {
         let id = UUID()
         probeID = id
         let timeout = pingTimeout
+        let sentAt = ContinuousClock.now
         heartbeat = Task { [weak self, weak socket] in
             do { try await Task.sleep(for: timeout) } catch { return }
-            guard let socket else { return }
-            self?.finishProbe(id, socket: socket, ok: false, timedOut: !strict)
+            guard let self, let socket else { return }
+            if let last = self.lastFrameAt, last > sentAt {
+                // Data kept arriving: the Mac is busy sending, not gone.
+                self.finishProbe(id, socket: socket, ok: true)
+            } else {
+                self.finishProbe(id, socket: socket, ok: false, timedOut: !strict)
+            }
         }
         socket.ping { [weak self, weak socket] ok in
             Task { @MainActor in
@@ -698,6 +707,7 @@ final class DaemonConnection {
             while !Task.isCancelled {
                 let text = try await socket.receiveText()
                 guard !Task.isCancelled else { return greeted }
+                if text != nil { lastFrameAt = .now }
                 // Decode off the main actor so big history pages don't stall switching.
                 // Skip an unreadable frame so it can't cause repeated reconnects.
                 guard let text, let (decoded, frame) = await frameDecoder.decode(text) else { continue }
