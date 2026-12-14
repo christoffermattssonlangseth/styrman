@@ -200,7 +200,7 @@ async fn phone_allows_once_and_always() {
     assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
     answer(&mut ws, &sid, &req, "allow").await;
     let msg = expect_error(&mut ws).await;
-    assert!(msg.contains("no longer"), "{msg}");
+    assert!(msg.contains("already answered or closed"), "{msg}");
     d.stop().await;
 }
 
@@ -258,7 +258,8 @@ async fn hook_going_away_means_answered_in_the_terminal() {
     );
     // The phone can no longer answer it.
     answer(&mut ws, &sid, &req, "allow").await;
-    assert!(expect_error(&mut ws).await.contains("no longer"));
+    let msg = expect_error(&mut ws).await;
+    assert!(msg.contains("already answered or closed"), "{msg}");
     d.stop().await;
 }
 
