@@ -729,6 +729,11 @@ enum TaskCmd {
     },
     /// Cancel an open human task.
     Cancel { id: String },
+    /// Manage HTTP posting tokens from the owner shell.
+    Token {
+        #[command(subcommand)]
+        action: TaskTokenCmd,
+    },
     /// Queue a task for a folder (the current folder by default).
     Add {
         #[arg(long)]
@@ -741,6 +746,16 @@ enum TaskCmd {
     Done { id: String, summary: Option<String> },
     /// Mark an assigned task failed.
     Fail { id: String, why: String },
+}
+
+#[derive(Subcommand)]
+enum TaskTokenCmd {
+    /// Create a posting token and print its credentials once.
+    Create { name: String },
+    /// List active posting token names.
+    List,
+    /// Revoke a posting token by name.
+    Revoke { name: String },
 }
 
 fn absolute_folder(folder: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
@@ -1311,6 +1326,7 @@ fn main() -> Result<()> {
             None => human_task::create(folder, kind, to, team, due, notify, labels, json)?,
             Some(TaskCmd::Wait { id, timeout, json }) => human_task::wait(id, timeout, json)?,
             Some(TaskCmd::Cancel { id }) => human_task::cancel(id)?,
+            Some(TaskCmd::Token { action }) => human_task::token(action)?,
 
             Some(TaskCmd::Add { folder, text }) => {
                 let folder = absolute_folder(folder)?.to_string_lossy().into_owned();

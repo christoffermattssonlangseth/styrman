@@ -443,8 +443,16 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             "/v1/nights/{id}/dead_ends/{n}/{action}",
             post(night_api::dead_end),
         )
-        .route("/v1/tasks", get(task_api::list))
-        .route("/v1/tasks/{id}", get(task_api::detail))
+        .route(
+            "/v1/tasks",
+            post(task_api::post)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+                .get(task_api::list),
+        )
+        .route(
+            "/v1/tasks/{id}",
+            get(task_api::detail).delete(task_api::cancel_posted),
+        )
         .route("/v1/tasks/{id}/items/{n}/image", get(task_api::asset))
         .route("/v1/tasks/{id}/answers", post(task_api::answer).layer(axum::extract::DefaultBodyLimit::max(65536)))
         .route("/v1/tasks/{id}/claim", post(task_api::claim))
@@ -1043,6 +1051,16 @@ fn authenticated_device(st: &AppState, headers: &HeaderMap) -> Result<String, Re
     }
     match bearer(headers).and_then(|t| st.daemon.authenticate(t)) {
         Some(device) => Ok(device),
+        // A posting token on a phone route is a misconfigured poster, not a
+        // login attempt: refuse it without locking out the phones.
+        None if bearer(headers)
+            .is_some_and(|t| t.starts_with(crate::daemon::task::posting::TOKEN_PREFIX)) =>
+        {
+            Err(error(
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid device token",
+            ))
+        }
         None => {
             st.daemon.auth_throttle.failed();
             Err(error(

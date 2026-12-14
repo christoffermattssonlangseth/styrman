@@ -4016,6 +4016,49 @@ impl Daemon {
                         answers_path: Some(answers_path),
                     })
             }
+            Request::TaskTokenCreate { name, launch_id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    anyhow::ensure!(
+                        launch_id.is_none(),
+                        "only the machine owner may manage task tokens"
+                    );
+                    let (token, signing_key) = d.create_task_token(&name)?;
+                    Ok(Response::TaskTokenCreated { token, signing_key })
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            }
+            Request::TaskTokenList { launch_id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    anyhow::ensure!(
+                        launch_id.is_none(),
+                        "only the machine owner may manage task tokens"
+                    );
+                    Ok(Response::TaskTokens {
+                        names: d.lock().store.task_token_names()?,
+                    })
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            }
+            Request::TaskTokenRevoke { name, launch_id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    anyhow::ensure!(
+                        launch_id.is_none(),
+                        "only the machine owner may manage task tokens"
+                    );
+                    d.lock().store.revoke_task_token(&name)?;
+                    Ok(Response::Ok)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            }
             Request::HumanTaskCancel { id, launch_id } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || d.cancel_task(&id, launch_id.as_deref()))

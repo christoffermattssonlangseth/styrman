@@ -317,8 +317,95 @@ Older clients may ignore these additive fields. `DeckSummary`, deck URLs and
 swipe answer lines are unchanged. For older deck clients, an expired human
 swipe is presented as cancelled; ordinary legacy decks do not expire.
 
+### Post tasks over HTTP
+
+From the machine owner's shell, create a named posting token for each integration.
+
+```sh
+styr task token create pictor
+styr task token list
+styr task token revoke pictor
+```
+
+Create prints a JSON object with `token` and `signing_key` once. Save the token
+for API requests and the signing key for your callback receiver. List prints
+active names. Revoking a name immediately invalidates its token for new API
+requests. A replacement token with the same name starts with an empty task
+scope. Existing tasks and their callbacks follow their normal lifecycle.
+
+Send `Authorization: Bearer <token>` with each request to the daemon.
+
+| Method and path | Response |
+|---|---|
+| `POST /v1/tasks` | `201` with the new TaskSummary |
+| `GET /v1/tasks/{id}` | TaskSummary with an `answers` array |
+| `DELETE /v1/tasks/{id}` | Cancels an open task and returns TaskSummary with an `answers` array. Repeated requests return the existing closed state. |
+
+The posting token can read and cancel only tasks created with that same token.
+An unknown or out-of-scope task returns `404`. Invalid or revoked posting
+credentials return `401`. POST and DELETE also return `401` for paired device
+credentials.
+
+The JSON body requires `type` (`pick`, `compare`, `form`, `approve` or
+`swipe`), `title`, `source` and `items`. Use the item objects from
+[Items and answers](#items-and-answers). Optional `files` maps relative paths to
+standard base64 strings. Paths can include subdirectories. Metadata filenames
+and `answers.jsonl` at the root are reserved. The request body is capped at
+32 MB, including base64, with at most 256 files and 512-byte paths. The CLI's
+limits apply to items and referenced files, including 1–500 items and at most
+2 MB per image. Each token can have at most 50 open tasks; they do not count
+against the owner's own `styr task` limit.
+
+The optional fields `to` and `team` are mutually exclusive. `due` accepts
+RFC 3339 with a timezone or Unix milliseconds as a number or string. `labels`
+uses the same direction string as `--labels` for swipe tasks. The daemon routes
+the task as a local owner-shell post, including the agents-to-people opt-in and
+workspace membership rules. It writes the folder to
+`<STYR_HOME>/posted-tasks/<id>/` and prunes it with the task record after 30 days
+in a closed state.
+
+```sh
+curl -sS --fail-with-body "$STYR_URL/v1/tasks" \
+  -H "Authorization: Bearer $STYR_TASK_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "type": "pick",
+    "title": "Select a rendering",
+    "source": "Pictor",
+    "items": [{"id":"render","options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}],
+    "callback_url": "https://pictor.example/styrman/task-closed"
+  }'
+```
+
+Set `STYR_URL` to the daemon's HTTP or HTTPS base URL and
+`STYR_TASK_TOKEN` to the token from create. Omit `callback_url` if you
+plan to poll.
+
+#### Closure callbacks
+
+The daemon sends an asynchronous JSON POST to the optional HTTP or HTTPS
+`callback_url` when the task closes. The body contains `id`, `state` (`done`,
+`cancelled` or `expired`), `title`, `answers` and `sent_ms` (when this
+attempt was sent, in Unix milliseconds; it is covered by the signature, so
+reject old values to stop replays). The latter contains the
+`answers.jsonl` objects in log order, including edits and undos, as do the
+posting-token GET and DELETE responses.
+
+Verify `X-Styrman-Signature: sha256=<hex>` using HMAC-SHA256. Decode
+`signing_key` from hex to bytes, calculate the HMAC over the exact request
+body bytes before parsing the JSON, and compare the signatures in constant
+time. Use HTTPS for a receiver across an untrusted network.
+
+Return any 2xx status to acknowledge delivery. The daemon attempts delivery
+at closure and retries a failure after about one minute and again nine minutes
+later. Each request has a 10-second timeout. The daemon records delivery,
+remaining retries or final failure across restarts. A crash during an
+in-flight request records failure on restart because its outcome is unknown.
+Deduplicate by task ID to account for a timeout or a lost response during
+normal retries. Redirects are disabled.
+
 ### Later phases
 
 Markup/drawing, watched drop folders,
-HTTP/agent-tool posting, quality controls (gold items, agreement, random order,
+quality controls (gold items, agreement, random order,
 provenance), and the training loop with night runs remain follow-up work.

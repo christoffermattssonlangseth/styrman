@@ -62,6 +62,8 @@ pub(super) struct Record<T = ItemSpec> {
     pub(super) closed_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) closed_state: Option<DeckState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) posting: Option<super::task::posting::Posting>,
 }
 
 fn zero_attempts(n: &u8) -> bool {
@@ -567,6 +569,7 @@ impl Daemon {
             cancelled: false,
             items,
             task: None,
+            posting: None,
             notified: false,
             notify_failed: false,
             notify_attempts: 0,

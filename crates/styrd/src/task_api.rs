@@ -1,9 +1,12 @@
-//! Additive phone HTTP API for human tasks.
-use super::{AppState, Need, authed, error, team_reply};
-use crate::daemon::task::ClosedTaskPage;
+//! Phone and posting-token HTTP API for human tasks.
+use super::{AppState, Need, authed, bearer, error, team_reply};
+use crate::daemon::task::{
+    ClosedTaskPage,
+    posting::{PostTask, PostingToken, TOKEN_PREFIX},
+};
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -11,6 +14,69 @@ use styr_core::{
     task::TaskAnswer,
     team::{ClaimItemRequest, HandOffRequest, UnclaimItemRequest},
 };
+
+async fn posting_auth(st: &AppState, headers: &HeaderMap) -> Result<PostingToken, Response> {
+    let unauthorized = || error(StatusCode::UNAUTHORIZED, "missing or invalid posting token");
+    let raw = bearer(headers)
+        .filter(|t| t.starts_with(TOKEN_PREFIX))
+        .ok_or_else(unauthorized)?
+        .to_owned();
+    let daemon = st.daemon.clone();
+    match tokio::task::spawn_blocking(move || daemon.authenticate_task_token(&raw)).await {
+        Ok(Ok(Some(token))) => Ok(token),
+        Ok(Ok(None)) => Err(unauthorized()),
+        _ => Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not authenticate posting token",
+        )),
+    }
+}
+
+pub(super) async fn post(State(st): State<AppState>, request: Request) -> Response {
+    let token = match posting_auth(&st, request.headers()).await {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let Json(task) = match Json::<PostTask>::from_request(request, &st).await {
+        Ok(task) => task,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let daemon = st.daemon.clone();
+    match tokio::task::spawn_blocking(move || daemon.post_task(token, task)).await {
+        Ok(Ok(summary)) => {
+            let push = summary.clone();
+            tokio::spawn(async move { st.daemon.push_task(&push).await });
+            (
+                StatusCode::CREATED,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(summary),
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not post task"),
+    }
+}
+
+async fn posted_detail(st: AppState, headers: HeaderMap, id: String, cancel: bool) -> Response {
+    let token = match posting_auth(&st, &headers).await {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    match tokio::task::spawn_blocking(move || st.daemon.posted_task(&token, &id, cancel)).await {
+        Ok(Ok(Some(task))) => ([(header::CACHE_CONTROL, "no-store")], Json(task)).into_response(),
+        Ok(Ok(None)) => error(StatusCode::NOT_FOUND, "task not found"),
+        _ => error(StatusCode::INTERNAL_SERVER_ERROR, "could not access posted task"),
+    }
+}
+
+pub(super) async fn cancel_posted(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    posted_detail(st, headers, id, true).await
+}
 
 #[derive(serde::Deserialize)]
 pub(super) struct ListQuery {
@@ -70,6 +136,9 @@ pub(super) async fn detail(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if bearer(&headers).is_some_and(|t| t.starts_with(TOKEN_PREFIX)) {
+        return posted_detail(st, headers, id, false).await;
+    }
     let (_, person) = match authed(&st, &headers, Need::Read, None) {
         Ok(a) => a,
         Err(r) => return r,

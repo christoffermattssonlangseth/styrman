@@ -9,6 +9,27 @@ use styr_core::ipc::{Request, Response};
 use styr_core::phone::{AllowRule, ClientMsg};
 
 #[test]
+fn task_posting_token_ipc() {
+    let rows = [
+        json!({"op":"task_token_create","name":"poster","launch_id":null}),
+        json!({"op":"task_token_list","launch_id":null}),
+        json!({"op":"task_token_revoke","name":"poster","launch_id":"managed"}),
+    ];
+    for row in rows {
+        let request: Request = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), row);
+    }
+    let rows = [
+        json!({"result":"task_token_created","token":"st1.example","signing_key":"1234"}),
+        json!({"result":"task_tokens","names":["poster"]}),
+    ];
+    for row in rows {
+        let response: Response = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), row);
+    }
+}
+
+#[test]
 fn allow_rule_worktrees_wire_shape() {
     let old = json!({
         "id": 3, "repo": "/r", "repo_name": "r", "kind": "execute",

@@ -157,9 +157,16 @@ pub async fn run_with_adapters(
         if let Err(error) = daemon.recover_usage_queue() {
             tracing::warn!(%error, "could not recover queued usage starts");
         }
+        let d = daemon.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = d.recover_posted_tasks() {
+                tracing::warn!(%error, "could not recover posted tasks");
+            }
+        }).await;
         // Start the notifier alongside listeners, not after slow maintenance.
         let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
         let task_deadlines = tokio::spawn(daemon.clone().run_task_deadlines(stop_rx.clone()));
+        let task_callbacks = tokio::spawn(daemon.clone().run_task_callbacks(stop_rx.clone()));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let api = tokio::spawn(api::run_listeners_ready(
             daemon.clone(), api_cfg, stop_rx.clone(), initial, Some(ready_tx),
@@ -237,6 +244,7 @@ pub async fn run_with_adapters(
         let _ = api.await;
         let _ = notifier.await;
         let _ = task_deadlines.await;
+        let _ = task_callbacks.await;
         // Every change to the prompt queues is in the store before stopping.
         daemon.flush_queues();
         daemon.shells.shutdown();

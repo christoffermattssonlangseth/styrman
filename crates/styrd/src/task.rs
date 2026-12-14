@@ -24,9 +24,13 @@ use styr_core::{
     team::ClaimKind,
 };
 
+#[path = "task_posting.rs"]
+pub(crate) mod posting;
+
 const RETAIN_MS: i64 = 30 * 86400_000;
 const MAX_OPEN: usize = 500;
 const MAX_OPEN_PER_POSTER: usize = 100;
+const MAX_OPEN_PER_TOKEN: usize = 50;
 const MAX_NOTIFY_ATTEMPTS: u8 = 5;
 const HOUR_MS: i64 = 3_600_000;
 const PROMPT_ANSWERS_BYTES: usize = 4096;
@@ -77,6 +81,7 @@ pub(super) struct Tasks {
     pushes: Mutex<HashMap<String, Vec<TaskSummary>>>,
     changed: Arc<Mutex<ChangeGate>>,
     deadlines_changed: tokio::sync::Notify,
+    callbacks_changed: tokio::sync::Notify,
 }
 
 /// Throttle for `BusMsg::HumanTasksChanged`: the first change goes out at
@@ -691,6 +696,7 @@ impl Daemon {
                 poster_session: r.poster_session,
                 closed_ms: r.closed_ms,
                 closed_state: r.closed_state,
+                posting: r.posting,
             });
         }
         let r: Record<TaskItem> = self.record(id)?;
@@ -710,20 +716,31 @@ impl Daemon {
             .collect())
     }
     // Called under operation so concurrent posts cannot both pass the limits.
-    fn check_task_limits(&self, route: &TaskRoute, poster: Option<&str>) -> Result<()> {
+    fn check_task_limits(
+        &self,
+        route: &TaskRoute,
+        poster: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<()> {
         let mut route_open = 0;
         let mut poster_open = 0;
+        let mut token_open = 0;
         for r in self.task_records()? {
             let same_route = &r.options().route == route;
             // Ordinary legacy decks never had a poster or a per-poster limit.
-            let same_poster = r.is_human_task() && r.poster.as_deref() == poster;
-            if !(same_route || same_poster)
+            // A posting token counts on its own, not as the owner's CLI tasks.
+            let task_token = r.posting.as_ref().map(|p| p.token_id.as_str());
+            let same_poster =
+                r.is_human_task() && task_token.is_none() && r.poster.as_deref() == poster;
+            let same_token = token.is_some() && task_token == token;
+            if !(same_route || same_poster || same_token)
                 || r.progress(self.task_count(&r, false)).state != DeckState::Open
             {
                 continue;
             }
             route_open += usize::from(same_route);
             poster_open += usize::from(same_poster);
+            token_open += usize::from(same_token);
         }
         ensure!(
             route_open < MAX_OPEN,
@@ -732,6 +749,10 @@ impl Daemon {
         ensure!(
             poster_open < MAX_OPEN_PER_POSTER,
             "poster already has {MAX_OPEN_PER_POSTER} open tasks"
+        );
+        ensure!(
+            token_open < MAX_OPEN_PER_TOKEN,
+            "posting token already has {MAX_OPEN_PER_TOKEN} open tasks"
         );
         Ok(())
     }
@@ -758,9 +779,20 @@ impl Daemon {
     pub(super) fn create_task_as(
         self: &std::sync::Arc<Self>,
         folder: &Path,
+        options: TaskOptions,
+        labels: DeckLabels,
+        launch_id: Option<&str>,
+    ) -> Result<TaskSummary> {
+        self.create_task_with_posting(folder, options, labels, launch_id, None)
+    }
+
+    fn create_task_with_posting(
+        self: &Arc<Self>,
+        folder: &Path,
         mut options: TaskOptions,
         labels: DeckLabels,
         launch_id: Option<&str>,
+        posting: Option<(String, posting::Posting)>,
     ) -> Result<TaskSummary> {
         let _operation = self.tasks.operation.lock().unwrap();
         self.init_pending()?;
@@ -787,7 +819,8 @@ impl Daemon {
             let has_task_meta = folder.join("task.json").try_exists()?;
             Ok(((folder, items, has_task_meta), None))
         })?;
-        if options.kind == TaskType::Swipe
+        if posting.is_none()
+            && options.kind == TaskType::Swipe
             && options.route == TaskRoute::Me
             && options.due_ms.is_none()
             && options.notify.is_none()
@@ -795,7 +828,7 @@ impl Daemon {
             && items.iter().all(|i| i.prompt.is_none())
             && self.lock().store.team_mode()? == Mode::Personal
         {
-            self.check_task_limits(&TaskRoute::Me, None)?;
+            self.check_task_limits(&TaskRoute::Me, None, None)?;
             let deck = self.create_deck_record(
                 &folder,
                 labels,
@@ -920,9 +953,15 @@ impl Daemon {
             ensure!(options.route == TaskRoute::Me, "routing requires team mode");
         }
         drop(g);
-        self.check_task_limits(&options.route, poster.as_deref())?;
+        let token = posting.as_ref().map(|(_, p)| p.token_id.as_str());
+        let check_poster = if token.is_some() { None } else { poster.as_deref() };
+        self.check_task_limits(&options.route, check_poster, token)?;
+        let (id, posting) = match posting {
+            Some((id, posting)) => (id, Some(posting)),
+            None => (styr_core::ids::RequestId::generate().to_string(), None),
+        };
         let r = Record {
-            id: styr_core::ids::RequestId::generate().to_string(),
+            id,
             title: meta.title.unwrap_or_else(|| {
                 folder
                     .file_name()
@@ -948,6 +987,7 @@ impl Daemon {
             poster_session: caller.as_ref().map(|s| s.id.clone()),
             closed_ms: None,
             closed_state: None,
+            posting,
         };
         self.save_deck(&r)?;
         self.tasks_queue_changed();
@@ -991,9 +1031,16 @@ impl Daemon {
                 }
             }));
             self.save_deck(r)?;
-            self.tasks_queue_changed();
+            self.task_closed(r);
         }
         Ok(())
+    }
+
+    fn task_closed(&self, r: &Record<TaskItem>) {
+        if r.posting.as_ref().is_some_and(|p| p.has_pending_callback()) {
+            self.tasks.callbacks_changed.notify_one();
+        }
+        self.tasks_queue_changed();
     }
 
     pub fn task_detail(&self, id: &str, person: Option<&Person>) -> Result<TaskDetail> {
@@ -1502,12 +1549,19 @@ impl Daemon {
             });
             if now.saturating_sub(closed) >= RETAIN_MS
                 && (r.options().notify.is_none() || r.notified || r.notify_failed)
+                && !r.posting.as_ref().is_some_and(|p| p.has_pending_callback())
             {
                 // Clear the claim (and its cascading notes) before unlinking
                 // the record. A store error must not leave an orphan claim.
                 let Ok(cleared) = self.lock().store.clear_claim(r.claim_kind(), &r.id) else {
                     continue;
                 };
+                if r.posting.is_some()
+                    && let Err(error) = self.remove_posted_folder(&r.id)
+                {
+                    tracing::warn!(task = %r.id, %error, "could not prune posted task folder");
+                    continue;
+                }
                 let removed = std::fs::remove_file(dir.join(format!("{}.json", r.id))).is_ok();
                 if removed {
                     self.remove_pending(&r.id);
@@ -1520,7 +1574,7 @@ impl Daemon {
                 r.closed_ms = Some(closed);
                 r.closed_state = Some(state);
                 if self.save_deck(&r).is_ok() {
-                    self.tasks_queue_changed();
+                    self.task_closed(&r);
                 }
             }
         }
@@ -1560,15 +1614,21 @@ impl Daemon {
         drop(g);
         if r.task.is_none() {
             self.cancel_deck_record(id)?;
+            self.tasks_queue_changed();
         } else {
-            r.cancelled = true;
-            r.closed_state = Some(DeckState::Cancelled);
-            r.closed_ms = Some(now_ms());
-            self.save_deck(&r)?;
+            self.cancel_task_record(&mut r)?;
         }
         drop(operation);
-        self.tasks_queue_changed();
         self.task_status(id)
+    }
+
+    fn cancel_task_record(&self, r: &mut Record<TaskItem>) -> Result<()> {
+        r.cancelled = true;
+        r.closed_state = Some(DeckState::Cancelled);
+        r.closed_ms = Some(now_ms());
+        self.save_deck(r)?;
+        self.task_closed(r);
+        Ok(())
     }
 
     pub(crate) async fn push_task(self: &std::sync::Arc<Self>, summary: &TaskSummary) {

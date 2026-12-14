@@ -443,6 +443,17 @@ pub enum Request {
     HumanTaskStatus {
         id: String,
     },
+    TaskTokenCreate {
+        name: String,
+        launch_id: Option<String>,
+    },
+    TaskTokenList {
+        launch_id: Option<String>,
+    },
+    TaskTokenRevoke {
+        name: String,
+        launch_id: Option<String>,
+    },
     /// Open a card deck from a folder with `items.json` (`styr deck`).
     DeckCreate {
         folder: std::path::PathBuf,
@@ -658,6 +669,13 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
+    TaskTokenCreated {
+        token: String,
+        signing_key: String,
+    },
+    TaskTokens {
+        names: Vec<String>,
+    },
     Projects {
         projects: Vec<crate::project::Project>,
     },
