@@ -45,6 +45,81 @@ import Testing
         #expect(visible.map(\.id) == ["wait-with-perm", "wait-newer"])
     }
 
+    @MainActor private func fixtureConnection() throws -> DaemonConnection {
+        DaemonConnection(fixtureCredentials: Credentials(
+            wsURL: try #require(URL(string: "ws://localhost/v1/ws")),
+            token: "test", deviceId: UUID().uuidString, host: "Test Mac"
+        ))
+    }
+
+    @MainActor @Test func projectingUncachedSessionsDoesNotCreateTimelines() throws {
+        let connection = try fixtureConnection()
+        let machines = Machines(offline: [connection])
+        let approval = try session("approval", status: "needs_approval", updatedMs: 1)
+        let sessions = [approval] + (try (1...200).map { i in
+            try session("session-\(i)", status: i.isMultiple(of: 2) ? "done" : "waiting", updatedMs: Int64(i))
+        })
+        // Project before the machine's independent preload of approvals and recent Done sessions.
+        connection.applyFixture(sessions: sessions)
+        defer { connection.applyFixture() }
+        try #require(sessions.allSatisfy { connection.existingTimeline(for: $0.id) == nil })
+
+        let projection = InboxProjection(
+            machines: machines, cleared: InboxCleared(), hiddenDeckIds: "", claimFilter: .all
+        )
+
+        #expect(projection.items.count == 101)
+        #expect(projection.items.first?.id == approval.id)
+        #expect(projection.openPermissions.isEmpty)
+        // A cache read is queued only after the new timeline is registered.
+        #expect(sessions.allSatisfy { connection.existingTimeline(for: $0.id) == nil })
+    }
+
+    @MainActor @Test func projectionPromotesOpenApprovalBeforeSummaryUpdates() throws {
+        let connection = try fixtureConnection()
+        let newer = try session("newer", status: "waiting", updatedMs: 5_000)
+        var asking = try session("asking", status: "waiting", updatedMs: 2_000)
+        asking.worker = true
+        let json = #"{"session":"asking","seq":1,"at_ms":2000,"source":"hook","kind":{"type":"permission_requested","request":"r1","call":null,"tool":{"name":"Bash","kind":"execute","title":"Run ls","input":{}},"reason":null,"options":[],"expires_at_ms":null}}"#
+        let event = try JSONDecoder().decode(Event.self, from: Data(json.utf8))
+        connection.applyFixture(sessions: [newer, asking], timelines: [asking.id: [event]])
+        let machines = Machines(offline: [connection])
+
+        let projection = InboxProjection(
+            machines: machines, cleared: InboxCleared(), hiddenDeckIds: "", claimFilter: .all
+        )
+
+        #expect(projection.items.map(\.id) == [asking.id, newer.id])
+        #expect(projection.openPermissions[asking.id]?.request == "r1")
+
+        let resolution = #"{"session":"asking","seq":2,"at_ms":2100,"source":"hook","kind":{"type":"permission_resolved","request":"r1","outcome":{"outcome":"cancelled"},"by":{"by":"terminal"}}}"#
+        let timeline = try #require(connection.existingTimeline(for: asking.id))
+        timeline.apply([try JSONDecoder().decode(Event.self, from: Data(resolution.utf8))])
+        let updated = InboxProjection(
+            machines: machines, cleared: InboxCleared(), hiddenDeckIds: "", claimFilter: .all
+        )
+        #expect(updated.items.map(\.id) == [newer.id])
+        #expect(updated.openPermissions.isEmpty)
+    }
+
+    @MainActor @Test func projectionKeepsHiddenDecksOutOfOpenDecks() throws {
+        let connection = try fixtureConnection()
+        let decks = ["hidden", "visible"].map { id in
+            DeckSummary(id: id, title: id, source: "Test", folder: "/tmp", state: .open,
+                        answered: 0, total: 1, createdMs: 1_000,
+                        labels: DeckLabels(right: "Keep", left: "Skip", up: nil))
+        }
+        connection.applyFixture(decks: decks)
+        let machines = Machines(offline: [connection])
+
+        let projection = InboxProjection(
+            machines: machines, cleared: InboxCleared(), hiddenDeckIds: "unknown\nhidden", claimFilter: .all
+        )
+
+        #expect(projection.openDeckEntries.map(\.deck.id) == ["visible"])
+        #expect(projection.hiddenDeckEntries.map(\.deck.id) == ["hidden"])
+    }
+
     @Test func markDoneHidesUntilUpdatedMsAdvancesAndPersists() throws {
         let defaults = freshDefaults()
         var cleared = InboxCleared.load(from: defaults)

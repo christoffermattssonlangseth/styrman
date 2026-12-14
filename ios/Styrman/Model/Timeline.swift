@@ -614,8 +614,11 @@ final class SessionTimeline {
     var openPermissions: [PermissionItem] {
         _ = permissionsRevision
         guard !restoredOffline, !permissionIndex.isEmpty else { return [] }
-        return permissionIndex.values.sorted().compactMap { i in
-            if i < storedItems.count, case .permission(_, let p) = storedItems[i], p.isOpen { return p }
+        return permissionIndex.values.filter { i in
+            if i < storedItems.count, case .permission(_, let p) = storedItems[i] { return p.isOpen }
+            return false
+        }.sorted().compactMap { i in
+            if case .permission(_, let p) = storedItems[i] { return p }
             return nil
         }
     }

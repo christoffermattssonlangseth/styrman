@@ -64,8 +64,10 @@ struct WaitingBar: View {
 
     var body: some View {
         let requests = WaitingRequest.all(in: machines)
+        let first = WaitingRequest.oldestVisible(requests, showingSession: showingSession)
+        let others = requests.count(where: { $0.session.id != showingSession }) - 1
         VStack(spacing: 0) {
-            if let first = WaitingRequest.oldestVisible(requests, showingSession: showingSession) {
+            if let first {
                 TimelineView(.periodic(from: .now, by: 15)) { context in
                     HStack(spacing: 8) {
                         AgentSquareAvatar(agent: first.session.agent, size: 24, radius: 6)
@@ -99,7 +101,6 @@ struct WaitingBar: View {
                                 .font(.caption)
                                 .accessibilityLabel("Open waiting session")
                         }
-                        let others = requests.filter { $0.session.id != showingSession }.count - 1
                         if others > 0 {
                             Button("+\(others) more", action: inbox)
                                 .font(.caption)
@@ -125,7 +126,7 @@ struct WaitingBar: View {
                 .transition(.opacity)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: WaitingRequest.oldestVisible(requests, showingSession: showingSession)?.identity)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: first?.identity)
     }
 }
 
