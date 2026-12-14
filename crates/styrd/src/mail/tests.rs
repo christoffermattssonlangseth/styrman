@@ -1150,3 +1150,44 @@ async fn abandoned_gmail_callback_expires() {
     assert!(callback.await.unwrap().is_err());
     assert!(TcpListener::bind(addr).await.is_ok());
 }
+
+#[test]
+fn an_owner_terminal_from_the_app_counts_as_the_owner_unless_an_agent_runs_in_it() {
+    // styrd (parent of the app terminal's shell) is this process, which counts
+    // as an agent on a plain walk.
+    let styrd = std::process::id();
+    const SHELL: u32 = 4_100_001;
+    const CLI: u32 = 4_100_002;
+    const AGENT_IN_SHELL: u32 = 4_100_003;
+    const AGENT_CLI: u32 = 4_100_004;
+    let peers = peer::Peers::default();
+    let tree = [
+        (SHELL, styrd, "zsh", false),
+        (CLI, SHELL, "styr", false),
+        (AGENT_IN_SHELL, SHELL, "claude", false),
+        (AGENT_CLI, AGENT_IN_SHELL, "styr", false),
+    ];
+    assert!(
+        peers
+            .processes
+            .set(
+                tree.into_iter()
+                    .map(|(pid, parent, name, agent_command)| {
+                        let process = peer::Process {
+                            id: peer::Identity { pid, started: (1, 0) },
+                            parent,
+                            name: name.into(),
+                            agent_command,
+                        };
+                        (pid, process)
+                    })
+                    .collect()
+            )
+            .is_ok()
+    );
+    let human = |o: peer::Origin| matches!(o, peer::Origin::Human);
+    assert!(!human(peers.origin(Some(CLI), &[])));
+    assert!(human(peers.origin_from(Some(CLI), &[], &[SHELL])));
+    assert!(!human(peers.origin_from(Some(AGENT_CLI), &[], &[SHELL])));
+    assert!(!human(peers.origin_from(Some(CLI), &[], &[styrd])));
+}

@@ -283,6 +283,15 @@ impl Shells {
         Ok(())
     }
 
+    /// The shell processes of open terminals whose owner passes `keep`.
+    pub(crate) fn pids_of(&self, keep: impl Fn(&str) -> bool) -> Vec<u32> {
+        lock(&self.map)
+            .values()
+            .filter(|s| !s.closed.load(Ordering::SeqCst) && keep(&s.owner))
+            .filter_map(|s| u32::try_from(s.pid).ok())
+            .collect()
+    }
+
     /// Close every terminal whose owner fails `keep` (access was revoked).
     pub(crate) fn close_unless(&self, keep: impl Fn(&str) -> bool) {
         let mut map = lock(&self.map);

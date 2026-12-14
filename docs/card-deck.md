@@ -47,6 +47,9 @@ device's name. The file is the source of truth: the daemon recounts it.
 - `POST /v1/decks/{id}/answers` `{"id": "s-0001", "label": "real"}` (`label` is one of the deck's
   labels or `"unset"`) → `{"answered": 13, "total": 40, "state": "open"}`
 - `POST /v1/decks/{id}/cancel` → `DeckSummary`
+- `POST /v1/decks/{id}/share` `{"expires_days": 7}` (1–30, optional) → `{"url", "expires_ms", "funnel": "on"|"off"|"unknown"}` (owner only)
+- `POST /v1/decks/{id}/unshare` → `{"revoked": true}` (owner only)
+- `POST /v1/decks/share/funnel` → `{"funnel": "on"}`, or 409 `{"error", "url"?}` when Tailscale needs the admin to allow Funnel (owner only)
 
 ```json
 {
@@ -83,7 +86,15 @@ result packages.
 
 ## Share a deck by link
 
-From the machine owner's shell, use the ID of a deck that isn't cancelled.
+From the app: open the deck and tap the share button, or long-press its card and
+choose **Share link…** (**Stop sharing** revokes its links). Only the machine's owner
+can (any paired phone in personal mode, an owner in team mode). If Tailscale Funnel
+is off, the app offers to turn it on; the first time, Tailscale may ask the tailnet
+admin to allow Funnel, and the app opens that page.
+
+From the machine owner's shell, or a terminal opened from the app, use the ID of a
+deck that isn't cancelled. Agent sessions are refused, also when an agent runs
+inside such a terminal.
 
 ```sh
 styr deck share <id> [--expires 7d] [--base-url URL] [--json]

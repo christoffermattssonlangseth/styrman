@@ -170,7 +170,7 @@ pub async fn run_with_adapters(
         let task_callbacks = tokio::spawn(daemon.clone().run_task_callbacks(stop_rx.clone()));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let deck_share = daemon::deck_share::start(
-            daemon.clone(), &paths.data_dir, api_cfg.share_port, stop_rx.clone(),
+            daemon.clone(), &paths.data_dir, api_cfg.share_port, api_cfg.tailscale, stop_rx.clone(),
         ).await;
         let api = tokio::spawn(api::run_listeners_ready(
             daemon.clone(), api_cfg, stop_rx.clone(), initial, Some(ready_tx),

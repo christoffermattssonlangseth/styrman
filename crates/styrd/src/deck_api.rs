@@ -5,6 +5,9 @@
 //! - `GET  /v1/decks/{id}/items/{n}/image`     → the image (`?context=1`: its context image)
 //! - `POST /v1/decks/{id}/answers` `{id,label}` → `DeckProgress`
 //! - `POST /v1/decks/{id}/cancel`              → `DeckSummary`
+//! - `POST /v1/decks/{id}/share` `{expires_days?}` → `{url, expires_ms, funnel}` (owner)
+//! - `POST /v1/decks/{id}/unshare`             → `{revoked: true}` (owner)
+//! - `POST /v1/decks/share/funnel`             → `{funnel: "on"}`, or 409 `{error, url?}` (owner)
 
 use super::{AppState, Need, authed, error};
 use axum::Json;
@@ -135,4 +138,127 @@ pub(super) async fn cancel(
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not cancel deck"))
+}
+
+/// Sharing a deck publishes it on the internet: the machine's owner only (any
+/// paired phone in personal mode, an owner in team mode).
+fn owner_only(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let (_, person) = authed(st, headers, Need::Read, None)?;
+    if person
+        .as_ref()
+        .is_some_and(|p| p.role != crate::policy::Role::Owner)
+    {
+        return Err(error(StatusCode::FORBIDDEN, "only the owner can share decks"));
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ShareBody {
+    #[serde(default)]
+    expires_days: Option<i64>,
+}
+
+pub(super) async fn share(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = owner_only(&st, &headers) {
+        return r;
+    }
+    let body: ShareBody = if body.is_empty() {
+        ShareBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(b) => b,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "expected {\"expires_days\": 1–30}"),
+        }
+    };
+    let days = body.expires_days.unwrap_or(7);
+    if !(1..=30).contains(&days) {
+        return error(StatusCode::BAD_REQUEST, "a link can last 1 to 30 days");
+    }
+    tokio::task::spawn_blocking(move || {
+        let expires_ms = styr_core::event::now_ms() + days * 86_400_000;
+        let (share, port) = match st.daemon.create_deck_link(id, expires_ms) {
+            Ok(created) => created,
+            Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        };
+        let token = share.token.clone().unwrap_or_default();
+        let cli = st
+            .daemon
+            .deck_share_tailscale()
+            .then(styr_core::tailscale::cli)
+            .flatten();
+        let dns = cli
+            .as_ref()
+            .and_then(|cli| styr_core::tailscale::state(cli))
+            .and_then(|s| s.dns_name);
+        let funnel = cli
+            .as_ref()
+            .and_then(|cli| styr_core::tailscale::funnel_on(cli, crate::daemon::deck_share::FUNNEL_PORT));
+        let base = match &dns {
+            Some(dns) => format!("https://{dns}:{}", crate::daemon::deck_share::FUNNEL_PORT),
+            None => format!("http://127.0.0.1:{port}"),
+        };
+        Json(serde_json::json!({
+            "url": format!("{base}/s/{token}"),
+            "expires_ms": share.expires_ms,
+            "funnel": match (dns.is_some(), funnel) {
+                (true, Some(true)) => "on",
+                (true, Some(false)) => "off",
+                _ => "unknown",
+            },
+        }))
+        .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not share deck"))
+}
+
+pub(super) async fn unshare(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = owner_only(&st, &headers) {
+        return r;
+    }
+    match tokio::task::spawn_blocking(move || st.daemon.revoke_deck_links(&id)).await {
+        Ok(Ok(())) => Json(serde_json::json!({"revoked": true})).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not stop sharing"),
+    }
+}
+
+/// Turn on Tailscale Funnel for the share listener, so links work from the internet.
+pub(super) async fn funnel(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = owner_only(&st, &headers) {
+        return r;
+    }
+    let Some(port) = st.daemon.deck_share_port() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "the deck share listener isn't running");
+    };
+    let tailscale = st.daemon.deck_share_tailscale();
+    tokio::task::spawn_blocking(move || {
+        let Some(cli) = tailscale.then(styr_core::tailscale::cli).flatten() else {
+            return error(StatusCode::CONFLICT, "Tailscale isn't available on the Mac");
+        };
+        let target = format!("http://127.0.0.1:{port}");
+        match styr_core::tailscale::enable_funnel(&cli, crate::daemon::deck_share::FUNNEL_PORT, &target) {
+            Ok(()) => {
+                tracing::info!("funnel turned on for deck links");
+                Json(serde_json::json!({"funnel": "on"})).into_response()
+            }
+            Err((message, url)) => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": message, "url": url})),
+            )
+                .into_response(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not turn on Funnel"))
 }

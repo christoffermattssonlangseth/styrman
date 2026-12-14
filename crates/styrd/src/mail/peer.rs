@@ -83,6 +83,13 @@ impl Peers {
     }
 
     pub fn origin(&self, pid: Option<u32>, known_agent_pids: &[u32]) -> Origin {
+        self.origin_from(pid, known_agent_pids, &[])
+    }
+
+    /// Like [`origin`](Self::origin), but a walk that reaches one of `owner_roots`
+    /// (the shell of a terminal the owner opened from the app, which styrd
+    /// started) stops there: the owner, unless an agent sat in between.
+    pub fn origin_from(&self, pid: Option<u32>, known_agent_pids: &[u32], owner_roots: &[u32]) -> Origin {
         let Some(mut pid) = pid.filter(|pid| *pid > 1) else {
             return Origin::Agent(None);
         };
@@ -113,6 +120,13 @@ impl Peers {
                 || process.agent_command
                 || known_agent_pids.contains(&pid)
                 || pid == std::process::id();
+            if owner_roots.contains(&pid) && pid != std::process::id() {
+                return if agent {
+                    Origin::Agent(launch)
+                } else {
+                    Origin::Human
+                };
+            }
             if process.parent == 1 {
                 return if agent {
                     Origin::Agent(launch)

@@ -477,6 +477,9 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             post(deck_api::answer).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route("/v1/decks/{id}/cancel", post(deck_api::cancel))
+        .route("/v1/decks/{id}/share", post(deck_api::share))
+        .route("/v1/decks/{id}/unshare", post(deck_api::unshare))
+        .route("/v1/decks/share/funnel", post(deck_api::funnel))
         .route(
             "/v1/speech",
             get(speech_status)

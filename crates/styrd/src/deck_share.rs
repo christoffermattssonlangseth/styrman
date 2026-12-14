@@ -74,6 +74,8 @@ impl Default for Limits {
 pub(super) struct ShareStore {
     path: PathBuf,
     port: Option<u16>,
+    /// The daemon uses Tailscale (off in tests): links get its DNS name and Funnel state.
+    tailscale: bool,
     entries: Mutex<Vec<Entry>>,
     limits: Mutex<Limits>,
 }
@@ -94,6 +96,7 @@ impl ShareStore {
         let store = Self {
             path,
             port,
+            tailscale: false,
             entries: Mutex::new(entries),
             limits: Mutex::new(Limits::default()),
         };
@@ -214,7 +217,38 @@ fn token_hash(token: &str) -> String {
     hex::encode(crate::auth::hash_secret(token))
 }
 
+/// The public HTTPS port Funnel serves deck links on.
+pub(crate) const FUNNEL_PORT: u16 = 8443;
+
 impl Daemon {
+    /// A new link for deck `id` (the caller has checked it's the owner).
+    pub(crate) fn create_deck_link(&self, id: String, expires_ms: i64) -> Result<(DeckShare, u16)> {
+        let store = self.deck_shares.get().context("deck share store unavailable")?;
+        let port = store.port.context("deck share listener unavailable")?;
+        let _operation = self.tasks.operation.lock().unwrap();
+        ensure!(usable(self.deck_summary(&id)?.state), "deck is closed");
+        let share = store.create(id, expires_ms)?;
+        tracing::info!(deck = %share.deck_id, "deck link created");
+        Ok((share, port))
+    }
+
+    pub(crate) fn revoke_deck_links(&self, id: &str) -> Result<()> {
+        self.deck_shares
+            .get()
+            .context("deck share store unavailable")?
+            .revoke(id)
+    }
+
+    /// Whether links may use Tailscale (its DNS name, Funnel).
+    pub(crate) fn deck_share_tailscale(&self) -> bool {
+        self.deck_shares.get().is_some_and(|s| s.tailscale)
+    }
+
+    /// The share listener's local port, when it runs.
+    pub(crate) fn deck_share_port(&self) -> Option<u16> {
+        self.deck_shares.get().and_then(|s| s.port)
+    }
+
     pub(super) fn handle_deck_share(
         &self,
         req: IpcRequest,
@@ -222,7 +256,7 @@ impl Daemon {
     ) -> Result<IpcResponse> {
         if matches!(req, IpcRequest::DeckShare { .. }) {
             ensure!(
-                self.mail_peer_is_human(peer_pid),
+                self.caller_is_owner(peer_pid),
                 "only the machine owner may share decks (run it from your own shell, outside an agent session)"
             );
         }
@@ -232,15 +266,11 @@ impl Daemon {
             .context("deck share store unavailable")?;
         match req {
             IpcRequest::DeckShare { id, expires_ms } => {
-                let port = store.port.context("deck share listener unavailable")?;
-                let _operation = self.tasks.operation.lock().unwrap();
-                ensure!(usable(self.deck_summary(&id)?.state), "deck is closed");
-                let share = store.create(id, expires_ms)?;
-                tracing::info!(deck = %share.deck_id, "deck link created");
+                let (share, port) = self.create_deck_link(id, expires_ms)?;
                 Ok(IpcResponse::DeckShared { share, port })
             }
             IpcRequest::DeckUnshare { id } => {
-                store.revoke(&id)?;
+                self.revoke_deck_links(&id)?;
                 Ok(IpcResponse::Ok)
             }
             IpcRequest::DeckShares => Ok(IpcResponse::DeckShares {
@@ -256,6 +286,7 @@ pub(crate) async fn start(
     daemon: Arc<Daemon>,
     dir: &FsPath,
     port: u16,
+    tailscale: bool,
     mut stop: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
     let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
@@ -270,7 +301,7 @@ pub(crate) async fn start(
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port());
     let store = match ShareStore::load(dir, port) {
-        Ok(store) => store,
+        Ok(store) => ShareStore { tailscale, ..store },
         Err(error) => {
             tracing::warn!(%error, "could not load deck share store");
             return None;

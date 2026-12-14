@@ -670,6 +670,11 @@ pub(super) fn team_owner(store: &Store) -> Result<Option<String>> {
 
 impl Daemon {
     fn mail_origin(&self, pid: Option<u32>) -> Result<peer::Origin> {
+        Ok(self.mail.peers.origin(pid, &self.agent_pids()?))
+    }
+
+    /// Processes of sessions that aren't done.
+    fn agent_pids(&self) -> Result<Vec<u32>> {
         let pids = {
             let g = self.lock();
             g.store
@@ -683,7 +688,32 @@ impl Daemon {
                 .filter_map(|r| r.agent_pid)
                 .collect::<Vec<_>>()
         };
-        Ok(self.mail.peers.origin(pid, &pids))
+        Ok(pids)
+    }
+
+    /// The caller is the machine owner: their own shell, or a terminal they
+    /// opened from the app (styrd's child), with no agent in between. Mail keeps
+    /// the stricter [`mail_peer_is_human`](Self::mail_peer_is_human).
+    pub(super) fn caller_is_owner(&self, pid: Option<u32>) -> bool {
+        let roots = {
+            let g = self.lock();
+            let team = g.store.team_mode().ok() == Some(super::policy::Mode::Team);
+            let people = g.store.people().unwrap_or_default();
+            drop(g);
+            self.shells.pids_of(|owner| {
+                if owner.is_empty() {
+                    !team
+                } else {
+                    team && people
+                        .iter()
+                        .any(|p| p.id == owner && p.role == super::policy::Role::Owner)
+                }
+            })
+        };
+        let Ok(pids) = self.agent_pids() else {
+            return false;
+        };
+        matches!(self.mail.peers.origin_from(pid, &pids, &roots), peer::Origin::Human)
     }
 
     pub(super) fn mail_peer_is_human(&self, pid: Option<u32>) -> bool {
