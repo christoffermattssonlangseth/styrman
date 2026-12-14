@@ -137,6 +137,16 @@ impl Watch {
         }
     }
 
+    /// A capped queued run leaves its inputs pending. Older daemons took them
+    /// as seen when the run entered the usage queue.
+    pub fn keep_pending(&mut self, paths: &[String]) {
+        if let Some(seen) = &mut self.seen {
+            for path in paths {
+                seen.remove(path);
+            }
+        }
+    }
+
     /// The files [`Watch::observe`] gave were acted on: they count as seen.
     pub fn consumed(&mut self) {
         if let Some(last) = &self.last {
@@ -217,6 +227,14 @@ mod tests {
             w.observe(look, 100_000, None, 0),
             Some(vec!["in/c".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_capped_queue_entry_can_restore_its_inputs_without_reopening_other_files() {
+        let look = snap(&[("in/a", 1, 1), ("in/b", 1, 1)]);
+        let mut w = Watch::new(Some(look.clone()));
+        w.keep_pending(&["in/a".into()]);
+        assert_eq!(w.observe(look, SETTLE_MS, None, GAP), Some(vec!["in/a".into()]));
     }
 
     #[test]

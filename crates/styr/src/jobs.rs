@@ -10,7 +10,7 @@ use styr_core::event::now_ms;
 use styr_core::ipc::{Request, Response};
 use styr_core::jobs::{
     CONFIG_PATH, JobChangeKind, JobInfo, JobOutcome, JobRun, JobsFilePending, JobsRequest,
-    JobsResponse, TEMPLATE, TriggerKind,
+    JobsResponse, RunTrigger, TEMPLATE, TriggerKind,
 };
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -180,6 +180,16 @@ pub(crate) fn run(cmd: Option<JobsCmd>) -> Result<()> {
             }
             for j in &jobs {
                 println!("{}", job_line(j, now));
+                if let Some(reason) = runs
+                    .iter()
+                    .find(|r| {
+                        r.repo == j.repo && r.job == j.name && r.trigger != RunTrigger::Manual
+                    })
+                    .and_then(|r| r.reason.as_deref())
+                    .filter(|reason| reason.starts_with("skipped: daily limit reached"))
+                {
+                    println!("  {reason}");
+                }
             }
             let waiting: Vec<&JobRun> = runs.iter().filter(|r| r.needs_review).collect();
             if !waiting.is_empty() {

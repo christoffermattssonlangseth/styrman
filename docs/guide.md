@@ -332,6 +332,8 @@ The file is read strictly: a typo is an error naming its line (`styr jobs check`
 
 **Team mode.** A job's session follows its workspace's approval rules like any other. Everyone who sees the workspace sees its jobs and runs; only owners and the workspace's approvers run, pause, accept, approve or discard them. The push about a run goes only to those who see its repository; on the phone it's its own kind of notification, on with notifications, whatever "when a turn finishes" says.
 
+Automatic jobs are limited to 150 starts across all repositories in a rolling 24 hours, with a configurable `max_runs_per_day` per job (24 for watch jobs and 48 for scheduled jobs by default). Watch changes wait for room, and manual runs bypass both limits.
+
 ## Night runs
 
 On the native Mac app, choose **Night runs** under Places in the sidebar, or open a finished night directly from the morning brief.

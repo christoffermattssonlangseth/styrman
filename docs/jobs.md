@@ -34,6 +34,7 @@ name = "qc"
 agent = "codex"
 watch = "data/incoming"        # a folder inside the repo
 min_gap = "30m"                # at most one run per 30 minutes (the default)
+max_runs_per_day = 24          # at most 24 automatic runs in a rolling 24 hours
 base = "main"                  # the branch to start from and approve onto
 prompt = "Run QC on the new files with scripts/qc.py and write a short report to reports/."
 enabled = true                 # false: kept in the file, never runs
@@ -49,6 +50,7 @@ Keys of a `[[job]]`:
 | `schedule` | one of these two | When it runs, local time (below). |
 | `watch` | | A folder inside the repo, relative to its top. Runs when new or changed files there settle. |
 | `min_gap` | optional | Watch jobs only: at most one run per this long. Default `"30m"`. Minutes as a number, or `"45m"`, `"2h"`. |
+| `max_runs_per_day` | optional | Automatic starts per rolling 24 hours. An integer from 1 to 288. Defaults to 24 for watch jobs and 48 for scheduled jobs. |
 | `base` | optional | Branch to start from and approve onto. Default: the branch your checkout is on when the run starts. |
 | `budget` | optional | Most minutes the agent may work. Default 60, at most 720. |
 | `enabled` | optional | Default `true`. |
@@ -110,6 +112,19 @@ your checkout. The files
 are read from your checkout (a new data file usually isn't
 committed, so it isn't in the run's worktree): the prompt gives their full paths.
 
+### Daily limits
+
+Watch, schedule and wake starts count against the job's `max_runs_per_day` and a shared
+limit of 150 automatic starts across all repositories on the daemon. Both windows roll
+over 24 hours and use run history that survives a restart. Manual starts bypass these
+limits and use none of the allowance.
+
+When either limit is reached, settled watch changes stay pending. They can start one run
+once both limits allow it. A scheduled slot is recorded as skipped and the job waits for
+its next slot. The skipped run's detail shows the limit and the earliest time it can clear
+based on current history. The owner gets one notification per blocked job until that job
+starts automatically again.
+
 ## A run
 
 1. **Start.** At the time (or when the watch fires, or `styr jobs run`), styrd:
@@ -153,7 +168,8 @@ committed, so it isn't in the run's worktree): the prompt gives their full paths
    - `skipped`: didn't start (why is in `reason`).
    - `running`: still going.
    A run that ends `ready` or `failed` sends one push ("Job ready: deps"), and is an Inbox item
-   until it's reviewed. `no_change` and `skipped` are quiet.
+   until it's reviewed. `no_change` and ordinary `skipped` runs are quiet. Daily limit
+   notices use the same `JOB` category and go to the owner.
 4. **Review** (a `ready` or `failed` run with a branch, not reviewed yet):
    - **Approve**: only what was checked. If the branch moved since the run ended (its tip
      isn't the recorded one: the agent went on after its budget, say), approving is refused
@@ -169,8 +185,9 @@ committed, so it isn't in the run's worktree): the prompt gives their full paths
    - **Discard**: removes the worktree and deletes the branch: review `discarded`.
    Either way the run's worktree goes, and its session is ended if it's still running.
 
-History: every run is kept (also skipped ones), the latest 30 per job; older ones are dropped
-(never one that is running or waiting for review).
+History shows the latest 30 runs per job, including skipped runs. It also shows running
+runs, runs waiting for review and the current daily limit notice. Automatic starts are
+retained for at least 24 hours for limit accounting.
 
 Restarts and sleep:
 - A daemon restart picks up running runs: an agent still working is waited for (within what's
@@ -293,8 +310,9 @@ team-mode permissions as described above; a refusal is the usual `error`.
   isn't accepted by mistake.
 - `first`: no version of the file was ever accepted (then every job is `added`).
 - `changes[].kind`: `added` | `removed` | `changed`. `details`: one line per setting, in words
-  (`agent`, `schedule` or `watch`, `base`, `budget`, `enabled`): for `added`, every setting;
-  for `changed`, `"<key>: <old> → <new>"` for each that differs. `prompt_diff`: the prompt's
+  (`agent`, `schedule` or `watch`, `base`, `budget`, `max_runs_per_day`, `enabled`). For `added`,
+  they show every setting.
+  For `changed`, they show `"<key>: <old> → <new>"` for each that differs. `prompt_diff`: the prompt's
   lines, each starting with `"  "` (same), `"- "` (gone) or `"+ "` (new); `null` when the
   prompt didn't change. `changes` is empty when only comments or layout changed.
 

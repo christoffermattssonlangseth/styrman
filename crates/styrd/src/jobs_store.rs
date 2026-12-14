@@ -7,7 +7,18 @@
 use super::Store;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
-use styr_core::jobs::{JobOutcome, JobRun};
+use styr_core::jobs::{HISTORY, JobOutcome, JobRun, RunTrigger};
+
+pub(crate) const RUN_LIMIT_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+
+// Older rows have no admission flag. Recognize historical automatic starts
+// without counting skipped slots or usage-queue entries that never launched.
+const AUTOMATIC_START: &str = "COALESCE(automatic_start,
+    CASE WHEN json_valid(data) THEN
+        json_extract(data, '$.trigger') IN ('watch', 'schedule', 'wake')
+        AND (outcome IN ('running', 'ready', 'no_change')
+             OR (outcome = 'failed' AND session IS NOT NULL))
+    ELSE 0 END, 0)";
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS job_repos (
@@ -47,12 +58,15 @@ CREATE TABLE IF NOT EXISTS job_runs (
 );
 CREATE INDEX IF NOT EXISTS job_runs_job ON job_runs(repo, job, started_ms);
 CREATE INDEX IF NOT EXISTS job_runs_session ON job_runs(session);
+CREATE INDEX IF NOT EXISTS job_runs_started ON job_runs(started_ms);
 "#;
 
 /// Columns added after the tables first appeared: added when missing.
-const ADDED: [(&str, &str); 2] = [
+const ADDED: [(&str, &str); 4] = [
     ("job_state", "last_seen_ms INTEGER"),
+    ("job_state", "limit_notice TEXT"),
     ("job_runs", "tip TEXT"),
+    ("job_runs", "automatic_start INTEGER"),
 ];
 
 /// Bring tables made by an earlier build up to date.
@@ -229,6 +243,75 @@ impl Store {
         Ok(())
     }
 
+    /// Record the admission before launching the agent and re-arm its notice.
+    pub(crate) fn admit_automatic_job_run(&self, row: &RunRow) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.save_job_run(row)?;
+        tx.execute(
+            "UPDATE job_runs SET automatic_start = 1 WHERE id = ?1",
+            [&row.run.id],
+        )?;
+        tx.execute(
+            "UPDATE job_state SET limit_notice = NULL WHERE repo = ?1 AND job = ?2",
+            params![row.run.repo, row.run.job],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record a blocked slot and return whether this is the first of the trip.
+    pub(crate) fn save_job_limit_skip(&self, row: &mut RunRow) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT limit_notice FROM job_state WHERE repo = ?1 AND job = ?2",
+                params![row.run.repo, row.run.job],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if row.run.trigger == RunTrigger::Watch
+            && let Some(id) = &previous
+            && self.job_run(id)?.is_some_and(|r| r.run.trigger == RunTrigger::Watch)
+        {
+            row.run.id.clone_from(id);
+        }
+        self.save_job_run(row)?;
+        tx.execute(
+            "INSERT INTO job_state (repo, job, limit_notice) VALUES (?1, ?2, ?3)
+             ON CONFLICT(repo, job) DO UPDATE SET limit_notice = excluded.limit_notice",
+            params![row.run.repo, row.run.job, row.run.id],
+        )?;
+        tx.commit()?;
+        Ok(previous.is_none())
+    }
+
+    /// When the run at the limit drops out of the rolling window. Use the
+    /// Nth newest so lowering a limit waits for enough older runs to expire.
+    pub(crate) fn job_limit_until(
+        &self,
+        now: i64,
+        limit: u32,
+        job: Option<(&str, &str)>,
+    ) -> Result<Option<i64>> {
+        let cutoff = now - RUN_LIMIT_WINDOW_MS;
+        let mut sql =
+            format!("SELECT started_ms FROM job_runs WHERE started_ms > ?1 AND {AUTOMATIC_START}");
+        if job.is_some() {
+            sql.push_str(" AND repo = ?3 AND job = ?4");
+        }
+        sql.push_str(" ORDER BY started_ms DESC LIMIT 1 OFFSET ?2");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let boundary: Option<i64> = match job {
+            Some((repo, name)) => {
+                stmt.query_row(params![cutoff, limit - 1, repo, name], |r| r.get(0))
+            }
+            None => stmt.query_row(params![cutoff, limit - 1], |r| r.get(0)),
+        }
+        .optional()?;
+        Ok(boundary.map(|ms| ms + RUN_LIMIT_WINDOW_MS))
+    }
+
     pub(crate) fn job_run(&self, id: &str) -> Result<Option<RunRow>> {
         let mut stmt = self
             .conn
@@ -262,6 +345,38 @@ impl Store {
             .query_map(params![repo, job], row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(decode(rows))
+    }
+
+    /// Public history keeps its usual size even when older starts still count
+    /// towards a cap. Keep live runs, review items and the current limit notice.
+    pub(crate) fn job_history(&self, repo: &str, job: Option<&str>) -> Result<Vec<RunRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT data, worktree, budget_min, tip, id,
+                    rank <= ?3 OR COALESCE(id = limit_notice, 0) FROM (
+                 SELECT r.*, s.limit_notice,
+                     ROW_NUMBER() OVER (PARTITION BY r.job ORDER BY started_ms DESC, id DESC) AS rank
+                 FROM job_runs r LEFT JOIN job_state s ON s.repo = r.repo AND s.job = r.job
+                 WHERE r.repo = ?1 AND (?2 IS NULL OR r.job = ?2)
+             )
+             WHERE rank <= ?3 OR outcome IN ('running', 'queued', 'ready', 'failed')
+                 OR id = limit_notice
+             ORDER BY started_ms DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![repo, job, HISTORY as i64], |r| {
+                Ok((row(r)?, r.get::<_, bool>(5)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .flat_map(|(raw, visible)| {
+                decode(vec![raw]).into_iter().filter(move |r| {
+                    visible
+                        || r.run.waiting()
+                        || matches!(r.run.outcome, JobOutcome::Running | JobOutcome::Queued)
+                })
+            })
+            .collect())
     }
 
     pub(crate) fn running_job_runs(&self) -> Result<Vec<RunRow>> {
@@ -358,7 +473,13 @@ impl Store {
 
     /// Keep a job's newest `keep` runs, and every one that is running or waiting
     /// for review.
-    pub(crate) fn prune_job_runs(&self, repo: &str, job: &str, keep: usize) -> Result<usize> {
+    pub(crate) fn prune_job_runs(
+        &self,
+        repo: &str,
+        job: &str,
+        keep: usize,
+        now: i64,
+    ) -> Result<usize> {
         let old: Vec<RunRow> = self
             .job_runs(Some(repo), Some(job))?
             .into_iter()
@@ -368,11 +489,17 @@ impl Store {
                     && !r.run.waiting()
             })
             .collect();
-        for r in &old {
-            self.conn
-                .execute("DELETE FROM job_runs WHERE id = ?1", [&r.run.id])?;
+        let mut delete = self.conn.prepare_cached(&format!(
+            "DELETE FROM job_runs WHERE id = ?1
+                AND NOT (started_ms > ?2 AND {AUTOMATIC_START})
+                AND NOT EXISTS (SELECT 1 FROM job_state WHERE repo = ?3 AND job = ?4
+                                AND limit_notice = ?1)"
+        ))?;
+        let mut dropped = 0;
+        for r in old {
+            dropped += delete.execute(params![r.run.id, now - RUN_LIMIT_WINDOW_MS, repo, job])?;
         }
-        Ok(old.len())
+        Ok(dropped)
     }
 }
 
@@ -461,7 +588,9 @@ mod tests {
         assert_eq!(store.running_job_runs().unwrap().len(), 1);
         assert_eq!(store.job_runs_by_prefix("n0").unwrap().len(), 5);
 
-        let dropped = store.prune_job_runs("/r", "deps", 30).unwrap();
+        let dropped = store
+            .prune_job_runs("/r", "deps", 30, RUN_LIMIT_WINDOW_MS + 1_000)
+            .unwrap();
         // 38 runs of deps: the newest 30 stay, and of the rest the waiting and
         // running ones; reviewed and 5 old no_change runs go.
         assert_eq!(dropped, 6);

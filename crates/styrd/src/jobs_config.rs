@@ -11,6 +11,7 @@ const MAX_BUDGET: u32 = 720;
 /// A watch job's default and limits for `min_gap`, in minutes.
 pub const DEFAULT_MIN_GAP: u32 = 30;
 const MAX_MIN_GAP: u32 = 7 * 24 * 60;
+const MAX_RUNS_PER_DAY: i64 = 288;
 /// Room left in a prompt for the footer and the list of new files.
 const MAX_JOB_PROMPT: usize = crate::prompts::MAX_PROMPT_CHARS - 8_000;
 
@@ -34,6 +35,7 @@ pub struct JobDef {
     pub schedule_text: Option<String>,
     pub base: Option<String>,
     pub budget: u32,
+    pub max_runs_per_day: u32,
     pub enabled: bool,
     /// The task's size: picks the agent's model and effort from the size table.
     pub size: Option<styr_core::size::SizeAsk>,
@@ -43,13 +45,14 @@ pub struct JobDef {
     pub ladder_stuck_minutes: u32,
 }
 
-const KEYS: [&str; 13] = [
+const KEYS: [&str; 14] = [
     "name",
     "agent",
     "prompt",
     "schedule",
     "watch",
     "min_gap",
+    "max_runs_per_day",
     "base",
     "budget",
     "enabled",
@@ -392,6 +395,19 @@ fn job(mut t: Table) -> Result<JobDef, String> {
             Trigger::Watch { folder, min_gap }
         }
     };
+    let max_runs_per_day = match t.take("max_runs_per_day") {
+        None => match &trigger {
+            Trigger::Watch { .. } => 24,
+            Trigger::Schedule(_) => 48,
+        },
+        Some((Value::Int(n), _)) if (1..=MAX_RUNS_PER_DAY).contains(&n) => n as u32,
+        Some((_, line)) => {
+            return Err(format!(
+                "{}: max_runs_per_day should be an integer from 1 to {MAX_RUNS_PER_DAY}",
+                job_at(line)
+            ));
+        }
+    };
     let base = match text(&mut t, "base")? {
         None => None,
         Some((b, n)) => {
@@ -471,6 +487,7 @@ fn job(mut t: Table) -> Result<JobDef, String> {
         schedule_text: schedule.map(|(s, _)| s.trim().to_owned()),
         base,
         budget,
+        max_runs_per_day,
         enabled,
         size,
         routing,
@@ -880,6 +897,32 @@ prompt = '''raw \n text'''
                 .unwrap_err()
                 .contains("did you mean \"size\"")
         );
+    }
+
+    #[test]
+    fn daily_run_limit_defaults_and_validates() {
+        let job = |extra: &str| {
+            parse(&format!(
+                "[[job]]\nname = \"a\"\nagent = \"claude\"\nprompt = \"p\"\n{extra}"
+            ))
+        };
+        assert_eq!(job("watch = \"in\"").unwrap()[0].max_runs_per_day, 24);
+        assert_eq!(
+            job("schedule = \"hourly\"").unwrap()[0].max_runs_per_day,
+            48
+        );
+        for limit in [1, 288] {
+            let text = format!("watch = \"in\"\nmax_runs_per_day = {limit}");
+            assert_eq!(job(&text).unwrap()[0].max_runs_per_day, limit);
+        }
+        for value in ["0", "-1", "289", "\"24\"", "true"] {
+            let text = format!("schedule = \"hourly\"\nmax_runs_per_day = {value}");
+            let error = job(&text).unwrap_err();
+            assert!(
+                error.contains("line 6 (job \"a\"): max_runs_per_day should be an integer from 1 to 288"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
