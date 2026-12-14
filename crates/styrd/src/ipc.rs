@@ -90,13 +90,20 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     tokio::pin!(shutdown);
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            _ = &mut shutdown => return Ok(()),
+            _ = &mut shutdown => {
+                // A hook dropped by daemon shutdown did not answer in the terminal.
+                daemon.broker.stop();
+                connections.shutdown().await;
+                return Ok(());
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let d = daemon.clone();
-                    tokio::spawn(async move {
+                    connections.spawn(async move {
                         if let Err(e) = connection(d, stream).await {
                             tracing::debug!("ipc connection: {e:#}");
                         }

@@ -268,12 +268,19 @@ impl Daemon {
         if !visible {
             return Err(format!("unknown session {session}"));
         }
+        if !self.request_open(session, request) {
+            return Err("that request was already answered or closed".into());
+        }
         if let Some(r) = self.resolve_screen_permission(session, request, option, device.clone()) {
             return r.map_err(|e| format!("{e:#}"));
         }
         self.broker
             .resolve(session, request, option, device)
-            .map_err(|e| e.to_string())
+            .map_err(|e| match e {
+                crate::permissions::ResolveError::NotPending =>
+                    "that request is no longer waiting for an answer from Styrman. Check the agent's terminal.".into(),
+                other => other.to_string(),
+            })
     }
 }
 

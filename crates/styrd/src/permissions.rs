@@ -6,9 +6,11 @@
 //!   own prompt in the terminal);
 //! - the hook process goes away (agent killed it, the user answered in the terminal,
 //!   the session ended) → `Cancelled` by `Terminal`, recorded when the wait is dropped.
+//! On restart, the daemon cancels requests left open by the previous process.
 
 use crate::daemon::Daemon;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use styr_core::event::{
@@ -34,6 +36,7 @@ struct Pending {
 #[derive(Default)]
 pub struct Broker {
     pending: Mutex<HashMap<RequestId, Pending>>,
+    stopping: AtomicBool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -45,6 +48,10 @@ pub enum ResolveError {
 }
 
 impl Broker {
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Pending>> {
         self.pending.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -135,20 +142,23 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         // The hook went away before an answer: the user dealt with it in the terminal.
-        self.record(PermissionOutcome::Cancelled, Resolver::Terminal);
+        if !self.daemon.broker.stopping.load(Ordering::Acquire) {
+            self.record(PermissionOutcome::Cancelled, Resolver::Terminal);
+        }
     }
 }
 
 impl Daemon {
-    /// Block until the phone answers, the timeout passes, or the caller drops this future.
-    pub async fn wait_for_permission(
+    /// Register synchronously so the waiter can exist before its event is published.
+    /// The future ends on an answer, a timeout, or cancellation by the hook.
+    pub fn wait_for_permission(
         self: &Arc<Self>,
         session: SessionId,
         native: NativeSessionRef,
         request: RequestId,
         options: Vec<PermissionOption>,
         timeout: Duration,
-    ) -> PermissionOutcome {
+    ) -> impl Future<Output = PermissionOutcome> + use<> {
         let (tx, rx) = oneshot::channel();
         self.broker.lock().insert(
             request.clone(),
@@ -158,28 +168,31 @@ impl Daemon {
                 tx,
             },
         );
-        let mut rec = Recorder {
+        let rec = Recorder {
             daemon: self.clone(),
             native,
             request,
             done: false,
         };
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(a)) => {
-                let outcome = PermissionOutcome::Selected {
-                    option: a.option,
-                    kind: a.kind,
-                };
-                rec.record(outcome.clone(), Resolver::Phone(a.device));
-                outcome
-            }
-            Ok(Err(_)) => {
-                rec.record(PermissionOutcome::Cancelled, Resolver::Daemon);
-                PermissionOutcome::Cancelled
-            }
-            Err(_) => {
-                rec.record(PermissionOutcome::TimedOut, Resolver::Daemon);
-                PermissionOutcome::TimedOut
+        async move {
+            let mut rec = rec;
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(a)) => {
+                    let outcome = PermissionOutcome::Selected {
+                        option: a.option,
+                        kind: a.kind,
+                    };
+                    rec.record(outcome.clone(), Resolver::Phone(a.device));
+                    outcome
+                }
+                Ok(Err(_)) => {
+                    rec.record(PermissionOutcome::Cancelled, Resolver::Daemon);
+                    PermissionOutcome::Cancelled
+                }
+                Err(_) => {
+                    rec.record(PermissionOutcome::TimedOut, Resolver::Daemon);
+                    PermissionOutcome::TimedOut
+                }
             }
         }
     }

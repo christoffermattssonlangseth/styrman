@@ -10,6 +10,7 @@
 
 use crate::daemon::{BusMsg, Daemon, PhoneDisconnect};
 use crate::policy::{Denied, Person};
+use anyhow::Context;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -56,6 +57,8 @@ async fn until_stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|v| *v).await;
 }
 const HEARTBEAT: Duration = Duration::from_secs(20);
+const PHONE_IDLE: Duration = Duration::from_secs(60);
+const PHONE_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
@@ -1652,7 +1655,27 @@ struct Connection {
     done: Option<mpsc::UnboundedReceiver<Vec<ServerMsg>>>,
 }
 
-type Tx = futures_util::stream::SplitSink<WebSocket, Message>;
+struct Tx {
+    sink: futures_util::stream::SplitSink<WebSocket, Message>,
+    next_ping: tokio::time::Instant,
+}
+
+impl Tx {
+    async fn write(&mut self, frame: Message) -> anyhow::Result<()> {
+        tokio::time::timeout(PHONE_WRITE_TIMEOUT, self.sink.send(frame))
+            .await
+            .context("phone stopped reading")??;
+        Ok(())
+    }
+
+    async fn ping_if_due(&mut self) -> anyhow::Result<()> {
+        if tokio::time::Instant::now() >= self.next_ping {
+            self.write(Message::Ping(Default::default())).await?;
+            self.next_ping = tokio::time::Instant::now() + HEARTBEAT;
+        }
+        Ok(())
+    }
+}
 
 async fn action_reply(tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
     match result {
@@ -1671,9 +1694,33 @@ async fn action_reply(tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result
 }
 
 async fn send(tx: &mut Tx, msg: &ServerMsg) -> anyhow::Result<()> {
-    tx.send(Message::Text(serde_json::to_string(msg)?.into()))
-        .await?;
-    Ok(())
+    tx.ping_if_due().await?;
+    tx.write(Message::Text(serde_json::to_string(msg)?.into()))
+        .await
+}
+
+/// Read control frames even while the connection is writing history or handling a
+/// command. A bounded command inbox prevents a phone from stalling the reader.
+async fn read_phone(
+    mut rx: futures_util::stream::SplitStream<WebSocket>,
+    commands: mpsc::Sender<axum::extract::ws::Utf8Bytes>,
+) -> anyhow::Result<()> {
+    loop {
+        match tokio::time::timeout(PHONE_IDLE, rx.next())
+            .await
+            .context("phone went idle")?
+        {
+            Some(Ok(Message::Text(text))) => {
+                tokio::time::timeout(PHONE_WRITE_TIMEOUT, commands.send(text))
+                    .await
+                    .context("phone command inbox stayed full")?
+                    .context("phone command inbox closed")?;
+            }
+            Some(Ok(Message::Close(_))) | None => return Ok(()),
+            Some(Ok(_)) => {} // Ping, pong, and binary frames also show the peer is alive.
+            Some(Err(e)) => return Err(e.into()),
+        }
+    }
 }
 
 impl Connection {
@@ -1771,7 +1818,11 @@ impl Connection {
         socket: WebSocket,
         mut disconnect: broadcast::Receiver<PhoneDisconnect>,
     ) -> anyhow::Result<()> {
-        let (mut tx, rx) = socket.split();
+        let (sink, rx) = socket.split();
+        let mut tx = Tx {
+            sink,
+            next_ping: tokio::time::Instant::now() + HEARTBEAT,
+        };
         let mut stop = self.stop.clone();
         let device = self.device.clone();
         let invalidated = async {
@@ -1784,30 +1835,35 @@ impl Connection {
                 }
             }
         };
-        // Cancel even an in-progress backfill when policy changes or revocation is lagged.
-        tokio::select! {
+        let (commands, inbox) = mpsc::channel(128);
+        // Revocation and idle detection can interrupt even an in-progress backfill.
+        let result = tokio::select! {
             biased;
-            _ = until_stopped(&mut stop) => {}
-            _ = invalidated => {}
-            result = self.serve(&mut tx, rx) => return result,
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(1), tx.send(Message::Close(None))).await;
-        Ok(())
+            _ = until_stopped(&mut stop) => Ok(()),
+            _ = invalidated => Ok(()),
+            result = async {
+                tokio::select! {
+                    result = read_phone(rx, commands) => result,
+                    result = self.serve(&mut tx, inbox) => result,
+                }
+            } => result,
+        };
+        let _ =
+            tokio::time::timeout(Duration::from_secs(1), tx.sink.send(Message::Close(None))).await;
+        result
     }
 
     async fn serve(
         mut self,
         tx: &mut Tx,
-        mut rx: futures_util::stream::SplitStream<WebSocket>,
+        mut inbox: mpsc::Receiver<axum::extract::ws::Utf8Bytes>,
     ) -> anyhow::Result<()> {
         // Subscribe before reading any state so nothing falls between snapshot and stream.
         let mut bus = self.daemon.subscribe();
         let mut done = self.done.take().expect("run once");
         if let Err(denied) = self.daemon.check(&self.device, Need::Read, None) {
             audit_denial(&self.daemon, &self.device, Need::Read, None, &denied);
-            send(tx, &denial_message(&denied)).await?;
-            let _ = tx.send(Message::Close(None)).await;
-            return Ok(());
+            return send(tx, &denial_message(&denied)).await;
         }
         self.daemon.device_connected(&self.device, true);
         struct Live(Arc<Daemon>, String);
@@ -1818,6 +1874,8 @@ impl Connection {
         }
         let _live = Live(self.daemon.clone(), self.device.clone());
         let (lan_urls, lan_cert) = self.daemon.lan();
+        // Bound the hello's pending requests to the session snapshot this phone receives.
+        let sessions = self.daemon.summaries(false)?;
         send(
             tx,
             &ServerMsg::Hello {
@@ -1838,37 +1896,36 @@ impl Connection {
                 shell_supported: self.daemon.check(&self.device, Need::Shell, None).is_ok(),
                 projects_supported: true,
                 checkout_peers_supported: true,
+                pending_requests: self.daemon.phone_pending_requests(&sessions)?,
             },
         )
         .await?;
-        self.send_sessions(tx, self.daemon.has_projects()).await?;
-        let mut beat = tokio::time::interval(HEARTBEAT);
-        beat.tick().await;
-        // Anything from the phone (incl. pongs to our pings) proves it's still there. A
-        // phone that vanished (network switch, locked) would otherwise count as "app
-        // open" and its pushes would be skipped.
-        let mut last_heard = tokio::time::Instant::now();
+        self.send_session_list(tx, self.daemon.has_projects(), sessions)
+            .await?;
         loop {
             tokio::select! {
-                msg = rx.next() => {
-                    last_heard = tokio::time::Instant::now();
-                    match msg {
-                    Some(Ok(Message::Text(t))) => match serde_json::from_str::<ClientMsg>(t.as_str()) {
+                Some(text) = inbox.recv() => {
+                    match serde_json::from_str::<ClientMsg>(text.as_str()) {
                         Ok(m) => self.on_client(tx, m).await?,
                         Err(e) => send(tx, &ServerMsg::Error { message: format!("bad message: {e}"), id: None }).await?,
-                    },
-                    Some(Ok(Message::Close(_))) | None => return Ok(()),
-                    Some(Ok(_)) => {} // ping/pong/binary
-                    Some(Err(e)) => return Err(e.into()),
                     }
                 }
                 b = bus.recv() => match b {
                     Ok(BusMsg::Event(ev)) => {
-                        if let Some(last) = self.subs.get_mut(&ev.session)
-                            && ev.seq > *last {
-                                *last = ev.seq;
+                        if let Some(&last) = self.subs.get(&ev.session)
+                            && ev.seq > last
+                        {
+                            if ev.seq == last + 1 {
+                                let session = ev.session.clone();
+                                let seq = ev.seq;
                                 send(tx, &ServerMsg::Event { event: ev }).await?;
+                                self.subs.insert(session, seq);
+                            } else {
+                                // The store assigns and commits seqs before writers
+                                // broadcast. A later write can reach the bus first.
+                                self.backfill(tx, &ev.session, ev.seq).await?;
                             }
+                        }
                     }
                     Ok(BusMsg::SessionChanged(id)) => self.on_session_changed(tx, id).await?,
                     Ok(BusMsg::ProjectsChanged) => self.send_sessions(tx, true).await?,
@@ -1940,7 +1997,11 @@ impl Connection {
                         }
                         let subs: Vec<_> = self.subs.keys().cloned().collect();
                         for s in subs {
-                            self.backfill(tx, &s).await?;
+                            if let Some(head) = self.daemon.phone_head(&s)? {
+                                self.backfill(tx, &s, head).await?;
+                            } else {
+                                self.subs.remove(&s);
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -1950,19 +2011,22 @@ impl Connection {
                         send(tx, &m).await?;
                     }
                 }
-                _ = beat.tick() => {
-                    if last_heard.elapsed() > HEARTBEAT * 3 {
-                        tracing::info!(device = %self.device, "phone silent for {}s; closing", last_heard.elapsed().as_secs());
-                        return Ok(());
-                    }
-                    tx.send(Message::Ping(Default::default())).await?
-                }
+                _ = tokio::time::sleep_until(tx.next_ping) => tx.ping_if_due().await?,
             }
         }
     }
 
     async fn send_sessions(&mut self, tx: &mut Tx, with_projects: bool) -> anyhow::Result<()> {
-        let mut sessions = self.daemon.summaries(false)?;
+        self.send_session_list(tx, with_projects, self.daemon.summaries(false)?)
+            .await
+    }
+
+    async fn send_session_list(
+        &mut self,
+        tx: &mut Tx,
+        with_projects: bool,
+        mut sessions: Vec<SessionSummary>,
+    ) -> anyhow::Result<()> {
         self.checkout_inputs = self.daemon.checkout_inputs(&sessions).unwrap_or_default();
         self.refresh_checkout_activity().await;
         let scope = self
@@ -2105,14 +2169,24 @@ impl Connection {
         send(tx, &ServerMsg::SessionUpdated { session: summary }).await
     }
 
-    /// Send everything after the last delivered seq, in pages.
-    async fn backfill(&mut self, tx: &mut Tx, session: &SessionId) -> anyhow::Result<()> {
-        let mut last = self.subs.get(session).copied().unwrap_or(0);
-        loop {
-            let events = self.daemon.events(session, last, PAGE)?;
-            let n = events.len();
-            if let Some(e) = events.last() {
-                last = e.seq;
+    /// Catch up through a fixed head. Later broadcasts resume after that cursor
+    /// even if they arrived while we were sending these pages.
+    async fn backfill(
+        &mut self,
+        tx: &mut Tx,
+        session: &SessionId,
+        through: u64,
+    ) -> anyhow::Result<()> {
+        let mut last = self.subs[session];
+        while last < through {
+            let Some(mut events) = self.daemon.phone_events(session, last, PAGE)? else {
+                self.subs.remove(session);
+                return Ok(());
+            };
+            events.truncate(events.partition_point(|event| event.seq <= through));
+            let complete = events.len() < PAGE as usize;
+            if let Some(event) = events.last() {
+                last = event.seq;
             }
             for events in by_size(events, PAGE_BYTES) {
                 send(
@@ -2124,11 +2198,12 @@ impl Connection {
                 )
                 .await?;
             }
-            if n < PAGE as usize {
+            if complete {
                 break;
             }
         }
-        self.subs.insert(session.clone(), last);
+        // Some historical rows may have been pruned or may no longer decode.
+        self.subs.insert(session.clone(), last.max(through));
         Ok(())
     }
 
@@ -2721,7 +2796,8 @@ impl Connection {
             }
 
             ClientMsg::Subscribe { session, since_seq } => {
-                let Some(summary) = self.daemon.summary(&session)?.filter(|s| s.shared) else {
+                let Some((head, pending_requests)) = self.daemon.phone_subscription(&session)?
+                else {
                     return send(
                         tx,
                         &ServerMsg::Error {
@@ -2731,7 +2807,7 @@ impl Connection {
                     )
                     .await;
                 };
-                if since_seq > summary.last_seq {
+                if since_seq > head {
                     // A client retained history beyond this database's head.
                     // Report the real head before sending any events for this session.
                     self.subs.remove(&session);
@@ -2739,15 +2815,26 @@ impl Connection {
                         tx,
                         &ServerMsg::Subscribed {
                             session,
-                            last_seq: summary.last_seq,
+                            last_seq: head,
+                            pending_requests,
                         },
                     )
                     .await;
                 }
                 self.subs.insert(session.clone(), since_seq);
-                self.backfill(tx, &session).await?;
-                let last_seq = self.subs[&session];
-                send(tx, &ServerMsg::Subscribed { session, last_seq }).await
+                self.backfill(tx, &session, head).await?;
+                if !self.subs.contains_key(&session) {
+                    return Ok(());
+                }
+                send(
+                    tx,
+                    &ServerMsg::Subscribed {
+                        session,
+                        last_seq: head,
+                        pending_requests,
+                    },
+                )
+                .await
             }
             ClientMsg::RegisterPush {
                 token,

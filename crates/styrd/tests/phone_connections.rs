@@ -1,0 +1,673 @@
+//! Exercise the real WebSocket route with a fake phone and an in-process daemon.
+//! An in-memory listener lets these tests run when the sandbox blocks sockets.
+
+use std::{io, path::Path, sync::Arc, time::Duration};
+
+use axum::serve::Listener;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use styr_core::adapter::RawHook;
+use styr_core::event::{
+    Event, EventKind, EventSource, Level, OptionKind, PermissionOption, PermissionOutcome,
+    Resolver, ToolInfo, ToolKind, now_ms,
+};
+use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
+use styr_core::ipc::SessionUpdate;
+use styr_core::paths::Paths;
+use styr_core::phone::{PendingRequest, ServerMsg};
+use styr_testkit::ClaudeScript;
+use styrd::{Daemon, auth, store::Store};
+use tokio::io::DuplexStream;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+const DEVICE: &str = "fake-phone";
+const SECRET: &str = "test-secret";
+
+struct MemoryListener(mpsc::Receiver<DuplexStream>);
+
+impl Listener for MemoryListener {
+    type Io = DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, ()) {
+        match self.0.recv().await {
+            Some(stream) => (stream, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Server {
+    daemon: Arc<Daemon>,
+    connections: mpsc::Sender<DuplexStream>,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Server {
+    fn open(db: &Path) -> Self {
+        let mut store = Store::open(db).unwrap();
+        if store.device(DEVICE).unwrap().is_none() {
+            store
+                .insert_device(DEVICE, "Fake iPhone", &auth::hash_secret(SECRET), now_ms())
+                .unwrap();
+        }
+        let daemon = Daemon::open(store, styrd::default_adapters()).unwrap();
+        let (connections, streams) = mpsc::channel(4);
+        let (stop, stopped) = watch::channel(false);
+        let router = styrd::api::router(daemon.clone(), stopped.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(MemoryListener(streams), router)
+                .with_graceful_shutdown(async move {
+                    let mut stopped = stopped;
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
+                })
+                .await
+                .unwrap();
+        });
+        Self {
+            daemon,
+            connections,
+            stop,
+            task,
+        }
+    }
+
+    async fn connect(&self) -> Phone {
+        // Small enough that large history pages wait for the fake phone to read.
+        let (phone, server) = tokio::io::duplex(16 * 1024);
+        self.connections.send(server).await.unwrap();
+        let mut request = "ws://styr.test/v1/ws".into_client_request().unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", auth::make_token(DEVICE, SECRET))
+                .parse()
+                .unwrap(),
+        );
+        Phone(
+            timeout(
+                Duration::from_secs(5),
+                tokio_tungstenite::client_async(request, phone),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        )
+    }
+
+    async fn stop(self) {
+        self.stop.send(true).unwrap();
+        timeout(Duration::from_secs(5), self.task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+struct Phone(WebSocketStream<DuplexStream>);
+
+impl Phone {
+    async fn recv(&mut self) -> ServerMsg {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let message = self.0.next().await.expect("phone connected").unwrap();
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("phone message")
+    }
+
+    async fn send(&mut self, msg: Value) {
+        self.0
+            .send(Message::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    async fn hello(&mut self) -> Vec<PendingRequest> {
+        let ServerMsg::Hello {
+            pending_requests, ..
+        } = self.recv().await
+        else {
+            panic!("expected hello");
+        };
+        assert!(matches!(self.recv().await, ServerMsg::Sessions { .. }));
+        pending_requests
+    }
+
+    async fn subscribe(&mut self, session: &SessionId, since: u64) {
+        self.send(json!({"type": "subscribe", "session": session, "since_seq": since}))
+            .await;
+    }
+
+    async fn backfill(&mut self, session: &SessionId) -> (Vec<Event>, u64, Vec<PendingRequest>) {
+        let mut events = Vec::new();
+        loop {
+            match self.recv().await {
+                ServerMsg::Events {
+                    session: id,
+                    events: page,
+                } if &id == session => events.extend(page),
+                ServerMsg::Subscribed {
+                    session: id,
+                    last_seq,
+                    pending_requests,
+                } if &id == session => return (events, last_seq, pending_requests),
+                ServerMsg::Event { event } if &event.session == session => {
+                    panic!("live event before subscribe completed: {}", event.seq);
+                }
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
+    async fn answer(&mut self, pending: &PendingRequest, option: &str) {
+        self.send(
+            json!({"type": "command", "session": pending.session, "command": {
+                "type": "resolve_permission", "request": pending.request, "option": option,
+            }}),
+        )
+        .await;
+    }
+}
+
+fn native(name: &str) -> NativeSessionRef {
+    NativeSessionRef::new(AgentKind::Claude, name)
+}
+
+fn append(daemon: &Daemon, name: &str, count: usize) -> u64 {
+    let events = (0..count)
+        .map(|_| EventKind::Notice {
+            level: Level::Info,
+            text: "persisted event ".repeat(128),
+        })
+        .collect();
+    let (_, seqs) = daemon
+        .ingest(
+            &SessionUpdate::for_native(native(name)),
+            EventSource::Daemon,
+            events,
+        )
+        .unwrap();
+    *seqs.last().unwrap()
+}
+
+fn assert_range(events: &[Event], since: u64, head: u64) {
+    assert_eq!(
+        events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        ((since + 1)..=head).collect::<Vec<_>>(),
+    );
+}
+
+#[tokio::test]
+async fn phone_replays_exactly_once_during_lag_and_after_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let id = server.daemon.set_sharing(&native("replay"), true).unwrap();
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let first = append(&server.daemon, "replay", 5);
+    phone.subscribe(&id, 0).await;
+    let (events, head, _) = phone.backfill(&id).await;
+    assert_eq!(head, first);
+    assert_range(&events, 0, first);
+    drop(phone);
+
+    let snapshot = append(&server.daemon, "replay", 520);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&id, first).await;
+    let ServerMsg::Events { mut events, .. } = phone.recv().await else {
+        panic!("expected the first history page");
+    };
+    // This batch exceeds the daemon's broadcast buffer while the server is
+    // blocked writing the rest of the snapshot into the small duplex stream.
+    let live = append(&server.daemon, "replay", 1050);
+    let (remaining, head, _) = phone.backfill(&id).await;
+    assert_eq!(head, snapshot);
+    events.extend(remaining);
+    assert_range(&events, first, snapshot);
+    let mut last = snapshot;
+    while last < live {
+        let incoming = match phone.recv().await {
+            ServerMsg::Events { events, .. } => events,
+            ServerMsg::Event { event } => vec![event],
+            _ => continue,
+        };
+        assert_range(&incoming, last, incoming.last().unwrap().seq);
+        last = incoming.last().unwrap().seq;
+    }
+    assert_eq!(last, live);
+    // A live marker also checks the transition out of lag recovery.
+    let marker = append(&server.daemon, "replay", 1);
+    loop {
+        match phone.recv().await {
+            ServerMsg::Event { event } => {
+                assert_eq!(event.seq, marker);
+                break;
+            }
+            ServerMsg::Events { events, .. } => {
+                assert_range(&events, live, marker);
+                break;
+            }
+            _ => {}
+        }
+    }
+    // Model a writer that committed and was preempted before publishing.
+    // The following live event must fill that gap from the store first.
+    let mut store = Store::open(&db).unwrap();
+    let unpublished = store
+        .append(
+            &id,
+            EventSource::Daemon,
+            EventKind::Notice {
+                level: Level::Info,
+                text: "committed before publishing".into(),
+            },
+            now_ms(),
+        )
+        .unwrap();
+    drop(store);
+    let next = append(&server.daemon, "replay", 1);
+    let mut last = marker;
+    while last < next {
+        let events = match phone.recv().await {
+            ServerMsg::Events { events, .. } => events,
+            ServerMsg::Event { event } => vec![event],
+            _ => continue,
+        };
+        assert_range(&events, last, events.last().unwrap().seq);
+        if last == marker {
+            assert_eq!(events[0], unpublished);
+        }
+        last = events.last().unwrap().seq;
+    }
+    drop(phone);
+    let before_restart = append(&server.daemon, "replay", 3);
+    server.stop().await;
+
+    let server = Server::open(&db);
+    let after_restart = append(&server.daemon, "replay", 4);
+    assert_eq!(after_restart, before_restart + 4);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&id, next).await;
+    let (events, head, _) = phone.backfill(&id).await;
+    assert_eq!(head, after_restart);
+    assert_range(&events, next, after_restart);
+    drop(phone);
+    server.stop().await;
+}
+
+fn hook((event, mut payload): (String, Value)) -> RawHook {
+    payload.as_object_mut().unwrap().remove("transcript_path");
+    RawHook {
+        agent: AgentKind::Claude,
+        event,
+        payload,
+        launched_by_styr: false,
+        agent_pid: None,
+        launch_id: None,
+        agent_version: None,
+        hook_timeout_secs: None,
+    }
+}
+
+async fn share(server: &Server, name: &str, cwd: &Path) -> (ClaudeScript, SessionId) {
+    let mut script = ClaudeScript::new(name, cwd.to_str().unwrap());
+    server.daemon.handle_hook(hook(script.start())).await;
+    server
+        .daemon
+        .handle_hook(hook(script.prompt("/styr")))
+        .await;
+    let id = server.daemon.session_view(&native(name)).unwrap().id;
+    (script, id)
+}
+
+async fn prompt(phone: &mut Phone, session_id: &SessionId) {
+    phone
+        .send(
+            json!({"type": "command", "session": session_id, "command": {
+                "type": "send_prompt", "id": "retry-me", "text": "fake phone prompt",
+            }}),
+        )
+        .await;
+    loop {
+        match phone.recv().await {
+            ServerMsg::PromptQueued {
+                session,
+                position,
+                id,
+                ..
+            } => {
+                assert_eq!(&session, session_id);
+                assert_eq!(position, 1);
+                assert_eq!(id.as_deref(), Some("retry-me"));
+                return;
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn phone_prompt_id_is_acknowledged_on_retry_and_scoped_to_session() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (script, first) = share(&server, "first", home.path()).await;
+    let (_, second) = share(&server, "second", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    prompt(&mut phone, &first).await;
+    drop(phone);
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    prompt(&mut phone, &first).await;
+    prompt(&mut phone, &second).await;
+    let second_prompt = server
+        .daemon
+        .wait_for_prompt(&second, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(second_prompt.id.as_deref(), Some("retry-me"));
+
+    let mut stop_wait = hook(script.stop(""));
+    stop_wait.event = "StopWait".into();
+    let reply = timeout(Duration::from_secs(5), server.daemon.handle_hook(stop_wait))
+        .await
+        .unwrap();
+    let exit = reply.exit.expect("Claude's StopWait wakes via exit 2");
+    assert_eq!(exit.code, 2);
+    assert!(exit.stderr.contains("fake phone prompt"));
+    assert!(
+        server
+            .daemon
+            .wait_for_prompt(&first, Duration::ZERO)
+            .await
+            .is_none()
+    );
+    prompt(&mut phone, &first).await;
+    assert!(
+        server
+            .daemon
+            .wait_for_prompt(&first, Duration::ZERO)
+            .await
+            .is_none()
+    );
+    let events = server.daemon.events(&first, 0, 100).unwrap();
+    assert_eq!(events.iter().filter(|event| {
+        matches!(&event.kind, EventKind::UserMessage { prompt_id: Some(id), .. } if id == "retry-me")
+    }).count(), 1);
+    drop(phone);
+    server.stop().await;
+}
+
+fn fake_request(name: &str, tool: &str) -> EventKind {
+    EventKind::PermissionRequested {
+        request: RequestId::from(name),
+        call: None,
+        tool: ToolInfo {
+            name: tool.into(),
+            kind: ToolKind::Other,
+            title: tool.into(),
+            input: if tool == "AskUserQuestion" {
+                json!({"questions": [{"question": "Which option?", "header": "Options",
+                    "multiSelect": false, "options": [{"label": "First"}, {"label": "Second"}]}]})
+            } else {
+                json!({"command": "pwd"})
+            },
+            locations: vec![],
+        },
+        reason: None,
+        options: vec![if tool == "AskUserQuestion" {
+            PermissionOption {
+                id: styr_core::event::ANSWER_OPTION.into(),
+                label: "Answer".into(),
+                kind: OptionKind::Other,
+            }
+        } else {
+            PermissionOption {
+                id: "allow".into(),
+                label: "Allow".into(),
+                kind: OptionKind::AllowOnce,
+            }
+        }],
+        expires_at_ms: None,
+    }
+}
+
+#[tokio::test]
+async fn phone_recovers_pending_requests_after_disconnect_and_sees_restart_cancellations() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (script, id) = share(&server, "pending", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let since = server.daemon.summary(&id).unwrap().unwrap().last_seq;
+    phone.subscribe(&id, since).await;
+    phone.backfill(&id).await;
+
+    let daemon = server.daemon.clone();
+    let wait = tokio::spawn(async move {
+        daemon
+            .handle_hook(hook(script.permission("Bash", json!({"command": "pwd"}))))
+            .await
+    });
+    let approval = loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::PermissionRequested { request, .. } = event.kind
+        {
+            break PendingRequest {
+                session: event.session,
+                request,
+                seq: event.seq,
+            };
+        }
+    };
+    drop(phone);
+    let mut phone = server.connect().await;
+    assert_eq!(phone.hello().await, vec![approval.clone()]);
+    phone.subscribe(&id, approval.seq).await;
+    let (events, _, pending) = phone.backfill(&id).await;
+    assert!(events.is_empty());
+    assert_eq!(pending, vec![approval.clone()]);
+    phone.answer(&approval, "allow").await;
+    let reply = timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reply.stdout.unwrap()["hookSpecificOutput"]["decision"]["behavior"],
+        "allow"
+    );
+    drop(phone);
+
+    let (_, seqs) = server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("pending")),
+            EventSource::Hook,
+            vec![
+                fake_request("approval-before-restart", "Bash"),
+                fake_request("question-before-restart", "AskUserQuestion"),
+            ],
+        )
+        .unwrap();
+    let since = *seqs.last().unwrap();
+    server.stop().await;
+
+    let server = Server::open(&db);
+    assert_ne!(
+        server.daemon.summary(&id).unwrap().unwrap().status,
+        styr_core::SessionStatus::NeedsApproval,
+    );
+    let mut phone = server.connect().await;
+    assert!(phone.hello().await.is_empty());
+    phone.subscribe(&id, since).await;
+    let (history, last, pending) = phone.backfill(&id).await;
+    assert!(pending.is_empty());
+    assert_eq!(last, since + 2);
+    assert_range(&history, since, last);
+    let mut cancelled = vec![];
+    for event in history {
+        assert_eq!(event.source, EventSource::Daemon);
+        let EventKind::PermissionResolved {
+            request,
+            outcome: PermissionOutcome::Cancelled,
+            by: Resolver::Daemon,
+        } = event.kind
+        else {
+            panic!("expected daemon cancellation: {:?}", event.kind);
+        };
+        cancelled.push(request);
+    }
+    assert_eq!(
+        cancelled,
+        ["approval-before-restart", "question-before-restart"].map(RequestId::from),
+    );
+    for (request, seq) in cancelled.into_iter().zip(seqs) {
+        let pending = PendingRequest {
+            session: id.clone(),
+            request,
+            seq,
+        };
+        phone.answer(&pending, "allow").await;
+        loop {
+            if let ServerMsg::Error { message, .. } = phone.recv().await {
+                assert_eq!(message, "that request was already answered or closed");
+                break;
+            }
+        }
+    }
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn phone_pending_requests_follow_team_session_visibility() {
+    use styrd::policy::{Mode, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let mut store = Store::open(&db).unwrap();
+    store
+        .add_person("viewer", "Viewer", Role::Viewer, now_ms())
+        .unwrap();
+    store.link_device_to_person(DEVICE, Some("viewer")).unwrap();
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+
+    let visible = server.daemon.set_sharing(&native("visible"), true).unwrap();
+    let hidden = server.daemon.set_sharing(&native("hidden"), true).unwrap();
+    for name in ["visible", "hidden"] {
+        server
+            .daemon
+            .ingest(
+                &SessionUpdate::for_native(native(name)),
+                EventSource::Hook,
+                vec![fake_request(name, "Bash")],
+            )
+            .unwrap();
+    }
+    // Hide a session which already has a stored permission request.
+    server.daemon.set_sharing(&native("hidden"), false).unwrap();
+    assert!(
+        server
+            .daemon
+            .request_open(&hidden, &RequestId::from("hidden"))
+    );
+
+    let mut phone = server.connect().await;
+    let ServerMsg::Hello {
+        pending_requests, ..
+    } = phone.recv().await
+    else {
+        panic!("expected hello");
+    };
+    let ServerMsg::Sessions { sessions } = phone.recv().await else {
+        panic!("expected session list");
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, visible);
+    assert_eq!(
+        pending_requests,
+        vec![PendingRequest {
+            session: visible.clone(),
+            request: "visible".into(),
+            seq: sessions[0].last_seq,
+        }]
+    );
+
+    phone.subscribe(&hidden, 0).await;
+    assert!(
+        matches!(phone.recv().await, ServerMsg::Error { message, .. }
+        if message == format!("unknown session {hidden}"))
+    );
+    phone.subscribe(&visible, sessions[0].last_seq).await;
+    let (events, _, pending) = phone.backfill(&visible).await;
+    assert!(events.is_empty());
+    assert_eq!(pending, pending_requests);
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phone_heartbeat_reaps_silent_connection_and_keeps_pong_peer_live() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let mut silent = server.connect().await;
+    silent.hello().await;
+    assert!(server.daemon.is_device_live(DEVICE));
+
+    // The vanished phone never reads the pings or sends any other frames.
+    timeout(Duration::from_secs(65), async {
+        while server.daemon.is_device_live(DEVICE) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("idle socket should no longer suppress push");
+    assert!(matches!(
+        silent.0.next().await.unwrap().unwrap(),
+        Message::Ping(_)
+    ));
+
+    let mut active = server.connect().await;
+    active.hello().await;
+    // Survive a full idle window by replying to server pings.
+    for _ in 0..4 {
+        let ping = timeout(Duration::from_secs(25), active.0.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Ping(bytes) = ping else {
+            panic!("expected ping: {ping:?}")
+        };
+        active.0.send(Message::Pong(bytes)).await.unwrap();
+        assert!(server.daemon.is_device_live(DEVICE));
+    }
+    drop(active);
+    drop(silent);
+    server.stop().await;
+}
