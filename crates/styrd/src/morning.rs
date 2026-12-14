@@ -781,6 +781,9 @@ mod tests {
             created_ms,
             labels: DeckLabels::parse("right=yes,left=no").unwrap(),
             notice: None,
+            reviewers: vec![],
+            annotators: vec![],
+            pending: None,
         };
         let x = Extras {
             sessions: vec![a.clone()],

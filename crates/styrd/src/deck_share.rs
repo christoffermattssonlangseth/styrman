@@ -331,7 +331,23 @@ fn usable(state: DeckState) -> bool {
 
 /// The `by` written for a link answer, which also selects that person's labels.
 fn link_by(name: &str) -> String {
-    format!("{name} (link)")
+    styr_core::deck::link_by(name)
+}
+
+/// A typed name, checked: with a reviewer list it must be on it (ignoring case)
+/// and comes back spelled as listed.
+fn annotator(reviewers: &[String], raw: &str) -> Result<String, Response> {
+    let Some(name) = sanitize_name(raw) else {
+        return Err((StatusCode::BAD_REQUEST, "name must be 1–40 characters").into_response());
+    };
+    if reviewers.is_empty() {
+        return Ok(name);
+    }
+    reviewers
+        .iter()
+        .find(|r| r.to_lowercase() == name.to_lowercase())
+        .cloned()
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "that name isn't on this deck's list").into_response())
 }
 
 fn not_found() -> Response {
@@ -415,10 +431,11 @@ async fn detail(
     Extension(deck): Extension<Arc<AuthorizedDeck>>,
     Query(query): Query<DetailQuery>,
 ) -> Response {
-    let mine = match query.name.as_deref().map(sanitize_name) {
+    let reviewers = deck.detail.summary.reviewers.clone();
+    let mine = match query.name.as_deref().map(|raw| annotator(&reviewers, raw)) {
         None => Default::default(),
-        Some(None) => return (StatusCode::BAD_REQUEST, "name must be 1–40 characters").into_response(),
-        Some(Some(name)) => {
+        Some(Err(res)) => return res,
+        Some(Ok(name)) => {
             let id = deck.detail.summary.id.clone();
             match tokio::task::spawn_blocking(move || daemon.deck_labels_by(&id, &link_by(&name))).await {
                 Ok(Ok(labels)) => labels,
@@ -442,6 +459,7 @@ async fn detail(
         "title": summary.title,
         "source": summary.source,
         "labels": summary.labels,
+        "reviewers": summary.reviewers,
         "state": summary.state,
         "answered": mine.len(),
         "total": summary.total,
@@ -482,11 +500,7 @@ struct Answer {
 }
 
 fn sanitize_name(name: &str) -> Option<String> {
-    let clean: String = name.chars().filter(|ch| !ch.is_control()).collect();
-    let trimmed = clean.trim();
-    (1..=40)
-        .contains(&trimmed.chars().count())
-        .then(|| trimmed.to_owned())
+    styr_core::deck::annotator_name(name)
 }
 
 async fn answer(
@@ -501,8 +515,9 @@ async fn answer(
         }
         Err(_) => return (StatusCode::BAD_REQUEST, "expected id, label and name").into_response(),
     };
-    let Some(name) = sanitize_name(&answer.name) else {
-        return (StatusCode::BAD_REQUEST, "name must be 1–40 characters").into_response();
+    let name = match annotator(&deck.detail.summary.reviewers, &answer.name) {
+        Ok(name) => name,
+        Err(res) => return res,
     };
     tokio::task::spawn_blocking(move || {
         let store = daemon.deck_shares.get().unwrap();

@@ -287,10 +287,33 @@
     });
   }
 
+  // With a reviewer list, pick a listed name; otherwise type one.
+  function listed(who) {
+    var list = (deck && deck.reviewers) || [];
+    if (!list.length) return who;
+    var w = (who || "").toLowerCase();
+    for (var i = 0; i < list.length; i++) if (list[i].toLowerCase() === w) return list[i];
+    return null;
+  }
+
   function askName() {
-    $("name-input").value = name || "";
+    var list = (deck && deck.reviewers) || [];
+    var box = $("name-list");
+    box.textContent = "";
+    box.hidden = !list.length;
+    $("name-form").hidden = !!list.length;
+    list.forEach(function (n) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.textContent = n;
+      b.addEventListener("click", function () { saveName(n); begin(n); });
+      box.appendChild(b);
+    });
     show("name-view");
-    $("name-input").focus();
+    if (!list.length) {
+      $("name-input").value = name || "";
+      $("name-input").focus();
+    }
   }
 
   function load() {
@@ -309,7 +332,7 @@
       }
       updateHeader();
       if (d.state === "cancelled" || d.state === "expired") return fail("This deck is closed.");
-      var saved = readName();
+      var saved = listed(readName());
       if (saved) return begin(saved);
       askName();
     }).catch(function (e) {

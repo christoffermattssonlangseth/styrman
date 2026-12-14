@@ -58,6 +58,9 @@ pub(super) struct Record<T = ItemSpec> {
     pub(super) sender: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) poster_session: Option<styr_core::ids::SessionId>,
+    /// From `deck.json`: names expected to label it through a link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) reviewers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) closed_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -484,6 +487,9 @@ impl Record {
             created_ms: self.created_ms,
             labels: self.labels.clone(),
             notice,
+            reviewers: self.reviewers.clone(),
+            annotators: vec![],
+            pending: None,
         }
     }
 }
@@ -556,7 +562,10 @@ impl Daemon {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let reviewers =
+            styr_core::deck::clean_reviewers(&meta.reviewers).map_err(|e| anyhow::anyhow!(e))?;
         let r = Record {
+            reviewers,
             id: styr_core::ids::RequestId::generate().to_string(),
             title: meta.title.filter(|t| !t.trim().is_empty()).unwrap_or(name),
             source: meta
@@ -589,6 +598,46 @@ impl Daemon {
 
     pub(crate) fn deck_is_human_task(&self, id: &str) -> Result<bool> {
         Ok(self.deck_record(id)?.human_task)
+    }
+
+    /// The summary plus each annotator's progress and, with reviewers, who
+    /// hasn't finished (`styr deck status`). Reads the whole answer log.
+    pub fn deck_status(&self, id: &str) -> Result<DeckSummary> {
+        let r = self.deck_record(id)?;
+        let mut summary = self.cached_deck_summary(&r, true);
+        let per = self.deck_folders.run(&r.folder, |path, _deadline| {
+            let text = match std::fs::read_to_string(path.join("answers.jsonl")) {
+                Ok(text) => text,
+                Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.into()),
+            };
+            Ok((styr_core::deck::labels_per_annotator(&text), None))
+        })?;
+        let total = r.items.len();
+        summary.annotators = per
+            .into_iter()
+            .map(|(by, labels)| {
+                let answered = labels
+                    .iter()
+                    .filter(|(id, l)| r.labels.accepts(l) && r.items.iter().any(|i| &i.id == *id))
+                    .count();
+                styr_core::deck::DeckAnnotator { by, answered, total, done: answered >= total }
+            })
+            .filter(|a| a.answered > 0)
+            .collect();
+        if !r.reviewers.is_empty() {
+            summary.pending = Some(
+                r.reviewers
+                    .iter()
+                    .filter(|name| {
+                        let by = styr_core::deck::link_by(name);
+                        !summary.annotators.iter().any(|a| a.by == by && a.done)
+                    })
+                    .cloned()
+                    .collect(),
+            );
+        }
+        Ok(summary)
     }
 
     pub fn deck_summary(&self, id: &str) -> Result<DeckSummary> {

@@ -147,7 +147,7 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
         response.json::<Value>().await.unwrap(),
         json!({
             "title":"Batch", "source":"Pictor", "labels":{"right":"real","left":"false","up":"skip"},
-            "state":"open", "answered":0, "total":2, "items":[
+            "reviewers":[], "state":"open", "answered":0, "total":2, "items":[
                 {"n":0,"id":"a","caption":"At488","has_context":true,"label":null},
                 {"n":1,"id":"b","caption":"","has_context":false,"label":null},
             ]
@@ -308,4 +308,111 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
     assert_headers(&limited);
     let js = http.get(format!("{base}/s/_/app.js")).send().await.unwrap();
     assert_eq!(js.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
+    let mut daemon = TestDaemon::start();
+    let client = daemon.client();
+    let folder = daemon.paths.data_dir.join("reviewed");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("front.png"), b"front image bytes").unwrap();
+    fs::write(
+        folder.join("deck.json"),
+        r#"{"title":"Spots","source":"Pictor","reviewers":["Anna","Sam"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        folder.join("items.json"),
+        r#"[{"id":"a","image":"front.png"},{"id":"b","image":"front.png"}]"#,
+    )
+    .unwrap();
+    let Response::Deck { deck } = client
+        .call(&Request::DeckCreate {
+            folder: folder.clone(),
+            labels: DeckLabels::parse("right=real,left=false,up=skip").unwrap(),
+        })
+        .unwrap()
+    else {
+        panic!("expected a deck");
+    };
+    assert_eq!(deck.reviewers, ["Anna", "Sam"]);
+
+    // A duplicate reviewer is refused when the deck is opened.
+    let bad = daemon.paths.data_dir.join("bad");
+    fs::create_dir(&bad).unwrap();
+    fs::copy(folder.join("front.png"), bad.join("front.png")).unwrap();
+    fs::copy(folder.join("items.json"), bad.join("items.json")).unwrap();
+    fs::write(bad.join("deck.json"), r#"{"reviewers":["Anna","anna"]}"#).unwrap();
+    assert!(
+        client
+            .call(&Request::DeckCreate {
+                folder: bad,
+                labels: DeckLabels::parse("right=real,left=false").unwrap(),
+            })
+            .is_err()
+    );
+
+    let token = URL_SAFE_NO_PAD.encode([9u8; 32]);
+    let now = now_ms();
+    let store = daemon.paths.data_dir.join("deck-shares.json");
+    daemon.shutdown();
+    fs::write(
+        &store,
+        serde_json::to_vec(&json!([{
+            "deck_id": deck.id,
+            "token_sha256": hex::encode(styrd::auth::hash_secret(&token)),
+            "created_ms": now,
+            "expires_ms": now + 600_000,
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    daemon.restart();
+    let Response::DeckShares { port: Some(port), .. } = client.call(&Request::DeckShares).unwrap()
+    else {
+        panic!("expected the share listener");
+    };
+    let link = format!("http://127.0.0.1:{port}/s/{token}");
+    let http = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+
+    let d: Value = http.get(format!("{link}/deck")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(d["reviewers"], json!(["Anna", "Sam"]));
+    let outsider = http.get(format!("{link}/deck?name=Eve")).send().await.unwrap();
+    assert_eq!(outsider.status(), StatusCode::BAD_REQUEST);
+    let post = |name: &str, id: &str, label: &str| {
+        http.post(format!("{link}/answers"))
+            .json(&json!({"id": id, "label": label, "name": name}))
+            .send()
+    };
+    assert_eq!(post("Eve", "a", "real").await.unwrap().status(), StatusCode::BAD_REQUEST);
+    // Names match the list ignoring case and are written as listed.
+    for (name, id, label) in [("anna", "a", "real"), ("ANNA", "b", "skip"), ("Sam", "a", "false")] {
+        assert_eq!(post(name, id, label).await.unwrap().status(), StatusCode::OK);
+    }
+    let log = fs::read_to_string(folder.join("answers.jsonl")).unwrap();
+    let bys: Vec<String> = log
+        .lines()
+        .map(|l| serde_json::from_str::<AnswerLine>(l).unwrap().by)
+        .collect();
+    assert_eq!(bys, ["Anna (link)", "Anna (link)", "Sam (link)"]);
+
+    let Response::Deck { deck: status } =
+        client.call(&Request::DeckStatus { id: deck.id.clone() }).unwrap()
+    else {
+        panic!("expected a deck");
+    };
+    let progress: Vec<_> = status
+        .annotators
+        .iter()
+        .map(|a| (a.by.as_str(), a.answered, a.total, a.done))
+        .collect();
+    assert_eq!(progress, [("Anna (link)", 2, 2, true), ("Sam (link)", 1, 2, false)]);
+    assert_eq!(status.pending, Some(vec!["Sam".to_string()]));
+    // The plain deck list stays cheap: no per-annotator fields.
+    let Response::Decks { decks } = client.call(&Request::DeckList).unwrap() else {
+        panic!("expected decks");
+    };
+    let listed = decks.iter().find(|d| d.id == deck.id).unwrap();
+    assert!(listed.annotators.is_empty() && listed.pending.is_none());
 }

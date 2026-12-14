@@ -86,6 +86,49 @@ pub struct DeckMeta {
     pub title: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    /// Names expected to label the deck through a link (each labels every card).
+    #[serde(default)]
+    pub reviewers: Vec<String>,
+}
+
+/// An annotator name: control characters removed, trimmed, 1–40 characters.
+pub fn annotator_name(name: &str) -> Option<String> {
+    let clean: String = name.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = clean.trim();
+    (1..=40)
+        .contains(&trimmed.chars().count())
+        .then(|| trimmed.to_owned())
+}
+
+/// The `by` a link answer is written with.
+pub fn link_by(name: &str) -> String {
+    format!("{name} (link)")
+}
+
+/// `deck.json`'s reviewers, checked: valid names, no duplicates (ignoring case), at most 100.
+pub fn clean_reviewers(names: &[String]) -> Result<Vec<String>, String> {
+    if names.len() > 100 {
+        return Err("deck.json lists more than 100 reviewers".into());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for raw in names {
+        let name = annotator_name(raw)
+            .ok_or_else(|| format!("reviewer name {raw:?} must be 1–40 characters"))?;
+        if out.iter().any(|n| n.to_lowercase() == name.to_lowercase()) {
+            return Err(format!("reviewer {name:?} is listed twice"));
+        }
+        out.push(name);
+    }
+    Ok(out)
+}
+
+/// One annotator's progress (`styr deck status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckAnnotator {
+    pub by: String,
+    pub answered: usize,
+    pub total: usize,
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +154,15 @@ pub struct DeckSummary {
     /// The counts and labels are cached when the folder cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// From `deck.json`: the names expected to label it through a link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewers: Vec<String>,
+    /// Per `by` in `answers.jsonl` (only `styr deck status` fills this).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotators: Vec<DeckAnnotator>,
+    /// Reviewers who haven't labelled every card (status only, with reviewers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +223,23 @@ pub fn current_labels(jsonl: &str) -> HashMap<String, String> {
     labels
 }
 
+/// [`current_labels`] per annotator: `by` → that person's labels.
+pub fn labels_per_annotator(jsonl: &str) -> std::collections::BTreeMap<String, HashMap<String, String>> {
+    let mut all: std::collections::BTreeMap<String, HashMap<String, String>> = Default::default();
+    for line in jsonl.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(a) = serde_json::from_str::<AnswerLine>(line) else {
+            continue;
+        };
+        let labels = all.entry(a.by).or_default();
+        if a.label == UNSET {
+            labels.remove(&a.id);
+        } else {
+            labels.insert(a.id, a.label);
+        }
+    }
+    all
+}
+
 /// Like [`current_labels`], but only the lines one annotator (`by`) wrote.
 pub fn labels_by(jsonl: &str, by: &str) -> HashMap<String, String> {
     let mut labels = HashMap::new();
@@ -227,6 +296,26 @@ pub fn rfc3339_ms(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewers_are_checked_and_answers_grouped_per_annotator() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(clean_reviewers(&names(&[" Anna ", "Sam"])).unwrap(), ["Anna", "Sam"]);
+        assert!(clean_reviewers(&names(&["Anna", "anna"])).is_err());
+        assert!(clean_reviewers(&names(&[" "])).is_err());
+        assert!(clean_reviewers(&names(&[&"x".repeat(41)])).is_err());
+        let log = [
+            r#"{"id":"a","label":"real","at":"t","by":"Anna (link)"}"#,
+            r#"{"id":"a","label":"false","at":"t","by":"Sam (link)"}"#,
+            r#"{"id":"b","label":"skip","at":"t","by":"Anna (link)"}"#,
+            r#"{"id":"a","label":"unset","at":"t","by":"Sam (link)"}"#,
+        ]
+        .join("\n");
+        let per = labels_per_annotator(&log);
+        assert_eq!(per.len(), 2);
+        assert_eq!(per["Anna (link)"].len(), 2);
+        assert!(per["Sam (link)"].is_empty());
+    }
 
     #[test]
     fn labels_by_keeps_only_one_annotators_lines() {
@@ -309,6 +398,9 @@ mod tests {
                 created_ms: 1,
                 labels: DeckLabels::parse("right=real,left=false").unwrap(),
                 notice: None,
+                reviewers: vec![],
+                annotators: vec![],
+                pending: None,
             },
             items: vec![],
         };

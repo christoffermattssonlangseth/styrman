@@ -9,14 +9,17 @@ A folder with:
 
 - `items.json`: `[{"id": "s-0001", "image": "0001.png", "context": "0001_ctx.png", "channel": "At488", "sample": "Biochain D"}, …]`.
   `context`, `channel` and `sample` are optional. Images are paths relative to the folder (PNG or JPEG, at most 2 MB each, at most 500 items).
-- optional `deck.json`: `{"title": "Batch 12", "source": "Pictor"}`. Title falls back to the folder
-  name; source to "Styrman".
+- optional `deck.json`: `{"title": "Batch 12", "source": "Pictor", "reviewers": ["Anna", "Sam"]}`. Title falls back to the folder
+  name; source to "Styrman". `reviewers` (optional, at most 100 distinct names of 1–40 characters) lists
+  who should label the deck through a [link](#share-a-deck-by-link).
 
 ```
 styr deck <folder> --labels right=real,left=false,up=skip [--json]
   → prints the deck id (with --json: {"id": "…"})
 styr deck status <id> [--json]
   → {"id","title","source","folder","answered","total","state"}   state: open | done | cancelled
+    plus, when there are any: "reviewers", "annotators": [{"by","answered","total","done"}],
+    and (with reviewers) "pending": the reviewers who haven't labelled every card
 styr deck list [--json]
 styr deck cancel <id>
 ```
@@ -106,6 +109,12 @@ Anyone with the link can open the deck in a browser, type their name and
 label it by swiping, tapping the buttons or using the arrow keys (Z undoes, C
 shows the context image). Their answers land in `answers.jsonl` as
 `"by": "<name> (link)"`.
+
+With `reviewers` in `deck.json`, the page shows those names to pick from instead
+of a text box, and other names are refused (matching ignores case; answers use the
+listed spelling). `styr deck status <id>` then lists each annotator's progress
+(`by`, answered, total, done: every card has their own label, skips included) and
+`pending`, the reviewers not done yet, so a tool can wait for everyone.
 
 Several people can use the same link, and each labels every card on their own:
 the page shows only that name's answers and progress, and typing the same name

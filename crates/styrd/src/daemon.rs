@@ -4363,7 +4363,7 @@ impl Daemon {
             }
             Request::DeckStatus { id } => {
                 let d = self.clone();
-                tokio::task::spawn_blocking(move || d.deck_summary(&id))
+                tokio::task::spawn_blocking(move || d.deck_status(&id))
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r)

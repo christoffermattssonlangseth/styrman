@@ -137,3 +137,9 @@ button { font: inherit; cursor: pointer; }
   background: var(--text); color: var(--bg);
   padding: 8px 14px; border-radius: 10px; font-size: .9rem; max-width: calc(100% - 32px);
 }
+
+.name-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.name-list button {
+  background: var(--bg); color: var(--text); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 14px; font-weight: 600;
+}

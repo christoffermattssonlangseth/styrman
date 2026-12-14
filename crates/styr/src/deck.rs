@@ -57,10 +57,22 @@ fn state(s: DeckState) -> &'static str {
 
 /// The status JSON that apps read.
 fn status_json(d: &DeckSummary) -> serde_json::Value {
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "id": d.id, "title": d.title, "source": d.source, "folder": d.folder,
         "answered": d.answered, "total": d.total, "state": state(d.state),
-    })
+    });
+    // Additive, only when there is something: reviewers from deck.json, and
+    // per-annotator progress (status only).
+    if !d.reviewers.is_empty() {
+        v["reviewers"] = serde_json::json!(d.reviewers);
+    }
+    if !d.annotators.is_empty() {
+        v["annotators"] = serde_json::json!(d.annotators);
+    }
+    if let Some(pending) = &d.pending {
+        v["pending"] = serde_json::json!(pending);
+    }
+    v
 }
 
 fn deck(req: Request) -> Result<DeckSummary> {
@@ -105,6 +117,18 @@ pub(crate) fn run(
                     d.total,
                     state(d.state)
                 );
+                for a in &d.annotators {
+                    println!(
+                        "  {}  {}/{}{}",
+                        a.by,
+                        a.answered,
+                        a.total,
+                        if a.done { "  done" } else { "" }
+                    );
+                }
+                if let Some(pending) = d.pending.as_ref().filter(|p| !p.is_empty()) {
+                    println!("  waiting for: {}", pending.join(", "));
+                }
             }
         }
         Some(DeckCmd::List { json }) => {
@@ -312,6 +336,9 @@ mod tests {
             created_ms: 0,
             labels: DeckLabels::parse("right=real,left=false").unwrap(),
             notice: None,
+            reviewers: vec![],
+            annotators: vec![],
+            pending: None,
         };
         let v = status_json(&d);
         assert_eq!(v["state"], "done");
