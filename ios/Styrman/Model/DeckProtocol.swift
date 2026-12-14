@@ -106,6 +106,37 @@ struct DeckAnswerResponse: Codable, Sendable, Equatable {
     let state: DeckState
 }
 
+struct DeckShareRequest: Encodable, Sendable {
+    let expiresDays: Int
+}
+
+enum DeckFunnelState: String, Decodable, Sendable {
+    case on
+    case off
+    case unknown
+}
+
+struct DeckShareResponse: Decodable, Sendable {
+    let url: URL
+    let expiresMs: Int64
+    let funnel: DeckFunnelState
+}
+
+struct DeckFunnelResponse: Decodable, Sendable {
+    let funnel: DeckFunnelState
+}
+
+struct DeckFunnelApproval: Decodable, LocalizedError, Sendable {
+    let error: String
+    let url: URL?
+
+    var errorDescription: String? { error }
+}
+
+struct DeckUnshareResponse: Decodable, Sendable {
+    let revoked: Bool
+}
+
 enum DeckJSON {
     static var decoder: JSONDecoder {
         let d = JSONDecoder()

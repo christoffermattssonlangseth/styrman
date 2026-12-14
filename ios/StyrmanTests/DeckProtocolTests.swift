@@ -4,6 +4,40 @@ import Testing
 
 @Suite("DeckProtocol")
 struct DeckProtocolTests {
+    @Test(arguments: ["on", "off", "unknown"])
+    func decodeShareResponse(funnel: String) throws {
+        let json = """
+        {"url":"https://mac.example.net/s/token","expires_ms":1765117000000,"funnel":"\(funnel)"}
+        """
+        let response = try DeckJSON.decoder.decode(DeckShareResponse.self, from: Data(json.utf8))
+        #expect(response.url.absoluteString == "https://mac.example.net/s/token")
+        #expect(response.expiresMs == 1_765_117_000_000)
+        #expect(response.funnel.rawValue == funnel)
+    }
+
+    @Test func decodeEnableFunnelResponse() throws {
+        let json = #"{"funnel":"on"}"#
+        let response = try DeckJSON.decoder.decode(DeckFunnelResponse.self, from: Data(json.utf8))
+        #expect(response.funnel == .on)
+    }
+
+    @Test func decodeUnshareResponse() throws {
+        let json = #"{"revoked":true}"#
+        let response = try DeckJSON.decoder.decode(DeckUnshareResponse.self, from: Data(json.utf8))
+        #expect(response.revoked)
+    }
+
+    @Test func decodeFunnelApprovalConflict() throws {
+        let json = #"{"error":"Funnel requires approval","url":"https://login.tailscale.com/admin"}"#
+        let response = try DeckJSON.decoder.decode(DeckFunnelApproval.self, from: Data(json.utf8))
+        #expect(response.localizedDescription == "Funnel requires approval")
+        #expect(response.url?.absoluteString == "https://login.tailscale.com/admin")
+
+        let withoutURL = #"{"error":"Funnel requires approval"}"#
+        let responseWithoutURL = try DeckJSON.decoder.decode(DeckFunnelApproval.self, from: Data(withoutURL.utf8))
+        #expect(responseWithoutURL.url == nil)
+    }
+
     @Test func decodeDeckListAndSummaryFromSpec() throws {
         let json = """
         {
