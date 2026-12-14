@@ -9,8 +9,7 @@
 
 use crate::Command;
 use crate::event::Event;
-use crate::ids::AgentKind;
-use crate::ids::SessionId;
+use crate::ids::{AgentKind, RequestId, SessionId};
 use crate::ipc::{CheckoutPeer, SessionSummary};
 use serde::{Deserialize, Serialize};
 
@@ -728,6 +727,15 @@ pub struct UsagePace {
     pub exhausts_at_ms: Option<i64>,
 }
 
+/// A pending card's original event in session history. Its details can also be
+/// fetched from `GET /v1/permission/{session}/{request}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRequest {
+    pub session: SessionId,
+    pub request: RequestId,
+    pub seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -872,6 +880,10 @@ pub enum ServerMsg {
         projects_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         checkout_peers_supported: bool,
+        /// Open permissions and questions in shared sessions. This snapshot does
+        /// not advance a session's history cursor.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_requests: Vec<PendingRequest>,
     },
     Sessions {
         sessions: Vec<SessionSummary>,
@@ -895,6 +907,9 @@ pub enum ServerMsg {
     Subscribed {
         session: SessionId,
         last_seq: u64,
+        /// The session's open permissions and questions as of `last_seq`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_requests: Vec<PendingRequest>,
     },
     Event {
         event: Event,

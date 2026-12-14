@@ -16,6 +16,7 @@ use styr_core::adapter::{AgentAdapter, HookDecision, RawHook, SessionView, WaitF
 use styr_core::event::{Event, EventKind, EventSource, PermissionOutcome, Resolver, now_ms};
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{Request, Response, SessionSummary, SessionUpdate};
+use styr_core::phone::PendingRequest;
 use tokio::sync::broadcast;
 
 /// What the phone API listens to.
@@ -277,8 +278,7 @@ impl Drop for DialogGuard {
 }
 
 impl Daemon {
-    /// Load state from the store. Permission requests left open by a previous
-    /// daemon are resolved as cancelled: their hook processes saw EOF and failed open.
+    /// Load sessions from the event log and cancel requests whose waits ended with the old daemon.
     pub fn open(store: Store, adapters: Vec<Arc<dyn AgentAdapter>>) -> Result<Arc<Self>> {
         let (daemon, stale) = Self::open_for_service(store, adapters)?;
         daemon.recover_checks(stale);
@@ -399,7 +399,7 @@ impl Daemon {
         for (session, queue, p) in kept {
             // Kept in both queues (moved between them as styrd stopped): once.
             if let Some(id) = &p.id
-                && !back.insert(id.clone())
+                && !back.insert((session.clone(), id.clone()))
             {
                 continue;
             }
@@ -427,7 +427,7 @@ impl Daemon {
             };
             if let Some(id) = id {
                 self.prompts
-                    .remember(&id, crate::prompts::Delivery::Queued(n.max(1)));
+                    .remember(&session, &id, crate::prompts::Delivery::Queued(n.max(1)));
             }
         }
         {
@@ -779,6 +779,19 @@ impl Daemon {
                     | EventKind::SessionEnded { .. }
             )
         });
+        let shared_now = plan.set_sharing.unwrap_or(view.shared);
+        // Install the broker waiter before publishing the card. A phone can answer
+        // as soon as the event reaches its socket.
+        let permission = match (shared_now, &auto_decision, wait) {
+            (true, None, Some((request, options, timeout))) => Some(self.wait_for_permission(
+                view.id.clone(),
+                native.clone(),
+                request,
+                options,
+                timeout,
+            )),
+            _ => None,
+        };
         let (id, _) = self.ingest(&update, EventSource::Hook, events)?;
         if refresh {
             let d = self.clone();
@@ -811,7 +824,6 @@ impl Daemon {
         if let Some(reply) = plan.reply {
             return Ok(reply);
         }
-        let shared_now = plan.set_sharing.unwrap_or(view.shared);
         if let (true, Some(WaitFor::NextPrompt { timeout })) = (shared_now, &plan.wait) {
             return Ok(match self.wait_for_prompt(&view.id, *timeout).await {
                 Some(p) => {
@@ -839,7 +851,7 @@ impl Daemon {
                 None => HookDecision::PassThrough,
             });
         }
-        if let (true, Some((request, options, timeout))) = (shared_now, wait) {
+        if let Some(permission) = permission {
             // Only shared sessions ever wait for the phone; others pass straight through.
             // Claude shows its own dialog in the terminal while it waits for this,
             // and keeps it until its next hook (it closes a moment after an answer
@@ -855,9 +867,7 @@ impl Daemon {
                     armed: true,
                 }
             });
-            let outcome = self
-                .wait_for_permission(view.id.clone(), native, request, options, timeout)
-                .await;
+            let outcome = permission.await;
             if let Some(g) = guard.as_mut() {
                 g.armed = false;
             }
@@ -1900,6 +1910,22 @@ impl Daemon {
     ) -> Result<crate::prompts::Delivery> {
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "empty prompt");
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(key) = id.as_deref() {
+            return self.prompts.once(session, key, || {
+                self.send_phone_prompt(session, text, device, id.clone())
+            });
+        }
+        self.send_phone_prompt(session, text, device, None)
+    }
+
+    fn send_phone_prompt(
+        &self,
+        session: &SessionId,
+        text: &str,
+        device: styr_core::ids::DeviceId,
+        id: Option<String>,
+    ) -> Result<crate::prompts::Delivery> {
         // Too long to type into a terminal: it goes as a file the agent reads, and
         // a short message pointing at it (a long paste never fails to send).
         let pointer;
@@ -1913,18 +1939,7 @@ impl Daemon {
         } else {
             text
         };
-        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
-        // Sent again after a lost connection: it already went (once is enough).
-        let Some(key) = id.clone() else {
-            return self.send_user_prompt(session, text, device, None);
-        };
-        let (d, sent) = self
-            .prompts
-            .once(&key, || self.send_user_prompt(session, text, device, id))?;
-        if !sent {
-            tracing::info!(%session, ?d, "prompt from the phone again; already taken");
-        }
-        Ok(d)
+        self.send_user_prompt(session, text, device, id)
     }
 
     fn send_prompt_once(
@@ -2947,15 +2962,26 @@ impl Daemon {
                     let session = session.ok_or_else(|| denied(Denied::new("missing session")))?;
                     let action = match need {
                         Need::Permission(request) => {
-                            let (tool, _) = Self::pending_permission(&g, session, request)
-                                .map_err(|_| {
-                                    denied(Denied::new("couldn't look up the permission request"))
-                                })?
-                                .ok_or_else(|| {
-                                    denied(Denied::new(
-                                        "no pending permission request for this session",
-                                    ))
-                                })?;
+                            let lookup_failed =
+                                |_| denied(Denied::new("couldn't look up the permission request"));
+                            let pending = Self::pending_permission(&g, session, request)
+                                .map_err(lookup_failed)?;
+                            let Some((tool, _)) = pending else {
+                                let known = g
+                                    .store
+                                    .session(session)
+                                    .map_err(lookup_failed)?
+                                    .is_some_and(|s| s.shared)
+                                    && g.store
+                                        .permission_request(session, request)
+                                        .map_err(lookup_failed)?
+                                        .is_some();
+                                return Err(denied(Denied::new(if known {
+                                    "that request was already answered or closed"
+                                } else {
+                                    "no pending permission request for this session"
+                                })));
+                            };
                             Some(tool)
                         }
                         _ => None,
@@ -3383,6 +3409,77 @@ impl Daemon {
         self.lock()
             .store
             .events_since(session, since_seq, limit.min(5000))
+    }
+
+    pub(crate) fn phone_head(&self, session: &SessionId) -> Result<Option<u64>> {
+        Ok(self
+            .lock()
+            .store
+            .session(session)?
+            .filter(|s| s.shared)
+            .map(|s| s.last_seq))
+    }
+
+    /// Check sharing under the same lock as the history read.
+    pub(crate) fn phone_events(
+        &self,
+        session: &SessionId,
+        since: u64,
+        limit: u32,
+    ) -> Result<Option<Vec<Event>>> {
+        let g = self.lock();
+        if !g.store.session(session)?.is_some_and(|s| s.shared) {
+            return Ok(None);
+        }
+        Ok(Some(g.store.events_since(session, since, limit)?))
+    }
+
+    pub(crate) fn phone_subscription(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<(u64, Vec<PendingRequest>)>> {
+        let g = self.lock();
+        let Some(record) = g.store.session(session)?.filter(|s| s.shared) else {
+            return Ok(None);
+        };
+        Ok(Some((record.last_seq, Self::open_request_refs(&g, session)?)))
+    }
+
+    pub(crate) fn phone_pending_requests(
+        &self,
+        visible_sessions: &[SessionSummary],
+    ) -> Result<Vec<PendingRequest>> {
+        let g = self.lock();
+        let mut pending = Vec::new();
+        for summary in visible_sessions {
+            let session = &summary.id;
+            if g.trackers
+                .get(session)
+                .is_some_and(|tracker| tracker.open_requests().next().is_some())
+                && g.store.session(session)?.is_some_and(|s| s.shared)
+            {
+                pending.extend(Self::open_request_refs(&g, session)?);
+            }
+        }
+        pending.sort_unstable_by(|a, b| (&a.session, a.seq).cmp(&(&b.session, b.seq)));
+        Ok(pending)
+    }
+
+    fn open_request_refs(g: &Inner, session: &SessionId) -> Result<Vec<PendingRequest>> {
+        let mut pending = Vec::new();
+        if let Some(tracker) = g.trackers.get(session) {
+            for request in tracker.open_requests() {
+                if let Some(seq) = g.store.permission_seq(session, request)? {
+                    pending.push(PendingRequest {
+                        session: session.clone(),
+                        request: request.clone(),
+                        seq,
+                    });
+                }
+            }
+        }
+        pending.sort_unstable_by_key(|request| request.seq);
+        Ok(pending)
     }
 
     /// What `person` (from the phone's token) may browse in the file browser.

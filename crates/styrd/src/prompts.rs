@@ -133,7 +133,7 @@ pub struct Prompts {
     /// The ids of prompts recently taken, and what became of them: a phone that
     /// lost its connection before hearing back sends a prompt again with the same
     /// id, and it must not reach the agent twice.
-    seen: Mutex<VecDeque<(String, Delivery)>>,
+    seen: Mutex<HashMap<SessionId, VecDeque<(String, Delivery)>>>,
 }
 
 /// How many prompt ids are remembered.
@@ -155,25 +155,30 @@ impl Prompts {
     /// of it). One at a time, so two copies arriving together can't both go.
     pub fn once(
         &self,
+        session: &SessionId,
         id: &str,
         send: impl FnOnce() -> anyhow::Result<Delivery>,
-    ) -> anyhow::Result<(Delivery, bool)> {
+    ) -> anyhow::Result<Delivery> {
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, d)) = seen.iter().find(|(i, _)| i == id) {
-            return Ok((*d, false));
+        if let Some((_, delivery)) = seen
+            .get(session)
+            .and_then(|ids| ids.iter().find(|(key, _)| key == id))
+        {
+            return Ok(*delivery);
         }
-        let d = send()?;
-        if seen.len() >= SEEN_IDS {
-            seen.pop_front();
+        let delivery = send()?;
+        let ids = seen.entry(session.clone()).or_default();
+        if ids.len() >= SEEN_IDS {
+            ids.pop_front();
         }
-        seen.push_back((id.to_owned(), d));
-        Ok((d, true))
+        ids.push_back((id.to_owned(), delivery));
+        Ok(delivery)
     }
 
     /// Known to have been taken already (kept through a restart): sent again with
     /// this id, it isn't taken twice.
-    pub fn remember(&self, id: &str, delivery: Delivery) {
-        let _ = self.once(id, || Ok(delivery));
+    pub fn remember(&self, session: &SessionId, id: &str, delivery: Delivery) {
+        let _ = self.once(session, id, || Ok(delivery));
     }
 
     pub fn submit(&self, session: &SessionId, prompt: QueuedPrompt) -> Delivery {
