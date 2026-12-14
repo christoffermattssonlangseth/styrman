@@ -668,6 +668,13 @@ impl Daemon {
     /// One swipe (or `unset` to undo), appended to the folder's `answers.jsonl`.
     pub fn answer_deck(&self, id: &str, item: &str, label: &str, by: &str) -> Result<DeckProgress> {
         let _operation = self.tasks.operation.lock().unwrap();
+        self.answer_deck_locked(id, item, label, by)
+    }
+
+    /// Caller holds the task operation lock.
+    pub(super) fn answer_deck_locked(
+        &self, id: &str, item: &str, label: &str, by: &str,
+    ) -> Result<DeckProgress> {
         let mut r = self.deck_record(id)?;
         if r.cancelled {
             bail!("this deck was cancelled");

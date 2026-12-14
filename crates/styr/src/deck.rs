@@ -5,8 +5,9 @@ use super::call;
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use std::path::PathBuf;
-use styr_core::deck::{DeckLabels, DeckState, DeckSummary};
-use styr_core::ipc::{Request, Response};
+use styr_core::deck::{DeckLabels, DeckState, DeckSummary, rfc3339_ms};
+use styr_core::event::now_ms;
+use styr_core::ipc::{MAX_DECK_SHARE_MS, Request, Response};
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub(crate) enum DeckCmd {
@@ -24,6 +25,25 @@ pub(crate) enum DeckCmd {
     },
     /// Close a deck; its answers stay in answers.jsonl.
     Cancel { id: String },
+    /// Create a browser link for an open deck.
+    Share {
+        id: String,
+        /// Link lifetime in hours or days (up to 30 days).
+        #[arg(long, default_value = "7d", value_parser = parse_expiry)]
+        expires: i64,
+        /// Public base URL. Defaults to the machine's Tailscale DNS name.
+        #[arg(long, value_name = "URL")]
+        base_url: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke all browser links for a deck.
+    Unshare { id: String },
+    /// List links by deck, creation time, expiry and revocation status.
+    Shares {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn state(s: DeckState) -> &'static str {
@@ -120,13 +140,164 @@ pub(crate) fn run(
                 d.title, d.answered, d.total
             );
         }
+        Some(DeckCmd::Share {
+            id,
+            expires,
+            base_url,
+            json,
+        }) => {
+            share(id, expires, base_url, json)?;
+        }
+        Some(DeckCmd::Unshare { id }) => {
+            let Response::Ok = call(Request::DeckUnshare { id })? else {
+                bail!("unexpected response");
+            };
+            println!("Deck links revoked.");
+        }
+        Some(DeckCmd::Shares { json }) => {
+            let Response::DeckShares { shares, .. } = call(Request::DeckShares)? else {
+                bail!("unexpected response");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&shares)?);
+            } else if shares.is_empty() {
+                println!("No deck links yet.");
+            } else {
+                let now = now_ms();
+                for share in shares {
+                    let status = if share.revoked {
+                        "revoked"
+                    } else if share.expires_ms <= now {
+                        "expired"
+                    } else {
+                        "unrevoked"
+                    };
+                    println!(
+                        "{}  created {}  expires {}  {}",
+                        share.deck_id,
+                        rfc3339_ms(share.created_ms),
+                        rfc3339_ms(share.expires_ms),
+                        status
+                    );
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+fn parse_expiry(value: &str) -> Result<i64, &'static str> {
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+    const MESSAGE: &str = "use a positive number of hours (Nh) or days (Nd), up to 30d";
+    let (digits, unit) = if let Some(hours) = value.strip_suffix('h') {
+        (hours, HOUR_MS)
+    } else if let Some(days) = value.strip_suffix('d') {
+        (days, 24 * HOUR_MS)
+    } else {
+        return Err(MESSAGE);
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MESSAGE);
+    }
+    digits
+        .parse::<i64>()
+        .ok()
+        .and_then(|amount| amount.checked_mul(unit))
+        .filter(|ms| (1..=MAX_DECK_SHARE_MS).contains(ms))
+        .ok_or(MESSAGE)
+}
+
+fn share(id: String, expires: i64, base_url: Option<String>, json: bool) -> Result<()> {
+    anyhow::ensure!(
+        super::launch_id().is_none(),
+        "only the machine owner may share decks (run it from your own shell, outside an agent session)"
+    );
+    let Response::DeckShared { share, port } = call(Request::DeckShare {
+        id,
+        expires_ms: now_ms() + expires,
+    })?
+    else {
+        bail!("unexpected response");
+    };
+    let token = share
+        .token
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("daemon omitted the link token"))?;
+    let local = format!("http://127.0.0.1:{port}");
+    let base = base_url
+        .or_else(|| {
+            let cli = styr_core::tailscale::cli()?;
+            let dns = styr_core::tailscale::state(&cli)?.dns_name?;
+            Some(format!("https://{dns}:8443"))
+        })
+        .unwrap_or_else(|| local.clone());
+    let url = format!("{}/s/{token}", base.trim_end_matches('/'));
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "url": url, "deck_id": share.deck_id, "created_ms": share.created_ms,
+                "expires_ms": share.expires_ms, "revoked": share.revoked,
+            })
+        );
+    } else {
+        println!("{url}");
+    }
+    eprintln!("tailscale funnel --bg --https=8443 {local}");
+    eprintln!("The link works while the deck is open, the Mac is awake and Funnel is on.");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Cli, Cmd};
+    use clap::Parser;
+
+    #[test]
+    fn share_command_parses_the_default_lifetime_and_json_flag() {
+        let cli = Cli::try_parse_from(["styr", "deck", "share", "D", "--json"]).unwrap();
+        let Cmd::Deck {
+            action:
+                Some(DeckCmd::Share {
+                    id,
+                    expires,
+                    base_url,
+                    json,
+                }),
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected deck share");
+        };
+        assert_eq!(id, "D");
+        assert_eq!(expires, 604_800_000);
+        assert!(base_url.is_none());
+        assert!(json);
+    }
+
+    #[test]
+    fn expiry_accepts_hours_and_days_up_to_thirty_days() {
+        assert_eq!(parse_expiry("2h"), Ok(7_200_000));
+        assert_eq!(parse_expiry("7d"), Ok(604_800_000));
+        assert_eq!(parse_expiry("30d"), Ok(MAX_DECK_SHARE_MS));
+        assert_eq!(parse_expiry("720h"), Ok(MAX_DECK_SHARE_MS));
+        for invalid in [
+            "",
+            "h",
+            "0d",
+            "31d",
+            "721h",
+            "1.5h",
+            "1w",
+            "+1d",
+            "-1d",
+            "1d ",
+            "9223372036854775807d",
+        ] {
+            assert!(parse_expiry(invalid).is_err(), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn status_json_has_the_agreed_fields() {

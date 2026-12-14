@@ -107,6 +107,8 @@ pub(crate) mod checks;
 pub(crate) mod checkouts;
 #[path = "deck.rs"]
 pub(crate) mod deck;
+#[path = "deck_share.rs"]
+pub(crate) mod deck_share;
 #[path = "task.rs"]
 pub(crate) mod task;
 #[path = "forms.rs"]
@@ -190,6 +192,7 @@ pub struct Daemon {
     branch_operation: Mutex<()>,
     tasks: task::Tasks,
     deck_folders: deck::DeckFolders,
+    deck_shares: std::sync::OnceLock<deck_share::ShareStore>,
 }
 
 struct Inner {
@@ -402,6 +405,7 @@ impl Daemon {
             branch_operation: Mutex::new(()),
             tasks: Default::default(),
             deck_folders: Default::default(),
+            deck_shares: Default::default(),
         });
         let stale_checks = daemon.checks_attach();
         for (session, launch) in relink {
@@ -4375,6 +4379,13 @@ impl Daemon {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
                 .map(|deck| Response::Deck { deck })
+            }
+            Request::DeckShare { .. } | Request::DeckUnshare { .. } | Request::DeckShares => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.handle_deck_share(req, peer_pid))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
             }
             Request::PushRelay { url } => match self.data_dir() {
                 Some(dir) => match crate::push::register_relay(&dir, &url).await {

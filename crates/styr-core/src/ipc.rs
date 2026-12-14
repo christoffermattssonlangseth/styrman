@@ -15,6 +15,19 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_DECK_SHARE_PORT: u16 = 4722;
+pub const MAX_DECK_SHARE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckShare {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    pub deck_id: String,
+    pub created_ms: i64,
+    pub expires_ms: i64,
+    pub revoked: bool,
+}
+
 /// Upper bound for one framed message (hook payloads can carry large tool output).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound for the decoded bytes in a live terminal input message.
@@ -508,6 +521,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_id: Option<String>,
     },
+    DeckShare {
+        id: String,
+        expires_ms: i64,
+    },
+    DeckUnshare {
+        id: String,
+    },
+    DeckShares,
     /// The size → model table (`styr config sizes`); with `set`, change one cell
     /// first; with `reset`, put an agent (or, with `reset_all`, every agent) back
     /// to the defaults. Answered with `Sizes`.
@@ -749,6 +770,15 @@ pub enum Response {
     },
     Decks {
         decks: Vec<crate::deck::DeckSummary>,
+    },
+    DeckShared {
+        share: DeckShare,
+        port: u16,
+    },
+    DeckShares {
+        shares: Vec<DeckShare>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
     },
     Rules {
         text: Option<String>,

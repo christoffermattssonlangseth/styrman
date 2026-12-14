@@ -72,11 +72,45 @@ images. Category `DECK`, with `request` = the deck id in the payload; tapping op
 
 ## Privacy
 
-Images go only from the Mac to the paired phone, over Tailscale or the local-network TLS
+For paired phones, images travel from the Mac over Tailscale or the local-network TLS
 fallback. The phone keeps them in memory only (no disk cache, never the photo library) and drops
 them when the deck closes. Daemon logs name decks by id and counts, except a one-time warning naming
 an unreadable folder. Deck images are never
 result packages.
+
+## Share a deck by link
+
+From the machine owner's shell, use the ID of an open deck.
+
+```sh
+styr deck share <id> [--expires 7d] [--base-url URL] [--json]
+styr deck shares [--json]
+styr deck unshare <id>
+```
+
+The share command prints a browser link and a Tailscale Funnel command. Run
+the Funnel command on the Mac that runs the daemon.
+
+```sh
+tailscale funnel --bg --https=8443 http://127.0.0.1:4722
+```
+
+Funnel forwards to the separate deck share listener on `127.0.0.1`. Set
+`STYR_SHARE_PORT` in the daemon's environment to change its port. The CLI
+prints the command with the daemon's actual port. By default the link uses
+the machine's Tailscale DNS name and HTTPS port 8443 when available, with a
+loopback URL as the fallback. Supply `--base-url` to specify the public URL.
+Keep the Mac awake, Funnel running and the deck open for the recipient.
+
+Anyone with the link can see the deck's cards and submit answers as
+`<name> (link)` in `answers.jsonl`. A link expires after seven days by default.
+Set a shorter or longer lifetime in hours or days (up to 30 days). Closing the
+deck makes its links unavailable. `styr deck unshare <id>` revokes all its links.
+`styr deck shares` lists link metadata. The token is shown only when the link
+is created and the daemon stores only its hash.
+
+This version serves placeholder browser assets. The share API is ready for
+the swipe page.
 
 ## Tasks for people
 

@@ -169,6 +169,9 @@ pub async fn run_with_adapters(
         let task_deadlines = tokio::spawn(daemon.clone().run_task_deadlines(stop_rx.clone()));
         let task_callbacks = tokio::spawn(daemon.clone().run_task_callbacks(stop_rx.clone()));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let deck_share = daemon::deck_share::start(
+            daemon.clone(), &paths.data_dir, api_cfg.share_port, stop_rx.clone(),
+        ).await;
         let api = tokio::spawn(api::run_listeners_ready(
             daemon.clone(), api_cfg, stop_rx.clone(), initial, Some(ready_tx),
         ));
@@ -243,6 +246,11 @@ pub async fn run_with_adapters(
         };
         let (result, ()) = tokio::join!(serve, maintenance);
         let _ = api.await;
+        if let Some(deck_share) = deck_share
+            && tokio::time::timeout(std::time::Duration::from_secs(3), deck_share).await.is_err()
+        {
+            tracing::warn!("deck share listener did not stop in time");
+        }
         let _ = notifier.await;
         let _ = task_deadlines.await;
         let _ = task_callbacks.await;

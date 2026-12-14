@@ -64,6 +64,8 @@ const PHONE_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct ApiConfig {
     /// 0 picks a free port per address (tests).
     pub port: u16,
+    /// Loopback listener for public deck links, separate from the phone API.
+    pub share_port: u16,
     pub localhost: bool,
     pub tailscale: bool,
     /// Also serve TLS on the local network (`lan_port`), for when Tailscale is down.
@@ -82,6 +84,10 @@ impl ApiConfig {
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(styr_core::phone::DEFAULT_PORT),
+            share_port: std::env::var("STYR_SHARE_PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(styr_core::ipc::DEFAULT_DECK_SHARE_PORT),
             localhost: true,
             tailscale: std::env::var("STYR_TAILSCALE")
                 .map(|v| v != "0")
@@ -103,6 +109,7 @@ impl ApiConfig {
     pub fn loopback_ephemeral() -> Self {
         Self {
             port: 0,
+            share_port: 0,
             localhost: true,
             tailscale: false,
             lan: false,

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Card deck</title>
+<link rel="stylesheet" href="/s/_/app.css">
+</head>
+<body>
+<main id="app">
+  <header class="bar">
+    <div class="titles">
+      <h1 id="title">Card deck</h1>
+      <p id="sub" class="muted"></p>
+    </div>
+    <p id="count" class="count" aria-live="polite"></p>
+  </header>
+  <div class="progress" aria-hidden="true"><div id="progress-fill"></div></div>
+
+  <section id="name-view" class="panel" hidden>
+    <h2>Who's labelling?</h2>
+    <p class="muted">Your name goes next to each answer so the owner knows who labelled what.</p>
+    <form id="name-form">
+      <input id="name-input" type="text" maxlength="40" autocomplete="name" placeholder="Your name" required>
+      <button type="submit" class="primary">Start</button>
+    </form>
+  </section>
+
+  <section id="card-view" hidden>
+    <div id="stage" class="stage">
+      <div id="card" class="card" tabindex="0" aria-label="Current card">
+        <div id="hint-right" class="hint hint-right"></div>
+        <div id="hint-left" class="hint hint-left"></div>
+        <div id="hint-up" class="hint hint-up"></div>
+        <img id="img" alt="Card image" draggable="false">
+        <img id="ctx" class="ctx" alt="Context image" draggable="false" hidden>
+      </div>
+    </div>
+    <p id="caption" class="caption"></p>
+    <div class="actions">
+      <button id="btn-left" class="choice left" type="button"></button>
+      <button id="btn-up" class="choice up" type="button" hidden></button>
+      <button id="btn-right" class="choice right" type="button"></button>
+    </div>
+    <div class="tools">
+      <button id="btn-undo" class="link" type="button" disabled>Undo</button>
+      <button id="btn-ctx" class="link" type="button" hidden>Show context</button>
+      <span class="muted keys">Keys: ← → ↑, Z undo, C context</span>
+    </div>
+  </section>
+
+  <section id="done-view" class="panel" hidden>
+    <h2>All done</h2>
+    <p class="muted" id="done-text">Every card has an answer. Thank you!</p>
+    <button id="btn-review" class="link" type="button">Go back over the cards</button>
+  </section>
+
+  <section id="error-view" class="panel" hidden>
+    <h2>This link doesn't work</h2>
+    <p class="muted" id="error-text">It may have expired, been turned off, or the deck is closed. Ask the person who sent it for a new one.</p>
+  </section>
+
+  <p id="toast" class="toast" role="status" hidden></p>
+</main>
+<script src="/s/_/app.js"></script>
+</body>
+</html>

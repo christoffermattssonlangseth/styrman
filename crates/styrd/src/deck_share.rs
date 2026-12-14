@@ -1,0 +1,569 @@
+//! Public deck links on a loopback listener dedicated to browser access.
+
+use super::Daemon;
+use anyhow::{Context, Result, ensure};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Write};
+use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use styr_core::deck::{DeckDetail, DeckState};
+use styr_core::event::now_ms;
+use styr_core::ipc::{
+    DeckShare, MAX_DECK_SHARE_MS, Request as IpcRequest, Response as IpcResponse,
+};
+use subtle::ConstantTimeEq;
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+
+const MAX_REQUESTS: u16 = 600;
+const MAX_MISSES: u16 = 30;
+const MINUTE: Duration = Duration::from_secs(60);
+const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Entry {
+    deck_id: String,
+    token_sha256: String,
+    created_ms: i64,
+    expires_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_ms: Option<i64>,
+}
+
+impl Entry {
+    fn summary(&self, token: Option<String>) -> DeckShare {
+        DeckShare {
+            token,
+            deck_id: self.deck_id.clone(),
+            created_ms: self.created_ms,
+            expires_ms: self.expires_ms,
+            revoked: self.revoked_ms.is_some(),
+        }
+    }
+
+    fn active(&self, now: i64) -> bool {
+        self.revoked_ms.is_none() && self.expires_ms > now
+    }
+}
+
+struct Limits {
+    began: Instant,
+    misses: u16,
+    requests: HashMap<String, u16>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            began: Instant::now(),
+            misses: 0,
+            requests: HashMap::new(),
+        }
+    }
+}
+
+pub(super) struct ShareStore {
+    path: PathBuf,
+    port: Option<u16>,
+    entries: Mutex<Vec<Entry>>,
+    limits: Mutex<Limits>,
+}
+
+impl ShareStore {
+    fn load(dir: &FsPath, port: Option<u16>) -> Result<Self> {
+        let path = dir.join("deck-shares.json");
+        let mut entries: Vec<Entry> = match std::fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw).context("invalid deck share store")?,
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let before = entries.len();
+        let cutoff = now_ms() - RETENTION_MS;
+        entries.retain(|entry| {
+            entry.expires_ms >= cutoff && entry.revoked_ms.is_none_or(|revoked| revoked >= cutoff)
+        });
+        let store = Self {
+            path,
+            port,
+            entries: Mutex::new(entries),
+            limits: Mutex::new(Limits::default()),
+        };
+        let entries = store.entries.lock().unwrap();
+        if entries.len() != before {
+            store.save(&entries)?;
+        }
+        drop(entries);
+        Ok(store)
+    }
+
+    fn save(&self, entries: &[Entry]) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        serde_json::to_writer_pretty(&mut file, entries)?;
+        file.write_all(b"\n")?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path)?;
+        Ok(())
+    }
+
+    fn create(&self, id: String, expires_ms: i64) -> Result<DeckShare> {
+        let created_ms = now_ms();
+        ensure!(
+            expires_ms > created_ms && expires_ms <= created_ms + MAX_DECK_SHARE_MS,
+            "link expiry must be in the future and at most 30 days away"
+        );
+        let token = crate::auth::new_secret();
+        let entry = Entry {
+            deck_id: id,
+            token_sha256: token_hash(&token),
+            created_ms,
+            expires_ms,
+            revoked_ms: None,
+        };
+        let share = entry.summary(Some(token));
+        let mut entries = self.entries.lock().unwrap();
+        let mut updated = entries.clone();
+        updated.push(entry);
+        self.save(&updated)?;
+        *entries = updated;
+        Ok(share)
+    }
+
+    fn revoke(&self, id: &str) -> Result<()> {
+        let mut entries = self.entries.lock().unwrap();
+        let mut updated = entries.clone();
+        let now = now_ms();
+        let mut changed = false;
+        for entry in &mut updated {
+            if entry.deck_id == id && entry.revoked_ms.is_none() {
+                entry.revoked_ms = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&updated)?;
+            *entries = updated;
+        }
+        Ok(())
+    }
+
+    fn list(&self) -> Vec<DeckShare> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.summary(None))
+            .collect()
+    }
+
+    fn active_deck(&self, hash: &str) -> Option<String> {
+        let now = now_ms();
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                bool::from(entry.token_sha256.as_bytes().ct_eq(hash.as_bytes()))
+                    && entry.active(now)
+            })
+            .map(|entry| entry.deck_id.clone())
+    }
+
+    fn current_limits(&self) -> std::sync::MutexGuard<'_, Limits> {
+        let mut limits = self.limits.lock().unwrap();
+        if limits.began.elapsed() >= MINUTE {
+            *limits = Limits::default();
+        }
+        limits
+    }
+
+    fn charge(&self, hash: &str) -> bool {
+        let mut limits = self.current_limits();
+        if limits.misses >= MAX_MISSES {
+            return false;
+        }
+        let count = limits.requests.entry(hash.to_owned()).or_default();
+        if *count >= MAX_REQUESTS {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    fn miss(&self) -> Response {
+        let mut limits = self.current_limits();
+        if limits.misses >= MAX_MISSES {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        limits.misses += 1;
+        not_found()
+    }
+}
+
+fn token_hash(token: &str) -> String {
+    hex::encode(crate::auth::hash_secret(token))
+}
+
+impl Daemon {
+    pub(super) fn handle_deck_share(
+        &self,
+        req: IpcRequest,
+        peer_pid: Option<u32>,
+    ) -> Result<IpcResponse> {
+        if matches!(req, IpcRequest::DeckShare { .. }) {
+            ensure!(
+                self.mail_peer_is_human(peer_pid),
+                "only the machine owner may share decks (run it from your own shell, outside an agent session)"
+            );
+        }
+        let store = self
+            .deck_shares
+            .get()
+            .context("deck share store unavailable")?;
+        match req {
+            IpcRequest::DeckShare { id, expires_ms } => {
+                let port = store.port.context("deck share listener unavailable")?;
+                let _operation = self.tasks.operation.lock().unwrap();
+                ensure!(
+                    self.deck_summary(&id)?.state == DeckState::Open,
+                    "deck is closed"
+                );
+                let share = store.create(id, expires_ms)?;
+                tracing::info!(deck = %share.deck_id, "deck link created");
+                Ok(IpcResponse::DeckShared { share, port })
+            }
+            IpcRequest::DeckUnshare { id } => {
+                store.revoke(&id)?;
+                Ok(IpcResponse::Ok)
+            }
+            IpcRequest::DeckShares => Ok(IpcResponse::DeckShares {
+                shares: store.list(),
+                port: store.port,
+            }),
+            _ => unreachable!("not a deck share request"),
+        }
+    }
+}
+
+pub(crate) async fn start(
+    daemon: Arc<Daemon>,
+    dir: &FsPath,
+    port: u16,
+    mut stop: watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            tracing::warn!(port, %error, "could not bind deck share listener");
+            None
+        }
+    };
+    let port = listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port());
+    let store = match ShareStore::load(dir, port) {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!(%error, "could not load deck share store");
+            return None;
+        }
+    };
+    let _ = daemon.deck_shares.set(store);
+    let listener = listener?;
+    let app = router(daemon);
+    Some(tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop.wait_for(|stopped| *stopped).await;
+            })
+            .await
+        {
+            tracing::warn!(%error, "deck share listener stopped");
+        }
+    }))
+}
+
+fn router(daemon: Arc<Daemon>) -> Router {
+    Router::new()
+        .route("/s/{token}", get(page))
+        .route("/s/{token}/deck", get(detail))
+        .route("/s/{token}/items/{n}/image", get(image))
+        .route("/s/{token}/answers", post(answer))
+        .route_layer(middleware::from_fn_with_state(daemon.clone(), authorize))
+        .route(
+            "/s/_/app.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../assets/deck_share/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/s/_/app.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css")],
+                    include_str!("../assets/deck_share/app.css"),
+                )
+            }),
+        )
+        .fallback(|| async { not_found() })
+        .layer(DefaultBodyLimit::max(4 * 1024))
+        .layer(middleware::from_fn(response_headers))
+        .with_state(daemon)
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+async fn response_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (
+            header::HeaderName::from_static("x-robots-tag"),
+            "noindex, nofollow",
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    res
+}
+
+struct AuthorizedDeck {
+    hash: String,
+    detail: DeckDetail,
+}
+
+// Authorize before parsing query parameters or reading an answer body, so
+// malformed requests cannot distinguish an invalid link from a closed deck.
+async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Next) -> Response {
+    let token = req.uri().path().split('/').nth(2).unwrap_or_default();
+    let hash = token_hash(token);
+    let Some(store) = daemon.deck_shares.get() else {
+        return not_found();
+    };
+    if store.current_limits().misses >= MAX_MISSES {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(id) = store.active_deck(&hash) else {
+        return store.miss();
+    };
+    if !store.charge(&hash) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let reader = daemon.clone();
+    let detail = match tokio::task::spawn_blocking(move || reader.deck_detail(&id)).await {
+        Ok(Ok(detail)) if detail.summary.state == DeckState::Open => detail,
+        Ok(_) => return store.miss(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    // A folder read can outlast an expiry or a concurrent revocation.
+    if store.active_deck(&hash).is_none() {
+        return store.miss();
+    }
+    req.extensions_mut()
+        .insert(Arc::new(AuthorizedDeck { hash, detail }));
+    next.run(req).await
+}
+
+async fn page() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        )],
+        Html(include_str!("../assets/deck_share/index.html")),
+    )
+}
+
+async fn detail(Extension(deck): Extension<Arc<AuthorizedDeck>>) -> impl IntoResponse {
+    let summary = &deck.detail.summary;
+    Json(serde_json::json!({
+        "title": summary.title,
+        "source": summary.source,
+        "labels": summary.labels,
+        "state": summary.state,
+        "answered": summary.answered,
+        "total": summary.total,
+        "items": deck.detail.items,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ImageQuery {
+    context: Option<u8>,
+}
+
+async fn image(
+    State(daemon): State<Arc<Daemon>>,
+    Extension(deck): Extension<Arc<AuthorizedDeck>>,
+    Path((_token, n)): Path<(String, String)>,
+    Query(query): Query<ImageQuery>,
+) -> Response {
+    let Ok(n) = n.parse() else {
+        return not_found();
+    };
+    tokio::task::spawn_blocking(move || {
+        match daemon.deck_image(&deck.detail.summary.id, n, query.context == Some(1)) {
+            Ok((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+            Err(_) => not_found(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    id: String,
+    label: String,
+    name: String,
+}
+
+fn sanitize_name(name: &str) -> Option<String> {
+    let clean: String = name.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = clean.trim();
+    (1..=40)
+        .contains(&trimmed.chars().count())
+        .then(|| trimmed.to_owned())
+}
+
+async fn answer(
+    State(daemon): State<Arc<Daemon>>,
+    Extension(deck): Extension<Arc<AuthorizedDeck>>,
+    body: Result<Json<Answer>, JsonRejection>,
+) -> Response {
+    let Json(answer) = match body {
+        Ok(body) => body,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        Err(_) => return (StatusCode::BAD_REQUEST, "expected id, label and name").into_response(),
+    };
+    let Some(name) = sanitize_name(&answer.name) else {
+        return (StatusCode::BAD_REQUEST, "name must be 1–40 characters").into_response();
+    };
+    tokio::task::spawn_blocking(move || {
+        let store = daemon.deck_shares.get().unwrap();
+        let _operation = daemon.tasks.operation.lock().unwrap();
+        let id = &deck.detail.summary.id;
+        // The body may take time to arrive. Recheck under the same lock used
+        // by deck cancellation and answers from paired phones.
+        if !daemon
+            .deck_summary(id)
+            .is_ok_and(|d| d.state == DeckState::Open)
+            || store.active_deck(&deck.hash).is_none()
+        {
+            return store.miss();
+        }
+        let by = format!("{name} (link)");
+        match daemon.answer_deck_locked(id, &answer.id, &answer.label, &by) {
+            Ok(progress) => {
+                daemon.tasks_queue_changed();
+                Json(progress).into_response()
+            }
+            Err(_) => (StatusCode::BAD_REQUEST, "could not record answer").into_response(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_trimmed_and_stripped_of_controls() {
+        assert_eq!(sanitize_name(" \tP\u{7f}at\n "), Some("Pat".into()));
+        assert_eq!(sanitize_name(" \n\t "), None);
+        assert!(sanitize_name(&"é".repeat(40)).is_some());
+        assert_eq!(sanitize_name(&"é".repeat(41)), None);
+    }
+
+    #[test]
+    fn creation_persists_only_the_hash_and_load_prunes_old_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let store = ShareStore::load(dir.path(), Some(4722)).unwrap();
+        assert!(store.create("deck".into(), now).is_err());
+        assert!(
+            store
+                .create("deck".into(), now + MAX_DECK_SHARE_MS + 60_000)
+                .is_err()
+        );
+        let share = store.create("deck".into(), now + 60_000).unwrap();
+        assert_eq!(
+            std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let token = share.token.unwrap();
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        assert_eq!(URL_SAFE_NO_PAD.decode(&token).unwrap().len(), 32);
+        let mut entries: Vec<Entry> =
+            serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+        let hash = token_hash(&token);
+        assert_eq!(entries[0].token_sha256, hash);
+        assert!(
+            !std::fs::read_to_string(&store.path)
+                .unwrap()
+                .contains(&token)
+        );
+        assert_eq!(store.active_deck(&hash).as_deref(), Some("deck"));
+        assert!(store.list()[0].token.is_none());
+
+        entries.push(Entry {
+            expires_ms: now - RETENTION_MS - 1,
+            ..entries[0].clone()
+        });
+        entries.push(Entry {
+            revoked_ms: Some(now - RETENTION_MS - 1),
+            ..entries[0].clone()
+        });
+        store.save(&entries).unwrap();
+        let reloaded = ShareStore::load(dir.path(), Some(4722)).unwrap();
+        assert_eq!(reloaded.list().len(), 1);
+        assert_eq!(reloaded.active_deck(&hash).as_deref(), Some("deck"));
+        reloaded.revoke("deck").unwrap();
+        let reloaded = ShareStore::load(dir.path(), Some(4722)).unwrap();
+        assert!(reloaded.list()[0].revoked);
+        assert_eq!(reloaded.active_deck(&hash), None);
+    }
+
+    #[test]
+    fn request_budgets_reset_after_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShareStore::load(dir.path(), Some(4722)).unwrap();
+        for _ in 0..MAX_REQUESTS {
+            assert!(store.charge("first"));
+        }
+        assert!(!store.charge("first"));
+        assert!(store.charge("second"));
+        for _ in 0..MAX_MISSES {
+            assert_eq!(store.miss().status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(store.miss().status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!store.charge("second"));
+        store.limits.lock().unwrap().began -= MINUTE;
+        assert!(store.charge("first"));
+        assert_eq!(store.miss().status(), StatusCode::NOT_FOUND);
+    }
+}
