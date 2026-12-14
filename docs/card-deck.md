@@ -346,7 +346,9 @@ Create prints a JSON object with `token` and `signing_key` once. Save the token
 for API requests and the signing key for your callback receiver. List prints
 active names. Revoking a name immediately invalidates its token for new API
 requests. A replacement token with the same name starts with an empty task
-scope. Existing tasks and their callbacks follow their normal lifecycle.
+scope. Existing tasks follow their normal lifecycle, but their callbacks stop:
+once a token is revoked, no callback (including a pending retry) is sent for
+any task it posted.
 
 Send `Authorization: Bearer <token>` with each request to the daemon.
 

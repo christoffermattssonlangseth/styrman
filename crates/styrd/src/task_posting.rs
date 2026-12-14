@@ -411,9 +411,27 @@ impl Daemon {
     fn reserve_callback(&self, id: &str) -> Result<Option<(Record<TaskItem>, usize)>> {
         let _operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
-        let Some(callback) = r.posting.as_mut().and_then(|p| p.callback.as_mut()) else {
+        let Some(posting) = r.posting.as_mut() else {
             return Ok(None);
         };
+        // Revoking deletes the token row (ids are never reused), so a missing
+        // token means its callbacks must stop, including pending retries.
+        let revoked = self
+            .lock()
+            .store
+            .task_token_hash(&posting.token_id)?
+            .is_none();
+        let Some(callback) = posting.callback.as_mut() else {
+            return Ok(None);
+        };
+        if revoked {
+            if !matches!(callback.delivery, Delivery::Delivered | Delivery::Failed) {
+                callback.delivery = Delivery::Failed;
+                self.save_deck(&r)?;
+                tracing::info!(task = %id, "task callback skipped: its posting token was revoked");
+            }
+            return Ok(None);
+        }
         let attempts = match callback.delivery {
             Delivery::Pending { attempts, .. } => attempts,
             Delivery::InFlight => {
@@ -634,5 +652,30 @@ mod tests {
         d.prune_tasks(cutoff);
         assert!(!folder.exists());
         assert!(d.task_record(&summary.id).is_err());
+    }
+
+    #[test]
+    fn revoked_token_stops_pending_callbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.reload_push(Some(dir.path())).unwrap();
+
+        let (token, _) = d.create_task_token("poster").unwrap();
+        let credentials = || d.authenticate_task_token(&token).unwrap().unwrap();
+        let spec = json!({
+            "type": "approve", "title": "Review", "source": "Poster",
+            "items": [{"id":"one","file":"review.txt"}],
+            "files": {"review.txt":STANDARD.encode("review me")},
+            "callback_url": "http://localhost/closed",
+        });
+        let summary = d
+            .post_task(credentials(), serde_json::from_value(spec).unwrap())
+            .unwrap();
+        d.posted_task(&credentials(), &summary.id, true).unwrap().unwrap();
+        assert_eq!(d.callback_candidates().unwrap().0, [summary.id.clone()]);
+
+        d.lock().store.revoke_task_token("poster").unwrap();
+        assert!(d.reserve_callback(&summary.id).unwrap().is_none());
+        assert!(d.callback_candidates().unwrap().0.is_empty());
     }
 }
