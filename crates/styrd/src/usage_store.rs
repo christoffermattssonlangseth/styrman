@@ -19,7 +19,14 @@ CREATE TABLE IF NOT EXISTS token_samples (
 );
 CREATE INDEX IF NOT EXISTS token_samples_period ON token_samples(session,at);
 CREATE INDEX IF NOT EXISTS token_samples_turn ON token_samples(session,turn);
+CREATE INDEX IF NOT EXISTS token_samples_totals ON token_samples(session,model,at,input,output,cache_read,cache_write);
 ";
+
+/// Every session's totals: run after each burst of activity (`live`), so it must not sort.
+/// Without the covering `token_samples_totals` index SQLite sorted the whole table through
+/// a temp file each time (about 1 MB/s of disk writes while agents worked).
+const ALL_TOKEN_TOTALS: &str = "SELECT session,model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
+     FROM token_samples WHERE at>=?1 GROUP BY session,model";
 
 impl Store {
     pub(crate) fn save_cost_record(&mut self, record: &CostRecord) -> Result<()> {
@@ -175,10 +182,7 @@ impl Store {
         &self,
         since: i64,
     ) -> Result<std::collections::HashMap<SessionId, Vec<(Option<String>, Tokens)>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT session,model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
-             FROM token_samples WHERE at>=?1 GROUP BY session,model",
-        )?;
+        let mut stmt = self.conn.prepare(ALL_TOKEN_TOTALS)?;
         let mut totals = std::collections::HashMap::<_, Vec<_>>::new();
         let mut rows = stmt.query([since])?;
         while let Some(r) = rows.next()? {
@@ -336,5 +340,27 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_token_totals_uses_the_covering_index_without_a_sort() {
+        let store = Store::open_in_memory().unwrap();
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {ALL_TOKEN_TOTALS}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([i64::MIN], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("COVERING INDEX token_samples_totals"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 }
