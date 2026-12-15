@@ -120,3 +120,17 @@ struct DeckProtocolTests {
         #expect(resp.state == .open)
     }
 }
+
+#if canImport(UIKit)
+import UIKit
+
+struct DeckLinkItemTests {
+    @Test func copyGivesTheLinkAndMessagesGetTextWithTheLink() {
+        let url = URL(string: "https://styrman-share.example.ts.net:8443/s/abc")!
+        let copied = DeckLinkItem.item(for: .copyToPasteboard, url: url, title: "Set 4")
+        #expect(copied as? URL == url)
+        let sent = DeckLinkItem.item(for: .message, url: url, title: "Set 4")
+        #expect(sent as? String == "Label this deck: Set 4\n\(url.absoluteString)")
+    }
+}
+#endif

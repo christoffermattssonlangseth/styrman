@@ -1310,6 +1310,37 @@ private struct DeckShareSheet: View {
     }
 }
 
+/// One share item, so Copy copies the link (with a separate text item it copied
+/// only the text). Messages, mail and the rest get the text with the link.
+final class DeckLinkItem: NSObject, UIActivityItemSource {
+    let url: URL
+    let title: String
+
+    init(url: URL, title: String) {
+        self.url = url
+        self.title = title
+    }
+
+    func activityViewControllerPlaceholderItem(_ controller: UIActivityViewController) -> Any { url }
+
+    func activityViewController(_ controller: UIActivityViewController,
+                                itemForActivityType type: UIActivity.ActivityType?) -> Any? {
+        Self.item(for: type, url: url, title: title)
+    }
+
+    func activityViewController(_ controller: UIActivityViewController,
+                                subjectForActivityType type: UIActivity.ActivityType?) -> String {
+        "Label this deck: \(title)"
+    }
+
+    static func item(for type: UIActivity.ActivityType?, url: URL, title: String) -> Any {
+        if type == .copyToPasteboard || type == .addToReadingList || type == .openInIBooks {
+            return url
+        }
+        return "Label this deck: \(title)\n\(url.absoluteString)"
+    }
+}
+
 private struct DeckActivitySheet: UIViewControllerRepresentable {
     @Environment(\.dismiss) private var dismiss
 
@@ -1318,7 +1349,7 @@ private struct DeckActivitySheet: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(
-            activityItems: ["Label this deck: \(title)", url],
+            activityItems: [DeckLinkItem(url: url, title: title)],
             applicationActivities: nil
         )
         controller.completionWithItemsHandler = { [dismiss] _, _, _, _ in
