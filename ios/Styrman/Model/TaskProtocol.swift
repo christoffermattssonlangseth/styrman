@@ -180,9 +180,13 @@ struct TaskSummary: Decodable, Sendable, Identifiable, Equatable {
     var labels: DeckLabels?
     /// The daemon's word on the folder ("disk not connected?"), when it has one.
     var notice: String?
+    /// Whether this viewer can share it by browser link; nil from older daemons.
+    var shareable: Bool?
+    /// Whether a browser link reaches it now; nil from older daemons.
+    var shared: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, source, route, state, answered, total, claim, labels, notice
+        case id, title, source, route, state, answered, total, claim, labels, notice, shareable, shared
         case kind = "type"
         case dueMs = "due_ms"
         case createdMs = "created_ms"
@@ -222,6 +226,8 @@ struct TaskSummary: Decodable, Sendable, Identifiable, Equatable {
         claim = ((try? c.decodeIfPresent(TaskWireClaim.self, forKey: .claim)) ?? nil)?.claim
         labels = (try? c.decodeIfPresent(DeckLabels.self, forKey: .labels)) ?? nil
         notice = (try? c.decodeIfPresent(String.self, forKey: .notice)) ?? nil
+        shareable = (try? c.decodeIfPresent(Bool.self, forKey: .shareable)) ?? nil
+        shared = (try? c.decodeIfPresent(Bool.self, forKey: .shared)) ?? nil
     }
 
     var remaining: Int { max(0, total - answered) }

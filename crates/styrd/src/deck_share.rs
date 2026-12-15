@@ -214,6 +214,23 @@ impl ShareStore {
             .collect()
     }
 
+    /// A live link reaches deck `id`: its own, or a team page for `source`.
+    fn reaches(&self, id: &str, source: &str) -> bool {
+        let now = now_ms();
+        let entries = self.entries.lock().unwrap();
+        if entries.iter().any(|e| e.withdrawn && e.deck_id == id) {
+            return false;
+        }
+        entries.iter().any(|e| {
+            e.active(now)
+                && !e.withdrawn
+                && match &e.board {
+                    None => e.deck_id == id,
+                    Some(b) => b.groups.iter().any(|g| g.source == source),
+                }
+        })
+    }
+
     fn withdrawn(&self, id: &str) -> bool {
         self.entries
             .lock()
@@ -351,6 +368,8 @@ impl Daemon {
         ensure!(usable(self.deck_summary(&id)?.state), "deck is closed");
         let share = store.create(id, expires_ms)?;
         tracing::info!(deck = %share.deck_id, "deck link created");
+        // The app's menu shows whether a deck is shared.
+        self.tasks_queue_changed();
         Ok((share, port))
     }
 
@@ -381,6 +400,7 @@ impl Daemon {
             .collect::<Result<Vec<_>>>()?;
         let share = store.create_entry(BOARD_ID.into(), Some(Board { title, groups, theme }), expires_ms)?;
         tracing::info!("team page link created");
+        self.tasks_queue_changed();
         Ok((share, port))
     }
 
@@ -414,11 +434,18 @@ impl Daemon {
             .collect())
     }
 
+    /// Whether a browser link reaches this deck now (for the app's menu).
+    pub(crate) fn deck_is_shared(&self, id: &str, source: &str) -> bool {
+        self.deck_shares.get().is_some_and(|s| s.reaches(id, source))
+    }
+
     pub(crate) fn revoke_deck_links(&self, id: &str) -> Result<()> {
         self.deck_shares
             .get()
             .context("deck share store unavailable")?
-            .revoke(id)
+            .revoke(id)?;
+        self.tasks_queue_changed();
+        Ok(())
     }
 
     /// The sharing device ("styrman-share"), once it's set up. Deck links never use

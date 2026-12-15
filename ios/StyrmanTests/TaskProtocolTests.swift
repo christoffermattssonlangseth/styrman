@@ -515,4 +515,20 @@ struct TaskProtocolTests {
         #expect(c.index == 0)
         #expect(!c.isOpen)
     }
+
+    @Test func sharingFieldsDecodeAndOlderDaemonsLeaveThemOut() throws {
+        let new = try JSONDecoder().decode(TaskSummary.self, from: Data("""
+        {"id":"d","title":"Spots","source":"Pictor","type":"swipe","route":"me","state":"open",
+         "answered":0,"total":3,"created_ms":1,"shareable":true,"shared":false}
+        """.utf8))
+        #expect(new.shareable == true)
+        #expect(new.shared == false)
+        let old = try JSONDecoder().decode(TaskSummary.self, from: Data("""
+        {"id":"d","title":"Spots","source":"Pictor","type":"swipe","route":"me","state":"open",
+         "answered":0,"total":3,"created_ms":1}
+        """.utf8))
+        #expect(old.shareable == nil)
+        #expect(old.shared == nil)
+    }
+
 }

@@ -323,6 +323,8 @@ mod tests {
             claim: None,
             labels: None,
             notice: None,
+            shareable: None,
+            shared: None,
         }
     }
     #[test]

@@ -367,7 +367,10 @@ struct TaskRowActions: ViewModifier {
     /// Swipe tasks are card decks underneath (same id), so they share by link too.
     @State private var sharing = DeckSharing()
 
-    private var shareable: Bool { task.kind == .swipe }
+    /// The daemon says which cards can be shared and which have a live link;
+    /// an older daemon doesn't, so every swipe card offers both as before.
+    private var shareable: Bool { task.shareable ?? (task.kind == .swipe) }
+    private var stoppable: Bool { shareable && (task.shared ?? true) }
 
     func body(content: Content) -> some View {
         let actions = connection.taskClaimActions(task)
@@ -438,10 +441,12 @@ struct TaskRowActions: ViewModifier {
                 Task { await sharing.share(task.id, title: task.title, on: connection) }
             }
             .disabled(sharing.busy)
-            Button("Stop sharing", role: .destructive) {
-                sharing.confirmStop = true
+            if stoppable {
+                Button("Stop sharing", role: .destructive) {
+                    sharing.confirmStop = true
+                }
+                .disabled(sharing.busy)
             }
-            .disabled(sharing.busy)
         }
         if let hide {
             Button("Hide", systemImage: "eye.slash", action: hide)

@@ -421,6 +421,8 @@ impl Record<TaskItem> {
             claim: self.active_claim(store)?,
             labels: (opt.kind == TaskType::Swipe).then(|| self.labels.clone()),
             notice: None,
+            shareable: None,
+            shared: None,
         })
     }
     /// Losing workspace membership or being demoted releases a routed task back
@@ -1195,6 +1197,11 @@ impl Daemon {
             if r.visible(&g.store, person.as_ref())? {
                 let mut summary = r.summary_with_count(&g.store, count)?;
                 summary.notice = notice;
+                // Browser links: card decks (not posted tasks), by the owner.
+                let deck = r.task.is_none() && summary.kind == TaskType::Swipe;
+                let owner = person.as_ref().is_none_or(|p| p.role == Role::Owner);
+                summary.shareable = Some(deck && owner);
+                summary.shared = Some(deck && self.deck_is_shared(&r.id, &r.source));
                 result.push((summary, r.closed_ms.unwrap_or(r.created_ms)));
             }
         }
@@ -2482,7 +2489,7 @@ mod tests {
         assert!(briefs["owner"].tasks.iter().any(|t| t.id == owner_only.id));
         for id in ["member", "approver"] {
             let brief = &briefs[id];
-            assert_eq!(brief.tasks, vec![team.clone()]);
+            assert_eq!(plain(&brief.tasks), vec![team.clone()]);
             assert!(brief.waiting.is_empty());
             assert!(brief.worked.is_empty());
             assert!(brief.broke.is_empty());
@@ -2590,6 +2597,19 @@ mod tests {
         assert!(!d.tasks.pushes.lock().unwrap().contains_key(&key));
     }
 
+    /// Queue entries without the per-viewer link fields, to compare with tasks.
+    fn plain(tasks: &[TaskSummary]) -> Vec<TaskSummary> {
+        tasks
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                t.shareable = None;
+                t.shared = None;
+                t
+            })
+            .collect()
+    }
+
     #[test]
     fn open_queue_scan_does_not_wait_for_operation_mutex() {
         let (root, d) = setup();
@@ -2609,7 +2629,7 @@ mod tests {
         drop(operation);
         reader.join().unwrap();
         assert_eq!(
-            result.expect("queue blocked on operation").unwrap(),
+            plain(&result.expect("queue blocked on operation").unwrap()),
             vec![task]
         );
     }
@@ -3812,6 +3832,22 @@ mod tests {
         }
         let log = std::fs::read_to_string(path.join("answers.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 1);
+    }
+
+    #[test]
+    fn card_decks_are_shareable_by_the_owner_and_posted_tasks_are_not() {
+        let (root, d) = setup();
+        let path = folder(root.path(), "cards", json!([{"id":"s","image":"x.png"}]));
+        let deck = d.create_deck(&path, labels()).unwrap();
+        let path = folder(root.path(), "posted", json!([{"id":"s","image":"x.png"}]));
+        // A due date makes it a posted task record, which links can't serve.
+        let mut due = options(TaskType::Swipe);
+        due.due_ms = Some(now_ms() + 86_400_000);
+        let posted = d.create_task(&path, due, labels()).unwrap();
+        let queue = d.task_queue(None, true).unwrap();
+        let find = |id: &str| queue.iter().find(|t| t.id == id).unwrap().clone();
+        assert_eq!((find(&deck.id).shareable, find(&deck.id).shared), (Some(true), Some(false)));
+        assert_eq!(find(&posted.id).shareable, Some(false));
     }
 
     #[test]

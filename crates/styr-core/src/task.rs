@@ -52,6 +52,13 @@ pub struct TaskSummary {
     pub labels: Option<DeckLabels>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// Whether this viewer can share it by browser link (a card deck, and they
+    /// own the Mac). `None` from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shareable: Option<bool>,
+    /// Whether a browser link reaches it now (its own link or a team page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
