@@ -42,7 +42,7 @@ impl Daemon {
         let (stop, rx) = oneshot::channel::<()>();
         let p = paths.clone();
         let task = tokio::spawn(async move {
-            styrd::run_with_adapters(
+            styrd::run_with_test_owner(
                 p,
                 config,
                 adapters,

@@ -506,11 +506,14 @@ impl Daemon {
         self: &Arc<Self>,
         cwd: PathBuf,
         target: String,
-        launch_id: Option<&str>,
+        caller: super::caller::LocalCaller<'_>,
     ) -> Result<String> {
-        let actor = launch_id
-            .and_then(|launch| self.session_of_launch(launch))
-            .and_then(|s| self.session_owner(&s.id));
+        let session = caller.launch()?.and_then(|launch| self.session_of_launch(launch));
+        ensure!(
+            caller.is_owner() || session.is_some(),
+            "share this agent session before requesting a review"
+        );
+        let actor = session.and_then(|s| self.session_owner(&s.id));
         let owner = self.job_owner(actor.as_deref())?;
         let d = self.clone();
         let snapshot =

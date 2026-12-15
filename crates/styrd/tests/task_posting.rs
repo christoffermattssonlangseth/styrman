@@ -91,7 +91,7 @@ async fn created_response(request: RequestBuilder) -> reqwest::Response {
 
 #[tokio::test]
 async fn lost_post_response_replays_across_restart_and_after_closure() {
-    let mut d = TestDaemon::start();
+    let mut d = TestDaemon::start_as_owner();
     let http = Client::new();
     let (base, phone) = pair(&d, &http).await;
     let url = format!("{base}/v1/tasks");
@@ -161,7 +161,7 @@ async fn concurrent_posts_with_the_same_key_share_one_task_and_one_closure() {
     );
     let receiver = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let d = TestDaemon::start();
+    let d = TestDaemon::start_as_owner();
     let http = Client::new();
     let (base, phone) = pair(&d, &http).await;
     let url = format!("{base}/v1/tasks");
@@ -259,12 +259,13 @@ async fn posted_id(http: &Client, url: &str, token: &str, body: &Value) -> Strin
 
 #[tokio::test]
 async fn posting_credentials_are_local_and_scoped_to_their_own_tasks() {
-    let d = TestDaemon::start();
+    let d = TestDaemon::start_as_owner();
     let http = Client::new();
     let (base, phone) = pair(&d, &http).await;
     let url = format!("{base}/v1/tasks");
     let (token, _) = create_token(&d, "poster");
     let (other, _) = create_token(&d, "other");
+    let agent_daemon = TestDaemon::start();
     let agent = Some("managed-agent".into());
     for req in [
         Request::TaskTokenCreate {
@@ -280,7 +281,7 @@ async fn posting_credentials_are_local_and_scoped_to_their_own_tasks() {
         },
     ] {
         assert!(
-            d.client()
+            agent_daemon.client()
                 .call(&req)
                 .unwrap_err()
                 .to_string()
@@ -416,7 +417,7 @@ async fn posting_credentials_are_local_and_scoped_to_their_own_tasks() {
 
 #[tokio::test]
 async fn uploads_use_task_folders_and_shared_validation() {
-    let d = TestDaemon::start();
+    let d = TestDaemon::start_as_owner();
     let http = Client::new();
     let (base, phone) = pair(&d, &http).await;
     let url = format!("{base}/v1/tasks");
@@ -592,7 +593,7 @@ async fn callbacks_for_done_cancelled_and_expired_persist_across_restart() {
     );
     let receiver = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let mut d = TestDaemon::start();
+    let mut d = TestDaemon::start_as_owner();
     let http = Client::new();
     let (base, phone) = pair(&d, &http).await;
     let url = format!("{base}/v1/tasks");

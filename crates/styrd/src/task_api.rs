@@ -310,7 +310,7 @@ mod tests {
         let st = open();
         let IpcResponse::TaskTokenCreated { token, .. } = st
             .daemon
-            .handle(IpcRequest::TaskTokenCreate {
+            .handle_as_test_owner(IpcRequest::TaskTokenCreate {
                 name: "test".into(),
                 launch_id: None,
             })

@@ -7,14 +7,12 @@ mod gmail;
 mod graph;
 #[path = "mail/oauth.rs"]
 mod oauth;
-#[path = "mail/peer.rs"]
-mod peer;
 #[path = "mail/text.rs"]
 mod text;
 #[path = "mail/vault.rs"]
 mod vault;
 
-use super::Daemon;
+use super::{Daemon, caller as peer};
 use crate::{
     policy::{Mode, Role},
     store::Store,
@@ -56,7 +54,6 @@ pub(super) struct Mail {
     flows: Mutex<HashMap<String, oauth::Flow>>,
     tokens: Mutex<HashMap<String, CachedToken>>,
     sessions: Mutex<HashMap<SessionId, Arc<SessionAccess>>>,
-    peers: peer::Peers,
 }
 
 #[derive(Default)]
@@ -239,10 +236,6 @@ fn https_or_loopback(value: &str) -> Result<Url> {
 }
 
 impl Mail {
-    pub(super) fn note_wrapper(&self, launch: &str, pid: Option<u32>) {
-        self.peers.note_wrapper(launch, pid);
-    }
-
     pub(super) fn end_session(&self, session: &SessionId) {
         lock(&self.sessions).remove(session);
     }
@@ -675,50 +668,7 @@ pub(super) fn team_owner(store: &Store) -> Result<Option<String>> {
 
 impl Daemon {
     fn mail_origin(&self, pid: Option<u32>) -> Result<peer::Origin> {
-        Ok(self.mail.peers.origin(pid, &self.agent_pids()?))
-    }
-
-    /// Processes of sessions that aren't done.
-    fn agent_pids(&self) -> Result<Vec<u32>> {
-        let pids = {
-            let g = self.lock();
-            g.store
-                .sessions()?
-                .into_iter()
-                .filter(|r| {
-                    g.trackers
-                        .get(&r.id)
-                        .is_none_or(|t| t.status() != styr_core::SessionStatus::Done)
-                })
-                .filter_map(|r| r.agent_pid)
-                .collect::<Vec<_>>()
-        };
-        Ok(pids)
-    }
-
-    /// The caller is the machine owner: their own shell, or a terminal they
-    /// opened from the app (styrd's child), with no agent in between. Mail keeps
-    /// the stricter [`mail_peer_is_human`](Self::mail_peer_is_human).
-    pub(super) fn caller_is_owner(&self, pid: Option<u32>) -> bool {
-        let roots = {
-            let g = self.lock();
-            let team = g.store.team_mode().ok() == Some(super::policy::Mode::Team);
-            let people = g.store.people().unwrap_or_default();
-            drop(g);
-            self.shells.pids_of(|owner| {
-                if owner.is_empty() {
-                    !team
-                } else {
-                    team && people
-                        .iter()
-                        .any(|p| p.id == owner && p.role == super::policy::Role::Owner)
-                }
-            })
-        };
-        let Ok(pids) = self.agent_pids() else {
-            return false;
-        };
-        matches!(self.mail.peers.origin_from(pid, &pids, &roots), peer::Origin::Human)
+        Ok(self.callers.origin(pid, &self.agent_pids()?))
     }
 
     pub(super) fn mail_peer_is_human(&self, pid: Option<u32>) -> bool {
@@ -820,7 +770,7 @@ impl Daemon {
             "mail access was denied; try again after the 10-minute cooldown"
         );
         ensure!(
-            self.mail.peers.still_bound(binding) && self.mail_caller(session, launch)? == owner,
+            self.callers.still_bound(binding) && self.mail_caller(session, launch)? == owner,
             "mail session access changed"
         );
         if approval.grant.as_ref() != Some(&scope) {
@@ -829,7 +779,7 @@ impl Daemon {
                 bail!("mail access was denied for 10 minutes");
             }
             ensure!(
-                self.mail.peers.still_bound(binding) && self.mail_caller(session, launch)? == owner,
+                self.callers.still_bound(binding) && self.mail_caller(session, launch)? == owner,
                 "mail session access changed"
             );
             approval.grant = Some(scope);
@@ -845,7 +795,7 @@ impl Daemon {
         .await
         .context("mail query timed out")??;
         ensure!(
-            self.mail.peers.still_bound(binding) && self.mail_caller(session, launch)? == owner,
+            self.callers.still_bound(binding) && self.mail_caller(session, launch)? == owner,
             "mail session access changed"
         );
         frame_mail(&mut response);

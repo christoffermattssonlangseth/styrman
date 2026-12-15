@@ -24,6 +24,7 @@ pub struct TestDaemon {
     pub paths: Paths,
     _dir: tempfile::TempDir,
     adapters: Option<Vec<Arc<dyn AgentAdapter>>>,
+    owner_ipc: bool,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
 }
@@ -31,6 +32,14 @@ pub struct TestDaemon {
 impl TestDaemon {
     pub fn start() -> Self {
         let mut daemon = Self::stopped();
+        daemon.spawn();
+        daemon
+    }
+
+    /// Start with owner IPC enabled only for connections from the test process.
+    pub fn start_as_owner() -> Self {
+        let mut daemon = Self::stopped();
+        daemon.owner_ipc = true;
         daemon.spawn();
         daemon
     }
@@ -49,6 +58,7 @@ impl TestDaemon {
             paths: Paths::in_dir(dir.path()),
             _dir: dir,
             adapters: None,
+            owner_ipc: false,
             stop: None,
             thread: None,
         }
@@ -58,20 +68,22 @@ impl TestDaemon {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let paths = self.paths.clone();
         let adapters = self.adapters.clone();
+        let owner_ipc = self.owner_ipc;
         let thread = std::thread::spawn(move || {
             let adapters = adapters.unwrap_or_else(styrd::default_adapters);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
-            rt.block_on(styrd::run_with_adapters(
-                paths,
-                styrd::api::ApiConfig::loopback_ephemeral(),
-                adapters,
-                async {
-                    let _ = rx.await;
-                },
-            ))
+            rt.block_on(async {
+                let config = styrd::api::ApiConfig::loopback_ephemeral();
+                let shutdown = async { let _ = rx.await; };
+                if owner_ipc {
+                    styrd::run_with_test_owner(paths, config, adapters, shutdown).await
+                } else {
+                    styrd::run_with_adapters(paths, config, adapters, shutdown).await
+                }
+            })
         });
         for _ in 0..500 {
             if thread.is_finished() {

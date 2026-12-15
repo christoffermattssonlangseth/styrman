@@ -162,7 +162,7 @@ async fn wait_done(d: &Daemon, id: &str, secs: u64) -> NightDetail {
 
 #[test]
 fn night_start_records_the_agent_caller_and_accepts_legacy_requests() {
-    let d = styr_testkit::TestDaemon::start();
+    let d = styr_testkit::TestDaemon::start_as_owner();
     let tmp = tempfile::tempdir().unwrap();
     repo(tmp.path());
     let folder = tmp.path().canonicalize().unwrap();

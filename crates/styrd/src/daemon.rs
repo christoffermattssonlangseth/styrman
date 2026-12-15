@@ -61,6 +61,8 @@ pub mod agent_watch;
 pub(crate) mod agent_replaced;
 #[path = "audit.rs"]
 pub mod audit;
+#[path = "caller.rs"]
+pub(crate) mod caller;
 #[path = "briefs.rs"]
 mod briefs;
 #[path = "reviews.rs"]
@@ -153,6 +155,7 @@ pub struct Daemon {
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
     pub(crate) broker: crate::permissions::Broker,
     mail: mail::Mail,
+    pub(crate) callers: caller::Peers,
     pub(crate) prompt_gate: Mutex<()>,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
@@ -391,6 +394,7 @@ impl Daemon {
             adapters: adapters.into_iter().map(|a| (a.kind(), a)).collect(),
             broker: Default::default(),
             mail: Default::default(),
+            callers: Default::default(),
             prompt_gate: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
@@ -3616,7 +3620,19 @@ impl Daemon {
         req: Request,
         peer_pid: Option<u32>,
     ) -> Response {
-        let result: Result<Response> = match req {
+        self.handle_request(req, peer_pid)
+            .await
+            .unwrap_or_else(|e| Response::Error {
+                message: format!("{e:#}"),
+            })
+    }
+
+    async fn handle_request(
+        self: &Arc<Self>,
+        req: Request,
+        peer_pid: Option<u32>,
+    ) -> Result<Response> {
+        match req {
             Request::Audit {
                 since_ms,
                 limit,
@@ -3650,10 +3666,12 @@ impl Daemon {
             Request::ListHandoffs { cwd, area } => self
                 .list_handoffs(&cwd, area.as_deref())
                 .map(|text| Response::ContextText { text }),
-            Request::Review { cwd, target, launch_id } => self
-                .review_target(cwd, target, launch_id.as_deref())
-                .await
-                .map(|text| Response::ContextText { text }),
+            Request::Review { cwd, target, launch_id } => {
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                self.review_target(cwd, target, caller)
+                    .await
+                    .map(|text| Response::ContextText { text })
+            }
             Request::ReviewConfig { large_lines, on_apply } => self
                 .review_config(large_lines)
                 .and_then(|large_lines| {
@@ -3733,11 +3751,16 @@ impl Daemon {
                 text,
                 launch_id,
             } => {
-                let caller = launch_id.as_deref().and_then(|l| self.session_of_launch(l));
-                let by = caller
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                let session = caller.launch()?.and_then(|l| self.session_of_launch(l));
+                anyhow::ensure!(
+                    caller.is_owner() || session.is_some(),
+                    "share this agent session before adding a pipeline task"
+                );
+                let by = session
                     .as_ref()
                     .map_or_else(|| "mac".to_owned(), |s| format!("agent:{}", s.id));
-                let submitted_by = caller.as_ref().and_then(|s| self.session_owner(&s.id));
+                let submitted_by = session.as_ref().and_then(|s| self.session_owner(&s.id));
                 self.add_task(&folder, &text, &by, submitted_by.as_deref())
                     .map(|id| Response::TaskAdded { id })
             }
@@ -3747,9 +3770,11 @@ impl Daemon {
                 result,
                 launch_id,
             } => {
-                let worker = launch_id.as_deref().and_then(|l| self.session_of_launch(l));
-                if launch_id.is_some() && worker.is_none() {
-                    Err(anyhow::anyhow!("this terminal has no shared session"))
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                let launch = caller.launch()?;
+                let worker = launch.and_then(|l| self.session_of_launch(l));
+                if launch.is_some() && worker.is_none() {
+                    Err(anyhow::anyhow!("share this terminal’s agent session before finishing a pipeline task"))
                 } else {
                     let state = if failed {
                         styr_core::phone::TaskState::Failed
@@ -4049,24 +4074,38 @@ impl Daemon {
             } => self
                 .share_launch(&launch_id, shared, agent, cwd, agent_pid)
                 .map(|n| Response::LaunchShared { sessions: n }),
-            Request::SendPrompt { session, text } => self
-                .send_prompt(&session, &text, "cli".into(), None)
-                .map(|d| Response::PromptAccepted {
-                    delivered: d == crate::prompts::Delivery::Delivered,
-                }),
+            Request::SendPrompt { session, text } => {
+                // `styr send` uses this request when it has no launch hint.
+                anyhow::ensure!(
+                    self.caller_is_owner(peer_pid),
+                    "only the machine owner may send a prompt without an agent session; run this from your own terminal or from a shared Styrman agent session"
+                );
+                self.send_prompt(&session, &text, "cli".into(), None)
+                    .map(|d| Response::PromptAccepted {
+                        delivered: d == crate::prompts::Delivery::Delivered,
+                    })
+            }
             Request::SendPeerPrompt {
                 session,
                 text,
                 launch_id,
-            } => self
-                .send_peer_prompt(&launch_id, &session, &text)
-                .map(|d| Response::PromptAccepted {
-                    delivered: d == crate::prompts::Delivery::Delivered,
-                }),
+            } => {
+                let caller = self.local_caller(peer_pid, Some(&launch_id));
+                let launch = caller.launch()?.context("sending a peer prompt needs a launch id")?;
+                self.send_peer_prompt(launch, &session, &text)
+                    .map(|d| Response::PromptAccepted {
+                        delivered: d == crate::prompts::Delivery::Delivered,
+                    })
+            }
             Request::PushReload => self.reload_push(None).map(|_| self.push_status()),
             Request::PushStatus => Ok(self.push_status()),
             Request::Peers { launch_id } => {
-                let me = launch_id.as_deref().and_then(|l| self.session_of_launch(l));
+                let me = if let Some(launch) = &launch_id {
+                    let caller = self.local_caller(peer_pid, Some(launch));
+                    caller.launch()?.and_then(|l| self.session_of_launch(l))
+                } else {
+                    None
+                };
                 self.peers(me.as_ref().map(|s| &s.id))
                     .map(|sessions| Response::Peers {
                         me: me.map(|s| s.id),
@@ -4083,9 +4122,10 @@ impl Daemon {
                 model,
                 effort,
             } => {
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
                 let wait = wait_secs.map(std::time::Duration::from_secs);
                 self.ask(
-                    launch_id.as_deref(),
+                    caller.launch()?,
                     &to,
                     &text,
                     wait,
@@ -4149,7 +4189,15 @@ impl Daemon {
             } => {
                 let daemon = self.clone();
                 tokio::task::spawn_blocking(move || {
-                    daemon.checks_command(&folder, action, launch_id.as_deref())
+                    let caller = daemon.local_caller(peer_pid, launch_id.as_deref());
+                    let launch = if launch_id.is_none()
+                        && action == styr_core::checks::ChecksAction::Show
+                    {
+                        None
+                    } else {
+                        caller.launch()?
+                    };
+                    daemon.checks_command(&folder, action, launch)
                 })
                 .await
                 .map_err(anyhow::Error::from)
@@ -4203,7 +4251,7 @@ impl Daemon {
             }
             Request::Forms { forms } => {
                 let d = self.clone();
-                tokio::task::spawn_blocking(move || d.forms_ipc(forms))
+                tokio::task::spawn_blocking(move || d.forms_ipc(forms, peer_pid))
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|result| result)
@@ -4221,7 +4269,8 @@ impl Daemon {
             } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || {
-                    d.create_task_as(&folder, options, labels, launch_id.as_deref())
+                    let caller = d.local_caller(peer_pid, launch_id.as_deref());
+                    d.create_task_as(&folder, options, labels, caller)
                 })
                 .await
                 .map_err(anyhow::Error::from)
@@ -4257,17 +4306,17 @@ impl Daemon {
             | Request::HumanTaskUnclaim { .. }
             | Request::HumanTaskHandoff { .. }) => {
                 let d = self.clone();
-                tokio::task::spawn_blocking(move || crate::ipc::human_task(&d, req))
+                tokio::task::spawn_blocking(move || crate::ipc::human_task(&d, req, peer_pid))
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r)
             }
-            Request::TaskTokenCreate { name, launch_id } => {
+            Request::TaskTokenCreate { name, .. } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || {
                     anyhow::ensure!(
-                        launch_id.is_none(),
-                        "only the machine owner may manage task tokens"
+                        d.caller_is_owner(peer_pid),
+                        "only the machine owner may manage task tokens; run this from your own terminal"
                     );
                     let (token, signing_key) = d.create_task_token(&name)?;
                     Ok(Response::TaskTokenCreated { token, signing_key })
@@ -4276,12 +4325,12 @@ impl Daemon {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
             }
-            Request::TaskTokenList { launch_id } => {
+            Request::TaskTokenList { .. } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || {
                     anyhow::ensure!(
-                        launch_id.is_none(),
-                        "only the machine owner may manage task tokens"
+                        d.caller_is_owner(peer_pid),
+                        "only the machine owner may manage task tokens; run this from your own terminal"
                     );
                     Ok(Response::TaskTokens {
                         names: d.lock().store.task_token_names()?,
@@ -4291,12 +4340,12 @@ impl Daemon {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
             }
-            Request::TaskTokenRevoke { name, launch_id } => {
+            Request::TaskTokenRevoke { name, .. } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || {
                     anyhow::ensure!(
-                        launch_id.is_none(),
-                        "only the machine owner may manage task tokens"
+                        d.caller_is_owner(peer_pid),
+                        "only the machine owner may manage task tokens; run this from your own terminal"
                     );
                     d.lock().store.revoke_task_token(&name)?;
                     Ok(Response::Ok)
@@ -4307,21 +4356,24 @@ impl Daemon {
             }
             Request::HumanTaskCancel { id, launch_id } => {
                 let d = self.clone();
-                tokio::task::spawn_blocking(move || d.cancel_task(&id, launch_id.as_deref()))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| r)
-                    .map(|task| Response::HumanTask {
-                        task,
-                        answers_path: None,
-                    })
+                tokio::task::spawn_blocking(move || {
+                    let caller = d.local_caller(peer_pid, launch_id.as_deref());
+                    d.cancel_task(&id, caller)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .map(|task| Response::HumanTask {
+                    task,
+                    answers_path: None,
+                })
             }
-            Request::HumanTaskRouting { enabled, launch_id } => {
+            Request::HumanTaskRouting { enabled, .. } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || {
                     anyhow::ensure!(
-                        enabled.is_none() || launch_id.is_none(),
-                        "only the machine owner may change task routing"
+                        enabled.is_none() || d.caller_is_owner(peer_pid),
+                        "only the machine owner may change task routing; run this from your own terminal"
                     );
                     let mut g = d.lock();
                     if let Some(enabled) = enabled {
@@ -4382,8 +4434,12 @@ impl Daemon {
             Request::DeckCancel { id, launch_id } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || {
+                    let caller = d.local_caller(peer_pid, launch_id.as_deref());
+                    if launch_id.is_some() {
+                        caller.launch()?;
+                    }
                     if d.deck_record(&id)?.human_task {
-                        d.cancel_task(&id, launch_id.as_deref())?;
+                        d.cancel_task(&id, caller)?;
                         d.deck_summary(&id)
                     } else {
                         d.cancel_deck(&id)
@@ -4434,7 +4490,7 @@ impl Daemon {
                 cwd,
                 level,
             } => {
-                self.mail.note_wrapper(&launch_id, peer_pid);
+                self.callers.note_wrapper(&launch_id, peer_pid);
                 let level_changed = self.terminals.note_level(&launch_id, level);
                 if let (Some(agent), Some(cwd)) = (agent, &cwd) {
                     self.terminals.note_wrapper(&launch_id, agent, cwd);
@@ -4705,10 +4761,7 @@ impl Daemon {
             } => self
                 .events(&session, since_seq, limit)
                 .map(|events| Response::Events { events }),
-        };
-        result.unwrap_or_else(|e| Response::Error {
-            message: format!("{e:#}"),
-        })
+        }
     }
 }
 

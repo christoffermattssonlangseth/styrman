@@ -17,18 +17,26 @@ const MAX_SOCKET_PATH: usize = 103;
 /// styrd's socket, once bound (a night's jail keeps agent-written code off it).
 pub(crate) static SOCKET: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-pub(crate) fn human_task(daemon: &Arc<Daemon>, req: Request) -> Result<Response> {
-    let actor = ClaimActor::LocalOwner;
-    if let Request::HumanTaskClaim { launch_id, .. }
-    | Request::HumanTaskUnclaim { launch_id, .. }
-    | Request::HumanTaskHandoff { launch_id, .. } = &req
-    {
-        // Claims act as the owner person: only from the owner's own shell.
-        ensure!(
-            launch_id.is_none(),
-            "only the machine owner may claim, release or hand off tasks (run it from your own shell)"
-        );
+pub(crate) fn human_task(
+    daemon: &Arc<Daemon>,
+    req: Request,
+    peer_pid: Option<u32>,
+) -> Result<Response> {
+    let launch = match &req {
+        Request::HumanTaskClaim { launch_id, .. }
+        | Request::HumanTaskUnclaim { launch_id, .. }
+        | Request::HumanTaskHandoff { launch_id, .. } => launch_id.as_deref(),
+        _ => None,
+    };
+    let caller = daemon.local_caller(peer_pid, launch);
+    if launch.is_some() {
+        caller.launch()?;
     }
+    ensure!(
+        caller.is_owner(),
+        "only the machine owner may view the task queue, claim, release or hand off tasks; run this from your own terminal"
+    );
+    let actor = ClaimActor::LocalOwner;
     let result = match req {
         Request::HumanTaskQueue { closed } => {
             ensure!(

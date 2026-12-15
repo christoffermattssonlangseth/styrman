@@ -137,6 +137,30 @@ pub async fn run_with_adapters(
     adapters: Vec<Arc<dyn styr_core::adapter::AgentAdapter>>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    run_daemon(paths, api_cfg, adapters, shutdown, |_| {}).await
+}
+
+/// Runs an in-process test daemon whose own PID can exercise owner IPC.
+#[cfg(feature = "testkit")]
+pub async fn run_with_test_owner(
+    paths: Paths,
+    api_cfg: api::ApiConfig,
+    adapters: Vec<Arc<dyn styr_core::adapter::AgentAdapter>>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    run_daemon(paths, api_cfg, adapters, shutdown, |daemon| {
+        daemon.callers.allow_test_owner();
+    })
+    .await
+}
+
+async fn run_daemon(
+    paths: Paths,
+    api_cfg: api::ApiConfig,
+    adapters: Vec<Arc<dyn styr_core::adapter::AgentAdapter>>,
+    shutdown: impl Future<Output = ()>,
+    configure: impl FnOnce(&Daemon),
+) -> Result<()> {
     let _lock = lock_instance(&paths)?;
     let listener = ipc::bind(&paths.socket)?;
     let initial = api::bind_initial(&api_cfg).await;
@@ -144,6 +168,7 @@ pub async fn run_with_adapters(
         let store = store::Store::open(&paths.db)?;
         restrict_permissions(&paths);
         let (daemon, stale_checks) = Daemon::open_for_service(store, adapters)?;
+        configure(&daemon);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         // Set the data directory and push configuration before exposing state.
         match daemon.reload_push(Some(&paths.data_dir)) {

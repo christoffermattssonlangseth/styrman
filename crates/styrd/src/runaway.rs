@@ -370,7 +370,7 @@ mod tests {
             guard.counters().admit(&a, None, now).unwrap();
         }
         let send = |launch: &str, session: &SessionId| {
-            daemon.handle(Request::SendPeerPrompt {
+            daemon.handle_as_test_owner(Request::SendPeerPrompt {
                 session: session.clone(),
                 text: "thanks".into(),
                 launch_id: launch.into(),

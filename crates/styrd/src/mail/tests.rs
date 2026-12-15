@@ -589,8 +589,7 @@ fn setup_peers(daemon: &Daemon) {
     ];
     assert!(
         daemon
-            .mail
-            .peers
+            .callers
             .processes
             .set(
                 processes
@@ -725,7 +724,7 @@ async fn exercise_gate(daemon: &Arc<Daemon>, dir: &Path, gmail_id: &str, graph_i
         g.store.mark_device_verified("other-phone").unwrap();
     }
     let id = session(daemon, dir, "shared");
-    daemon.mail.note_wrapper("shared", Some(WRAPPER));
+    daemon.callers.note_wrapper("shared", Some(WRAPPER));
     daemon.record_launch_owner(&id, Some("owner")).unwrap();
     let request = Request::Mail {
         launch_id: Some("shared".into()),
@@ -828,14 +827,14 @@ async fn exercise_gate(daemon: &Arc<Daemon>, dir: &Path, gmail_id: &str, graph_i
     );
 
     let other = session(daemon, dir, "other");
-    daemon.mail.note_wrapper("other", Some(OTHER_WRAPPER));
+    daemon.callers.note_wrapper("other", Some(OTHER_WRAPPER));
     daemon.record_launch_owner(&other, Some("other")).unwrap();
     assert!(matches!(daemon.handle_from_peer(Request::Mail {
         launch_id: Some("other".into()), request: MailRequest::Read { id: gmail_id.into() },
     }, Some(OTHER_AGENT)).await, Response::Error { message } if message.contains("Mac owner's sessions")));
 
     let job = session(daemon, dir, "job");
-    daemon.mail.note_wrapper("job", Some(JOB_WRAPPER));
+    daemon.callers.note_wrapper("job", Some(JOB_WRAPPER));
     daemon.record_launch_owner(&job, Some("owner")).unwrap();
     let run: JobRun = serde_json::from_value(json!({
         "id":"some-job", "repo":dir, "repo_name":"test", "job":"test", "agent":"codex",
@@ -894,7 +893,7 @@ async fn phone_approval_grants_the_session_and_reused_launch_is_refused() {
         .insert_device("phone", "Fixture phone", b"fixture", 0)
         .unwrap();
     let session_id = session(&daemon, dir.path(), "live");
-    daemon.mail.note_wrapper("live", Some(WRAPPER));
+    daemon.callers.note_wrapper("live", Some(WRAPPER));
     let request = Request::Mail {
         launch_id: Some("live".into()),
         request: MailRequest::Search {
@@ -974,13 +973,13 @@ async fn mail_ipc_uses_verified_ancestry_and_rejects_spoofed_launches() {
     setup_peers(&daemon);
     daemon.reload_push(Some(dir.path())).unwrap();
     let session_id = session(&daemon, dir.path(), "owner-session");
-    daemon.mail.note_wrapper("owner-session", Some(WRAPPER));
+    daemon.callers.note_wrapper("owner-session", Some(WRAPPER));
     daemon
-        .mail
+        .callers
         .note_wrapper("other-session", Some(OTHER_WRAPPER));
     // A verified, different wrapper also cannot overwrite a live launch binding.
     daemon
-        .mail
+        .callers
         .note_wrapper("owner-session", Some(OTHER_WRAPPER));
     let query = |launch: Option<&str>| Request::Mail {
         launch_id: launch.map(str::to_owned),

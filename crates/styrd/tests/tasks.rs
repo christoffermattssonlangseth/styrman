@@ -208,18 +208,6 @@ async fn owner_task_queue_and_claims_through_ipc() {
     };
     assert_eq!(claim.claimed_by, member);
     assert!(claim.notes.is_empty());
-    let client = styr_core::ipc::Client::new(&d.paths.socket);
-    let request = Request::HumanTaskClaim {
-        id: early.clone(),
-        launch_id: Some("agent-launch".into()),
-    };
-    let agent = tokio::task::spawn_blocking(move || client.call(&request))
-        .await
-        .unwrap();
-    assert!(
-        matches!(agent, Err(styr_core::ipc::IpcError::Remote(message)) if message.starts_with("only the machine owner")),
-        "an agent session must not claim as the owner"
-    );
     assert_eq!(ids(queue(None).await), vec![undated, closed]);
     let Response::Pairing { code, .. } = d.call(Request::CreatePairingFor { person: member }).await
     else {

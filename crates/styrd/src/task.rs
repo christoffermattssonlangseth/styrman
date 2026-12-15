@@ -1,6 +1,7 @@
 //! Human tasks share the deck record directory, image checks, progress and answer log.
 use super::{
     Daemon,
+    caller::LocalCaller,
     deck::{Record, append_answer, image_path, mime},
     team::{ClaimActor, TeamError},
 };
@@ -786,17 +787,25 @@ impl Daemon {
         options: TaskOptions,
         labels: DeckLabels,
     ) -> Result<TaskSummary> {
-        self.create_task_as(folder, options, labels, None)
+        self.create_task_as(folder, options, labels, LocalCaller::Owner(None))
     }
 
     pub(super) fn create_task_as(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         folder: &Path,
         options: TaskOptions,
         labels: DeckLabels,
-        launch_id: Option<&str>,
+        actor: LocalCaller<'_>,
     ) -> Result<TaskSummary> {
-        self.create_task_with_posting(folder, options, labels, launch_id, None)
+        let launch = actor.launch()?;
+        let caller = launch.and_then(|id| self.task_caller(id));
+        ensure!(
+            matches!(actor, LocalCaller::Owner(None))
+                || caller.is_some()
+                || (options.route == TaskRoute::Me && options.notify.is_none()),
+            "no active caller session; start a Styrman agent session before setting a route or notification"
+        );
+        self.create_task_with_posting(folder, options, labels, caller, None)
     }
 
     fn create_task_with_posting(
@@ -804,18 +813,11 @@ impl Daemon {
         folder: &Path,
         mut options: TaskOptions,
         labels: DeckLabels,
-        launch_id: Option<&str>,
+        caller: Option<styr_core::ipc::SessionSummary>,
         posting: Option<posting::NewPosting>,
     ) -> Result<TaskSummary> {
         let _operation = self.tasks.operation.lock().unwrap();
         self.init_pending()?;
-        let caller = launch_id.and_then(|l| self.task_caller(l));
-        ensure!(
-            launch_id.is_none()
-                || caller.is_some()
-                || (options.route == TaskRoute::Me && options.notify.is_none()),
-            "unknown caller session"
-        );
         ensure!(
             options
                 .notify
@@ -1721,15 +1723,17 @@ impl Daemon {
     pub(super) fn cancel_task(
         self: &std::sync::Arc<Self>,
         id: &str,
-        launch_id: Option<&str>,
+        actor: LocalCaller<'_>,
     ) -> Result<TaskSummary> {
+        let launch = actor.launch()?;
         let operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
         let count = self.task_count(&r, true);
-        let caller = launch_id.and_then(|l| self.task_caller(l));
-        let g = self.lock();
-        if launch_id.is_some() {
-            let caller = caller.context("unknown caller session")?;
+        if let Some(launch) = launch {
+            let caller = self.task_caller(launch).context(
+                "no active caller session; run this from the posting agent session or your own terminal"
+            )?;
+            let g = self.lock();
             let same_session = r.poster_session.as_ref() == Some(&caller.id);
             let allowed = if g.store.team_mode()? == Mode::Team {
                 if let Some(person) = g.store.session_started_by(&caller.id)? {
@@ -1743,13 +1747,12 @@ impl Daemon {
             } else {
                 same_session
             };
-            ensure!(allowed, "only owner or poster can cancel");
+            ensure!(allowed, "only the owner or poster can cancel; run this from the posting agent session or your own terminal");
         }
         ensure!(
             r.progress(count).state == DeckState::Open,
             "task is already closed"
         );
-        drop(g);
         if r.task.is_none() {
             self.cancel_deck_record(id)?;
             self.tasks_queue_changed();
@@ -2552,7 +2555,7 @@ mod tests {
                         ..options(TaskType::Compare)
                     },
                     labels(),
-                    Some("owner-launch"),
+                    LocalCaller::Owner(Some("owner-launch")),
                 )
                 .unwrap();
             assert_eq!(
@@ -2684,7 +2687,7 @@ mod tests {
                     ..options(TaskType::Compare)
                 },
                 labels(),
-                Some("fake-launch"),
+                LocalCaller::Owner(Some("fake-launch")),
             )
             .unwrap();
         // The session is still shared and nonterminal but lost its prompt-capable wrapper.
@@ -2747,7 +2750,7 @@ mod tests {
                     ..options(TaskType::Compare)
                 },
                 labels(),
-                Some("fake-launch"),
+                LocalCaller::Owner(Some("fake-launch")),
             )
             .unwrap();
         std::fs::write(
@@ -2798,10 +2801,10 @@ mod tests {
             launch_id,
         };
         assert!(!matches!(
-            d.handle(create(None)).await,
+            d.handle_as_test_owner(create(None)).await,
             Response::HumanTask { .. }
         ));
-        let Response::HumanTask { task, .. } = d.handle(create(Some("fake-launch".into()))).await
+        let Response::HumanTask { task, .. } = d.handle_as_test_owner(create(Some("fake-launch".into()))).await
         else {
             panic!("expected own-session notification");
         };
@@ -2886,7 +2889,7 @@ mod tests {
                         ..options(TaskType::Compare)
                     },
                     labels(),
-                    Some(&launch),
+                    LocalCaller::Owner(Some(&launch)),
                 )
                 .unwrap();
             assert!(
@@ -3141,7 +3144,7 @@ mod tests {
                     ..options(TaskType::Compare)
                 },
                 labels(),
-                Some("fake-launch"),
+                LocalCaller::Owner(Some("fake-launch")),
             )
             .unwrap();
         let mut r = d.task_record(&task.id).unwrap();
@@ -3235,7 +3238,7 @@ mod tests {
             .create_task(&path, options(TaskType::Compare), labels())
             .unwrap();
         assert_eq!(
-            d.cancel_task(&task.id, None).unwrap().state,
+            d.cancel_task(&task.id, LocalCaller::Owner(None)).unwrap().state,
             DeckState::Cancelled
         );
         assert!(
@@ -3356,10 +3359,10 @@ mod tests {
             .set_session_started_by(&session, Some("ann"))
             .unwrap();
         assert!(
-            d.create_task_as(&path, opts.clone(), labels(), Some("ann-launch"))
+            d.create_task_as(&path, opts.clone(), labels(), LocalCaller::Owner(Some("ann-launch")))
                 .is_ok()
         );
-        d.cancel_task(&first.id, None).unwrap();
+        d.cancel_task(&first.id, LocalCaller::Owner(None)).unwrap();
         assert!(d.create_task(&path, opts, labels()).is_ok());
     }
 
@@ -3377,7 +3380,7 @@ mod tests {
             let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
         });
         locked_rx.recv().unwrap();
-        let request = d.handle(Request::HumanTaskRouting {
+        let request = d.handle_as_test_owner(Request::HumanTaskRouting {
             enabled: Some(true),
             launch_id: None,
         });
@@ -3403,7 +3406,7 @@ mod tests {
             Response::HumanTaskRouting { enabled: true }
         ));
         assert!(matches!(
-            d.handle(Request::HumanTaskRouting {
+            d.handle_as_test_owner(Request::HumanTaskRouting {
                 enabled: Some(false),
                 launch_id: None
             })
@@ -3457,7 +3460,7 @@ mod tests {
                     ..options(TaskType::Compare)
                 },
                 labels(),
-                None,
+                LocalCaller::Owner(None),
             )
         };
         assert_eq!(
@@ -3569,7 +3572,7 @@ mod tests {
                 json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
             );
             let Response::HumanTask { task, .. } = d
-                .handle(Request::HumanTaskCreate {
+                .handle_as_test_owner(Request::HumanTaskCreate {
                     folder: path,
                     options: TaskOptions {
                         notify: Some(session.clone()),
@@ -3587,7 +3590,7 @@ mod tests {
                 launch_id: Some(launch.into()),
             };
             assert!(!matches!(
-                d.handle(cancel("other-launch")).await,
+                d.handle_as_test_owner(cancel("other-launch")).await,
                 Response::HumanTask { .. }
             ));
             if expires {
@@ -3604,7 +3607,7 @@ mod tests {
                 };
                 assert_eq!(task.state, DeckState::Expired);
             } else {
-                let Response::HumanTask { task, .. } = d.handle(cancel("poster-launch")).await
+                let Response::HumanTask { task, .. } = d.handle_as_test_owner(cancel("poster-launch")).await
                 else {
                     panic!("cancel");
                 };

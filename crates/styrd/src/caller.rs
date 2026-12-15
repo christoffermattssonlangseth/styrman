@@ -1,0 +1,911 @@
+//! Attribute local IPC callers to kernel-observed processes. A launch hint from
+//! the request can only select a wrapper already observed on its own socket.
+
+use super::{
+    Daemon,
+    policy::{Mode, Role},
+};
+use anyhow::{Result, bail};
+use std::{collections::HashMap, sync::Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Identity {
+    pub pid: u32,
+    pub started: (u64, u64),
+}
+
+pub(super) struct Process {
+    pub id: Identity,
+    pub parent: u32,
+    pub name: String,
+    /// Set from the process's arguments for Node and for actual styr wrappers.
+    pub agent_command: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub launch: String,
+    id: Identity,
+}
+
+pub(super) enum Origin {
+    Human,
+    Agent(Option<Binding>),
+}
+
+#[derive(Default)]
+pub(crate) struct Peers {
+    #[cfg(any(test, feature = "testkit"))]
+    test_owner_pid: std::sync::OnceLock<u32>,
+    wrappers: Mutex<HashMap<String, Identity>>,
+    #[cfg(test)]
+    pub(super) processes: std::sync::OnceLock<HashMap<u32, Process>>,
+}
+
+impl Peers {
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn allow_test_owner(&self) -> u32 {
+        *self.test_owner_pid.get_or_init(std::process::id)
+    }
+
+    fn lookup(&self, pid: u32) -> Option<Process> {
+        #[cfg(test)]
+        if let Some(processes) = self.processes.get() {
+            return processes.get(&pid).map(|p| Process {
+                id: p.id,
+                parent: p.parent,
+                name: p.name.clone(),
+                agent_command: p.agent_command,
+            });
+        }
+        process(pid)
+    }
+
+    pub fn note_wrapper(&self, launch: &str, pid: Option<u32>) {
+        let Some(wrapper) = pid.and_then(|pid| self.lookup(pid)) else {
+            return;
+        };
+        if wrapper.name != "styr" || !wrapper.agent_command || wrapper.id.started == (0, 0) {
+            return;
+        }
+        let mut wrappers = self.wrappers.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep a launch bound to its live wrapper and the wrapper to one launch.
+        // Compare start times as well as PIDs so recycling cannot inherit a binding.
+        wrappers.retain(|_, id| {
+            self.lookup(id.pid).map_or_else(
+                || {
+                    // A temporarily hidden process must not lose its launch.
+                    // SAFETY: signal zero checks existence without sending a signal.
+                    let Ok(pid) = libc::pid_t::try_from(id.pid) else {
+                        return true;
+                    };
+                    let exists = unsafe { libc::kill(pid, 0) == 0 };
+                    exists || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                },
+                |p| p.id == *id,
+            )
+        });
+        if !wrappers.values().any(|id| *id == wrapper.id) {
+            wrappers.entry(launch.to_owned()).or_insert(wrapper.id);
+        }
+    }
+
+    pub fn still_bound(&self, binding: &Binding) -> bool {
+        self.wrappers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&binding.launch)
+            == Some(&binding.id)
+    }
+
+    pub(super) fn origin(&self, pid: Option<u32>, known_agent_pids: &[u32]) -> Origin {
+        self.origin_from(pid, known_agent_pids, &[])
+    }
+
+    /// Like [`origin`](Self::origin), but a walk that reaches one of `owner_roots`
+    /// (the shell of a terminal the owner opened from the app, which styrd
+    /// started) stops there: the owner, unless an agent sat in between.
+    pub(super) fn origin_from(
+        &self,
+        pid: Option<u32>,
+        known_agent_pids: &[u32],
+        owner_roots: &[u32],
+    ) -> Origin {
+        let Some(mut pid) = pid.filter(|pid| *pid > 1) else {
+            return Origin::Agent(None);
+        };
+        let wrappers = self.wrappers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut agent = false;
+        let mut launch = None;
+        let mut unbound_wrapper = false;
+        for depth in 0..64 {
+            let Some(process) = self.lookup(pid) else {
+                return Origin::Agent(None);
+            };
+            let bound = wrappers.iter().find(|(_, id)| **id == process.id);
+            if let Some((id, _)) = bound {
+                if launch.is_none() && !unbound_wrapper {
+                    launch = Some(Binding {
+                        launch: id.clone(),
+                        id: process.id,
+                    });
+                }
+                agent = true;
+            } else if process.name == "styr" && (depth > 0 || process.agent_command) {
+                // A plain styr CLI at depth zero can be the owner's client.
+                // An inner, unregistered wrapper must not borrow the outer launch.
+                unbound_wrapper = true;
+                agent = true;
+            }
+            agent |= agent_name(&process.name)
+                || process.agent_command
+                || known_agent_pids.contains(&pid)
+                || pid == std::process::id();
+            if owner_roots.contains(&pid) && pid != std::process::id() {
+                return if agent {
+                    Origin::Agent(launch)
+                } else {
+                    Origin::Human
+                };
+            }
+            if process.parent == 1 {
+                return if agent {
+                    Origin::Agent(launch)
+                } else {
+                    Origin::Human
+                };
+            }
+            if process.parent == 0 || process.parent == pid {
+                return Origin::Agent(None);
+            }
+            pid = process.parent;
+        }
+        Origin::Agent(None)
+    }
+}
+
+fn agent_name(name: &str) -> bool {
+    let name = name.trim_start_matches('-');
+    ["claude", "codex", "agy", "gemini", "antigravity"]
+        .iter()
+        .any(|agent| {
+            name == *agent
+                || name
+                    .strip_prefix(*agent)
+                    .is_some_and(|suffix| suffix.starts_with(['-', '.']))
+        })
+}
+
+fn agent_argument(arg: &[u8]) -> bool {
+    std::str::from_utf8(arg).is_ok_and(|arg| arg.split('/').any(agent_name))
+}
+
+fn command_is_agent(name: &str, args: impl Iterator<Item = impl AsRef<[u8]>>) -> bool {
+    let mut args = args.skip(1);
+    match name {
+        "styr" => args.next().is_some_and(|arg| {
+            matches!(arg.as_ref(), b"claude" | b"codex" | b"agy" | b"antigravity")
+        }),
+        "node" | "nodejs" => args.any(|arg| agent_argument(arg.as_ref())),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process(pid: u32) -> Option<Process> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    let name = stat.get(open + 1..close)?.to_owned();
+    let mut fields = stat.get(close + 2..)?.split_ascii_whitespace();
+    // Field 3 is state, 4 is PPID and 22 is the process start in clock ticks.
+    let parent = fields.nth(1)?.parse().ok()?;
+    let started = fields.nth(17)?.parse().ok()?;
+    let agent_command = if matches!(name.as_str(), "node" | "nodejs" | "styr") {
+        let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        command_is_agent(&name, bytes.split(|&b| b == 0))
+    } else {
+        false
+    };
+    Some(Process {
+        id: Identity {
+            pid,
+            started: (started, 0),
+        },
+        parent,
+        name,
+        agent_command,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn process(pid: u32) -> Option<Process> {
+    // SAFETY: proc_pidinfo fills a correctly sized writable proc_bsdinfo.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if read != size {
+        // Another user's process (e.g. root's `login` under Terminal.app) only
+        // gives its short info: name and parent are enough to keep walking up.
+        return short_process(pid);
+    }
+    let bytes: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as u8)
+        .collect();
+    let name = String::from_utf8_lossy(&bytes).into_owned();
+    let agent_command = if matches!(name.as_str(), "node" | "nodejs" | "styr") {
+        let bytes = process_arguments(pid)?;
+        let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+        let bytes = bytes.get(4..)?;
+        let path_end = bytes.iter().position(|&b| b == 0)?;
+        let argv_start = bytes.get(path_end..)?.iter().position(|&b| b != 0)? + path_end;
+        let args = bytes
+            .get(argv_start..)?
+            .split(|&b| b == 0)
+            .take(usize::try_from(argc).ok()?);
+        command_is_agent(&name, args)
+    } else {
+        false
+    };
+    Some(Process {
+        id: Identity {
+            pid,
+            started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+        },
+        parent: info.pbi_ppid,
+        name,
+        agent_command,
+    })
+}
+
+/// A process whose full info can't be read. Its arguments can't be read either,
+/// so a `node` or `styr` here counts as an agent (fail closed); other names are
+/// judged by name, and the walk goes on to the parent, which is still checked.
+#[cfg(target_os = "macos")]
+fn short_process(pid: u32) -> Option<Process> {
+    // SAFETY: proc_pidinfo fills a correctly sized writable proc_bsdshortinfo.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if read != size || info.pbsi_pid != pid {
+        return None;
+    }
+    let bytes: Vec<u8> = info
+        .pbsi_comm
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as u8)
+        .collect();
+    let name = String::from_utf8_lossy(&bytes).into_owned();
+    let agent_command = matches!(name.as_str(), "node" | "nodejs" | "styr");
+    Some(Process {
+        // No start time without full info; such a process is never a wrapper.
+        id: Identity {
+            pid,
+            started: (0, 0),
+        },
+        parent: info.pbsi_ppid,
+        name,
+        agent_command,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn process_arguments(pid: u32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?];
+    // KERN_PROCARGS2 includes argv and environment. Interpret only argc and argv.
+    let mut bytes = vec![0u8; 1024 * 1024];
+    let mut size = bytes.len();
+    // SAFETY: mib and bytes are valid for the supplied lengths. This only reads.
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && size <= bytes.len()).then(|| {
+        bytes.truncate(size);
+        bytes
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process(_pid: u32) -> Option<Process> {
+    None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    // Root's processes (launchd here; `login` under Terminal.app) can't give
+    // their full info to a user process. Walking up must still pass them.
+    #[test]
+    fn another_users_process_is_still_read_by_name_and_parent() {
+        let launchd = super::process(1).expect("launchd's short info");
+        assert_eq!(launchd.name, "launchd");
+        assert!(!launchd.agent_command);
+    }
+}
+
+/// The identity allowed to act on an IPC request. Owners can still supply a
+/// launch hint. An agent's launch comes from its observed wrapper.
+pub(crate) enum LocalCaller<'a> {
+    Owner(Option<&'a str>),
+    Agent(Option<Binding>),
+}
+
+impl LocalCaller<'_> {
+    pub(crate) fn is_owner(&self) -> bool {
+        matches!(self, Self::Owner(_))
+    }
+
+    pub(crate) fn launch(&self) -> Result<Option<&str>> {
+        match self {
+            Self::Owner(launch) => Ok(*launch),
+            Self::Agent(Some(binding)) => Ok(Some(&binding.launch)),
+            Self::Agent(None) => bail!(
+                "this launch id does not belong to the calling process; run this from its own Styrman agent session or from your own terminal"
+            ),
+        }
+    }
+}
+
+impl Daemon {
+    /// Processes of sessions that aren't done.
+    pub(super) fn agent_pids(&self) -> Result<Vec<u32>> {
+        let pids = {
+            let g = self.lock();
+            g.store
+                .sessions()?
+                .into_iter()
+                .filter(|r| {
+                    g.trackers
+                        .get(&r.id)
+                        .is_none_or(|t| t.status() != styr_core::SessionStatus::Done)
+                })
+                .filter_map(|r| r.agent_pid)
+                .collect::<Vec<_>>()
+        };
+        Ok(pids)
+    }
+
+    fn local_origin(&self, pid: Option<u32>) -> Result<Origin> {
+        #[cfg(any(test, feature = "testkit"))]
+        if self
+            .callers
+            .test_owner_pid
+            .get()
+            .copied()
+            .is_some_and(|owner| Some(owner) == pid)
+        {
+            return Ok(Origin::Human);
+        }
+
+        let (team, people) = {
+            let g = self.lock();
+            (g.store.team_mode()? == Mode::Team, g.store.people()?)
+        };
+        let roots = self.shells.pids_of(|owner| {
+            if owner.is_empty() {
+                !team
+            } else {
+                team && people
+                    .iter()
+                    .any(|p| p.id == owner && p.role == Role::Owner)
+            }
+        });
+        Ok(self.callers.origin_from(pid, &self.agent_pids()?, &roots))
+    }
+
+    pub(crate) fn local_caller<'a>(
+        &self,
+        pid: Option<u32>,
+        launch: Option<&'a str>,
+    ) -> LocalCaller<'a> {
+        match self.local_origin(pid) {
+            Ok(Origin::Human) => LocalCaller::Owner(launch),
+            Ok(Origin::Agent(binding)) => LocalCaller::Agent(
+                binding.filter(|binding| launch == Some(binding.launch.as_str())),
+            ),
+            Err(_) => LocalCaller::Agent(None),
+        }
+    }
+
+    /// The owner's shell, including terminals they opened from the app.
+    /// Mail deliberately keeps its stricter ancestry check.
+    pub(super) fn caller_is_owner(&self, pid: Option<u32>) -> bool {
+        self.local_caller(pid, None).is_owner()
+    }
+}
+
+#[cfg(test)]
+impl Daemon {
+    pub(crate) fn handle_as_test_owner(
+        self: &std::sync::Arc<Self>,
+        request: styr_core::ipc::Request,
+    ) -> impl Future<Output = styr_core::ipc::Response> {
+        let pid = self.callers.allow_test_owner();
+        self.handle_from_peer(request, Some(pid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use std::{path::Path, sync::Arc};
+    use styr_core::{
+        checks::ChecksAction,
+        deck::{DeckLabels, DeckState},
+        event::EventSource,
+        forms::{FormsRequest, FormsResponse},
+        ids::{AgentKind, NativeSessionRef, SessionId},
+        ipc::{Request, Response, SessionUpdate},
+        task::{TaskOptions, TaskRoute, TaskType},
+    };
+
+    const OWNER: u32 = 4_200_001;
+    const WRAPPER: u32 = 4_200_002;
+    const AGENT: u32 = 4_200_003;
+    const OTHER_WRAPPER: u32 = 4_200_004;
+    const UNBOUND_AGENT: u32 = 4_200_005;
+    const HUMAN_SHELL: u32 = 4_200_006;
+
+    fn daemon() -> (tempfile::TempDir, Arc<Daemon>) {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        daemon.reload_push(Some(root.path())).unwrap();
+        let table = [
+            (OWNER, HUMAN_SHELL, "styr", false),
+            (HUMAN_SHELL, 1, "zsh", false),
+            (WRAPPER, 1, "styr", true),
+            (AGENT, WRAPPER, "styr", false),
+            (OTHER_WRAPPER, 1, "styr", true),
+            (UNBOUND_AGENT, 1, "claude", false),
+        ];
+        assert!(
+            daemon
+                .callers
+                .processes
+                .set(
+                    table
+                        .into_iter()
+                        .map(|(pid, parent, name, agent_command)| (
+                            pid,
+                            Process {
+                                id: Identity {
+                                    pid,
+                                    started: (1, 0)
+                                },
+                                parent,
+                                name: name.into(),
+                                agent_command,
+                            }
+                        ),)
+                        .collect()
+                )
+                .is_ok()
+        );
+        daemon.callers.note_wrapper("own", Some(WRAPPER));
+        daemon.callers.note_wrapper("other", Some(OTHER_WRAPPER));
+        (root, daemon)
+    }
+
+    fn session(daemon: &Daemon, launch: &str) -> SessionId {
+        let native = NativeSessionRef::new(AgentKind::Claude, launch);
+        daemon
+            .ingest(
+                &SessionUpdate::for_native(native.clone()),
+                EventSource::Daemon,
+                vec![],
+            )
+            .unwrap();
+        let session = daemon.set_sharing(&native, true).unwrap();
+        daemon.terminals.link_pending(&session, launch);
+        session
+    }
+
+    fn refused(response: Response, reason: &str) {
+        assert!(
+            matches!(&response, Response::Error { message } if message.contains(reason)),
+            "{response:?} should say {reason}"
+        );
+    }
+
+    fn task(folder: &Path, launch_id: Option<String>) -> Request {
+        Request::HumanTaskCreate {
+            folder: folder.into(),
+            options: TaskOptions {
+                kind: TaskType::Pick,
+                route: TaskRoute::Me,
+                due_ms: None,
+                notify: None,
+            },
+            labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+            launch_id,
+        }
+    }
+
+    fn ask(launch_id: Option<String>, to: &SessionId) -> Request {
+        Request::Ask {
+            launch_id,
+            to: to.to_string(),
+            text: "hello".into(),
+            wait_secs: None,
+            cmux_workspace: None,
+            size: None,
+            model: None,
+            effort: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_ipc_uses_ancestry_even_when_the_request_has_no_launch() {
+        let (_root, daemon) = daemon();
+        let create = Request::TaskTokenCreate {
+            name: "test".into(),
+            launch_id: None,
+        };
+        let list = Request::TaskTokenList { launch_id: None };
+        let revoke = Request::TaskTokenRevoke {
+            name: "test".into(),
+            launch_id: None,
+        };
+        let routing = Request::HumanTaskRouting {
+            enabled: Some(true),
+            launch_id: None,
+        };
+        let forms = Request::Forms {
+            forms: FormsRequest::List,
+        };
+        let queue = Request::HumanTaskQueue { closed: None };
+        for request in [&create, &list, &revoke, &routing, &forms, &queue] {
+            for pid in [Some(AGENT), Some(UNBOUND_AGENT), None] {
+                refused(
+                    daemon.handle_from_peer(request.clone(), pid).await,
+                    "your own terminal",
+                );
+            }
+        }
+        let routing_read = Request::HumanTaskRouting {
+            enabled: None,
+            launch_id: None,
+        };
+        assert_eq!(
+            daemon.handle_from_peer(routing_read, Some(AGENT)).await,
+            Response::HumanTaskRouting { enabled: false }
+        );
+
+        assert!(matches!(
+            daemon.handle_from_peer(create, Some(OWNER)).await,
+            Response::TaskTokenCreated { .. }
+        ));
+        assert_eq!(
+            daemon.handle_from_peer(list, Some(OWNER)).await,
+            Response::TaskTokens {
+                names: vec!["test".into()]
+            }
+        );
+        assert_eq!(
+            daemon.handle_from_peer(revoke, Some(OWNER)).await,
+            Response::Ok
+        );
+        assert_eq!(
+            daemon.handle_from_peer(routing, Some(OWNER)).await,
+            Response::HumanTaskRouting { enabled: true }
+        );
+        assert!(matches!(
+            daemon.handle_from_peer(forms, Some(OWNER)).await,
+            Response::Forms {
+                forms: FormsResponse::List { .. }
+            }
+        ));
+        assert!(matches!(
+            daemon.handle_from_peer(queue, Some(OWNER)).await,
+            Response::HumanTaskQueue { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_the_bound_launch_can_supply_agent_identity() {
+        let (root, daemon) = daemon();
+        let own = session(&daemon, "own");
+        let other = session(&daemon, "other");
+        let send = |launch: &str, session: &SessionId| Request::SendPeerPrompt {
+            session: session.clone(),
+            text: "hello".into(),
+            launch_id: launch.into(),
+        };
+        let other_hint = || Some("other".into());
+        let claims = |launch_id: Option<String>| {
+            [
+                Request::HumanTaskClaim {
+                    id: "task".into(),
+                    launch_id: launch_id.clone(),
+                },
+                Request::HumanTaskUnclaim {
+                    id: "task".into(),
+                    launch_id: launch_id.clone(),
+                },
+                Request::HumanTaskHandoff {
+                    id: "task".into(),
+                    to: "other".into(),
+                    note: None,
+                    launch_id,
+                },
+            ]
+        };
+        let forged = [
+            send("other", &own),
+            ask(other_hint(), &own),
+            Request::Peers {
+                launch_id: other_hint(),
+            },
+            Request::Review {
+                cwd: root.path().into(),
+                target: "changes".into(),
+                launch_id: other_hint(),
+            },
+            Request::AddTask {
+                folder: root.path().to_string_lossy().into_owned(),
+                text: "step".into(),
+                launch_id: other_hint(),
+            },
+            Request::FinishTask {
+                id: "task".into(),
+                failed: false,
+                result: None,
+                launch_id: other_hint(),
+            },
+            Request::Checks {
+                folder: root.path().into(),
+                action: ChecksAction::Show,
+                launch_id: other_hint(),
+            },
+            task(root.path(), other_hint()),
+        ];
+        for request in forged.into_iter().chain(claims(other_hint())) {
+            refused(
+                daemon.handle_from_peer(request, Some(AGENT)).await,
+                "this launch id does not belong to the calling process",
+            );
+        }
+        refused(
+            daemon
+                .handle_from_peer(ask(None, &other), Some(AGENT))
+                .await,
+            "this launch id does not belong to the calling process",
+        );
+        for hint in [None, Some("own".into())] {
+            for request in claims(hint) {
+                refused(
+                    daemon.handle_from_peer(request, Some(AGENT)).await,
+                    "only the machine owner",
+                );
+            }
+        }
+
+        let local_send = Request::SendPrompt {
+            session: other.clone(),
+            text: "hello".into(),
+        };
+        refused(
+            daemon
+                .handle_from_peer(local_send.clone(), Some(AGENT))
+                .await,
+            "only the machine owner",
+        );
+        assert!(matches!(
+            daemon.handle_from_peer(local_send, Some(OWNER)).await,
+            Response::PromptAccepted { .. }
+        ));
+
+        for pid in [AGENT, OWNER] {
+            let peers = daemon
+                .handle_from_peer(
+                    Request::Peers {
+                        launch_id: Some("own".into()),
+                    },
+                    Some(pid),
+                )
+                .await;
+            assert!(
+                matches!(peers, Response::Peers { me: Some(ref id), .. } if id == &own),
+                "{peers:?}"
+            );
+            let sent = daemon
+                .handle_from_peer(send("own", &other), Some(pid))
+                .await;
+            assert!(matches!(sent, Response::PromptAccepted { .. }), "{sent:?}");
+            let response = daemon
+                .handle_from_peer(ask(Some("own".into()), &other), Some(pid))
+                .await;
+            assert!(
+                matches!(
+                    response,
+                    Response::AskReply {
+                        timed_out: false,
+                        ..
+                    }
+                ),
+                "{response:?}"
+            );
+        }
+        assert!(matches!(
+            daemon
+                .handle_from_peer(ask(None, &other), Some(OWNER))
+                .await,
+            Response::AskReply {
+                timed_out: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn owner_ancestry_can_claim_release_and_hand_off() {
+        let (root, daemon) = daemon();
+        {
+            let mut g = daemon.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store
+                .add_person("owner", "Owner", Role::Owner, 0)
+                .unwrap();
+            g.store
+                .add_person("member", "Member", Role::Member, 0)
+                .unwrap();
+        }
+        let folder = root.path().join("team-task");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("items.json"),
+            r#"[{"id":"one","options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}]"#,
+        )
+        .unwrap();
+        let response = daemon
+            .handle_from_peer(task(&folder, None), Some(OWNER))
+            .await;
+        let Response::HumanTask { task, .. } = response else {
+            panic!("{response:?}");
+        };
+        let claim = Request::HumanTaskClaim {
+            id: task.id.clone(),
+            launch_id: Some("own".into()),
+        };
+        let claimed = daemon.handle_from_peer(claim, Some(OWNER)).await;
+        assert!(
+            matches!(claimed, Response::HumanTaskClaim { claim } if claim.claimed_by == "owner")
+        );
+        let release = Request::HumanTaskUnclaim {
+            id: task.id.clone(),
+            launch_id: None,
+        };
+        assert_eq!(
+            daemon.handle_from_peer(release, Some(OWNER)).await,
+            Response::HumanTaskUnclaimed { cleared: true }
+        );
+        let handoff = Request::HumanTaskHandoff {
+            id: task.id,
+            to: "member".into(),
+            note: Some("Please review".into()),
+            launch_id: None,
+        };
+        let reassigned = daemon.handle_from_peer(handoff, Some(OWNER)).await;
+        assert!(
+            matches!(reassigned, Response::HumanTaskClaim { claim } if claim.claimed_by == "member")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_requires_owner_or_the_authorized_poster() {
+        let (root, daemon) = daemon();
+        session(&daemon, "own");
+        session(&daemon, "other");
+        let folder = root.path().join("task");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("items.json"),
+            r#"[{"id":"one","options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}]"#,
+        )
+        .unwrap();
+
+        for pid in [AGENT, OWNER] {
+            let created = daemon
+                .handle_from_peer(task(&folder, Some("own".into())), Some(AGENT))
+                .await;
+            let Response::HumanTask { task, .. } = created else {
+                panic!("{created:?}");
+            };
+            let cancel = |launch_id| Request::HumanTaskCancel {
+                id: task.id.clone(),
+                launch_id,
+            };
+            for hint in [None, Some("other".into())] {
+                refused(
+                    daemon.handle_from_peer(cancel(hint), Some(AGENT)).await,
+                    "this launch id does not belong to the calling process",
+                );
+            }
+            refused(
+                daemon
+                    .handle_from_peer(cancel(Some("own".into())), Some(OTHER_WRAPPER))
+                    .await,
+                "this launch id does not belong to the calling process",
+            );
+            refused(
+                daemon
+                    .handle_from_peer(cancel(Some("other".into())), Some(OTHER_WRAPPER))
+                    .await,
+                "only the owner or poster",
+            );
+            assert_eq!(daemon.task_status(&task.id).unwrap().state, DeckState::Open);
+            let hint = (pid == AGENT).then(|| "own".into());
+            let response = daemon.handle_from_peer(cancel(hint), Some(pid)).await;
+            assert!(matches!(
+                response,
+                Response::HumanTask { task, .. } if task.state == DeckState::Cancelled
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn deck_cancel_checks_the_poster_of_swipe_tasks() {
+        let (root, daemon) = daemon();
+        let own = session(&daemon, "own");
+        let folder = root.path().join("deck");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("card.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(
+            folder.join("items.json"),
+            r#"[{"id":"one","image":"card.png"}]"#,
+        )
+        .unwrap();
+        let deck = daemon
+            .create_deck_record(
+                &folder,
+                DeckLabels::parse("right=yes,left=no").unwrap(),
+                true,
+                Some(own),
+            )
+            .unwrap();
+
+        let cancel = |launch_id| Request::DeckCancel {
+            id: deck.id.clone(),
+            launch_id,
+        };
+        for hint in [None, Some("other".into())] {
+            refused(
+                daemon.handle_from_peer(cancel(hint), Some(AGENT)).await,
+                "this launch id does not belong to the calling process",
+            );
+        }
+        let response = daemon
+            .handle_from_peer(cancel(Some("own".into())), Some(AGENT))
+            .await;
+        assert!(matches!(response, Response::Deck { deck } if deck.state == DeckState::Cancelled));
+    }
+}

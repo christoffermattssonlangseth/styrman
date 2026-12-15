@@ -98,7 +98,7 @@ fn warning_count(daemon: &TestDaemon, native: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_ping_pong_stops_and_warns_once_until_someone_replies() {
-    let daemon = TestDaemon::start();
+    let daemon = TestDaemon::start_as_owner();
     let (observed, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
     let router = Router::new()
         .route(

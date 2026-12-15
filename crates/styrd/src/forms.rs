@@ -114,7 +114,7 @@ impl Daemon {
                 .check_phone_targets(device, [(need, None)], repo)
                 .map(|(person, _)| person)
                 .map_err(|(_, _, reason)| anyhow::anyhow!("Not allowed: {reason}")),
-            // The Unix socket is private to the machine owner, as for jobs and team administration.
+            // IPC admits only kernel-verified owners to this caller kind.
             Caller::Local => {
                 let g = self.lock();
                 if g.store.team_mode()? == Mode::Personal {
@@ -586,7 +586,15 @@ impl Daemon {
         })
     }
 
-    pub(crate) fn forms_ipc(self: &Arc<Self>, request: FormsRequest) -> Result<FormsResponse> {
+    pub(crate) fn forms_ipc(
+        self: &Arc<Self>,
+        request: FormsRequest,
+        peer_pid: Option<u32>,
+    ) -> Result<FormsResponse> {
+        ensure!(
+            self.caller_is_owner(peer_pid),
+            "only the machine owner may use forms over IPC; run this from your own terminal"
+        );
         let caller = Caller::Local;
         match request {
             FormsRequest::List => self.form_list(caller),
