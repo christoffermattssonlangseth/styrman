@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Decks</title>
+<link rel="stylesheet" href="/s/_/app.css">
+</head>
+<body>
+<main id="app">
+  <header class="bar">
+    <div class="titles">
+      <h1 id="title">Decks</h1>
+      <p id="sub" class="muted"></p>
+    </div>
+  </header>
+
+  <section id="name-view" class="panel" hidden>
+    <h2>Who's labelling?</h2>
+    <p class="muted">Everyone labels every card on their own. Pick your name to see your own progress on each deck; use the same name to pick up where you left off.</p>
+    <div id="name-list" class="name-list" hidden></div>
+    <form id="name-form">
+      <input id="name-input" type="text" maxlength="40" autocomplete="name" placeholder="Your name" required>
+      <button type="submit" class="primary">Start</button>
+    </form>
+  </section>
+
+  <section id="list-view" hidden>
+    <div class="tools">
+      <button id="btn-name" class="link" type="button">Not <span id="who"></span>?</button>
+    </div>
+    <div id="groups"></div>
+  </section>
+
+  <section id="error-view" class="panel" hidden>
+    <h2>This link doesn't work</h2>
+    <p class="muted" id="error-text">It may have expired or been turned off. Ask the person who sent it for a new one.</p>
+  </section>
+</main>
+<script src="/s/_/board.js"></script>
+</body>
+</html>

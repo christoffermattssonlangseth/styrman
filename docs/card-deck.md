@@ -512,3 +512,25 @@ normal retries. Redirects are disabled.
 Markup/drawing, watched drop folders,
 quality controls (gold items, agreement, random order,
 provenance), and the training loop with night runs remain follow-up work.
+
+## Team pages: one link for many decks
+
+`styr deck board` makes one link that lists every deck from the sources you name,
+grouped, for a whole team to label:
+
+```sh
+styr deck board --title "Pictor decks" --theme haga \
+  --group "Pictor=Point" --group "Pictor 2=Panorama"
+```
+
+- Each `--group "<source>=<label>"` is a section: decks whose `deck.json` `source`
+  is exactly `<source>`, oldest first. New decks from those sources appear on
+  their own; cancelled or expired decks drop off.
+- The page asks who's labelling (the union of the decks' reviewer lists, or a
+  typed name) and shows that person's own progress on each deck. Tapping a deck
+  opens the usual deck page with that name; "← All decks" goes back.
+- Answers are the same as through a deck's own link (`"<Name> (link)"`).
+- `--theme haga` uses HagaViewer's look, also on the decks opened from the page.
+  Decks whose source starts with "Pictor" always use it.
+- Owner only, like `styr deck share`; links last up to 30 days (default 30d).
+  `styr deck unshare board` turns team pages off.

@@ -434,3 +434,137 @@ async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
     let listed = decks.iter().find(|d| d.id == deck.id).unwrap();
     assert!(listed.annotators.is_empty() && listed.pending.is_none());
 }
+
+#[tokio::test]
+async fn a_team_page_lists_decks_by_source_and_opens_only_those() {
+    let mut daemon = TestDaemon::start();
+    let client = daemon.client();
+    let make = |name: &str, source: &str| {
+        let folder = daemon.paths.data_dir.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("front.png"), b"front image bytes").unwrap();
+        fs::write(
+            folder.join("deck.json"),
+            json!({"title": name, "source": source}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            folder.join("items.json"),
+            r#"[{"id":"a","image":"front.png"},{"id":"b","image":"front.png"}]"#,
+        )
+        .unwrap();
+        let Response::Deck { deck } = client
+            .call(&Request::DeckCreate {
+                folder,
+                labels: DeckLabels::parse("right=real,left=false").unwrap(),
+            })
+            .unwrap()
+        else {
+            panic!("expected a deck");
+        };
+        deck.id
+    };
+    let point = make("point", "Pictor");
+    let panorama = make("panorama", "Pictor 2");
+    let other = make("other", "Elsewhere");
+
+    let now = now_ms();
+    let board_token = URL_SAFE_NO_PAD.encode([21u8; 32]);
+    let deck_token = URL_SAFE_NO_PAD.encode([22u8; 32]);
+    let hash = |t: &str| hex::encode(styrd::auth::hash_secret(t));
+    let entries = json!([
+        {
+            "deck_id": "board",
+            "token_sha256": hash(&board_token),
+            "created_ms": now - 60_000,
+            "expires_ms": now + 600_000,
+            "board": {
+                "title": "Pictor decks",
+                "theme": "haga",
+                "groups": [
+                    {"source": "Pictor", "label": "Point"},
+                    {"source": "Pictor 2", "label": "Panorama"}
+                ]
+            }
+        },
+        {
+            "deck_id": point,
+            "token_sha256": hash(&deck_token),
+            "created_ms": now - 60_000,
+            "expires_ms": now + 600_000
+        }
+    ]);
+    let store = daemon.paths.data_dir.join("deck-shares.json");
+    daemon.shutdown();
+    fs::write(&store, serde_json::to_vec(&entries).unwrap()).unwrap();
+    daemon.restart();
+    let Response::DeckShares { port: Some(port), .. } = client.call(&Request::DeckShares).unwrap() else {
+        panic!("expected the deck share listener");
+    };
+    let base = format!("http://127.0.0.1:{port}/s/{board_token}");
+    let http = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+
+    let page = http.get(&base).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.text().await.unwrap().contains("/s/_/board.js"));
+    let js = http
+        .get(format!("http://127.0.0.1:{port}/s/_/board.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js.status(), StatusCode::OK);
+
+    let board = |name: &'static str| {
+        let http = http.clone();
+        let url = format!("{base}/board?name={name}");
+        async move { http.get(url).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let b = board("Marco").await;
+    assert_eq!(b["title"], "Pictor decks");
+    assert_eq!(b["theme"], "haga");
+    assert_eq!(b["groups"][0]["label"], "Point");
+    assert_eq!(b["groups"][0]["decks"][0]["id"], point.as_str());
+    assert_eq!(b["groups"][1]["label"], "Panorama");
+    assert_eq!(b["groups"][1]["decks"][0]["id"], panorama.as_str());
+    assert_eq!(b["groups"][1]["decks"].as_array().unwrap().len(), 1);
+    assert_eq!(b["groups"][0]["decks"][0]["answered"], 0);
+
+    // A deck on the page opens, takes answers and shows them on the page.
+    let deck = http.get(format!("{base}/d/{point}")).send().await.unwrap();
+    assert!(deck.text().await.unwrap().contains("/s/_/app.js"));
+    let image = http.get(format!("{base}/d/{point}/items/0/image")).send().await.unwrap();
+    assert_eq!(image.status(), StatusCode::OK);
+    let res = http
+        .post(format!("{base}/d/{point}/answers"))
+        .json(&json!({"id": "a", "label": "real", "name": "Marco"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(board("Marco").await["groups"][0]["decks"][0]["answered"], 1);
+    assert_eq!(board("Eve").await["groups"][0]["decks"][0]["answered"], 0);
+    let d: Value = http
+        .get(format!("{base}/d/{point}/deck?name=Marco"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["answered"], 1);
+
+    // Decks from other sources, and the page's own deck routes, are not reachable.
+    assert_not_found(http.get(format!("{base}/d/{other}/deck")).send().await.unwrap()).await;
+    assert_not_found(http.get(format!("{base}/deck")).send().await.unwrap()).await;
+    // A single deck's link doesn't open a team page or other decks.
+    let single = format!("http://127.0.0.1:{port}/s/{deck_token}");
+    assert_eq!(http.get(format!("{single}/deck")).send().await.unwrap().status(), StatusCode::OK);
+    assert_not_found(http.get(format!("{single}/board")).send().await.unwrap()).await;
+    assert_not_found(http.get(format!("{single}/d/{panorama}/deck")).send().await.unwrap()).await;
+
+    // Turning team pages off ends the link.
+    let Response::Ok = client.call(&Request::DeckUnshare { id: "board".into() }).unwrap() else {
+        panic!("expected ok");
+    };
+    assert_not_found(http.get(format!("{base}/board")).send().await.unwrap()).await;
+}

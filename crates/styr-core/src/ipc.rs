@@ -18,6 +18,13 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_DECK_SHARE_PORT: u16 = 4722;
 pub const MAX_DECK_SHARE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
+/// One section of a team page: decks from `source`, shown under `label`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardGroup {
+    pub source: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeckShare {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,6 +542,17 @@ pub enum Request {
         id: String,
     },
     DeckShares,
+    /// A team page link (`styr deck board`): every deck whose source is one of
+    /// `groups`' sources, grouped under their labels. Answered with `DeckShared`
+    /// (its `deck_id` is `"board"`).
+    DeckBoardShare {
+        title: String,
+        groups: Vec<BoardGroup>,
+        expires_ms: i64,
+        /// `"haga"`: HagaViewer's look. `None`: the usual one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
+    },
     /// The size → model table (`styr config sizes`); with `set`, change one cell
     /// first; with `reset`, put an agent (or, with `reset_all`, every agent) back
     /// to the defaults. Answered with `Sizes`.

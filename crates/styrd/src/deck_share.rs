@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use styr_core::deck::{DeckDetail, DeckProgress, DeckState};
 use styr_core::event::now_ms;
 use styr_core::ipc::{
-    DeckShare, MAX_DECK_SHARE_MS, Request as IpcRequest, Response as IpcResponse,
+    BoardGroup, DeckShare, MAX_DECK_SHARE_MS, Request as IpcRequest, Response as IpcResponse,
 };
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
@@ -37,6 +37,20 @@ struct Entry {
     expires_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revoked_ms: Option<i64>,
+    /// A team page (`deck_id` "board"): every deck from these sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    board: Option<Board>,
+}
+
+/// The id a team page's link is listed and revoked under.
+pub(crate) const BOARD_ID: &str = "board";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Board {
+    title: String,
+    groups: Vec<BoardGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    theme: Option<String>,
 }
 
 impl Entry {
@@ -124,6 +138,10 @@ impl ShareStore {
     }
 
     fn create(&self, id: String, expires_ms: i64) -> Result<DeckShare> {
+        self.create_entry(id, None, expires_ms)
+    }
+
+    fn create_entry(&self, id: String, board: Option<Board>, expires_ms: i64) -> Result<DeckShare> {
         let created_ms = now_ms();
         ensure!(
             expires_ms > created_ms && expires_ms <= created_ms + MAX_DECK_SHARE_MS,
@@ -136,6 +154,7 @@ impl ShareStore {
             created_ms,
             expires_ms,
             revoked_ms: None,
+            board,
         };
         let share = entry.summary(Some(token));
         let mut entries = self.entries.lock().unwrap();
@@ -174,6 +193,10 @@ impl ShareStore {
     }
 
     fn active_deck(&self, hash: &str) -> Option<String> {
+        self.active_entry(hash).map(|entry| entry.deck_id)
+    }
+
+    fn active_entry(&self, hash: &str) -> Option<Entry> {
         let now = now_ms();
         self.entries
             .lock()
@@ -183,7 +206,7 @@ impl ShareStore {
                 bool::from(entry.token_sha256.as_bytes().ct_eq(hash.as_bytes()))
                     && entry.active(now)
             })
-            .map(|entry| entry.deck_id.clone())
+            .cloned()
     }
 
     fn current_limits(&self) -> std::sync::MutexGuard<'_, Limits> {
@@ -298,6 +321,54 @@ impl Daemon {
         Ok((share, port))
     }
 
+    /// A new team page link (the caller has checked it's the owner).
+    pub(crate) fn create_board_link(
+        &self,
+        title: String,
+        groups: Vec<BoardGroup>,
+        theme: Option<String>,
+        expires_ms: i64,
+    ) -> Result<(DeckShare, u16)> {
+        ensure!(
+            theme.as_deref().is_none_or(|t| t == "haga"),
+            "unknown theme (known: haga)"
+        );
+        let store = self.deck_shares.get().context("deck share store unavailable")?;
+        let port = store.port.context("deck share listener unavailable")?;
+        let title = sanitize_name(&title).unwrap_or_else(|| "Decks".into());
+        ensure!(!groups.is_empty(), "a team page needs at least one source");
+        let groups = groups
+            .into_iter()
+            .map(|g| {
+                let source = g.source.trim().to_owned();
+                ensure!(!source.is_empty(), "a source can't be empty");
+                let label = sanitize_name(&g.label).unwrap_or_else(|| source.clone());
+                Ok(BoardGroup { source, label })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let share = store.create_entry(BOARD_ID.into(), Some(Board { title, groups, theme }), expires_ms)?;
+        tracing::info!("team page link created");
+        Ok((share, port))
+    }
+
+    /// The decks a team page lists: every deck from its sources that isn't
+    /// cancelled or expired, oldest first, per group.
+    fn board_decks(&self, groups: &[BoardGroup]) -> Result<Vec<(String, Vec<styr_core::deck::DeckSummary>)>> {
+        let all = self.all_decks()?;
+        Ok(groups
+            .iter()
+            .map(|g| {
+                let mut decks: Vec<_> = all
+                    .iter()
+                    .filter(|d| d.source == g.source && usable(d.state))
+                    .cloned()
+                    .collect();
+                decks.sort_by_key(|d| d.created_ms);
+                (g.label.clone(), decks)
+            })
+            .collect())
+    }
+
     pub(crate) fn revoke_deck_links(&self, id: &str) -> Result<()> {
         self.deck_shares
             .get()
@@ -343,7 +414,7 @@ impl Daemon {
         req: IpcRequest,
         peer_pid: Option<u32>,
     ) -> Result<IpcResponse> {
-        if matches!(req, IpcRequest::DeckShare { .. }) {
+        if matches!(req, IpcRequest::DeckShare { .. } | IpcRequest::DeckBoardShare { .. }) {
             ensure!(
                 self.caller_is_owner(peer_pid),
                 "only the machine owner may share decks (run it from your own shell, outside an agent session)"
@@ -356,6 +427,17 @@ impl Daemon {
         match req {
             IpcRequest::DeckShare { id, expires_ms } => {
                 let (share, port) = self.create_deck_link(id, expires_ms)?;
+                let (base, _) = self.deck_link_base(port);
+                let url = share.token.as_ref().map(|token| format!("{base}/s/{token}"));
+                Ok(IpcResponse::DeckShared { share, port, url })
+            }
+            IpcRequest::DeckBoardShare {
+                title,
+                groups,
+                expires_ms,
+                theme,
+            } => {
+                let (share, port) = self.create_board_link(title, groups, theme, expires_ms)?;
                 let (base, _) = self.deck_link_base(port);
                 let url = share.token.as_ref().map(|token| format!("{base}/s/{token}"));
                 Ok(IpcResponse::DeckShared { share, port, url })
@@ -426,6 +508,12 @@ fn router(daemon: Arc<Daemon>) -> Router {
         .route("/s/{token}/deck", get(detail))
         .route("/s/{token}/items/{n}/image", get(image))
         .route("/s/{token}/answers", post(answer))
+        // A team page and the decks on it.
+        .route("/s/{token}/board", get(board))
+        .route("/s/{token}/d/{deck}", get(page))
+        .route("/s/{token}/d/{deck}/deck", get(detail))
+        .route("/s/{token}/d/{deck}/items/{n}/image", get(image))
+        .route("/s/{token}/d/{deck}/answers", post(answer))
         .route_layer(middleware::from_fn_with_state(daemon.clone(), authorize))
         .route(
             "/s/_/app.js",
@@ -433,6 +521,15 @@ fn router(daemon: Arc<Daemon>) -> Router {
                 (
                     [(header::CONTENT_TYPE, "text/javascript")],
                     include_str!("../assets/deck_share/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/s/_/board.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../assets/deck_share/board.js"),
                 )
             }),
         )
@@ -504,6 +601,10 @@ struct AuthorizedDeck {
     detail: DeckDetail,
 }
 
+struct AuthorizedBoard {
+    board: Board,
+}
+
 // Authorize before parsing query parameters or reading an answer body, so
 // malformed requests cannot distinguish an invalid link from a closed deck.
 async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Next) -> Response {
@@ -515,18 +616,42 @@ async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Ne
     // Wrong links share one budget (then 429). A valid link has its own and is
     // never blocked by others' guessing: internet scanners would otherwise lock
     // real annotators out, and a 256-bit token can't be guessed anyway.
-    let Some(id) = store.active_deck(&hash) else {
+    let Some(entry) = store.active_entry(&hash) else {
         return store.miss();
     };
     if !store.charge(&hash) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
+    // `/s/{token}/…`: a deck link's own routes, or a team page's `board` and
+    // `d/{deck}/…` (only decks from the page's sources).
+    let rest: Vec<String> = req.uri().path().split('/').skip(3).map(str::to_owned).collect();
+    let id = match (&entry.board, rest.first().map(String::as_str)) {
+        (None, Some("board" | "d")) => return store.miss(),
+        (None, _) => entry.deck_id.clone(),
+        (Some(board), None | Some("") | Some("board")) => {
+            req.extensions_mut().insert(Arc::new(AuthorizedBoard {
+                board: board.clone(),
+            }));
+            return next.run(req).await;
+        }
+        (Some(_), Some("d")) => match rest.get(1) {
+            Some(id) if !id.is_empty() => id.clone(),
+            _ => return store.miss(),
+        },
+        (Some(_), _) => return store.miss(),
+    };
     let reader = daemon.clone();
     let detail = match tokio::task::spawn_blocking(move || reader.deck_detail(&id)).await {
         Ok(Ok(detail)) if usable(detail.summary.state) => detail,
         Ok(_) => return store.miss(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    if let Some(board) = &entry.board {
+        let source = &detail.summary.source;
+        if !board.groups.iter().any(|g| &g.source == source) {
+            return store.miss();
+        }
+    }
     // A folder read can outlast an expiry or a concurrent revocation.
     if store.active_deck(&hash).is_none() {
         return store.miss();
@@ -536,14 +661,73 @@ async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Ne
     next.run(req).await
 }
 
-async fn page() -> impl IntoResponse {
+async fn page(board: Option<Extension<Arc<AuthorizedBoard>>>) -> impl IntoResponse {
     (
         [(
             header::CONTENT_SECURITY_POLICY,
             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         )],
-        Html(include_str!("../assets/deck_share/index.html")),
+        Html(if board.is_some() {
+            include_str!("../assets/deck_share/board.html")
+        } else {
+            include_str!("../assets/deck_share/index.html")
+        }),
     )
+}
+
+/// A team page: its groups of decks, with `name`'s own progress on each.
+async fn board(
+    State(daemon): State<Arc<Daemon>>,
+    Extension(page): Extension<Arc<AuthorizedBoard>>,
+    Query(query): Query<DetailQuery>,
+) -> Response {
+    let name = match query.name.as_deref().map(|raw| annotator(&[], raw)) {
+        None => None,
+        Some(Err(res)) => return res,
+        Some(Ok(name)) => Some(name),
+    };
+    tokio::task::spawn_blocking(move || {
+        let Ok(groups) = daemon.board_decks(&page.board.groups) else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "the decks can't be read right now").into_response();
+        };
+        let mut reviewers: Vec<String> = vec![];
+        let groups: Vec<_> = groups
+            .into_iter()
+            .map(|(label, decks)| {
+                let decks: Vec<_> = decks
+                    .into_iter()
+                    .map(|d| {
+                        for r in &d.reviewers {
+                            if !reviewers.iter().any(|x| x.to_lowercase() == r.to_lowercase()) {
+                                reviewers.push(r.clone());
+                            }
+                        }
+                        // A listed reviewer's spelling, as the deck page uses it.
+                        let mine = name.as_ref().map_or(0, |n| {
+                            let n = annotator(&d.reviewers, n).unwrap_or_else(|_| n.clone());
+                            daemon.deck_labels_by(&d.id, &link_by(&n)).map_or(0, |m| m.len())
+                        });
+                        serde_json::json!({
+                            "id": d.id,
+                            "title": d.title,
+                            "total": d.total,
+                            "answered": mine,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "label": label, "decks": decks })
+            })
+            .collect();
+        Json(serde_json::json!({
+            "title": page.board.title,
+            "theme": page.board.theme,
+            "reviewers": reviewers,
+            "groups": groups,
+        }))
+        .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(Deserialize)]
@@ -603,10 +787,10 @@ struct ImageQuery {
 async fn image(
     State(daemon): State<Arc<Daemon>>,
     Extension(deck): Extension<Arc<AuthorizedDeck>>,
-    Path((_token, n)): Path<(String, String)>,
+    Path(params): Path<HashMap<String, String>>,
     Query(query): Query<ImageQuery>,
 ) -> Response {
-    let Ok(n) = n.parse() else {
+    let Some(Ok(n)) = params.get("n").map(|n| n.parse()) else {
         return not_found();
     };
     tokio::task::spawn_blocking(move || {

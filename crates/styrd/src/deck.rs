@@ -765,6 +765,25 @@ impl Daemon {
         r.summary(r.count(&snapshot), notice)
     }
 
+    /// Every deck (not tasks), unordered: for team pages.
+    pub(crate) fn all_decks(&self) -> Result<Vec<DeckSummary>> {
+        let mut records = vec![];
+        for e in std::fs::read_dir(self.decks_dir()?)?.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json")
+                && let Ok(raw) = std::fs::read(&p)
+                && let Ok(r) = serde_json::from_slice::<Record>(&raw)
+                && r.task.is_none()
+            {
+                records.push(r);
+            }
+        }
+        Ok(records
+            .iter()
+            .map(|r| self.cached_deck_summary(r, false))
+            .collect())
+    }
+
     /// Open decks first (oldest first: the one waiting longest), then the latest 20 others.
     pub fn list_decks(&self) -> Result<Vec<DeckSummary>> {
         let mut records = vec![];

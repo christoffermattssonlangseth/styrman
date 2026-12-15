@@ -4392,7 +4392,10 @@ impl Daemon {
                 .and_then(|r| r)
                 .map(|deck| Response::Deck { deck })
             }
-            Request::DeckShare { .. } | Request::DeckUnshare { .. } | Request::DeckShares => {
+            Request::DeckShare { .. }
+            | Request::DeckUnshare { .. }
+            | Request::DeckShares
+            | Request::DeckBoardShare { .. } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || d.handle_deck_share(req, peer_pid))
                     .await

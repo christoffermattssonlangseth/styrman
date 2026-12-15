@@ -39,6 +39,24 @@ pub(crate) enum DeckCmd {
         json: bool,
     },
     /// Revoke all browser links for a deck.
+    /// Make a team page link: every deck from the given sources, grouped, for
+    /// everyone to label. New decks from those sources show up on it by
+    /// themselves. `styr deck unshare board` turns team pages off.
+    Board {
+        /// A section: `"<source>=<label>"`, e.g. `--group "Pictor 2=Panorama"`.
+        /// Repeat for more sections, in the order shown.
+        #[arg(long = "group", required = true, value_parser = parse_group)]
+        groups: Vec<styr_core::ipc::BoardGroup>,
+        /// The page's heading.
+        #[arg(long, default_value = "Decks")]
+        title: String,
+        /// `haga`: HagaViewer's look.
+        #[arg(long)]
+        theme: Option<String>,
+        /// Link lifetime in hours or days (up to 30 days).
+        #[arg(long, default_value = "30d", value_parser = parse_expiry)]
+        expires: i64,
+    },
     Unshare { id: String },
     /// List links by deck, creation time, expiry and revocation status.
     Shares {
@@ -178,6 +196,29 @@ pub(crate) fn run(
             share(id, expires, base_url, json)?;
         }
         Some(DeckCmd::ShareNode) => share_node()?,
+        Some(DeckCmd::Board {
+            groups,
+            title,
+            theme,
+            expires,
+        }) => {
+            anyhow::ensure!(
+                super::launch_id().is_none(),
+                "only the machine owner may share decks (run it from your own shell, outside an agent session)"
+            );
+            let Response::DeckShared { share, port, url } = call(Request::DeckBoardShare {
+                title,
+                groups,
+                expires_ms: now_ms() + expires,
+                theme,
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            let token = share.token.as_deref().unwrap_or_default();
+            println!("{}", url.unwrap_or_else(|| format!("http://127.0.0.1:{port}/s/{token}")));
+            println!("Team page link, valid until {}. Turn it off with: styr deck unshare board", rfc3339_ms(share.expires_ms));
+        }
         Some(DeckCmd::Unshare { id }) => {
             let Response::Ok = call(Request::DeckUnshare { id })? else {
                 bail!("unexpected response");
@@ -406,4 +447,18 @@ mod tests {
         assert_eq!(v["answered"], 3);
         assert_eq!(v.as_object().unwrap().len(), 7);
     }
+}
+
+fn parse_group(s: &str) -> Result<styr_core::ipc::BoardGroup, String> {
+    let (source, label) = s
+        .split_once('=')
+        .ok_or_else(|| format!("\"{s}\": write it as <source>=<label>"))?;
+    let (source, label) = (source.trim(), label.trim());
+    if source.is_empty() || label.is_empty() {
+        return Err(format!("\"{s}\": both a source and a label are needed"));
+    }
+    Ok(styr_core::ipc::BoardGroup {
+        source: source.into(),
+        label: label.into(),
+    })
 }

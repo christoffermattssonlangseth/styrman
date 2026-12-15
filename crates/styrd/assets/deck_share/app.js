@@ -3,9 +3,24 @@
 (function () {
   "use strict";
 
-  var m = location.pathname.match(/^\/s\/([A-Za-z0-9_-]{16,})\/?$/);
+  // A deck link (/s/{token}) or a deck on a team page (/s/{token}/d/{deck}).
+  var m = location.pathname.match(/^\/s\/([A-Za-z0-9_-]{16,})(\/d\/([A-Za-z0-9]+))?\/?$/);
   var token = m ? m[1] : null;
-  var base = token ? "/s/" + token : null;
+  var base = token ? "/s/" + token + (m[2] || "") : null;
+  var board = token && m[2] ? "/s/" + token : null;
+  // A deck opened from a team page takes that page's theme.
+  if (board) {
+    try {
+      if (localStorage.getItem("styrman-board-theme") === "haga") document.documentElement.setAttribute("data-theme", "haga");
+    } catch (e) { /* private mode */ }
+  }
+  // Opened from the team page, which already asked for the name.
+  var handed = null;
+  var hm = location.hash.match(/^#name=(.+)$/);
+  if (hm) {
+    try { handed = decodeURIComponent(hm[1]); } catch (e) { handed = null; }
+    history.replaceState(null, "", location.pathname);
+  }
   var NAME_KEY = "styrman-deck-name";
 
   var $ = function (id) { return document.getElementById(id); };
@@ -323,6 +338,8 @@
     getDeck(null).then(function (d) {
       deck = d;
       deck.items = deck.items || [];
+      // Pictor's decks (Point and Panorama) use HagaViewer's look.
+      if (/^Pictor\b/.test(d.source || "")) document.documentElement.setAttribute("data-theme", "haga");
       $("btn-left").textContent = "← " + d.labels.left;
       $("btn-right").textContent = d.labels.right + " →";
       $("hint-left").textContent = d.labels.left;
@@ -334,9 +351,19 @@
       }
       updateHeader();
       if (d.state === "cancelled" || d.state === "expired") return fail("This deck is closed.");
+      if (board) {
+        $("back").href = board;
+        $("back").hidden = false;
+      }
       // Always start by asking who's labelling: one link serves several people,
       // and a shared phone or computer must not continue as the last person.
       // Picking a name picks up that person's own answers where they stopped.
+      // (From the team page the name was just picked there.)
+      if (handed) {
+        var who = listed(handed);
+        saveName(who);
+        return begin(who);
+      }
       askName();
     }).catch(function (e) {
       if (e.gone) return fail();
