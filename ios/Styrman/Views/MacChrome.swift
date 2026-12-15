@@ -142,7 +142,8 @@ enum MacDesktopActions {
 
 // Install on a presentation root, not as an overlay over the composer's controls.
 struct WaitingPresentation: ViewModifier {
-    @Environment(Machines.self) private var machines
+    /// Optional: a presentation that lost its environment shows no bar instead of crashing.
+    @Environment(Machines.self) private var machines: Machines?
     var sessionId: String? = nil
     var presented = false
     var onDismiss: (() -> Void)? = nil
@@ -152,7 +153,9 @@ struct WaitingPresentation: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .safeAreaInset(edge: .bottom, spacing: 0) { bar }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let machines { bar(machines) }
+            }
             .sheet(item: $review, onDismiss: onDismiss) { item in
                 NavigationStack {
                     SessionDetailView(sessionId: item.session.id)
@@ -163,13 +166,14 @@ struct WaitingPresentation: ViewModifier {
                             }
                         }
                 }
+                .carrying(machines)
             }
             .sheet(isPresented: $showInbox, onDismiss: onDismiss) {
                 NavigationStack(path: $inboxPath) {
                     InboxView(open: { inboxPath.append($0) })
                     .navigationDestination(for: String.self) { id in
                         SessionDetailView(sessionId: id)
-                            .environment(machines.connection(for: id))
+                            .environment(machines?.connection(for: id))
                     }
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -177,10 +181,11 @@ struct WaitingPresentation: ViewModifier {
                         }
                     }
                 }
+                .carrying(machines)
             }
     }
 
-    private var bar: some View {
+    private func bar(_ machines: Machines) -> some View {
         WaitingBar(showingSession: sessionId, review: { item in
             review = item
         }, open: { item in

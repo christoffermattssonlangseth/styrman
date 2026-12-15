@@ -146,15 +146,51 @@ extension View {
 
     func waitingSheet<Content: View>(isPresented: Binding<Bool>, onDismiss: (() -> Void)? = nil,
                                     waitingBar: Bool = true, @ViewBuilder content: @escaping () -> Content) -> some View {
-        sheet(isPresented: isPresented, onDismiss: onDismiss) {
+        modifier(WaitingSheetPresented(isPresented: isPresented, onDismiss: onDismiss) {
             content().waitingSheetRoot(enabled: waitingBar)
-        }
+        })
     }
 
     func waitingSheet<Item: Identifiable, Content: View>(item: Binding<Item?>, onDismiss: (() -> Void)? = nil,
                                                          @ViewBuilder content: @escaping (Item) -> Content) -> some View {
-        sheet(item: item, onDismiss: onDismiss) { item in
+        modifier(WaitingSheetItem(item: item, onDismiss: onDismiss) { item in
             content(item).waitingSheetRoot(enabled: true)
+        })
+    }
+
+    /// Hand `Machines` to a presented view explicitly. Mac Catalyst sheets built while the
+    /// app reconnects (on activation, from a notification) crashed with "No Observable
+    /// object of type Machines found": the presentation lost the inherited environment.
+    @ViewBuilder
+    func carrying(_ machines: Machines?) -> some View {
+        if let machines { environment(machines) } else { self }
+    }
+}
+
+/// `waitingSheet(isPresented:)`: reads `Machines` where the sheet is attached and passes it on.
+private struct WaitingSheetPresented<Sheet: View>: ViewModifier {
+    @Environment(Machines.self) private var machines: Machines?
+    @Binding var isPresented: Bool
+    let onDismiss: (() -> Void)?
+    @ViewBuilder let sheet: () -> Sheet
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: $isPresented, onDismiss: onDismiss) {
+            sheet().carrying(machines)
+        }
+    }
+}
+
+/// `waitingSheet(item:)`: reads `Machines` where the sheet is attached and passes it on.
+private struct WaitingSheetItem<Item: Identifiable, Sheet: View>: ViewModifier {
+    @Environment(Machines.self) private var machines: Machines?
+    @Binding var item: Item?
+    let onDismiss: (() -> Void)?
+    @ViewBuilder let sheet: (Item) -> Sheet
+
+    func body(content: Content) -> some View {
+        content.sheet(item: $item, onDismiss: onDismiss) { item in
+            sheet(item).carrying(machines)
         }
     }
 }
