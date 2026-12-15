@@ -785,3 +785,100 @@ async fn startup_closes_questions_left_open_in_an_ended_session() {
     assert_eq!(closed_requests(&events).len(), 1);
     server.stop().await;
 }
+
+/// Last night's conditions: a session with a long history, a phone that reads slowly
+/// through a small buffer, new events arriving all the time, and the app's own
+/// heartbeat (a ping every 25 s; alive if a pong or any frame arrives within 3 s).
+/// The daemon must keep the connection for ten minutes and deliver every event.
+#[tokio::test(start_paused = true)]
+async fn a_slow_phone_on_a_busy_session_keeps_its_connection() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let session = server.daemon.set_sharing(&native("busy"), true).unwrap();
+    let head = append(&server.daemon, "busy", 3000);
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+
+    // Live events keep arriving while the history is read.
+    let writer = {
+        let daemon = server.daemon.clone();
+        tokio::spawn(async move {
+            for tick in 1u64.. {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                // Now and then a burst larger than the daemon's event buffer.
+                append(&daemon, "busy", if tick % 120 == 0 { 1500 } else { 3 });
+            }
+        })
+    };
+
+    let started = tokio::time::Instant::now();
+    let mut next_ping = started + Duration::from_secs(25);
+    let mut ping_sent: Option<tokio::time::Instant> = None;
+    let mut last_seq = 0u64;
+    let mut subscribed = false;
+    let mut resyncs = 0;
+    while started.elapsed() < Duration::from_secs(600) {
+        if ping_sent.is_none() && tokio::time::Instant::now() >= next_ping {
+            phone.0.send(Message::Ping(Default::default())).await.unwrap();
+            ping_sent = Some(tokio::time::Instant::now());
+        }
+        let frame = match timeout(Duration::from_millis(500), phone.0.next()).await {
+            Err(_) => None,
+            Ok(Some(Ok(frame))) => Some(frame),
+            Ok(other) => panic!(
+                "daemon closed the connection after {:?}: {other:?}",
+                started.elapsed()
+            ),
+        };
+        if let Some(sent) = ping_sent {
+            if frame.is_some() {
+                // The app counts a pong or any later frame as proof of life.
+                ping_sent = None;
+                next_ping = tokio::time::Instant::now() + Duration::from_secs(25);
+            } else {
+                assert!(
+                    sent.elapsed() < Duration::from_secs(6),
+                    "no answer to the phone's ping for {:?} at {:?}",
+                    sent.elapsed(),
+                    started.elapsed()
+                );
+            }
+        }
+        match frame {
+            Some(Message::Text(text)) => {
+                // A slow phone decoding a big timeline.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                match serde_json::from_str::<ServerMsg>(text.as_str()).unwrap() {
+                    ServerMsg::Events { events, .. } => {
+                        for event in events {
+                            assert_eq!(event.seq, last_seq + 1, "gap or repeat in history");
+                            last_seq = event.seq;
+                        }
+                    }
+                    ServerMsg::Event { event } if event.session == session => {
+                        assert_eq!(event.seq, last_seq + 1, "gap or repeat in live events");
+                        last_seq = event.seq;
+                    }
+                    ServerMsg::Sessions { .. } => resyncs += 1,
+                    ServerMsg::Subscribed { last_seq: at, .. } => {
+                        assert!(at >= head);
+                        subscribed = true;
+                    }
+                    ServerMsg::Error { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            Some(Message::Ping(bytes)) => phone.0.send(Message::Pong(bytes)).await.unwrap(),
+            _ => {}
+        }
+    }
+    assert!(subscribed, "history never finished");
+    assert!(resyncs > 0, "the bursts never made the daemon catch up");
+    assert!(server.daemon.is_device_live(DEVICE));
+    assert!(last_seq > head + 1000, "live events stopped at {last_seq}");
+    writer.abort();
+    drop(phone);
+    server.stop().await;
+}
