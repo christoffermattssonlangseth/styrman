@@ -532,7 +532,7 @@ enum Cmd {
         #[command(subcommand)]
         action: PushCmd,
     },
-    /// Send notifications to a Slack channel.
+    /// Send notifications and receive replies in a Slack channel.
     Slack {
         #[command(subcommand)]
         action: slack::SlackCmd,

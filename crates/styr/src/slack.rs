@@ -6,12 +6,18 @@ use styrd::daemon::slack::{CONFIG_FILE, Config};
 
 #[derive(Subcommand)]
 pub(crate) enum SlackCmd {
-    /// Configure one-way Slack notifications for a channel.
+    /// Configure Slack notifications and optional thread replies for a channel.
     Set {
         #[arg(long)]
         token: String,
         #[arg(long)]
         channel: String,
+        /// App-level token for Socket Mode (xapp-…).
+        #[arg(long)]
+        app_token: Option<String>,
+        /// Slack user IDs allowed to steer sessions, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<String>,
         /// Include command titles, question text, and reply excerpts.
         #[arg(long)]
         details: bool,
@@ -33,12 +39,16 @@ pub(crate) fn run(action: SlackCmd) -> Result<()> {
         SlackCmd::Set {
             token,
             channel,
+            app_token,
+            allow,
             details,
             finished,
         } => {
             Config {
                 token,
                 channel,
+                app_token,
+                allow,
                 details,
                 finished,
             }
@@ -46,10 +56,20 @@ pub(crate) fn run(action: SlackCmd) -> Result<()> {
             println!("Slack notifications on");
         }
         SlackCmd::Status => match Config::load(&dir)? {
-            Some(config) => println!(
-                "Slack channel {} (token: ********, details: {}, finished: {})",
-                config.channel, config.details, config.finished
-            ),
+            Some(config) => {
+                println!(
+                    "Slack channel {} (token: ********, details: {}, finished: {})",
+                    config.channel, config.details, config.finished
+                );
+                if config.two_way() {
+                    println!(
+                        "Slack two-way on (allowed users: {})",
+                        config.allow.join(", ")
+                    );
+                } else {
+                    println!("Slack two-way off (requires an app token and allowed users)");
+                }
+            }
             None => println!("Slack notifications off"),
         },
         SlackCmd::Test => {

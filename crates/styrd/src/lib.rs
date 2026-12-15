@@ -191,6 +191,9 @@ async fn run_daemon(
         }).await;
         // Start the notifier alongside listeners, not after slow maintenance.
         let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
+        let slack = tokio::spawn(daemon::slack::run(
+            daemon.clone(), paths.data_dir.clone(), stop_rx.clone(),
+        ));
         let task_deadlines = tokio::spawn(daemon.clone().run_task_deadlines(stop_rx.clone()));
         let task_callbacks = tokio::spawn(daemon.clone().run_task_callbacks(stop_rx.clone()));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -277,6 +280,7 @@ async fn run_daemon(
             tracing::warn!("deck share listener did not stop in time");
         }
         let _ = notifier.await;
+        let _ = slack.await;
         let _ = task_deadlines.await;
         let _ = task_callbacks.await;
         // Every change to the prompt queues is in the store before stopping.

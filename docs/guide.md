@@ -89,9 +89,26 @@ styr slack test
 styr slack off
 ```
 
-Slack gets approval requests, one reminder for requests still open after three minutes, questions, failed turns, and job alerts. Add `--finished` to `styr slack set` to include long finished turns and newly shared sessions. Alerts for a session go into one channel thread. Restarting the daemon or changing the Slack destination starts new threads. The channel receives one-way messages and works without phone push configured.
+Slack gets approval requests, one reminder for requests still open after three minutes, questions, failed turns, and job alerts. Add `--finished` to `styr slack set` to include long finished turns and newly shared sessions. Alerts for a session go into one channel thread. Restarting the daemon or changing the Slack destination starts new threads. Notifications work without phone push configured.
 
-Slack receives short alerts by default, including the agent and folder or job names. Add `--details` to share command titles, question text, reply excerpts, and job summaries or failure details with Slack. In team mode, the channel follows the same recipient rules as the first active owner. The bot token is stored in `slack.json` in the daemon's data directory with mode `0600`. Changes take effect without restarting the daemon.
+Slack receives short alerts by default, including the agent and folder or job names. Add `--details` to share command titles, question text, reply excerpts, and job summaries or failure details with Slack. In team mode, the channel follows the same recipient rules as the first active owner. Slack tokens are stored in `slack.json` in the daemon's data directory with mode `0600`. Changes take effect without restarting the daemon.
+
+#### Enable replies and one-time approvals
+
+1. Under **OAuth & Permissions**, keep the `chat:write` bot scope and add `channels:history` for public channels. Add `groups:history` if you use a private channel. Reinstall the app in the workspace so the bot token has the new scopes, and invite the bot to the channel.
+2. Under **Socket Mode**, turn on **Enable Socket Mode**. Under **Basic Information → App-Level Tokens**, generate an app-level token with `connections:write` and copy the `xapp-…` token.
+3. Under **Event Subscriptions**, enable events and add `message.channels` for public channels or `message.groups` for private channels under **Subscribe to bot events**. Under **Interactivity & Shortcuts**, turn on **Interactivity**. Socket Mode uses an outbound WebSocket and needs no public URL.
+4. Copy the Slack member IDs of the people you want to authorize. Set both tokens and the comma-separated list. Include `--details` or `--finished` again if you want either option. [Slack Socket Mode setup](https://docs.slack.dev/apis/events-api/using-socket-mode/).
+
+```sh
+styr slack set --token "$SLACK_BOT_TOKEN" --channel C0123456789 \
+  --app-token "$SLACK_APP_TOKEN" --allow U123,U456
+styr slack status
+```
+
+Replies from listed people in a thread created by the running daemon go to that shared session as prompts. Styrman ignores top-level messages, unknown threads, edits, and bot messages. Eligible hook approvals have **Allow once** and **Deny** buttons. These select only the one-time options. Answer questions and terminal waits in the Styrman app. If another client already answered a request, a click replies in the thread with “Already answered.”
+
+In team mode, listed people act as the first active local owner. Slack can answer only approvals that Styrman would route to that owner under the current workspace policy. Accepted prompts and decisions are audited with the Slack user ID (for example, `slack:U123`), and the team audit also records the owner. Rerun `styr slack set` with the desired list to change access. Without an app token or with an empty list, Slack sends notifications only.
 
 ## Antigravity (agy)
 

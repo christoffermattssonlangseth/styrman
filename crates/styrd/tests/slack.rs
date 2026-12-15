@@ -192,6 +192,8 @@ fn slack_notifications_and_phone_push_are_independent() {
             let mut config = Config {
                 token: TOKEN.into(),
                 channel: CHANNEL.into(),
+                app_token: None,
+                allow: vec![],
                 details: false,
                 finished: false,
             };

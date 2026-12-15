@@ -1,10 +1,15 @@
-//! One-way notifications to a Slack channel.
+//! Notifications and optional Socket Mode replies in a Slack channel.
+
+#[path = "slack/socket.rs"]
+mod socket;
+pub(crate) use socket::run;
 
 use super::{Daemon, policy::Mode};
 use crate::push::{Notification, RELAY_MAX_BODY, RELAY_MAX_TITLE, shorten};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -19,6 +24,10 @@ pub const CONFIG_FILE: &str = "slack.json";
 pub struct Config {
     pub token: String,
     pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
     #[serde(default)]
     pub details: bool,
     #[serde(default)]
@@ -26,6 +35,10 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn two_way(&self) -> bool {
+        self.app_token.is_some() && !self.allow.is_empty()
+    }
+
     pub fn load(dir: &Path) -> Result<Option<Self>> {
         match fs::read(dir.join(CONFIG_FILE)) {
             Ok(bytes) => {
@@ -54,18 +67,21 @@ impl Config {
 
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.token.starts_with("xoxb-")
-                && self.token.len() > 5
-                && self.token.bytes().all(|b| b.is_ascii_graphic()),
+            valid_token(&self.token, "xoxb-"),
             "expected a Slack bot token beginning with xoxb-"
         );
         ensure!(
-            self.channel.starts_with(['C', 'G'])
-                && self.channel.len() > 1
-                && self
-                    .channel
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
+            self.app_token
+                .as_ref()
+                .is_none_or(|token| valid_token(token, "xapp-")),
+            "expected a Slack app-level token beginning with xapp-"
+        );
+        ensure!(
+            self.allow.iter().all(|id| valid_id(id, ['U', 'W'])),
+            "expected Slack user IDs beginning with U or W"
+        );
+        ensure!(
+            valid_id(&self.channel, ['C', 'G']),
             "expected a Slack channel ID"
         );
         Ok(())
@@ -75,13 +91,27 @@ impl Config {
         post(
             &client()?,
             self,
-            "Styrman",
-            "Slack notifications are working.",
+            "*Styrman*\nSlack notifications are working.",
+            None,
             None,
         )
         .await?;
         Ok(())
     }
+}
+
+fn valid_token(token: &str, prefix: &str) -> bool {
+    token.starts_with(prefix)
+        && token.len() > prefix.len()
+        && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn valid_id(id: &str, prefixes: [char; 2]) -> bool {
+    id.starts_with(prefixes)
+        && id.len() > 1
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 fn includes(category: Option<&str>, finished: bool) -> bool {
@@ -108,14 +138,13 @@ fn client() -> Result<reqwest::Client> {
 async fn post(
     client: &reqwest::Client,
     config: &Config,
-    title: &str,
-    body: &str,
+    text: &str,
     thread_ts: Option<&str>,
+    blocks: Option<Value>,
 ) -> Result<String> {
-    let base = std::env::var("STYR_SLACK_API").unwrap_or_else(|_| "https://slack.com/api".into());
-    let mut payload = serde_json::json!({
+    let mut payload = json!({
         "channel": config.channel,
-        "text": format!("*{}*\n{}", escape(title), escape(body)),
+        "text": text,
         "parse": "none",
         "unfurl_links": false,
         "unfurl_media": false,
@@ -123,19 +152,45 @@ async fn post(
     if let Some(ts) = thread_ts {
         payload["thread_ts"] = ts.into();
     }
-    let response = client
-        .post(format!("{}/chat.postMessage", base.trim_end_matches('/')))
-        .bearer_auth(&config.token)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                anyhow::anyhow!("Slack request timed out")
-            } else {
-                anyhow::anyhow!("could not reach the Slack API")
-            }
-        })?;
+    if let Some(blocks) = blocks {
+        payload["blocks"] = blocks;
+    }
+    let response = api(client, "chat.postMessage", &config.token, Some(&payload)).await?;
+    response["ts"]
+        .as_str()
+        .filter(|ts| !ts.is_empty())
+        .map(str::to_owned)
+        .context("Slack response is missing ts")
+}
+
+fn api_base() -> String {
+    std::env::var("STYR_SLACK_API").unwrap_or_else(|_| "https://slack.com/api".into())
+}
+
+async fn api(
+    client: &reqwest::Client,
+    method: &str,
+    token: &str,
+    payload: Option<&Value>,
+) -> Result<Value> {
+    let base = api_base();
+    let mut request = client
+        .post(format!("{}/{method}", base.trim_end_matches('/')))
+        .bearer_auth(token);
+    request = match payload {
+        Some(payload) => request.json(payload),
+        None => request.header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        ),
+    };
+    let response = request.send().await.map_err(|e| {
+        if e.is_timeout() {
+            anyhow::anyhow!("Slack request timed out")
+        } else {
+            anyhow::anyhow!("could not reach the Slack API")
+        }
+    })?;
     ensure!(
         response.status().is_success(),
         "Slack returned HTTP {}",
@@ -148,13 +203,9 @@ async fn post(
         .map_err(|_| anyhow::anyhow!("invalid Slack response"))?;
     ensure!(
         response["ok"] == true,
-        "Slack rejected chat.postMessage (ok: false)"
+        "Slack rejected {method} (ok: false)"
     );
-    response["ts"]
-        .as_str()
-        .filter(|ts| !ts.is_empty())
-        .map(str::to_owned)
-        .context("Slack response is missing ts")
+    Ok(response)
 }
 
 type Thread = Arc<tokio::sync::Mutex<Option<String>>>;
@@ -164,6 +215,9 @@ struct State {
     stamp: Option<(SystemTime, u64, u64)>,
     config: Option<Arc<Config>>,
     threads: HashMap<SessionId, Thread>,
+    roots: HashMap<String, SessionId>,
+    approvals: HashMap<String, socket::Approval>,
+    recent_replies: VecDeque<String>,
 }
 
 impl State {
@@ -190,6 +244,9 @@ impl State {
             if old.channel == new.channel && old.token == new.token)
         {
             self.threads.clear();
+            self.roots.clear();
+            self.approvals.clear();
+            self.recent_replies.clear();
         }
         self.config = loaded?.map(Arc::new);
         Ok(())
@@ -203,6 +260,14 @@ pub(crate) struct Slack {
 }
 
 impl Slack {
+    fn client(&self) -> Result<&reqwest::Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = client()?;
+        Ok(self.client.get_or_init(|| client))
+    }
+
     fn state(&self, dir: &Path) -> std::sync::MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(error) = state.refresh(dir) {
@@ -249,7 +314,7 @@ impl Daemon {
             };
             let result = async {
                 // Hold the session's lock over the request so concurrent sends share one root.
-                let mut thread = match &thread {
+                let mut root = match &thread {
                     Some(thread) => Some(thread.lock().await),
                     None => None,
                 };
@@ -275,28 +340,50 @@ impl Daemon {
                         shorten(body, RELAY_MAX_BODY),
                     )
                 };
-                let client = match daemon.slack.client.get() {
-                    Some(client) => client,
-                    None => daemon.slack.client.get_or_init({
-                        let client = client()?;
-                        || client
-                    }),
-                };
                 let body = if short.category == Some("SHARED") {
                     "Session shared."
                 } else {
                     &body
                 };
+                let mut message = format!("*{}*\n{}", escape(&title), escape(body));
+                let approval = if current.two_way() {
+                    let approval = daemon.slack_approval(&short)?;
+                    if approval.is_none()
+                        && matches!(
+                            short.category,
+                            Some("QUESTION" | "PERMISSION" | "PERMISSION_REMINDER")
+                        )
+                    {
+                        message.push_str("\nAnswer in the Styrman app.");
+                    }
+                    approval
+                } else {
+                    None
+                };
                 let ts = post(
-                    client,
+                    daemon.slack.client()?,
                     &current,
-                    &title,
-                    body,
-                    thread.as_deref().and_then(Option::as_deref),
+                    &message,
+                    root.as_deref().and_then(Option::as_deref),
+                    approval.as_ref().map(|approval| approval.blocks(&message)),
                 )
                 .await?;
-                if let Some(thread) = thread.as_deref_mut() {
-                    thread.get_or_insert(ts);
+                if let (Some(session), Some(thread), Some(root)) =
+                    (&short.session, &thread, root.as_deref_mut())
+                {
+                    let mut state = daemon.slack.state(&dir);
+                    if state
+                        .threads
+                        .get(session)
+                        .is_some_and(|t| Arc::ptr_eq(t, thread))
+                    {
+                        let root = root.get_or_insert_with(|| ts.clone());
+                        state.roots.insert(root.clone(), session.clone());
+                        if let Some(mut approval) = approval {
+                            approval.root.clone_from(root);
+                            state.approvals.insert(ts, approval);
+                        }
+                    }
                 }
                 Ok::<_, anyhow::Error>(())
             }
@@ -375,6 +462,28 @@ mod tests {
     }
 
     #[test]
+    fn socket_mode_is_opt_in_and_validates_credentials() {
+        let config: Config = serde_json::from_value(json!({
+            "token": "xoxb-fake-slack-token", "channel": "CFIRST"
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        assert!(!config.two_way());
+        let mut config = Config {
+            app_token: Some("xoxb-wrong-token-kind".into()),
+            allow: vec!["UALLOWED".into()],
+            ..config
+        };
+        assert!(config.validate().is_err());
+        config.app_token = Some("xapp-fake-slack-token".into());
+        config.allow.push("display name".into());
+        assert!(config.validate().is_err());
+        config.allow.pop();
+        config.validate().unwrap();
+        assert!(config.two_way());
+    }
+
+    #[test]
     fn config_reloads_and_resets_threads_when_the_destination_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::default();
@@ -384,6 +493,8 @@ mod tests {
         let mut config = Config {
             token: "xoxb-fake-slack-token".into(),
             channel: "CFIRST".into(),
+            app_token: None,
+            allow: vec![],
             details: false,
             finished: false,
         };

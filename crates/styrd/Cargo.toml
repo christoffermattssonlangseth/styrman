@@ -41,6 +41,7 @@ vt100 = "0.18.1"
 ulid = "3.0.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["parsing", "formatting"] }
@@ -55,4 +56,3 @@ security-framework = "3.7.0"
 tokio = { version = "1.54.1", features = ["test-util"] }
 styr-testkit = { path = "../styr-testkit" }
 reqwest = { version = "0.13.5", features = ["json"] }
-tokio-tungstenite = "0.30"

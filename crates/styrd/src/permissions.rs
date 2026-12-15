@@ -64,6 +64,31 @@ impl Broker {
         option: &str,
         device: DeviceId,
     ) -> Result<(), ResolveError> {
+        self.resolve_option(session, request, option, device, None)
+    }
+
+    /// Slack may only select a one-time option, checked against the live waiter.
+    pub(crate) fn resolve_once(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        option: &PermissionOption,
+        device: DeviceId,
+    ) -> Result<(), ResolveError> {
+        if !matches!(option.kind, OptionKind::AllowOnce | OptionKind::RejectOnce) {
+            return Err(ResolveError::BadOption(option.id.clone()));
+        }
+        self.resolve_option(session, request, &option.id, device, Some(option.kind))
+    }
+
+    fn resolve_option(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        option: &str,
+        device: DeviceId,
+        expected_kind: Option<OptionKind>,
+    ) -> Result<(), ResolveError> {
         let mut map = self.lock();
         let p = map
             .get(request)
@@ -80,6 +105,7 @@ impl Broker {
                     o.id == option
                 }
             })
+            .filter(|o| expected_kind.is_none_or(|kind| o.kind == kind))
             .map(|o| o.kind)
             .ok_or_else(|| ResolveError::BadOption(option.to_owned()))?;
         let p = map.remove(request).expect("present");
