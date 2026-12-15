@@ -8,6 +8,7 @@ extension EnvironmentValues {
     @Entry var terminalLook = false
     /// Its text, at the size chosen in Settings.
     @Entry var terminalFont = TerminalLook.Size.standard.font
+    @Entry var terminalTextSize = TerminalLook.Size.standard
 }
 
 enum ConversationStyle: String, CaseIterable, Identifiable {
@@ -65,6 +66,19 @@ enum TerminalLook {
             }
             return .system(style, design: .monospaced)
         }
+
+        #if canImport(UIKit)
+        var uiFont: UIFont {
+            let style: UIFont.TextStyle = switch self {
+            case .smallest: .caption1
+            case .small: .footnote
+            case .medium: .subheadline
+            case .large: .callout
+            }
+            let font = UIFont.preferredFont(forTextStyle: style)
+            return font.fontDescriptor.withDesign(.monospaced).map { UIFont(descriptor: $0, size: 0) } ?? font
+        }
+        #endif
     }
 
     static func prompt(_ agent: AgentKind) -> String { "❯" }

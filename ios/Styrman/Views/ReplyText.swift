@@ -11,18 +11,22 @@ struct ReplyText: View {
     private let preview: Prepared?
     private let revealed: Int?
     private let onQuote: ((String) -> Void)?
+    private let sessionReply: Bool
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
     /// Set by a session's conversation: code blocks offer "Run in terminal" there.
     @Environment(\.codeRunSession) private var codeRunSession
+    @Environment(\.replyCaptureContext) private var captureContext
+    @Environment(\.terminalTextSize) private var terminalTextSize
     @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     @State private var codeChoice: String?
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
 
-    init(raw: String, selectable: Bool = false, onQuote: ((String) -> Void)? = nil) {
+    init(raw: String, selectable: Bool = false, sessionReply: Bool = false, onQuote: ((String) -> Void)? = nil) {
         self.raw = raw
         self.selectable = selectable
         self.onQuote = onQuote
+        self.sessionReply = sessionReply
         preview = nil
         revealed = nil
     }
@@ -31,22 +35,26 @@ struct ReplyText: View {
         raw = ""
         selectable = false
         onQuote = nil
+        sessionReply = false
         self.preview = preview
         self.revealed = revealed
     }
 
     var body: some View {
-        let prepared = preview ?? Self.prepared(raw, terminal: terminal)
+        let prepared = preview ?? Self.prepared(raw, terminal: terminal, inlineCommands: sessionReply)
         let blocks = revealed.map(prepared.prefix) ?? prepared.blocks
+        let capture = capture
         #if targetEnvironment(macCatalyst) || os(macOS)
-        if let onQuote {
-            ReplyQuoteMenu(content: replyBlocks(blocks), text: { prepared.plainText }, onQuote: onQuote)
+        if onQuote != nil || capture != nil {
+            ReplyQuoteMenu(content: replyBlocks(blocks), text: { prepared.plainText }, onQuote: onQuote, capture: capture)
         } else {
             replyBlocks(blocks)
         }
         #else
         replyBlocks(blocks, quoteReply: onQuote.map { quote in
             { quote(prepared.plainText) }
+        }, captureText: capture.map { capture in
+            { action, selection in capture.save(action, text: selection ?? prepared.plainText) }
         })
         #endif
     }
@@ -55,10 +63,21 @@ struct ReplyText: View {
         prepared(raw, terminal: terminal).plainText
     }
 
-    private func replyBlocks(_ blocks: [Block], quoteReply: (() -> Void)? = nil) -> some View {
+    private var capture: ReplyCapture? {
+        guard sessionReply, let captureContext, let connection, !connection.isDemo else { return nil }
+        return ReplyCapture(context: captureContext, connection: connection)
+    }
+
+    private func replyBlocks(_ blocks: [Block], quoteReply: (() -> Void)? = nil,
+                             captureText: ((ReplyCaptureAction, String?) -> Void)? = nil) -> some View {
         VStack(alignment: .leading, spacing: terminal ? 3 : 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
+                #if os(iOS) && !targetEnvironment(macCatalyst)
+                case .text(let text) where terminal && selectable && captureText != nil:
+                    InlineSelectableText(text: text, replyFont: replyFont, terminalSize: terminalTextSize,
+                                         quoteReply: quoteReply, quoteSelection: onQuote, captureText: captureText)
+                #endif
                 case .text(let text) where terminal:
                     Text(text).font(terminalFont).lineSpacing(0)
                         .foregroundStyle(Theme.textPrimary)
@@ -74,7 +93,7 @@ struct ReplyText: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #else
                     InlineSelectableText(text: text, replyFont: replyFont,
-                                         quoteReply: quoteReply, quoteSelection: onQuote)
+                                         quoteReply: quoteReply, quoteSelection: onQuote, captureText: captureText)
                     #endif
                 case .text(let text):
                     #if targetEnvironment(macCatalyst) || os(macOS)
@@ -115,6 +134,14 @@ struct ReplyText: View {
                     .modifier(CodeActions(code: code, choice: $codeChoice, canRun: canRun, run: run))
                 case .table(let header, let rows, let widths):
                     TableBlock(header: header, rows: rows, widths: widths)
+                        .contextMenu {
+                            Button("Copy as table", systemImage: "doc.on.doc") {
+                                ReplyClipboard.copy(ReplyTableFormat.tsv.serialize(header: header, rows: rows))
+                            }
+                            Button("Copy as CSV", systemImage: "doc.on.doc") {
+                                ReplyClipboard.copy(ReplyTableFormat.csv.serialize(header: header, rows: rows))
+                            }
+                        }
                 }
             }
         }
@@ -204,8 +231,8 @@ struct ReplyText: View {
         return cache
     }()
 
-    private static func prepared(_ raw: String, terminal: Bool = false) -> Prepared {
-        let key = ((terminal ? "terminal:" : "chat:") + raw) as NSString
+    private static func prepared(_ raw: String, terminal: Bool = false, inlineCommands: Bool = false) -> Prepared {
+        let key = ("\(terminal):\(inlineCommands):" + raw) as NSString
         if let cached = cache.object(forKey: key) { return cached }
         let parsed = ReplyMarkdown.blocks(raw)
         var lengths: [Int] = []
@@ -219,7 +246,7 @@ struct ReplyText: View {
                         case .prose(let p):
                             let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !trimmed.isEmpty else { continue }
-                            let formatted = inlineProse(terminal ? terminalProse(trimmed) : trimmed)
+                            let formatted = inlineProse(terminal ? terminalProse(trimmed) : trimmed, commands: inlineCommands)
                             lengths.append(formatted.characters.count)
                             blocks.append(.text(formatted))
                         case .code(let c):
@@ -228,7 +255,7 @@ struct ReplyText: View {
                         }
                     }
                 } else {
-                    let formatted = inlineProse(terminal ? terminalProse(text) : text)
+                    let formatted = inlineProse(terminal ? terminalProse(text) : text, commands: inlineCommands)
                     lengths.append(formatted.characters.count)
                     blocks.append(.text(formatted))
                 }
@@ -293,9 +320,13 @@ struct ReplyText: View {
         }.joined(separator: "\n")
     }
 
-    private static func inlineProse(_ s: String) -> AttributedString {
-        FileMention.linked((try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(s))
+    static func inlineProse(_ s: String, commands: Bool = false) -> AttributedString {
+        let linkCommands = commands && s.contains("`")
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace, appliesSourcePositionAttributes: linkCommands
+        )
+        let parsed = (try? AttributedString(markdown: s, options: options)) ?? AttributedString(s)
+        return FileMention.linked(linkCommands ? InlineCommand.linked(parsed, source: s) : parsed)
     }
 
     enum FencePart: Equatable { case prose(String), code(String) }
@@ -320,6 +351,57 @@ struct ReplyText: View {
         }
         flush()
         return parts
+    }
+}
+
+enum InlineCommand {
+    private static let scheme = "styrman-code"
+    private static let commandWords: Set<String> = [
+        "brew", "bun", "cargo", "cat", "cd", "chmod", "clear", "cmake", "cp", "curl",
+        "dart", "df", "docker", "du", "echo", "exit", "find", "flutter", "gh", "git",
+        "go", "grep", "head", "java", "jq", "kubectl", "ls", "make", "man", "mkdir",
+        "mv", "node", "npm", "npx", "open", "pip", "pip3", "pnpm", "pwd", "python",
+        "python3", "rg", "rm", "rsync", "ruby", "sh", "ssh", "sudo", "swift", "tail",
+        "tar", "which", "whoami", "xcodebuild", "yarn", "zsh"
+    ]
+
+    static func looksLikeCommand(_ text: String) -> Bool {
+        guard !text.contains(where: \.isNewline),
+              !text.unicodeScalars.contains(where: { ($0.value < 32 && $0.value != 9) || $0.value == 127 }) else {
+            return false
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        let words = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard let first = words.first else { return false }
+        if commandWords.contains(String(first)) { return true }
+        return words.count > 1 && !FileMention.spacedPath(trimmed)
+            && !first.contains("://") && !first.hasPrefix("/") && !first.hasPrefix("~/")
+    }
+
+    static func linked(_ text: AttributedString, source: String) -> AttributedString {
+        var result = text
+        for run in text.runs where run.inlinePresentationIntent?.contains(.code) == true && run.link == nil {
+            let code = String(text[run.range].characters)
+            // Markdown flattens multiline code spans to one line for display.
+            guard looksLikeCommand(code), let position = run.markdownSourcePosition,
+                  let range = Range(position, in: source),
+                  !source[range].contains(where: \.isNewline) else { continue }
+            var url = URLComponents()
+            url.scheme = scheme
+            url.host = "actions"
+            url.queryItems = [URLQueryItem(name: "text", value: code)]
+            result[run.range].link = url.url
+        }
+        result.markdownSourcePosition = nil
+        return result
+    }
+
+    static func text(for url: URL) -> String? {
+        guard url.scheme == scheme, url.host == "actions",
+              let code = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "text" })?.value,
+              looksLikeCommand(code) else { return nil }
+        return code
     }
 }
 
@@ -396,6 +478,27 @@ enum FileMention {
     }
 }
 
+enum ReplyTableFormat {
+    case tsv, csv
+
+    /// Markdown attributes are discarded here. Quote cells that contain a delimiter,
+    /// quote or line break so spreadsheet imports keep the cell boundaries.
+    func serialize(header: [AttributedString], rows: [[AttributedString]]) -> String {
+        let separator = self == .csv ? "," : "\t"
+        return ([header] + rows).map { row in
+            row.map { cell in
+                let plain = String(cell.characters)
+                let first = plain.first { !$0.isWhitespace }
+                let safe = first.map { "=+-@".contains($0) } == true ? "'" + plain : plain
+                if safe.contains(separator) || safe.contains("\"") || safe.contains(where: \.isNewline) {
+                    return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+                }
+                return safe
+            }.joined(separator: separator)
+        }.joined(separator: self == .csv ? "\r\n" : "\n")
+    }
+}
+
 /// A Markdown table: header in bold, lines between rows, wide ones scroll sideways.
 struct TableBlock: View {
     @Environment(\.terminalLook) private var terminal
@@ -456,8 +559,10 @@ struct TableBlock: View {
 struct InlineSelectableText: UIViewRepresentable {
     let text: AttributedString
     var replyFont: ReplyFont = .defaultValue
+    var terminalSize: TerminalLook.Size? = nil
     var quoteReply: (() -> Void)? = nil
     var quoteSelection: ((String) -> Void)? = nil
+    var captureText: ((ReplyCaptureAction, String?) -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -469,6 +574,7 @@ struct InlineSelectableText: UIViewRepresentable {
         context.coordinator.open = context.environment.openURL
         context.coordinator.quoteReply = quoteReply
         context.coordinator.quoteSelection = quoteSelection
+        context.coordinator.captureText = captureText
         v.isEditable = false
         v.isSelectable = true
         v.isScrollEnabled = false
@@ -485,18 +591,21 @@ struct InlineSelectableText: UIViewRepresentable {
         context.coordinator.open = context.environment.openURL
         context.coordinator.quoteReply = quoteReply
         context.coordinator.quoteSelection = quoteSelection
+        context.coordinator.captureText = captureText
         updateText(v, coordinator: context.coordinator)
     }
 
     private func updateText(_ view: UITextView, coordinator: LinkTaps) {
         guard coordinator.text != text
                 || coordinator.dynamicTypeSize != dynamicTypeSize
-                || coordinator.replyFont != replyFont else { return }
+                || coordinator.replyFont != replyFont
+                || coordinator.terminalSize != terminalSize else { return }
         coordinator.text = text
         coordinator.dynamicTypeSize = dynamicTypeSize
         coordinator.replyFont = replyFont
+        coordinator.terminalSize = terminalSize
         coordinator.measuredSize = nil
-        view.attributedText = SelectableText.render(text, replyFont: replyFont)
+        view.attributedText = SelectableText.render(text, replyFont: replyFont, terminalSize: terminalSize)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView v: UITextView, context: Context) -> CGSize? {
@@ -516,18 +625,29 @@ final class LinkTaps: NSObject, UITextViewDelegate {
     var text: AttributedString?
     var dynamicTypeSize: DynamicTypeSize?
     var replyFont: ReplyFont?
+    var terminalSize: TerminalLook.Size?
     var measuredSize: CGSize?
     var quoteReply: (() -> Void)?
     var quoteSelection: ((String) -> Void)?
+    var captureText: ((ReplyCaptureAction, String?) -> Void)?
 
     func textView(_ textView: UITextView, editMenuForTextInRanges ranges: [NSValue],
                   suggestedActions: [UIMenuElement]) -> UIMenu? {
-        guard let quoteReply, let quoteSelection else { return nil }
-        var actions: [UIMenuElement] = [
-            UIAction(title: "Quote", image: UIImage(systemName: "quote.opening")) { _ in quoteReply() }
-        ]
-        if let excerpt = QuoteReply.selection(in: textView.text ?? "", ranges: ranges.map(\.rangeValue)) {
-            actions.append(UIAction(title: "Quote Selection") { _ in quoteSelection(excerpt) })
+        guard quoteReply != nil || captureText != nil else { return nil }
+        let selection = QuoteReply.selection(in: textView.text ?? "", ranges: ranges.map(\.rangeValue))
+        var actions: [UIMenuElement] = []
+        if let quoteReply {
+            actions.append(UIAction(title: "Quote", image: UIImage(systemName: "quote.opening")) { _ in quoteReply() })
+        }
+        if let selection, let quoteSelection {
+            actions.append(UIAction(title: "Quote Selection") { _ in quoteSelection(selection) })
+        }
+        if let captureText {
+            actions += ReplyCaptureAction.allCases.map { action in
+                UIAction(title: action.title, image: UIImage(systemName: action.symbol)) { _ in
+                    captureText(action, selection)
+                }
+            }
         }
         return UIMenu(children: actions + suggestedActions)
     }
@@ -571,21 +691,93 @@ struct QuotePreview: View {
     }
 }
 
+struct ReplyCaptureContext: Equatable {
+    let session: String
+    let folder: String
+    let machine: String?
+}
+
+enum ReplyCaptureAction: CaseIterable {
+    case idea, note, task
+
+    var title: String {
+        switch self {
+        case .idea: "Save to Ideas"
+        case .note: "Add to Notes"
+        case .task: "Add as task"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .idea: "lightbulb"
+        case .note: "note.text"
+        case .task: "checklist"
+        }
+    }
+}
+
+@MainActor
+private struct ReplyCapture {
+    let context: ReplyCaptureContext
+    let connection: DaemonConnection
+
+    func save(_ action: ReplyCaptureAction, text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let message: String
+        switch action {
+        case .idea:
+            IdeasStore.shared.add(text, folder: context.folder, machine: context.machine)
+            message = "Saved to Ideas"
+        case .note:
+            connection.addNote(scope: context.folder, text: text)
+            guard connection.state == .connected else { return }
+            message = connection.canDecideNotes ? "Sent to Notes" : "Note suggested"
+        case .task:
+            connection.addTask(folder: context.folder, text: text)
+            guard connection.state == .connected else { return }
+            message = "Task sent"
+        }
+        let feedback = DaemonConnection.ReplyCaptureFeedback(session: context.session, message: message)
+        connection.replyCaptureFeedback = feedback
+        Task { [weak connection] in
+            try? await Task.sleep(for: .seconds(1.5))
+            if connection?.replyCaptureFeedback == feedback { connection?.replyCaptureFeedback = nil }
+        }
+    }
+
+    @ViewBuilder func buttons(text: @escaping () -> String, onSave: (() -> Void)? = nil) -> some View {
+        ForEach(ReplyCaptureAction.allCases, id: \.self) { action in
+            Button(action.title, systemImage: action.symbol) {
+                save(action, text: text())
+                onSave?()
+            }
+        }
+    }
+}
+
 #if targetEnvironment(macCatalyst) || os(macOS)
 private struct ReplyQuoteMenu<Content: View>: View {
     let content: Content
     let text: () -> String
-    let onQuote: (String) -> Void
+    let onQuote: ((String) -> Void)?
+    let capture: ReplyCapture?
     @State private var choosingQuote = false
 
     var body: some View {
         content
             .contextMenu {
-                Button("Quote", systemImage: "quote.opening") { onQuote(text()) }
-                Button("Quote Selection…") { choosingQuote = true }
+                if let onQuote {
+                    Button("Quote", systemImage: "quote.opening") { onQuote(text()) }
+                    Button("Quote Selection…") { choosingQuote = true }
+                } else if capture != nil {
+                    Button("Select Text…") { choosingQuote = true }
+                }
+                if let capture { capture.buttons(text: text) }
             }
             .sheet(isPresented: $choosingQuote) {
-                ReplyQuoteSelection(text: text(), onQuote: onQuote)
+                ReplyQuoteSelection(text: text(), onQuote: onQuote, capture: capture)
             }
     }
 }
@@ -594,25 +786,34 @@ private struct ReplyQuoteMenu<Content: View>: View {
 /// on demand so the conversation can keep its existing renderer and row costs.
 private struct ReplyQuoteSelection: View {
     let text: String
-    let onQuote: (String) -> Void
+    let onQuote: ((String) -> Void)?
+    let capture: ReplyCapture?
     @Environment(\.dismiss) private var dismiss
     @State private var selection: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Select text to quote").font(.headline)
+            Text(onQuote == nil ? "Select text to save" : "Select text to quote").font(.headline)
             QuoteSelectionText(text: text) { selection = $0 }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Quote Selection") {
-                    guard let selection else { return }
-                    onQuote(selection)
-                    dismiss()
+                if let capture {
+                    Menu("Save Selection") {
+                        if let selection { capture.buttons(text: { selection }, onSave: { dismiss() }) }
+                    }
+                    .disabled(selection == nil)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(selection == nil)
+                if let onQuote {
+                    Button("Quote Selection") {
+                        guard let selection else { return }
+                        onQuote(selection)
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selection == nil)
+                }
             }
         }
         .padding(16)
@@ -693,6 +894,7 @@ private struct QuoteSelectionText: UIViewRepresentable {
 extension EnvironmentValues {
     /// The session whose terminal "Run in terminal" on a code block uses.
     @Entry var codeRunSession: String? = nil
+    @Entry var replyCaptureContext: ReplyCaptureContext? = nil
 }
 
 /// Tap (or right-click) a code block: Copy, or Run in terminal (typed, not run).
@@ -706,29 +908,38 @@ private struct CodeActions: ViewModifier {
         content
             .contentShape(Rectangle())
             .onTapGesture { choice = code }
-            .contextMenu { buttons(code) }
+            .contextMenu { CodeActionButtons(code: code, canRun: canRun, run: run) }
             .confirmationDialog("Code", isPresented: Binding(
                 get: { choice == code },
                 set: { if !$0, choice == code { choice = nil } }
             ), titleVisibility: .hidden) {
-                buttons(code)
+                CodeActionButtons(code: code, canRun: canRun, run: run)
             }
-            .accessibilityAction(named: "Copy code") { copy(code) }
+            .accessibilityAction(named: "Copy code") { ReplyClipboard.copy(code) }
     }
+}
 
-    @ViewBuilder private func buttons(_ code: String) -> some View {
-        Button("Copy", systemImage: "doc.on.doc") { copy(code) }
+struct CodeActionButtons: View {
+    let code: String
+    let canRun: Bool
+    let run: (String) -> Void
+
+    var body: some View {
+        Button("Copy", systemImage: "doc.on.doc") { ReplyClipboard.copy(code) }
         if canRun {
             Button("Run in terminal", systemImage: "terminal") { run(code) }
         }
     }
+}
 
-    private func copy(_ code: String) {
+@MainActor
+private enum ReplyClipboard {
+    static func copy(_ text: String) {
         #if os(macOS)
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code, forType: .string)
+        NSPasteboard.general.setString(text, forType: .string)
         #else
-        UIPasteboard.general.string = code
+        UIPasteboard.general.string = text
         #endif
     }
 }

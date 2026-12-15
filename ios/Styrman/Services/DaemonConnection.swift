@@ -182,6 +182,12 @@ final class DaemonConnection {
         let id = UUID()
     }
     var codeRun: CodeRun?
+    struct ReplyCaptureFeedback: Equatable {
+        let session: String
+        let message: String
+        let id = UUID()
+    }
+    var replyCaptureFeedback: ReplyCaptureFeedback?
     /// Why the last `openShell` failed.
     private(set) var shellError: String?
     /// Who draws each terminal of your own (its open view).

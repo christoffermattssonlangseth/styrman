@@ -97,6 +97,53 @@ import Testing
     }
 }
 
+@Suite struct ReplyActionsTests {
+    @Test(arguments: ["pwd", "git status", "cargo test -p styr-core", "custom-tool --check", "cat report.pdf", "git\tstatus"])
+    func recognizesCommands(_ code: String) {
+        #expect(InlineCommand.looksLikeCommand(code))
+    }
+
+    @Test(arguments: ["", "replyText", "Package.swift", "/tmp/script", "./build.sh",
+                      "~/Downloads/My report.pdf", "My report.pdf", "git\nstatus", "git\r\nstatus"])
+    func leavesIdentifiersPathsAndMultilineCodeAlone(_ code: String) {
+        #expect(!InlineCommand.looksLikeCommand(code))
+    }
+
+    @MainActor @Test func linksOnlyInlineCommandsAndKeepsExistingLinks() {
+        let text = ReplyText.inlineProse(
+            "Run `cat report.pdf` or `echo a+b & c#d`, open `My report.pdf`, see [web](https://example.com) and `replyText`. Skip `git\nstatus`.",
+            commands: true
+        )
+        let urls = text.runs.compactMap(\.link)
+        #expect(urls.compactMap(InlineCommand.text(for:)) == ["cat report.pdf", "echo a+b & c#d"])
+        #expect(urls.compactMap(FileMention.path(of:)) == ["My report.pdf"])
+        #expect(urls.contains(URL(string: "https://example.com")!))
+    }
+
+    @Test func tableExportStripsMarkdownAndNeutralizesFormulas() throws {
+        let header = [try AttributedString(markdown: "**Name**"), AttributedString("Value")]
+        let rows = [
+            [try AttributedString(markdown: "*report*"), AttributedString("=1+2")],
+            [AttributedString("+3"), AttributedString("-4")],
+            [AttributedString("@SUM(A1)"), AttributedString("  =7")],
+        ]
+        #expect(ReplyTableFormat.tsv.serialize(header: header, rows: rows) ==
+                "Name\tValue\nreport\t'=1+2\n'+3\t'-4\n'@SUM(A1)\t'  =7")
+        #expect(ReplyTableFormat.csv.serialize(header: header, rows: rows) ==
+                "Name,Value\r\nreport,'=1+2\r\n'+3,'-4\r\n'@SUM(A1),'  =7")
+    }
+
+    @Test func tableExportEscapesDelimitersQuotesAndLineBreaks() {
+        let header = ["A", "B", "C", "D", "E"].map { AttributedString($0) }
+        let rows = [["tab\tinside", "with,\"quotes\"", "line\nnext", "CRLF\r\nnext", ""]]
+            .map { $0.map { AttributedString($0) } }
+        #expect(ReplyTableFormat.tsv.serialize(header: header, rows: rows) ==
+                "A\tB\tC\tD\tE\n\"tab\tinside\"\t\"with,\"\"quotes\"\"\"\t\"line\nnext\"\t\"CRLF\r\nnext\"\t")
+        #expect(ReplyTableFormat.csv.serialize(header: header, rows: rows) ==
+                "A,B,C,D,E\r\ntab\tinside,\"with,\"\"quotes\"\"\",\"line\nnext\",\"CRLF\r\nnext\",")
+    }
+}
+
 @Suite struct CommandTitleTests {
     @Test func cdIntoTheSessionFolderIsDropped() {
         let cwd = "/Users/me/work/reCORD"

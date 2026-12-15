@@ -33,8 +33,9 @@ struct SessionDetailView: View {
     @State private var showResume = false
     /// A terminal of your own in this session's folder ("Open terminal here").
     @State private var showOwnTerminal = false
-    /// A code block's command to type into the session's own terminal.
+    /// A reply's code to type into the session's own terminal.
     @State private var runInTerminal: String?
+    @State private var inlineCodeChoice: String?
     @State private var showFiles = false
     @State private var showModel = false
     @State private var showUsage = false
@@ -83,7 +84,7 @@ struct SessionDetailView: View {
     private var composerBlocked: Bool {
         focusBlocked || showTerminal || showBrief || showAskPeers || showChanges || showResume ||
         showOwnTerminal || showFiles || showModel || showUsage || showClaimSheet ||
-        confirmEnd || renaming != nil || mentioned != nil
+        confirmEnd || renaming != nil || mentioned != nil || inlineCodeChoice != nil
     }
 
     private func agentTarget(_ direction: Int) -> String? {
@@ -158,12 +159,24 @@ struct SessionDetailView: View {
         let base = withSessionSheets(
             conversation(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId,
                          followUpReplyId: followUp?.ready?.replyID)
-                // A PDF or image a reply names: fetched from the Mac and opened full screen.
+                // Reply links can open a file from the Mac or offer command actions.
                 .environment(\.openURL, OpenURLAction { url in
+                    if let code = InlineCommand.text(for: url) {
+                        inlineCodeChoice = code
+                        return .handled
+                    }
                     guard let path = FileMention.path(of: url) else { return .systemAction }
                     openMentioned(path)
                     return .handled
                 })
+                .confirmationDialog("Code", isPresented: Binding(
+                    get: { inlineCodeChoice != nil },
+                    set: { if !$0 { inlineCodeChoice = nil } }
+                ), titleVisibility: .hidden, presenting: inlineCodeChoice) { code in
+                    CodeActionButtons(code: code, canRun: true) { code in
+                        connection.codeRun = .init(session: sessionId, text: code)
+                    }
+                }
                 .quickLookPreview($mentioned)
                 // Fetching it from the Mac takes a moment: say so.
                 .overlay(alignment: .top) {
@@ -223,13 +236,18 @@ struct SessionDetailView: View {
         }
         #endif
         .overlay(alignment: .top) {
-            if let error = connection.lastError {
-                Text(error)
+            let error = connection.lastError
+            let feedback = connection.replyCaptureFeedback
+            let success = feedback?.session == sessionId ? feedback?.message : nil
+            if let message = error ?? success {
+                Text(message)
                     .font(.footnote).padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.thinMaterial, in: Capsule())
                     .padding(.top, 8)
-                    .task {
-                        try? await Task.sleep(for: .seconds(3))
+                    .allowsHitTesting(error != nil)
+                    .task(id: error) {
+                        guard error != nil else { return }
+                        do { try await Task.sleep(for: .seconds(3)) } catch { return }
                         connection.lastError = nil
                     }
             }
@@ -555,6 +573,11 @@ struct SessionDetailView: View {
         .equatable()
         .environment(\.terminalLook, terminalLook)
         .environment(\.terminalFont, terminalSize.font)
+        .environment(\.terminalTextSize, terminalSize)
+        .environment(\.replyCaptureContext, summary?.cwd.flatMap { folder in
+            guard !folder.isEmpty else { return nil }
+            return ReplyCaptureContext(session: sessionId, folder: folder, machine: connection.credentials?.deviceId)
+        })
     }
 
     /// The session whose goal brief this one shares: its asker, if it's a helper.
@@ -1477,7 +1500,7 @@ struct ReplyView: View {
         }
 
         VStack(alignment: .leading, spacing: 6) {
-            ReplyText(raw: displayText, selectable: true, onQuote: quoteDrafts.map { drafts in
+            ReplyText(raw: displayText, selectable: true, sessionReply: true, onQuote: quoteDrafts.map { drafts in
                 { drafts.stageQuote($0, for: sid) }
             })
             // Under every reply, as in the Claude app (a long-press selects text).
@@ -1558,17 +1581,18 @@ struct SelectableText: UIViewRepresentable {
     func updateUIView(_ v: UITextView, context: Context) {}
 
     /// Markdown's inline styles (bold, italic, code, links) as UIKit attributes.
-    static func render(_ text: AttributedString, replyFont: ReplyFont = .defaultValue) -> NSAttributedString {
-        let body = replyFont.uiFont
+    static func render(_ text: AttributedString, replyFont: ReplyFont = .defaultValue,
+                       terminalSize: TerminalLook.Size? = nil) -> NSAttributedString {
+        let body = terminalSize?.uiFont ?? replyFont.uiFont
         let para = NSMutableParagraphStyle()
-        para.lineSpacing = 3
+        para.lineSpacing = terminalSize == nil ? 3 : 0
         let out = NSMutableAttributedString()
         for run in text.runs {
             let piece = String(text[run.range].characters)
             var font = body
             let intent = run.inlinePresentationIntent ?? []
             if intent.contains(.code) {
-                font = UIFont.monospacedSystemFont(ofSize: body.pointSize * 0.9, weight: .regular)
+                font = UIFont.monospacedSystemFont(ofSize: body.pointSize * (terminalSize == nil ? 0.9 : 1), weight: .regular)
             } else {
                 var traits: UIFontDescriptor.SymbolicTraits = []
                 if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
@@ -1579,7 +1603,7 @@ struct SelectableText: UIViewRepresentable {
             }
             var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(Theme.textPrimary),
                                                          .paragraphStyle: para]
-            if intent.contains(.code) { attrs[.backgroundColor] = UIColor(Theme.codeFill) }
+            if terminalSize == nil, intent.contains(.code) { attrs[.backgroundColor] = UIColor(Theme.codeFill) }
             if let link = run.link {
                 attrs[.link] = link
                 // A file it names: underlined, so it reads as something to tap.
