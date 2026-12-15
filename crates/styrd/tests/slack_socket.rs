@@ -138,11 +138,9 @@ impl Slack {
     }
 
     async fn quiet(&mut self) {
-        assert!(
-            timeout(Duration::from_millis(250), self.deliveries.recv())
-                .await
-                .is_err()
-        );
+        if let Ok(unexpected) = timeout(Duration::from_millis(250), self.deliveries.recv()).await {
+            panic!("unexpected Slack call: {unexpected:?}");
+        }
     }
 }
 
@@ -352,8 +350,13 @@ fn listed_people_can_reply_and_answer_once_in_their_session_threads() {
             let (_, local_root, _) = slack.delivery().await;
             let local_hook = request(&daemon, "local");
             let pending = [request(&daemon, "main"), request(&daemon, "other")];
+            // The three requests' cards arrive in any order: take them all first, so
+            // no card lands while a click is being checked.
+            let mut cards = Vec::new();
             for _ in 0..3 {
-                let card = slack.delivery().await;
+                cards.push(slack.delivery().await);
+            }
+            for card in cards {
                 if card.2["thread_ts"] == local_root {
                     let request = events(&daemon, &local)
                         .await
