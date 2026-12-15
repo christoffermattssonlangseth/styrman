@@ -120,6 +120,9 @@ struct StyrmanApp: App {
                 Button("Stop") { machines.perform(.stopActive) }
                     .keyboardShortcut(".", modifiers: .command)
                     .disabled(!canStop)
+                Button("Stop All Agents") { machines.requestStopAll() }
+                    .keyboardShortcut(".", modifiers: [.option, .command])
+                    .disabled(machines.stoppableCount == 0)
                 Divider()
                 Button("Rename…") { machines.perform(.renameActive) }
                     .disabled(activeSummary == nil)
@@ -251,6 +254,7 @@ struct RootView: View {
                 PairingView(onBack: machines.paired ? { showPairing = false } : nil)
             } else {
                 SessionLayoutView()
+                    .modifier(StopAllPresentation(machines: machines))
             }
         }
         .onChange(of: machines.all.map(\.credentials?.deviceId)) {
@@ -271,6 +275,60 @@ struct RootView: View {
             }
         }
         #endif
+    }
+}
+
+private struct StopAllPresentation: ViewModifier {
+    let machines: Machines
+
+    private struct Feedback {
+        let id = UUID()
+        let message: String
+    }
+
+    @State private var feedback: Feedback?
+
+    func body(content: Content) -> some View {
+        let targets = machines.stopAllConfirmation
+        let count = targets?.count ?? 0
+        let showing = Binding(
+            get: { machines.stopAllConfirmation != nil },
+            set: { if !$0 { machines.dismissStopAll() } }
+        )
+        content
+            .confirmationDialog(count == 0 ? "No agents are working" : count == 1 ? "Stop 1 agent?" : "Stop \(count) agents?",
+                                isPresented: showing, titleVisibility: .visible, presenting: targets) { targets in
+                if !targets.isEmpty {
+                Button("Stop all", role: .destructive) {
+                    let stopped = machines.stopAll(confirmed: targets)
+                    machines.dismissStopAll()
+                    let message = switch stopped {
+                    case 0: "No agents to stop"
+                    case 1: "Stop requested for 1 agent"
+                    default: "Stop requested for \(stopped) agents"
+                    }
+                    feedback = Feedback(message: message)
+                }
+                }
+                Button(targets.isEmpty ? "OK" : "Cancel", role: .cancel) { machines.dismissStopAll() }
+            } message: { targets in
+                let names = targets.prefix(5).map(\.name).joined(separator: "\n")
+                let remaining = targets.count - 5
+                Text(targets.isEmpty ? "Nothing to stop right now." : remaining > 0 ? "\(names)\n…and \(remaining) more" : names)
+            }
+            .overlay(alignment: .top) {
+                if let feedback {
+                    Text(feedback.message)
+                        .font(.footnote).padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(.thinMaterial, in: Capsule())
+                        .padding(.top, 8)
+                        .allowsHitTesting(false)
+                        .task(id: feedback.id) {
+                            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            if self.feedback?.id == feedback.id { self.feedback = nil }
+                        }
+                }
+            }
     }
 }
 

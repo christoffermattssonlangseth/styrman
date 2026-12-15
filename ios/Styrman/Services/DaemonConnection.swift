@@ -134,10 +134,14 @@ final class DaemonConnection {
         didSet {
             if sessions != oldValue {
                 sessionById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let count = sessionById.values.lazy.filter(\.isStoppable).count
+                if count != stoppableSessionCount { stoppableSessionCount = count }
                 machines?.sessionsChanged()
             }
         }
     }
+    /// Kept separate so the Stop all controls only observe changes to eligibility.
+    private(set) var stoppableSessionCount = 0
     @ObservationIgnored private var sessionById: [String: SessionSummary] = [:]
     /// The Mac has sent its session list since connecting (empty means really empty).
     private(set) var sessionsLoaded = false

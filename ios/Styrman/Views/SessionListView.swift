@@ -25,6 +25,17 @@ enum SwitchSignpost {
 }
 #endif
 
+struct StopAllAgentsButton: View {
+    @Environment(Machines.self) private var machines
+
+    var body: some View {
+        Button("Stop all", systemImage: "stop.circle", role: .destructive) {
+            machines.requestStopAll()
+        }
+        .accessibilityLabel("Stop all agents")
+    }
+}
+
 struct SessionListView: View {
     @Environment(Machines.self) private var machines
     @State private var showSettings = false
@@ -681,6 +692,7 @@ struct SessionListView: View {
         // content never changes, so it stays put while you tap.
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
+                StopAllAgentsButton()
                 Button { showJobs = true } label: { Label("Jobs", systemImage: "clock.arrow.circlepath") }
                 Button { showForms = true } label: { Label("Forms", systemImage: "list.bullet.rectangle") }
                 Button { showMorningBrief = true } label: { Label("Morning brief", systemImage: "sun.horizon") }
@@ -742,6 +754,13 @@ struct SessionListView: View {
                 .macHoverHighlight(cornerRadius: 6)
                 .help("New Session (⌘N)")
                 .disabled(machines.isDemo || !machines.all.contains { $0.state == .connected })
+                if machines.stoppableCount > 0 {
+                    StopAllAgentsButton()
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Theme.error)
+                        .macHoverHighlight(cornerRadius: 6)
+                        .help("Stop All Agents (⌥⌘.)")
+                }
                 // Inbox, Command and Pipeline are the sidebar's first rows; Usage
                 // and Settings live in the menu bar (View, Styrman → Settings… ⌘,).
                 Spacer(minLength: 4)

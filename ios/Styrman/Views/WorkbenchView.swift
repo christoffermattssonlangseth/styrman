@@ -195,6 +195,12 @@ struct WorkbenchView: View {
                     machines.retryAll()
                     if let id = session?.id { owner(id).getChanges(id) }
                 }
+                if machines.stoppableCount > 0 {
+                    StopAllAgentsButton()
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(Theme.error)
+                        .help("Stop all agents")
+                }
             }.padding(.leading, 12).padding(.trailing, 4).frame(height: 34)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {

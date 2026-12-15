@@ -66,6 +66,111 @@ struct DemoConnectionTests {
 
 @MainActor
 struct DaemonReconnectTests {
+    @Test func stopAllInterruptsOnlyEligibleSessionsOnEachConnectedMachine() async throws {
+        let first = try TestConnection()
+        let second = try TestConnection()
+        let offline = try TestConnection()
+        defer {
+            first.cleanUp()
+            second.cleanUp()
+            offline.cleanUp()
+        }
+
+        let firstSocket = try await connectForStopAll(first, sessions: [
+            stopSession("working", status: .working),
+            stopSession("idle", status: .waiting),
+            stopSession("done", status: .done),
+            stopSession("unshared", status: .working, shared: false),
+            stopSession("no-wrapper", status: .working, wrapped: false),
+            stopSession("outdated", status: .needsApproval, outdated: true),
+        ])
+        let secondSocket = try await connectForStopAll(second, sessions: [
+            stopSession("approval", status: .needsApproval),
+            stopSession("other-working", status: .working),
+        ])
+        let offlineSocket = try await connectForStopAll(offline, sessions: [stopSession("offline", status: .working)])
+        let machines = Machines(offline: [first.connection, second.connection, offline.connection])
+        #expect(machines.stoppableCount == 4)
+        offline.connection.disconnect()
+        #expect(offline.connection.sessions.count == 1)
+
+        #expect(machines.stoppableCount == 3)
+        let stopped = machines.stopAll()
+        #expect(stopped == 3)
+        #expect(firstSocket.interruptedSessions == ["working"])
+        #expect(secondSocket.interruptedSessions.sorted() == ["approval", "other-working"])
+        #expect(offlineSocket.interruptedSessions.isEmpty)
+    }
+
+    @Test func stopAllConfirmationWaitsForConsentAndRechecksItsTargets() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let stillWorking = stopSession("still-working", status: .working)
+        let socket = try await connectForStopAll(test, sessions: [
+            stillWorking, stopSession("finished", status: .working),
+        ])
+        let machines = Machines(offline: [test.connection])
+
+        machines.requestStopAll()
+        #expect(machines.stopAllConfirmation?.count == 2)
+        #expect(socket.interruptedSessions.isEmpty)
+        machines.dismissStopAll()
+        #expect(machines.stopAllConfirmation == nil)
+        #expect(socket.interruptedSessions.isEmpty)
+
+        machines.requestStopAll()
+        let targets = try #require(machines.stopAllConfirmation)
+        #expect(targets.map(\.name).sorted() == ["harbor / finished", "harbor / still-working"])
+        socket.sessions([
+            stillWorking, stopSession("finished", status: .done), stopSession("new", status: .working),
+        ])
+        try await wait { test.connection.session("new") != nil }
+        let stopped = machines.stopAll(confirmed: targets)
+        #expect(stopped == 1)
+        #expect(socket.interruptedSessions == ["still-working"])
+
+        // Nothing running: the always-present menu item opens an empty confirmation
+        // (the dialog says so) and stops nothing.
+        machines.dismissStopAll()
+        socket.sessions([stopSession("still-working", status: .done)])
+        try await wait { test.connection.session("new") == nil }
+        machines.requestStopAll()
+        #expect(machines.stopAllConfirmation?.isEmpty == true)
+        #expect(machines.stopAll(confirmed: machines.stopAllConfirmation) == 0)
+    }
+
+    @Test func stopAllIsUnavailableInDemoMode() {
+        let demo = DemoConnection.machines()
+        demo.current.receiveLocal(.sessions([
+            SampleContent.session(id: "demo", agent: "claude", cwd: "/demo/harbor", status: "working",
+                                  createdMs: 1, updatedMs: 1, lastSeq: 0, terminal: true),
+        ]))
+        #expect(demo.stoppableCount == 0)
+        demo.requestStopAll()
+        #expect(demo.stopAllConfirmation == nil)
+        let stopped = demo.stopAll()
+        #expect(stopped == 0)
+    }
+
+    private func connectForStopAll(_ test: TestConnection, sessions: [String]) async throws -> TestSocket {
+        test.connection.connect()
+        try await wait { test.sockets.count == 1 }
+        let socket = test.sockets[0]
+        socket.hello()
+        socket.sessions(sessions)
+        try await wait { test.connection.state == .connected && test.connection.sessionsLoaded }
+        return socket
+    }
+
+    private func stopSession(_ id: String, status: SessionStatus, shared: Bool = true, wrapped: Bool = true,
+                             outdated: Bool = false) -> String {
+        #"""
+        {"id":"\#(id)","agent":"claude","native_id":"\#(id)","cwd":"/work/harbor","name":"\#(id)",
+         "shared":\#(shared),"status":"\#(status.rawValue)","in_terminal_wrapper":\#(wrapped),"outdated":\#(outdated),
+         "created_ms":1,"updated_ms":1,"last_seq":0}
+        """#
+    }
+
     @Test func resumeKeepsAHealthySocketButReplacesOneThatStopsPonging() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
@@ -492,6 +597,14 @@ private final class TestSocket: DaemonSocket {
             .filter { $0["type"] as? String == type }
     }
 
+    var interruptedSessions: [String] {
+        messages(of: "command").compactMap { frame in
+            guard let command = frame["command"] as? [String: Any], command["type"] as? String == "interrupt"
+            else { return nil }
+            return frame["session"] as? String
+        }
+    }
+
     func push(_ frame: String) {
         if let reader {
             self.reader = nil
@@ -509,6 +622,10 @@ private final class TestSocket: DaemonSocket {
         let rows = [("a", a), ("b", b)].map { id, seq in
             #"{"id":"\#(id)","agent":"codex","native_id":"\#(id)","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":\#(seq)}"#
         }
+        sessions(rows)
+    }
+
+    func sessions(_ rows: [String]) {
         push(#"{"type":"sessions","sessions":[\#(rows.joined(separator: ","))]}"#)
     }
 

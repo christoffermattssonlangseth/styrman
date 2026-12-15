@@ -8,6 +8,12 @@ import Network
 #endif
 import Observation
 
+extension SessionSummary {
+    var isStoppable: Bool {
+        shared && hasLiveControls && (status == .working || status == .needsApproval)
+    }
+}
+
 @MainActor
 @Observable
 final class Machines {
@@ -190,6 +196,58 @@ final class Machines {
     var paired: Bool { current.credentials != nil }
     /// More than one machine: sessions say which they're on.
     var several: Bool { all.count > 1 }
+
+    struct StopTarget {
+        let connection: DaemonConnection
+        let sessionID: String
+        let name: String
+    }
+
+    private(set) var stopAllConfirmation: [StopTarget]?
+
+    var stoppableCount: Int {
+        guard !isDemo else { return 0 }
+        return all.reduce(0) { count, connection in
+            guard connection.state == .connected else { return count }
+            return count + connection.stoppableSessionCount
+        }
+    }
+
+    private func stoppableTargets() -> [StopTarget] {
+        all.filter { $0.state == .connected }.flatMap { connection in
+            var seen: Set<String> = []
+            return connection.sessions.compactMap { session -> StopTarget? in
+                guard seen.insert(session.id).inserted, session.isStoppable else { return nil }
+                let name = session.name.map { "\(session.repoName) / \($0)" } ?? session.repoName
+                return StopTarget(connection: connection, sessionID: session.id, name: name)
+            }
+        }
+    }
+
+    func requestStopAll() {
+        guard !isDemo, stopAllConfirmation == nil else { return }
+        // Empty: the dialog says nothing is running (the More menu always offers it).
+        stopAllConfirmation = stoppableTargets()
+    }
+
+    func dismissStopAll() {
+        stopAllConfirmation = nil
+    }
+
+    /// Returns the number of interrupt requests issued. A confirmation only covers
+    /// its original sessions, and those must still be stoppable when it is accepted.
+    func stopAll(confirmed: [StopTarget]? = nil) -> Int {
+        guard !isDemo else { return 0 }
+        var count = 0
+        for target in confirmed ?? stoppableTargets() {
+            let connection = target.connection
+            guard all.contains(where: { $0 === connection }), connection.state == .connected,
+                  let session = connection.session(target.sessionID), session.isStoppable else { continue }
+            connection.interrupt(session.id)
+            count += 1
+        }
+        return count
+    }
 
     /// Every machine's sessions, where something happened last first.
     private(set) var sessions: [SessionSummary] = []
