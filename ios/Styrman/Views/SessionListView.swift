@@ -79,6 +79,8 @@ struct SessionListView: View {
     #endif
     /// Sections folded shut (Done starts so).
     @State private var folded: Set<String> = ["Done", QuietSessions.title]
+    /// The done sessions "Remove all" asks about (they stop being shared).
+    @State private var removingDone: [SessionSummary] = []
     /// Sessions whose older helpers are unfolded.
     @State private var openHelpers: Set<String> = []
     /// Sessions whose helpers you've shown (helpers start folded away, behind the
@@ -879,23 +881,48 @@ struct SessionListView: View {
     private func group(_ title: String, _ items: [SessionSummary]) -> some View {
         if !items.isEmpty {
             let shut = folded.contains(title)
-            Button {
-                withAnimation(.snappy) {
-                    if shut { folded.remove(title) } else { folded.insert(title) }
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.snappy) {
+                        if shut { folded.remove(title) } else { folded.insert(title) }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        SectionTitle(title: title, count: items.count)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
+                            .rotationEffect(.degrees(shut ? -90 : 0))
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    SectionTitle(title: title, count: items.count)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(shut ? -90 : 0))
-                    Spacer()
+                .buttonStyle(.plain)
+                .accessibilityValue(shut ? "Folded" : "Open")
+                if title == "Done", !machines.isDemo {
+                    Button("Remove all") { removingDone = items }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderless)
+                        .tint(.red)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(shut ? "Folded" : "Open")
             .plainRow(top: 16, bottom: 6)
+            .confirmationDialog(
+                "Remove \(removingDone.count) done sessions?",
+                isPresented: Binding(get: { title == "Done" && !removingDone.isEmpty },
+                                     set: { if !$0 { removingDone = [] } }),
+                titleVisibility: .visible
+            ) {
+                Button("Remove all", role: .destructive) {
+                    let done = removingDone
+                    removingDone = []
+                    withAnimation(.snappy) {
+                        for s in done { machines.connection(for: s.id).stopSharing(s.id) }
+                    }
+                }
+                Button("Cancel", role: .cancel) { removingDone = [] }
+            } message: {
+                Text("They stop being shared and leave this list, as with Remove on one.")
+            }
             if !shut { cards(items) }
         }
     }
