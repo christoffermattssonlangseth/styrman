@@ -88,24 +88,39 @@ struct ReplyText: View {
                         .foregroundStyle(Theme.textPrimary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, 8)
-                        .overlay(alignment: .leading) { Rectangle().fill(Theme.hairline).frame(width: 1) }
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 10)
+                        .background(Theme.codeBlockFill)
+                        .overlay(alignment: .leading) { Rectangle().fill(Theme.codeBlockBorder).frame(width: 3) }
                 case .code(let code):
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(code)
-                            .font(.system(.footnote, design: .monospaced))
+                            .font(Self.codeFont)
                             .foregroundStyle(Theme.textPrimary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(10)
+                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    .background(Theme.codeBlockFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                            .strokeBorder(Theme.codeBlockBorder, lineWidth: 1)
+                    }
                 case .table(let header, let rows, let widths):
                     TableBlock(header: header, rows: rows, widths: widths)
                 }
             }
         }
+    }
+
+    /// Code in replies: a size up on the Mac, where footnote text is small.
+    private static var codeFont: Font {
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        .system(.callout, design: .monospaced)
+        #else
+        .system(.footnote, design: .monospaced)
+        #endif
     }
 
     fileprivate enum Block {

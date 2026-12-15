@@ -65,6 +65,9 @@ enum Theme {
     static let textPrimary = dyn(0x141413, 0xF5F4EE)
     static let textSecondary = dyn(0x73726C, 0xA3A19A)
     static let codeFill = dyn(0xEDEBE3, 0x2D2C2A)
+    /// Code blocks in replies: set clearly apart from the page and from cards.
+    static let codeBlockFill = dyn(0xE8E5DA, 0x0E0E0D)
+    static let codeBlockBorder = dyn(0xCBC7B8, 0x4A4945)
     static let live = dyn(0x2EA043, 0x3FB950)
     /// Diff lines: green added, red removed, legible as text in both modes.
     static let diffAdded = dyn(0x1A7F37, 0x56D364)
