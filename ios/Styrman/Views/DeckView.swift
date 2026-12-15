@@ -1163,7 +1163,7 @@ struct DeckSummaryRow: View {
 
 @MainActor
 @Observable
-private final class DeckSharing {
+final class DeckSharing {
     struct Link: Identifiable {
         let id = UUID()
         let title: String
@@ -1209,7 +1209,7 @@ private final class DeckSharing {
     }
 }
 
-private struct DeckSharingPresentation: ViewModifier {
+struct DeckSharingPresentation: ViewModifier {
     @Bindable var sharing: DeckSharing
     let deckId: String
     let connection: DaemonConnection

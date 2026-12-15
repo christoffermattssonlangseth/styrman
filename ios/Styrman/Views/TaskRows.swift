@@ -364,6 +364,10 @@ struct TaskRowActions: ViewModifier {
     let handOff: () -> Void
     var hide: (() -> Void)? = nil
     var visibleMenu = false
+    /// Swipe tasks are card decks underneath (same id), so they share by link too.
+    @State private var sharing = DeckSharing()
+
+    private var shareable: Bool { task.kind == .swipe }
 
     func body(content: Content) -> some View {
         let actions = connection.taskClaimActions(task)
@@ -393,8 +397,9 @@ struct TaskRowActions: ViewModifier {
                 }
             }
             .contextMenu { menuItems(actions) }
+            .modifier(DeckSharingPresentation(sharing: sharing, deckId: task.id, connection: connection))
             .overlay(alignment: .topTrailing) {
-                if visibleMenu, actions.any || hide != nil {
+                if visibleMenu, actions.any || hide != nil || shareable {
                     Menu { menuItems(actions) } label: {
                         Image(systemName: "ellipsis")
                             .font(.footnote.weight(.semibold))
@@ -427,6 +432,16 @@ struct TaskRowActions: ViewModifier {
         }
         if actions.handOff {
             Button("Hand off…", systemImage: "arrow.right.circle", action: handOff)
+        }
+        if shareable {
+            Button("Share link…", systemImage: "square.and.arrow.up") {
+                Task { await sharing.share(task.id, title: task.title, on: connection) }
+            }
+            .disabled(sharing.busy)
+            Button("Stop sharing", role: .destructive) {
+                sharing.confirmStop = true
+            }
+            .disabled(sharing.busy)
         }
         if let hide {
             Button("Hide", systemImage: "eye.slash", action: hide)
