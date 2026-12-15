@@ -789,6 +789,15 @@ final class DaemonConnection {
         credentials = creds
     }
 
+    /// Where HTTP calls (uploads, decks, results) go: the live connection's route,
+    /// except the Mac's bare Tailscale address. iOS refuses plain HTTP to that
+    /// address (App Transport Security only exempts the `ts.net` name and the local
+    /// network), so those calls use the paired name, as they did before.
+    func httpBase(_ creds: Credentials) -> URL {
+        guard let activeURL, !Self.isTailscaleIP(activeURL) else { return creds.httpBase }
+        return Credentials.httpBase(of: activeURL)
+    }
+
     static func isTailscaleIP(_ url: URL) -> Bool {
         guard url.scheme == "ws", let host = url.host() else { return false }
         let parts = host.split(separator: ".").compactMap { UInt8($0) }
@@ -2110,7 +2119,7 @@ final class DaemonConnection {
         guard state == .connected, resumeSupported, let creds = credentials else {
             throw QuickAnswer.Failure.status(0, "This Mac is not available for continuation.")
         }
-        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let base = httpBase(creds)
         let url = components.reduce(base.appending(path: "v1/resume")) { $0.appending(component: $1) }
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -2134,7 +2143,7 @@ final class DaemonConnection {
     func upload(session: String, name: String, data: Data) async throws -> String {
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
         // Over the same route as the live connection (Tailscale or the local network).
-        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let base = httpBase(creds)
         var c = URLComponents(url: base.appending(path: "v1/upload").appending(path: session),
                               resolvingAgainstBaseURL: false)!
         c.queryItems = [URLQueryItem(name: "name", value: name)]
@@ -2170,7 +2179,7 @@ final class DaemonConnection {
             return (data, status, [:])
         }
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
-        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let base = httpBase(creds)
         var c = URLComponents(url: base.appending(path: path), resolvingAgainstBaseURL: false)
         if !query.isEmpty { c?.queryItems = query }
         guard let url = c?.url else { throw QuickAnswer.Failure.status(0, "Bad address") }
@@ -2201,7 +2210,7 @@ final class DaemonConnection {
         let cached = Self.sharedFileCache(session: session, file: file)
         if let cached, let data = try? Data(contentsOf: cached) { return data }
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
-        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let base = httpBase(creds)
         var req = URLRequest(url: base.appending(path: "v1/file").appending(path: session).appending(path: file))
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 60
@@ -2223,7 +2232,7 @@ final class DaemonConnection {
         guard let creds = credentials, state == .connected else {
             throw QuickAnswer.Failure.status(0, "Your Mac isn't connected.")
         }
-        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let base = httpBase(creds)
         var c = URLComponents(url: base.appending(path: "v1/mentioned").appending(path: session),
                               resolvingAgainstBaseURL: false)
         c?.queryItems = [URLQueryItem(name: "path", value: path)]
@@ -2300,7 +2309,7 @@ final class DaemonConnection {
     /// also wakes its voice, so the next reply starts without a wait.
     func speechStatus() async throws -> MacVoice.Status {
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
-        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let base = httpBase(creds)
         var req = URLRequest(url: base.appending(path: "v1/speech"))
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 10
@@ -2314,7 +2323,7 @@ final class DaemonConnection {
     /// `text` read by the Mac in `voice`, as WAV audio.
     func speech(_ text: String, voice: String, timeout: TimeInterval) async throws -> Data {
         guard let creds = credentials, state == .connected else { throw QuickAnswer.Failure.status(0, "The Mac isn't connected.") }
-        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let base = httpBase(creds)
         var req = URLRequest(url: base.appending(path: "v1/speech"))
         req.httpMethod = "POST"
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
@@ -2335,7 +2344,7 @@ final class DaemonConnection {
         guard makeSocket == nil, let creds = credentials else { return }
         let files = Diagnostics.waiting()
         guard !files.isEmpty else { return }
-        let base = activeURL.map(Credentials.httpBase(of:)) ?? creds.httpBase
+        let base = httpBase(creds)
         let session = self.session
         Task.detached {
             for file in files {

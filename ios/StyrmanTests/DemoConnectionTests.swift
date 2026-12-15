@@ -211,6 +211,9 @@ struct DaemonReconnectTests {
         #expect(test.sockets[2].url?.absoluteString == "ws://100.101.102.103:4719/v1/ws")
         test.sockets[2].hello()
         try await wait { connection.state == .connected }
+        // iOS refuses plain HTTP to the bare address: uploads and decks use the name.
+        let creds = try #require(connection.credentials)
+        #expect(connection.httpBase(creds).host() == "test.invalid")
         // It worked by address: next time that goes first.
         test.sockets[2].close()
         try await wait(timeout: .seconds(4)) { test.sockets.count == 4 }
