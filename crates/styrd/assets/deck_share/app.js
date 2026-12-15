@@ -302,15 +302,19 @@
     box.hidden = !list.length;
     $("name-form").hidden = false;
     $("name-input").placeholder = list.length ? "Someone else? Your name" : "Your name";
+    var last = listed(readName());
     list.forEach(function (n) {
       var b = document.createElement("button");
       b.type = "button";
       b.textContent = n;
+      if (last && n === last) b.className = "last";
       b.addEventListener("click", function () { saveName(n); begin(n); });
       box.appendChild(b);
     });
     show("name-view");
-    $("name-input").value = list.length ? "" : name || "";
+    // The name used last on this device, offered but not chosen.
+    var typed = last && list.indexOf(last) < 0 ? last : "";
+    $("name-input").value = list.length ? typed : name || last || "";
     if (!list.length) $("name-input").focus();
   }
 
@@ -330,8 +334,9 @@
       }
       updateHeader();
       if (d.state === "cancelled" || d.state === "expired") return fail("This deck is closed.");
-      var saved = listed(readName());
-      if (saved) return begin(saved);
+      // Always start by asking who's labelling: one link serves several people,
+      // and a shared phone or computer must not continue as the last person.
+      // Picking a name picks up that person's own answers where they stopped.
       askName();
     }).catch(function (e) {
       if (e.gone) return fail();

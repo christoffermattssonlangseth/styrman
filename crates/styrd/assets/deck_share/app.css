@@ -143,3 +143,4 @@ button { font: inherit; cursor: pointer; }
   background: var(--bg); color: var(--text); border: 1px solid var(--line);
   border-radius: 10px; padding: 10px 14px; font-weight: 600;
 }
+.name-list button.last { outline: 2px solid currentColor; outline-offset: 1px; }
