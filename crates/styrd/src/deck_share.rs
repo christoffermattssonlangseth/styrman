@@ -25,6 +25,7 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
 const MAX_REQUESTS: u16 = 600;
+const MAX_TEAM_REQUESTS: u16 = 6000;
 const MAX_MISSES: u16 = 30;
 const MINUTE: Duration = Duration::from_secs(60);
 const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -40,6 +41,10 @@ struct Entry {
     /// A team page (`deck_id` "board"): every deck from these sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     board: Option<Board>,
+    /// Not a link: "Stop sharing" on this deck, which also keeps it off team
+    /// pages until it's shared again. Never matches a token.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    withdrawn: bool,
 }
 
 /// The id a team page's link is listed and revoked under.
@@ -155,10 +160,14 @@ impl ShareStore {
             expires_ms,
             revoked_ms: None,
             board,
+            withdrawn: false,
         };
         let share = entry.summary(Some(token));
         let mut entries = self.entries.lock().unwrap();
         let mut updated = entries.clone();
+        // Sharing a deck again puts it back on team pages.
+        let deck = entry.deck_id.clone();
+        updated.retain(|e| !(e.withdrawn && e.deck_id == deck));
         updated.push(entry);
         self.save(&updated)?;
         *entries = updated;
@@ -176,6 +185,18 @@ impl ShareStore {
                 changed = true;
             }
         }
+        if id != BOARD_ID && !updated.iter().any(|e| e.withdrawn && e.deck_id == id) {
+            updated.push(Entry {
+                deck_id: id.to_owned(),
+                token_sha256: String::new(),
+                created_ms: now,
+                expires_ms: i64::MAX,
+                revoked_ms: Some(now),
+                board: None,
+                withdrawn: true,
+            });
+            changed = true;
+        }
         if changed {
             self.save(&updated)?;
             *entries = updated;
@@ -188,8 +209,17 @@ impl ShareStore {
             .lock()
             .unwrap()
             .iter()
+            .filter(|entry| !entry.withdrawn)
             .map(|entry| entry.summary(None))
             .collect()
+    }
+
+    fn withdrawn(&self, id: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.withdrawn && e.deck_id == id)
     }
 
     fn active_deck(&self, hash: &str) -> Option<String> {
@@ -203,7 +233,8 @@ impl ShareStore {
             .unwrap()
             .iter()
             .find(|entry| {
-                bool::from(entry.token_sha256.as_bytes().ct_eq(hash.as_bytes()))
+                !entry.withdrawn
+                    && bool::from(entry.token_sha256.as_bytes().ct_eq(hash.as_bytes()))
                     && entry.active(now)
             })
             .cloned()
@@ -217,10 +248,12 @@ impl ShareStore {
         limits
     }
 
-    fn charge(&self, hash: &str) -> bool {
+    fn charge(&self, hash: &str, team: bool) -> bool {
         let mut limits = self.current_limits();
         let count = limits.requests.entry(hash.to_owned()).or_default();
-        if *count >= MAX_REQUESTS {
+        // A team page link is used by many people at once.
+        let max = if team { MAX_TEAM_REQUESTS } else { MAX_REQUESTS };
+        if *count >= max {
             return false;
         }
         *count += 1;
@@ -351,19 +384,31 @@ impl Daemon {
         Ok((share, port))
     }
 
-    /// The decks a team page lists: every deck from its sources that isn't
-    /// cancelled or expired, oldest first, per group.
-    fn board_decks(&self, groups: &[BoardGroup]) -> Result<Vec<(String, Vec<styr_core::deck::DeckSummary>)>> {
-        let all = self.all_decks()?;
+    /// The decks a team page lists, per group (oldest first): every deck from
+    /// its sources that isn't cancelled, expired or withdrawn, with `name`'s own
+    /// count (`None`: its folder can't be read right now).
+    #[allow(clippy::type_complexity)]
+    fn board_decks(
+        &self,
+        groups: &[BoardGroup],
+        name: Option<&str>,
+    ) -> Result<Vec<(String, Vec<(styr_core::deck::DeckSummary, Option<usize>)>)>> {
+        let store = self.deck_shares.get();
+        let sources: Vec<&str> = groups.iter().map(|g| g.source.as_str()).collect();
+        let all = self.source_decks(&sources, name)?;
         Ok(groups
             .iter()
             .map(|g| {
                 let mut decks: Vec<_> = all
                     .iter()
-                    .filter(|d| d.source == g.source && usable(d.state))
+                    .filter(|(d, _)| {
+                        d.source == g.source
+                            && usable(d.state)
+                            && !store.is_some_and(|s| s.withdrawn(&d.id))
+                    })
                     .cloned()
                     .collect();
-                decks.sort_by_key(|d| d.created_ms);
+                decks.sort_by_key(|(d, _)| d.created_ms);
                 (g.label.clone(), decks)
             })
             .collect())
@@ -414,7 +459,12 @@ impl Daemon {
         req: IpcRequest,
         peer_pid: Option<u32>,
     ) -> Result<IpcResponse> {
-        if matches!(req, IpcRequest::DeckShare { .. } | IpcRequest::DeckBoardShare { .. }) {
+        if matches!(
+            req,
+            IpcRequest::DeckShare { .. }
+                | IpcRequest::DeckBoardShare { .. }
+                | IpcRequest::DeckUnshare { .. }
+        ) {
             ensure!(
                 self.caller_is_owner(peer_pid),
                 "only the machine owner may share decks (run it from your own shell, outside an agent session)"
@@ -619,7 +669,7 @@ async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Ne
     let Some(entry) = store.active_entry(&hash) else {
         return store.miss();
     };
-    if !store.charge(&hash) {
+    if !store.charge(&hash, entry.board.is_some()) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     // `/s/{token}/…`: a deck link's own routes, or a team page's `board` and
@@ -634,8 +684,18 @@ async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Ne
             }));
             return next.run(req).await;
         }
-        (Some(_), Some("d")) => match rest.get(1) {
-            Some(id) if !id.is_empty() => id.clone(),
+        (Some(board), Some("d")) => match rest.get(1) {
+            Some(id) if !id.is_empty() => {
+                // Source first, from the record alone: a deck from elsewhere
+                // never gets its folder read through this link.
+                let on_page = daemon.deck_source(id).is_ok_and(|source| {
+                    board.groups.iter().any(|g| g.source == source)
+                });
+                if !on_page || store.withdrawn(id) {
+                    return store.miss();
+                }
+                id.clone()
+            }
             _ => return store.miss(),
         },
         (Some(_), _) => return store.miss(),
@@ -687,7 +747,7 @@ async fn board(
         Some(Ok(name)) => Some(name),
     };
     tokio::task::spawn_blocking(move || {
-        let Ok(groups) = daemon.board_decks(&page.board.groups) else {
+        let Ok(groups) = daemon.board_decks(&page.board.groups, name.as_deref()) else {
             return (StatusCode::SERVICE_UNAVAILABLE, "the decks can't be read right now").into_response();
         };
         let mut reviewers: Vec<String> = vec![];
@@ -696,22 +756,19 @@ async fn board(
             .map(|(label, decks)| {
                 let decks: Vec<_> = decks
                     .into_iter()
-                    .map(|d| {
+                    .map(|(d, mine)| {
                         for r in &d.reviewers {
                             if !reviewers.iter().any(|x| x.to_lowercase() == r.to_lowercase()) {
                                 reviewers.push(r.clone());
                             }
                         }
-                        // A listed reviewer's spelling, as the deck page uses it.
-                        let mine = name.as_ref().map_or(0, |n| {
-                            let n = annotator(&d.reviewers, n).unwrap_or_else(|_| n.clone());
-                            daemon.deck_labels_by(&d.id, &link_by(&n)).map_or(0, |m| m.len())
-                        });
                         serde_json::json!({
                             "id": d.id,
                             "title": d.title,
                             "total": d.total,
-                            "answered": mine,
+                            "answered": mine.unwrap_or(0),
+                            // Its folder can't be read right now.
+                            "unavailable": mine.is_none() && name.is_some(),
                         })
                     })
                     .collect();
@@ -923,22 +980,46 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_deck_keeps_it_off_team_pages_until_shared_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShareStore::load(dir.path(), Some(4722)).unwrap();
+        let later = now_ms() + 60_000;
+        let link = store.create("deck".into(), later).unwrap();
+        store.revoke("deck").unwrap();
+        assert!(store.withdrawn("deck"));
+        assert!(store.list().iter().all(|s| s.revoked));
+        assert_eq!(store.list().len(), 1);
+        // The marker never matches a token, even an empty one.
+        assert!(store.active_entry(&token_hash("")).is_none());
+        assert!(store.active_entry("").is_none());
+        assert!(store.active_entry(&token_hash(link.token.as_deref().unwrap())).is_none());
+        // It survives a restart, and sharing again lifts it.
+        let store = ShareStore::load(dir.path(), Some(4722)).unwrap();
+        assert!(store.withdrawn("deck"));
+        store.create("deck".into(), later).unwrap();
+        assert!(!store.withdrawn("deck"));
+        // Turning team pages off withdraws no deck.
+        store.revoke(BOARD_ID).unwrap();
+        assert!(!store.withdrawn(BOARD_ID));
+    }
+
+    #[test]
     fn request_budgets_reset_after_a_minute() {
         let dir = tempfile::tempdir().unwrap();
         let store = ShareStore::load(dir.path(), Some(4722)).unwrap();
         for _ in 0..MAX_REQUESTS {
-            assert!(store.charge("first"));
+            assert!(store.charge("first", false));
         }
-        assert!(!store.charge("first"));
-        assert!(store.charge("second"));
+        assert!(!store.charge("first", false));
+        assert!(store.charge("second", false));
         for _ in 0..MAX_MISSES {
             assert_eq!(store.miss().status(), StatusCode::NOT_FOUND);
         }
         assert_eq!(store.miss().status(), StatusCode::TOO_MANY_REQUESTS);
         // Guessing doesn't use up a valid link's budget.
-        assert!(store.charge("second"));
+        assert!(store.charge("second", false));
         store.limits.lock().unwrap().began -= MINUTE;
-        assert!(store.charge("first"));
+        assert!(store.charge("first", false));
         assert_eq!(store.miss().status(), StatusCode::NOT_FOUND);
     }
 }

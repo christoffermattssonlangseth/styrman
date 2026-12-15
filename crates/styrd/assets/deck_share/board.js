@@ -29,6 +29,7 @@
     var url = base + "/board" + (who ? "?name=" + encodeURIComponent(who) : "");
     return fetch(url, { credentials: "omit", cache: "no-store" }).then(function (r) {
       if (r.status === 404) throw Object.assign(new Error("gone"), { gone: true });
+      if (r.status === 400) throw Object.assign(new Error("bad name"), { badName: true });
       if (r.status === 429) throw new Error("Too many requests. Reload in a minute.");
       if (!r.ok) throw new Error("The decks couldn't be loaded (" + r.status + ").");
       return r.json();
@@ -60,18 +61,30 @@
       box.appendChild(b);
     });
     $("name-input").value = last && list.indexOf(last) < 0 ? last : "";
+    $("name-error").hidden = true;
     show("name-view");
   }
 
+  var loads = 0;
   function begin(who) {
-    who = listed(who);
-    saveName(who);
-    $("who").textContent = who;
-    getBoard(who).then(function (p) { render(p, who); }).catch(function (e) {
+    var gen = ++loads;
+    getBoard(who).then(function (p) {
+      if (gen !== loads) return;
+      saveName(who);
+      $("who").textContent = who;
+      render(p, who);
+    }).catch(function (e) {
+      if (gen !== loads) return;
       if (e.gone) return fail();
+      if (e.badName) {
+        askName();
+        $("name-error").hidden = false;
+        return;
+      }
       fail(e.message || "No connection. Reload to try again.");
     });
   }
+
 
   // Sections fold (closed at first); a big section is split by the first part
   // of each deck's title (marker or channel). What's open is kept while you
@@ -124,9 +137,10 @@
       t.className = "deck-title";
       t.textContent = d.title;
       var c = document.createElement("span");
-      var done = d.total && d.answered >= d.total;
+      var done = !d.unavailable && d.total && d.answered >= d.total;
       c.className = "deck-count" + (done ? " done" : "");
-      c.textContent = done ? "✓ " + d.total : d.answered + " / " + d.total;
+      c.textContent = d.unavailable ? "– / " + d.total : done ? "✓ " + d.total : d.answered + " / " + d.total;
+      if (d.unavailable) c.title = "Can't be read right now";
       a.appendChild(t);
       a.appendChild(c);
       li.appendChild(a);
@@ -148,7 +162,7 @@
       } else if (g.decks.length <= 6) {
         sec.appendChild(deckList(g.decks, who));
       } else {
-        var order = [], by = {};
+        var order = [], by = Object.create(null);
         g.decks.forEach(function (d) {
           var k = d.title.split(" · ")[0];
           if (!by[k]) { by[k] = []; order.push(k); }

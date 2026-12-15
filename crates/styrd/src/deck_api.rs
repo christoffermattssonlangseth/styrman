@@ -90,7 +90,8 @@ pub(super) async fn answer(
         Err(r) => return r,
     };
     tokio::task::spawn_blocking(move || {
-        let by = st.daemon.app_deck_by(&id, person.as_ref()).unwrap_or_else(|| match &person {
+        let reviewer_by = st.daemon.app_deck_by(&id, person.as_ref());
+        let by = reviewer_by.clone().unwrap_or_else(|| match &person {
             Some(p) => p.name.clone(),
             None => st.daemon.deck_device_name(&device),
         });
@@ -105,8 +106,14 @@ pub(super) async fn answer(
             }
         }
         match st.daemon.answer_deck(&id, &a.id, &a.label, &by) {
-            Ok(p) => {
+            Ok(mut p) => {
                 st.daemon.tasks_queue_changed();
+                // A reviewer sees their own progress (the deck's waits for everyone).
+                if reviewer_by.is_some()
+                    && let Ok(mine) = st.daemon.deck_labels_by(&id, &by)
+                {
+                    p.answered = mine.len();
+                }
                 Json(p).into_response()
             }
             Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),

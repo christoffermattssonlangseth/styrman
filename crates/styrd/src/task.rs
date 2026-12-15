@@ -1311,7 +1311,8 @@ impl Daemon {
         let mut r = self.task_record(id)?;
         let count = self.task_count(&r, true);
         let device_name = self.deck_device_name(device);
-        let progress = {
+        let reviewer_by;
+        let mut progress = {
             let g = self.lock();
             let fresh_person = if g.store.team_mode()? == Mode::Team {
                 let p = g
@@ -1329,7 +1330,9 @@ impl Daemon {
             };
             let person = fresh_person.as_ref();
             ensure!(r.visible(&g.store, person)?, "no task");
-            let by = super::deck::app_reviewer_by(&g.store, &r.reviewers, person)
+            reviewer_by = super::deck::app_reviewer_by(&g.store, &r.reviewers, person);
+            let by = reviewer_by
+                .clone()
                 .unwrap_or_else(|| person.map(|p| p.name.clone()).unwrap_or(device_name));
             ensure!(
                 !r.is_human_task() || person.is_none_or(|p| p.role >= Role::Member),
@@ -1355,14 +1358,22 @@ impl Daemon {
                         by,
                     },
                 )?;
-                let count = snapshot
+                // Reviewer-aware, like every other count of this deck: with a
+                // reviewer list it's done only when all of them have answered.
+                let any = snapshot
                     .labels
                     .iter()
                     .filter(|(id, label)| {
                         r.labels.accepts(label) && r.items.iter().any(|i| &i.id == *id)
                     })
                     .count();
-                r.progress(count)
+                r.progress(super::deck::answered_count(
+                    &r.reviewers,
+                    &r.labels,
+                    r.items.iter().map(|i| i.id.as_str()),
+                    &snapshot,
+                    any,
+                ))
             } else {
                 if r.options().kind == TaskType::Swipe {
                     append_answer(
@@ -1383,6 +1394,12 @@ impl Daemon {
         self.tasks.counts.lock().unwrap().remove(id);
         if progress.state == DeckState::Done && r.is_human_task() {
             self.close_observed(&mut r, progress.answered)?;
+        }
+        // A reviewer sees their own progress (the deck's waits for everyone).
+        if let Some(by) = &reviewer_by
+            && let Ok(mine) = self.deck_labels_by(&r.id, by)
+        {
+            progress.answered = mine.len();
         }
         drop(operation);
         self.tasks_queue_changed();
@@ -3755,6 +3772,49 @@ mod tests {
     }
 
     #[test]
+    fn an_app_answer_doesnt_close_a_deck_others_still_review() {
+        let (root, d) = setup();
+        let path = folder(root.path(), "pair", json!([{"id":"s","image":"x.png"}]));
+        std::fs::write(path.join("deck.json"), r#"{"title":"Pair","reviewers":["Alex","Sam"]}"#)
+            .unwrap();
+        let deck = d.create_deck(&path, labels()).unwrap();
+        d.set_my_name("Alex").unwrap();
+        let p = d.task_answer(&deck.id, answer("s", json!("yes")), "phone", None).unwrap();
+        // Alex sees their own progress; the deck waits for Sam.
+        assert_eq!(p.answered, 1);
+        assert_eq!(p.state, DeckState::Open);
+        assert_eq!(d.deck_summary(&deck.id).unwrap().state, DeckState::Open);
+        assert_eq!(
+            d.answer_deck(&deck.id, "s", "yes", "Sam (link)").unwrap().state,
+            DeckState::Done
+        );
+    }
+
+    #[test]
+    fn without_reviewers_one_persons_undo_keeps_anothers_answer() {
+        let (root, d) = setup();
+        let path = folder(root.path(), "open", json!([{"id":"s","image":"x.png"}]));
+        let deck = d.create_deck(&path, labels()).unwrap();
+        d.answer_deck(&deck.id, "s", "yes", "Anna (link)").unwrap();
+        d.answer_deck(&deck.id, "s", "no", "Bo (link)").unwrap();
+        let p = d.answer_deck(&deck.id, "s", UNSET, "Bo (link)").unwrap();
+        assert_eq!((p.answered, p.state), (1, DeckState::Done));
+    }
+
+    #[test]
+    fn the_same_answer_again_isnt_written_twice() {
+        let (root, d) = setup();
+        let path = folder(root.path(), "again", json!([{"id":"s","image":"x.png"}]));
+        let deck = d.create_deck(&path, labels()).unwrap();
+        for _ in 0..5 {
+            d.answer_deck(&deck.id, "s", "yes", "Anna (link)").unwrap();
+            d.answer_deck(&deck.id, "s", UNSET, "Cy (link)").unwrap();
+        }
+        let log = std::fs::read_to_string(path.join("answers.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 1);
+    }
+
+    #[test]
     fn older_deck_is_the_same_task_and_same_answer_file() {
         let (root, d) = setup();
         let path = folder(root.path(), "deck", json!([{"id":"s","image":"x.png"}]));
@@ -3766,7 +3826,9 @@ mod tests {
         d.task_answer(&deck.id, answer("s", json!("yes")), "phone", None)
             .unwrap();
         assert_eq!(d.deck_summary(&deck.id).unwrap().state, DeckState::Done);
-        d.answer_deck(&deck.id, "s", "unset", "phone").unwrap();
+        // Undo from the same app (the answer was written under its name).
+        d.task_answer(&deck.id, answer("s", json!(null)), "phone", None)
+            .unwrap();
         assert_eq!(d.task_status(&deck.id).unwrap().state, DeckState::Open);
     }
 }

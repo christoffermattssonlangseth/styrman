@@ -534,3 +534,11 @@ styr deck board --title "Pictor decks" --theme haga \
   Decks whose source starts with "Pictor" always use it.
 - Owner only, like `styr deck share`; links last up to 30 days (default 30d).
   `styr deck unshare board` turns team pages off.
+- "Stop sharing" a deck (app or `styr deck unshare <id>`) also takes it off team
+  pages until it's shared again. Revoking is owner-only, like sharing.
+- Team links allow more requests per minute than single-deck links (many people
+  use one link at once).
+- Names aren't verified: anyone with a link can pick any name, including a listed
+  reviewer's. "Done" means every listed name has answered every card, not that
+  those people did. Use separate links per person if that matters.
+

@@ -218,19 +218,20 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
             launch_id: None,
         })
         .unwrap();
-    assert_eq!(
-        client
-            .call(&Request::DeckUnshare { id: unshare_id })
-            .unwrap(),
-        Response::Ok
-    );
+    // Only the owner revokes links (this test process counts as an agent; the
+    // phone test covers the owner's "Stop sharing"). A refused call changes nothing.
+    let refused = client
+        .call(&Request::DeckUnshare { id: unshare_id })
+        .unwrap_err();
+    assert!(refused.to_string().contains("only the machine owner"));
+    for still in [link(4), link(5)] {
+        assert_eq!(http.get(format!("{still}/deck")).send().await.unwrap().status(), StatusCode::OK);
+    }
     for unavailable in [
         format!("{base}/s/wrong"),
         link(1),
         link(2),
         link(3),
-        link(4),
-        link(5),
         link(6),
     ] {
         assert_not_found(
@@ -298,9 +299,9 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
     let saved = fs::read_to_string(&store).unwrap();
     assert!(tokens.iter().all(|token| !saved.contains(token)));
 
-    // There have been 14 failed lookups. The 30th still returns the common
+    // There have been 10 failed lookups. The 30th still returns the common
     // 404, later wrong links get 429, and a valid link still works.
-    for _ in 14..30 {
+    for _ in 10..30 {
         assert_not_found(http.get(format!("{base}/s/nope")).send().await.unwrap()).await;
     }
     let limited = http.get(format!("{base}/s/nope")).send().await.unwrap();
@@ -562,9 +563,7 @@ async fn a_team_page_lists_decks_by_source_and_opens_only_those() {
     assert_not_found(http.get(format!("{single}/board")).send().await.unwrap()).await;
     assert_not_found(http.get(format!("{single}/d/{panorama}/deck")).send().await.unwrap()).await;
 
-    // Turning team pages off ends the link.
-    let Response::Ok = client.call(&Request::DeckUnshare { id: "board".into() }).unwrap() else {
-        panic!("expected ok");
-    };
-    assert_not_found(http.get(format!("{base}/board")).send().await.unwrap()).await;
+    // Only the owner turns team pages off; a refused call leaves the page up.
+    assert!(client.call(&Request::DeckUnshare { id: "board".into() }).is_err());
+    assert_eq!(http.get(format!("{base}/board")).send().await.unwrap().status(), StatusCode::OK);
 }

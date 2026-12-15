@@ -439,6 +439,9 @@ impl Record {
     }
 }
 
+/// An answer log stops growing here (a leaked link answering in a loop).
+const MAX_ANSWERS_BYTES: u64 = 64 * 1024 * 1024;
+
 /// `styr config my-name`: the owner's own name, for decks with reviewers.
 const MY_NAME_KEY: &str = "my_name";
 
@@ -512,10 +515,22 @@ pub(super) fn answered_count<'a>(
     snapshot: &AnswerSnapshot,
     any: usize,
 ) -> usize {
-    if reviewers.is_empty() {
-        return any;
-    }
     let ids: std::collections::HashSet<&str> = ids.collect();
+    if reviewers.is_empty() {
+        // A card counts while anyone still has a label on it: one person's
+        // undo doesn't reopen a card someone else answered.
+        if snapshot.by.is_empty() {
+            return any;
+        }
+        let answered: std::collections::HashSet<&str> = snapshot
+            .by
+            .values()
+            .flat_map(|mine| mine.iter())
+            .filter(|(id, l)| ids.contains(id.as_str()) && labels.accepts(l))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        return answered.len().max(any);
+    }
     let sum: usize = reviewers
         .iter()
         .map(|name| {
@@ -765,8 +780,21 @@ impl Daemon {
         r.summary(r.count(&snapshot), notice)
     }
 
-    /// Every deck (not tasks), unordered: for team pages.
-    pub(crate) fn all_decks(&self) -> Result<Vec<DeckSummary>> {
+    /// A deck's source, from its record only (no folder read).
+    pub(super) fn deck_source(&self, id: &str) -> Result<String> {
+        Ok(self.deck_record(id)?.source)
+    }
+
+    /// The decks from `sources` (not tasks), for team pages: each summary, and
+    /// `name`'s own answered count (a listed reviewer's spelling on that deck),
+    /// or `None` while its folder can't be read. Records are picked by source
+    /// before any folder is touched, and answers come from the folder cache
+    /// (refreshed in the background), so a slow disk never stalls the page.
+    pub(crate) fn source_decks(
+        &self,
+        sources: &[&str],
+        name: Option<&str>,
+    ) -> Result<Vec<(DeckSummary, Option<usize>)>> {
         let mut records = vec![];
         for e in std::fs::read_dir(self.decks_dir()?)?.flatten() {
             let p = e.path();
@@ -774,13 +802,38 @@ impl Daemon {
                 && let Ok(raw) = std::fs::read(&p)
                 && let Ok(r) = serde_json::from_slice::<Record>(&raw)
                 && r.task.is_none()
+                && sources.contains(&r.source.as_str())
             {
                 records.push(r);
             }
         }
+        self.deck_folders
+            .warm(&records.iter().map(|r| r.folder.clone()).collect::<Vec<_>>());
         Ok(records
             .iter()
-            .map(|r| self.cached_deck_summary(r, false))
+            .map(|r| {
+                let (snapshot, notice) = self.deck_folders.snapshot(&r.folder, false);
+                let mine = name.map(|n| {
+                    let n = r
+                        .reviewers
+                        .iter()
+                        .find(|x| x.to_lowercase() == n.to_lowercase())
+                        .map_or(n, String::as_str);
+                    snapshot
+                        .by
+                        .get(&styr_core::deck::link_by(n))
+                        .map_or(0, |m| {
+                            m.iter()
+                                .filter(|(id, l)| {
+                                    r.labels.accepts(l) && r.items.iter().any(|i| &i.id == *id)
+                                })
+                                .count()
+                        })
+                });
+                let unreadable = !snapshot.known;
+                let summary = r.summary(r.count(&snapshot), notice);
+                (summary, if unreadable { None } else { mine.or(Some(0)) })
+            })
             .collect())
     }
 
@@ -853,7 +906,7 @@ impl Daemon {
     /// One annotator's current labels (lines whose `by` matches), for this
     /// deck's items and labels only. Read through the folder's worker, so a
     /// slow or unplugged disk times out instead of blocking.
-    pub(super) fn deck_labels_by(&self, id: &str, by: &str) -> Result<HashMap<String, String>> {
+    pub(crate) fn deck_labels_by(&self, id: &str, by: &str) -> Result<HashMap<String, String>> {
         let r = self.deck_record(id)?;
         let by = by.to_owned();
         let labels = self.deck_folders.run(&r.folder, move |path, _deadline| {
@@ -937,6 +990,19 @@ impl Daemon {
             // Read before writing, so an inaccessible log does not overwrite a
             // cached answer. The same folder slot serializes refresh and append.
             let mut snapshot = read_answers(folder)?;
+            // The same answer again (or undoing nothing) changes nothing: don't
+            // let a repeated request grow the log.
+            let current = snapshot.by.get(&line.by).and_then(|m| m.get(&line.id));
+            let unchanged = if line.label == styr_core::deck::UNSET {
+                current.is_none()
+            } else {
+                current == Some(&line.label)
+            };
+            if unchanged {
+                return Ok((snapshot.clone(), Some(snapshot)));
+            }
+            let size = std::fs::metadata(folder.join("answers.jsonl")).map_or(0, |m| m.len());
+            anyhow::ensure!(size < MAX_ANSWERS_BYTES, "this deck's answer log is full");
             append_answer_file(folder, &line, Some(deadline))?;
             let mine = snapshot.by.entry(line.by.clone()).or_default();
             if line.label == styr_core::deck::UNSET {

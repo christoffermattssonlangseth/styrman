@@ -93,7 +93,13 @@ pub struct DeckMeta {
 
 /// An annotator name: control characters removed, trimmed, 1–40 characters.
 pub fn annotator_name(name: &str) -> Option<String> {
-    let clean: String = name.chars().filter(|ch| !ch.is_control()).collect();
+    // Controls, and invisible format characters (zero-width, bidi overrides)
+    // that would make look-alike names.
+    let invisible = |ch: char| {
+        matches!(ch, '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    };
+    let clean: String = name.chars().filter(|&ch| !ch.is_control() && !invisible(ch)).collect();
     let trimmed = clean.trim();
     (1..=40)
         .contains(&trimmed.chars().count())
@@ -419,3 +425,13 @@ mod tests {
         assert_eq!(serde_json::from_value::<DeckDetail>(v).unwrap(), unavailable);
     }
 }
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn names_lose_invisible_characters() {
+        assert_eq!(super::annotator_name("A\u{200B}nna\u{202E}").as_deref(), Some("Anna"));
+        assert_eq!(super::annotator_name("\u{FEFF}\u{2060}"), None);
+    }
+}
+

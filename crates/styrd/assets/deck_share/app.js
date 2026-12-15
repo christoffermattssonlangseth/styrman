@@ -16,7 +16,7 @@
   }
   // Opened from the team page, which already asked for the name.
   var handed = null;
-  var hm = location.hash.match(/^#name=(.+)$/);
+  var hm = board && location.hash.match(/^#name=(.+)$/);
   if (hm) {
     try { handed = decodeURIComponent(hm[1]); } catch (e) { handed = null; }
     window.history.replaceState(null, "", location.pathname);
@@ -27,7 +27,9 @@
   var deck = null;          // {title, source, labels, state, answered, total, items}
   var name = null;
   var current = -1;         // index into deck.items
-  var history = [];         // [{n, previous}] for undo
+  var undoStack = [];       // [{n, previous}] for undo
+  var loads = 0;            // the latest name load; older replies are dropped
+  var posting = 0;          // answers being written
   var showCtx = false;
   var busy = false;
   var reviewing = false;    // walking every card after finishing
@@ -89,6 +91,7 @@
     updateHeader();
     if (current < 0) {
       reviewing = false;
+      $("btn-undo-done").hidden = undoStack.length === 0;
       show("done-view");
       return;
     }
@@ -113,7 +116,7 @@
       was.textContent = (it.caption ? " · " : "") + "answered: " + it.label;
       cap.appendChild(was);
     }
-    $("btn-undo").disabled = history.length === 0 || busy;
+    $("btn-undo").disabled = undoStack.length === 0 || busy;
     preload(nextIndex(current));
   }
 
@@ -128,7 +131,9 @@
   }
 
   function post(path, body) {
-    return fetch(base + path, {
+    posting++;
+    var done = function () { posting--; };
+    var req = fetch(base + path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -140,6 +145,8 @@
       if (!r.ok) throw new Error("The answer wasn't saved (" + r.status + ").");
       return r.json();
     });
+    req.then(done, done);
+    return req;
   }
 
   function applyProgress(p) {
@@ -160,12 +167,13 @@
     card.style.transform = off;
     card.style.opacity = "0";
     post("/answers", { id: it.id, label: label, name: name }).then(function (p) {
-      history.push({ n: current, previous: it.label == null ? "unset" : it.label });
+      undoStack.push({ n: current, previous: it.label == null ? "unset" : it.label });
       it.label = label;
       applyProgress(p);
-      busy = false;
       current = nextIndex(current);
-      setTimeout(render, 120);
+      // Stay locked until the next card is on screen, so a fast second tap
+      // can't answer a card nobody has seen.
+      setTimeout(function () { busy = false; render(); }, 120);
     }).catch(function (e) {
       busy = false;
       if (e.gone) return fail();
@@ -177,12 +185,12 @@
   }
 
   function undo() {
-    if (busy || history.length === 0) return;
-    var h = history[history.length - 1];
+    if (busy || undoStack.length === 0) return;
+    var h = undoStack[undoStack.length - 1];
     var it = deck.items[h.n];
     busy = true;
     post("/answers", { id: it.id, label: h.previous, name: name }).then(function (p) {
-      history.pop();
+      undoStack.pop();
       it.label = h.previous === "unset" ? null : h.previous;
       applyProgress(p);
       busy = false;
@@ -250,9 +258,14 @@
       render();
     });
     document.addEventListener("keydown", function (e) {
-      if ($("card-view").hidden || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.target && e.target.tagName === "INPUT") return;
       var k = e.key;
+      if ($("card-view").hidden) {
+        // On "All done", Z still undoes the last answer.
+        if (!$("done-view").hidden && (k === "z" || k === "Z")) { e.preventDefault(); undo(); }
+        return;
+      }
       if (k === "ArrowRight") { e.preventDefault(); answer("right"); }
       else if (k === "ArrowLeft") { e.preventDefault(); answer("left"); }
       else if (k === "ArrowUp" && deck.labels.up) { e.preventDefault(); answer("up"); }
@@ -263,10 +276,11 @@
       e.preventDefault();
       var v = $("name-input").value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40);
       if (!v) return;
-      saveName(v);
       begin(v);
     });
     $("btn-name").addEventListener("click", askName);
+    $("btn-name-done").addEventListener("click", askName);
+    $("btn-undo-done").addEventListener("click", undo);
   }
 
   function start() {
@@ -278,6 +292,7 @@
     var url = base + "/deck" + (who ? "?name=" + encodeURIComponent(who) : "");
     return fetch(url, { credentials: "omit", cache: "no-store" }).then(function (r) {
       if (r.status === 404) throw Object.assign(new Error("gone"), { gone: true });
+      if (r.status === 400) throw Object.assign(new Error("bad name"), { badName: true });
       if (r.status === 429) throw new Error("Too many requests. Reload in a minute.");
       if (r.status === 503) throw new Error("The deck's files can't be read right now. Try again in a minute.");
       if (!r.ok) throw new Error("The deck couldn't be loaded (" + r.status + ").");
@@ -287,20 +302,34 @@
 
   // Everyone labels every card: load this person's own answers and progress.
   function begin(who) {
-    name = who;
-    $("who").textContent = who;
-    history = [];
-    reviewing = false;
+    if (posting) return toast("Saving your last answer… try again in a moment.");
+    var gen = ++loads;
+    busy = true;
     getDeck(who).then(function (d) {
+      if (gen !== loads) return;
+      busy = false;
+      name = who;
+      saveName(who);
+      $("who").textContent = who;
+      $("who-done").textContent = who;
+      undoStack = [];
+      reviewing = false;
       deck.items = d.items || [];
       deck.answered = d.answered;
       deck.total = d.total;
       start();
     }).catch(function (e) {
+      if (gen !== loads) return;
+      busy = false;
       if (e.gone) return fail();
+      if (e.badName) {
+        askName();
+        return toast("That name can't be used. Use 1–40 letters.");
+      }
       fail(e.message || "No connection. Reload to try again.");
     });
   }
+
 
   // A listed name comes back spelled as listed; anyone may also type their own.
   function listed(who) {
@@ -323,7 +352,7 @@
       b.type = "button";
       b.textContent = n;
       if (last && n === last) b.className = "last";
-      b.addEventListener("click", function () { saveName(n); begin(n); });
+      b.addEventListener("click", function () { begin(n); });
       box.appendChild(b);
     });
     show("name-view");
@@ -360,9 +389,7 @@
       // Picking a name picks up that person's own answers where they stopped.
       // (From the team page the name was just picked there.)
       if (handed) {
-        var who = listed(handed);
-        saveName(who);
-        return begin(who);
+        return begin(listed(handed));
       }
       askName();
     }).catch(function (e) {
