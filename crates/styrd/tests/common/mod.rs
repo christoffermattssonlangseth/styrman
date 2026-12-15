@@ -29,6 +29,13 @@ impl Daemon {
     pub async fn start_with_adapters(
         adapters: Vec<std::sync::Arc<dyn styr_core::adapter::AgentAdapter>>,
     ) -> Self {
+        Self::start_with_config(styrd::api::ApiConfig::loopback_ephemeral(), adapters).await
+    }
+
+    pub async fn start_with_config(
+        config: styrd::api::ApiConfig,
+        adapters: Vec<std::sync::Arc<dyn styr_core::adapter::AgentAdapter>>,
+    ) -> Self {
         limits::allow_parallel_test_files();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::in_dir(dir.path());
@@ -37,7 +44,7 @@ impl Daemon {
         let task = tokio::spawn(async move {
             styrd::run_with_adapters(
                 p,
-                styrd::api::ApiConfig::loopback_ephemeral(),
+                config,
                 adapters,
                 async { let _ = rx.await; },
             )

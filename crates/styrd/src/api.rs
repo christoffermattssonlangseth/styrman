@@ -354,6 +354,8 @@ fn ws_url(addr: SocketAddr) -> String {
 
 #[path = "night_api.rs"]
 mod night_api;
+#[path = "preview.rs"]
+pub(crate) mod preview;
 #[path = "results_api.rs"]
 mod results_api;
 
@@ -456,6 +458,7 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
         .route("/v1/mentioned/{session}", get(mentioned_file))
         .route("/v1/files", get(files_list))
         .route("/v1/files/read", get(files_read))
+        .route("/v1/preview", get(preview::preview).head(preview::preview))
         .route("/v1/results", get(results_api::list))
         .route("/v1/results/{id}", get(results_api::detail))
         .route(
@@ -619,6 +622,22 @@ pub(crate) async fn run_listeners_ready(
     mut initial: InitialListeners,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
+    let ports = &daemon.preview.ports;
+    let _phone_port = (cfg.localhost || cfg.tailscale).then(|| ports.protect(cfg.port));
+    let _lan_port = cfg.lan.then(|| ports.protect(cfg.lan_port));
+    let _share_port = ports.protect(cfg.share_port);
+    // Reserve all already-bound ports before any router can serve requests.
+    let protect_initial = |listeners: &mut HashMap<IpAddr, tokio::net::TcpListener>| {
+        std::mem::take(listeners)
+            .into_iter()
+            .map(|(ip, listener)| {
+                let port = ports.protect(listener.local_addr().expect("local addr").port());
+                (ip, (listener, port))
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let mut initial_plain = protect_initial(&mut initial.plain);
+    let mut initial_lan = protect_initial(&mut initial.lan);
     let app = router(daemon.clone(), stop.clone());
     let lan_app = router_with(daemon.clone(), stop.clone(), false);
     let mut bound: HashMap<IpAddr, (SocketAddr, tokio::task::JoinHandle<()>)> = HashMap::new();
@@ -658,16 +677,17 @@ pub(crate) async fn run_listeners_ready(
             if bound.contains_key(ip) {
                 continue;
             }
-            let listener = match initial.plain.remove(ip) {
+            let listener = match initial_plain.remove(ip) {
                 Some(listener) => Ok(listener),
-                None => tokio::net::TcpListener::bind((*ip, cfg.port)).await,
+                None => ports.bind(SocketAddr::new(*ip, cfg.port)).await,
             };
             match listener {
-                Ok(listener) => {
+                Ok((listener, port)) => {
                     let addr = listener.local_addr().expect("local addr");
                     let mut s = stop.clone();
                     let app = app.clone();
                     let task = tokio::spawn(async move {
+                        let _port = port;
                         let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
                             let _ = s.wait_for(|v| *v).await;
                         });
@@ -686,7 +706,7 @@ pub(crate) async fn run_listeners_ready(
                 }
             }
         }
-        initial.plain.clear();
+        initial_plain.clear();
         close_gone(&mut bound, &want);
 
         // Local-network fallback (TLS).
@@ -710,11 +730,11 @@ pub(crate) async fn run_listeners_ready(
                 if lan_bound.contains_key(ip) {
                     continue;
                 }
-                let listener = match initial.lan.remove(ip) {
+                let listener = match initial_lan.remove(ip) {
                     Some(listener) => Ok(listener),
-                    None => tokio::net::TcpListener::bind((*ip, cfg.lan_port)).await,
+                    None => ports.bind(SocketAddr::new(*ip, cfg.lan_port)).await,
                 };
-                let tcp = match listener {
+                let (tcp, port) = match listener {
                     Ok(t) => t,
                     Err(e) => {
                         if warned.insert(*ip) {
@@ -723,7 +743,8 @@ pub(crate) async fn run_listeners_ready(
                         continue;
                     }
                 };
-                let Ok(listener) = crate::lan::TlsListener::new(tcp, id.acceptor.clone()) else {
+                let Ok(listener) = crate::lan::TlsListener::protected(tcp, id.acceptor.clone(), port)
+                else {
                     continue;
                 };
                 let addr = axum::serve::Listener::local_addr(&listener).expect("local addr");
@@ -742,7 +763,7 @@ pub(crate) async fn run_listeners_ready(
                 lan_bound.insert(*ip, (addr, task));
             }
         }
-        initial.lan.clear();
+        initial_lan.clear();
         close_gone(&mut lan_bound, &lan_want);
         let mut lan_urls: Vec<String> = lan_bound.values().map(|(a, _)| wss_url(*a)).collect();
         lan_urls.sort();
@@ -1083,6 +1104,25 @@ fn authed(
             ))
         }
     }
+}
+
+/// In personal mode every paired phone is the owner, and team mode requires
+/// the authenticated person's owner role.
+#[allow(clippy::result_large_err)]
+fn authed_owner(
+    st: &AppState,
+    headers: &HeaderMap,
+    message: &str,
+) -> Result<(String, Option<Person>), Response> {
+    let actor = authed(st, headers, Need::Read, None)?;
+    if actor
+        .1
+        .as_ref()
+        .is_some_and(|p| p.role != crate::policy::Role::Owner)
+    {
+        return Err(error(StatusCode::FORBIDDEN, message));
+    }
+    Ok(actor)
 }
 
 #[allow(clippy::result_large_err)]

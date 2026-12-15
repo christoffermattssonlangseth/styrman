@@ -156,14 +156,7 @@ pub(super) async fn cancel(
 /// Sharing a deck publishes it on the internet: the machine's owner only (any
 /// paired phone in personal mode, an owner in team mode).
 fn owner_only(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let (_, person) = authed(st, headers, Need::Read, None)?;
-    if person
-        .as_ref()
-        .is_some_and(|p| p.role != crate::policy::Role::Owner)
-    {
-        return Err(error(StatusCode::FORBIDDEN, "only the owner can share decks"));
-    }
-    Ok(())
+    super::authed_owner(st, headers, "only the owner can share decks").map(|_| ())
 }
 
 #[derive(serde::Deserialize, Default)]

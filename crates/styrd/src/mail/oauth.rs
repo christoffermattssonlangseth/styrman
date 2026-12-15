@@ -73,12 +73,18 @@ pub(super) fn nonce() -> String {
 }
 
 impl Flow {
-    pub async fn gmail(http: &Http, client_id: String, secret: String) -> Result<(Self, String)> {
+    pub async fn gmail(
+        http: &Http,
+        client_id: String,
+        secret: String,
+        ports: &crate::api::preview::Ports,
+    ) -> Result<(Self, String)> {
         ensure!(
             !client_id.trim().is_empty() && !secret.trim().is_empty(),
             "Gmail needs a desktop OAuth client ID and secret"
         );
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        let (listener, port) = ports
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
             .await
             .context("opening Gmail's loopback callback")?;
         let redirect = format!("http://127.0.0.1:{}/", listener.local_addr()?.port());
@@ -104,7 +110,7 @@ impl Flow {
             refresh_token: String::new(),
         };
         let expires = Instant::now() + GMAIL_SIGN_IN;
-        let code = spawn_callback(listener, state, expires);
+        let code = spawn_callback(listener, port, state, expires);
         Ok((
             Self {
                 expires,
@@ -247,11 +253,13 @@ impl Flow {
 
 pub(super) fn spawn_callback(
     listener: TcpListener,
+    port: crate::api::preview::PortGuard,
     state: String,
     expires: Instant,
 ) -> oneshot::Receiver<Result<String>> {
     let (mut send, receive) = oneshot::channel();
     tokio::spawn(async move {
+        let _port = port;
         tokio::select! {
             _ = send.closed() => {}
             result = timeout_at(expires, callback(listener, &state)) => {

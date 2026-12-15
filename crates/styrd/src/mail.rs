@@ -322,7 +322,12 @@ impl Mail {
         Ok(MailReply::Added { account })
     }
 
-    async fn run(&self, dir: PathBuf, request: MailRequest) -> Result<Response> {
+    async fn run(
+        &self,
+        dir: PathBuf,
+        request: MailRequest,
+        ports: &crate::api::preview::Ports,
+    ) -> Result<Response> {
         let reply = match request {
             MailRequest::AddGmail {
                 client_id,
@@ -330,7 +335,7 @@ impl Mail {
             } => {
                 self.vault.ensure_supported()?;
                 let (flow, url) =
-                    oauth::Flow::gmail(self.http()?, client_id, client_secret.0).await?;
+                    oauth::Flow::gmail(self.http()?, client_id, client_secret.0, ports).await?;
                 self.start_flow(flow, url, None)
             }
             MailRequest::AddOutlook {
@@ -736,11 +741,11 @@ impl Daemon {
                     .data_dir()
                     .context("mail data directory is unavailable")?;
                 return if reads_mail {
-                    timeout(QUERY_TIMEOUT, self.mail.run(dir, request))
+                    timeout(QUERY_TIMEOUT, self.mail.run(dir, request, &self.preview.ports))
                         .await
                         .context("mail query timed out")?
                 } else {
-                    self.mail.run(dir, request).await
+                    self.mail.run(dir, request, &self.preview.ports).await
                 };
             }
             peer::Origin::Agent(bound) => {
@@ -833,9 +838,12 @@ impl Daemon {
         let dir = self
             .data_dir()
             .context("mail data directory is unavailable")?;
-        let mut response = timeout(QUERY_TIMEOUT, self.mail.run(dir, request))
-            .await
-            .context("mail query timed out")??;
+        let mut response = timeout(
+            QUERY_TIMEOUT,
+            self.mail.run(dir, request, &self.preview.ports),
+        )
+        .await
+        .context("mail query timed out")??;
         ensure!(
             self.mail.peers.still_bound(binding) && self.mail_caller(session, launch)? == owner,
             "mail session access changed"

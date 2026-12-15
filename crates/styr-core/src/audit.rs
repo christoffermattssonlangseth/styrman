@@ -20,6 +20,8 @@ pub enum AuditKind {
     Terminal,
     /// A file opened in the app's file browser (never listings).
     FileOpen,
+    /// A phone preview of a local HTTP port (one entry per device and port per window).
+    Preview,
     /// An agent (Claude Code, Codex, agy) changed version, and how its check went.
     AgentUpdate,
     /// A personal always-allow rule was added or removed.

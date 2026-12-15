@@ -145,6 +145,7 @@ pub struct Daemon {
     pub auth: crate::auth::Auth,
     pub(crate) jwks: std::sync::LazyLock<crate::idp::JwksCache>,
     pub auth_throttle: crate::api::AuthThrottle,
+    pub(crate) preview: crate::api::preview::Preview,
     api_urls: Mutex<Vec<String>>,
     /// Local-network fallback: `wss://` URLs and the certificate's SHA-256.
     lan: Mutex<(Vec<String>, Option<String>)>,
@@ -383,6 +384,7 @@ impl Daemon {
             auth: crate::auth::Auth::default(),
             jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
             auth_throttle: Default::default(),
+            preview: Default::default(),
             phone_disconnect: broadcast::channel(16).0,
             api_urls: Mutex::new(Vec::new()),
             lan: Mutex::new((Vec::new(), None)),

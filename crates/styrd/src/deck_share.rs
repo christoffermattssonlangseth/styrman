@@ -22,7 +22,7 @@ use styr_core::ipc::{
     BoardGroup, DeckShare, MAX_DECK_SHARE_MS, Request as IpcRequest, Response as IpcResponse,
 };
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle};
 
 const MAX_REQUESTS: u16 = 600;
 const MAX_TEAM_REQUESTS: u16 = 6000;
@@ -571,7 +571,7 @@ pub(crate) async fn start(
     tailscale: bool,
     mut stop: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+    let listener = match daemon.preview.ports.bind((Ipv4Addr::LOCALHOST, port).into()).await {
         Ok(listener) => Some(listener),
         Err(error) => {
             tracing::warn!(port, %error, "could not bind deck share listener");
@@ -580,7 +580,7 @@ pub(crate) async fn start(
     };
     let port = listener
         .as_ref()
-        .and_then(|l| l.local_addr().ok())
+        .and_then(|(l, _)| l.local_addr().ok())
         .map(|a| a.port());
     let store = match ShareStore::load(dir, port) {
         Ok(store) => ShareStore {
@@ -597,9 +597,10 @@ pub(crate) async fn start(
     if tailscale {
         tokio::spawn(run_share_node(dir.join(NODE_DIR), stop.clone()));
     }
-    let listener = listener?;
+    let (listener, port) = listener?;
     let app = router(daemon);
     Some(tokio::spawn(async move {
+        let _port = port;
         if let Err(error) = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = stop.wait_for(|stopped| *stopped).await;

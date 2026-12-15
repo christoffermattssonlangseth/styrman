@@ -1141,10 +1141,11 @@ fn headers_attachments_and_snippets_are_framed_and_audit_has_no_content() {
 
 #[tokio::test]
 async fn abandoned_gmail_callback_expires() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ports = crate::api::preview::Ports::default();
+    let (listener, port) = ports.bind(([127, 0, 0, 1], 0).into()).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let deadline = Instant::now() + Duration::from_millis(25);
-    let callback = oauth::spawn_callback(listener, "test-state".into(), deadline);
+    let callback = oauth::spawn_callback(listener, port, "test-state".into(), deadline);
     // No FinishAdd consumer is needed for the loopback listener to close.
     tokio::time::sleep_until(deadline + Duration::from_millis(20)).await;
     assert!(callback.await.unwrap().is_err());

@@ -287,6 +287,7 @@ Each checkpoint ends with something runnable and its tests green.
 **Who can reach what:**
 - **The Unix socket.** Only the user (0600 socket, 0700 directory). Anyone who can open it is already that user.
 - **The phone API.** Reachable over loopback and the tailnet, and (without pairing) over TLS on private local-network addresses with a certificate the phone pins. Every route except `/v1/health` and `/v1/pair` needs a device token.
+  - `GET` and `HEAD /v1/preview?port=<port>&path=<encoded path and query>` let the owner preview an HTTP server on the Mac's loopback interface. The route accepts ports 1024 and above, excludes daemon listeners, and limits response bodies to 25 MiB. Loopback redirects come back as paths, with `X-Styr-Preview-Port` when the port changes. Preview requests are rate-limited per device and audited by port.
   - Pairing needs a fresh one-time code that only `styr pair` on the Mac prints.
   - Browsers are refused (`Origin` header), which also defeats DNS rebinding.
   - Token guessing is throttled.

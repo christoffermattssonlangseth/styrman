@@ -111,9 +111,27 @@ pub struct TlsListener {
 
 impl TlsListener {
     pub fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> std::io::Result<Self> {
+        Self::start(tcp, acceptor, None)
+    }
+
+    pub(crate) fn protected(
+        tcp: TcpListener,
+        acceptor: TlsAcceptor,
+        port: crate::api::preview::PortGuard,
+    ) -> std::io::Result<Self> {
+        Self::start(tcp, acceptor, Some(port))
+    }
+
+    fn start(
+        tcp: TcpListener,
+        acceptor: TlsAcceptor,
+        port: Option<crate::api::preview::PortGuard>,
+    ) -> std::io::Result<Self> {
         let local = tcp.local_addr()?;
         let (tx, rx) = mpsc::channel(16);
         let accept_task = tokio::spawn(async move {
+            let _port = port;
+            let tcp = tcp;
             loop {
                 let (stream, peer) = match tcp.accept().await {
                     Ok(c) => c,
