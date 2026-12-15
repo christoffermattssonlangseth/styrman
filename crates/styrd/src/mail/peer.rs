@@ -214,7 +214,9 @@ fn process(pid: u32) -> Option<Process> {
         )
     };
     if read != size {
-        return None;
+        // Another user's process (e.g. root's `login` under Terminal.app) only
+        // gives its short info: name and parent are enough to keep walking up.
+        return short_process(pid);
     }
     let bytes: Vec<u8> = info
         .pbi_comm
@@ -248,6 +250,43 @@ fn process(pid: u32) -> Option<Process> {
     })
 }
 
+/// A process whose full info can't be read. Its arguments can't be read either,
+/// so a `node` or `styr` here counts as an agent (fail closed); other names are
+/// judged by name, and the walk goes on to the parent, which is still checked.
+#[cfg(target_os = "macos")]
+fn short_process(pid: u32) -> Option<Process> {
+    // SAFETY: proc_pidinfo fills a correctly sized writable proc_bsdshortinfo.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if read != size || info.pbsi_pid != pid {
+        return None;
+    }
+    let bytes: Vec<u8> = info
+        .pbsi_comm
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as u8)
+        .collect();
+    let name = String::from_utf8_lossy(&bytes).into_owned();
+    let agent_command = matches!(name.as_str(), "node" | "nodejs" | "styr");
+    Some(Process {
+        // No start time without full info; such a process is never a wrapper.
+        id: Identity { pid, started: (0, 0) },
+        parent: info.pbsi_ppid,
+        name,
+        agent_command,
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn process_arguments(pid: u32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?];
@@ -274,4 +313,16 @@ fn process_arguments(pid: u32) -> Option<Vec<u8>> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn process(_pid: u32) -> Option<Process> {
     None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    // Root's processes (launchd here; `login` under Terminal.app) can't give
+    // their full info to a user process. Walking up must still pass them.
+    #[test]
+    fn another_users_process_is_still_read_by_name_and_parent() {
+        let launchd = super::process(1).expect("launchd's short info");
+        assert_eq!(launchd.name, "launchd");
+        assert!(!launchd.agent_command);
+    }
 }
