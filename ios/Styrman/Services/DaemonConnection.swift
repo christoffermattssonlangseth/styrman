@@ -2412,6 +2412,10 @@ final class DaemonConnection {
 
     @ObservationIgnored private var permissionAnswers: [PermissionAnswerKey: PermissionAnswer] = [:]
 
+    func isSendingPermissionAnswer(session: String, request: String) -> Bool {
+        permissionAnswers[PermissionAnswerKey(session: session, request: request)] != nil
+    }
+
     /// The card closes when the daemon's permission_resolved event arrives.
     @discardableResult
     func resolvePermission(session: String, request: String, option: String,

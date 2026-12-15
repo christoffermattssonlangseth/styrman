@@ -8,6 +8,7 @@ struct SessionDetailView: View {
     @Environment(Machines.self) private var machines
     @Environment(\.openInFamily) private var openInFamily
     @Environment(\.conversationFocusBlocked) private var focusBlocked
+    @Environment(\.scenePhase) private var scenePhase
     let sessionId: String
     /// The boat and crew strip over the conversation: off when a FamilyHost draws
     /// them itself (so they stay still while the conversation changes).
@@ -120,20 +121,15 @@ struct SessionDetailView: View {
 
     private func startWalk(_ timeline: SessionTimeline, summary: SessionSummary) {
         let walk = voiceControls()
-        walk.turnOn(agent: summary.agent)
+        walk.turnOn(agent: summary.agent, connection: connection, machines: machines, session: sessionId)
         Task { await speaker.refreshMac() }
         if let p = timeline.openPermissions.last {
-            walk.approvalNeeded(request: p.request, spoken: approvalSpeech(p, summary: summary))
+            walk.approvalNeeded(p, summary: summary)
         } else if summary.status == .waiting, let r = latestReply(timeline) {
             walk.turnEnded(replyId: r.id, text: r.text)
+        } else {
+            walk.beginListening()
         }
-    }
-
-    private func approvalSpeech(_ p: PermissionItem, summary: SessionSummary) -> String {
-        WalkLoop.approvalText(agent: summary.agent.displayName, tool: p.tool.kind,
-                              title: displayTitle(p.tool, cwd: summary.cwd),
-                              question: p.isQuestion ? AgentQuestion.all(in: p.tool.input).first?.question : nil,
-                              inTerminal: p.isTerminalWait)
     }
 
     private func openMentioned(_ path: String) {
@@ -317,7 +313,13 @@ struct SessionDetailView: View {
         }
         // Opened before its machine was known (a notification as the app starts):
         // follow it on the machine that turned out to have it.
-        .onChange(of: ObjectIdentifier(connection)) { _, _ in syncWatch() }
+        .onChange(of: ObjectIdentifier(connection)) { _, _ in
+            walk?.turnOff()
+            syncWatch()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { walk?.takeOver() }
+        }
         .onChange(of: timeline.isLive, initial: true) { _, live in
             if live, baseline == nil { baseline = .some(latestReplyId) }
         }
@@ -365,7 +367,7 @@ struct SessionDetailView: View {
                     walk?.turnEnded(replyId: reply.id, text: reply.text)
                 }
             },
-            onApproval: { if let p, let summary { walk?.approvalNeeded(request: p.request, spoken: approvalSpeech(p, summary: summary)) } },
+            onApproval: { if let p, let summary { walk?.approvalNeeded(p, summary: summary) } },
             onWorking: { walk?.agentStarted() })
     }
 
@@ -2866,7 +2868,10 @@ struct Composer: View, Equatable {
                 }
                 beforeDictation = text.isEmpty || text.hasSuffix(" ") ? text : text + " "
                 takesTranscript = true
-                Task { await dictation?.start() }
+                Task {
+                    guard walk?.request == r, walk?.phase == .listening else { return }
+                    await dictation?.start(walkMode: true)
+                }
             case .send:
                 send()
             case .discard:

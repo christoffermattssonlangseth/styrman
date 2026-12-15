@@ -2402,6 +2402,7 @@ struct AboutView: View {
 /// Read-aloud settings: auto-read, and which voice each agent speaks with.
 struct VoiceSettings: View {
     @State private var speaker = Speaker.shared
+    @AppStorage(WalkMode.voiceApprovalKey) private var walkVoiceApproval = false
     @State private var choices: [AgentKind: String] = [:]
     @State private var voices = VoiceChoice.available()
     @State private var macOn = MacVoice.on
@@ -2414,6 +2415,13 @@ struct VoiceSettings: View {
     var body: some View {
         Section {
             Toggle("Read replies aloud", isOn: $speaker.autoRead)
+            Toggle(isOn: $walkVoiceApproval) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Approve by voice in Walk mode")
+                    Text("Approvals allow once. Walk mode reads your choice back. Say “cancel” to abort.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if macReady {
                 Toggle(isOn: Binding(get: { macOn }, set: { macOn = $0; MacVoice.on = $0 })) {
                     VStack(alignment: .leading, spacing: 2) {

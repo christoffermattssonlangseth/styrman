@@ -31,13 +31,15 @@ final class Dictation {
         if isListening { stop() } else { await start() }
     }
 
-    func start() async {
+    func start(walkMode: Bool = false) async {
         guard !isListening else { return }
         state = .starting
         transcript = ""
         generation += 1
         let current = generation
-        guard await Self.authorized() else {
+        let authorized = await Self.authorized()
+        guard generation == current else { return }
+        guard authorized else {
             state = .denied
             return
         }
@@ -56,6 +58,11 @@ final class Dictation {
             try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
+            if walkMode, !Headphones.connected {
+                finish()
+                state = .unavailable
+                return
+            }
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             request.addsPunctuation = true
@@ -89,6 +96,7 @@ final class Dictation {
     /// Stop listening; the transcript so far stays.
     func stop() {
         guard isListening else { return }
+        if state == .starting { generation += 1 }
         request?.endAudio()
         finish()
     }
@@ -154,6 +162,8 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
 
     /// The id of the message being read, if any.
     private(set) var speakingId: String?
+    private(set) var finishedVerbatimId: String?
+    private var verbatimUtterance: ObjectIdentifier?
 
     /// Read new replies aloud while a session is open.
     var autoRead: Bool = UserDefaults.standard.bool(forKey: "voice.autoRead") {
@@ -184,17 +194,21 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     /// Utterances of the current reply still to finish.
     private var remaining = 0
 
-    func speak(_ text: String, id: String, agent: AgentKind) {
-        let parts = SpeechText.paragraphs(SpeechText.clean(text))
+    func speak(_ text: String, id: String, agent: AgentKind, verbatimOnPhone: Bool = false, headphonesOnly: Bool = false) {
+        let parts = verbatimOnPhone ? [text] : SpeechText.paragraphs(SpeechText.clean(text))
         guard !parts.isEmpty else { return }
         stop()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
+        if headphonesOnly, !Headphones.connected {
+            releaseAudioSoon()
+            return
+        }
         speakingId = id
-        if usesMac, let connection, connection.state == .connected, MacVoice.readsLanguage(of: text) {
+        if !verbatimOnPhone, usesMac, let connection, connection.state == .connected, MacVoice.readsLanguage(of: text) {
             speakOnMac(MacVoice.chunks(parts), id: id, agent: agent, connection: connection)
         } else {
-            speakOnPhone(parts, agent: agent)
+            speakOnPhone(parts, agent: agent, verbatim: verbatimOnPhone)
         }
     }
 
@@ -222,7 +236,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
         })
     }
 
-    private func speakOnPhone(_ parts: [String], agent: AgentKind) {
+    private func speakOnPhone(_ parts: [String], agent: AgentKind, verbatim: Bool = false) {
         let voice = VoiceChoice.voice(for: agent)
         remaining = parts.count
         // One utterance per paragraph or list item, with a short breath between them:
@@ -233,6 +247,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
             u.rate = VoiceChoice.rate
             u.pitchMultiplier = 1.0
             u.postUtteranceDelay = i == parts.count - 1 ? 0 : 0.3
+            if verbatim { verbatimUtterance = ObjectIdentifier(u) }
             synth.speak(u)
         }
     }
@@ -244,6 +259,8 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         remaining = 0
+        verbatimUtterance = nil
+        finishedVerbatimId = nil
         chunkPlayer.stop()
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
         if speakingId != nil { releaseAudioSoon() }
@@ -251,11 +268,22 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
-        Task { @MainActor in self.done() }
+        let id = ObjectIdentifier(u)
+        Task { @MainActor in self.phoneSpeechEnded(id, completed: true) }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) {
-        Task { @MainActor in self.done() }
+        let id = ObjectIdentifier(u)
+        Task { @MainActor in self.phoneSpeechEnded(id, completed: false) }
+    }
+
+    private func phoneSpeechEnded(_ id: ObjectIdentifier, completed: Bool) {
+        if let verbatimUtterance {
+            guard id == verbatimUtterance else { return }
+            if completed { finishedVerbatimId = speakingId }
+            self.verbatimUtterance = nil
+        }
+        done()
     }
 
     private func done() {

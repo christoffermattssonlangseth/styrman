@@ -18,4 +18,5 @@ QuickPrompt.listKey = ""
 ReplyFont.key = ReplyFont.defaultValue
 TerminalLook.sizeKey = TerminalLook.Size.standard
 TextFirst.key = TextFirst.defaultOn
+WalkMode.voiceApprovalKey = false
 WorkbenchLayout.key = WorkbenchLayout.classic

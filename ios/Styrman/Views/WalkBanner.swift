@@ -7,6 +7,7 @@ struct WalkBanner: View {
 
     private var text: String {
         if !walk.headphones, walk.phase == .idle { return "Walk mode: waiting for headphones" }
+        if walk.loop.isConfirming, walk.phase == .listening { return "Say “cancel” to abort" }
         return switch walk.phase {
         case .idle: "Walk mode: replies are read, then you answer by voice"
         case .reading: "Walk mode: reading…"
