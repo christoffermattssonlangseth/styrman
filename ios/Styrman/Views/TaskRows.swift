@@ -365,11 +365,19 @@ struct TaskRowActions: ViewModifier {
     var hide: (() -> Void)? = nil
     var visibleMenu = false
     /// Swipe tasks are card decks underneath (same id), so they share by link too.
+    #if !os(macOS)
     @State private var sharing = DeckSharing()
+    #endif
 
     /// The daemon says which cards can be shared and which have a live link;
     /// an older daemon doesn't, so every swipe card offers both as before.
-    private var shareable: Bool { task.shareable ?? (task.kind == .swipe) }
+    private var shareable: Bool {
+        #if os(macOS)
+        false // the native Mac app has no deck sharing (DeckView is iOS/Catalyst)
+        #else
+        task.shareable ?? (task.kind == .swipe)
+        #endif
+    }
     private var stoppable: Bool { shareable && (task.shared ?? true) }
 
     func body(content: Content) -> some View {
@@ -400,7 +408,9 @@ struct TaskRowActions: ViewModifier {
                 }
             }
             .contextMenu { menuItems(actions) }
+            #if !os(macOS)
             .modifier(DeckSharingPresentation(sharing: sharing, deckId: task.id, connection: connection))
+            #endif
             .overlay(alignment: .topTrailing) {
                 if visibleMenu, actions.any || hide != nil || shareable {
                     Menu { menuItems(actions) } label: {
@@ -436,6 +446,7 @@ struct TaskRowActions: ViewModifier {
         if actions.handOff {
             Button("Hand off…", systemImage: "arrow.right.circle", action: handOff)
         }
+        #if !os(macOS)
         if shareable {
             Button("Share link…", systemImage: "square.and.arrow.up") {
                 Task { await sharing.share(task.id, title: task.title, on: connection) }
@@ -448,6 +459,7 @@ struct TaskRowActions: ViewModifier {
                 .disabled(sharing.busy)
             }
         }
+        #endif
         if let hide {
             Button("Hide", systemImage: "eye.slash", action: hide)
         }

@@ -318,6 +318,9 @@ struct TerminalScreen: View {
     var fixture: (shell: ShellInfo, screen: String)?
 
     var embedded = false
+    /// Typed into the new shell once it opens (a bracketed paste: never run
+    /// until the user presses Return).
+    var initialInput: String? = nil
     var onOpened: ((ShellInfo) -> Void)? = nil
     var focusGeneration = 0
     #if targetEnvironment(macCatalyst)
@@ -362,6 +365,7 @@ struct TerminalScreen: View {
                 shell = opened
                 onOpened?(opened)
                 connection.takeOpenedShell()
+                typeInitialInput(into: opened.id)
             }
         }
     }
@@ -450,6 +454,16 @@ struct TerminalScreen: View {
         guard let info = fixture?.shell ?? shell else { return "Terminal" }
         let folder = (info.cwd as NSString).lastPathComponent
         return "\(info.name) — \(folder.isEmpty ? info.cwd : folder)"
+    }
+
+    private func typeInitialInput(into id: String) {
+        guard let text = initialInput?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
+        // Bracketed paste: the shell puts it on the command line without running it.
+        let paste = "\u{1b}[200~" + text + "\u{1b}[201~"
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600)) // let the prompt draw first
+            connection.shellInput(id, Data(paste.utf8))
+        }
     }
 
     private func start() {

@@ -174,6 +174,14 @@ final class DaemonConnection {
     private(set) var openingShell = false
     /// The terminal the last `openShell` opened (the view that asked shows it).
     private(set) var openedShell: ShellInfo?
+    /// A code block's "Run in terminal": the session view showing `session`
+    /// opens its terminal and types `text` there (not run until Return).
+    struct CodeRun: Equatable {
+        let session: String
+        let text: String
+        let id = UUID()
+    }
+    var codeRun: CodeRun?
     /// Why the last `openShell` failed.
     private(set) var shellError: String?
     /// Who draws each terminal of your own (its open view).

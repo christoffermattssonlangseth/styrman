@@ -13,6 +13,10 @@ struct ReplyText: View {
     private let onQuote: ((String) -> Void)?
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
+    /// Set by a session's conversation: code blocks offer "Run in terminal" there.
+    @Environment(\.codeRunSession) private var codeRunSession
+    @Environment(DaemonConnection.self) private var connection: DaemonConnection?
+    @State private var codeChoice: String?
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
 
     init(raw: String, selectable: Bool = false, onQuote: ((String) -> Void)? = nil) {
@@ -92,6 +96,7 @@ struct ReplyText: View {
                         .padding(.horizontal, 10)
                         .background(Theme.codeBlockFill)
                         .overlay(alignment: .leading) { Rectangle().fill(Theme.codeBlockBorder).frame(width: 3) }
+                        .modifier(CodeActions(code: code, choice: $codeChoice, canRun: canRun, run: run))
                 case .code(let code):
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(code)
@@ -107,11 +112,19 @@ struct ReplyText: View {
                         RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                             .strokeBorder(Theme.codeBlockBorder, lineWidth: 1)
                     }
+                    .modifier(CodeActions(code: code, choice: $codeChoice, canRun: canRun, run: run))
                 case .table(let header, let rows, let widths):
                     TableBlock(header: header, rows: rows, widths: widths)
                 }
             }
         }
+    }
+
+    private var canRun: Bool { codeRunSession != nil && connection != nil }
+
+    private func run(_ code: String) {
+        guard let session = codeRunSession, let connection else { return }
+        connection.codeRun = .init(session: session, text: code)
     }
 
     /// Code in replies: a size up on the Mac, where footnote text is small.
@@ -675,3 +688,47 @@ private struct QuoteSelectionText: UIViewRepresentable {
 }
 #endif
 #endif
+
+
+extension EnvironmentValues {
+    /// The session whose terminal "Run in terminal" on a code block uses.
+    @Entry var codeRunSession: String? = nil
+}
+
+/// Tap (or right-click) a code block: Copy, or Run in terminal (typed, not run).
+private struct CodeActions: ViewModifier {
+    let code: String
+    @Binding var choice: String?
+    let canRun: Bool
+    let run: (String) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .onTapGesture { choice = code }
+            .contextMenu { buttons(code) }
+            .confirmationDialog("Code", isPresented: Binding(
+                get: { choice == code },
+                set: { if !$0, choice == code { choice = nil } }
+            ), titleVisibility: .hidden) {
+                buttons(code)
+            }
+            .accessibilityAction(named: "Copy code") { copy(code) }
+    }
+
+    @ViewBuilder private func buttons(_ code: String) -> some View {
+        Button("Copy", systemImage: "doc.on.doc") { copy(code) }
+        if canRun {
+            Button("Run in terminal", systemImage: "terminal") { run(code) }
+        }
+    }
+
+    private func copy(_ code: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code, forType: .string)
+        #else
+        UIPasteboard.general.string = code
+        #endif
+    }
+}

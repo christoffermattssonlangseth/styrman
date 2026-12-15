@@ -33,6 +33,8 @@ struct SessionDetailView: View {
     @State private var showResume = false
     /// A terminal of your own in this session's folder ("Open terminal here").
     @State private var showOwnTerminal = false
+    /// A code block's command to type into the session's own terminal.
+    @State private var runInTerminal: String?
     @State private var showFiles = false
     @State private var showModel = false
     @State private var showUsage = false
@@ -606,10 +608,22 @@ struct SessionDetailView: View {
             }
             .conversationSheet(isPresented: $showOwnTerminal) {
                 NavigationStack {
-                    TerminalScreen(place: .session(id: sessionId, folder: summary?.cwd))
+                    TerminalScreen(place: .session(id: sessionId, folder: summary?.cwd),
+                                   initialInput: runInTerminal)
                 }
                 .environment(connection)
                 .macSheet(width: 860, height: 600)
+            }
+            // A code block's "Run in terminal": open this session's terminal with it typed.
+            .environment(\.codeRunSession, sessionId)
+            .onChange(of: connection.codeRun) { _, request in
+                guard let request, request.session == sessionId else { return }
+                connection.codeRun = nil
+                runInTerminal = request.text
+                showOwnTerminal = true
+            }
+            .onChange(of: showOwnTerminal) { _, open in
+                if !open { runInTerminal = nil }
             }
             .conversationSheet(isPresented: $showResume) {
                 ResumeSheet(session: sessionId, agent: agent, canStop: summary?.canEnd == true)
