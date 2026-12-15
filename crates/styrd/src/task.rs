@@ -652,21 +652,28 @@ impl Daemon {
         &self,
         r: &Record<TaskItem>,
         wait: bool,
-    ) -> (HashMap<String, Value>, Option<String>, Option<i64>) {
+    ) -> (HashMap<String, Value>, Option<String>, Option<i64>, usize) {
         let (snapshot, notice) = self.deck_folders.snapshot(&r.folder, wait);
-        let answers = snapshot
+        let answers: HashMap<String, Value> = snapshot
             .labels
-            .into_iter()
-            .filter(|(id, label)| r.labels.accepts(label) && r.items.iter().any(|i| &i.id == id))
-            .map(|(id, label)| (id, Value::String(label)))
+            .iter()
+            .filter(|(id, label)| r.labels.accepts(label) && r.items.iter().any(|i| &i.id == *id))
+            .map(|(id, label)| (id.clone(), Value::String(label.clone())))
             .collect();
-        (answers, notice, snapshot.modified_ms)
+        let count = super::deck::answered_count(
+            &r.reviewers,
+            &r.labels,
+            r.items.iter().map(|i| i.id.as_str()),
+            &snapshot,
+            answers.len(),
+        );
+        (answers, notice, snapshot.modified_ms, count)
     }
 
     fn task_count_and_notice(&self, r: &Record<TaskItem>, wait: bool) -> (usize, Option<String>) {
         if r.task.is_none() {
-            let (answers, notice, _) = self.legacy_task_answers(r, wait);
-            (answers.len(), notice)
+            let (_, notice, _, count) = self.legacy_task_answers(r, wait);
+            (count, notice)
         } else {
             (self.tasks.count(r), None)
         }
@@ -1065,17 +1072,19 @@ impl Daemon {
     pub fn task_detail(&self, id: &str, person: Option<&Person>) -> Result<TaskDetail> {
         let _operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
-        let (answers, notice) = if r.task.is_none() {
-            let (answers, notice, _) = self.legacy_task_answers(&r, true);
-            (answers, notice)
+        let (answers, notice, count) = if r.task.is_none() {
+            let (answers, notice, _, count) = self.legacy_task_answers(&r, true);
+            (answers, notice, count)
         } else {
-            (r.current(), None)
+            let answers = r.current();
+            let count = answers.len();
+            (answers, None, count)
         };
         // Authenticate before persisting an observed terminal state.
         let mut summary = {
             let g = self.lock();
             ensure!(r.visible(&g.store, person)?, "no task");
-            r.summary_with_count(&g.store, answers.len())?
+            r.summary_with_count(&g.store, count)?
         };
         summary.notice = notice;
         self.close_observed(&mut r, answers.len())?;

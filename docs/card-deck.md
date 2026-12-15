@@ -132,7 +132,9 @@ shows the context image). Their answers land in `answers.jsonl` as
 With `reviewers` in `deck.json`, the page shows those names to pick from, plus a
 text box for anyone else to add their own name (matching a listed name ignores
 case; answers use the listed spelling). Extra people label like the others and
-show in the progress, but only the listed reviewers keep the deck open. `styr deck status <id>` then lists each annotator's progress
+show in the progress, but only the listed reviewers keep the deck open: with a
+reviewer list, a deck is done only once every listed reviewer has labelled every
+card, and its answered count is the listed reviewers' average (rounded down). `styr deck status <id>` then lists each annotator's progress
 (`by`, answered, total, done: every card has their own label, skips included) and
 `pending`, the reviewers not done yet, so a tool can wait for everyone.
 

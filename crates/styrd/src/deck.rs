@@ -145,6 +145,9 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Clone, Default)]
 pub(super) struct AnswerSnapshot {
     pub(super) labels: HashMap<String, String>,
+    /// Each annotator's current labels (`by` → item id → label), so a deck with
+    /// reviewers can wait for every one of them.
+    pub(super) by: std::collections::BTreeMap<String, HashMap<String, String>>,
     pub(super) modified_ms: Option<i64>,
     /// False until a read of the folder has succeeded this daemon run.
     pub(super) known: bool,
@@ -217,6 +220,7 @@ fn read_answers(path: &Path) -> Result<AnswerSnapshot> {
         .map(|t| t.as_millis() as i64);
     Ok(AnswerSnapshot {
         labels: current_labels(&text),
+        by: styr_core::deck::labels_per_annotator(&text),
         modified_ms,
         known: true,
     })
@@ -435,6 +439,57 @@ impl Record {
     }
 }
 
+/// The answered count a deck's state and progress go by. Without reviewers: cards
+/// with anyone's answer (`any`). With reviewers: the listed reviewers' answered
+/// cards on average, rounded down, so it reaches the total, and the deck counts as
+/// done, only once every listed reviewer has labelled every card. Others who add
+/// their own name don't move it.
+pub(super) fn answered_count<'a>(
+    reviewers: &[String],
+    labels: &DeckLabels,
+    ids: impl Iterator<Item = &'a str>,
+    snapshot: &AnswerSnapshot,
+    any: usize,
+) -> usize {
+    if reviewers.is_empty() {
+        return any;
+    }
+    let ids: std::collections::HashSet<&str> = ids.collect();
+    let sum: usize = reviewers
+        .iter()
+        .map(|name| {
+            snapshot
+                .by
+                .get(&styr_core::deck::link_by(name))
+                .map(|mine| {
+                    mine.iter()
+                        .filter(|(id, l)| ids.contains(id.as_str()) && labels.accepts(l))
+                        .count()
+                })
+                .unwrap_or(0)
+        })
+        .sum();
+    sum / reviewers.len()
+}
+
+impl Record {
+    /// See [`answered_count`].
+    pub(super) fn count(&self, snapshot: &AnswerSnapshot) -> usize {
+        let any = snapshot
+            .labels
+            .iter()
+            .filter(|(id, l)| self.labels.accepts(l) && self.items.iter().any(|i| &i.id == *id))
+            .count();
+        answered_count(
+            &self.reviewers,
+            &self.labels,
+            self.items.iter().map(|i| i.id.as_str()),
+            snapshot,
+            any,
+        )
+    }
+}
+
 impl<T> Record<T> {
     pub(super) fn is_human_task(&self) -> bool {
         self.task.is_some() || self.human_task
@@ -646,7 +701,7 @@ impl Daemon {
 
     fn cached_deck_summary(&self, r: &Record, wait: bool) -> DeckSummary {
         let (snapshot, notice) = self.deck_folders.snapshot(&r.folder, wait);
-        r.summary(r.answers(snapshot).len(), notice)
+        r.summary(r.count(&snapshot), notice)
     }
 
     /// Open decks first (oldest first: the one waiting longest), then the latest 20 others.
@@ -695,6 +750,7 @@ impl Daemon {
     pub fn deck_detail(&self, id: &str) -> Result<DeckDetail> {
         let r = self.deck_record(id)?;
         let (snapshot, notice) = self.deck_folders.snapshot(&r.folder, true);
+        let count = r.count(&snapshot);
         let answers = r.answers(snapshot);
         let items = r
             .items
@@ -709,7 +765,7 @@ impl Daemon {
             })
             .collect();
         Ok(DeckDetail {
-            summary: r.summary(answers.len(), notice),
+            summary: r.summary(count, notice),
             items,
         })
     }
@@ -764,7 +820,7 @@ impl Daemon {
             by: by.to_string(),
         };
         let snapshot = self.append_deck_answer(&r.folder, line)?;
-        let progress = r.progress(r.answers(snapshot).len());
+        let progress = r.progress(r.count(&snapshot));
         if r.human_task && progress.state == DeckState::Done {
             r.closed_state = Some(DeckState::Done);
             r.closed_ms = Some(now_ms());
@@ -802,9 +858,12 @@ impl Daemon {
             // cached answer. The same folder slot serializes refresh and append.
             let mut snapshot = read_answers(folder)?;
             append_answer_file(folder, &line, Some(deadline))?;
+            let mine = snapshot.by.entry(line.by.clone()).or_default();
             if line.label == styr_core::deck::UNSET {
+                mine.remove(&line.id);
                 snapshot.labels.remove(&line.id);
             } else {
+                mine.insert(line.id.clone(), line.label.clone());
                 snapshot.labels.insert(line.id, line.label);
             }
             snapshot.modified_ms = Some(now_ms());

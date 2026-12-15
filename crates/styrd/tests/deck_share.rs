@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
-use styr_core::deck::{AnswerLine, DeckLabels};
+use styr_core::deck::{AnswerLine, DeckLabels, DeckState};
 use styr_core::event::now_ms;
 use styr_core::ipc::{Request, Response};
 use styr_testkit::TestDaemon;
@@ -414,6 +414,19 @@ async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
         [("Anna (link)", 2, 2, true), ("Eve (link)", 1, 2, false), ("Sam (link)", 1, 2, false)]
     );
     assert_eq!(status.pending, Some(vec!["Sam".to_string()]));
+    // Anna has labelled every card, but the deck waits for Sam: it stays open,
+    // and its count is the reviewers' average (Anna 2, Sam 1: 1 of 2).
+    assert_eq!(status.state, DeckState::Open);
+    assert_eq!(status.answered, 1);
+    assert_eq!(post("Sam", "b", "real").await.unwrap().status(), StatusCode::OK);
+    let Response::Deck { deck: status } =
+        client.call(&Request::DeckStatus { id: deck.id.clone() }).unwrap()
+    else {
+        panic!("expected a deck");
+    };
+    assert_eq!(status.state, DeckState::Done);
+    assert_eq!(status.answered, 2);
+    assert_eq!(status.pending, Some(vec![]));
     // The plain deck list stays cheap: no per-annotator fields.
     let Response::Decks { decks } = client.call(&Request::DeckList).unwrap() else {
         panic!("expected decks");
