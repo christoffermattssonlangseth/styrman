@@ -3851,6 +3851,21 @@ mod tests {
     }
 
     #[test]
+    fn deck_links_use_the_owners_share_url() {
+        let (_root, d) = setup();
+        assert_eq!(d.deck_share_url().unwrap(), None);
+        for bad in ["http://decks.example.com", "https://decks.example.com/s/x", "decks.example.com", "https://"] {
+            assert!(d.set_deck_share_url(bad).is_err(), "{bad}");
+        }
+        d.set_deck_share_url("https://decks.example.com/").unwrap();
+        assert_eq!(d.deck_share_url().unwrap().as_deref(), Some("https://decks.example.com"));
+        assert_eq!(d.deck_link_base(4722), ("https://decks.example.com".to_string(), "on"));
+        d.set_deck_share_url("off").unwrap();
+        assert_eq!(d.deck_share_url().unwrap(), None);
+        assert_eq!(d.deck_link_base(4722).0, "http://127.0.0.1:4722");
+    }
+
+    #[test]
     fn older_deck_is_the_same_task_and_same_answer_file() {
         let (root, d) = setup();
         let path = folder(root.path(), "deck", json!([{"id":"s","image":"x.png"}]));

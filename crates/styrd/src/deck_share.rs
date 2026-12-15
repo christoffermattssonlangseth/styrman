@@ -47,6 +47,8 @@ struct Entry {
     withdrawn: bool,
 }
 
+const SHARE_URL_KEY: &str = "deck_share_url";
+
 /// The id a team page's link is listed and revoked under.
 pub(crate) const BOARD_ID: &str = "board";
 
@@ -455,9 +457,39 @@ impl Daemon {
         share_node(&store.node_dir)
     }
 
+    /// `styr config share-url`: the public address links use instead of the
+    /// sharing device's (e.g. a Cloudflare Tunnel on the owner's domain).
+    pub fn deck_share_url(&self) -> Result<Option<String>> {
+        self.lock().store.meta(SHARE_URL_KEY)
+    }
+
+    /// An `https://host[:port]` address (no path), or `"off"` to clear it.
+    pub fn set_deck_share_url(&self, url: &str) -> Result<()> {
+        let mut g = self.lock();
+        let url = url.trim().trim_end_matches('/');
+        if matches!(url, "off" | "") {
+            return g.store.delete_meta(SHARE_URL_KEY);
+        }
+        let host = url
+            .strip_prefix("https://")
+            .context("the address must start with https://")?;
+        ensure!(
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')),
+            "give just the address, like https://decks.example.com (no path)"
+        );
+        g.store.set_meta(SHARE_URL_KEY, url)
+    }
+
     /// A link's base URL and Funnel state ("on", "off" or "unknown").
     pub(crate) fn deck_link_base(&self, port: u16) -> (String, &'static str) {
         let local = format!("http://127.0.0.1:{port}");
+        // The owner's own public address wins (its tunnel is theirs to run).
+        if let Ok(Some(url)) = self.deck_share_url() {
+            return (url, "on");
+        }
         if !self.deck_shares.get().is_some_and(|s| s.tailscale) {
             return (local, "unknown");
         }

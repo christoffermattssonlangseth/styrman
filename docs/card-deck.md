@@ -542,3 +542,11 @@ styr deck board --title "Pictor decks" --theme haga \
   reviewer's. "Done" means every listed name has answered every card, not that
   those people did. Use separate links per person if that matters.
 
+## Links on your own domain
+
+`styr config share-url https://decks.example.com` (owner only) makes new deck and
+team links use that address instead of the sharing device's ts.net name; `off`
+goes back. Point the address at the share listener (127.0.0.1:4722) yourself,
+e.g. with a Cloudflare Tunnel whose ingress only passes `/s/` paths. Existing
+links keep working on every address that reaches the listener.
+

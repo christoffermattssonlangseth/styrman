@@ -4644,6 +4644,16 @@ impl Daemon {
                 }
                 self.my_name().map(|name| Response::MyName { name })
             })(),
+            Request::ShareUrl { url } => (|| {
+                if let Some(url) = url {
+                    anyhow::ensure!(
+                        self.caller_is_owner(peer_pid),
+                        "only the machine owner may change where deck links point (run it from your own shell, outside an agent session)"
+                    );
+                    self.set_deck_share_url(&url)?;
+                }
+                self.deck_share_url().map(|url| Response::ShareUrl { url })
+            })(),
             Request::Mail { launch_id, request } => self.handle_mail(peer_pid, launch_id, request).await,
             Request::MorningBrief { since_ms, include_mail } => {
                 self.morning_brief_with_mail(since_ms, None, include_mail && self.mail_peer_is_human(peer_pid))

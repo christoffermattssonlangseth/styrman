@@ -182,6 +182,7 @@ enum Cmd {
     /// their own; `all` also pushes passing checks); `styr config brief-time 08:00|off`
     /// (a daily morning-brief push); `styr config my-name <name>|off` (your app
     /// answers count as yours on decks that list you as a reviewer); `styr config
+    /// share-url https://…|off` (the public address deck links use); `styr config
     /// sizes [--stats]` (the model each
     /// task size gets, per agent, and how sized runs went); `styr config size
     /// <agent> <small|medium|large> <model|default> [effort]` (change one; `styr
@@ -3293,6 +3294,21 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             }
             Ok(())
         }
+        "share-url" => {
+            let url = value.map(str::to_owned);
+            let Response::ShareUrl { url } = call(Request::ShareUrl { url })? else {
+                anyhow::bail!("unexpected reply from styrd");
+            };
+            match url {
+                Some(u) => println!(
+                    "share-url: {u} (new deck links use it; styr config share-url off goes back to the sharing device)"
+                ),
+                None => println!(
+                    "share-url: not set (links use the sharing device's address; styr config share-url https://… changes it)"
+                ),
+            }
+            Ok(())
+        }
         "my-name" => {
             let name = value.map(str::to_owned);
             let Response::MyName { name } = call(Request::MyName { name })? else {
@@ -3309,7 +3325,7 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
         other => anyhow::bail!(
-            "unknown setting '{other}' (known: agent-watch, brief-time, my-name, sizes, size, routing, usage)"
+            "unknown setting '{other}' (known: agent-watch, brief-time, my-name, share-url, sizes, size, routing, usage)"
         ),
     }
 }

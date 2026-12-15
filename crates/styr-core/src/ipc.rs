@@ -347,6 +347,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// The public address deck links use (`styr config share-url`):
+    /// `Some(url)` or `Some("off")` sets it, `None` only reads it.
+    ShareUrl {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     /// Delete sessions and their history.
     ForgetSessions {
         ids: Vec<SessionId>,
@@ -925,6 +931,11 @@ pub enum Response {
     MyName {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+    },
+    /// The public address deck links use, or `None`: the sharing device's.
+    ShareUrl {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     Budget {
         budget: crate::budget::Budget,
