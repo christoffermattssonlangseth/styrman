@@ -19,7 +19,7 @@
   var hm = location.hash.match(/^#name=(.+)$/);
   if (hm) {
     try { handed = decodeURIComponent(hm[1]); } catch (e) { handed = null; }
-    history.replaceState(null, "", location.pathname);
+    window.history.replaceState(null, "", location.pathname);
   }
   var NAME_KEY = "styrman-deck-name";
 
