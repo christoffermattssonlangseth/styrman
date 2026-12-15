@@ -73,40 +73,94 @@
     });
   }
 
+  // Sections fold (closed at first); a big section is split by the first part
+  // of each deck's title (marker or channel). What's open is kept while you
+  // go into a deck and back.
+  var OPEN_KEY = "styrman-board-open";
+  function openSet() {
+    try { return JSON.parse(sessionStorage.getItem(OPEN_KEY) || "[]"); } catch (e) { return []; }
+  }
+  function remember(key, open) {
+    var s = openSet().filter(function (k) { return k !== key; });
+    if (open) s.push(key);
+    try { sessionStorage.setItem(OPEN_KEY, JSON.stringify(s)); } catch (e) { /* private mode */ }
+  }
+  function progress(decks) {
+    var a = 0, t = 0, done = 0;
+    decks.forEach(function (d) {
+      a += Math.min(d.answered, d.total); t += d.total;
+      if (d.total && d.answered >= d.total) done++;
+    });
+    return { answered: a, total: t, done: done, count: decks.length };
+  }
+  function fold(key, title, decks, level) {
+    var det = document.createElement("details");
+    det.className = "fold fold-" + level;
+    det.open = openSet().indexOf(key) >= 0;
+    det.addEventListener("toggle", function () { remember(key, det.open); });
+    var sum = document.createElement("summary");
+    var t = document.createElement("span");
+    t.className = "fold-title";
+    t.textContent = title;
+    var pr = progress(decks);
+    var c = document.createElement("span");
+    var all = pr.count && pr.done === pr.count;
+    c.className = "deck-count" + (all ? " done" : "");
+    c.textContent = pr.count + (pr.count === 1 ? " deck" : " decks") + " · " +
+      (all ? "✓ all done" : pr.done + " done");
+    sum.appendChild(t);
+    sum.appendChild(c);
+    det.appendChild(sum);
+    return det;
+  }
+  function deckList(decks, who) {
+    var ul = document.createElement("ul");
+    ul.className = "decks";
+    decks.forEach(function (d) {
+      var li = document.createElement("li");
+      var a = document.createElement("a");
+      a.href = base + "/d/" + encodeURIComponent(d.id) + "#name=" + encodeURIComponent(who);
+      var t = document.createElement("span");
+      t.className = "deck-title";
+      t.textContent = d.title;
+      var c = document.createElement("span");
+      var done = d.total && d.answered >= d.total;
+      c.className = "deck-count" + (done ? " done" : "");
+      c.textContent = done ? "✓ " + d.total : d.answered + " / " + d.total;
+      a.appendChild(t);
+      a.appendChild(c);
+      li.appendChild(a);
+      ul.appendChild(li);
+    });
+    return ul;
+  }
+
   function render(p, who) {
     var box = $("groups");
     box.textContent = "";
     p.groups.forEach(function (g) {
-      var h = document.createElement("h2");
-      h.className = "group";
-      h.textContent = g.label;
-      box.appendChild(h);
+      var sec = fold(g.label, g.label, g.decks, 1);
       if (!g.decks.length) {
         var none = document.createElement("p");
         none.className = "muted";
         none.textContent = "No decks yet.";
-        box.appendChild(none);
-        return;
+        sec.appendChild(none);
+      } else if (g.decks.length <= 6) {
+        sec.appendChild(deckList(g.decks, who));
+      } else {
+        var order = [], by = {};
+        g.decks.forEach(function (d) {
+          var k = d.title.split(" · ")[0];
+          if (!by[k]) { by[k] = []; order.push(k); }
+          by[k].push(d);
+        });
+        order.forEach(function (k) {
+          var sub = fold(g.label + "/" + k, k, by[k], 2);
+          sub.appendChild(deckList(by[k], who));
+          sec.appendChild(sub);
+        });
       }
-      var ul = document.createElement("ul");
-      ul.className = "decks";
-      g.decks.forEach(function (d) {
-        var li = document.createElement("li");
-        var a = document.createElement("a");
-        a.href = base + "/d/" + encodeURIComponent(d.id) + "#name=" + encodeURIComponent(who);
-        var t = document.createElement("span");
-        t.className = "deck-title";
-        t.textContent = d.title;
-        var c = document.createElement("span");
-        var done = d.total && d.answered >= d.total;
-        c.className = "deck-count" + (done ? " done" : "");
-        c.textContent = done ? "✓ " + d.total : d.answered + " / " + d.total;
-        a.appendChild(t);
-        a.appendChild(c);
-        li.appendChild(a);
-        ul.appendChild(li);
-      });
-      box.appendChild(ul);
+      box.appendChild(sec);
     });
     show("list-view");
   }

@@ -180,3 +180,16 @@ button { font: inherit; cursor: pointer; }
 :root[data-theme="haga"] .progress { background: #1e3869; }
 :root[data-theme="haga"] #progress-fill { background: #3ecfaa; }
 :root[data-theme="haga"] .link { color: #44ddb0; }
+.fold { margin-top: 10px; }
+.fold > summary { display: flex; justify-content: space-between; align-items: center; gap: 12px; cursor: pointer; list-style: none; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary .fold-title::before { content: "▸ "; display: inline-block; width: 1.1em; transition: transform .15s; }
+.fold[open] > summary .fold-title::before { content: "▾ "; }
+.fold-1 > summary { font-weight: 700; font-size: 1.05rem; }
+.fold-2 { margin-left: 12px; }
+.fold-2 > summary { font-weight: 600; }
+.fold > .decks, .fold > .fold, .fold > p { margin-top: 8px; }
+.fold-2 > .decks { margin-left: 12px; }
+:root[data-theme="haga"] .fold > summary { background: #0c1f42; border-color: #1e3869; }
+:root[data-theme="haga"] .fold-1 > summary { background: #112750; }
+
