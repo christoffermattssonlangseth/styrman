@@ -47,6 +47,7 @@ struct SessionDetailView: View {
     @State private var renaming: SessionSummary?
     /// A file a reply names, fetched from the Mac, open in Quick Look.
     @State private var mentioned: URL?
+    @State private var webPreview: WebPreviewURL?
     /// The file being fetched for that (its name), while it loads.
     @State private var opening: String?
     /// Scrolled to (near) the end: new text is followed. Scrolled up to read, the
@@ -84,7 +85,7 @@ struct SessionDetailView: View {
     private var composerBlocked: Bool {
         focusBlocked || showTerminal || showBrief || showAskPeers || showChanges || showResume ||
         showOwnTerminal || showFiles || showModel || showUsage || showClaimSheet ||
-        confirmEnd || renaming != nil || mentioned != nil || inlineCodeChoice != nil
+        confirmEnd || renaming != nil || mentioned != nil || inlineCodeChoice != nil || webPreview != nil
     }
 
     private func agentTarget(_ direction: Int) -> String? {
@@ -159,8 +160,12 @@ struct SessionDetailView: View {
         let base = withSessionSheets(
             conversation(timeline, summary: summary, agent: agent, latestReplyId: latestReplyId,
                          followUpReplyId: followUp?.ready?.replyID)
-                // Reply links can open a file from the Mac or offer command actions.
+                // Reply links can open a file, preview a local page, or offer command actions.
                 .environment(\.openURL, OpenURLAction { url in
+                    if !connection.isDemo, let preview = WebPreviewURL(httpURL: url) {
+                        webPreview = preview
+                        return .handled
+                    }
                     if let code = InlineCommand.text(for: url) {
                         inlineCodeChoice = code
                         return .handled
@@ -298,6 +303,7 @@ struct SessionDetailView: View {
             scrollPhase = .idle
             opening = nil
             mentioned = nil
+            webPreview = nil
             showTerminal = false
             showChanges = false
             showFiles = false
@@ -588,6 +594,10 @@ struct SessionDetailView: View {
     @ViewBuilder
     private func withSessionSheets<Content: View>(_ content: Content, agent: AgentKind, summary: SessionSummary?) -> some View {
         content
+            .waitingSheet(item: $webPreview, onDismiss: { focusRestorer() }) { target in
+                WebPreviewSheet(target: target, connection: connection)
+                    .macSheet(width: 940, height: 680)
+            }
             .conversationSheet(isPresented: $showTerminal) {
                 TerminalSheet(sessionId: sessionId, agent: agent)
                     .macSheet(width: 760, height: 540)

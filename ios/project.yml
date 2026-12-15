@@ -234,6 +234,7 @@ targets:
           - LiveActivities.swift
           - WalkMode.swift
           - Voice.swift
+          - WebPreview.swift
       - path: Styrman/Resources/Assets.xcassets
       - path: Styrman/Views/Theme.swift
       - path: Styrman/Views/WaitingBar.swift

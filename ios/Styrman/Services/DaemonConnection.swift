@@ -2153,6 +2153,17 @@ final class DaemonConnection {
         return response
     }
 
+    #if os(iOS)
+    /// Preview failures belong to the preview sheet, independent of the live connection.
+    func previewHTTP(_ source: URLRequest, target: WebPreviewURL) async throws -> (Data, HTTPURLResponse) {
+        guard !isDemo, let creds = credentials else { throw URLError(.userAuthenticationRequired) }
+        let request = try target.daemonRequest(for: source, base: httpBase(creds), token: creds.token)
+        let (data, response) = try await ephemeralSession.data(for: request, delegate: WebPreviewRedirectDelegate())
+        guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, response)
+    }
+    #endif
+
     /// Save an image or file on the Mac for a message; returns its path there.
     func upload(session: String, name: String, data: Data) async throws -> String {
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }

@@ -983,7 +983,7 @@ private struct TaskPDFView: UIViewRepresentable {
 }
 
 /// The system share sheet over in-memory bytes (nothing written by the app).
-private struct TaskShareSheet: UIViewControllerRepresentable {
+struct TaskShareSheet: UIViewControllerRepresentable {
     let data: Data
     let name: String
     let type: UTType

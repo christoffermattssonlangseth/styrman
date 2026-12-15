@@ -271,7 +271,14 @@ struct ReplyText: View {
                     length += 1
                 }
                 lengths.append(length)
-                blocks.append(.table(header: header.map(inline), rows: rows.map { $0.map(inline) }, widths: widths))
+                func formatCell(_ cell: String) -> AttributedString {
+                    let parsed = inline(cell)
+                    #if os(iOS)
+                    if inlineCommands { return WebPreviewURL.linked(parsed) }
+                    #endif
+                    return parsed
+                }
+                blocks.append(.table(header: header.map(formatCell), rows: rows.map { $0.map(formatCell) }, widths: widths))
             }
         }
         let result = Prepared(blocks, lengths: lengths)
@@ -326,7 +333,11 @@ struct ReplyText: View {
             interpretedSyntax: .inlineOnlyPreservingWhitespace, appliesSourcePositionAttributes: linkCommands
         )
         let parsed = (try? AttributedString(markdown: s, options: options)) ?? AttributedString(s)
-        return FileMention.linked(linkCommands ? InlineCommand.linked(parsed, source: s) : parsed)
+        let withCommands = linkCommands ? InlineCommand.linked(parsed, source: s) : parsed
+        #if os(iOS)
+        if commands { return FileMention.linked(WebPreviewURL.linked(withCommands)) }
+        #endif
+        return FileMention.linked(withCommands)
     }
 
     enum FencePart: Equatable { case prose(String), code(String) }
