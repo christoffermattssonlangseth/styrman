@@ -74,8 +74,11 @@ impl Default for Limits {
 pub(super) struct ShareStore {
     path: PathBuf,
     port: Option<u16>,
-    /// The daemon uses Tailscale (off in tests): links get its DNS name and Funnel state.
+    /// The daemon uses Tailscale (off in tests): links get the sharing device's
+    /// DNS name and Funnel state.
     tailscale: bool,
+    /// The sharing device's folder; it runs once this folder exists.
+    node_dir: PathBuf,
     entries: Mutex<Vec<Entry>>,
     limits: Mutex<Limits>,
 }
@@ -97,6 +100,7 @@ impl ShareStore {
             path,
             port,
             tailscale: false,
+            node_dir: PathBuf::new(),
             entries: Mutex::new(entries),
             limits: Mutex::new(Limits::default()),
         };
@@ -217,6 +221,71 @@ fn token_hash(token: &str) -> String {
 /// The public HTTPS port Funnel serves deck links on.
 pub(crate) const FUNNEL_PORT: u16 = 8443;
 
+/// The sharing device's folder in the data dir (`styr deck share-node` makes it).
+pub(crate) const NODE_DIR: &str = "share-node";
+
+fn share_node(dir: &FsPath) -> Option<styr_core::tailscale::Node> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let (_, cli) = styr_core::tailscale::daemon_binaries()?;
+    Some(styr_core::tailscale::Node {
+        cli,
+        socket: dir.join("tailscaled.sock"),
+    })
+}
+
+/// Keep the sharing device's own `tailscaled` running while its folder exists.
+/// It uses userspace networking, so it adds no network interface to the Mac.
+async fn run_share_node(dir: PathBuf, mut stop: watch::Receiver<bool>) {
+    loop {
+        let wait = match share_node(&dir).zip(styr_core::tailscale::daemon_binaries()) {
+            None => Duration::from_secs(10),
+            Some((node, (tailscaled, _))) => {
+                let probe = node.clone();
+                let running = tokio::task::spawn_blocking(move || probe.state().is_some())
+                    .await
+                    .unwrap_or(false);
+                if running {
+                    // Left over from an earlier daemon; keep using it.
+                    Duration::from_secs(30)
+                } else {
+                    let log = std::fs::File::create(dir.join("tailscaled.log")).ok();
+                    let mut cmd = tokio::process::Command::new(tailscaled);
+                    cmd.arg("--tun=userspace-networking")
+                        .arg(format!("--statedir={}", dir.join("state").display()))
+                        .arg(format!("--socket={}", node.socket.display()))
+                        .arg("--port=0")
+                        .stdin(std::process::Stdio::null())
+                        .kill_on_drop(true);
+                    if let Some(log) = log
+                        && let Ok(err) = log.try_clone()
+                    {
+                        cmd.stdout(log).stderr(err);
+                    }
+                    match cmd.spawn() {
+                        Ok(mut child) => {
+                            tracing::info!("sharing device started");
+                            tokio::select! {
+                                _ = stop.wait_for(|s| *s) => return,
+                                status = child.wait() => {
+                                    tracing::warn!(?status, "sharing device stopped");
+                                }
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "could not start the sharing device"),
+                    }
+                    Duration::from_secs(5)
+                }
+            }
+        };
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
 impl Daemon {
     /// A new link for deck `id` (the caller has checked it's the owner).
     pub(crate) fn create_deck_link(&self, id: String, expires_ms: i64) -> Result<(DeckShare, u16)> {
@@ -236,9 +305,32 @@ impl Daemon {
             .revoke(id)
     }
 
-    /// Whether links may use Tailscale (its DNS name, Funnel).
-    pub(crate) fn deck_share_tailscale(&self) -> bool {
-        self.deck_shares.get().is_some_and(|s| s.tailscale)
+    /// The sharing device ("styrman-share"), once it's set up. Deck links never use
+    /// the Mac's own Tailscale device: Funnel on it made its name public.
+    pub(crate) fn deck_share_node(&self) -> Option<styr_core::tailscale::Node> {
+        let store = self.deck_shares.get().filter(|s| s.tailscale)?;
+        share_node(&store.node_dir)
+    }
+
+    /// A link's base URL and Funnel state ("on", "off" or "unknown").
+    pub(crate) fn deck_link_base(&self, port: u16) -> (String, &'static str) {
+        let local = format!("http://127.0.0.1:{port}");
+        if !self.deck_shares.get().is_some_and(|s| s.tailscale) {
+            return (local, "unknown");
+        }
+        // Not set up yet: the app offers to turn it on and gets the setup step.
+        let Some(node) = self.deck_share_node() else {
+            return (local, "off");
+        };
+        let Some(dns) = node.state().and_then(|s| s.dns_name) else {
+            return (local, "unknown");
+        };
+        let funnel = match styr_core::tailscale::funnel_on(&node, FUNNEL_PORT) {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        };
+        (format!("https://{dns}:{FUNNEL_PORT}"), funnel)
     }
 
     /// The share listener's local port, when it runs.
@@ -264,7 +356,9 @@ impl Daemon {
         match req {
             IpcRequest::DeckShare { id, expires_ms } => {
                 let (share, port) = self.create_deck_link(id, expires_ms)?;
-                Ok(IpcResponse::DeckShared { share, port })
+                let (base, _) = self.deck_link_base(port);
+                let url = share.token.as_ref().map(|token| format!("{base}/s/{token}"));
+                Ok(IpcResponse::DeckShared { share, port, url })
             }
             IpcRequest::DeckUnshare { id } => {
                 self.revoke_deck_links(&id)?;
@@ -298,13 +392,20 @@ pub(crate) async fn start(
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port());
     let store = match ShareStore::load(dir, port) {
-        Ok(store) => ShareStore { tailscale, ..store },
+        Ok(store) => ShareStore {
+            tailscale,
+            node_dir: dir.join(NODE_DIR),
+            ..store
+        },
         Err(error) => {
             tracing::warn!(%error, "could not load deck share store");
             return None;
         }
     };
     let _ = daemon.deck_shares.set(store);
+    if tailscale {
+        tokio::spawn(run_share_node(dir.join(NODE_DIR), stop.clone()));
+    }
     let listener = listener?;
     let app = router(daemon);
     Some(tokio::spawn(async move {

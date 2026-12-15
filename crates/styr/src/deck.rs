@@ -31,7 +31,8 @@ pub(crate) enum DeckCmd {
         /// Link lifetime in hours or days (up to 30 days).
         #[arg(long, default_value = "7d", value_parser = parse_expiry)]
         expires: i64,
-        /// Public base URL. Defaults to the machine's Tailscale DNS name.
+        /// Public base URL. Defaults to the sharing device's Tailscale name
+        /// (`styr deck share-node`), else a link that works on this Mac only.
         #[arg(long, value_name = "URL")]
         base_url: Option<String>,
         #[arg(long)]
@@ -44,6 +45,10 @@ pub(crate) enum DeckCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Set up the sharing device once, so links also work from outside: a
+    /// separate Tailscale device ("styrman-share") with Funnel on. The Mac's own
+    /// Tailscale device is never put on the internet.
+    ShareNode,
 }
 
 fn state(s: DeckState) -> &'static str {
@@ -172,6 +177,7 @@ pub(crate) fn run(
         }) => {
             share(id, expires, base_url, json)?;
         }
+        Some(DeckCmd::ShareNode) => share_node()?,
         Some(DeckCmd::Unshare { id }) => {
             let Response::Ok = call(Request::DeckUnshare { id })? else {
                 bail!("unexpected response");
@@ -236,7 +242,7 @@ fn share(id: String, expires: i64, base_url: Option<String>, json: bool) -> Resu
         super::launch_id().is_none(),
         "only the machine owner may share decks (run it from your own shell, outside an agent session)"
     );
-    let Response::DeckShared { share, port } = call(Request::DeckShare {
+    let Response::DeckShared { share, port, url } = call(Request::DeckShare {
         id,
         expires_ms: now_ms() + expires,
     })?
@@ -247,15 +253,10 @@ fn share(id: String, expires: i64, base_url: Option<String>, json: bool) -> Resu
         .token
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("daemon omitted the link token"))?;
-    let local = format!("http://127.0.0.1:{port}");
-    let base = base_url
-        .or_else(|| {
-            let cli = styr_core::tailscale::cli()?;
-            let dns = styr_core::tailscale::state(&cli)?.dns_name?;
-            Some(format!("https://{dns}:8443"))
-        })
-        .unwrap_or_else(|| local.clone());
-    let url = format!("{}/s/{token}", base.trim_end_matches('/'));
+    let url = match base_url {
+        Some(base) => format!("{}/s/{token}", base.trim_end_matches('/')),
+        None => url.unwrap_or_else(|| format!("http://127.0.0.1:{port}/s/{token}")),
+    };
     if json {
         println!(
             "{}",
@@ -267,8 +268,68 @@ fn share(id: String, expires: i64, base_url: Option<String>, json: bool) -> Resu
     } else {
         println!("{url}");
     }
-    eprintln!("tailscale funnel --bg --https=8443 {local}");
-    eprintln!("The link works while the deck is open, the Mac is awake and Funnel is on.");
+    if url.starts_with("http://127.0.0.1") {
+        eprintln!("This link works on this Mac only. For links from outside, run `styr deck share-node` once.");
+    } else {
+        eprintln!("The link works while the deck is open and the Mac is awake.");
+    }
+    Ok(())
+}
+
+/// Make the sharing device's folder (the daemon then starts its `tailscaled`), log
+/// it in to the tailnet and turn Funnel on for it.
+fn share_node() -> Result<()> {
+    use styr_core::tailscale::{Node, SHARE_HOSTNAME, daemon_binaries, enable_funnel};
+    anyhow::ensure!(
+        super::launch_id().is_none(),
+        "only the machine owner may set up deck sharing (run it from your own shell, outside an agent session)"
+    );
+    let (_, cli) = daemon_binaries().ok_or_else(|| {
+        anyhow::anyhow!("needs the open-source Tailscale daemon: `brew install tailscale`")
+    })?;
+    let Response::DeckShares { port: Some(port), .. } = call(Request::DeckShares)? else {
+        bail!("the deck share listener isn't running");
+    };
+    let dir = styr_core::paths::Paths::resolve().data_dir.join("share-node");
+    std::fs::create_dir_all(&dir)?;
+    let node = Node {
+        cli,
+        socket: dir.join("tailscaled.sock"),
+    };
+    eprintln!("Starting the sharing device…");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while !node.socket.exists() {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "the daemon didn't start the sharing device; see {}",
+            dir.join("tailscaled.log").display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    if node.state().is_none_or(|s| s.backend != "Running") {
+        eprintln!("Log the sharing device in to your tailnet (open the link Tailscale prints):");
+        let status = node
+            .command()
+            .args(["up", &format!("--hostname={SHARE_HOSTNAME}")])
+            .status()?;
+        anyhow::ensure!(status.success(), "tailscale up failed");
+    }
+    match enable_funnel(&node, 8443, &format!("http://127.0.0.1:{port}")) {
+        Ok(()) => {}
+        Err((message, url)) => {
+            eprintln!("{message}");
+            if let Some(url) = url {
+                eprintln!("Allow Funnel for the sharing device here, then run this again: {url}");
+            }
+            bail!("Funnel isn't on yet");
+        }
+    }
+    let name = node
+        .state()
+        .and_then(|s| s.dns_name)
+        .unwrap_or_else(|| SHARE_HOSTNAME.into());
+    println!("Deck links now use https://{name}:8443 and work from outside.");
     Ok(())
 }
 

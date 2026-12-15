@@ -774,6 +774,9 @@ pub enum Response {
     DeckShared {
         share: DeckShare,
         port: u16,
+        /// The full link, on the sharing device when it's set up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     DeckShares {
         shares: Vec<DeckShare>,

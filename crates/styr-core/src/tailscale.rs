@@ -166,6 +166,46 @@ fn run_for(mut cmd: Command, limit: Duration) -> Option<(bool, String)> {
     Some((ok, text))
 }
 
+/// A Tailscale device run by its own `tailscaled` (userspace networking), reached
+/// through its socket. Deck links use one ("styrman-share") so that Funnel never
+/// goes on for the Mac's own device: Funnel makes a device's name resolve to
+/// Tailscale's public servers, which cut phones off from the Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    /// The open-source `tailscale` CLI (the Mac app's CLI ignores `--socket`).
+    pub cli: PathBuf,
+    pub socket: PathBuf,
+}
+
+/// Name of the sharing device in the tailnet.
+pub const SHARE_HOSTNAME: &str = "styrman-share";
+
+/// `tailscaled` and its CLI from a Homebrew or manual install.
+pub fn daemon_binaries() -> Option<(PathBuf, PathBuf)> {
+    ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/usr/sbin"]
+        .iter()
+        .map(PathBuf::from)
+        .find_map(|dir| {
+            let (daemon, cli) = (dir.join("tailscaled"), dir.join("tailscale"));
+            (daemon.is_file() && cli.is_file()).then_some((daemon, cli))
+        })
+}
+
+impl Node {
+    pub fn command(&self) -> Command {
+        let mut c = command(&self.cli);
+        c.arg(format!("--socket={}", self.socket.display()));
+        c
+    }
+
+    pub fn state(&self) -> Option<State> {
+        let mut c = self.command();
+        c.args(["status", "--json"]);
+        let (_, text) = run_for(c, Duration::from_secs(5))?;
+        parse_state(text.find('{').map(|i| &text[i..])?.as_bytes())
+    }
+}
+
 /// Whether `tailscale funnel status --json` shows Funnel on for `https_port`.
 pub fn parse_funnel_on(json: &[u8], https_port: u16) -> Option<bool> {
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
@@ -178,8 +218,8 @@ pub fn parse_funnel_on(json: &[u8], https_port: u16) -> Option<bool> {
 }
 
 /// Funnel on `https_port`: `Some(true/false)`, or `None` when it can't be told.
-pub fn funnel_on(cli: &PathBuf, https_port: u16) -> Option<bool> {
-    let mut c = command(cli);
+pub fn funnel_on(node: &Node, https_port: u16) -> Option<bool> {
+    let mut c = node.command();
     c.args(["funnel", "status", "--json"]);
     let (ok, text) = run_for(c, Duration::from_secs(5))?;
     // A version warning can precede the JSON.
@@ -190,8 +230,8 @@ pub fn funnel_on(cli: &PathBuf, https_port: u16) -> Option<bool> {
 /// Turn Funnel on: `https_port` on the internet → `target` (a local URL).
 /// On failure: Tailscale's message and, when the tailnet admin must allow
 /// Funnel first, the page that does it.
-pub fn enable_funnel(cli: &PathBuf, https_port: u16, target: &str) -> Result<(), (String, Option<String>)> {
-    let mut c = command(cli);
+pub fn enable_funnel(node: &Node, https_port: u16, target: &str) -> Result<(), (String, Option<String>)> {
+    let mut c = node.command();
     c.args(["funnel", "--bg", &format!("--https={https_port}"), target]);
     let Some((ok, text)) = run_for(c, Duration::from_secs(20)) else {
         return Err(("couldn't run tailscale".into(), None));

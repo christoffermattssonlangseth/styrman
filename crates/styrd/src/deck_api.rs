@@ -187,30 +187,11 @@ pub(super) async fn share(
             Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
         };
         let token = share.token.clone().unwrap_or_default();
-        let cli = st
-            .daemon
-            .deck_share_tailscale()
-            .then(styr_core::tailscale::cli)
-            .flatten();
-        let dns = cli
-            .as_ref()
-            .and_then(|cli| styr_core::tailscale::state(cli))
-            .and_then(|s| s.dns_name);
-        let funnel = cli
-            .as_ref()
-            .and_then(|cli| styr_core::tailscale::funnel_on(cli, crate::daemon::deck_share::FUNNEL_PORT));
-        let base = match &dns {
-            Some(dns) => format!("https://{dns}:{}", crate::daemon::deck_share::FUNNEL_PORT),
-            None => format!("http://127.0.0.1:{port}"),
-        };
+        let (base, funnel) = st.daemon.deck_link_base(port);
         Json(serde_json::json!({
             "url": format!("{base}/s/{token}"),
             "expires_ms": share.expires_ms,
-            "funnel": match (dns.is_some(), funnel) {
-                (true, Some(true)) => "on",
-                (true, Some(false)) => "off",
-                _ => "unknown",
-            },
+            "funnel": funnel,
         }))
         .into_response()
     })
@@ -241,15 +222,20 @@ pub(super) async fn funnel(State(st): State<AppState>, headers: HeaderMap) -> Re
     let Some(port) = st.daemon.deck_share_port() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "the deck share listener isn't running");
     };
-    let tailscale = st.daemon.deck_share_tailscale();
+    let node = st.daemon.deck_share_node();
     tokio::task::spawn_blocking(move || {
-        let Some(cli) = tailscale.then(styr_core::tailscale::cli).flatten() else {
-            return error(StatusCode::CONFLICT, "Tailscale isn't available on the Mac");
+        // Only ever the sharing device: Funnel on the Mac's own device made its
+        // name public and cut phones off.
+        let Some(node) = node else {
+            return error(
+                StatusCode::CONFLICT,
+                "Links from outside need Styrman's sharing device. On the Mac, run `styr deck share-node` once.",
+            );
         };
         let target = format!("http://127.0.0.1:{port}");
-        match styr_core::tailscale::enable_funnel(&cli, crate::daemon::deck_share::FUNNEL_PORT, &target) {
+        match styr_core::tailscale::enable_funnel(&node, crate::daemon::deck_share::FUNNEL_PORT, &target) {
             Ok(()) => {
-                tracing::info!("funnel turned on for deck links");
+                tracing::info!("funnel turned on for deck links on the sharing device");
                 Json(serde_json::json!({"funnel": "on"})).into_response()
             }
             Err((message, url)) => (

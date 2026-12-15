@@ -88,9 +88,9 @@ result packages.
 
 From the app: open the deck and tap the share button, or long-press its card and
 choose **Share link…** (**Stop sharing** revokes its links). Only the machine's owner
-can (any paired phone in personal mode, an owner in team mode). If Tailscale Funnel
-is off, the app offers to turn it on; the first time, Tailscale may ask the tailnet
-admin to allow Funnel, and the app opens that page.
+can (any paired phone in personal mode, an owner in team mode). Until the sharing
+device below is set up, links work on the Mac only; the app then says so and
+points to the setup step.
 
 From the machine owner's shell, or a terminal opened from the app, use the ID of a
 deck that isn't cancelled. Agent sessions are refused, also when an agent runs
@@ -100,21 +100,29 @@ inside such a terminal.
 styr deck share <id> [--expires 7d] [--base-url URL] [--json]
 styr deck shares [--json]
 styr deck unshare <id>
+styr deck share-node
 ```
 
-The share command prints a browser link and a Tailscale Funnel command. Run
-the Funnel command on the Mac that runs the daemon.
+### Links from outside: the sharing device
 
-```sh
-tailscale funnel --bg --https=8443 http://127.0.0.1:4722
-```
+Links from outside go through a separate Tailscale device, `styrman-share`, with
+Funnel on. Funnel is never turned on for the Mac's own Tailscale device: that
+makes the Mac's name resolve to Tailscale's public servers, and phones that look
+it up outside the tailnet can no longer reach the daemon.
 
-Funnel forwards to the separate deck share listener on `127.0.0.1`. Set
-`STYR_SHARE_PORT` in the daemon's environment to change its port. The CLI
-prints the command with the daemon's actual port. By default the link uses
-the machine's Tailscale DNS name and HTTPS port 8443 when available, with a
-loopback URL as the fallback. Supply `--base-url` to specify the public URL.
-Keep the Mac awake and Funnel running while people label.
+Set it up once with `styr deck share-node` (needs the open-source daemon:
+`brew install tailscale`). It makes `share-node/` in the data dir; the daemon then
+keeps a `tailscaled` with userspace networking running for it (no extra network
+interface on the Mac). The command logs the device in to the tailnet (open the
+link it prints) and turns Funnel on for port 8443, forwarding to the deck share
+listener on `127.0.0.1` (`STYR_SHARE_PORT` changes its port). The first time,
+the tailnet admin may have to allow Funnel for the device; the command prints
+that page. Limit the Funnel permission in the tailnet policy to `styrman-share`.
+
+Links then use `https://styrman-share.<tailnet>.ts.net:8443`, or `--base-url` if
+given. Keep the Mac awake while people label. To stop all outside access, delete
+`share-node/` and restart the daemon, or
+remove the device in the Tailscale admin console.
 
 Anyone with the link can open the deck in a browser, type their name and
 label it by swiping, tapping the buttons or using the arrow keys (Z undoes, C
