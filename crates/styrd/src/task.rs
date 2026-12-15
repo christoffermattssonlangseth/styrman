@@ -1073,7 +1073,16 @@ impl Daemon {
         let _operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
         let (answers, notice, count) = if r.task.is_none() {
-            let (answers, notice, _, count) = self.legacy_task_answers(&r, true);
+            let (mut answers, notice, _, count) = self.legacy_task_answers(&r, true);
+            // On a reviewer deck, show this person their own labels only.
+            let mine = super::deck::app_reviewer_by(&self.lock().store, &r.reviewers, person);
+            if let Some(by) = mine {
+                answers = self
+                    .deck_labels_by(&r.id, &by)?
+                    .into_iter()
+                    .map(|(id, label)| (id, Value::String(label)))
+                    .collect();
+            }
             (answers, notice, count)
         } else {
             let answers = r.current();
@@ -1087,7 +1096,7 @@ impl Daemon {
             r.summary_with_count(&g.store, count)?
         };
         summary.notice = notice;
-        self.close_observed(&mut r, answers.len())?;
+        self.close_observed(&mut r, count)?;
         Ok(TaskDetail {
             summary,
             answers,
@@ -1320,7 +1329,8 @@ impl Daemon {
             };
             let person = fresh_person.as_ref();
             ensure!(r.visible(&g.store, person)?, "no task");
-            let by = person.map(|p| p.name.clone()).unwrap_or(device_name);
+            let by = super::deck::app_reviewer_by(&g.store, &r.reviewers, person)
+                .unwrap_or_else(|| person.map(|p| p.name.clone()).unwrap_or(device_name));
             ensure!(
                 !r.is_human_task() || person.is_none_or(|p| p.role >= Role::Member),
                 "viewers cannot answer"
@@ -3702,6 +3712,46 @@ mod tests {
         );
         assert!(d.answer_deck(&task.id, "s", UNSET, "phone").is_err());
         assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Done);
+    }
+
+    #[test]
+    fn the_owners_app_answers_count_under_their_reviewer_name() {
+        let (root, d) = setup();
+        let path = folder(
+            root.path(),
+            "reviewed",
+            json!([{"id":"a","image":"x.png"},{"id":"b","image":"x.png"}]),
+        );
+        std::fs::write(
+            path.join("deck.json"),
+            r#"{"title":"Spots","reviewers":["Marco","Christoffer"]}"#,
+        )
+        .unwrap();
+        let deck = d.create_deck(&path, labels()).unwrap();
+        d.answer_deck(&deck.id, "a", "yes", "Marco (link)").unwrap();
+        // Without a name the app sees everyone's labels and answers as the phone.
+        assert_eq!(d.app_deck_by(&deck.id, None), None);
+        assert_eq!(d.task_detail(&deck.id, None).unwrap().answers.len(), 1);
+
+        d.set_my_name("christoffer").unwrap();
+        assert_eq!(d.app_deck_by(&deck.id, None).as_deref(), Some("Christoffer (link)"));
+        // Only the owner's own labels: Marco's "a" isn't theirs.
+        assert!(d.task_detail(&deck.id, None).unwrap().answers.is_empty());
+        let mine = d.deck_detail_for(&deck.id, Some("Christoffer (link)")).unwrap();
+        assert!(mine.items.iter().all(|i| i.label.is_none()));
+        d.task_answer(&deck.id, answer("a", json!("no")), "phone", None).unwrap();
+        d.task_answer(&deck.id, answer("b", json!("yes")), "phone", None).unwrap();
+        let status = d.deck_status(&deck.id).unwrap();
+        assert_eq!(status.pending, Some(vec!["Marco".to_string()]));
+        assert_eq!(status.state, DeckState::Open);
+        assert_eq!(d.task_detail(&deck.id, None).unwrap().answers.len(), 2);
+
+        // A name that isn't on the list changes nothing.
+        d.set_my_name("Someone").unwrap();
+        assert_eq!(d.app_deck_by(&deck.id, None), None);
+        assert!(d.set_my_name(&"x".repeat(41)).is_err());
+        d.set_my_name("off").unwrap();
+        assert_eq!(d.my_name().unwrap(), None);
     }
 
     #[test]

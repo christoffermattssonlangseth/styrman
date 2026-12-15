@@ -4631,6 +4631,16 @@ impl Daemon {
                 .map_or(Ok(()), |t| self.set_brief_time(&t))
                 .and_then(|()| self.brief_time())
                 .map(|time| Response::BriefTime { time }),
+            Request::MyName { name } => (|| {
+                if let Some(name) = name {
+                    anyhow::ensure!(
+                        self.caller_is_owner(peer_pid),
+                        "only the machine owner may set their name (run it from your own shell, outside an agent session)"
+                    );
+                    self.set_my_name(&name)?;
+                }
+                self.my_name().map(|name| Response::MyName { name })
+            })(),
             Request::Mail { launch_id, request } => self.handle_mail(peer_pid, launch_id, request).await,
             Request::MorningBrief { since_ms, include_mail } => {
                 self.morning_brief_with_mail(since_ms, None, include_mail && self.mail_peer_is_human(peer_pid))

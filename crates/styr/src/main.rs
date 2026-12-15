@@ -180,7 +180,9 @@ enum Cmd {
     },
     /// Settings: `styr config agent-watch on|all|off` (check new agent versions on
     /// their own; `all` also pushes passing checks); `styr config brief-time 08:00|off`
-    /// (a daily morning-brief push); `styr config sizes [--stats]` (the model each
+    /// (a daily morning-brief push); `styr config my-name <name>|off` (your app
+    /// answers count as yours on decks that list you as a reviewer); `styr config
+    /// sizes [--stats]` (the model each
     /// task size gets, per agent, and how sized runs went); `styr config size
     /// <agent> <small|medium|large> <model|default> [effort]` (change one; `styr
     /// config size <agent|all> reset` puts the defaults back); `styr config routing
@@ -3291,8 +3293,23 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             }
             Ok(())
         }
+        "my-name" => {
+            let name = value.map(str::to_owned);
+            let Response::MyName { name } = call(Request::MyName { name })? else {
+                anyhow::bail!("unexpected reply from styrd");
+            };
+            match name {
+                Some(n) => println!(
+                    "my-name: {n} (on decks that list {n} as a reviewer, your app answers count as theirs; styr config my-name off)"
+                ),
+                None => println!(
+                    "my-name: not set (styr config my-name <name> makes your app answers count on decks that list you as a reviewer)"
+                ),
+            }
+            Ok(())
+        }
         other => anyhow::bail!(
-            "unknown setting '{other}' (known: agent-watch, brief-time, sizes, size, routing, usage)"
+            "unknown setting '{other}' (known: agent-watch, brief-time, my-name, sizes, size, routing, usage)"
         ),
     }
 }

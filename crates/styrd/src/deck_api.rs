@@ -38,10 +38,16 @@ pub(super) async fn detail(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = authed(&st, &headers, Need::Read, None) {
-        return r;
-    }
-    match tokio::task::spawn_blocking(move || st.daemon.deck_detail(&id)).await {
+    let (_, person) = match authed(&st, &headers, Need::Read, None) {
+        Ok(auth) => auth,
+        Err(r) => return r,
+    };
+    match tokio::task::spawn_blocking(move || {
+        let by = st.daemon.app_deck_by(&id, person.as_ref());
+        st.daemon.deck_detail_for(&id, by.as_deref())
+    })
+    .await
+    {
         Ok(Ok(d)) => Json(d).into_response(),
         _ => error(StatusCode::NOT_FOUND, "deck not found"),
     }
@@ -83,11 +89,11 @@ pub(super) async fn answer(
         Ok(auth) => auth,
         Err(r) => return r,
     };
-    let by = match &person {
-        Some(p) => p.name.clone(),
-        None => st.daemon.deck_device_name(&device),
-    };
     tokio::task::spawn_blocking(move || {
+        let by = st.daemon.app_deck_by(&id, person.as_ref()).unwrap_or_else(|| match &person {
+            Some(p) => p.name.clone(),
+            None => st.daemon.deck_device_name(&device),
+        });
         if person
             .as_ref()
             .is_some_and(|p| p.role < crate::policy::Role::Member)

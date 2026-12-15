@@ -439,6 +439,67 @@ impl Record {
     }
 }
 
+/// `styr config my-name`: the owner's own name, for decks with reviewers.
+const MY_NAME_KEY: &str = "my_name";
+
+/// Whose answers the app gives on a deck with reviewers: the linked person (team
+/// mode) or the owner's name (`styr config my-name`, personal mode), when that name
+/// is on the deck's reviewer list. Their app answers then go under the same `by`
+/// as their link answers ("Christoffer (link)"), so both count as one reviewer and
+/// the app shows only their own labels. `None`: the app's usual name.
+pub(super) fn app_reviewer_by(
+    store: &crate::store::Store,
+    reviewers: &[String],
+    person: Option<&crate::policy::Person>,
+) -> Option<String> {
+    if reviewers.is_empty() {
+        return None;
+    }
+    let name = match person {
+        Some(p) => p.name.clone(),
+        None => store.meta(MY_NAME_KEY).ok().flatten()?,
+    };
+    reviewers
+        .iter()
+        .find(|r| r.to_lowercase() == name.trim().to_lowercase())
+        .map(|r| styr_core::deck::link_by(r))
+}
+
+impl Daemon {
+    pub fn my_name(&self) -> Result<Option<String>> {
+        self.lock().store.meta(MY_NAME_KEY)
+    }
+
+    /// A name (1–40 characters), or `"off"` to clear it.
+    pub fn set_my_name(&self, name: &str) -> Result<()> {
+        let mut g = self.lock();
+        if matches!(name.trim(), "off" | "") {
+            return g.store.delete_meta(MY_NAME_KEY);
+        }
+        let name = styr_core::deck::annotator_name(name)
+            .ok_or_else(|| anyhow::anyhow!("a name is 1–40 characters"))?;
+        g.store.set_meta(MY_NAME_KEY, &name)
+    }
+
+    /// The app's `by` for deck `id`: see [`app_reviewer_by`].
+    pub(crate) fn app_deck_by(&self, id: &str, person: Option<&crate::policy::Person>) -> Option<String> {
+        let r = self.deck_record(id).ok()?;
+        app_reviewer_by(&self.lock().store, &r.reviewers, person)
+    }
+
+    /// [`Daemon::deck_detail`], with only `by`'s own labels when given.
+    pub fn deck_detail_for(&self, id: &str, by: Option<&str>) -> Result<DeckDetail> {
+        let mut d = self.deck_detail(id)?;
+        if let Some(by) = by {
+            let mine = self.deck_labels_by(id, by)?;
+            for item in &mut d.items {
+                item.label = mine.get(&item.id).cloned();
+            }
+        }
+        Ok(d)
+    }
+}
+
 /// The answered count a deck's state and progress go by. Without reviewers: cards
 /// with anyone's answer (`any`). With reviewers: the listed reviewers' answered
 /// cards on average, rounded down, so it reaches the total, and the deck counts as

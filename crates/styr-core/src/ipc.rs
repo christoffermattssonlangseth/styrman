@@ -334,6 +334,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         time: Option<String>,
     },
+    /// The owner's own name for decks with reviewers (`styr config my-name`):
+    /// `Some(name)` or `Some("off")` sets it, `None` only reads it.
+    MyName {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Delete sessions and their history.
     ForgetSessions {
         ids: Vec<SessionId>,
@@ -896,6 +902,11 @@ pub enum Response {
     BriefTime {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         time: Option<String>,
+    },
+    /// The owner's name for decks with reviewers, or `None`: not set.
+    MyName {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     Budget {
         budget: crate::budget::Budget,
