@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// Morning brief: one card a day of what every agent did since you last looked,
 /// what waits for you and what broke; each row opens what it's about. Not the
@@ -6,6 +9,7 @@ import SwiftUI
 struct MorningBriefView: View {
     @Environment(Machines.self) private var machines
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     /// Open a session (its approval or question shows there).
     var open: (String, DaemonConnection) -> Void = { _, _ in }
     /// Open a card deck.
@@ -22,6 +26,7 @@ struct MorningBriefView: View {
     private var several: Bool { briefs.count > 1 }
 
     var body: some View {
+        let showMailbox = Set(briefs.flatMap { $0.brief.mail.map(\.account) }).count > 1
         List {
             if briefs.isEmpty {
                 ContentUnavailableView(
@@ -32,7 +37,7 @@ struct MorningBriefView: View {
                 .listRowBackground(Color.clear)
             }
             ForEach(Array(briefs.enumerated()), id: \.offset) { _, entry in
-                content(entry.brief, on: entry.connection)
+                content(entry.brief, on: entry.connection, showMailbox: showMailbox)
             }
         }
         .navigationTitle("Morning brief")
@@ -61,7 +66,7 @@ struct MorningBriefView: View {
     }
 
     @ViewBuilder
-    private func content(_ brief: MorningBrief, on c: DaemonConnection) -> some View {
+    private func content(_ brief: MorningBrief, on c: DaemonConnection, showMailbox: Bool) -> some View {
         Section {
             VStack(alignment: .leading, spacing: 4) {
                 if brief.jobsHeadline != nil {
@@ -112,6 +117,13 @@ struct MorningBriefView: View {
                             open(s, c)
                         }
                     }
+                }
+            }
+        }
+        if !brief.mail.isEmpty {
+            Section("Mail") {
+                ForEach(Array(brief.mail.enumerated()), id: \.offset) { _, message in
+                    mailRow(message, showMailbox: showMailbox, now: brief.untilMs)
                 }
             }
         }
@@ -176,6 +188,51 @@ struct MorningBriefView: View {
         }
         .buttonStyle(.plain)
         .disabled(action == nil)
+    }
+
+    private func mailRow(_ message: MailNeed, showMailbox: Bool, now: Int64) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "envelope")
+                .foregroundStyle(Theme.attention)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: message.sender)
+                    .font(.body)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Text(verbatim: message.subject)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                if showMailbox {
+                    Text(verbatim: message.mailbox)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Text(ago(message.receivedMs, now: now))
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("Copy sender") { copyMailText(message.fromAddress) }
+            Button("Copy subject") { copyMailText(message.subject) }
+            if let url = message.gmailURL {
+                Button("Open in Gmail") { openURL(url) }
+            }
+        }
+    }
+
+    private func copyMailText(_ text: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
     }
 
     private func workRow(_ w: MorningBrief.Work, action: @escaping () -> Void) -> some View {

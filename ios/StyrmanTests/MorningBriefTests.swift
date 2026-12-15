@@ -30,8 +30,37 @@ struct MorningBriefTests {
         #expect(b.waiting.count == 2)
         #expect(b.waiting[1].symbol == "hand.raised")
         #expect(b.broke.first?.symbol == "arrow.triangle.2.circlepath")
+        #expect(b.mail.isEmpty)
         #expect(b.headline == "1 session worked, 2 waiting for you, 1 broke")
         #expect(MorningBrief.span(ms: b.untilMs - b.sinceMs) == "the last 16 hours")
+    }
+
+    @Test func mailRowsFollowDaemonOrder() throws {
+        let json = """
+        {"type": "morning_brief", "brief": {
+          "since_ms": 1000, "until_ms": 5000,
+          "mail": [
+            {"account": "gmail:me+work@example.test", "from_name": "Sofia", "from_address": "sofia@example.test",
+             "subject": "[Review](https://example.test)", "received_ms": 2000, "id": "z/#?%"},
+            {"account": "outlook:me@example.test", "from_name": "", "from_address": "alex@example.test",
+             "subject": "Follow up", "received_ms": 4000, "id": "a"}
+          ]
+        }}
+        """
+        guard case .morningBrief(let brief) = try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8)) else {
+            Issue.record("expected .morningBrief")
+            return
+        }
+        #expect(brief.mail.map(\.id) == ["z/#?%", "a"])
+        #expect(brief.mail.map(\.receivedMs) == [2000, 4000])
+        #expect(brief.mail.map(\.sender) == ["Sofia", "alex@example.test"])
+        #expect(brief.mail.map(\.mailbox) == ["me+work@example.test", "me@example.test"])
+        #expect(brief.mail.first?.subject == "[Review](https://example.test)")
+        #expect(brief.mail.first?.gmailURL?.absoluteString
+                == "https://mail.google.com/mail/u/?authuser=me%2Bwork%40example.test#all/z%2F%23%3F%25")
+        #expect(brief.mail.last?.gmailURL == nil)
+        #expect(!brief.isEmpty)
+        #expect(brief.headline == "2 emails need you")
     }
 
     @Test func nightsJoinTheBriefAndItsHeadline() throws {

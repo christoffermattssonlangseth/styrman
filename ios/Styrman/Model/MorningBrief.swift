@@ -15,6 +15,8 @@ struct MorningBrief: Codable, Equatable, Sendable {
     let nights: [Night]
     /// Open tasks for people in your queue, in due order (newer Macs; decoded only).
     var tasks: [TaskSummary] = []
+    /// Unread mail that needs the owner's attention, in daemon order.
+    var mail: [MailNeed] = []
 
     struct Night: Codable, Equatable, Sendable, Identifiable {
         let id: String
@@ -166,12 +168,16 @@ struct MorningBrief: Codable, Equatable, Sendable {
         nights = try c.decodeIfPresent(Lossy<Night>.self, forKey: .nights)?.values ?? []
         let extra = try decoder.container(keyedBy: ExtraKeys.self)
         tasks = (try? extra.decodeIfPresent(Lossy<TaskSummary>.self, forKey: .tasks))?.values ?? []
+        mail = (try? extra.decodeIfPresent(Lossy<MailNeed>.self, forKey: .mail))?.values ?? []
     }
 
     /// Decoded but not encoded (the app never sends a brief).
-    private enum ExtraKeys: String, CodingKey { case tasks }
+    private enum ExtraKeys: String, CodingKey { case tasks, mail }
 
-    var isEmpty: Bool { worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty && nights.isEmpty && tasks.isEmpty }
+    var isEmpty: Bool {
+        worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty
+            && nights.isEmpty && tasks.isEmpty && mail.isEmpty
+    }
 
     /// "4 sessions worked, 2 waiting for you, 1 broke", as the push says it.
     static func headline(worked: Int, waiting: Int, broke: Int) -> String {
@@ -195,7 +201,10 @@ struct MorningBrief: Codable, Equatable, Sendable {
 
     var headline: String {
         let activity = Self.headline(worked: worked.count, waiting: waiting.count, broke: broke.count)
-        let extra = ([jobsHeadline] + nights.map(\.headline)).compactMap { $0 }
+        var extra = ([jobsHeadline] + nights.map(\.headline)).compactMap { $0 }
+        if !mail.isEmpty {
+            extra.append(mail.count == 1 ? "1 email needs you" : "\(mail.count) emails need you")
+        }
         guard !extra.isEmpty else { return activity }
         let more = extra.joined(separator: " · ")
         return activity == "All quiet" ? more : "\(activity) · \(more)"
@@ -208,5 +217,36 @@ struct MorningBrief: Codable, Equatable, Sendable {
         let hours = Int((Double(ms) / 3_600_000).rounded())
         if hours < 48 { return "the last \(hours) hours" }
         return "the last \(hours / 24) days"
+    }
+}
+
+struct MailNeed: Codable, Equatable, Sendable {
+    let account: String
+    let fromName: String
+    let fromAddress: String
+    let subject: String
+    let receivedMs: Int64
+    let id: String
+
+    enum CodingKeys: String, CodingKey {
+        case account, subject, id
+        case fromName = "from_name"
+        case fromAddress = "from_address"
+        case receivedMs = "received_ms"
+    }
+
+    var sender: String { fromName.isEmpty ? fromAddress : fromName }
+
+    var mailbox: String {
+        guard let separator = account.firstIndex(of: ":") else { return account }
+        return String(account[account.index(after: separator)...])
+    }
+
+    var gmailURL: URL? {
+        guard account.hasPrefix("gmail:"), !mailbox.isEmpty, !id.isEmpty else { return nil }
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard let address = mailbox.addingPercentEncoding(withAllowedCharacters: unreserved),
+              let messageID = id.addingPercentEncoding(withAllowedCharacters: unreserved) else { return nil }
+        return URL(string: "https://mail.google.com/mail/u/?authuser=\(address)#all/\(messageID)")
     }
 }
