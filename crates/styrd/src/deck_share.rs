@@ -463,20 +463,18 @@ fn link_by(name: &str) -> String {
     styr_core::deck::link_by(name)
 }
 
-/// A typed name, checked: with a reviewer list it must be on it (ignoring case)
-/// and comes back spelled as listed.
+/// A typed name, checked. A name on the reviewer list (ignoring case) comes back
+/// spelled as listed; anyone else may add their own name and label too. Only the
+/// listed reviewers decide when the deck is done.
 fn annotator(reviewers: &[String], raw: &str) -> Result<String, Response> {
     let Some(name) = sanitize_name(raw) else {
         return Err((StatusCode::BAD_REQUEST, "name must be 1–40 characters").into_response());
     };
-    if reviewers.is_empty() {
-        return Ok(name);
-    }
-    reviewers
+    Ok(reviewers
         .iter()
         .find(|r| r.to_lowercase() == name.to_lowercase())
         .cloned()
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "that name isn't on this deck's list").into_response())
+        .unwrap_or(name))
 }
 
 fn not_found() -> Response {

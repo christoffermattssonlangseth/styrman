@@ -287,13 +287,12 @@
     });
   }
 
-  // With a reviewer list, pick a listed name; otherwise type one.
+  // A listed name comes back spelled as listed; anyone may also type their own.
   function listed(who) {
     var list = (deck && deck.reviewers) || [];
-    if (!list.length) return who;
     var w = (who || "").toLowerCase();
     for (var i = 0; i < list.length; i++) if (list[i].toLowerCase() === w) return list[i];
-    return null;
+    return who;
   }
 
   function askName() {
@@ -301,7 +300,8 @@
     var box = $("name-list");
     box.textContent = "";
     box.hidden = !list.length;
-    $("name-form").hidden = !!list.length;
+    $("name-form").hidden = false;
+    $("name-input").placeholder = list.length ? "Someone else? Your name" : "Your name";
     list.forEach(function (n) {
       var b = document.createElement("button");
       b.type = "button";
@@ -310,10 +310,8 @@
       box.appendChild(b);
     });
     show("name-view");
-    if (!list.length) {
-      $("name-input").value = name || "";
-      $("name-input").focus();
-    }
+    $("name-input").value = list.length ? "" : name || "";
+    if (!list.length) $("name-input").focus();
   }
 
   function load() {

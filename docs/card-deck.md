@@ -129,9 +129,10 @@ label it by swiping, tapping the buttons or using the arrow keys (Z undoes, C
 shows the context image). Their answers land in `answers.jsonl` as
 `"by": "<name> (link)"`.
 
-With `reviewers` in `deck.json`, the page shows those names to pick from instead
-of a text box, and other names are refused (matching ignores case; answers use the
-listed spelling). `styr deck status <id>` then lists each annotator's progress
+With `reviewers` in `deck.json`, the page shows those names to pick from, plus a
+text box for anyone else to add their own name (matching a listed name ignores
+case; answers use the listed spelling). Extra people label like the others and
+show in the progress, but only the listed reviewers keep the deck open. `styr deck status <id>` then lists each annotator's progress
 (`by`, answered, total, done: every card has their own label, skips included) and
 `pending`, the reviewers not done yet, so a tool can wait for everyone.
 

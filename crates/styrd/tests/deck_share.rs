@@ -379,16 +379,16 @@ async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
 
     let d: Value = http.get(format!("{link}/deck")).send().await.unwrap().json().await.unwrap();
     assert_eq!(d["reviewers"], json!(["Anna", "Sam"]));
+    // Someone not on the list can add their own name and label too.
     let outsider = http.get(format!("{link}/deck?name=Eve")).send().await.unwrap();
-    assert_eq!(outsider.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(outsider.status(), StatusCode::OK);
     let post = |name: &str, id: &str, label: &str| {
         http.post(format!("{link}/answers"))
             .json(&json!({"id": id, "label": label, "name": name}))
             .send()
     };
-    assert_eq!(post("Eve", "a", "real").await.unwrap().status(), StatusCode::BAD_REQUEST);
     // Names match the list ignoring case and are written as listed.
-    for (name, id, label) in [("anna", "a", "real"), ("ANNA", "b", "skip"), ("Sam", "a", "false")] {
+    for (name, id, label) in [("Eve", "a", "real"), ("anna", "a", "real"), ("ANNA", "b", "skip"), ("Sam", "a", "false")] {
         assert_eq!(post(name, id, label).await.unwrap().status(), StatusCode::OK);
     }
     let log = fs::read_to_string(folder.join("answers.jsonl")).unwrap();
@@ -396,7 +396,7 @@ async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
         .lines()
         .map(|l| serde_json::from_str::<AnswerLine>(l).unwrap().by)
         .collect();
-    assert_eq!(bys, ["Anna (link)", "Anna (link)", "Sam (link)"]);
+    assert_eq!(bys, ["Eve (link)", "Anna (link)", "Anna (link)", "Sam (link)"]);
 
     let Response::Deck { deck: status } =
         client.call(&Request::DeckStatus { id: deck.id.clone() }).unwrap()
@@ -408,7 +408,11 @@ async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
         .iter()
         .map(|a| (a.by.as_str(), a.answered, a.total, a.done))
         .collect();
-    assert_eq!(progress, [("Anna (link)", 2, 2, true), ("Sam (link)", 1, 2, false)]);
+    // Eve shows in the progress but only the listed reviewers keep the deck open.
+    assert_eq!(
+        progress,
+        [("Anna (link)", 2, 2, true), ("Eve (link)", 1, 2, false), ("Sam (link)", 1, 2, false)]
+    );
     assert_eq!(status.pending, Some(vec!["Sam".to_string()]));
     // The plain deck list stays cheap: no per-annotator fields.
     let Response::Decks { decks } = client.call(&Request::DeckList).unwrap() else {
