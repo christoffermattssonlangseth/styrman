@@ -187,7 +187,7 @@ struct MacConversationView: View {
                             }
                         }
 
-                        // Working indicator + latest in-between remark
+                        // Working indicator (in-between remarks stay in their own rows)
                         if sum?.status == .working && terminalLook {
                             if let preview = tl.preview { ReplyText(raw: preview) }
                             TerminalCursor(agent: agent)
@@ -197,12 +197,6 @@ struct MacConversationView: View {
                                     .controlSize(.small)
                                 VStack(alignment: .leading, spacing: 4) {
                                     MacActivityLine(timeline: tl, cwd: sum?.cwd, fallback: sum?.activity)
-                                    if textFirst, let remark = TextRow.lastRemark(history.items), !remark.isEmpty {
-                                        Text(remark)
-                                            .font(.callout)
-                                            .foregroundStyle(.secondary.opacity(0.85))
-                                            .lineLimit(3)
-                                    }
                                 }
                             }
                             .padding(.vertical, 4)

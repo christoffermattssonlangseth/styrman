@@ -1259,8 +1259,7 @@ struct ConversationRows: View, Equatable {
             if status == .working {
                 // The live reply as it streams, in both looks (it smooths text coming in;
                 // the raw preview the terminal look drew instead flickered and jumped).
-                LiveConversationTail(timeline: timeline, agent: agent, cwd: cwd,
-                                     lastRemark: textFirst ? TextRow.lastRemark(history.items) : nil)
+                LiveConversationTail(timeline: timeline, agent: agent, cwd: cwd)
             }
             if !timeline.runningTasks.isEmpty {
                 RunningTasksLink(timeline: timeline, cwd: cwd).id("tasks")
@@ -3522,15 +3521,13 @@ private struct LiveConversationTail: View {
     let timeline: SessionTimeline
     let agent: AgentKind
     var cwd: String? = nil
-    /// Text first: the agent's latest remark of this turn, folded into the work
-    /// line once written. It stays here until the next one streams in, instead
-    /// of vanishing and popping back with each remark.
-    var lastRemark: String?
 
     var body: some View {
         let preview = timeline.preview
         if timeline.pending.isEmpty || preview != nil {
-            if let text = preview ?? lastRemark {
+            // Only text still streaming: a remark already written stays in its own
+            // row in the conversation (Text First keeps it), never a second copy here.
+            if let text = preview {
                 LivePreviewRow(text: text, agent: agent, sessionId: timeline.sessionId).id("preview")
             }
             if timeline.status != nil || preview == nil {
