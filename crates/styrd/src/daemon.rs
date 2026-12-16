@@ -5496,11 +5496,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("0.173.0");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy("/bin/sleep", dir.join("sleep")).unwrap();
-        let mut child = std::process::Command::new(dir.join("sleep"))
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = agent_replaced::spawn_stand_in(&dir);
         let native = NativeSessionRef::new(AgentKind::Codex, "moved");
         let update = SessionUpdate {
             cwd: Some(std::env::current_dir().unwrap()),

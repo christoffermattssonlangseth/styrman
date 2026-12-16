@@ -213,6 +213,36 @@ fn running_image_path(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf)))
 }
 
+/// Set in a stand-in agent's environment so its ignored test body idles.
+#[cfg(all(test, target_os = "macos"))]
+const STAND_IN_ENV: &str = "STYR_TEST_STAND_IN_AGENT";
+
+/// Start a stand-in agent program at `dir/sleep` that idles for 30 s: a copy of
+/// this test binary running only its ignored `stand_in_agent` test. Not a copy of
+/// `/bin/sleep`: macOS forbids running moved copies of its own programs, and
+/// checking them (while a test renames or deletes the folder) crashed syspolicyd,
+/// which stalled every program start on the Mac until it came back.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn spawn_stand_in(dir: &Path) -> std::process::Child {
+    std::fs::create_dir_all(dir).unwrap();
+    let exe = dir.join("sleep");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "daemon::agent_replaced::tests::real::stand_in_agent",
+            "--ignored",
+            "--test-threads=1",
+            "-q",
+        ])
+        .env(STAND_IN_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,14 +407,20 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod real {
         use super::*;
-        use std::process::Command;
 
         fn spawn_copy(dir: &Path) -> (std::process::Child, PathBuf) {
-            std::fs::create_dir_all(dir).unwrap();
-            let exe = dir.join("sleep");
-            std::fs::copy("/bin/sleep", &exe).unwrap();
-            let child = Command::new(&exe).arg("30").spawn().unwrap();
-            (child, exe)
+            let child = super::super::spawn_stand_in(dir);
+            (child, dir.join("sleep"))
+        }
+
+        /// Not a check: the body a copied test binary runs as a stand-in agent
+        /// (see `spawn_stand_in`).
+        #[test]
+        #[ignore]
+        fn stand_in_agent() {
+            if std::env::var_os(STAND_IN_ENV).is_some() {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
         }
 
         /// The process needs a moment to finish exec before its image is visible.
