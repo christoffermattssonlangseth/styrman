@@ -738,17 +738,6 @@ struct SessionListView: View {
         return Self.navigationOrder(groups, folded: folded, open: openHelpers, shut: shutHelpers)
     }
 
-    /// Session ids in list order, leaving out groups that are folded.
-    static func navigationOrder(_ groups: [(String, [SessionSummary])], folded: Set<String>,
-                                open: Set<String>, shut: Set<String>) -> [String] {
-        groups
-            .filter { !folded.contains($0.0) }
-            .flatMap { _, items in
-                SessionLine.lines(items, open: open, shut: shut).compactMap { line in
-                    if case .session(let s, _) = line { s.id } else { nil }
-                }
-            }
-    }
 
     /// The Mac's compact sidebar footer bar (with ⌘N, ⌘I, ⌘, and hover feedback).
     private var macBar: some View {
@@ -2623,5 +2612,19 @@ struct AnyLabelStyle: LabelStyle {
     let icon: Bool
     func makeBody(configuration: Configuration) -> some View {
         if icon { Label(configuration).labelStyle(.iconOnly) } else { Label(configuration).labelStyle(.titleAndIcon) }
+    }
+}
+
+extension SessionListView {
+    /// Session ids in list order, leaving out groups that are folded.
+    static func navigationOrder(_ groups: [(String, [SessionSummary])], folded: Set<String>,
+                                open: Set<String>, shut: Set<String>) -> [String] {
+        groups
+            .filter { !folded.contains($0.0) }
+            .flatMap { _, items in
+                SessionLine.lines(items, open: open, shut: shut).compactMap { line in
+                    if case .session(let s, _) = line { s.id } else { nil }
+                }
+            }
     }
 }
