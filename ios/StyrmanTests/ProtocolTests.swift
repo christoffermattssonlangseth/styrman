@@ -22,7 +22,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(try decode(SessionSummary.self, on).notifyReplies)
 
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","notify_replies_supported":true}"#)
-        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, let supported) = hello else {
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, let supported, _) = hello else {
             Issue.record("Expected hello")
             return
         }
@@ -181,21 +181,21 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func serverMessagesDecode() throws {
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac"}"#)
-        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _, let notifyRepliesSupported) = hello else { Issue.record("not hello"); return }
+        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _, let notifyRepliesSupported, _) = hello else { Issue.record("not hello"); return }
         #expect(!resumeSupported)
         #expect(!notifyRepliesSupported)
         #expect((p, d, h) == (1, "D", "mac"))
         #expect(w.isEmpty, "warnings are optional")
         #expect(!usageSupported)
         let warned = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","warnings":["Claude Code 2.2.0 hasn't been checked"]}"#)
-        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
         #expect(w2.count == 1)
         let fp = String(repeating: "ab", count: 32)
         let lanHello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","lan_urls":["wss://192.168.1.20:4720/v1/ws","wss://8.8.8.8:4720/v1/ws","ws://10.0.0.2:4720/v1/ws"],"lan_cert":"\#(fp)"}"#)
-        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
         #expect(lan?.urls.map(\.absoluteString) == ["wss://192.168.1.20:4720/v1/ws"], "only wss on private addresses")
         #expect(lan?.cert == fp)
-        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _, _) = hello else { return }
+        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _, _, _) = hello else { return }
         #expect(none == nil)
         let sessions = try decode(ServerMsg.self, #"""
         {"type":"sessions","sessions":[{"id":"01S","agent":"claude","native_id":"abc","cwd":"/Users/dev/work/styrman",
@@ -248,6 +248,25 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(obj["type"] as? String == "subscribe")
         #expect(obj["session"] as? String == "S")
         #expect(obj["since_seq"] as? Int == 4)
+        #expect(obj["tail"] == nil && obj["background"] == nil)
+    }
+
+    @Test func historyWindowsAreNegotiatedAndHaveIndependentCursors() throws {
+        let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"D","host":"Mac","history_windows_supported":true}"#)
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, let supported) = hello else {
+            Issue.record("Expected hello")
+            return
+        }
+        #expect(supported)
+        let request = try JSONEncoder().encode(ClientMsg.getHistoryPage(session: "S", beforeSeq: 78, limit: 128))
+        #expect(try JSONDecoder().decode([String: JSONValue].self, from: request) ==
+                ["type": .string("get_history_page"), "session": .string("S"), "before_seq": .number(78), "limit": .number(128)])
+        let window = try decode(ServerMsg.self, #"{"type":"history_window","session":"S","window_from_seq":78,"last_seq":99,"events":[],"complete":true}"#)
+        guard case .historyWindow("S", 78, 99, let events, true) = window else {
+            Issue.record("Expected newest window")
+            return
+        }
+        #expect(events.isEmpty)
     }
 
     /// Rust: ClientMsg::Command { session, command: Command::Rename { name } }
@@ -361,6 +380,73 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 @Suite @MainActor struct TimelineTests {
     private func events(_ kinds: [String]) throws -> [Event] {
         try kinds.enumerated().map { i, k in try decode(Event.self, event(UInt64(i + 1), k)) }
+    }
+
+    @Test func windowAndOlderPagesProduceTheSameTimelineAsForwardReplay() async throws {
+        let tool = #"{"name":"Bash","kind":"execute","title":"Run ls","input":{"command":"ls"}}"#
+        let full = try events([
+            #"{"type":"turn_started"}"#,
+            #"{"type":"user_message","text":"Earlier","origin":{"from":"remote"},"prompt_id":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"}"#,
+            #"{"type":"permission_requested","request":"r","tool":\#(tool),"options":[]}"#,
+            #"{"type":"reasoning","message":"old","text":"Earlier thought","mode":"delta"}"#,
+            #"{"type":"assistant_message","message":"m1","text":"Old reply","mode":"final"}"#,
+            #"{"type":"tool_call","call":"c","tool":\#(tool),"status":"pending"}"#,
+            #"{"type":"turn_started"}"#,
+            #"{"type":"user_message","text":"Current","origin":{"from":"terminal"}}"#,
+            #"{"type":"reasoning","message":"new","text":"New thought","mode":"delta"}"#,
+            #"{"type":"assistant_message","message":"m2","text":"Current reply","mode":"delta"}"#,
+            #"{"type":"tool_call","call":"c","tool":\#(tool),"status":"completed"}"#,
+            #"{"type":"permission_resolved","request":"r","outcome":{"outcome":"cancelled"},"by":{"by":"terminal"}}"#,
+            #"{"type":"assistant_message","message":"m2","text":" continues","mode":"delta"}"#,
+        ])
+        let expected = SessionTimeline(sessionId: "S")
+        expected.apply(full)
+        let opened = SessionTimeline(sessionId: "S")
+        let earlier = try #require(UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"))
+        opened.restore(id: earlier, text: "Earlier", unconfirmed: true)
+        opened.acceptWindow([full[2]] + Array(full[6..<10]), from: 7, through: 10)
+        opened.isLive = true
+        let pending = opened.addPending("Unrelated pending message", outbox: true)
+        #expect(opened.loaded && opened.historyBefore == 7)
+        #expect(opened.openPermissions.map(\.request) == ["r"])
+        #expect(opened.activeFollowUpTurn == 7)
+        let earlierFollowUp = FollowUpDraft(text: "Follow up", turnStart: 1)
+        #expect(opened.followUpCompletion(for: earlierFollowUp, summary: nil) == nil)
+        opened.apply(Array(full[10...]))
+        #expect(opened.openPermissions.isEmpty)
+        await opened.prependHistory(Array(full[3..<6]), before: 7, next: 4)
+        #expect(opened.lastSeq == 13 && opened.isLive)
+        #expect(opened.openPermissions.isEmpty)
+        #expect(opened.pending.map(\.id) == [earlier, pending])
+        await opened.prependHistory(Array(full[..<3]), before: 4, next: 1)
+        #expect(opened.historyBefore == nil && opened.lastSeq == 13)
+        #expect(opened.items == expected.items)
+        #expect(opened.pending.map(\.id) == [pending])
+        #expect(opened.openPermissions == expected.openPermissions)
+        #expect(opened.followUpCompletion(for: earlierFollowUp, summary: nil) ==
+                .init(replyID: "5", outcome: .interrupted))
+        #expect(opened.conversationHistory.rows.map(\.id) == expected.conversationHistory.rows.map(\.id))
+        #expect(opened.textRows(working: true).map(\.id) == expected.textRows(working: true).map(\.id))
+        #expect(opened.items.compactMap { item in
+            if case .reasoning(_, let notes) = item { return notes }
+            return nil
+        } == [["Earlier thought"], ["New thought"]])
+    }
+
+    @Test func olderPromptEchoWithoutAnIDOnlyReconcilesPromptsPendingAtOpen() async throws {
+        let t = SessionTimeline(sessionId: "S")
+        let attempted = UUID()
+        t.restore(id: attempted, text: "Earlier prompt", unconfirmed: true)
+        let full = try events([
+            #"{"type":"user_message","text":"Earlier prompt","origin":{"from":"terminal"}}"#,
+            #"{"type":"user_message","text":"New prompt","origin":{"from":"terminal"}}"#,
+            #"{"type":"assistant_message","message":"m","text":"Reply","mode":"final"}"#,
+        ])
+        t.acceptWindow([full[2]], from: 3, through: 3)
+        t.isLive = true
+        let new = t.addPending("New prompt")
+        await t.prependHistory(Array(full.prefix(2)), before: 3, next: 1)
+        #expect(t.pending.map(\.id) == [new])
     }
 
     @Test func foldsToolLifecycleAndPermissions() throws {

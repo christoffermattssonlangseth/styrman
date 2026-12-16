@@ -71,11 +71,16 @@ struct SessionDetailView: View {
     private static let page = 150
     /// How many rows to fill in after opening. A very long session gets fewer: the
     /// stack isn't lazy, so every update lays out every row drawn.
-    private var fillRows: Int { connection.timeline(for: sessionId).items.count > SessionTimeline.throttledAbove ? 60 : Self.page }
     /// How many older rows "Show earlier" adds.
     private static let earlier = 12
     /// The row that was on top before "Show earlier": it stays where it was.
     @State private var keepAt: String?
+    @State private var earlierPosition: (anchors: [ConversationRows.Anchor], shown: Int)?
+    @State private var unopenedTimeline = SessionTimeline(sessionId: "")
+    private struct ReplyPosition: Equatable {
+        let id: String?
+        let historyBefore: UInt64?
+    }
     /// Which (session, machine) we last called `watch` on, so switching without
     /// destroying the view unsubscribes the right pair.
     @State private var watchedTarget: (id: String, connection: DaemonConnection)?
@@ -149,7 +154,7 @@ struct SessionDetailView: View {
     }
 
     var body: some View {
-        let timeline = connection.timeline(for: sessionId)
+        let timeline = connection.existingTimeline(for: sessionId) ?? unopenedTimeline
         let summary = connection.session(sessionId)
         let agent = summary?.agent ?? .unknown
         let permission = timeline.openPermissions.last
@@ -299,6 +304,8 @@ struct SessionDetailView: View {
             walk?.turnOff()
             speaker.stop()
             shown = Self.firstRows
+            earlierPosition = nil
+            keepAt = nil
             atBottom = true
             scrollPhase = .idle
             opening = nil
@@ -320,6 +327,8 @@ struct SessionDetailView: View {
         .onChange(of: ObjectIdentifier(connection)) { _, _ in
             syncForegroundConversation()
             walk?.turnOff()
+            earlierPosition = nil
+            keepAt = nil
             syncWatch()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -328,6 +337,8 @@ struct SessionDetailView: View {
         }
         .onChange(of: timeline.isLive, initial: true) { _, live in
             if live, baseline == nil { baseline = .some(latestReplyId) }
+            if live { loadFollowUpHistory(timeline) }
+            else { earlierPosition = nil }
         }
         .onDisappear {
             machines.foregroundConversations.removeValue(forKey: foregroundConversationId)
@@ -342,8 +353,13 @@ struct SessionDetailView: View {
         }
         // Read new replies aloud as they arrive (when switched on; walk mode reads
         // at the end of the turn instead).
-        .onChange(of: latestReplyId) { _, id in
-            guard let seen = baseline, let id, id != seen else { return }
+        .onChange(of: ReplyPosition(id: latestReplyId, historyBefore: timeline.historyBefore)) { old, new in
+            if old.historyBefore != new.historyBefore, let before = old.historyBefore,
+               let id = new.id.flatMap(UInt64.init), id < before {
+                if timeline.isLive { baseline = .some(new.id) }
+                return
+            }
+            guard let seen = baseline, let id = new.id, id != seen else { return }
             baseline = .some(id)
             if speaker.autoRead, walk?.isOn != true, let latest = latestReply(timeline), latest.id == id {
                 speaker.speak(latest.text, id: id, agent: agent)
@@ -402,6 +418,13 @@ struct SessionDetailView: View {
         return draft
     }
 
+    private func loadFollowUpHistory(_ timeline: SessionTimeline) {
+        if let before = timeline.historyBefore, let draft = drafts.followUp(for: sessionId),
+           draft.ready == nil, draft.turnStart < before {
+            connection.requestEarlierHistory(sessionId)
+        }
+    }
+
     private func conversation(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind,
                               latestReplyId: String?, followUpReplyId: String?) -> some View {
         ScrollViewReader { proxy in
@@ -433,7 +456,10 @@ struct SessionDetailView: View {
             .onScrollPhaseChange { old, phase in
                 let wasUser = old == .interacting || old == .decelerating
                 let isUser = phase == .interacting || phase == .decelerating
-                if isUser, !wasUser { pin.begin(atBottom: atBottom, offset: pin.lastOffset) }
+                if isUser, !wasUser {
+                    earlierPosition = nil
+                    pin.begin(atBottom: atBottom, offset: pin.lastOffset)
+                }
                 scrollPhase = phase
                 if wasUser, !isUser, pin.end() {
                     // A touch that only watched the conversation grow: it still follows.
@@ -536,6 +562,25 @@ struct SessionDetailView: View {
                 keepAt = nil
                 proxy.scrollTo(id, anchor: .top)
             }
+            .onChange(of: timeline.historyBefore) { old, _ in
+                loadFollowUpHistory(timeline)
+                guard old != nil, let position = earlierPosition else { return }
+                earlierPosition = nil
+                keepAt = ConversationRows.findAnchor(position.anchors, timeline: timeline,
+                                                     textFirst: textFirst, status: summary?.status,
+                                                     shown: position.shown + Self.earlier)
+                shown = position.shown + Self.earlier
+                if let id = keepAt {
+                    // The count may already match (a page that mostly updated
+                    // existing rows). Restore once the prepended rows are laid out.
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard keepAt == id else { return }
+                        keepAt = nil
+                        proxy.scrollTo(id, anchor: .top)
+                    }
+                }
+            }
             // Only the latest `shown` rows are drawn. Scrolled up, a new row must not
             // push the oldest out at the top: that moves what you're reading. Counted
             // in the rows drawn: text first folds steps and remarks into a turn's work
@@ -571,6 +616,7 @@ struct SessionDetailView: View {
                 #endif
                 guard timeline.loaded else { return }
                 do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                let fillRows = timeline.items.count > SessionTimeline.throttledAbove ? 60 : Self.page
                 if atBottom, shown < fillRows { shown = fillRows }
             }
         }
@@ -586,6 +632,13 @@ struct SessionDetailView: View {
                          terminalLook: terminalLook, shown: shown,
                          quoteDrafts: summary?.acceptsPrompts == true && summary?.status != .done ? drafts : nil,
                          followUpReplyId: followUpReplyId) { keep in
+            let count = ConversationRows.rowCount(timeline, textFirst: textFirst, status: summary?.status)
+            if count <= shown, connection.requestEarlierHistory(sessionId) {
+                atBottom = false
+                let anchors = ConversationRows.anchors(timeline, textFirst: textFirst, status: summary?.status, shown: shown)
+                earlierPosition = (Array(anchors.prefix(Self.earlier)), count)
+                return
+            }
             // A few messages more, and the one you were at stays put.
             keepAt = keep
             shown += Self.earlier
@@ -1195,10 +1248,16 @@ private struct RowGrowthWatcher: View {
     let status: SessionStatus?
     let grew: (Int) -> Void
 
+    private struct Rows: Equatable {
+        let count: Int
+        let before: UInt64?
+    }
+
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
-            .onChange(of: ConversationRows.rowCount(timeline, textFirst: textFirst, status: status)) { old, new in
-                if new > old { grew(new - old) }
+            .onChange(of: Rows(count: ConversationRows.rowCount(timeline, textFirst: textFirst, status: status),
+                               before: timeline.historyBefore)) { old, new in
+                if old.before == new.before, new.count > old.count { grew(new.count - old.count) }
             }
     }
 }
@@ -1229,6 +1288,38 @@ struct ConversationRows: View, Equatable {
         return textFirst ? timeline.textRows(working: busy).count : timeline.conversationHistory.rows.count
     }
 
+    struct Anchor {
+        let id: String
+        let calls: [String]
+    }
+
+    static func anchors(_ timeline: SessionTimeline, textFirst: Bool, status: SessionStatus?, shown: Int) -> [Anchor] {
+        if textFirst {
+            return timeline.textRows(working: status == .working || status == .needsApproval).suffix(shown).map { row in
+                let calls: [String] = if case .work(_, let items) = row {
+                    items.compactMap { if case .tool(_, let tool) = $0 { tool.call } else { nil } }
+                } else { [] }
+                return Anchor(id: row.id, calls: calls)
+            }
+        }
+        return timeline.conversationHistory.rows.suffix(shown).map { row in
+            let calls = if case .tools(_, let items) = row { items.map(\.call) } else { [String]() }
+            return Anchor(id: row.id, calls: calls)
+        }
+    }
+
+    static func findAnchor(_ previous: [Anchor], timeline: SessionTimeline,
+                           textFirst: Bool, status: SessionStatus?, shown: Int) -> String? {
+        let available = anchors(timeline, textFirst: textFirst, status: status, shown: shown)
+        for anchor in previous {
+            if available.contains(where: { $0.id == anchor.id }) { return anchor.id }
+            // A tool group can gain an earlier member and take that member's ID.
+            if let call = anchor.calls.first(where: { !$0.isEmpty }),
+               let row = available.first(where: { $0.calls.contains(call) }) { return row.id }
+        }
+        return nil
+    }
+
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.timeline === b.timeline && a.sessionId == b.sessionId && a.agent == b.agent && a.status == b.status
             && a.cwd == b.cwd && a.latestReplyId == b.latestReplyId && a.textFirst == b.textFirst
@@ -1245,7 +1336,7 @@ struct ConversationRows: View, Equatable {
         let rows: [DisplayRow] = textRows == nil ? history.rows : []
         let count = textRows?.count ?? rows.count
         VStack(alignment: .leading, spacing: spacing) {
-            if count > 0 {
+            if count > 0 || timeline.historyBefore != nil {
                 recordedRows(history, textRows: textRows, rows: rows, count: count,
                              latest: busy ? nil : latestReplyId)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1284,10 +1375,11 @@ struct ConversationRows: View, Equatable {
     private func recordedRows(_ history: SessionTimeline.ConversationHistory, textRows: [TextRow]?,
                               rows: [DisplayRow], count: Int, latest: String?) -> some View {
         VStack(alignment: .leading, spacing: spacing) {
-            if count > shown {
+            if count > shown || timeline.historyBefore != nil {
                 Button("Show earlier") {
                     showEarlier(textRows?.suffix(shown).first?.id ?? rows.suffix(shown).first?.id)
                 }
+                    .disabled(count <= shown && (!timeline.isLive || timeline.loadingEarlier))
                     .font(.footnote.weight(.medium))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)

@@ -219,7 +219,8 @@ impl Store {
     ) -> Result<Option<(i64, String)>> {
         Ok(self.conn.query_row(
             "SELECT seq, body FROM events WHERE session_id = ?1 AND kind = 'permission_requested'
-             AND json_valid(body) AND json_extract(body, '$.request') = ?2 ORDER BY seq DESC LIMIT 1",
+             AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END) = ?2
+             ORDER BY seq DESC LIMIT 1",
             params![session.as_str(), request.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)

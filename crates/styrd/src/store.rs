@@ -43,6 +43,11 @@ CREATE INDEX IF NOT EXISTS events_prompts ON events(session_id, seq)
 -- A completed lifecycle needs no status replay until the session changes again.
 CREATE INDEX IF NOT EXISTS events_lifecycle_requests ON events(session_id, seq)
     WHERE kind IN ('session_started', 'session_ended', 'permission_requested');
+CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(session_id, seq)
+    WHERE kind IN ('session_started', 'session_ended', 'turn_started', 'turn_ended', 'user_message');
+CREATE INDEX IF NOT EXISTS events_request_id ON events(
+    session_id, (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END), seq
+) WHERE kind = 'permission_requested';
 CREATE INDEX IF NOT EXISTS events_at_ms ON events(at_ms);
 "#;
 
@@ -1432,19 +1437,8 @@ impl Store {
                 let (seq, at_ms, source, body) = row?;
                 fetched += 1;
                 after = seq as u64;
-                let decoded = serde_json::from_value(serde_json::Value::String(source))
-                    .and_then(|source| Ok((source, serde_json::from_str(&body)?)));
-                match decoded {
-                    Ok((source, kind)) => out.push(Event {
-                        session: session.clone(),
-                        seq: seq as u64,
-                        at_ms,
-                        source,
-                        kind,
-                    }),
-                    Err(e) => {
-                        tracing::warn!(%session, seq, "skipping an event that doesn't decode: {e}")
-                    }
+                if let Some(event) = Self::decode_event(session, seq, at_ms, source, &body) {
+                    out.push(event);
                 }
             }
             // Short of `limit` only because rows were skipped: read on.
@@ -1453,6 +1447,90 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    fn decode_event(
+        session: &SessionId,
+        seq: i64,
+        at_ms: i64,
+        source: String,
+        body: &str,
+    ) -> Option<Event> {
+        let decoded = serde_json::from_value(serde_json::Value::String(source))
+            .and_then(|source| Ok((source, serde_json::from_str(body)?)));
+        match decoded {
+            Ok((source, kind)) => Some(Event {
+                session: session.clone(),
+                seq: seq as u64,
+                at_ms,
+                source,
+                kind,
+            }),
+            Err(e) => {
+                tracing::warn!(%session, seq, "skipping an event that doesn't decode: {e}");
+                None
+            }
+        }
+    }
+
+    /// Read a bounded sequence interval. Skipped rows still count toward the interval.
+    pub(crate) fn events_between(
+        &self,
+        session: &SessionId,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at_ms, source, body FROM events
+             WHERE session_id=?1 AND seq BETWEEN ?2 AND ?3 ORDER BY seq",
+        )?;
+        let mut rows = stmt.query(params![session.as_str(), from as i64, through as i64])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Some(event) = Self::decode_event(
+                session,
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                &row.get::<_, String>(3)?,
+            ) {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Include the last turn's start and all its prompt parts. The daemon can
+    /// record a start when it delivers a prompt, followed by the agent's hook.
+    pub(crate) fn phone_turn_start(&self, session: &SessionId, head: u64) -> Result<Option<u64>> {
+        Ok(self.conn.query_row(
+            "WITH anchor AS (
+                SELECT seq, kind FROM events INDEXED BY events_turn_boundaries
+                WHERE session_id=?1 AND seq<=?2
+                  AND kind IN ('session_started','session_ended','turn_started','turn_ended','user_message')
+                  AND kind IN ('turn_started','user_message','session_started')
+                ORDER BY seq DESC LIMIT 1
+             ), boundary AS (
+                SELECT COALESCE(MAX(seq),0) AS seq FROM events INDEXED BY events_turn_boundaries
+                WHERE session_id=?1 AND seq<(SELECT seq FROM anchor)
+                  AND kind IN ('session_started','session_ended','turn_started','turn_ended','user_message')
+                  AND kind IN ('turn_ended','session_started','session_ended')
+             ), starts AS (
+                SELECT seq, source FROM events INDEXED BY events_turn_boundaries
+                WHERE session_id=?1 AND seq>(SELECT seq FROM boundary) AND seq<=(SELECT seq FROM anchor)
+                  AND kind IN ('session_started','session_ended','turn_started','turn_ended','user_message')
+                  AND kind='turn_started' ORDER BY seq DESC LIMIT 2
+             )
+             SELECT CASE
+                WHEN (SELECT kind FROM anchor)='session_started' THEN NULL
+                WHEN (SELECT source FROM starts ORDER BY seq DESC LIMIT 1)='hook'
+                     AND (SELECT source FROM starts ORDER BY seq DESC LIMIT 1 OFFSET 1)='daemon'
+                    THEN (SELECT seq FROM starts ORDER BY seq DESC LIMIT 1 OFFSET 1)
+                ELSE COALESCE((SELECT MAX(seq) FROM starts), (SELECT seq FROM anchor))
+             END",
+            params![session.as_str(), head as i64],
+            |r| r.get::<_, Option<i64>>(0),
+        )?.map(|seq| seq as u64))
     }
 
     /// The device that sent the session's latest prompt (`origin.device`), if any.

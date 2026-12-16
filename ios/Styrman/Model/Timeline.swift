@@ -126,6 +126,7 @@ final class SessionTimeline {
 
     func followUpCompletion(for draft: FollowUpDraft, summary: SessionSummary?) -> FollowUpDraft.Completion? {
         if let ready = draft.ready { return ready }
+        if let historyBefore, draft.turnStart < historyBefore { return nil }
         _ = followUpTurnRevision
         if let completion = followUpTurns.completion(for: draft, caughtUpStatus: nil) {
             return completion
@@ -135,6 +136,12 @@ final class SessionTimeline {
         return followUpTurns.completion(for: draft, caughtUpStatus: summary.status)
     }
     private(set) var lastSeq: UInt64 = 0
+    /// Oldest contiguous window position. An earlier open permission may also
+    /// be present. Keep the source events only while the older history is missing.
+    private(set) var historyBefore: UInt64?
+    var loadingEarlier = false
+    @ObservationIgnored private var windowEvents: [Event] = []
+    @ObservationIgnored private var olderPromptReplay: (before: UInt64, prompts: Set<UUID>)?
     private var restoredOffline = false
     /// History caught up and live events flowing.
     var isLive = false {
@@ -367,9 +374,9 @@ final class SessionTimeline {
     /// Prompts to send (again) now that the Mac is back: written offline, or sent
     /// without hearing back. The Mac knows their ids, so one it already took isn't
     /// taken twice.
-    func takeResendable() -> [PendingPrompt] {
+    func takeResendable(includeUnconfirmed: Bool = true) -> [PendingPrompt] {
         var out: [PendingPrompt] = []
-        for i in pending.indices where pending[i].outbox || pending[i].unconfirmed {
+        for i in pending.indices where pending[i].outbox || (includeUnconfirmed && pending[i].unconfirmed) {
             pending[i].outbox = false
             pending[i].unconfirmed = false
             pending[i].failed = nil
@@ -418,15 +425,18 @@ final class SessionTimeline {
     /// Mac handed over, so none is left hanging.
     /// Never one still waiting to go (the same words typed on the Mac aren't it), nor,
     /// when the message carries an id that isn't ours, any of ours.
-    func dropPending(_ text: String, fromPhone: Bool = false, promptId: String? = nil) {
+    func dropPending(_ text: String, fromPhone: Bool = false, promptId: String? = nil,
+                     eligible: Set<UUID>? = nil) {
         if let promptId {
             if let i = pending.firstIndex(where: { $0.wireId == promptId }) { pending.remove(at: i) }
             return
         }
+        func canMatch(_ prompt: PendingPrompt) -> Bool { eligible?.contains(prompt.id) ?? true }
         let words = text.split(whereSeparator: \.isWhitespace)
-        if let i = pending.firstIndex(where: { !$0.outbox && $0.text.split(whereSeparator: \.isWhitespace) == words }) {
+        if let i = pending.firstIndex(where: { canMatch($0) && !$0.outbox && $0.text.split(whereSeparator: \.isWhitespace) == words }) {
             pending.remove(at: i)
-        } else if fromPhone, let i = pending.firstIndex(where: \.delivered) ?? pending.firstIndex(where: \.queued) {
+        } else if fromPhone, let i = pending.firstIndex(where: { canMatch($0) && $0.delivered })
+            ?? pending.firstIndex(where: { canMatch($0) && $0.queued }) {
             pending.remove(at: i)
         }
     }
@@ -614,7 +624,9 @@ final class SessionTimeline {
     }
 
     /// Precompute `conversationHistory` ahead of opening this session.
-    func warmHistory() { _ = conversationHistory }
+    func warmHistory(textFirst: Bool = false, working: Bool = false) {
+        if textFirst { _ = textRows(working: working) } else { _ = conversationHistory }
+    }
 
     var openPermissions: [PermissionItem] {
         _ = permissionsRevision
@@ -630,11 +642,95 @@ final class SessionTimeline {
 
     /// Cached history can be read offline. Reconcile its prompt IDs only once
     /// the daemon confirms the cursor, since this history could be stale.
-    func restoreHistory(_ events: [Event]) {
-        guard lastSeq == 0, !events.isEmpty else { return }
+    func restoreHistory(_ events: [Event], before: UInt64? = nil, through: UInt64? = nil) {
+        guard lastSeq == 0, !events.isEmpty || (through ?? 0) > 0 else { return }
         restoredOffline = true
-        apply(events, reconcilePending: false)
+        acceptWindow(events, from: before ?? 1, through: through ?? events.last?.seq ?? 0, reconcilePending: false)
         loaded = true
+    }
+
+    func acceptWindow(_ events: [Event], from: UInt64, through: UInt64, reconcilePending: Bool = true) {
+        historyBefore = from > 1 ? from : nil
+        if from > 1 {
+            let prompts = Set(pending.filter { !$0.outbox }.map(\.id))
+            if !prompts.isEmpty { olderPromptReplay = (from, prompts) }
+        }
+        apply(events, reconcilePending: reconcilePending)
+        lastSeq = through
+    }
+
+    /// Reuse the forward reducer so continuations of a tool, reply, plan, or
+    /// reasoning note resolve exactly as they do during full replay. Publish
+    /// only the rebuilt history; keep the live transport and composer intact.
+    @discardableResult
+    func prependHistory(_ page: [Event], before: UInt64, next: UInt64,
+                        isCurrent: () -> Bool = { true }) async -> Bool {
+        guard historyBefore == before, next > 0, next < before else { return false }
+        let recordedCount = windowEvents.count
+        let earlierRequests = windowEvents.prefix { $0.seq < next }
+        let suffix = windowEvents.drop { $0.seq < before }
+        var merged = Array(earlierRequests)
+        merged.append(contentsOf: page)
+        merged.append(contentsOf: suffix)
+        let rebuilt = SessionTimeline(sessionId: sessionId)
+        rebuilt.historyBefore = next > 1 ? next : nil
+        // Yield between batches so reading deeply into a conversation still
+        // leaves room to apply live events and service the composer.
+        let batchSize = 512
+        for start in stride(from: 0, to: merged.count, by: batchSize) {
+            if start > 0 {
+                await Task.yield()
+                guard isCurrent(), historyBefore == before else { return false }
+            }
+            rebuilt.apply(merged[start..<min(start + batchSize, merged.count)], reconcilePending: false)
+        }
+        guard isCurrent(), historyBefore == before else { return false }
+        rebuilt.apply(windowEvents.dropFirst(recordedCount), reconcilePending: false)
+
+        toolIndex = rebuilt.toolIndex
+        permissionIndex = rebuilt.permissionIndex
+        messageIndex = rebuilt.messageIndex
+        reasoningIndex = rebuilt.reasoningIndex
+        reasoningNotes = rebuilt.reasoningNotes
+        turnStartIndex = rebuilt.turnStartIndex
+        turnReplyIndex = rebuilt.turnReplyIndex
+        toolSeen = rebuilt.toolSeen
+        planIndex = rebuilt.planIndex
+        _hasContent = rebuilt._hasContent
+        if tasks != rebuilt.tasks { tasks = rebuilt.tasks }
+        activity.restore(from: rebuilt.activity)
+        followUpTurns = rebuilt.followUpTurns
+        followUpTurnRevision &+= 1
+        permissionsRevision &+= 1
+        repliesRevision &+= 1
+        if latestReplyID != rebuilt.latestReplyID { latestReplyID = rebuilt.latestReplyID }
+        windowEvents = rebuilt.windowEvents
+        // A user-requested prepend needs its new rows at the next layout for
+        // ScrollViewReader to place the anchor. Live appends still use the throttle.
+        historyBuiltAt = .distantPast
+        replaceItems(rebuilt.storedItems, refreshHistory: true)
+        loadingEarlier = false
+        historyBefore = rebuilt.historyBefore
+
+        let pendingIDs = Set(pending.map(\.wireId))
+        if !pendingIDs.isEmpty {
+            for event in page {
+                if case .userMessage(_, _, let id?) = event.kind, pendingIDs.contains(id) {
+                    dropPending("", promptId: id)
+                }
+            }
+        }
+        if next == 1, let replay = olderPromptReplay {
+            // Legacy user events may have no prompt ID. Match those in forward
+            // order against messages that were pending when the window opened.
+            for event in merged.prefix(while: { $0.seq < replay.before }) {
+                if case .userMessage(let text, let fromPhone, nil) = event.kind {
+                    dropPending(Self.unwrappedUserText(text), fromPhone: fromPhone, eligible: replay.prompts)
+                }
+            }
+            olderPromptReplay = nil
+        }
+        return true
     }
 
     func resetHistory() {
@@ -644,6 +740,10 @@ final class SessionTimeline {
         shrinkTask?.cancel()
         replaceItems([], refreshHistory: true)
         lastSeq = 0
+        historyBefore = nil
+        loadingEarlier = false
+        windowEvents.removeAll()
+        olderPromptReplay = nil
         followUpTurns = FollowUpTurns()
         followUpTurnRevision &+= 1
         tasks = []
@@ -666,7 +766,7 @@ final class SessionTimeline {
 
     /// Apply a batch of events in one mutation of `@Observable` state so history
     /// pages don't invalidate observers once per event.
-    func apply(_ events: [Event], reconcilePending: Bool = true) {
+    func apply(_ events: some Collection<Event>, reconcilePending: Bool = true) {
         guard events.contains(where: { $0.seq > lastSeq }) else { return }
         var newItems = items
         var newTasks = tasks
@@ -682,8 +782,12 @@ final class SessionTimeline {
         var followUpTurnChanged = false
 
         for e in events where e.seq > newLastSeq {
-            activity.note(e)
-            if trackTask(e, into: &newTasks) { tasksChanged = true }
+            if historyBefore != nil { windowEvents.append(e) }
+            let beforeWindow = historyBefore.map { e.seq < $0 } ?? false
+            if !beforeWindow {
+                activity.note(e)
+                if trackTask(e, into: &newTasks) { tasksChanged = true }
+            }
             if apply(e, items: &newItems, preview: &newPreview, status: &newStatus, reconcilePending: reconcilePending) {
                 itemsChanged = true
                 if !visibleItemsChanged {
@@ -700,6 +804,8 @@ final class SessionTimeline {
                 default: break
                 }
             }
+            newLastSeq = e.seq
+            if beforeWindow { continue }
             let previousTurn = followUpTurns.activeStart
             let previousReplayOutcome = followUpTurns.replayedOutcome
             let replyID: String?
@@ -715,7 +821,6 @@ final class SessionTimeline {
             if followUpTurns.activeStart != previousTurn || followUpTurns.replayedOutcome != previousReplayOutcome {
                 followUpTurnChanged = true
             }
-            newLastSeq = e.seq
         }
 
         if itemsChanged {
@@ -804,6 +909,14 @@ final class SessionTimeline {
         return i
     }
 
+    private static func unwrappedUserText(_ text: String) -> String {
+        // Stored before styrd unwrapped Claude's long pastes.
+        guard text.contains("<pasted_content id=") else { return text }
+        return text.replacingOccurrences(of: #"<pasted_content id="\w+">\n?|\n?</pasted_content[^>]*>"#, with: "",
+                                         options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func apply(_ e: Event, items: inout [TimelineItem], preview: inout String?, status: inout WorkStatus?, reconcilePending: Bool) -> Bool {
         let key = "\(e.seq)"
         switch e.kind {
@@ -843,13 +956,8 @@ final class SessionTimeline {
         case .sharingChanged(let shared):
             append(.divider(id: key, text: shared ? "Shared with this phone" : "Sharing stopped", at: e.at), to: &items)
             return true
-        case .userMessage(var text, let fromPhone, let promptId):
-            // Stored before styrd unwrapped Claude's long pastes.
-            if text.contains("<pasted_content id=") {
-                text = text.replacingOccurrences(of: #"<pasted_content id="\w+">\n?|\n?</pasted_content[^>]*>"#, with: "",
-                                                 options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+        case .userMessage(let raw, let fromPhone, let promptId):
+            let text = Self.unwrappedUserText(raw)
             // Match by text too: if the Mac lost track (restart), the prompt we
             // typed comes back looking like terminal input.
             if reconcilePending { dropPending(text, fromPhone: fromPhone, promptId: promptId) }

@@ -3842,6 +3842,43 @@ impl Daemon {
         )))
     }
 
+    pub(crate) fn phone_window(
+        &self,
+        session: &SessionId,
+        tail: u32,
+    ) -> Result<Option<(u64, u64, Vec<Event>)>> {
+        let g = self.lock();
+        let Some(record) = g.store.session(session)?.filter(|s| s.shared) else {
+            return Ok(None);
+        };
+        let head = record.last_seq;
+        let mut from = head.saturating_sub(u64::from(tail).saturating_sub(1)).max(1);
+        if let Some(turn) = g.store.phone_turn_start(session, head)? {
+            from = from.min(turn);
+        }
+        let mut older_requests = Vec::new();
+        for request in Self::open_request_refs(&g, session)? {
+            if request.seq >= from {
+                break;
+            }
+            older_requests.extend(g.store.events_between(session, request.seq, request.seq)?);
+        }
+        Ok(Some((head, from, older_requests)))
+    }
+
+    pub(crate) fn phone_events_between(
+        &self,
+        session: &SessionId,
+        from: u64,
+        through: u64,
+    ) -> Result<Option<Vec<Event>>> {
+        let g = self.lock();
+        if !g.store.session(session)?.is_some_and(|s| s.shared) {
+            return Ok(None);
+        }
+        Ok(Some(g.store.events_between(session, from, through)?))
+    }
+
     pub(crate) fn phone_pending_requests(
         &self,
         visible_sessions: &[SessionSummary],

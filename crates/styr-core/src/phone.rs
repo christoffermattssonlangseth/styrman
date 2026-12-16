@@ -447,6 +447,17 @@ pub enum ClientMsg {
         session: SessionId,
         #[serde(default)]
         since_seq: u64,
+        /// A positive count requests a newest window from a cold cursor. Zero
+        /// opts into interleaved replay from an existing cursor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        background: bool,
+    },
+    GetHistoryPage {
+        session: SessionId,
+        before_seq: u64,
+        limit: u32,
     },
     Unsubscribe {
         session: SessionId,
@@ -890,6 +901,8 @@ pub enum ServerMsg {
         checkout_peers_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         notify_replies_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_windows_supported: bool,
         /// Open permissions and questions in shared sessions. This snapshot does
         /// not advance a session's history cursor.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -911,6 +924,23 @@ pub enum ServerMsg {
     /// A page of history (oldest first) in answer to `subscribe`.
     Events {
         session: SessionId,
+        events: Vec<Event>,
+    },
+    /// Ordered frames at a fixed head. Events before the window are original
+    /// open permission requests; they don't change the older-history cursor.
+    /// The final frame also acknowledges the subscription.
+    HistoryWindow {
+        session: SessionId,
+        window_from_seq: u64,
+        last_seq: u64,
+        events: Vec<Event>,
+        complete: bool,
+    },
+    /// One oldest-first frame covering [next_before_seq, before_seq).
+    HistoryPage {
+        session: SessionId,
+        before_seq: u64,
+        next_before_seq: u64,
         events: Vec<Event>,
     },
     /// History is complete up to `last_seq`; live `event`s follow.
@@ -1239,7 +1269,9 @@ mod tests {
             m,
             ClientMsg::Subscribe {
                 session: "S".into(),
-                since_seq: 0
+                since_seq: 0,
+                tail: None,
+                background: false,
             }
         );
         let m: ClientMsg = serde_json::from_str(

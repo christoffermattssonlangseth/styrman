@@ -15,11 +15,11 @@ struct ShellProtocolTests {
 
     @Test func helloSaysWhetherThisPhoneMayOpenATerminal() throws {
         let yes = try decode(#"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","shell_supported":true}"#)
-        guard case .hello(_, _, _, _, _, _, _, _, let may, _, _, _) = yes else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, _, _, _, _, let may, _, _, _, _) = yes else { Issue.record("not hello"); return }
         #expect(may)
         // Older daemons, and phones that may not, leave it out.
         let no = try decode(#"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac"}"#)
-        guard case .hello(_, _, _, _, _, _, _, _, let mayNot, _, _, _) = no else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, _, _, _, _, let mayNot, _, _, _, _) = no else { Issue.record("not hello"); return }
         #expect(!mayNot)
     }
 

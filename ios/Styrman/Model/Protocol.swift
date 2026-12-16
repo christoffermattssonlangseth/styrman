@@ -602,7 +602,7 @@ struct SessionBranchResult: Decodable, Sendable {
 // MARK: - Server → phone
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false)
     case sessions([SessionSummary])
     case projects([PinnedProject])
     case usage([UsageProvider], Budget?)
@@ -611,6 +611,8 @@ enum ServerMsg: Decodable, Sendable {
     case sessionRemoved(id: String)
     case events(session: String, events: [Event])
     case subscribed(session: String, lastSeq: UInt64)
+    case historyWindow(session: String, from: UInt64, head: UInt64, events: [Event], complete: Bool)
+    case historyPage(session: String, before: UInt64, next: UInt64, events: [Event])
     case event(Event)
     case promptQueued(session: String, text: String, position: Int, id: String? = nil)
     case promptDelivered(session: String, text: String, id: String? = nil)
@@ -689,6 +691,8 @@ enum ServerMsg: Decodable, Sendable {
         case projects, projectsSupported = "projects_supported"
         case checkoutPeersSupported = "checkout_peers_supported", peers
         case notifyRepliesSupported = "notify_replies_supported"
+        case historyWindowsSupported = "history_windows_supported"
+        case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
@@ -721,7 +725,8 @@ enum ServerMsg: Decodable, Sendable {
                 shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false,
                 projectsSupported: try c.decodeIfPresent(Bool.self, forKey: .projectsSupported) ?? false,
                 checkoutPeersSupported: try c.decodeIfPresent(Bool.self, forKey: .checkoutPeersSupported) ?? false,
-                notifyRepliesSupported: try c.decodeIfPresent(Bool.self, forKey: .notifyRepliesSupported) ?? false)
+                notifyRepliesSupported: try c.decodeIfPresent(Bool.self, forKey: .notifyRepliesSupported) ?? false,
+                historyWindowsSupported: try c.decodeIfPresent(Bool.self, forKey: .historyWindowsSupported) ?? false)
         case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
         case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
@@ -732,6 +737,17 @@ enum ServerMsg: Decodable, Sendable {
         case "session_removed": self = .sessionRemoved(id: try c.decode(String.self, forKey: .id))
         case "events": self = .events(session: try c.decode(String.self, forKey: .session), events: try c.decode(Lossy<Event>.self, forKey: .events).values)
         case "subscribed": self = .subscribed(session: try c.decode(String.self, forKey: .session), lastSeq: try c.decode(UInt64.self, forKey: .lastSeq))
+        case "history_window":
+            self = .historyWindow(session: try c.decode(String.self, forKey: .session),
+                                  from: try c.decode(UInt64.self, forKey: .windowFrom),
+                                  head: try c.decode(UInt64.self, forKey: .lastSeq),
+                                  events: try c.decode(Lossy<Event>.self, forKey: .events).values,
+                                  complete: try c.decode(Bool.self, forKey: .complete))
+        case "history_page":
+            self = .historyPage(session: try c.decode(String.self, forKey: .session),
+                                before: try c.decode(UInt64.self, forKey: .beforeSeq),
+                                next: try c.decode(UInt64.self, forKey: .nextBeforeSeq),
+                                events: try c.decode(Lossy<Event>.self, forKey: .events).values)
         case "event": self = .event(try c.decode(Event.self, forKey: .event))
         case "prompt_delivered":
             self = .promptDelivered(session: try c.decode(String.self, forKey: .session),
@@ -846,7 +862,8 @@ enum ClientMsg: Encodable, Sendable {
     case getUsage
     case getUsageQueue
     case decideStart(id: String, choice: UsageStartChoice)
-    case subscribe(session: String, sinceSeq: UInt64)
+    case subscribe(session: String, sinceSeq: UInt64, tail: UInt32? = nil, background: Bool = false)
+    case getHistoryPage(session: String, beforeSeq: UInt64, limit: UInt32)
     case unsubscribe(session: String)
     case resolvePermission(session: String, request: String, option: String)
     case sendPrompt(session: String, text: String, id: String? = nil)
@@ -970,6 +987,7 @@ enum ClientMsg: Encodable, Sendable {
 
     private enum K: String, CodingKey {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
+        case tail, background, beforeSeq = "before_seq", limit
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
@@ -1015,8 +1033,13 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(to, forKey: .to)
         case .listSessions:
             try c.encode("list_sessions", forKey: .type)
-        case .subscribe(let s, let since):
+        case .subscribe(let s, let since, let tail, let background):
             try c.encode("subscribe", forKey: .type); try c.encode(s, forKey: .session); try c.encode(since, forKey: .sinceSeq)
+            try c.encodeIfPresent(tail, forKey: .tail)
+            if background { try c.encode(background, forKey: .background) }
+        case .getHistoryPage(let s, let before, let limit):
+            try c.encode("get_history_page", forKey: .type); try c.encode(s, forKey: .session)
+            try c.encode(before, forKey: .beforeSeq); try c.encode(limit, forKey: .limit)
         case .unsubscribe(let s):
             try c.encode("unsubscribe", forKey: .type); try c.encode(s, forKey: .session)
         case .resolvePermission(let s, let request, let option):

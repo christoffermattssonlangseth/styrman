@@ -39,6 +39,18 @@ final class WorkActivity {
         createCalls = []
     }
 
+    func restore(from replay: WorkActivity) {
+        setTodos(replay.todos)
+        setStep(replay.stepTool)
+        setThought(replay.thought)
+        setThinking(replay.thoughtIsLatest)
+        thoughtId = replay.thoughtId
+        thoughtRaw = replay.thoughtRaw
+        tasks = replay.tasks
+        nextTaskId = replay.nextTaskId
+        createCalls = replay.createCalls
+    }
+
     private func setTodos(_ v: [PlanEntry]) { if todos != v { todos = v } }
     private func setStep(_ v: ToolInfo?) { if stepTool != v { stepTool = v } }
     private func setThought(_ v: String?) { if thought != v { thought = v } }

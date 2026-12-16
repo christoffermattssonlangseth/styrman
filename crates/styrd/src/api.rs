@@ -33,6 +33,7 @@ const PAGE: u32 = 500;
 /// The most history one message carries: the phone's WebSocket drops a message
 /// over 1 MiB (and with it the connection, again on every reconnect).
 const PAGE_BYTES: usize = 256 * 1024;
+const HISTORY_PAGE: u32 = 128;
 
 /// `events` in runs of at most about `limit` bytes of JSON (at least one event each).
 fn by_size(events: Vec<Event>, limit: usize) -> Vec<Vec<Event>> {
@@ -50,6 +51,20 @@ fn by_size(events: Vec<Event>, limit: usize) -> Vec<Vec<Event>> {
         size += n;
     }
     out
+}
+
+/// Keep one frame from the desired edge of a bounded read. A single event is
+/// indivisible, as with legacy replay.
+fn history_frame_len<'a>(events: impl Iterator<Item = &'a Event>) -> usize {
+    let mut bytes = 0;
+    events
+        .take_while(|event| {
+            let size = serde_json::to_string(event).map_or(0, |json| json.len()) + 1;
+            let fits = bytes == 0 || bytes + size <= PAGE_BYTES;
+            bytes += size;
+            fits
+        })
+        .count()
 }
 
 /// Resolves once `stop` is true (the watch guard is dropped before returning, keeping futures `Send`).
@@ -1750,6 +1765,7 @@ struct Connection {
     device: String,
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
+    paged: HashMap<SessionId, PagedHistory>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashMap<SessionId, KnownSession>,
     checkout_inputs: HashMap<SessionId, crate::daemon::checkouts::CheckoutInput>,
@@ -1760,6 +1776,34 @@ struct Connection {
     /// so events and heartbeats keep flowing meanwhile.
     jobs: mpsc::UnboundedSender<Vec<ServerMsg>>,
     done: Option<mpsc::UnboundedReceiver<Vec<ServerMsg>>>,
+}
+
+enum InitialHistory {
+    Window {
+        from: u64,
+        older_requests: std::collections::VecDeque<Event>,
+    },
+    Resume(Vec<styr_core::phone::PendingRequest>),
+}
+
+struct PagedHistory {
+    initial: Option<(u64, InitialHistory)>,
+    through: u64,
+    older: Option<(u64, u32)>,
+    background: bool,
+    served: tokio::time::Instant,
+}
+
+impl PagedHistory {
+    fn priority(&self, last: u64) -> Option<u8> {
+        if self.initial.is_some() {
+            Some(if self.background { 2 } else { 0 })
+        } else if last < self.through {
+            Some(0)
+        } else {
+            self.older.map(|_| 3)
+        }
+    }
 }
 
 struct Tx {
@@ -1861,6 +1905,7 @@ impl Connection {
             stop: st.stop,
             device,
             subs: HashMap::new(),
+            paged: HashMap::new(),
             known: HashMap::new(),
             checkout_inputs: HashMap::new(),
             checkout_activity: HashMap::new(),
@@ -2005,6 +2050,7 @@ impl Connection {
                 projects_supported: true,
                 checkout_peers_supported: true,
                 notify_replies_supported: true,
+                history_windows_supported: true,
                 pending_requests: self.daemon.phone_pending_requests(&sessions)?,
             },
         )
@@ -2012,6 +2058,14 @@ impl Connection {
         self.send_session_list(tx, self.daemon.has_projects(), sessions)
             .await?;
         loop {
+            let history = self
+                .paged
+                .iter()
+                .filter_map(|(id, work)| {
+                    Some((work.priority(*self.subs.get(id)?)?, work.served, id))
+                })
+                .min()
+                .map(|(_, _, id)| id.clone());
             tokio::select! {
                 Some(text) = inbox.recv() => {
                     match serde_json::from_str::<ClientMsg>(text.as_str()) {
@@ -2024,7 +2078,12 @@ impl Connection {
                         if let Some(&last) = self.subs.get(&ev.session)
                             && ev.seq > last
                         {
-                            if ev.seq == last + 1 {
+                            let queued = self.paged.get_mut(&ev.session).filter(|work|
+                                work.initial.is_some() || work.through > last || ev.seq != last + 1
+                            );
+                            if let Some(work) = queued {
+                                work.through = work.through.max(ev.seq);
+                            } else if ev.seq == last + 1 {
                                 let session = ev.session.clone();
                                 let seq = ev.seq;
                                 send(tx, &ServerMsg::Event { event: ev }).await?;
@@ -2107,9 +2166,14 @@ impl Connection {
                         let subs: Vec<_> = self.subs.keys().cloned().collect();
                         for s in subs {
                             if let Some(head) = self.daemon.phone_head(&s)? {
-                                self.backfill(tx, &s, head).await?;
+                                if let Some(work) = self.paged.get_mut(&s) {
+                                    work.through = work.through.max(head);
+                                } else {
+                                    self.backfill(tx, &s, head).await?;
+                                }
                             } else {
                                 self.subs.remove(&s);
+                                self.paged.remove(&s);
                             }
                         }
                     }
@@ -2121,6 +2185,17 @@ impl Connection {
                     }
                 }
                 _ = tokio::time::sleep_until(tx.next_ping) => tx.ping_if_due().await?,
+                _ = std::future::ready(()), if history.is_some() => {
+                    // When a command is already queued, give it the next turn.
+                    if let Ok(text) = inbox.try_recv() {
+                        match serde_json::from_str::<ClientMsg>(text.as_str()) {
+                            Ok(m) => self.on_client(tx, m).await?,
+                            Err(e) => send(tx, &ServerMsg::Error { message: format!("bad message: {e}"), id: None }).await?,
+                        }
+                    } else if let Some(session) = history {
+                        self.send_history_frame(tx, &session).await?;
+                    }
+                }
             }
         }
     }
@@ -2272,6 +2347,7 @@ impl Connection {
             }
             None => {
                 self.subs.remove(id);
+                self.paged.remove(id);
                 if let Some(known) = self.known.remove(id) {
                     send(tx, &ServerMsg::SessionRemoved { id: id.clone() }).await?;
                     if known.project.is_some() && change.forgotten {
@@ -2349,6 +2425,146 @@ impl Connection {
         }
         // Some historical rows may have been pruned or may no longer decode.
         self.subs.insert(session.clone(), last.max(through));
+        Ok(())
+    }
+
+    /// One bounded read and at most one frame per turn of the socket loop.
+    async fn send_history_frame(&mut self, tx: &mut Tx, session: &SessionId) -> anyhow::Result<()> {
+        let mut work = self.paged.remove(session).expect("scheduled history");
+        let last = self.subs[session];
+        if self
+            .daemon
+            .check(&self.device, Need::Read, Some(session))
+            .is_err()
+            || self.daemon.phone_head(session)?.is_none()
+        {
+            self.subs.remove(session);
+            return Ok(());
+        }
+        work.served = tokio::time::Instant::now();
+        let frontier = work
+            .initial
+            .as_ref()
+            .map_or(work.through, |(head, _)| *head);
+        let window = match work.initial.as_mut() {
+            Some((
+                _,
+                InitialHistory::Window {
+                    from,
+                    older_requests,
+                },
+            )) => Some((*from, older_requests)),
+            _ => None,
+        };
+        if last < frontier || window.is_some() {
+            let through = frontier.min(last + u64::from(HISTORY_PAGE));
+            let Some(events) = self
+                .daemon
+                .phone_events_between(session, last + 1, through)?
+            else {
+                self.subs.remove(session);
+                return Ok(());
+            };
+            let (events, next, window) = if let Some((from, requests)) = window {
+                let sparse = requests.len().min(HISTORY_PAGE as usize);
+                let len = history_frame_len(requests.iter().take(sparse).chain(events.iter()));
+                let kept_sparse = len.min(sparse);
+                let kept_tail = len - kept_sparse;
+                let next = if kept_sparse < requests.len() {
+                    last
+                } else if kept_tail == events.len() {
+                    through
+                } else if kept_tail == 0 {
+                    last
+                } else {
+                    events[kept_tail - 1].seq
+                };
+                let mut frame: Vec<Event> = requests.drain(..kept_sparse).collect();
+                if requests.is_empty() {
+                    frame.extend(events.into_iter().take(kept_tail));
+                }
+                (
+                    frame,
+                    next,
+                    Some((from, next == frontier && requests.is_empty())),
+                )
+            } else {
+                let mut events = events;
+                let len = history_frame_len(events.iter());
+                let next = if len == events.len() {
+                    through
+                } else {
+                    events[len - 1].seq
+                };
+                events.truncate(len);
+                (events, next, None)
+            };
+            self.subs.insert(session.clone(), next);
+            if let Some((window_from_seq, complete)) = window {
+                send(
+                    tx,
+                    &ServerMsg::HistoryWindow {
+                        session: session.clone(),
+                        window_from_seq,
+                        last_seq: frontier,
+                        events,
+                        complete,
+                    },
+                )
+                .await?;
+                if complete {
+                    work.initial = None;
+                }
+            } else if !events.is_empty() {
+                send(
+                    tx,
+                    &ServerMsg::Events {
+                        session: session.clone(),
+                        events,
+                    },
+                )
+                .await?;
+            }
+        } else if let Some((last_seq, InitialHistory::Resume(pending_requests))) =
+            work.initial.take()
+        {
+            send(
+                tx,
+                &ServerMsg::Subscribed {
+                    session: session.clone(),
+                    last_seq,
+                    pending_requests,
+                },
+            )
+            .await?;
+        } else if let Some((before_seq, limit)) = work.older.take() {
+            let from = before_seq.saturating_sub(u64::from(limit)).max(1);
+            let Some(mut events) =
+                self.daemon
+                    .phone_events_between(session, from, before_seq - 1)?
+            else {
+                self.subs.remove(session);
+                return Ok(());
+            };
+            let len = history_frame_len(events.iter().rev());
+            let next_before_seq = if len == events.len() {
+                from
+            } else {
+                events[events.len() - len].seq
+            };
+            events.drain(..events.len() - len);
+            send(
+                tx,
+                &ServerMsg::HistoryPage {
+                    session: session.clone(),
+                    before_seq,
+                    next_before_seq,
+                    events,
+                },
+            )
+            .await?;
+        }
+        self.paged.insert(session.clone(), work);
         Ok(())
     }
 
@@ -2954,7 +3170,36 @@ impl Connection {
                 Ok(())
             }
 
-            ClientMsg::Subscribe { session, since_seq } => {
+            ClientMsg::Subscribe {
+                session,
+                since_seq,
+                tail,
+                background,
+            } => {
+                self.paged.remove(&session);
+                if let Some(tail) = tail.filter(|tail| *tail > 0 && since_seq == 0)
+                    && let Some((head, from, older_requests)) =
+                        self.daemon.phone_window(&session, tail.min(HISTORY_PAGE))?
+                {
+                    self.subs.insert(session.clone(), from - 1);
+                    self.paged.insert(
+                        session,
+                        PagedHistory {
+                            initial: Some((
+                                head,
+                                InitialHistory::Window {
+                                    from,
+                                    older_requests: older_requests.into(),
+                                },
+                            )),
+                            through: head,
+                            older: None,
+                            background,
+                            served: tokio::time::Instant::now(),
+                        },
+                    );
+                    return Ok(());
+                }
                 let Some((head, pending_requests)) = self.daemon.phone_subscription(&session)?
                 else {
                     return send(
@@ -2981,6 +3226,19 @@ impl Connection {
                     .await;
                 }
                 self.subs.insert(session.clone(), since_seq);
+                if tail.is_some() {
+                    self.paged.insert(
+                        session,
+                        PagedHistory {
+                            initial: Some((head, InitialHistory::Resume(pending_requests))),
+                            through: head,
+                            older: None,
+                            background,
+                            served: tokio::time::Instant::now(),
+                        },
+                    );
+                    return Ok(());
+                }
                 self.backfill(tx, &session, head).await?;
                 if !self.subs.contains_key(&session) {
                     return Ok(());
@@ -2994,6 +3252,20 @@ impl Connection {
                     },
                 )
                 .await
+            }
+            ClientMsg::GetHistoryPage {
+                session,
+                before_seq,
+                limit,
+            } => {
+                if let Some(work) = self.paged.get_mut(&session)
+                    && work.initial.is_none()
+                    && before_seq > 1
+                    && self.subs.get(&session).is_some_and(|last| before_seq - 1 <= *last)
+                {
+                    work.older = Some((before_seq, limit.clamp(1, HISTORY_PAGE)));
+                }
+                Ok(())
             }
             ClientMsg::RegisterPush {
                 token,
@@ -3183,6 +3455,7 @@ impl Connection {
             }
             ClientMsg::Unsubscribe { session } => {
                 self.subs.remove(&session);
+                self.paged.remove(&session);
                 Ok(())
             }
             ClientMsg::Command {
@@ -3699,6 +3972,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::AcceptJobsFile { .. }
         | ClientMsg::RecheckJobRun { .. } => (Need::Approve, None, ""),
         ClientMsg::Subscribe { session, .. }
+        | ClientMsg::GetHistoryPage { session, .. }
         | ClientMsg::Unsubscribe { session }
         | ClientMsg::GetChanges { session }
         | ClientMsg::GetCheckpoints { session }

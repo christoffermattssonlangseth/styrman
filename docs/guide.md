@@ -44,6 +44,8 @@ The small capsule in the composer's top row (next to the usage line) sends your 
 
 With a hardware keyboard, opening or switching conversations puts the cursor in the message composer. Use `⌘←` / `⌘→` to move to the previous or next agent in the same folder when the composer is empty; with a draft they move the text caret instead. `⌘⌥←` / `⌘⌥→` always switch agents. These commands are also in the Mac's **Go** menu and the Workbench command palette.
 
+On iPhone, iPad and Mac Catalyst, an uncached conversation opens at its newest messages, with its latest turn and any open approval or question. **Show earlier** loads older messages as you go. When the app has a local copy, it reopens from that copy and catches up from its last saved event. This uses the newest-window protocol when both the app and daemon support it.
+
 **Claude Code updates.** Styrman records the Claude Code version each session runs. If it's a version Styrman hasn't been checked with, `styr status`, `styr doctor` and the phone tell you. `styr doctor --live` then checks it end to end with one small Haiku call, and marks the version verified if everything works.
 
 ### Routing `claude`, `agy` and `codex` through Styrman

@@ -344,6 +344,16 @@ final class DaemonConnection {
     @ObservationIgnored private var cachedPromptIDs: [String: Set<String>] = [:]
     @ObservationIgnored private var cacheWork: Task<Void, Never>?
     @ObservationIgnored private var subscriptions: [String: UInt64] = [:]
+    @ObservationIgnored private var historyWindowsSupported = false
+    @ObservationIgnored private var backgroundSubscription: String?
+    private struct IncomingWindow {
+        let from: UInt64
+        let head: UInt64
+        var events: [Event] = []
+        var frames: [Data] = []
+    }
+    @ObservationIgnored private var incomingWindows: [String: IncomingWindow] = [:]
+    @ObservationIgnored private var cachedWindows: Set<String> = []
     @ObservationIgnored private var watched: Set<String> = []
     /// Recently opened sessions kept subscribed (most recent first) so switching
     /// back doesn't wait on a round trip or flip `isLive`.
@@ -357,8 +367,12 @@ final class DaemonConnection {
     @ObservationIgnored private let eventCache: SessionEventCache
     #if os(iOS)
     @ObservationIgnored private var foreground = false
+    private static let coldHistoryTail: UInt32 = 96
     #else
     @ObservationIgnored private var foreground = true
+    // The native Mac conversation's Show earlier expands local rows.
+    // Use the shared interleaved replay and keep its full history.
+    private static let coldHistoryTail: UInt32 = 0
     #endif
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
     @ObservationIgnored private var probeID: UUID?
@@ -622,11 +636,14 @@ final class DaemonConnection {
         activeURL = nil
         route = nil
         subscriptions.removeAll()
+        incomingWindows.removeAll()
+        backgroundSubscription = nil
         openingShell = false
         sessionsLoaded = false
         queueCacheWork { await $0.flushAll() }
         for tl in timelines.values {
             tl.isLive = false
+            tl.loadingEarlier = false
             tl.markInFlightUnconfirmed()
         }
         saveOutbox()
@@ -906,7 +923,8 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported):
+            self.historyWindowsSupported = historyWindowsSupported
             self.checkoutPeersSupported = checkoutPeersSupported
             self.notifyRepliesSupported = notifyRepliesSupported
             self.projectsSupported = projectsSupported
@@ -985,20 +1003,16 @@ final class DaemonConnection {
                     }
                 }
                 let live = watched.union(preloaded).union(recent)
-                for id in live { subscribe(id) }
                 // Messages still to go for a session that isn't open: subscribing
                 // sends them (see `.subscribed`). One no longer shared can't take them.
                 for (id, tl) in timelines where tl.hasResendable && !live.contains(id) {
-                    if ids.contains(id) {
-                        subscribe(id)
-                    } else {
+                    if !ids.contains(id) {
                         for p in tl.takeResendable() { _ = tl.markFailed(id: p.wireId, "this session is no longer shared") }
                         saveOutbox()
                     }
                 }
-            } else {
-                for id in watched.union(preloaded).union(recent) where ids.contains(id) { subscribe(id) }
             }
+            subscribeWanted()
         case .checkoutPeers(let id, let peers):
             if let reply = checkoutRequests.removeValue(forKey: id) {
                 reply.yield(peers)
@@ -1019,6 +1033,8 @@ final class DaemonConnection {
             preloaded.remove(id)
             recent.removeAll { $0 == id }
             subscriptions.removeValue(forKey: id)
+            incomingWindows.removeValue(forKey: id)
+            if backgroundSubscription == id { backgroundSubscription = nil }
             cacheLoads.removeValue(forKey: id)?.cancel()
             if let tl = timelines[id] {
                 resetHistory(id, timeline: tl)
@@ -1026,6 +1042,7 @@ final class DaemonConnection {
                 queueCacheWork { await $0.remove(key) }
             }
             removeSession(id)
+            if historyWindowsSupported { subscribeWanted() }
         case .events(let sid, let events):
             applyEvents(events, session: sid, frame: frame)
         case .subscribed(let sid, let lastSeq):
@@ -1035,26 +1052,43 @@ final class DaemonConnection {
                     subscribe(sid)
                     break
                 }
-                if let ids = cachedPromptIDs.removeValue(forKey: sid) {
-                    for id in ids { tl.dropPending("", promptId: id) }
-                    saveOutbox()
+                finishSubscription(sid, timeline: tl)
+            }
+        case .historyWindow(let sid, let from, let head, let events, let complete):
+            guard historyWindowsSupported, subscriptions[sid] == 0, let tl = timelines[sid] else { break }
+            var window = incomingWindows.removeValue(forKey: sid) ?? IncomingWindow(from: from, head: head)
+            guard window.from == from, window.head == head else { task?.close(); break }
+            window.events.append(contentsOf: events)
+            window.frames.append(frame)
+            guard complete else { incomingWindows[sid] = window; break }
+            subscriptions.removeValue(forKey: sid)
+            let pending = tl.pending.count
+            tl.acceptWindow(window.events, from: from, through: head)
+            if tl.pending.count != pending { saveOutbox() }
+            if let key = cacheKey(sid) {
+                let frames = window.frames
+                queueCacheWork { await $0.storeWindow(frames, to: key, head: head) }
+            }
+            finishSubscription(sid, timeline: tl)
+        case .historyPage(let sid, let before, let next, let events):
+            guard let tl = timelines[sid], tl.isLive, tl.loadingEarlier, tl.historyBefore == before,
+                  let socket = task else { break }
+            Task { @MainActor [weak self, weak tl, weak socket] in
+                guard let self, let tl, let socket else { return }
+                let applied = await tl.prependHistory(events, before: before, next: next) {
+                    self.task === socket && tl.isLive && tl.loadingEarlier
                 }
-                guard wantsSubscription(sid) else {
-                    send(.unsubscribe(session: sid))
-                    break
+                guard self.task === socket, tl.isLive else { return }
+                guard applied else {
+                    if tl.historyBefore == before { tl.loadingEarlier = false }
+                    return
                 }
-                tl.isLive = true
-                // Warm cached display rows for background-preloaded sessions so
-                // opening them doesn't build the history on the click.
-                if !watched.contains(sid) {
-                    Task { @MainActor [weak tl] in
-                        await Task.yield()
-                        tl?.warmHistory()
-                    }
+                self.saveOutbox()
+                if let key = self.cacheKey(sid) {
+                    let head = tl.lastSeq
+                    self.queueCacheWork { await $0.appendHistoryPage(frame, to: key, head: head) }
                 }
-                // Its history is in (what the agent took is off the pending list): send
-                // what's left over from before the connection came back.
-                resendPendingPrompts(session: sid)
+                if tl.hasResendable { self.resendPendingPrompts(session: sid) }
             }
         case .event(let e):
             applyEvents([e], session: e.session, frame: frame)
@@ -1719,8 +1753,13 @@ final class DaemonConnection {
         }
         let new = want.subtracting(preloaded)
         preloaded = want
-        for id in new {
-            if !timeline(for: id).isLive { subscribe(id) }
+        if historyWindowsSupported {
+            subscribeWanted()
+            return
+        }
+        for id in ids where new.contains(id) {
+            _ = timeline(for: id)
+            subscribe(id)
         }
     }
 
@@ -1734,23 +1773,82 @@ final class DaemonConnection {
         // new watch of the same session on this socket.
         if subscriptions[id] == nil { send(.unsubscribe(session: id)) }
         timelines[id]?.isLive = false
+        timelines[id]?.loadingEarlier = false
+    }
+
+    private func subscribeWanted() {
+        let wanted = watched.union(recent).union(preloaded)
+            .union(timelines.keys.filter { timelines[$0]?.hasResendable == true })
+        for id in watched { subscribe(id) }
+        for id in wanted.subtracting(watched) where session(id)?.status == .needsApproval
+            || timelines[id]?.hasResendable == true { subscribe(id) }
+        for id in recent { subscribe(id) }
+        for id in wanted.subtracting(recent) { subscribe(id) }
     }
 
     private func subscribe(_ id: String) {
         guard state == .connected, sessionsLoaded, let socket = task, let summary = session(id),
               wantsSubscription(id), subscriptions[id] == nil else { return }
+        let background = historyWindowsSupported && !watched.contains(id)
+            && summary.status != .needsApproval && timelines[id]?.hasResendable != true
+        if background, let active = backgroundSubscription, active != id { return }
         let tl = timeline(for: id)
-        guard cacheLoads[id] == nil, !tl.isLive else { return }
+        guard !tl.isLive else { return }
+        if background { backgroundSubscription = id }
+        guard cacheLoads[id] == nil else { return }
         if cachedPromptIDs[id] != nil,
            SessionEventCache.needsReset(requested: tl.lastSeq, reported: summary.lastSeq) {
             resetHistory(id, timeline: tl)
         }
+        if tl.historyBefore != nil, !historyWindowsSupported || Self.coldHistoryTail == 0 {
+            resetHistory(id, timeline: tl)
+        }
         let since = tl.lastSeq
         subscriptions[id] = since
-        send(.subscribe(session: id, sinceSeq: since)) { [weak self, weak socket] in
+        let tail: UInt32? = historyWindowsSupported ? (since == 0 ? Self.coldHistoryTail : 0) : nil
+        send(.subscribe(session: id, sinceSeq: since, tail: tail, background: background)) { [weak self, weak socket] in
             guard let self, let socket, self.task === socket else { return }
             socket.close() // Retry the subscription on a fresh socket.
         }
+    }
+
+    private func finishSubscription(_ id: String, timeline: SessionTimeline) {
+        if backgroundSubscription == id { backgroundSubscription = nil }
+        if let ids = cachedPromptIDs.removeValue(forKey: id) {
+            for id in ids { timeline.dropPending("", promptId: id) }
+            saveOutbox()
+        }
+        guard wantsSubscription(id) else {
+            send(.unsubscribe(session: id))
+            if historyWindowsSupported { subscribeWanted() }
+            return
+        }
+        timeline.isLive = true
+        if !watched.contains(id) {
+            Task(priority: .utility) { @MainActor [weak self, weak timeline] in
+                await Task.yield()
+                guard let self, let timeline, !self.watched.contains(id) else { return }
+                let status = self.session(id)?.status
+                let textFirst = self.historyWindowsSupported
+                    && ((UserDefaults.standard.object(forKey: TextFirst.key) as? Bool) ?? TextFirst.defaultOn)
+                timeline.warmHistory(textFirst: textFirst, working: status == .working || status == .needsApproval)
+            }
+        }
+        if cachedWindows.remove(id) != nil { requestEarlierHistory(id) }
+        resendPendingPrompts(session: id)
+        if historyWindowsSupported { subscribeWanted() }
+    }
+
+    @discardableResult
+    func requestEarlierHistory(_ id: String) -> Bool {
+        guard historyWindowsSupported, let tl = timelines[id], tl.isLive, let before = tl.historyBefore else { return false }
+        if tl.loadingEarlier { return true }
+        tl.loadingEarlier = true
+        send(.getHistoryPage(session: id, beforeSeq: before, limit: 128)) { [weak tl, weak self, weak socket = task] in
+            guard let self, self.task === socket else { return }
+            tl?.loadingEarlier = false
+        }
+        return true
     }
 
     // MARK: Disk history
@@ -1771,6 +1869,7 @@ final class DaemonConnection {
         for load in cacheLoads.values { load.cancel() }
         cacheLoads.removeAll()
         cachedPromptIDs.removeAll()
+        cachedWindows.removeAll()
     }
 
     private func loadHistory(_ id: String, timeline: SessionTimeline) {
@@ -1780,26 +1879,32 @@ final class DaemonConnection {
             _ = await previous?.value
             guard !Task.isCancelled else { return }
             guard let cache = self?.eventCache else { return }
-            let events = await cache.load(key)
+            let history = await cache.load(key)
             guard !Task.isCancelled, let self, let timeline, self.timelines[id] === timeline else { return }
             self.cacheLoads.removeValue(forKey: id)
-            if let last = events.last, !self.sessionsLoaded ||
-                !SessionEventCache.needsReset(requested: last.seq, reported: self.session(id)?.lastSeq ?? last.seq) {
-                timeline.restoreHistory(events)
+            if history.head > 0, !self.sessionsLoaded ||
+                !SessionEventCache.needsReset(requested: history.head, reported: self.session(id)?.lastSeq ?? history.head) {
+                timeline.restoreHistory(history.events, before: history.before, through: history.head)
+                if history.before != nil { self.cachedWindows.insert(id) }
                 let pending = Set(timeline.pending.map(\.wireId))
-                self.cachedPromptIDs[id] = pending.isEmpty ? [] : Set(events.compactMap {
+                self.cachedPromptIDs[id] = pending.isEmpty ? [] : Set(history.events.compactMap {
                     if case .userMessage(_, _, let promptId?) = $0.kind, pending.contains(promptId) { return promptId }
                     return nil
                 })
-            } else if !events.isEmpty {
+            } else if history.head > 0 {
                 self.queueCacheWork { await $0.remove(key) }
             }
             self.subscribe(id)
+            if self.backgroundSubscription == id, !self.wantsSubscription(id) {
+                self.backgroundSubscription = nil
+                self.subscribeWanted()
+            }
         }
     }
 
     private func resetHistory(_ id: String, timeline: SessionTimeline) {
         cachedPromptIDs.removeValue(forKey: id)
+        cachedWindows.remove(id)
         timeline.resetHistory()
         if let key = cacheKey(id) { queueCacheWork { await $0.remove(key) } }
     }
@@ -2475,7 +2580,10 @@ final class DaemonConnection {
     /// Once the subscription has caught up, send prompts still in the outbox.
     func resendPendingPrompts(session: String) {
         guard let tl = existingTimeline(for: session), tl.isLive, tl.hasResendable else { return }
-        let prompts = tl.takeResendable()
+        // A prompt already taken by the agent may be in the missing prefix.
+        let reconciling = tl.pending.contains(where: \.unconfirmed) && requestEarlierHistory(session)
+        let prompts = tl.takeResendable(includeUnconfirmed: !reconciling)
+        guard !prompts.isEmpty else { return }
         saveOutbox()
         for prompt in prompts { transmit(session: session, tl, prompt) }
     }

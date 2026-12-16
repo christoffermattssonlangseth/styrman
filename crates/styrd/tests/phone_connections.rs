@@ -472,6 +472,240 @@ fn assert_range(events: &[Event], since: u64, head: u64) {
 }
 
 #[tokio::test]
+async fn phone_window_includes_current_turn_and_older_approval_and_pages_backwards() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (script, id) = share(&server, "window", home.path()).await;
+    let mut observer = server.connect().await;
+    observer.hello().await;
+    observer
+        .subscribe(&id, server.daemon.summary(&id).unwrap().unwrap().last_seq)
+        .await;
+    observer.backfill(&id).await;
+    let daemon = server.daemon.clone();
+    let waiting = tokio::spawn(async move {
+        daemon
+            .handle_hook(hook(script.permission("Bash", json!({"command": "pwd"}))))
+            .await
+    });
+    loop {
+        if let ServerMsg::Event { event } = observer.recv().await
+            && matches!(event.kind, EventKind::PermissionRequested { .. })
+        {
+            break;
+        }
+    }
+    drop(observer);
+
+    append(&server.daemon, "window", 900);
+    let (_, turn) = server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("window")),
+            EventSource::Daemon,
+            vec![
+                EventKind::TurnStarted { turn: None },
+                EventKind::UserMessage {
+                    text: "current prompt".into(),
+                    origin: styr_core::event::Origin::Terminal,
+                    prompt_id: None,
+                },
+                EventKind::UserMessage {
+                    text: "another part of the current prompt".into(),
+                    origin: styr_core::event::Origin::Terminal,
+                    prompt_id: None,
+                },
+            ],
+        )
+        .unwrap();
+    let from = turn[0];
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("window")),
+            EventSource::Hook,
+            vec![EventKind::TurnStarted { turn: None }],
+        )
+        .unwrap();
+    let head = append(&server.daemon, "window", 16);
+    let mut phone = server.connect().await;
+    let approval = phone.hello().await.pop().expect("pending approval");
+    phone
+        .send(json!({"type": "subscribe", "session": id, "tail": 4}))
+        .await;
+    let window = loop {
+        match phone.recv().await {
+            ServerMsg::HistoryWindow {
+                session,
+                window_from_seq,
+                last_seq,
+                events,
+                complete,
+            } => {
+                assert_eq!(session, id);
+                assert_eq!((window_from_seq, last_seq), (from, head));
+                assert!(complete, "the current turn fits in one frame");
+                break events;
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(window[0].seq, approval.seq);
+    assert!(matches!(
+        window[0].kind,
+        EventKind::PermissionRequested { .. }
+    ));
+    assert_range(&window[1..], from - 1, head);
+
+    let mut before = from;
+    let mut live_events = Vec::new();
+    phone
+        .send(
+            json!({"type": "get_history_page", "session": id, "before_seq": before, "limit": 128}),
+        )
+        .await;
+    phone.answer(&approval, "allow").await;
+    append(&server.daemon, "window", 3);
+    while before > 1 {
+        loop {
+            match phone.recv().await {
+                ServerMsg::HistoryPage {
+                    session,
+                    before_seq,
+                    next_before_seq,
+                    events,
+                } => {
+                    assert_eq!((session, before_seq), (id.clone(), before));
+                    assert!(next_before_seq < before);
+                    assert_range(&events, next_before_seq - 1, before - 1);
+                    before = next_before_seq;
+                    break;
+                }
+                ServerMsg::Events { events, .. } => live_events.extend(events),
+                ServerMsg::Event { event } => live_events.push(event),
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        if before > 1 {
+            phone.send(json!({"type": "get_history_page", "session": id, "before_seq": before, "limit": 128})).await;
+        }
+    }
+    waiting.await.unwrap();
+    let live_head = append(&server.daemon, "window", 1);
+    while live_events.last().is_none_or(|event| event.seq < live_head) {
+        match phone.recv().await {
+            ServerMsg::Events { events, .. } => live_events.extend(events),
+            ServerMsg::Event { event } => live_events.push(event),
+            _ => {}
+        }
+    }
+    assert_range(&live_events, head, live_head);
+    assert!(live_events.iter().any(|event| matches!(&event.kind,
+        EventKind::PermissionResolved { request, .. } if request == &approval.request)));
+    drop(phone);
+
+    let mut legacy = server.connect().await;
+    assert!(legacy.hello().await.is_empty());
+    legacy.subscribe(&id, 0).await;
+    let (events, last, _) = legacy.backfill(&id).await;
+    assert_eq!(last, live_head);
+    assert_range(&events, 0, last);
+    drop(legacy);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn phone_paged_resume_yields_to_control_and_other_subscriptions() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let id = server.daemon.set_sharing(&native("long"), true).unwrap();
+    let visible = server.daemon.set_sharing(&native("visible"), true).unwrap();
+    let head = append(&server.daemon, "long", 2400);
+    let visible_head = append(&server.daemon, "visible", 10);
+    let mut phone = server.connect().await;
+    assert!(matches!(
+        phone.recv().await,
+        ServerMsg::Hello {
+            history_windows_supported: true,
+            ..
+        }
+    ));
+    assert!(matches!(phone.recv().await, ServerMsg::Sessions { .. }));
+    phone
+        .send(json!({
+            "type": "subscribe", "session": id, "since_seq": 1, "tail": 0, "background": true
+        }))
+        .await;
+    let ping = b"control traffic".to_vec();
+    phone
+        .0
+        .send(Message::Ping(ping.clone().into()))
+        .await
+        .unwrap();
+    phone.send(json!({"type": "get_sizes"})).await;
+    phone
+        .send(json!({"type": "subscribe", "session": visible, "tail": 3}))
+        .await;
+    let mut events = Vec::new();
+    let mut saw_reply = false;
+    let mut saw_pong = false;
+    let mut saw_visible = false;
+    loop {
+        let frame = timeout(Duration::from_secs(10), phone.0.next())
+            .await
+            .unwrap()
+            .expect("phone connected")
+            .unwrap();
+        let message = match frame {
+            Message::Pong(bytes) if bytes.as_ref() == ping.as_slice() => {
+                saw_pong = true;
+                continue;
+            }
+            Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            _ => continue,
+        };
+        match message {
+            ServerMsg::Sizes { .. } => saw_reply = true,
+            ServerMsg::HistoryWindow {
+                session,
+                window_from_seq,
+                last_seq,
+                events,
+                complete,
+            } => {
+                assert_eq!(
+                    (session, window_from_seq, last_seq, complete),
+                    (visible.clone(), visible_head - 2, visible_head, true)
+                );
+                assert_range(&events, visible_head - 3, visible_head);
+                saw_visible = true;
+            }
+            ServerMsg::Events {
+                session,
+                events: page,
+            } if session == id => events.extend(page),
+            ServerMsg::Subscribed {
+                session, last_seq, ..
+            } if session == id => {
+                assert!(
+                    saw_pong && saw_reply && saw_visible,
+                    "a full background replay blocked control traffic"
+                );
+                assert_eq!(last_seq, head);
+                assert_range(&events, 1, head);
+                break;
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn phone_replays_exactly_once_during_lag_and_after_restart() {
     let home = tempfile::tempdir().unwrap();
     let db = Paths::in_dir(home.path()).db;

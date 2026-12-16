@@ -421,6 +421,7 @@ struct DaemonReconnectTests {
         for (session, cursor) in [("a", 1), ("b", 2)] {
             let frame = try #require(second.messages(of: "subscribe").first { $0["session"] as? String == session })
             #expect(frame["since_seq"] as? Int == cursor)
+            #expect(frame["tail"] == nil)
         }
 
         let accepted = Self.event("a", 2, "Arrived before disconnect", promptID: arrived)
@@ -449,6 +450,67 @@ struct DaemonReconnectTests {
         second.push(#"{"type":"prompt_queued","session":"a","text":"Written offline","position":1,"id":"\#(offline)"}"#)
         try await wait { a.pending.first?.queued == true }
         #expect(test.defaults.data(forKey: "outbox-\(test.credentials.deviceId)") == nil)
+    }
+
+    @Test func newestWindowIsLiveBeforeFetchingEarlierAndReopenUsesTheCachedHead() async throws {
+        let test = try TestConnection(cacheLimit: 256 * 1024)
+        defer { test.cleanUp() }
+        let connection = test.connection
+        let key = SessionEventCache.Key(machine: test.credentials.deviceId, session: "a")
+        connection.preload(["b", "a"])
+        connection.watch("a")
+        connection.connect()
+        try await wait { test.sockets.count == 1 }
+        let socket = test.sockets[0]
+        socket.hello(historyWindows: true)
+        socket.sessions(a: 4, b: 0)
+        try await wait { socket.messages(of: "subscribe").count == 2 }
+        let visible = try #require(socket.messages(of: "subscribe").first { $0["session"] as? String == "a" })
+        let background = try #require(socket.messages(of: "subscribe").first { $0["session"] as? String == "b" })
+        #expect(visible["tail"] as? Int == 96 && visible["background"] == nil)
+        #expect(background["background"] as? Bool == true)
+
+        let a3 = Self.event("a", 3, "newest")
+        let a4 = Self.event("a", 4, "last")
+        socket.push(#"{"type":"history_window","session":"a","window_from_seq":3,"last_seq":4,"complete":true,"events":[\#(a3),\#(a4)]}"#)
+        let timeline = connection.timeline(for: "a")
+        try await wait { timeline.isLive }
+        #expect(timeline.items.map(\.id) == ["3", "4"])
+        #expect(timeline.historyBefore == 3)
+        #expect(socket.messages(of: "get_history_page").isEmpty)
+
+        socket.push(Self.live(Self.event("a", 5, "live")))
+        try await wait { timeline.lastSeq == 5 }
+        var saved = await test.cache.load(key)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while saved.head != 5, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+            saved = await test.cache.load(key)
+        }
+        #expect(saved.head == 5 && saved.before == 3)
+
+        let reopenedSocket = TestSocket()
+        let reopened = DaemonConnection(credentials: test.credentials, outboxDefaults: test.defaults,
+                                        eventCache: test.cache, makeSocket: { _ in reopenedSocket })
+        defer { reopened.disconnect() }
+        reopened.watch("a")
+        reopened.connect()
+        reopenedSocket.hello(historyWindows: true)
+        reopenedSocket.sessions(a: 5, b: 0)
+        try await wait { reopenedSocket.messages(of: "subscribe").count == 1 }
+        let resume = try #require(reopenedSocket.messages(of: "subscribe").first)
+        #expect(resume["since_seq"] as? Int == 5 && resume["tail"] as? Int == 0)
+        let restored = reopened.timeline(for: "a")
+        #expect(restored.loaded && restored.historyBefore == 3)
+        reopenedSocket.subscribed("a", at: 5)
+        try await wait { reopenedSocket.messages(of: "get_history_page").count == 1 }
+        #expect(reopenedSocket.messages(of: "get_history_page").first?["before_seq"] as? Int == 3)
+        let a1 = Self.event("a", 1, "first")
+        let a2 = Self.event("a", 2, "second")
+        reopenedSocket.push(#"{"type":"history_page","session":"a","before_seq":3,"next_before_seq":1,"events":[\#(a1),\#(a2)]}"#)
+        try await wait { restored.historyBefore == nil }
+        #expect(restored.items.map(\.id) == ["1", "2", "3", "4", "5"])
+        #expect(restored.isLive && restored.lastSeq == 5)
     }
 
     @Test func offlineApprovalReportsFailureAndAnInterruptedSendIsUnconfirmed() async throws {
@@ -539,12 +601,12 @@ private final class TestConnection {
         return socket
     })
 
-    init() throws {
+    init(cacheLimit: Int = 0) throws {
         defaults = try #require(UserDefaults(suiteName: suite))
         credentials = Credentials(wsURL: try #require(URL(string: "ws://test.invalid/v1/ws")),
                                   token: "test", deviceId: suite, host: "Test Mac")
         let root = FileManager.default.temporaryDirectory.appending(path: suite)
-        cache = SessionEventCache(root: root, sessionLimit: 0)
+        cache = SessionEventCache(root: root, sessionLimit: cacheLimit)
     }
 
     func cleanUp() {
@@ -614,8 +676,9 @@ private final class TestSocket: DaemonSocket {
         }
     }
 
-    func hello() {
-        push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac"}"#)
+    func hello(historyWindows: Bool = false) {
+        let capability = historyWindows ? #","history_windows_supported":true"# : ""
+        push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac"\#(capability)}"#)
     }
 
     func sessions(a: Int, b: Int) {
