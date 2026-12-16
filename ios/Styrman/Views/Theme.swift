@@ -65,7 +65,7 @@ enum Theme {
     static let textPrimary = dyn(0x141413, 0xF5F4EE)
     static let textSecondary = dyn(0x73726C, 0xA3A19A)
     /// An agent's reasoning: a soft violet, set apart from replies without shouting.
-    static let reasoning = dyn(0x6E5FA8, 0xB3A6E6)
+    static let reasoning = dyn(0x7D7598, 0xA9A2C4)
     static let codeFill = dyn(0xEDEBE3, 0x2D2C2A)
     /// Code blocks in replies: set clearly apart from the page and from cards.
     static let codeBlockFill = dyn(0xE8E5DA, 0x0E0E0D)
