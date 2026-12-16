@@ -1174,7 +1174,10 @@ fn an_owner_terminal_from_the_app_counts_as_the_owner_unless_an_agent_runs_in_it
                 tree.into_iter()
                     .map(|(pid, parent, name, agent_command)| {
                         let process = peer::Process {
-                            id: peer::Identity { pid, started: (1, 0) },
+                            id: peer::Identity {
+                                pid,
+                                started: (1, 0),
+                            },
                             parent,
                             name: name.into(),
                             agent_command,

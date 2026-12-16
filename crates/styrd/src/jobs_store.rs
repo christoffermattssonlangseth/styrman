@@ -272,7 +272,9 @@ impl Store {
             .flatten();
         if row.run.trigger == RunTrigger::Watch
             && let Some(id) = &previous
-            && self.job_run(id)?.is_some_and(|r| r.run.trigger == RunTrigger::Watch)
+            && self
+                .job_run(id)?
+                .is_some_and(|r| r.run.trigger == RunTrigger::Watch)
         {
             row.run.id.clone_from(id);
         }

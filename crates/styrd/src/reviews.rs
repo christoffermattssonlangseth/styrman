@@ -508,7 +508,9 @@ impl Daemon {
         target: String,
         caller: super::caller::LocalCaller<'_>,
     ) -> Result<String> {
-        let session = caller.launch()?.and_then(|launch| self.session_of_launch(launch));
+        let session = caller
+            .launch()?
+            .and_then(|launch| self.session_of_launch(launch));
         ensure!(
             caller.is_owner() || session.is_some(),
             "share this agent session before requesting a review"
@@ -852,7 +854,10 @@ mod tests {
                 "file": "src/lib.rs", "line": 10, "issue": "example finding",
                 "severity": severity, "certainty": certainty,
             }]});
-            assert_eq!(blocks_apply(&parse_findings(&json.to_string()).unwrap()), expected);
+            assert_eq!(
+                blocks_apply(&parse_findings(&json.to_string()).unwrap()),
+                expected
+            );
         }
         assert!(!blocks_apply(&[]));
     }

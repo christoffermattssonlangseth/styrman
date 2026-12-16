@@ -1069,7 +1069,10 @@ impl Daemon {
             if let Err(err) = setup() {
                 // Never leave two live sessions with one note: undo and end the new one.
                 let parent = d.started_by_agent(&old_id);
-                let _ = d.lock().store.delete_meta(&format!("fresh_successor.{old_id}"));
+                let _ = d
+                    .lock()
+                    .store
+                    .delete_meta(&format!("fresh_successor.{old_id}"));
                 let _ = d.lock().store.delete_meta(&format!("auto_fresh.{new}"));
                 let _ = d.move_fresh_crew(&new, &old_id, agent, parent.as_ref());
                 if d.end_session(&new).is_err()
@@ -1917,7 +1920,13 @@ mod tests {
         idle(&d, &id, false);
         d.assess_long_session(&id);
         let s = d.summary(&id).unwrap().unwrap();
-        assert!(s.long_session.unwrap().warning.unwrap().contains("estimated at $"));
+        assert!(
+            s.long_session
+                .unwrap()
+                .warning
+                .unwrap()
+                .contains("estimated at $")
+        );
         assert!(
             d.fresh_with(&id, None, true, fake_open)
                 .await
@@ -1945,13 +1954,21 @@ mod tests {
         assert!(all.iter().find(|s| s.id == a).unwrap().auto_fresh);
         assert!(!all.iter().find(|s| s.id == b).unwrap().auto_fresh);
         assert_eq!(
-            d.lock().store.meta_with_prefix("auto_fresh.").unwrap().len(),
+            d.lock()
+                .store
+                .meta_with_prefix("auto_fresh.")
+                .unwrap()
+                .len(),
             1
         );
         // The asker's successor link is followed from the one batched load.
         let c = fake_session(&d, dir.path(), "batch-c", false);
         d.set_fresh_successor(&b, &c).unwrap();
-        ingest(&d, &a, vec![user("ask", &format!("agent:{b}")), ended("ok")]);
+        ingest(
+            &d,
+            &a,
+            vec![user("ask", &format!("agent:{b}")), ended("ok")],
+        );
         let all = d.summaries(false).unwrap();
         assert_eq!(all.iter().find(|s| s.id == a).unwrap().helper_of, Some(c));
     }
@@ -2028,7 +2045,12 @@ mod tests {
             answer_handoff(&d, &old, rx)
         );
         assert!(result.is_err());
-        let live: Vec<_> = d.summaries(false).unwrap().into_iter().map(|s| s.id).collect();
+        let live: Vec<_> = d
+            .summaries(false)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
         assert_eq!(live, [old.clone()], "no second live session with the note");
         let s = d.summary(&old).unwrap().unwrap();
         assert!(s.shared && s.long_session.is_none_or(|l| l.replacement.is_none()));
@@ -2039,7 +2061,13 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.window(Some("claude-opus-4-7[1m]")), Some(1_000_000));
         assert_eq!(c.window(Some("claude-opus-4-7")), Some(200_000));
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-5-2"] {
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
             assert_eq!(c.window(Some(model)), Some(1_000_000), "{model}");
         }
         assert_eq!(c.window(Some("claude-haiku-4-5")), Some(200_000));
@@ -2100,7 +2128,11 @@ mod tests {
     }
 
     fn warning(d: &Daemon, id: &SessionId) -> Option<String> {
-        d.summary(id).unwrap().unwrap().long_session.and_then(|l| l.warning)
+        d.summary(id)
+            .unwrap()
+            .unwrap()
+            .long_session
+            .and_then(|l| l.warning)
     }
     /// One finished turn of `n` tokens, then assess.
     fn turn(d: &Daemon, id: &SessionId, n: u64, input: u64) {
@@ -2202,7 +2234,11 @@ mod tests {
         d.remember_helper(&lead, AgentKind::Claude, &id);
         turn(&d, &id, 270_000, 0); // 135% of 200k
         assert!(warning(&d, &id).is_none());
-        assert!(d.entries().get(&id).is_some_and(|e| !e.auto_ok && e.window_logged));
+        assert!(
+            d.entries()
+                .get(&id)
+                .is_some_and(|e| !e.auto_ok && e.window_logged)
+        );
         assert!(d.fresh_with(&id, None, true, fake_open).await.is_err());
         assert_eq!(notices(&d, &id), 0);
         // Cost is unaffected: the same session still warns about an expensive turn.
@@ -2220,9 +2256,19 @@ mod tests {
         assert!(warning(&d, &id).unwrap().contains("62%"));
         assert_eq!(notices(&d, &id), 1);
         turn(&d, &id, 210_000, 0); // 105%: the table is wrong, so this turn says nothing
-        assert!(d.lock().store.meta(&format!("long_warning.{id}")).unwrap().is_some());
+        assert!(
+            d.lock()
+                .store
+                .meta(&format!("long_warning.{id}"))
+                .unwrap()
+                .is_some()
+        );
         turn(&d, &id, 190_000, 0); // 95%: still the same warning episode
         assert!(warning(&d, &id).unwrap().contains("95%"));
-        assert_eq!(notices(&d, &id), 1, "no second notice after a turn beyond the window");
+        assert_eq!(
+            notices(&d, &id),
+            1,
+            "no second notice after a turn beyond the window"
+        );
     }
 }

@@ -171,12 +171,21 @@ fn sample(
     // when estimating the occupied context window.
     let context = if agent == AgentKind::Codex {
         let last = &v["payload"]["info"]["last_token_usage"];
-        if last["input_tokens"].is_number() { codex_counts(last) } else { tokens }
-    } else { tokens };
+        if last["input_tokens"].is_number() {
+            codex_counts(last)
+        } else {
+            tokens
+        }
+    } else {
+        tokens
+    };
     c.latest_context = Some(ContextReading {
         model: c.model.clone(),
         turn: c.turn,
-        tokens: context.input.saturating_add(context.cache_read).saturating_add(context.cache_write),
+        tokens: context
+            .input
+            .saturating_add(context.cache_read)
+            .saturating_add(context.cache_write),
     });
     Some(Sample {
         key,
@@ -587,11 +596,7 @@ impl Daemon {
 
     /// Per-day, per-model and top-session estimates for the app's Usage screen.
     /// Days follow the phone's clock (`tz_offset_minutes` east of UTC).
-    pub(crate) fn usage_report_at(
-        &self,
-        now: i64,
-        tz_offset_minutes: i32,
-    ) -> Result<UsageReport> {
+    pub(crate) fn usage_report_at(&self, now: i64, tz_offset_minutes: i32) -> Result<UsageReport> {
         const DAY: i64 = 86_400_000;
         const TOP: usize = 10;
         let offset = i64::from(tz_offset_minutes.clamp(-14 * 60, 14 * 60)) * 60_000;
@@ -613,7 +618,10 @@ impl Daemon {
             if !(first..=today).contains(&d) {
                 continue;
             }
-            per_model.entry(model.clone()).or_default().accumulate(tokens);
+            per_model
+                .entry(model.clone())
+                .or_default()
+                .accumulate(tokens);
             per_day.entry(d).or_default().push((model, tokens));
         }
         let days = (first..=today)
@@ -631,7 +639,11 @@ impl Daemon {
                 .unwrap_or(-1.)
                 .total_cmp(&a.usage.estimated_usd.unwrap_or(-1.))
         });
-        let top = |records: Vec<(SessionRecord, Option<styr_core::size::TaskSize>, Vec<(Option<String>, Tokens)>)>| {
+        let top = |records: Vec<(
+            SessionRecord,
+            Option<styr_core::size::TaskSize>,
+            Vec<(Option<String>, Tokens)>,
+        )>| {
             let mut rows = vec![];
             for (rec, _, counts) in records {
                 let (usage, models) = breakdown(&prices, counts);
@@ -1184,7 +1196,10 @@ mod report_tests {
             turn: 1,
             model: Some(model.into()),
             at,
-            tokens: Tokens { input, ..Default::default() },
+            tokens: Tokens {
+                input,
+                ..Default::default()
+            },
         };
         store
             .save_token_samples(
@@ -1227,14 +1242,24 @@ mod report_tests {
         assert_eq!(r.days[10].usage.tokens.input, 1_000_000);
         assert_eq!(r.days[12].usage.tokens.input, 0);
         // The 20-day-old sample is outside the window.
-        assert_eq!(r.models.iter().map(|m| m.usage.tokens.input).sum::<u64>(), 4_000_000);
+        assert_eq!(
+            r.models.iter().map(|m| m.usage.tokens.input).sum::<u64>(),
+            4_000_000
+        );
         // Today: both sessions; the week also has nothing older than 6 days.
         assert_eq!(r.today.len(), 2);
         assert_eq!(r.week.len(), 2);
         let dear = r.week.iter().find(|s| s.session == ids[1]).unwrap();
         assert_eq!(dear.usage.tokens.input, 3_000_000);
         assert_eq!(dear.routing_reason.as_deref(), Some("design work"));
-        assert!(r.week.iter().find(|s| s.session == ids[0]).unwrap().routing_reason.is_none());
+        assert!(
+            r.week
+                .iter()
+                .find(|s| s.session == ids[0])
+                .unwrap()
+                .routing_reason
+                .is_none()
+        );
         // A phone two hours ahead is already on the next day.
         let ahead = d.usage_report_at(now + 11 * 3_600_000, 120).unwrap();
         assert_eq!(ahead.days[13].date, "2026-12-12");

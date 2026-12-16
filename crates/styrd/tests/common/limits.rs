@@ -23,4 +23,3 @@ pub(crate) fn allow_parallel_test_files() {
         }
     });
 }
-

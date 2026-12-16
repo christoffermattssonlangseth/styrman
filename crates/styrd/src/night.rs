@@ -36,14 +36,14 @@ use styr_core::results::{CodeVersion, ResultInput, ResultVersion};
 
 #[path = "night_chart.rs"]
 mod chart;
-#[path = "night_guard.rs"]
-pub(crate) mod guard;
-#[path = "night_sandbox.rs"]
-pub(crate) mod sandbox;
 #[path = "night_explore.rs"]
 pub(crate) mod explore;
+#[path = "night_guard.rs"]
+pub(crate) mod guard;
 #[path = "night_plan.rs"]
 pub(crate) mod plan;
+#[path = "night_sandbox.rs"]
+pub(crate) mod sandbox;
 #[path = "night_stats.rs"]
 pub(crate) mod stats;
 
@@ -564,9 +564,16 @@ impl Daemon {
                     NightResponse::Lead {
                         result: Box::new({
                             let d = self.clone();
-                            tokio::task::spawn_blocking(move || d.night_lead_tiered(
-                                &id, lead - 1, styr_core::night::LeadAction::Apply, false, None,
-                            )).await??
+                            tokio::task::spawn_blocking(move || {
+                                d.night_lead_tiered(
+                                    &id,
+                                    lead - 1,
+                                    styr_core::night::LeadAction::Apply,
+                                    false,
+                                    None,
+                                )
+                            })
+                            .await??
                         }),
                     }
                 } else {
@@ -586,9 +593,10 @@ impl Daemon {
             } => NightResponse::Lead {
                 result: Box::new({
                     let d = self.clone();
-                    tokio::task::spawn_blocking(move || d.night_lead_tiered(
-                        &id, lead, action, dead_end, None,
-                    )).await??
+                    tokio::task::spawn_blocking(move || {
+                        d.night_lead_tiered(&id, lead, action, dead_end, None)
+                    })
+                    .await??
                 }),
             },
         })
@@ -1053,10 +1061,9 @@ impl Daemon {
                 let (d, id, flag) = (d.clone(), id.clone(), flag.clone());
                 tokio::spawn(async move { d.run_night(&id, &flag).await }).await
             };
-            let run = run.unwrap_or_else(|e| Err(anyhow::anyhow!("the night's runner stopped: {e}")));
-            let explore = d
-                .night_row(&id)
-                .is_ok_and(|n| n.kind == NightKind::Explore);
+            let run =
+                run.unwrap_or_else(|e| Err(anyhow::anyhow!("the night's runner stopped: {e}")));
+            let explore = d.night_row(&id).is_ok_and(|n| n.kind == NightKind::Explore);
             if let Err(e) = run {
                 tracing::warn!(night = %id, "night run failed: {e:#}");
                 // First: no session of it keeps automatic answers, its agents stop.

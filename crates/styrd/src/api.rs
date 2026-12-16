@@ -342,7 +342,10 @@ fn tailscale_ip_urls_keep_only_tailscale_addresses() {
         "ws://100.200.0.1:4719/v1/ws",
     ]
     .map(String::from);
-    assert_eq!(tailscale_ip_urls(&urls), vec!["ws://100.126.198.54:4719/v1/ws"]);
+    assert_eq!(
+        tailscale_ip_urls(&urls),
+        vec!["ws://100.126.198.54:4719/v1/ws"]
+    );
 }
 
 fn ws_url(addr: SocketAddr) -> String {
@@ -498,7 +501,10 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
             get(task_api::detail).delete(task_api::cancel_posted),
         )
         .route("/v1/tasks/{id}/items/{n}/image", get(task_api::asset))
-        .route("/v1/tasks/{id}/answers", post(task_api::answer).layer(axum::extract::DefaultBodyLimit::max(65536)))
+        .route(
+            "/v1/tasks/{id}/answers",
+            post(task_api::answer).layer(axum::extract::DefaultBodyLimit::max(65536)),
+        )
         .route("/v1/tasks/{id}/claim", post(task_api::claim))
         .route("/v1/tasks/{id}/unclaim", post(task_api::unclaim))
         .route("/v1/tasks/{id}/handoff", post(task_api::handoff))
@@ -591,7 +597,11 @@ pub(crate) struct InitialListeners {
 
 pub(crate) async fn bind_initial(cfg: &ApiConfig) -> InitialListeners {
     let mut listeners = InitialListeners::default();
-    let mut want = if cfg.tailscale { tailscale_addrs() } else { vec![] };
+    let mut want = if cfg.tailscale {
+        tailscale_addrs()
+    } else {
+        vec![]
+    };
     if cfg.localhost {
         want.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
@@ -743,7 +753,8 @@ pub(crate) async fn run_listeners_ready(
                         continue;
                     }
                 };
-                let Ok(listener) = crate::lan::TlsListener::protected(tcp, id.acceptor.clone(), port)
+                let Ok(listener) =
+                    crate::lan::TlsListener::protected(tcp, id.acceptor.clone(), port)
                 else {
                     continue;
                 };
@@ -996,7 +1007,7 @@ async fn claims_claim(
         team_reply(r)
     })
     .await
-        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not claim item"))
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not claim item"))
 }
 
 async fn claims_unclaim(
@@ -2179,7 +2190,9 @@ impl Connection {
     async fn send_projects(&self, tx: &mut Tx) -> anyhow::Result<()> {
         self.orchestration_reply(
             tx,
-            self.daemon.projects(false).map(|projects| ServerMsg::Projects { projects }),
+            self.daemon
+                .projects(false)
+                .map(|projects| ServerMsg::Projects { projects }),
         )
         .await
     }
@@ -2352,10 +2365,7 @@ impl Connection {
 
     fn routing_msg(&self) -> ServerMsg {
         ServerMsg::Routing {
-            routing: self
-                .daemon
-                .routing_table()
-                .view(&self.daemon.size_table()),
+            routing: self.daemon.routing_table().view(&self.daemon.size_table()),
         }
     }
 
@@ -2392,9 +2402,12 @@ impl Connection {
                 }
                 if matches!(
                     msg,
-                    ClientMsg::AddProject { .. } | ClientMsg::RenameProject { .. }
-                    | ClientMsg::RemoveProject { .. } | ClientMsg::MoveProject { .. }
-                ) && let ServerMsg::Error { id, .. } = &mut reply {
+                    ClientMsg::AddProject { .. }
+                        | ClientMsg::RenameProject { .. }
+                        | ClientMsg::RemoveProject { .. }
+                        | ClientMsg::MoveProject { .. }
+                ) && let ServerMsg::Error { id, .. } = &mut reply
+                {
                     *id = Some("projects".into());
                 }
                 return send(tx, &reply).await;
@@ -2428,14 +2441,13 @@ impl Connection {
             }
             ClientMsg::GetUsageReport { tz_offset_minutes } => {
                 let d = self.daemon.clone();
-                let reply = match tokio::task::spawn_blocking(move || {
-                    d.usage_report(tz_offset_minutes)
-                })
-                .await
-                {
-                    Ok(r) => r.map(|report| ServerMsg::UsageReport { report }),
-                    Err(e) => Err(e.into()),
-                };
+                let reply =
+                    match tokio::task::spawn_blocking(move || d.usage_report(tz_offset_minutes))
+                        .await
+                    {
+                        Ok(r) => r.map(|report| ServerMsg::UsageReport { report }),
+                        Err(e) => Err(e.into()),
+                    };
                 self.orchestration_reply(tx, reply).await
             }
             ClientMsg::GetRouting => {
@@ -2552,8 +2564,12 @@ impl Connection {
                     self.device.as_str().to_owned(),
                 );
                 self.spawn_job(move || {
-                    let message = match d.review_session_branch_tiered(&session, action, Some(p.as_ref()), &[])
-                    {
+                    let message = match d.review_session_branch_tiered(
+                        &session,
+                        action,
+                        Some(p.as_ref()),
+                        &[],
+                    ) {
                         Ok(result) => {
                             let kind = match action {
                                 BranchAction::Apply => Some(AuditKind::Approve),
@@ -2586,7 +2602,10 @@ impl Connection {
                 self.spawn_job(move || {
                     vec![match daemon.phone_forms(&device, request) {
                         Ok(reply) => ServerMsg::Forms { id, reply },
-                        Err(error) => ServerMsg::Error { id: Some(id), message: format!("{error:#}") },
+                        Err(error) => ServerMsg::Error {
+                            id: Some(id),
+                            message: format!("{error:#}"),
+                        },
                     }]
                 });
                 Ok(())
@@ -2769,10 +2788,10 @@ impl Connection {
             ClientMsg::GetMorningBrief { since_ms } => {
                 let d = self.daemon.clone();
                 let device = self.device.to_string();
-                let brief =
-                    d.morning_brief_with_mail(since_ms, Some(device), true)
-                        .await
-                        .map(|brief| ServerMsg::MorningBrief { brief });
+                let brief = d
+                    .morning_brief_with_mail(since_ms, Some(device), true)
+                    .await
+                    .map(|brief| ServerMsg::MorningBrief { brief });
                 self.orchestration_reply(tx, brief).await
             }
             ClientMsg::MarkBriefSeen => {
@@ -3026,17 +3045,31 @@ impl Connection {
                     }
                 }
             }
-            ClientMsg::SetAutoFresh { session, enabled, state_folder } => {
-                match self.daemon.set_auto_fresh(&session, enabled, state_folder) {
-                    Ok(()) => Ok(()),
-                    Err(e) => send(tx, &ServerMsg::Error { message: format!("{e:#}"), id: None }).await,
+            ClientMsg::SetAutoFresh {
+                session,
+                enabled,
+                state_folder,
+            } => match self.daemon.set_auto_fresh(&session, enabled, state_folder) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    send(
+                        tx,
+                        &ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    )
+                    .await
                 }
-            }
+            },
             ClientMsg::FreshSession { session } => {
                 let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
                 tokio::spawn(async move {
                     if let Err(e) = daemon.fresh_session(&session).await {
-                        let _ = jobs.send(vec![ServerMsg::Error { message: format!("{e:#}"), id: None }]);
+                        let _ = jobs.send(vec![ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        }]);
                     }
                 });
                 Ok(())
@@ -3044,20 +3077,46 @@ impl Connection {
             ClientMsg::DismissLongSession { session } => {
                 match self.daemon.dismiss_long_session(&session) {
                     Ok(()) => Ok(()),
-                    Err(e) => send(tx, &ServerMsg::Error { message: format!("{e:#}"), id: None }).await,
+                    Err(e) => {
+                        send(
+                            tx,
+                            &ServerMsg::Error {
+                                message: format!("{e:#}"),
+                                id: None,
+                            },
+                        )
+                        .await
+                    }
                 }
             }
-            ClientMsg::ConfirmFresh { session, replacement } => {
-                match self.daemon.confirm_fresh(&session, &replacement) {
-                    Ok(()) => Ok(()),
-                    Err(e) => send(tx, &ServerMsg::Error { message: format!("{e:#}"), id: None }).await,
+            ClientMsg::ConfirmFresh {
+                session,
+                replacement,
+            } => match self.daemon.confirm_fresh(&session, &replacement) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    send(
+                        tx,
+                        &ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    )
+                    .await
                 }
-            }
-            ClientMsg::DecideCache { session, offer, fresh } => {
+            },
+            ClientMsg::DecideCache {
+                session,
+                offer,
+                fresh,
+            } => {
                 let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
                 tokio::spawn(async move {
                     if let Err(e) = daemon.decide_cache(&session, &offer, fresh).await {
-                        let _ = jobs.send(vec![ServerMsg::Error { message: format!("{e:#}"), id: None }]);
+                        let _ = jobs.send(vec![ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        }]);
                     }
                 });
                 Ok(())
@@ -3104,7 +3163,9 @@ impl Connection {
                 let daemon = self.daemon.clone();
                 let device = self.device.clone();
                 self.spawn_job(move || {
-                    let peers = daemon.launch_checkout_peers(&device, &cwd).unwrap_or_default();
+                    let peers = daemon
+                        .launch_checkout_peers(&device, &cwd)
+                        .unwrap_or_default();
                     vec![ServerMsg::CheckoutPeers { id, peers }]
                 });
                 Ok(())
@@ -3791,11 +3852,39 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::ReopenSession { session } => {
             (AuditKind::StartSession, "reopened".into(), Some(session))
         }
-        ClientMsg::SetAutoFresh { session, enabled, .. } => (AuditKind::Prompt, format!("auto fresh: {enabled}"), Some(session)),
-        ClientMsg::FreshSession { session } => (AuditKind::StartSession, "fresh with handoff".into(), Some(session)),
-        ClientMsg::DismissLongSession { session } => (AuditKind::Prompt, "dismissed long-session warning".into(), Some(session)),
-        ClientMsg::ConfirmFresh { session, replacement } => (AuditKind::EndSession, format!("replaced by {replacement}"), Some(session)),
-        ClientMsg::DecideCache { session, fresh, .. } => (AuditKind::Prompt, format!("cache decision: {}", if *fresh { "fresh" } else { "resume" }), Some(session)),
+        ClientMsg::SetAutoFresh {
+            session, enabled, ..
+        } => (
+            AuditKind::Prompt,
+            format!("auto fresh: {enabled}"),
+            Some(session),
+        ),
+        ClientMsg::FreshSession { session } => (
+            AuditKind::StartSession,
+            "fresh with handoff".into(),
+            Some(session),
+        ),
+        ClientMsg::DismissLongSession { session } => (
+            AuditKind::Prompt,
+            "dismissed long-session warning".into(),
+            Some(session),
+        ),
+        ClientMsg::ConfirmFresh {
+            session,
+            replacement,
+        } => (
+            AuditKind::EndSession,
+            format!("replaced by {replacement}"),
+            Some(session),
+        ),
+        ClientMsg::DecideCache { session, fresh, .. } => (
+            AuditKind::Prompt,
+            format!(
+                "cache decision: {}",
+                if *fresh { "fresh" } else { "resume" }
+            ),
+            Some(session),
+        ),
         ClientMsg::Handoff { session, to } => (
             AuditKind::StartSession,
             format!(

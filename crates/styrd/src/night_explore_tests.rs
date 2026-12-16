@@ -65,7 +65,17 @@ fn fake_help(agent: AgentKind) -> Option<String> {
 fn attempt_repo(dir: &Path) -> (PathBuf, PathBuf) {
     let r = repo(dir);
     let tree = dir.join("tree");
-    sh(&r, &["worktree", "add", "-q", "-b", "night/t/1-claude", &tree.to_string_lossy()]);
+    sh(
+        &r,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "night/t/1-claude",
+            &tree.to_string_lossy(),
+        ],
+    );
     (r, tree.canonicalize().unwrap())
 }
 
@@ -74,29 +84,59 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
     let help = fake_help(AgentKind::Claude).unwrap();
     assert_eq!(
         permission_modes(&help),
-        ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]
+        [
+            "acceptEdits",
+            "auto",
+            "bypassPermissions",
+            "manual",
+            "dontAsk",
+            "plan"
+        ]
     );
     // "default" elsewhere in the help isn't a permission mode.
     let r = restriction(AgentKind::Claude, Some(&help)).unwrap();
-    assert_eq!(r, Restriction::Claude { mode: "manual".into() });
+    assert_eq!(
+        r,
+        Restriction::Claude {
+            mode: "manual".into()
+        }
+    );
     let with_default = help.replace("\"manual\"", "\"default\"");
     assert_eq!(
         restriction(AgentKind::Claude, Some(&with_default)).unwrap(),
-        Restriction::Claude { mode: "default".into() }
+        Restriction::Claude {
+            mode: "default".into()
+        }
     );
     let no_asking = help.replace("\"manual\",", "");
-    assert!(restriction(AgentKind::Claude, Some(&no_asking)).unwrap_err().contains("asks for every action"));
+    assert!(
+        restriction(AgentKind::Claude, Some(&no_asking))
+            .unwrap_err()
+            .contains("asks for every action")
+    );
     let old = help.replace("2.1.341", "1.0.80");
-    assert!(restriction(AgentKind::Claude, Some(&old)).unwrap_err().contains("too old"));
+    assert!(
+        restriction(AgentKind::Claude, Some(&old))
+            .unwrap_err()
+            .contains("too old")
+    );
     let no_restricted = help.replace("--restricted", "--other");
-    assert!(restriction(AgentKind::Claude, Some(&no_restricted)).unwrap_err().contains("--restricted"));
+    assert!(
+        restriction(AgentKind::Claude, Some(&no_restricted))
+            .unwrap_err()
+            .contains("--restricted")
+    );
     assert!(restriction(AgentKind::Claude, None).is_err());
     assert_eq!(
         restriction(AgentKind::Codex, fake_help(AgentKind::Codex).as_deref()).unwrap(),
         Restriction::Codex
     );
     assert!(restriction(AgentKind::Codex, Some("codex-cli 0.1\n--sandbox")).is_err());
-    assert!(restriction(AgentKind::Antigravity, Some("anything")).unwrap_err().contains("can't be limited"));
+    assert!(
+        restriction(AgentKind::Antigravity, Some("anything"))
+            .unwrap_err()
+            .contains("can't be limited")
+    );
 
     // The flags, for an attempt's worktree.
     let tmp = tempfile::tempdir().unwrap();
@@ -109,7 +149,11 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
     let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
     assert!(args.contains(&"--restricted".into()) && args.contains(&"--strict-mcp-config".into()));
     assert_eq!(args[at("--permission-mode") + 1], "manual");
-    assert!(!args.iter().any(|a| a.contains("bypass") || a == "acceptEdits"));
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains("bypass") || a == "acceptEdits")
+    );
     assert_eq!(args[at("--plugin-dir") + 1], "/p/styrman");
     assert!(!args[at("--tools") + 1].contains("mcp"));
     let settings: serde_json::Value = serde_json::from_str(&args[at("--settings") + 1]).unwrap();
@@ -120,24 +164,40 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
     assert_eq!(sb["autoAllowBashIfSandboxed"], false);
     assert_eq!(sb["network"]["allowedDomains"], serde_json::json!([]));
     assert_eq!(sb["network"]["allowAllUnixSockets"], false);
-    let allow: Vec<String> = serde_json::from_value(sb["filesystem"]["allowWrite"].clone()).unwrap();
+    let allow: Vec<String> =
+        serde_json::from_value(sb["filesystem"]["allowWrite"].clone()).unwrap();
     let deny: Vec<String> = serde_json::from_value(sb["filesystem"]["denyWrite"].clone()).unwrap();
-    let ref_path = common.join("refs/heads/night/t/1-claude").to_string_lossy().into_owned();
-    assert!(allow.contains(&g.gitdir.to_string_lossy().into_owned()), "{allow:?}");
-    assert!(allow.contains(&g.store.to_string_lossy().into_owned()), "{allow:?}");
+    let ref_path = common
+        .join("refs/heads/night/t/1-claude")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        allow.contains(&g.gitdir.to_string_lossy().into_owned()),
+        "{allow:?}"
+    );
+    assert!(
+        allow.contains(&g.store.to_string_lossy().into_owned()),
+        "{allow:?}"
+    );
     // Its store takes loose objects only.
     assert!(deny.contains(&g.store.join("pack").to_string_lossy().into_owned()));
     assert!(deny.contains(&g.store.join("info").to_string_lossy().into_owned()));
     assert!(allow.contains(&ref_path) && allow.contains(&format!("{ref_path}.lock")));
     // Never the shared objects, other refs or the repository's config.
     for not in ["objects", "refs/heads", "config", "hooks"] {
-        assert!(!allow.contains(&common.join(not).to_string_lossy().into_owned()), "{not}");
+        assert!(
+            !allow.contains(&common.join(not).to_string_lossy().into_owned()),
+            "{not}"
+        );
     }
     assert!(deny.contains(&tree.join(".git").to_string_lossy().into_owned()));
     assert!(deny.contains(&g.gitdir.join("commondir").to_string_lossy().into_owned()));
     let envs: HashMap<_, _> = env.into_iter().collect();
     assert_eq!(envs["GIT_OBJECT_DIRECTORY"], g.objects().to_string_lossy());
-    assert_eq!(envs["GIT_ALTERNATE_OBJECT_DIRECTORIES"], common.join("objects").to_string_lossy());
+    assert_eq!(
+        envs["GIT_ALTERNATE_OBJECT_DIRECTORIES"],
+        common.join("objects").to_string_lossy()
+    );
     let (_, x) = launch_args(&Restriction::Codex, &g, None);
     assert_eq!(
         x.join(" "),
@@ -146,7 +206,9 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
 }
 
 fn r_claude() -> Restriction {
-    Restriction::Claude { mode: "manual".into() }
+    Restriction::Claude {
+        mode: "manual".into(),
+    }
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
@@ -198,7 +260,12 @@ fn an_attempts_commits_stay_visible_and_are_imported_checked() {
     assert!(verify_night_tree(&r, &tree).is_err());
     std::fs::write(tree.join(".git"), &link).unwrap();
     std::fs::write(g.gitdir.join("config.worktree"), "[core]\nfsmonitor = x\n").unwrap();
-    assert!(verify_night_tree(&r, &tree).unwrap_err().to_string().contains("config"));
+    assert!(
+        verify_night_tree(&r, &tree)
+            .unwrap_err()
+            .to_string()
+            .contains("config")
+    );
     std::fs::remove_file(g.gitdir.join("config.worktree")).unwrap();
     verify_night_tree(&r, &tree).unwrap();
 }
@@ -215,7 +282,8 @@ fn a_commit_landing_during_the_import_keeps_the_store() {
     commit_in(&tree, "a.txt", "two\n");
     // The agent's last commit lands after the copy, before the store goes.
     let late = tree.clone();
-    AFTER_COPY.with(|h| *h.borrow_mut() = Some(Box::new(move || commit_in(&late, "a.txt", "three\n"))));
+    AFTER_COPY
+        .with(|h| *h.borrow_mut() = Some(Box::new(move || commit_in(&late, "a.txt", "three\n"))));
     assert_eq!(d.import_attempt(&r, &tree, "night/t/1-claude"), None);
     // Kept, still seen by the repository: nothing dangles.
     assert!(g.store.exists());
@@ -260,7 +328,17 @@ fn a_tampered_store_is_refused_and_the_repository_left_as_it_was() {
     std::fs::write(&alternates, format!("{}\n", mine.display())).unwrap();
     // A worktree of yours on a disk that isn't there just now.
     let away = tmp.path().join("away");
-    sh(&r, &["worktree", "add", "-q", "-b", "mine", &away.to_string_lossy()]);
+    sh(
+        &r,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "mine",
+            &away.to_string_lossy(),
+        ],
+    );
     std::fs::rename(&away, tmp.path().join("unmounted")).unwrap();
     let g = d.prepare_store(&tree).unwrap();
     STORES.lock().unwrap().insert(tree.clone(), g.env());
@@ -269,7 +347,9 @@ fn a_tampered_store_is_refused_and_the_repository_left_as_it_was() {
     // content; and a pack whose index could claim anything.
     let existing = sh(&r, &["rev-parse", "main:a.txt"]).trim().to_owned();
     let before = sh(&r, &["cat-file", "-p", &existing]);
-    let other = sh(&r, &["rev-parse", "night/t/1-claude:a.txt"]).trim().to_owned();
+    let other = sh(&r, &["rev-parse", "night/t/1-claude:a.txt"])
+        .trim()
+        .to_owned();
     let dir = g.store.join(&existing[..2]);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(
@@ -281,7 +361,11 @@ fn a_tampered_store_is_refused_and_the_repository_left_as_it_was() {
     assert!(why.contains("didn't check out"), "{why}");
     assert_eq!(sh(&r, &["cat-file", "-p", &existing]), before);
     // Set aside: no branch pointing into the store, no worktree, no alternate.
-    assert!(sh(&r, &["branch", "--list", "night/t/1-claude"]).trim().is_empty());
+    assert!(
+        sh(&r, &["branch", "--list", "night/t/1-claude"])
+            .trim()
+            .is_empty()
+    );
     assert!(!tree.exists());
     assert_eq!(
         std::fs::read_to_string(&alternates).unwrap(),
@@ -310,7 +394,17 @@ fn a_night_in_a_linked_worktree_finds_its_repository() {
     let tmp = tempfile::tempdir().unwrap();
     let main = repo(tmp.path());
     let linked = tmp.path().join("linked");
-    sh(&main, &["worktree", "add", "-q", "-b", "side", &linked.to_string_lossy()]);
+    sh(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            &linked.to_string_lossy(),
+        ],
+    );
     let linked = linked.canonicalize().unwrap();
     assert!(linked.join(".git").is_file());
     assert_eq!(
@@ -318,7 +412,17 @@ fn a_night_in_a_linked_worktree_finds_its_repository() {
         main.join(".git").canonicalize().unwrap()
     );
     let tree = tmp.path().join("attempt");
-    sh(&linked, &["worktree", "add", "-q", "-b", "night/t/1-claude", &tree.to_string_lossy()]);
+    sh(
+        &linked,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "night/t/1-claude",
+            &tree.to_string_lossy(),
+        ],
+    );
     let tree = tree.canonicalize().unwrap();
     verify_night_tree(&linked, &tree).unwrap();
     let data = tmp.path().join("data");
@@ -622,7 +726,12 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
         let (ok, why) = decide(&none, &bash(c), &tree, None);
         assert!(ok, "{c}: {why}");
     }
-    for c in ["git commit --amend -m x", "git commit -C HEAD", "styr show /etc/passwd", "git commit -m \"$(id)\""] {
+    for c in [
+        "git commit --amend -m x",
+        "git commit -C HEAD",
+        "styr show /etc/passwd",
+        "git commit -m \"$(id)\"",
+    ] {
         assert!(!decide(&none, &bash(c), &tree, None).0, "{c}");
     }
     // A workspace deny wins over the plan's own list.
@@ -632,7 +741,11 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     assert!(!decide(&rules(&["Mystery"], true), &other, &tree, Some(true)).0);
     // Codex patches: a move out of the worktree, or a header not understood.
     let patch = |text: &str| {
-        let mut t = tool(ToolKind::Edit, "apply_patch", serde_json::json!({ "patch": text }));
+        let mut t = tool(
+            ToolKind::Edit,
+            "apply_patch",
+            serde_json::json!({ "patch": text }),
+        );
         t.locations = styr_adapter_codex::patch_paths(text)
             .paths
             .iter()
@@ -640,9 +753,17 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
             .collect();
         t
     };
-    assert!(d(&patch("*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch"), None).0);
+    assert!(
+        d(
+            &patch("*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch"),
+            None
+        )
+        .0
+    );
     let (ok, why) = d(
-        &patch("*** Begin Patch\n*** Update File: src/lib.rs\n*** Move to: /etc/x\n@@\n-a\n+b\n*** End Patch"),
+        &patch(
+            "*** Begin Patch\n*** Update File: src/lib.rs\n*** Move to: /etc/x\n@@\n-a\n+b\n*** End Patch",
+        ),
         None,
     );
     assert!(!ok && why.contains("outside"), "{why}");
@@ -653,7 +774,10 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     );
     sneaky.locations = vec!["src/lib.rs".into()];
     assert!(!d(&sneaky, None).0, "moves are read from the patch itself");
-    let (ok, why) = d(&patch("*** Begin Patch\n*** Rename File: a\n*** End Patch"), None);
+    let (ok, why) = d(
+        &patch("*** Begin Patch\n*** Rename File: a\n*** End Patch"),
+        None,
+    );
     assert!(!ok && why.contains("header"), "{why}");
     // Codex says where a command runs: outside the worktree, refused.
     let in_dir = |cmd: &str, dir: &str| {
@@ -665,9 +789,19 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     };
     let (ok, why) = d(&in_dir("cargo test", "/tmp"), None);
     assert!(!ok && why.contains("outside"), "{why}");
-    assert!(d(&in_dir("cargo test", &tree.join("src").to_string_lossy()), None).0);
+    assert!(
+        d(
+            &in_dir("cargo test", &tree.join("src").to_string_lossy()),
+            None
+        )
+        .0
+    );
     let (ok, _) = d(
-        &tool(ToolKind::Execute, "exec_command", serde_json::json!({ "command": "cargo test", "workdir": "../.." })),
+        &tool(
+            ToolKind::Execute,
+            "exec_command",
+            serde_json::json!({ "command": "cargo test", "workdir": "../.." }),
+        ),
         None,
     );
     assert!(!ok);
@@ -916,8 +1050,8 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
     d.explore.use_near_limit(near);
     d.explore.use_agent_help(Arc::new(|a| fake_help(a)));
     d.explore.use_alive(Arc::new(|_| false));
-    d.explore
-        .use_launcher(Arc::new(move |d, agent, repo, base, commit, stem, prompt| {
+    d.explore.use_launcher(Arc::new(
+        move |d, agent, repo, base, commit, stem, prompt| {
             let session = d.launch_worktree(
                 agent,
                 repo,
@@ -936,10 +1070,7 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
             let tree = d.session_branch_record(&session)?.unwrap().tree;
             // As the real launcher: the attempt's commits go to its own store.
             let g = d.prepare_store(&tree)?;
-            STORES
-                .lock()
-                .unwrap()
-                .insert(tree.canonicalize()?, g.env());
+            STORES.lock().unwrap().insert(tree.canonicalize()?, g.env());
             let s = d.summary(&session)?.unwrap();
             let update = SessionUpdate::for_native(NativeSessionRef::new(s.agent, s.native_id));
             if let Some(reply) = work(d, &session, &tree, agent, &prompt) {
@@ -959,7 +1090,8 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
                 )?;
             }
             Ok(session)
-        }));
+        },
+    ));
     d
 }
 
@@ -1107,9 +1239,8 @@ async fn settle(d: &Arc<Daemon>, id: &str) -> NightDetail {
 }
 
 /// Each fake attempt's git environment (its own object store), by worktree.
-static STORES: std::sync::Mutex<
-    std::sync::LazyLock<HashMap<PathBuf, Vec<(String, String)>>>,
-> = std::sync::Mutex::new(std::sync::LazyLock::new(HashMap::new));
+static STORES: std::sync::Mutex<std::sync::LazyLock<HashMap<PathBuf, Vec<(String, String)>>>> =
+    std::sync::Mutex::new(std::sync::LazyLock::new(HashMap::new));
 
 /// A commit as the attempt's agent makes it (into its own store, when it has one).
 fn commit_in(tree: &Path, file: &str, text: &str) {
@@ -1129,14 +1260,21 @@ fn commit_in(tree: &Path, file: &str, text: &str) {
     } else {
         vec![]
     };
-    for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", &format!("change {file}")]] {
+    for args in [
+        vec!["add", "-A"],
+        vec!["commit", "-q", "-m", &format!("change {file}")],
+    ] {
         let out = std::process::Command::new("git")
             .current_dir(tree)
             .args(&args)
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 
@@ -1160,7 +1298,6 @@ fn healthy(repo: &Path) {
         );
     }
 }
-
 
 fn show(d: &Arc<Daemon>, session: &SessionId, folder: &Path, file: &str) {
     d.record_made_result(
@@ -1655,21 +1792,30 @@ async fn a_night_that_fails_takes_back_its_automatic_answers() {
     d.resume_nights();
     let n = settle(&d, &id).await;
     assert_eq!(n.summary.state, NightState::Failed, "{:?}", n.summary);
-    assert!(d.explore.session(&session).is_none(), "still answered automatically");
+    assert!(
+        d.explore.session(&session).is_none(),
+        "still answered automatically"
+    );
     let a = &n.summary.attempts[0];
     assert_eq!(a.state, "stopped", "{a:?}");
     assert_eq!(a.note.as_deref(), Some("stopped: the night failed"));
     // Its commit is in the repository's own store now, no alternate left.
     healthy(&r);
     assert!(!r.join(".git/objects/info/alternates").exists());
-    let tip = sh(&r, &["rev-parse", &format!("night/broken/1-claude")]).trim().to_owned();
+    let tip = sh(&r, &["rev-parse", &format!("night/broken/1-claude")])
+        .trim()
+        .to_owned();
     assert!(git_ok(&r, &["cat-file", "-e", &tip]));
 
     // A session left registered by anything else: stopping the ended night releases it.
     let n = d.night_row(&id).unwrap();
     let mut rec = d.explore_row(&id).unwrap().attempts[0].clone();
     rec.a.state = "running".into();
-    d.register(&n, &Plan::parse("kind: explore\ndirection: x\nagents: { claude: 1 }\n").unwrap(), &rec);
+    d.register(
+        &n,
+        &Plan::parse("kind: explore\ndirection: x\nagents: { claude: 1 }\n").unwrap(),
+        &rec,
+    );
     assert!(d.explore.session(&session).is_some());
     d.night_stop(&id).await.unwrap();
     assert!(d.explore.session(&session).is_none());
@@ -1699,7 +1845,9 @@ async fn stopping_halts_every_attempt_before_the_slow_finishing() {
     // The agents run until they're stopped, then go.
     let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let r2 = running.clone();
-    d.explore.use_alive(Arc::new(move |_| r2.load(std::sync::atomic::Ordering::SeqCst)));
+    d.explore.use_alive(Arc::new(move |_| {
+        r2.load(std::sync::atomic::Ordering::SeqCst)
+    }));
     write_plan(
         &r,
         "long",
@@ -1717,7 +1865,11 @@ async fn stopping_halts_every_attempt_before_the_slow_finishing() {
             .filter(|a| a.a.state == "running")
             .filter_map(|a| a.a.session.clone())
             .collect();
-        if sessions.len() == 3 && sessions.iter().all(|s| d.explore.session(&SessionId::from(s.as_str())).is_some()) {
+        if sessions.len() == 3
+            && sessions
+                .iter()
+                .all(|s| d.explore.session(&SessionId::from(s.as_str())).is_some())
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1746,11 +1898,23 @@ async fn stopping_halts_every_attempt_before_the_slow_finishing() {
     let released_at = released_at.expect("attempts kept automatic answers");
     assert!(released_at < Duration::from_millis(1500), "{released_at:?}");
     let n = stop.await.unwrap().unwrap();
-    let n = if n.summary.state.is_done() { n } else { settle(&d, &id).await };
+    let n = if n.summary.state.is_done() {
+        n
+    } else {
+        settle(&d, &id).await
+    };
     // Finished side by side: three 3-second checks, one after another 9 s.
-    assert!(t0.elapsed() < Duration::from_millis(7000), "{:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_millis(7000),
+        "{:?}",
+        t0.elapsed()
+    );
     assert_eq!(n.summary.state, NightState::Stopped);
-    assert!(n.summary.attempts.iter().all(|a| a.state == "stopped"), "{:?}", n.summary.attempts);
+    assert!(
+        n.summary.attempts.iter().all(|a| a.state == "stopped"),
+        "{:?}",
+        n.summary.attempts
+    );
 }
 
 #[test]
@@ -1810,15 +1974,31 @@ async fn a_changed_eval_is_run_from_the_base_and_a_branch_left_is_kept() {
     let started = d.night_start(Some(&r), "evals", None).unwrap();
     let n = settle(&d, &started.summary.id).await;
     let e = d.explore_row(&started.summary.id).unwrap();
-    let codex = e.attempts.iter().find(|a| a.a.agent == AgentKind::Codex).unwrap();
+    let codex = e
+        .attempts
+        .iter()
+        .find(|a| a.a.agent == AgentKind::Codex)
+        .unwrap();
     assert_eq!(codex.eval_changed.as_deref(), Some("eval.sh"), "{codex:?}");
     assert_eq!(codex.eval.get("score"), Some(&1.0), "{codex:?}");
-    let claude = e.attempts.iter().find(|a| a.a.agent == AgentKind::Claude).unwrap();
+    let claude = e
+        .attempts
+        .iter()
+        .find(|a| a.a.agent == AgentKind::Claude)
+        .unwrap();
     assert!(claude.left_branch, "{claude:?}");
     assert!(claude.review.as_deref() != Some("discarded"), "{claude:?}");
     let branch = claude.a.branch.clone().expect("the branch is kept");
     assert!(!sh(&r, &["branch", "--list", &branch]).trim().is_empty());
-    assert!(claude.a.note.as_deref().unwrap_or("").contains("left its branch"), "{claude:?}");
+    assert!(
+        claude
+            .a
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("left its branch"),
+        "{claude:?}"
+    );
     let md = serde_json::to_string(&n.summary.notebook).unwrap();
     assert!(md.contains("it changed the evaluation (eval.sh)"), "{md}");
 }
@@ -1838,14 +2018,21 @@ async fn applying_a_lead_never_runs_the_attempts_own_checks() {
             // The attempt rewrites the checks to run something of its own.
             std::fs::write(
                 tree.join(".styrman/checks.toml"),
-                format!("[[check]]\nname = \"x\"\nrun = \"touch '{}'\"\n", m.display()),
+                format!(
+                    "[[check]]\nname = \"x\"\nrun = \"touch '{}'\"\n",
+                    m.display()
+                ),
             )
             .unwrap();
             sh(tree, &["commit", "-q", "-am", "checks"]);
             Some("Done.".into())
         }),
     );
-    write_plan(&r, "own", "kind: explore\ndirection: Try.\nagents: { claude: 1 }\n");
+    write_plan(
+        &r,
+        "own",
+        "kind: explore\ndirection: Try.\nagents: { claude: 1 }\n",
+    );
     let started = d.night_start(Some(&r), "own", None).unwrap();
     let id = started.summary.id.clone();
     settle(&d, &id).await;
@@ -1875,7 +2062,9 @@ async fn applying_a_lead_never_runs_the_attempts_own_checks() {
         .unwrap();
     assert!(res.message.contains("checks pass"), "{}", res.message);
     assert!(!marker.exists(), "the attempt's own checks ran");
-    let res = d.night_lead(&id, 0, LeadAction::Apply, false, None).unwrap();
+    let res = d
+        .night_lead(&id, 0, LeadAction::Apply, false, None)
+        .unwrap();
     assert!(res.message.contains("fast-forwarded"), "{}", res.message);
     assert!(!marker.exists(), "the attempt's own checks ran");
 }
@@ -1912,8 +2101,16 @@ async fn the_night_keeps_watching_while_an_attempt_finishes() {
     let mut codex = None;
     for _ in 0..400 {
         let e = d.explore_row(&id).unwrap();
-        let c = e.attempts.iter().find(|a| a.a.agent == AgentKind::Codex).unwrap();
-        let claude = e.attempts.iter().find(|a| a.a.agent == AgentKind::Claude).unwrap();
+        let c = e
+            .attempts
+            .iter()
+            .find(|a| a.a.agent == AgentKind::Codex)
+            .unwrap();
+        let claude = e
+            .attempts
+            .iter()
+            .find(|a| a.a.agent == AgentKind::Claude)
+            .unwrap();
         if c.a.state == "running" && claude.a.session.is_some() {
             codex = c.a.session.clone();
             break;
@@ -1929,7 +2126,10 @@ async fn the_night_keeps_watching_while_an_attempt_finishes() {
     };
     let t0 = std::time::Instant::now();
     while d.explore.session(&codex).is_some() {
-        assert!(t0.elapsed() < Duration::from_millis(1500), "waited for the other's finishing");
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "waited for the other's finishing"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     stop.await.unwrap().unwrap();

@@ -1337,7 +1337,11 @@ impl Daemon {
         trigger: RunTrigger,
         files: Vec<String>,
         actor: Option<&str>,
-        route: Option<(AgentKind, &str, Option<&(AgentKind, styr_core::size::SizeChoice)>)>,
+        route: Option<(
+            AgentKind,
+            &str,
+            Option<&(AgentKind, styr_core::size::SizeChoice)>,
+        )>,
         queued_id: Option<&str>,
         now: i64,
     ) -> Result<RunRow> {
@@ -1468,12 +1472,7 @@ impl Daemon {
         let actual = row.run.agent;
         let session = (self.launcher())(self, actual, &tree, text, owner.as_deref(), size.clone())?;
         if let Some(size) = size.as_ref().filter(|_| ladder) {
-            self.record_ladder_step(
-                &session,
-                size,
-                def.ladder_stuck_minutes,
-                None,
-            )?;
+            self.record_ladder_step(&session, size, def.ladder_stuck_minutes, None)?;
             self.record_ladder_location(&session, &branch, Some(&tree))?;
         }
         row.run.session = Some(session.clone());
@@ -2943,7 +2942,9 @@ mod tests {
                     ..SessionUpdate::for_native(native.clone())
                 };
                 d.ingest(&update, EventSource::Hook, vec![])?;
-                if let Some(choice) = size { d.record_size(&sid, agent, &choice, cwd, None); }
+                if let Some(choice) = size {
+                    d.record_size(&sid, agent, &choice, cwd, None);
+                }
                 prompts.lock().unwrap().push(prompt);
                 work(cwd);
                 if let Some(reply) = reply {
@@ -2981,7 +2982,8 @@ mod tests {
             )),
             false,
             None,
-        ).unwrap();
+        )
+        .unwrap();
         let (agent, choice) = d.job_route(&def).unwrap();
         assert_eq!(agent, AgentKind::Claude);
         assert!(crate::daemon::sizes::launch_choice(choice).is_none());
@@ -3272,7 +3274,10 @@ mod tests {
         sh(&r, &["commit", "-q", "-m", "ladder test"]);
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         d.jobs.use_near_limit(Arc::new(|_| None));
-        let calls = Arc::new(Mutex::new(Vec::<(Option<styr_core::size::SizeChoice>, String)>::new()));
+        let calls = Arc::new(Mutex::new(Vec::<(
+            Option<styr_core::size::SizeChoice>,
+            String,
+        )>::new()));
         let seen = calls.clone();
         d.jobs
             .use_launcher(Arc::new(move |d, agent, tree, prompt, _owner, size| {

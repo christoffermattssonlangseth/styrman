@@ -210,19 +210,19 @@ async fn no_answer_falls_back_to_the_terminal() {
     share(&d, "s2").await;
     let (mut ws, _) = phone_on_session(&d, "s2").await;
     let started = Instant::now();
-    let out = tokio::time::timeout(Duration::from_secs(15), spawn_hook(&d, permission_hook("s2")))
-        .await
-        .expect("unanswered hook timed out")
-        .unwrap();
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        spawn_hook(&d, permission_hook("s2")),
+    )
+    .await
+    .expect("unanswered hook timed out")
+    .unwrap();
     let waited = started.elapsed();
     assert_eq!(
         out, None,
         "timeout prints nothing: Claude shows its own prompt"
     );
-    assert!(
-        waited >= Duration::from_secs(TIMEOUT_SECS),
-        "{waited:?}"
-    );
+    assert!(waited >= Duration::from_secs(TIMEOUT_SECS), "{waited:?}");
     next_request(&mut ws).await;
     assert_eq!(
         next_resolution(&mut ws).await,
@@ -322,10 +322,13 @@ async fn unshared_sessions_never_wait() {
         hook: hook("s4", "SessionStart", json!({"source": "startup"})),
     })
     .await;
-    let out = tokio::time::timeout(Duration::from_secs(10), spawn_hook(&d, permission_hook("s4")))
-        .await
-        .expect("no waiting without /styr")
-        .unwrap();
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        spawn_hook(&d, permission_hook("s4")),
+    )
+    .await
+    .expect("no waiting without /styr")
+    .unwrap();
     assert_eq!(out, None);
     // And the raw IPC answer arrives right away too.
     let sock = d.paths.socket.clone();

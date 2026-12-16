@@ -251,13 +251,16 @@ async fn night_names_resolve_to_the_latest_run_in_the_callers_repo() {
     let first = d.night_lock(Some(&local_repo), "faster").unwrap();
     let stopped = d
         .handle(Request::Night {
-            night: NightRequest::Stop { id: "faster".into() },
+            night: NightRequest::Stop {
+                id: "faster".into(),
+            },
             folder: Some(local_repo.join("app")),
         })
         .await;
     let Response::Night {
         night: NightResponse::Detail { detail: stopped },
-    } = stopped else {
+    } = stopped
+    else {
         panic!("expected stopped night: {stopped:?}");
     };
     assert_eq!(stopped.summary.id, first.summary.id);
@@ -269,7 +272,11 @@ async fn night_names_resolve_to_the_latest_run_in_the_callers_repo() {
     for (folder, lookup, expected) in [
         (Some(local_repo.as_path()), "faster", &latest.summary.id),
         (Some(other_repo.as_path()), "faster", &elsewhere.summary.id),
-        (Some(other_repo.as_path()), first.summary.id.as_str(), &first.summary.id),
+        (
+            Some(other_repo.as_path()),
+            first.summary.id.as_str(),
+            &first.summary.id,
+        ),
         (None, first.summary.id.as_str(), &first.summary.id),
     ] {
         let response = d
@@ -280,14 +287,17 @@ async fn night_names_resolve_to_the_latest_run_in_the_callers_repo() {
             .await;
         let Response::Night {
             night: NightResponse::Detail { detail },
-        } = response else {
+        } = response
+        else {
             panic!("expected night detail: {response:?}");
         };
         assert_eq!(&detail.summary.id, expected);
     }
     let report = d
         .handle(Request::Night {
-            night: NightRequest::Report { id: "faster".into() },
+            night: NightRequest::Report {
+                id: "faster".into(),
+            },
             folder: Some(local_repo),
         })
         .await;
@@ -694,7 +704,9 @@ async fn an_explore_night_is_checked_locked_listed_and_stopped() {
         panic!()
     };
     assert!(
-        agy.problems.iter().any(|p| p.contains("agy can't run unattended")),
+        agy.problems
+            .iter()
+            .any(|p| p.contains("agy can't run unattended")),
         "{:?}",
         agy.problems
     );
@@ -706,12 +718,18 @@ async fn an_explore_night_is_checked_locked_listed_and_stopped() {
         );
     }
     assert!(
-        !check.problems.iter().any(|p| p.contains("can't run unattended")),
+        !check
+            .problems
+            .iter()
+            .any(|p| p.contains("can't run unattended")),
         "{:?}",
         check.problems
     );
     assert!(
-        check.notes.iter().any(|n| n.contains("the checks and `eval` run")),
+        check
+            .notes
+            .iter()
+            .any(|n| n.contains("the checks and `eval` run")),
         "{:?}",
         check.notes
     );

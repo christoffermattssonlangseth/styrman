@@ -25,7 +25,8 @@ CREATE INDEX IF NOT EXISTS token_samples_totals ON token_samples(session,model,a
 /// Every session's totals: run after each burst of activity (`live`), so it must not sort.
 /// Without the covering `token_samples_totals` index SQLite sorted the whole table through
 /// a temp file each time (about 1 MB/s of disk writes while agents worked).
-const ALL_TOKEN_TOTALS: &str = "SELECT session,model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
+const ALL_TOKEN_TOTALS: &str =
+    "SELECT session,model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
      FROM token_samples WHERE at>=?1 GROUP BY session,model";
 
 impl Store {
@@ -316,33 +317,38 @@ impl Store {
         id: &SessionId,
     ) -> Result<(Option<(Option<String>, u64)>, Vec<(Option<String>, Tokens)>)> {
         let latest = "SELECT MAX(turn) FROM token_samples WHERE session=?1";
-        let latest_turn: Option<i64> = self.conn.query_row(
-            latest, [id.as_str()], |r| r.get(0),
-        )?;
-        let context = if let Some(reading) = self.token_cursor(id)?.and_then(|c| c.latest_context)
-            && i64::try_from(reading.turn).ok() == latest_turn {
-            Some((reading.model, reading.tokens))
-        } else {
-            // Older cursors only retained billing samples. Fall back to the
-            // peak request rather than summing repeated contexts across a turn.
-            self.conn.query_row(
+        let latest_turn: Option<i64> = self.conn.query_row(latest, [id.as_str()], |r| r.get(0))?;
+        let context =
+            if let Some(reading) = self.token_cursor(id)?.and_then(|c| c.latest_context)
+                && i64::try_from(reading.turn).ok() == latest_turn
+            {
+                Some((reading.model, reading.tokens))
+            } else {
+                // Older cursors only retained billing samples. Fall back to the
+                // peak request rather than summing repeated contexts across a turn.
+                self.conn.query_row(
                 &format!("SELECT model,input+cache_read+cache_write AS context FROM token_samples
                   WHERE session=?1 AND turn=({latest}) ORDER BY context DESC,at DESC LIMIT 1"),
                 [id.as_str()], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
             ).optional()?
-        };
+            };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT model,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write)
              FROM token_samples WHERE session=?1 AND turn=({latest}) GROUP BY model"
         ))?;
-        let totals = stmt.query_map([id.as_str()], |r| Ok((
-            r.get(0)?, Tokens {
-                input: r.get::<_, i64>(1)? as u64,
-                output: r.get::<_, i64>(2)? as u64,
-                cache_read: r.get::<_, i64>(3)? as u64,
-                cache_write: r.get::<_, i64>(4)? as u64,
-            },
-        )))?.collect::<rusqlite::Result<_>>()?;
+        let totals = stmt
+            .query_map([id.as_str()], |r| {
+                Ok((
+                    r.get(0)?,
+                    Tokens {
+                        input: r.get::<_, i64>(1)? as u64,
+                        output: r.get::<_, i64>(2)? as u64,
+                        cache_read: r.get::<_, i64>(3)? as u64,
+                        cache_write: r.get::<_, i64>(4)? as u64,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         Ok((context, totals))
     }
 
@@ -432,7 +438,10 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         let plan = plan.join(" | ");
-        assert!(plan.contains("COVERING INDEX token_samples_totals"), "{plan}");
+        assert!(
+            plan.contains("COVERING INDEX token_samples_totals"),
+            "{plan}"
+        );
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 }

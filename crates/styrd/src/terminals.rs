@@ -571,7 +571,11 @@ impl Terminals {
             return false;
         }
         let Some(p) = g.queue.get_mut(session).and_then(|q| {
-            if pipeline_idle { crate::prompts::take_batch(q) } else { q.pop_front() }
+            if pipeline_idle {
+                crate::prompts::take_batch(q)
+            } else {
+                q.pop_front()
+            }
         }) else {
             return false;
         };
@@ -585,7 +589,9 @@ impl Terminals {
             }
             Err(_) => {
                 let q = g.queue.entry(session.clone()).or_default();
-                for p in p.into_parts().into_iter().rev() { q.push_front(p); }
+                for p in p.into_parts().into_iter().rev() {
+                    q.push_front(p);
+                }
                 false
             }
         }
@@ -861,7 +867,10 @@ impl Terminals {
     }
 
     pub(crate) fn has_typed_prompt(&self, session: &SessionId) -> bool {
-        self.lock().typed.get(session).is_some_and(|q| !q.is_empty())
+        self.lock()
+            .typed
+            .get(session)
+            .is_some_and(|q| !q.is_empty())
     }
 
     pub fn has_pending_prompt(&self, session: &SessionId) -> bool {
@@ -907,19 +916,8 @@ fn native_of(s: &styr_core::ipc::SessionSummary) -> SessionUpdate {
 impl Daemon {
     /// Type the next queued phone prompt into the session's terminal, if it's safe now.
     pub fn pump_terminal(&self, session: &SessionId) -> bool {
-        let (native, status) = {
-            let g = self.lock();
-            if !g.shared_sessions.contains_key(session) {
-                return false;
-            }
-            let Some(record) = g.store.session(session).ok().flatten() else {
-                return false;
-            };
-            let status = g
-                .trackers
-                .get(session)
-                .map_or(SessionStatus::Waiting, |t| t.status());
-            (record.native, status)
+        let Some((native, status)) = self.pump_state(session) else {
+            return false;
         };
         if !matches!(
             status,
@@ -1197,7 +1195,8 @@ impl Daemon {
                 .iter()
                 .filter_map(|o| o.get("label")?.as_str().map(str::to_owned))
                 .collect();
-            (!labels.is_empty() && labels.iter().all(|l| screen.contains(&flat(l)))).then_some(labels)
+            (!labels.is_empty() && labels.iter().all(|l| screen.contains(&flat(l))))
+                .then_some(labels)
         })
     }
 
@@ -1419,7 +1418,10 @@ mod tests {
         t.enqueue(&s, p("second"));
         let mut rx = t.attach("L");
         assert!(t.try_deliver(&s, true));
-        assert_eq!(rx.try_recv().unwrap(), TerminalAction::Type("first\n\nsecond".into()));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TerminalAction::Type("first\n\nsecond".into())
+        );
         let typed = t.claim_typed(&s, "first\n\nsecond").unwrap();
         assert_eq!(typed.parts, vec![p("first"), p("second")]);
         assert!(t.queued(&s).is_empty());
@@ -1548,7 +1550,10 @@ mod tests {
     fn shown(d: &Daemon, launch: &str) -> (RequestId, Vec<String>) {
         let g = d.terminals.lock();
         let p = &g.on_screen[launch];
-        (p.request.clone(), p.options.iter().map(|o| o.label.clone()).collect())
+        (
+            p.request.clone(),
+            p.options.iter().map(|o| o.label.clone()).collect(),
+        )
     }
 
     fn menu(detail: &str) -> TerminalPrompt {
@@ -1569,7 +1574,8 @@ mod tests {
         let native = NativeSessionRef::new(styr_core::ids::AgentKind::Claude, "cl");
         let sid = d.set_sharing(&native, true).unwrap();
         d.terminals.link(&sid, "L");
-        d.terminal_prompt("L", Some(menu("Which colour should the boat be?\n(12s)"))).unwrap();
+        d.terminal_prompt("L", Some(menu("Which colour should the boat be?\n(12s)")))
+            .unwrap();
         let (first, _) = shown(&d, "L");
         for secs in [17, 22, 27] {
             let text = format!("Which colour should the boat be?\n({secs}s)");
@@ -1595,8 +1601,11 @@ mod tests {
             locations: vec![],
         };
         d.terminals.note_tool(&sid, &tool);
-        d.terminal_prompt("L", Some(menu("Colour?\n1. Red\n2. Blue\n3. Chat about this")))
-            .unwrap();
+        d.terminal_prompt(
+            "L",
+            Some(menu("Colour?\n1. Red\n2. Blue\n3. Chat about this")),
+        )
+        .unwrap();
         let (request, labels) = shown(&d, "L");
         assert_eq!(labels, vec!["Red", "Blue"]);
         let r = d.resolve_screen_permission(&sid, &request, "opt-1", "phone".into());

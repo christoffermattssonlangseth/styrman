@@ -49,7 +49,16 @@ impl Daemon {
             "{agent} isn't set up on the machine (run `styr setup`)"
         );
         self.start_worktree_session_with(
-            agent, cwd, base, prompt, device, workspace, owner, size, None, include_handoffs,
+            agent,
+            cwd,
+            base,
+            prompt,
+            device,
+            workspace,
+            owner,
+            size,
+            None,
+            include_handoffs,
             crate::launcher::open_terminal,
         )
     }
@@ -133,8 +142,16 @@ impl Daemon {
         let base_commit = match base_commit {
             None => tip,
             Some(c) => {
-                let c = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{commit}}")])
-                    .with_context(|| format!("no commit {c}"))?;
+                let c = git(
+                    repo,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("{c}^{{commit}}"),
+                    ],
+                )
+                .with_context(|| format!("no commit {c}"))?;
                 ensure!(
                     c == tip || git(repo, &["merge-base", "--is-ancestor", &c, &tip]).is_ok(),
                     "{c} isn't on {base}"
@@ -534,7 +551,8 @@ impl Daemon {
                     && row.tree.exists() == had_tree
                     && (!had_tree
                         || (on_branch(&row.tree, branch)
-                            && git(&row.tree, &["rev-parse", "HEAD"]).is_ok_and(|head| head == tip)
+                            && git(&row.tree, &["rev-parse", "HEAD"])
+                                .is_ok_and(|head| head == tip)
                             && git(&row.tree, &["status", "--porcelain"])
                                 .is_ok_and(|status| status.is_empty()))),
                 "branch moved during review; recheck first"
@@ -555,16 +573,15 @@ impl Daemon {
             (operation, String::new())
         };
         let _operation = operation;
-        let (review, message) =
-            fast_forward(
-                repo,
-                &row.info.base,
-                branch,
-                &tip,
-                row.info.commits,
-                true,
-                ignore_untracked,
-            )?;
+        let (review, message) = fast_forward(
+            repo,
+            &row.info.base,
+            branch,
+            &tip,
+            row.info.commits,
+            true,
+            ignore_untracked,
+        )?;
         if row.tree.exists() {
             remove_clean(repo, &row.tree)?;
         }
@@ -801,8 +818,16 @@ mod tests {
             &[],
             Some(&|_, _, _| anyhow::bail!("fake review failed")),
         );
-        assert!(failed.unwrap_err().to_string().contains("fake review failed"));
-        assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("fake review failed")
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked")).unwrap(),
+            "base\n"
+        );
 
         let applied = d
             .review_session_branch_with(
@@ -823,7 +848,10 @@ mod tests {
             .unwrap();
         assert!(applied.message.contains("fake clean report"));
         assert_eq!(applied.branch.review, Some(JobReview::Merged));
-        assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "agent\n");
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked")).unwrap(),
+            "agent\n"
+        );
     }
 
     #[tokio::test]
@@ -858,12 +886,18 @@ mod tests {
         assert!(blocked.message.contains("fake sure high finding 0"));
         assert_eq!(blocked.branch.review, None);
         assert!(row.tree.exists());
-        assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked")).unwrap(),
+            "base\n"
+        );
 
         let applied = apply();
         assert_eq!(applied.branch.review, Some(JobReview::Merged));
         assert_eq!(calls.get(), 1);
-        assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "agent\n");
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked")).unwrap(),
+            "agent\n"
+        );
     }
 
     #[tokio::test]
@@ -946,11 +980,8 @@ mod tests {
             entered_rx.recv_timeout(timeout).unwrap();
 
             scope.spawn(move || {
-                let result = daemon.review_session_branch(
-                    &other.info.session,
-                    BranchAction::Discard,
-                    None,
-                );
+                let result =
+                    daemon.review_session_branch(&other.info.session, BranchAction::Discard, None);
                 let _ = other_tx.send(result);
             });
             let discarded = other_rx.recv_timeout(timeout);
@@ -958,16 +989,23 @@ mod tests {
             resume_tx.send(()).unwrap();
 
             assert_eq!(
-                discarded.expect("another branch operation waited for the reviewer")
+                discarded
+                    .expect("another branch operation waited for the reviewer")
                     .unwrap()
                     .branch
                     .review,
                 Some(JobReview::Discarded)
             );
             let error = applying.join().unwrap().unwrap_err();
-            assert_eq!(error.to_string(), "branch moved during review; recheck first");
+            assert_eq!(
+                error.to_string(),
+                "branch moved during review; recheck first"
+            );
             assert!(row.tree.exists());
-            assert_eq!(std::fs::read_to_string(path.join("tracked")).unwrap(), "base\n");
+            assert_eq!(
+                std::fs::read_to_string(path.join("tracked")).unwrap(),
+                "base\n"
+            );
         });
     }
 

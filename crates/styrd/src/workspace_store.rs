@@ -207,7 +207,9 @@ impl Store {
         session: &SessionId,
         request: &RequestId,
     ) -> Result<Option<u64>> {
-        Ok(self.permission_row(session, request)?.map(|(seq, _)| seq as u64))
+        Ok(self
+            .permission_row(session, request)?
+            .map(|(seq, _)| seq as u64))
     }
 
     fn permission_row(

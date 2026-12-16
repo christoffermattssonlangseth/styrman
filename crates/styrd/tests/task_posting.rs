@@ -281,7 +281,8 @@ async fn posting_credentials_are_local_and_scoped_to_their_own_tasks() {
         },
     ] {
         assert!(
-            agent_daemon.client()
+            agent_daemon
+                .client()
                 .call(&req)
                 .unwrap_err()
                 .to_string()
@@ -505,11 +506,7 @@ async fn uploads_use_task_folders_and_shared_validation() {
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     let mut many = pick();
-    many["files"] = Value::Object(
-        (0..257)
-            .map(|n| (format!("f/{n}"), json!("")))
-            .collect(),
-    );
+    many["files"] = Value::Object((0..257).map(|n| (format!("f/{n}"), json!(""))).collect());
     assert_eq!(post_task(&http, &url, &token, &many).await.status(), 400);
     let mut long = pick();
     long["files"] = json!({ "a".repeat(513): "" });

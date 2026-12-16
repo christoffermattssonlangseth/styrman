@@ -953,7 +953,11 @@ mod tests {
         let text = EXAMPLE
             .replace("size = \"medium\"", "")
             .replace("worktree = true", "worktree = false");
-        assert!(!FormFile::parse(&repo, "microscopy", text.clone()).unwrap().ladder);
+        assert!(
+            !FormFile::parse(&repo, "microscopy", text.clone())
+                .unwrap()
+                .ladder
+        );
         let on = format!("ladder = true\nladder_stuck_minutes = 7\n{text}");
         let parsed = FormFile::parse(&repo, "microscopy", on).unwrap();
         assert!(parsed.ladder && parsed.ladder_stuck_minutes == 7);
@@ -974,6 +978,15 @@ mod tests {
         };
         let summary = d.summary(&session).unwrap().unwrap();
         assert!(summary.ladder.is_none());
-        assert!(!d.lock().store.session_form_run(&session).unwrap().unwrap().submission.instructions.contains(super::super::ladder::MARKER));
+        assert!(
+            !d.lock()
+                .store
+                .session_form_run(&session)
+                .unwrap()
+                .unwrap()
+                .submission
+                .instructions
+                .contains(super::super::ladder::MARKER)
+        );
     }
 }

@@ -251,7 +251,9 @@ pub(crate) fn permission_modes(help: &str) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Restriction {
     /// Claude Code: `--restricted`, its sandbox, and this permission mode.
-    Claude { mode: String },
+    Claude {
+        mode: String,
+    },
     Codex,
 }
 
@@ -346,7 +348,10 @@ impl AttemptGit {
         let branch = git(&tree, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
             .trim()
             .to_owned();
-        ensure!(gitdir != common, "the attempt isn't in a worktree of its own");
+        ensure!(
+            gitdir != common,
+            "the attempt isn't in a worktree of its own"
+        );
         Ok(Self {
             tree,
             gitdir,
@@ -668,7 +673,9 @@ fn write_atomically(path: &Path, text: &str) -> Result<()> {
 }
 
 fn hex(s: &str, n: usize) -> bool {
-    s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == n
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Add an attempt's objects to the repository, checked by git: the store must
@@ -767,11 +774,21 @@ pub(crate) fn import_store(
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .output()?;
-        ensure!(out.status.success(), "git init: {}", String::from_utf8_lossy(&out.stderr));
+        ensure!(
+            out.status.success(),
+            "git init: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let out = std::process::Command::new("git")
             .arg("--git-dir")
             .arg(&check)
-            .args(["fsck", "--strict", "--no-full", "--no-dangling", "--no-progress"])
+            .args([
+                "fsck",
+                "--strict",
+                "--no-full",
+                "--no-dangling",
+                "--no-progress",
+            ])
             // Each object on its own: no other store needed (nor followed).
             .env("GIT_OBJECT_DIRECTORY", &objects)
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
@@ -786,7 +803,11 @@ pub(crate) fn import_store(
         ensure!(
             out.status.success() && bad.is_none(),
             "its objects didn't check out: {}",
-            one_line(bad.or_else(|| err.lines().find(|l| l.contains("error"))).unwrap_or(&err), 160)
+            one_line(
+                bad.or_else(|| err.lines().find(|l| l.contains("error")))
+                    .unwrap_or(&err),
+                160
+            )
         );
         let into = common.join("objects");
         for (d, f) in &found {
@@ -801,7 +822,10 @@ pub(crate) fn import_store(
             let mut tmp = tempfile::Builder::new()
                 .prefix("tmp_obj_styrman_")
                 .tempfile_in(&dest_dir)?;
-            std::io::copy(&mut std::fs::File::open(objects.join(d).join(f))?, tmp.as_file_mut())?;
+            std::io::copy(
+                &mut std::fs::File::open(objects.join(d).join(f))?,
+                tmp.as_file_mut(),
+            )?;
             tmp.as_file().sync_all()?;
             std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o444))?;
             match tmp.persist_noclobber(&dest) {
@@ -832,7 +856,6 @@ pub(crate) fn import_store(
     let _ = std::fs::remove_dir_all(&parked);
     Ok(Imported::Done(found.len()))
 }
-
 
 /// What the attempt's agent is told.
 #[allow(clippy::too_many_arguments)]
@@ -1025,7 +1048,10 @@ pub(crate) fn decide(
         return (false, "a workspace rule denies it".into());
     }
     if tool.kind == ToolKind::Other {
-        return (false, "a request Styrman can't read is refused at night".into());
+        return (
+            false,
+            "a request Styrman can't read is refused at night".into(),
+        );
     }
     // Where it runs (Codex says, as `cwd`/`workdir`): the worktree or below.
     let mut base = worktree.to_path_buf();
@@ -1077,8 +1103,7 @@ pub(crate) fn decide(
     if writes {
         match &paths {
             Some(p)
-                if p
-                    .iter()
+                if p.iter()
                     .any(|p| p.components().any(|c| c == std::path::Component::ParentDir)) =>
             {
                 return (
@@ -1086,7 +1111,9 @@ pub(crate) fn decide(
                     "writes outside the attempt's own worktree are always refused (`..`)".into(),
                 );
             }
-            Some(p) if p.iter().any(|p| guard::through_symlink(worktree, &base.join(p))) =>
+            Some(p)
+                if p.iter()
+                    .any(|p| guard::through_symlink(worktree, &base.join(p))) =>
             {
                 return (
                     false,
@@ -1216,10 +1243,7 @@ pub(crate) fn classify(a: &AttemptRecord) -> (bool, String) {
     }
     let log = a.log.as_deref().map(parse_log).unwrap_or_default();
     match log.lead {
-        Some(true) if a.commits == 0 => (
-            false,
-            note.unwrap_or_else(|| "nothing committed".into()),
-        ),
+        Some(true) if a.commits == 0 => (false, note.unwrap_or_else(|| "nothing committed".into())),
         Some(true) => (
             true,
             log.why
@@ -1695,7 +1719,11 @@ pub(crate) fn eval_paths(repo: &Path, commit: &str, command: &str) -> Vec<String
     }
     // A file inside a protected folder is covered by the folder.
     let dirs: Vec<String> = out.clone();
-    out.retain(|p| !dirs.iter().any(|d| p != d && p.starts_with(&format!("{d}/"))));
+    out.retain(|p| {
+        !dirs
+            .iter()
+            .any(|d| p != d && p.starts_with(&format!("{d}/")))
+    });
     out
 }
 
@@ -1708,10 +1736,7 @@ pub(crate) fn run_eval(
     let jail = super::sandbox::Jail::with_target(dir, target).map_err(|e| format!("{e:#}"))?;
     // The output file lives in the run's temp folder, which the jail may write.
     let out_path = jail.tmp_path().join("eval-out.txt");
-    let cmd = command.replace(
-        "{out}",
-        &super::shell_quote(&out_path.to_string_lossy()),
-    );
+    let cmd = command.replace("{out}", &super::shell_quote(&out_path.to_string_lossy()));
     match super::sandbox::run_shell(&jail, &cmd, EVAL_TIMEOUT) {
         Err(e) => Err(format!("{e:#}")),
         Ok((ok, stdout, stderr)) => {
@@ -2003,7 +2028,12 @@ impl Daemon {
                     .or_else(|| plan.agent_counts().ok()?.first().map(|(a, _)| *a))
                     .unwrap_or(AgentKind::Claude)
             })
-            .chain(plan.agent_counts().unwrap_or_default().into_iter().map(|(a, _)| a))
+            .chain(
+                plan.agent_counts()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(a, _)| a),
+            )
             .collect();
         agents.sort_by_key(|a| crate::budget::agent_name(*a));
         agents.dedup();
@@ -2018,10 +2048,9 @@ impl Daemon {
                     agent_label(agent),
                     r.describe()
                 )),
-                Err(e) => check.problems.push(format!(
-                    "{} can't run unattended: {e}",
-                    agent_label(agent)
-                )),
+                Err(e) => check
+                    .problems
+                    .push(format!("{} can't run unattended: {e}", agent_label(agent))),
             }
         }
         check.notes.push(format!(
@@ -2291,7 +2320,10 @@ impl Daemon {
                         one_line(&e, 120)
                     );
                     let _ = self.log_night_answer(&g.store, &s, session, &action, false, &why);
-                    return Err(format!("a request couldn't be answered: {}", one_line(&e, 120)));
+                    return Err(format!(
+                        "a request couldn't be answered: {}",
+                        one_line(&e, 120)
+                    ));
                 }
             }
         }
@@ -2381,9 +2413,7 @@ impl Daemon {
     /// command of its is still writing when its objects are imported.
     fn wait_gone(&self, sessions: &[SessionId], limit: Duration) {
         let until = std::time::Instant::now() + limit;
-        while sessions.iter().any(|s| self.attempt_alive(s))
-            && std::time::Instant::now() < until
-        {
+        while sessions.iter().any(|s| self.attempt_alive(s)) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -2434,7 +2464,11 @@ impl Daemon {
 
     /// Its build output, kept across its checks (the night's and Apply's).
     pub(crate) fn night_target(&self, tree: &Path) -> Option<PathBuf> {
-        let t = self.nights_dir().ok()?.join("targets").join(tree.file_name()?);
+        let t = self
+            .nights_dir()
+            .ok()?
+            .join("targets")
+            .join(tree.file_name()?);
         std::fs::create_dir_all(&t).ok()?;
         t.canonicalize().ok()
     }
@@ -2470,7 +2504,10 @@ impl Daemon {
         if tree.exists() {
             let to = kept.join(tree.file_name().unwrap_or_default());
             if std::fs::rename(tree, &to).is_err() {
-                let _ = git(repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+                let _ = git(
+                    repo,
+                    &["worktree", "remove", "--force", &tree.to_string_lossy()],
+                );
             }
         }
         if let Some(e) = entry
@@ -2542,7 +2579,12 @@ impl Daemon {
             let _ = self.update_explore(id, |e| {
                 for a in e.attempts.iter_mut() {
                     if matches!(a.a.state.as_str(), "running" | "waiting") {
-                        a.a.state = if a.a.state == "running" { "stopped" } else { "skipped" }.into();
+                        a.a.state = if a.a.state == "running" {
+                            "stopped"
+                        } else {
+                            "skipped"
+                        }
+                        .into();
                         a.a.note = Some(why.to_owned());
                         a.a.outcome = Some("dead_end".into());
                         a.a.progress = 1.0;
@@ -2610,7 +2652,11 @@ impl Daemon {
         n: &NightRow,
         plan: &Plan,
         a: &AttemptRecord,
-        substitute: Option<(AgentKind, &str, Option<&(AgentKind, styr_core::size::SizeChoice)>)>,
+        substitute: Option<(
+            AgentKind,
+            &str,
+            Option<&(AgentKind, styr_core::size::SizeChoice)>,
+        )>,
     ) -> Result<(SessionId, String, PathBuf, String)> {
         let (picked, choice) = match substitute.and_then(|(_, _, r)| r).cloned() {
             Some(r) => r,
@@ -2733,7 +2779,11 @@ impl Daemon {
         let starter = self
             .lock()
             .store
-            .meta(&format!("{}{}", crate::store::night_store::NIGHT_STARTER_KEY, n.id))
+            .meta(&format!(
+                "{}{}",
+                crate::store::night_store::NIGHT_STARTER_KEY,
+                n.id
+            ))
             .ok()
             .flatten()
             .map(|s| SessionId::from(s.as_str()));
@@ -2861,9 +2911,9 @@ impl Daemon {
             }
             let tampered = match self.import_attempt(repo, &tree, &branch) {
                 Some(why) => Some(why),
-                None if tree.exists() => {
-                    verify_night_tree(repo, &tree).err().map(|e| format!("{e:#}"))
-                }
+                None if tree.exists() => verify_night_tree(repo, &tree)
+                    .err()
+                    .map(|e| format!("{e:#}")),
                 None => None,
             };
             if let Some(t) = &tampered {
@@ -2908,7 +2958,8 @@ impl Daemon {
                 && tree.exists()
                 && !rec.left_branch
             {
-                let (m, changed) = self.attempt_eval(n, index, cmd, &branch, &rec.base_commit, &tree);
+                let (m, changed) =
+                    self.attempt_eval(n, index, cmd, &branch, &rec.base_commit, &tree);
                 rec.eval_changed = changed;
                 match m {
                     Ok(m) => rec.eval = m,
@@ -3190,8 +3241,13 @@ impl Daemon {
                             }
                         } else {
                             let routed = self.attempt_route(plan, a)?;
-                            let (d, id, title, rec, queue_route) =
-                                (self.clone(), id.to_owned(), n.title.clone(), a.clone(), routed.clone());
+                            let (d, id, title, rec, queue_route) = (
+                                self.clone(),
+                                id.to_owned(),
+                                n.title.clone(),
+                                a.clone(),
+                                routed.clone(),
+                            );
                             queued = tokio::task::spawn_blocking(move || {
                                 d.usage_for_attempt(&id, &title, &rec, &queue_route)
                             })
@@ -3217,7 +3273,8 @@ impl Daemon {
                                         .unwrap_or_else(|| "queued start ended".into()),
                                 ),
                                 None => {
-                                    let why = self.agent_near(routed.0, share, true)
+                                    let why = self
+                                        .agent_near(routed.0, share, true)
                                         .map(|w| format!("skipped: {w}"));
                                     // Use the same rule for checking usage and launching.
                                     substitute = Some((routed.0, String::new(), Some(routed)));
@@ -3243,9 +3300,9 @@ impl Daemon {
                                 &row,
                                 &p,
                                 &rec,
-                                substitute
-                                    .as_ref()
-                                    .map(|(agent, why, routed)| (*agent, why.as_str(), routed.as_ref())),
+                                substitute.as_ref().map(|(agent, why, routed)| {
+                                    (*agent, why.as_str(), routed.as_ref())
+                                }),
                             )
                         })
                         .await?;
@@ -3409,7 +3466,10 @@ impl Daemon {
             && let Some(line) = super::sandbox::blocked_by_jail(&tail)
         {
             c.state = ChecksState::Error;
-            c.summary = format!("couldn't run confined (the sandbox refused: {line}); {}", c.summary);
+            c.summary = format!(
+                "couldn't run confined (the sandbox refused: {line}); {}",
+                c.summary
+            );
         }
         Some(c)
     }
@@ -3425,49 +3485,83 @@ impl Daemon {
         branch: &str,
         base_commit: &str,
         tree: &Path,
-    ) -> (std::result::Result<BTreeMap<String, f64>, String>, Option<String>) {
+    ) -> (
+        std::result::Result<BTreeMap<String, f64>, String>,
+        Option<String>,
+    ) {
         let folder = Path::new(&n.folder);
         let named = eval_paths(folder, base_commit, cmd);
         let changed: Vec<String> = git(
             folder,
-            &["diff", "--name-only", base_commit, &format!("refs/heads/{branch}")],
+            &[
+                "diff",
+                "--name-only",
+                base_commit,
+                &format!("refs/heads/{branch}"),
+            ],
         )
         .unwrap_or_default()
         .lines()
-        .filter(|f| named.iter().any(|p| f == p || f.starts_with(&format!("{p}/"))))
+        .filter(|f| {
+            named
+                .iter()
+                .any(|p| f == p || f.starts_with(&format!("{p}/")))
+        })
         .map(str::to_owned)
         .collect();
         if changed.is_empty() {
-            return (run_eval(tree, cmd, self.night_target(tree).as_deref()), None);
+            return (
+                run_eval(tree, cmd, self.night_target(tree).as_deref()),
+                None,
+            );
         }
         let what = format!(
             "{}{}",
-            changed.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+            changed
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
             if changed.len() > 3 { ", …" } else { "" }
         );
-        let Ok(dir) = self
-            .nights_dir()
-            .map(|d| d.join(&n.id).join("checkouts").join(format!("eval-{}", index + 1)))
-        else {
+        let Ok(dir) = self.nights_dir().map(|d| {
+            d.join(&n.id)
+                .join("checkouts")
+                .join(format!("eval-{}", index + 1))
+        }) else {
             return (Err("no folder for the eval".into()), Some(what));
         };
         let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&dir));
         let res = (|| -> std::result::Result<BTreeMap<String, f64>, String> {
             git(
                 folder,
-                &["worktree", "add", "--detach", "--force", &dir.to_string_lossy(), &format!("refs/heads/{branch}")],
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--force",
+                    &dir.to_string_lossy(),
+                    &format!("refs/heads/{branch}"),
+                ],
             )
             .map_err(|e| format!("{e:#}"))?;
             for p in &named {
                 // The base's copy; files the attempt added under it go too.
-                let _ = git(&dir, &["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", p]);
+                let _ = git(
+                    &dir,
+                    &["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", p],
+                );
                 let _ = std::fs::remove_dir_all(dir.join(p));
                 let _ = std::fs::remove_file(dir.join(p));
                 git(&dir, &["checkout", base_commit, "--", p]).map_err(|e| format!("{e:#}"))?;
             }
             run_eval(&dir, cmd, None)
         })();
-        let _ = git(folder, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
+        let _ = git(
+            folder,
+            &["worktree", "remove", "--force", &dir.to_string_lossy()],
+        );
         let _ = std::fs::remove_dir_all(&dir);
         (res, Some(what))
     }

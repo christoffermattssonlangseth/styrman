@@ -485,7 +485,11 @@ impl Daemon {
     }
 
     /// The app's `by` for deck `id`: see [`app_reviewer_by`].
-    pub(crate) fn app_deck_by(&self, id: &str, person: Option<&crate::policy::Person>) -> Option<String> {
+    pub(crate) fn app_deck_by(
+        &self,
+        id: &str,
+        person: Option<&crate::policy::Person>,
+    ) -> Option<String> {
         let r = self.deck_record(id).ok()?;
         app_reviewer_by(&self.lock().store, &r.reviewers, person)
     }
@@ -752,7 +756,12 @@ impl Daemon {
                     .iter()
                     .filter(|(id, l)| r.labels.accepts(l) && r.items.iter().any(|i| &i.id == *id))
                     .count();
-                styr_core::deck::DeckAnnotator { by, answered, total, done: answered >= total }
+                styr_core::deck::DeckAnnotator {
+                    by,
+                    answered,
+                    total,
+                    done: answered >= total,
+                }
             })
             .filter(|a| a.answered > 0)
             .collect();
@@ -931,7 +940,11 @@ impl Daemon {
 
     /// Caller holds the task operation lock.
     pub(super) fn answer_deck_locked(
-        &self, id: &str, item: &str, label: &str, by: &str,
+        &self,
+        id: &str,
+        item: &str,
+        label: &str,
+        by: &str,
     ) -> Result<DeckProgress> {
         let mut r = self.deck_record(id)?;
         if r.cancelled {
@@ -1342,10 +1355,15 @@ mod tests {
         let slot = d.deck_folders.folder(&folder);
         let (release, blocked) = mpsc::channel();
         let rx = slot
-            .start(&mut slot.state.lock().unwrap(), &folder, true, move |_, _| {
-                let _ = blocked.recv();
-                Ok(((), Some(AnswerSnapshot::default())))
-            })
+            .start(
+                &mut slot.state.lock().unwrap(),
+                &folder,
+                true,
+                move |_, _| {
+                    let _ = blocked.recv();
+                    Ok(((), Some(AnswerSnapshot::default())))
+                },
+            )
             .unwrap();
         let began = Instant::now();
         let list = d.list_decks().unwrap();

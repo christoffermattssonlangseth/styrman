@@ -1036,11 +1036,14 @@ mod tests {
                 |d, agent, cwd, prompt, device, owner| {
                     // The target has a recent handoff for this exact repo/area,
                     // but a checkpoint resume must carry only its own context.
-                    let (repo, area, _) =
-                        super::super::context_packs::scope(Path::new(cwd), None)?;
+                    let (repo, area, _) = super::super::context_packs::scope(Path::new(cwd), None)?;
                     d.lock().store.save_handoff(
-                        &SessionId::from("earlier-task"), &repo, &area, "claude",
-                        "unrelated previous handoff", styr_core::event::now_ms(),
+                        &SessionId::from("earlier-task"),
+                        &repo,
+                        &area,
+                        "claude",
+                        "unrelated previous handoff",
+                        styr_core::event::now_ms(),
                     )?;
                     d.launch_at(
                         agent,

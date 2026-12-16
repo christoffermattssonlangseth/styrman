@@ -226,7 +226,10 @@ pub(super) async fn funnel(State(st): State<AppState>, headers: HeaderMap) -> Re
         return r;
     }
     let Some(port) = st.daemon.deck_share_port() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "the deck share listener isn't running");
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the deck share listener isn't running",
+        );
     };
     let node = st.daemon.deck_share_node();
     tokio::task::spawn_blocking(move || {

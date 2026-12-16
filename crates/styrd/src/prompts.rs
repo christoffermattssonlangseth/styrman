@@ -28,11 +28,20 @@ pub struct QueuedPrompt {
 
 impl QueuedPrompt {
     pub fn new(text: &str, device: DeviceId, id: Option<String>) -> Self {
-        Self { text: text.to_owned(), device, id, parts: vec![] }
+        Self {
+            text: text.to_owned(),
+            device,
+            id,
+            parts: vec![],
+        }
     }
 
     pub fn into_parts(self) -> Vec<Self> {
-        if self.parts.is_empty() { vec![self] } else { self.parts }
+        if self.parts.is_empty() {
+            vec![self]
+        } else {
+            self.parts
+        }
     }
 }
 
@@ -41,25 +50,37 @@ impl QueuedPrompt {
 pub(crate) fn take_batch(queue: &mut VecDeque<QueuedPrompt>) -> Option<QueuedPrompt> {
     let first = queue.pop_front()?;
     let can_batch = |p: &QueuedPrompt| {
-        !p.device.as_str().starts_with(crate::peers::AGENT_DEVICE_PREFIX)
+        !p.device
+            .as_str()
+            .starts_with(crate::peers::AGENT_DEVICE_PREFIX)
             && p.device.as_str() != crate::daemon::pipeline::DEVICE
             && !crate::daemon::notes::is_handoff_prompt(&p.text)
             && !p.text.trim_start().starts_with('/')
             && p.parts.is_empty()
     };
-    if !can_batch(&first) { return Some(first); }
+    if !can_batch(&first) {
+        return Some(first);
+    }
     let mut text = first.text.clone();
     let mut parts = vec![first];
     while let Some(p) = queue.front() {
-        if !can_batch(p)
-            || text.len() + p.text.len() + 2 > MAX_PROMPT_CHARS { break; }
+        if !can_batch(p) || text.len() + p.text.len() + 2 > MAX_PROMPT_CHARS {
+            break;
+        }
         let p = queue.pop_front().unwrap();
         text.push_str("\n\n");
         text.push_str(&p.text);
         parts.push(p);
     }
-    if parts.len() == 1 { return parts.pop(); }
-    Some(QueuedPrompt { text, device: parts[0].device.clone(), id: None, parts })
+    if parts.len() == 1 {
+        return parts.pop();
+    }
+    Some(QueuedPrompt {
+        text,
+        device: parts[0].device.clone(),
+        id: None,
+        parts,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +226,9 @@ impl Prompts {
             if let Some(p) = g.queues.get_mut(session).and_then(take_batch) {
                 if let Err(Some(back)) = tx.send(Some(p)) {
                     let q = g.queues.entry(session.clone()).or_default();
-                    for p in back.into_parts().into_iter().rev() { q.push_front(p); }
+                    for p in back.into_parts().into_iter().rev() {
+                        q.push_front(p);
+                    }
                 }
             } else {
                 let _ = tx.send(None);
@@ -245,7 +268,11 @@ impl Prompts {
     }
 
     pub(crate) fn snapshot(&self, session: &SessionId) -> Vec<QueuedPrompt> {
-        self.lock().queues.get(session).map(|q| q.iter().cloned().collect()).unwrap_or_default()
+        self.lock()
+            .queues
+            .get(session)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub(crate) fn clear_queued(&self, session: &SessionId) {
@@ -269,7 +296,9 @@ impl Prompts {
         let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
         let q = g.queues.entry(session.clone()).or_default();
-        for p in p.into_parts().into_iter().rev() { q.push_front(p); }
+        for p in p.into_parts().into_iter().rev() {
+            q.push_front(p);
+        }
         self.saver.save(session, "hook", g.queues.get(session));
     }
 
@@ -375,7 +404,8 @@ mod tests {
 
     #[test]
     fn slash_commands_are_never_batched() {
-        let mut q: VecDeque<_> = [p("a"), p("/model x"), p("b"), p("  /clear"), p("c"), p("d")].into();
+        let mut q: VecDeque<_> =
+            [p("a"), p("/model x"), p("b"), p("  /clear"), p("c"), p("d")].into();
         let mut out = vec![];
         while let Some(x) = take_batch(&mut q) {
             out.push(x.text);

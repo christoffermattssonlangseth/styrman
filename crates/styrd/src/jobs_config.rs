@@ -919,7 +919,9 @@ prompt = '''raw \n text'''
             let text = format!("schedule = \"hourly\"\nmax_runs_per_day = {value}");
             let error = job(&text).unwrap_err();
             assert!(
-                error.contains("line 6 (job \"a\"): max_runs_per_day should be an integer from 1 to 288"),
+                error.contains(
+                    "line 6 (job \"a\"): max_runs_per_day should be an integer from 1 to 288"
+                ),
                 "{error}"
             );
         }

@@ -141,26 +141,26 @@ pub(crate) fn random_hex() -> String {
 }
 
 pub(crate) fn folder_entries(dir: &Path, hide_library: bool) -> Result<Vec<FolderEntry>> {
-        let mut entries: Vec<FolderEntry> = std::fs::read_dir(dir)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                // Hidden folders and macOS's own (Library) are noise in a picker.
-                if name.starts_with('.') || (hide_library && name == "Library") {
-                    return None;
-                }
-                let path = e.path();
-                Some(FolderEntry {
-                    is_repo: path.join(".git").exists(),
-                    path: path.to_string_lossy().into_owned(),
-                    name,
-                })
+    let mut entries: Vec<FolderEntry> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // Hidden folders and macOS's own (Library) are noise in a picker.
+            if name.starts_with('.') || (hide_library && name == "Library") {
+                return None;
+            }
+            let path = e.path();
+            Some(FolderEntry {
+                is_repo: path.join(".git").exists(),
+                path: path.to_string_lossy().into_owned(),
+                name,
             })
-            .collect();
-        entries.sort_by_key(|e| e.name.to_lowercase());
-        entries.truncate(MAX_ENTRIES);
-        Ok(entries)
+        })
+        .collect();
+    entries.sort_by_key(|e| e.name.to_lowercase());
+    entries.truncate(MAX_ENTRIES);
+    Ok(entries)
 }
 
 impl Daemon {
@@ -1188,8 +1188,11 @@ mod checks_note_tests {
         assert_eq!(events.len(), 3);
         assert!(events.iter().any(|e| e.source == EventSource::Daemon
             && matches!(&e.kind, EventKind::Notice { text, .. } if text == "Styrman background:\nPrevious task context")));
-        assert!(events.iter().any(|e|
-            matches!(&e.kind, EventKind::Notice { text, .. } if text == CHECKS_NOTE)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Notice { text, .. } if text == CHECKS_NOTE))
+        );
         assert!(events.iter().any(|e| e.source == EventSource::Hook
             && matches!(&e.kind, EventKind::UserMessage { text, origin: Origin::Remote(device), prompt_id: Some(id) }
                 if text == "My actual prompt" && device.as_str() == "phone" && id == "prompt-1")));

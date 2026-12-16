@@ -469,19 +469,23 @@ impl Store {
         // v18: extend the claim kind constraint without losing claims or notes.
         if version < 18 {
             let tx = conn.unchecked_transaction()?;
-            tx.execute_batch("
+            tx.execute_batch(
+                "
                 ALTER TABLE claim_notes RENAME TO old_claim_notes;
                 ALTER TABLE inbox_claims RENAME TO old_inbox_claims;
                 DROP INDEX inbox_claims_person;
                 DROP INDEX claim_notes_item;
-            ")?;
+            ",
+            )?;
             tx.execute_batch(&claim_store::SCHEMA_V15.replace("'deck',", "'deck', 'task',"))?;
-            tx.execute_batch("
+            tx.execute_batch(
+                "
                 INSERT INTO inbox_claims SELECT * FROM old_inbox_claims;
                 INSERT INTO claim_notes SELECT * FROM old_claim_notes;
                 DROP TABLE old_claim_notes;
                 DROP TABLE old_inbox_claims;
-            ")?;
+            ",
+            )?;
             tx.pragma_update(None, "user_version", 18)?;
             tx.commit()?;
         }
@@ -931,7 +935,9 @@ impl Store {
             id: SessionId(r.get("id")?),
             native: NativeSessionRef::new(agent, r.get::<_, String>("native_id")?),
             cwd: r.get::<_, Option<String>>("cwd")?.map(PathBuf::from),
-            current_cwd: r.get::<_, Option<String>>("current_cwd")?.map(PathBuf::from),
+            current_cwd: r
+                .get::<_, Option<String>>("current_cwd")?
+                .map(PathBuf::from),
             transcript_path: r
                 .get::<_, Option<String>>("transcript_path")?
                 .map(PathBuf::from),
@@ -1213,12 +1219,7 @@ impl Store {
                  RETURNING substr(key, length(?3) + 1)",
             )?
             .query_map(
-                params![
-                    new.as_str(),
-                    old.as_str(),
-                    prefix,
-                    format!("{prefix}{new}")
-                ],
+                params![new.as_str(), old.as_str(), prefix, format!("{prefix}{new}")],
                 |r| r.get::<_, String>(0).map(|id| SessionId::from(id.as_str())),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1409,12 +1410,17 @@ impl Store {
 
     /// The first-message background must actually have arrived, not just some
     /// unrelated user message typed into the replacement while it starts.
-    pub(crate) fn fresh_handoff_received(&self, replacement: &SessionId, old: &SessionId) -> Result<bool> {
+    pub(crate) fn fresh_handoff_received(
+        &self,
+        replacement: &SessionId,
+        old: &SessionId,
+    ) -> Result<bool> {
         let prefix = format!("Styrman background:\nHandoff from session {old}:\n");
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='notice'
              AND substr(json_extract(body,'$.text'),1,length(?2))=?2)",
-            params![replacement.as_str(), prefix], |r| r.get(0),
+            params![replacement.as_str(), prefix],
+            |r| r.get(0),
         )?)
     }
 
@@ -1995,10 +2001,10 @@ pub(crate) mod night_explore_store;
 #[path = "claim_store.rs"]
 pub(crate) mod claim_store;
 
-#[path = "project_store.rs"]
-mod project_store;
 #[path = "learn_store.rs"]
 pub(crate) mod learn_store;
+#[path = "project_store.rs"]
+mod project_store;
 
 #[path = "notes_store.rs"]
 pub(crate) mod notes_store;
@@ -2011,10 +2017,10 @@ mod branch_store;
 
 #[path = "size_store.rs"]
 pub(crate) mod size_store;
-#[path = "usage_store.rs"]
-mod usage_store;
 #[path = "task_token_store.rs"]
 mod task_token_store;
+#[path = "usage_store.rs"]
+mod usage_store;
 
 #[path = "forms_store.rs"]
 pub(crate) mod forms_store;

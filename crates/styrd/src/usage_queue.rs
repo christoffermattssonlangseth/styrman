@@ -328,8 +328,9 @@ impl Daemon {
         let substitute = (!wait_now)
             .then(|| {
                 if matches!(&target, Target::Session(launch) if launch.read_only) {
-                    self.pick_for_start_for(requested, unattended, true, budget,
-                        |agent| matches!(agent, AgentKind::Claude | AgentKind::Codex))
+                    self.pick_for_start_for(requested, unattended, true, budget, |agent| {
+                        matches!(agent, AgentKind::Claude | AgentKind::Codex)
+                    })
                 } else {
                     self.pick_for_start(requested, unattended, true, budget)
                 }
@@ -1542,7 +1543,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            d.summary(&id).unwrap().unwrap().size.unwrap().routing_reason,
+            d.summary(&id)
+                .unwrap()
+                .unwrap()
+                .size
+                .unwrap()
+                .routing_reason,
             routing_reason
         );
         // The user's text, plus the `styr check` hint when the folder has checks

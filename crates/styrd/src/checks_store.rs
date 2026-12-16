@@ -184,8 +184,12 @@ impl Store {
     /// Capture IDs before accepting requests; load check output only during
     /// background recovery.
     pub(crate) fn running_check_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT id FROM checks_runs WHERE state = 'running'")?;
-        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM checks_runs WHERE state = 'running'")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Runs left `running` (styrd stopped during them).

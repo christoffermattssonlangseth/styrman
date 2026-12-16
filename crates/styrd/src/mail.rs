@@ -691,9 +691,12 @@ impl Daemon {
                     .data_dir()
                     .context("mail data directory is unavailable")?;
                 return if reads_mail {
-                    timeout(QUERY_TIMEOUT, self.mail.run(dir, request, &self.preview.ports))
-                        .await
-                        .context("mail query timed out")?
+                    timeout(
+                        QUERY_TIMEOUT,
+                        self.mail.run(dir, request, &self.preview.ports),
+                    )
+                    .await
+                    .context("mail query timed out")?
                 } else {
                     self.mail.run(dir, request, &self.preview.ports).await
                 };

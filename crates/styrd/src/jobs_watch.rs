@@ -234,7 +234,10 @@ mod tests {
         let look = snap(&[("in/a", 1, 1), ("in/b", 1, 1)]);
         let mut w = Watch::new(Some(look.clone()));
         w.keep_pending(&["in/a".into()]);
-        assert_eq!(w.observe(look, SETTLE_MS, None, GAP), Some(vec!["in/a".into()]));
+        assert_eq!(
+            w.observe(look, SETTLE_MS, None, GAP),
+            Some(vec!["in/a".into()])
+        );
     }
 
     #[test]

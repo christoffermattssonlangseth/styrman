@@ -66,7 +66,8 @@ pub struct Entry {
 }
 
 fn marked_upgrading(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".upgrading"))
+    path.components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".upgrading"))
 }
 
 /// The new state of one process given what is known about it now. `prev` is the
@@ -80,7 +81,11 @@ pub fn decide(
 ) -> Entry {
     let mut e = match prev {
         Some(p) if p.pid == pid => p.clone(),
-        _ => Entry { pid, baseline: None, flagged: false },
+        _ => Entry {
+            pid,
+            baseline: None,
+            flagged: false,
+        },
     };
     if e.flagged {
         return e;
@@ -91,7 +96,10 @@ pub fn decide(
             if marked_upgrading(now) {
                 e.flagged = true;
             } else if let Lookup::Id(id) = stat(now) {
-                e.baseline = Some(Baseline { path: now.to_path_buf(), id });
+                e.baseline = Some(Baseline {
+                    path: now.to_path_buf(),
+                    id,
+                });
             }
         }
         Some(b) => {
@@ -229,7 +237,13 @@ mod tests {
         let d = disk(&[("/v/OLD/claude", A)]);
         let e = first(1, "/v/OLD/claude", &d);
         assert!(!e.flagged);
-        assert_eq!(e.baseline, Some(Baseline { path: "/v/OLD/claude".into(), id: (1, 7) }));
+        assert_eq!(
+            e.baseline,
+            Some(Baseline {
+                path: "/v/OLD/claude".into(),
+                id: (1, 7)
+            })
+        );
     }
 
     #[test]
@@ -248,7 +262,12 @@ mod tests {
         let d = disk(&[("/c/0.173.0/codex", A)]);
         let e = first(1, "/c/0.173.0/codex", &d);
         let renamed = disk(&[("/c/0.173.0.upgrading/codex", A)]);
-        let e = decide(Some(&e), 1, Some(Path::new("/c/0.173.0.upgrading/codex")), &renamed);
+        let e = decide(
+            Some(&e),
+            1,
+            Some(Path::new("/c/0.173.0.upgrading/codex")),
+            &renamed,
+        );
         assert!(e.flagged);
         // Even if the image path went back, or things vanish, it stays.
         let e = decide(Some(&e), 1, Some(Path::new("/c/0.173.0/codex")), &disk(&[]));
@@ -261,10 +280,19 @@ mod tests {
         let e = first(1, "/c/codex", &d);
         let gone = decide(Some(&e), 1, Some(Path::new("/c/codex")), &disk(&[]));
         assert!(gone.flagged);
-        let other = decide(Some(&e), 1, Some(Path::new("/c/codex")), &disk(&[("/c/codex", B)]));
+        let other = decide(
+            Some(&e),
+            1,
+            Some(Path::new("/c/codex")),
+            &disk(&[("/c/codex", B)]),
+        );
         assert!(other.flagged);
-        let other_dev =
-            decide(Some(&e), 1, Some(Path::new("/c/codex")), &disk(&[("/c/codex", Lookup::Id((2, 7)))]));
+        let other_dev = decide(
+            Some(&e),
+            1,
+            Some(Path::new("/c/codex")),
+            &disk(&[("/c/codex", Lookup::Id((2, 7)))]),
+        );
         assert!(other_dev.flagged);
     }
 
@@ -315,7 +343,13 @@ mod tests {
         let ok = |_: &Path| A;
         assert!(r.update(&live, img, ok).is_empty());
         // Session b's file vanishes.
-        let b_gone = |p: &Path| if p.starts_with("/p/2") { Lookup::Gone } else { A };
+        let b_gone = |p: &Path| {
+            if p.starts_with("/p/2") {
+                Lookup::Gone
+            } else {
+                A
+            }
+        };
         assert_eq!(r.update(&live, img, b_gone), vec![b.clone()]);
         assert!(r.is_flagged(&b) && !r.is_flagged(&a));
         // Unchanged: nothing to report.
@@ -324,7 +358,13 @@ mod tests {
         let live2 = [(a.clone(), 1), (b.clone(), 3)];
         assert_eq!(r.update(&live2, img, ok), vec![b.clone()]);
         // A flagged session that ends is forgotten, and reported once.
-        r.update(&live2, img, |p: &Path| if p.starts_with("/p/3") { Lookup::Gone } else { A });
+        r.update(&live2, img, |p: &Path| {
+            if p.starts_with("/p/3") {
+                Lookup::Gone
+            } else {
+                A
+            }
+        });
         assert!(r.is_flagged(&b));
         assert_eq!(r.update(&[(a.clone(), 1)], img, ok), vec![b.clone()]);
         assert!(!r.is_flagged(&b));
@@ -369,7 +409,11 @@ mod tests {
             let live = [(m.clone(), moved.id()), (k.clone(), kept.id())];
             let r = Replaced::default();
             assert!(r.update(&live, image_of, stat).is_empty(), "baseline taken");
-            std::fs::rename(root.path().join("0.173.0"), root.path().join("0.173.0.upgrading")).unwrap();
+            std::fs::rename(
+                root.path().join("0.173.0"),
+                root.path().join("0.173.0.upgrading"),
+            )
+            .unwrap();
             assert_eq!(r.update(&live, image_of, stat), vec![m.clone()]);
             assert!(r.is_flagged(&m), "after the rename");
             assert!(!r.is_flagged(&k), "untouched copy");

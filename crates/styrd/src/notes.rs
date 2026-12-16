@@ -484,14 +484,26 @@ impl Daemon {
         session: &SessionId,
         timeout: Duration,
     ) -> Result<String> {
-        self.collect_handoff(session, HANDOFF_ASK, timeout, false).await
+        self.collect_handoff(session, HANDOFF_ASK, timeout, false)
+            .await
     }
 
-    pub(super) async fn request_fresh_handoff(self: &Arc<Self>, session: &SessionId, ask: &str) -> Result<String> {
-        self.collect_handoff(session, ask, Duration::from_secs(90), true).await
+    pub(super) async fn request_fresh_handoff(
+        self: &Arc<Self>,
+        session: &SessionId,
+        ask: &str,
+    ) -> Result<String> {
+        self.collect_handoff(session, ask, Duration::from_secs(90), true)
+            .await
     }
 
-    async fn collect_handoff(self: &Arc<Self>, session: &SessionId, ask: &str, timeout: Duration, allow_nonrepo: bool) -> Result<String> {
+    async fn collect_handoff(
+        self: &Arc<Self>,
+        session: &SessionId,
+        ask: &str,
+        timeout: Duration,
+        allow_nonrepo: bool,
+    ) -> Result<String> {
         ensure!(
             self.handoff_in_flight
                 .lock()
@@ -508,7 +520,10 @@ impl Daemon {
         let (scope, agent) = {
             let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
             let summary = self.summary(session)?.context("unknown session")?;
-            ensure!(self.handoff_can_collect(session), "a cache decision is holding prompts for this session");
+            ensure!(
+                self.handoff_can_collect(session),
+                "a cache decision is holding prompts for this session"
+            );
             ensure!(
                 summary.status == styr_core::SessionStatus::Waiting
                     && !self.terminals.has_pending_prompt(session)
@@ -534,12 +549,7 @@ impl Daemon {
                     }
                 }
             };
-            self.send_prompt_once(
-                session,
-                ask,
-                "cli".into(),
-                Some(request.prompt_id.clone()),
-            )?;
+            self.send_prompt_once(session, ask, "cli".into(), Some(request.prompt_id.clone()))?;
             (resolved_scope, summary.agent)
         };
         let outcome = wait_for_reply(&mut bus, session, ask, timeout, None).await;
@@ -554,9 +564,14 @@ impl Daemon {
         };
         ensure!(!text.is_empty(), "agent did not return a handoff note");
         if let Some((repo, area)) = scope {
-            self.lock()
-                .store
-                .save_handoff(session, &repo, &area, agent.as_str(), &text, now_ms())?;
+            self.lock().store.save_handoff(
+                session,
+                &repo,
+                &area,
+                agent.as_str(),
+                &text,
+                now_ms(),
+            )?;
         }
         Ok(text)
     }

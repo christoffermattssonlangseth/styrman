@@ -440,8 +440,13 @@ async fn phone_replays_exactly_once_during_lag_and_after_restart() {
     let mut phone = server.connect().await;
     phone.hello().await;
     phone.subscribe(&id, first).await;
-    let ServerMsg::Events { mut events, .. } = phone.recv().await else {
-        panic!("expected the first history page");
+    // A coalesced summary from the appends above may arrive first.
+    let mut events = loop {
+        match phone.recv().await {
+            ServerMsg::SessionUpdated { .. } => continue,
+            ServerMsg::Events { events, .. } => break events,
+            other => panic!("expected the first history page, got {other:?}"),
+        }
     };
     // This batch exceeds the daemon's broadcast buffer while the server is
     // blocked writing the rest of the snapshot into the small duplex stream.
@@ -902,7 +907,11 @@ async fn a_turn_that_ends_with_an_unanswered_question_closes_it_in_the_history()
     let update = SessionUpdate::for_native(native("interrupted"));
     server
         .daemon
-        .ingest(&update, EventSource::Hook, vec![fake_request("asked", "AskUserQuestion")])
+        .ingest(
+            &update,
+            EventSource::Hook,
+            vec![fake_request("asked", "AskUserQuestion")],
+        )
         .unwrap();
     // Answered (or interrupted) in the terminal: no answer of its own, the turn ends.
     server
@@ -923,7 +932,10 @@ async fn a_turn_that_ends_with_an_unanswered_question_closes_it_in_the_history()
         .iter()
         .position(|e| matches!(e.kind, EventKind::PermissionResolved { .. }))
         .unwrap();
-    assert!(matches!(events[closed + 1].kind, EventKind::TurnEnded { .. }));
+    assert!(matches!(
+        events[closed + 1].kind,
+        EventKind::TurnEnded { .. }
+    ));
     let mut phone = server.connect().await;
     assert!(phone.hello().await.is_empty());
     server.stop().await;
@@ -940,7 +952,12 @@ async fn startup_closes_questions_an_older_daemon_dropped_at_turn_end() {
     {
         let mut store = Store::open(&db).unwrap();
         store
-            .append(&id, EventSource::Hook, fake_request("dropped", "AskUserQuestion"), now_ms())
+            .append(
+                &id,
+                EventSource::Hook,
+                fake_request("dropped", "AskUserQuestion"),
+                now_ms(),
+            )
             .unwrap();
         store
             .append(
@@ -977,10 +994,20 @@ async fn startup_closes_questions_left_open_in_an_ended_session() {
     {
         let mut store = Store::open(&db).unwrap();
         store
-            .append(&id, EventSource::Hook, fake_request("left", "AskUserQuestion"), now_ms())
+            .append(
+                &id,
+                EventSource::Hook,
+                fake_request("left", "AskUserQuestion"),
+                now_ms(),
+            )
             .unwrap();
         store
-            .append(&id, EventSource::Hook, EventKind::SessionEnded { reason: None }, now_ms())
+            .append(
+                &id,
+                EventSource::Hook,
+                EventKind::SessionEnded { reason: None },
+                now_ms(),
+            )
             .unwrap();
     }
     let server = Server::open(&db);
@@ -1028,7 +1055,11 @@ async fn a_slow_phone_on_a_busy_session_keeps_its_connection() {
     let mut resyncs = 0;
     while started.elapsed() < Duration::from_secs(600) {
         if ping_sent.is_none() && tokio::time::Instant::now() >= next_ping {
-            phone.0.send(Message::Ping(Default::default())).await.unwrap();
+            phone
+                .0
+                .send(Message::Ping(Default::default()))
+                .await
+                .unwrap();
             ping_sent = Some(tokio::time::Instant::now());
         }
         let frame = match timeout(Duration::from_millis(500), phone.0.next()).await {

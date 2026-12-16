@@ -271,7 +271,11 @@ impl ShareStore {
         let mut limits = self.current_limits();
         let count = limits.requests.entry(hash.to_owned()).or_default();
         // A team page link is used by many people at once.
-        let max = if team { MAX_TEAM_REQUESTS } else { MAX_REQUESTS };
+        let max = if team {
+            MAX_TEAM_REQUESTS
+        } else {
+            MAX_REQUESTS
+        };
         if *count >= max {
             return false;
         }
@@ -364,7 +368,10 @@ async fn run_share_node(dir: PathBuf, mut stop: watch::Receiver<bool>) {
 impl Daemon {
     /// A new link for deck `id` (the caller has checked it's the owner).
     pub(crate) fn create_deck_link(&self, id: String, expires_ms: i64) -> Result<(DeckShare, u16)> {
-        let store = self.deck_shares.get().context("deck share store unavailable")?;
+        let store = self
+            .deck_shares
+            .get()
+            .context("deck share store unavailable")?;
         let port = store.port.context("deck share listener unavailable")?;
         let _operation = self.tasks.operation.lock().unwrap();
         ensure!(usable(self.deck_summary(&id)?.state), "deck is closed");
@@ -387,7 +394,10 @@ impl Daemon {
             theme.as_deref().is_none_or(|t| t == "haga"),
             "unknown theme (known: haga)"
         );
-        let store = self.deck_shares.get().context("deck share store unavailable")?;
+        let store = self
+            .deck_shares
+            .get()
+            .context("deck share store unavailable")?;
         let port = store.port.context("deck share listener unavailable")?;
         let title = sanitize_name(&title).unwrap_or_else(|| "Decks".into());
         ensure!(!groups.is_empty(), "a team page needs at least one source");
@@ -400,7 +410,15 @@ impl Daemon {
                 Ok(BoardGroup { source, label })
             })
             .collect::<Result<Vec<_>>>()?;
-        let share = store.create_entry(BOARD_ID.into(), Some(Board { title, groups, theme }), expires_ms)?;
+        let share = store.create_entry(
+            BOARD_ID.into(),
+            Some(Board {
+                title,
+                groups,
+                theme,
+            }),
+            expires_ms,
+        )?;
         tracing::info!("team page link created");
         self.tasks_queue_changed();
         Ok((share, port))
@@ -438,7 +456,9 @@ impl Daemon {
 
     /// Whether a browser link reaches this deck now (for the app's menu).
     pub(crate) fn deck_is_shared(&self, id: &str, source: &str) -> bool {
-        self.deck_shares.get().is_some_and(|s| s.reaches(id, source))
+        self.deck_shares
+            .get()
+            .is_some_and(|s| s.reaches(id, source))
     }
 
     pub(crate) fn revoke_deck_links(&self, id: &str) -> Result<()> {
@@ -537,7 +557,10 @@ impl Daemon {
             IpcRequest::DeckShare { id, expires_ms } => {
                 let (share, port) = self.create_deck_link(id, expires_ms)?;
                 let (base, _) = self.deck_link_base(port);
-                let url = share.token.as_ref().map(|token| format!("{base}/s/{token}"));
+                let url = share
+                    .token
+                    .as_ref()
+                    .map(|token| format!("{base}/s/{token}"));
                 Ok(IpcResponse::DeckShared { share, port, url })
             }
             IpcRequest::DeckBoardShare {
@@ -548,7 +571,10 @@ impl Daemon {
             } => {
                 let (share, port) = self.create_board_link(title, groups, theme, expires_ms)?;
                 let (base, _) = self.deck_link_base(port);
-                let url = share.token.as_ref().map(|token| format!("{base}/s/{token}"));
+                let url = share
+                    .token
+                    .as_ref()
+                    .map(|token| format!("{base}/s/{token}"));
                 Ok(IpcResponse::DeckShared { share, port, url })
             }
             IpcRequest::DeckUnshare { id } => {
@@ -571,7 +597,12 @@ pub(crate) async fn start(
     tailscale: bool,
     mut stop: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
-    let listener = match daemon.preview.ports.bind((Ipv4Addr::LOCALHOST, port).into()).await {
+    let listener = match daemon
+        .preview
+        .ports
+        .bind((Ipv4Addr::LOCALHOST, port).into())
+        .await
+    {
         Ok(listener) => Some(listener),
         Err(error) => {
             tracing::warn!(port, %error, "could not bind deck share listener");
@@ -734,7 +765,13 @@ async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Ne
     }
     // `/s/{token}/…`: a deck link's own routes, or a team page's `board` and
     // `d/{deck}/…` (only decks from the page's sources).
-    let rest: Vec<String> = req.uri().path().split('/').skip(3).map(str::to_owned).collect();
+    let rest: Vec<String> = req
+        .uri()
+        .path()
+        .split('/')
+        .skip(3)
+        .map(str::to_owned)
+        .collect();
     let id = match (&entry.board, rest.first().map(String::as_str)) {
         (None, Some("board" | "d")) => return store.miss(),
         (None, _) => entry.deck_id.clone(),
@@ -748,9 +785,9 @@ async fn authorize(State(daemon): State<Arc<Daemon>>, mut req: Request, next: Ne
             Some(id) if !id.is_empty() => {
                 // Source first, from the record alone: a deck from elsewhere
                 // never gets its folder read through this link.
-                let on_page = daemon.deck_source(id).is_ok_and(|source| {
-                    board.groups.iter().any(|g| g.source == source)
-                });
+                let on_page = daemon
+                    .deck_source(id)
+                    .is_ok_and(|source| board.groups.iter().any(|g| g.source == source));
                 if !on_page || store.withdrawn(id) {
                     return store.miss();
                 }
@@ -808,7 +845,11 @@ async fn board(
     };
     tokio::task::spawn_blocking(move || {
         let Ok(groups) = daemon.board_decks(&page.board.groups, name.as_deref()) else {
-            return (StatusCode::SERVICE_UNAVAILABLE, "the decks can't be read right now").into_response();
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the decks can't be read right now",
+            )
+                .into_response();
         };
         let mut reviewers: Vec<String> = vec![];
         let groups: Vec<_> = groups
@@ -818,7 +859,10 @@ async fn board(
                     .into_iter()
                     .map(|(d, mine)| {
                         for r in &d.reviewers {
-                            if !reviewers.iter().any(|x| x.to_lowercase() == r.to_lowercase()) {
+                            if !reviewers
+                                .iter()
+                                .any(|x| x.to_lowercase() == r.to_lowercase())
+                            {
                                 reviewers.push(r.clone());
                             }
                         }
@@ -865,9 +909,17 @@ async fn detail(
         Some(Err(res)) => return res,
         Some(Ok(name)) => {
             let id = deck.detail.summary.id.clone();
-            match tokio::task::spawn_blocking(move || daemon.deck_labels_by(&id, &link_by(&name))).await {
+            match tokio::task::spawn_blocking(move || daemon.deck_labels_by(&id, &link_by(&name)))
+                .await
+            {
                 Ok(Ok(labels)) => labels,
-                Ok(Err(_)) => return (StatusCode::SERVICE_UNAVAILABLE, "the deck's folder can't be read right now").into_response(),
+                Ok(Err(_)) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the deck's folder can't be read right now",
+                    )
+                        .into_response();
+                }
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             }
         }
@@ -953,9 +1005,7 @@ async fn answer(
         let id = &deck.detail.summary.id;
         // The body may take time to arrive. Recheck under the same lock used
         // by deck cancellation and answers from paired phones.
-        if !daemon
-            .deck_summary(id)
-            .is_ok_and(|d| usable(d.state))
+        if !daemon.deck_summary(id).is_ok_and(|d| usable(d.state))
             || store.active_deck(&deck.hash).is_none()
         {
             return store.miss();
@@ -969,7 +1019,11 @@ async fn answer(
                     .deck_labels_by(id, &by)
                     .map(|mine| mine.len())
                     .unwrap_or(progress.answered);
-                Json(DeckProgress { answered, ..progress }).into_response()
+                Json(DeckProgress {
+                    answered,
+                    ..progress
+                })
+                .into_response()
             }
             Err(_) => (StatusCode::BAD_REQUEST, "could not record answer").into_response(),
         }
@@ -1052,7 +1106,11 @@ mod tests {
         // The marker never matches a token, even an empty one.
         assert!(store.active_entry(&token_hash("")).is_none());
         assert!(store.active_entry("").is_none());
-        assert!(store.active_entry(&token_hash(link.token.as_deref().unwrap())).is_none());
+        assert!(
+            store
+                .active_entry(&token_hash(link.token.as_deref().unwrap()))
+                .is_none()
+        );
         // It survives a restart, and sharing again lifts it.
         let store = ShareStore::load(dir.path(), Some(4722)).unwrap();
         assert!(store.withdrawn("deck"));

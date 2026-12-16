@@ -1747,7 +1747,10 @@ impl Daemon {
             } else {
                 same_session
             };
-            ensure!(allowed, "only the owner or poster can cancel; run this from the posting agent session or your own terminal");
+            ensure!(
+                allowed,
+                "only the owner or poster can cancel; run this from the posting agent session or your own terminal"
+            );
         }
         ensure!(
             r.progress(count).state == DeckState::Open,
@@ -2804,7 +2807,9 @@ mod tests {
             d.handle_as_test_owner(create(None)).await,
             Response::HumanTask { .. }
         ));
-        let Response::HumanTask { task, .. } = d.handle_as_test_owner(create(Some("fake-launch".into()))).await
+        let Response::HumanTask { task, .. } = d
+            .handle_as_test_owner(create(Some("fake-launch".into())))
+            .await
         else {
             panic!("expected own-session notification");
         };
@@ -3238,7 +3243,9 @@ mod tests {
             .create_task(&path, options(TaskType::Compare), labels())
             .unwrap();
         assert_eq!(
-            d.cancel_task(&task.id, LocalCaller::Owner(None)).unwrap().state,
+            d.cancel_task(&task.id, LocalCaller::Owner(None))
+                .unwrap()
+                .state,
             DeckState::Cancelled
         );
         assert!(
@@ -3359,8 +3366,13 @@ mod tests {
             .set_session_started_by(&session, Some("ann"))
             .unwrap();
         assert!(
-            d.create_task_as(&path, opts.clone(), labels(), LocalCaller::Owner(Some("ann-launch")))
-                .is_ok()
+            d.create_task_as(
+                &path,
+                opts.clone(),
+                labels(),
+                LocalCaller::Owner(Some("ann-launch"))
+            )
+            .is_ok()
         );
         d.cancel_task(&first.id, LocalCaller::Owner(None)).unwrap();
         assert!(d.create_task(&path, opts, labels()).is_ok());
@@ -3607,7 +3619,8 @@ mod tests {
                 };
                 assert_eq!(task.state, DeckState::Expired);
             } else {
-                let Response::HumanTask { task, .. } = d.handle_as_test_owner(cancel("poster-launch")).await
+                let Response::HumanTask { task, .. } =
+                    d.handle_as_test_owner(cancel("poster-launch")).await
                 else {
                     panic!("cancel");
                 };
@@ -3774,13 +3787,20 @@ mod tests {
         assert_eq!(d.task_detail(&deck.id, None).unwrap().answers.len(), 1);
 
         d.set_my_name("christoffer").unwrap();
-        assert_eq!(d.app_deck_by(&deck.id, None).as_deref(), Some("Christoffer (link)"));
+        assert_eq!(
+            d.app_deck_by(&deck.id, None).as_deref(),
+            Some("Christoffer (link)")
+        );
         // Only the owner's own labels: Marco's "a" isn't theirs.
         assert!(d.task_detail(&deck.id, None).unwrap().answers.is_empty());
-        let mine = d.deck_detail_for(&deck.id, Some("Christoffer (link)")).unwrap();
+        let mine = d
+            .deck_detail_for(&deck.id, Some("Christoffer (link)"))
+            .unwrap();
         assert!(mine.items.iter().all(|i| i.label.is_none()));
-        d.task_answer(&deck.id, answer("a", json!("no")), "phone", None).unwrap();
-        d.task_answer(&deck.id, answer("b", json!("yes")), "phone", None).unwrap();
+        d.task_answer(&deck.id, answer("a", json!("no")), "phone", None)
+            .unwrap();
+        d.task_answer(&deck.id, answer("b", json!("yes")), "phone", None)
+            .unwrap();
         let status = d.deck_status(&deck.id).unwrap();
         assert_eq!(status.pending, Some(vec!["Marco".to_string()]));
         assert_eq!(status.state, DeckState::Open);
@@ -3798,17 +3818,24 @@ mod tests {
     fn an_app_answer_doesnt_close_a_deck_others_still_review() {
         let (root, d) = setup();
         let path = folder(root.path(), "pair", json!([{"id":"s","image":"x.png"}]));
-        std::fs::write(path.join("deck.json"), r#"{"title":"Pair","reviewers":["Alex","Sam"]}"#)
-            .unwrap();
+        std::fs::write(
+            path.join("deck.json"),
+            r#"{"title":"Pair","reviewers":["Alex","Sam"]}"#,
+        )
+        .unwrap();
         let deck = d.create_deck(&path, labels()).unwrap();
         d.set_my_name("Alex").unwrap();
-        let p = d.task_answer(&deck.id, answer("s", json!("yes")), "phone", None).unwrap();
+        let p = d
+            .task_answer(&deck.id, answer("s", json!("yes")), "phone", None)
+            .unwrap();
         // Alex sees their own progress; the deck waits for Sam.
         assert_eq!(p.answered, 1);
         assert_eq!(p.state, DeckState::Open);
         assert_eq!(d.deck_summary(&deck.id).unwrap().state, DeckState::Open);
         assert_eq!(
-            d.answer_deck(&deck.id, "s", "yes", "Sam (link)").unwrap().state,
+            d.answer_deck(&deck.id, "s", "yes", "Sam (link)")
+                .unwrap()
+                .state,
             DeckState::Done
         );
     }
@@ -3849,7 +3876,10 @@ mod tests {
         let posted = d.create_task(&path, due, labels()).unwrap();
         let queue = d.task_queue(None, true).unwrap();
         let find = |id: &str| queue.iter().find(|t| t.id == id).unwrap().clone();
-        assert_eq!((find(&deck.id).shareable, find(&deck.id).shared), (Some(true), Some(false)));
+        assert_eq!(
+            (find(&deck.id).shareable, find(&deck.id).shared),
+            (Some(true), Some(false))
+        );
         assert_eq!(find(&posted.id).shareable, Some(false));
     }
 
@@ -3857,12 +3887,23 @@ mod tests {
     fn deck_links_use_the_owners_share_url() {
         let (_root, d) = setup();
         assert_eq!(d.deck_share_url().unwrap(), None);
-        for bad in ["http://decks.example.com", "https://decks.example.com/s/x", "decks.example.com", "https://"] {
+        for bad in [
+            "http://decks.example.com",
+            "https://decks.example.com/s/x",
+            "decks.example.com",
+            "https://",
+        ] {
             assert!(d.set_deck_share_url(bad).is_err(), "{bad}");
         }
         d.set_deck_share_url("https://decks.example.com/").unwrap();
-        assert_eq!(d.deck_share_url().unwrap().as_deref(), Some("https://decks.example.com"));
-        assert_eq!(d.deck_link_base(4722), ("https://decks.example.com".to_string(), "on"));
+        assert_eq!(
+            d.deck_share_url().unwrap().as_deref(),
+            Some("https://decks.example.com")
+        );
+        assert_eq!(
+            d.deck_link_base(4722),
+            ("https://decks.example.com".to_string(), "on")
+        );
         d.set_deck_share_url("off").unwrap();
         assert_eq!(d.deck_share_url().unwrap(), None);
         assert_eq!(d.deck_link_base(4722).0, "http://127.0.0.1:4722");

@@ -838,7 +838,8 @@ impl Daemon {
                     let (w, found) = {
                         let s = session.clone();
                         self.blocking(move |d| {
-                            let found = d.ladder_problem_watch(&s, &mut watch, since, now_ms(), minutes);
+                            let found =
+                                d.ladder_problem_watch(&s, &mut watch, since, now_ms(), minutes);
                             (watch, found)
                         })
                         .await?
@@ -996,7 +997,11 @@ impl Daemon {
         }
     }
 
-    async fn ladder_abandon_async(self: &Arc<Self>, session: &SessionId, outcome: &str) -> Result<()> {
+    async fn ladder_abandon_async(
+        self: &Arc<Self>,
+        session: &SessionId,
+        outcome: &str,
+    ) -> Result<()> {
         let (s, o) = (session.clone(), outcome.to_owned());
         self.blocking(move |d| d.ladder_abandon(&s, &o)).await?
     }
@@ -1274,9 +1279,17 @@ mod tests {
         let open = Arc::new(|_: &str, _: &Path, _: &str, _: &str, _: Option<&str>| {
             panic!("no retry may start")
         });
-        d.standalone_ladder(first.clone(), AgentKind::Claude, spec, None, summary.created_ms, 15, open)
-            .await
-            .unwrap();
+        d.standalone_ladder(
+            first.clone(),
+            AgentKind::Claude,
+            spec,
+            None,
+            summary.created_ms,
+            15,
+            open,
+        )
+        .await
+        .unwrap();
         let history = d.summary(&first).unwrap().unwrap().ladder.unwrap();
         assert_eq!(history.steps.len(), 1);
         assert!(
@@ -1334,7 +1347,16 @@ mod tests {
                 mode: styr_core::event::TextMode::Delta,
             },
         );
-        assert!(problem(&[started.clone(), progress], 1000, 1000 + 15 * 60_000, 15, 0).is_none());
+        assert!(
+            problem(
+                &[started.clone(), progress],
+                1000,
+                1000 + 15 * 60_000,
+                15,
+                0
+            )
+            .is_none()
+        );
         let stopped = event(
             1000 + 14 * 60_000,
             EventKind::TurnEnded {

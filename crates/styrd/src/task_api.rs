@@ -100,7 +100,10 @@ async fn posted_detail(st: AppState, headers: HeaderMap, id: String, cancel: boo
     match tokio::task::spawn_blocking(move || st.daemon.posted_task(&token, &id, cancel)).await {
         Ok(Ok(Some(task))) => ([(header::CACHE_CONTROL, "no-store")], Json(task)).into_response(),
         Ok(Ok(None)) => error(StatusCode::NOT_FOUND, "task not found"),
-        _ => error(StatusCode::INTERNAL_SERVER_ERROR, "could not access posted task"),
+        _ => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not access posted task",
+        ),
     }
 }
 

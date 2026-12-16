@@ -225,7 +225,14 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
         .unwrap_err();
     assert!(refused.to_string().contains("only the machine owner"));
     for still in [link(4), link(5)] {
-        assert_eq!(http.get(format!("{still}/deck")).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            http.get(format!("{still}/deck"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
     }
     for unavailable in [
         format!("{base}/s/wrong"),
@@ -267,15 +274,34 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
     let mine = |who: &str| {
         let http = http.clone();
         let url = format!("{}/deck?name={who}", link(0));
-        async move { http.get(url).send().await.unwrap().json::<Value>().await.unwrap() }
+        async move {
+            http.get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
     };
     let labels = |deck: &Value| -> Vec<Value> {
-        deck["items"].as_array().unwrap().iter().map(|i| i["label"].clone()).collect()
+        deck["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["label"].clone())
+            .collect()
     };
     let pat = mine("Pat").await;
-    assert_eq!((pat["answered"].clone(), labels(&pat)), (json!(2), vec![json!("real"), json!("false")]));
+    assert_eq!(
+        (pat["answered"].clone(), labels(&pat)),
+        (json!(2), vec![json!("real"), json!("false")])
+    );
     let sam = mine("Sam").await;
-    assert_eq!((sam["answered"].clone(), labels(&sam)), (json!(0), vec![Value::Null, Value::Null]));
+    assert_eq!(
+        (sam["answered"].clone(), labels(&sam)),
+        (json!(0), vec![Value::Null, Value::Null])
+    );
     let res = http
         .post(format!("{}/answers", link(0)))
         .json(&json!({"id":"a", "label":"false", "name":"Sam"}))
@@ -289,8 +315,15 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
     let pat = mine("Pat").await;
     assert_eq!(labels(&pat), vec![json!("real"), json!("false")]);
     let sam = mine("Sam").await;
-    assert_eq!((sam["answered"].clone(), labels(&sam)), (json!(1), vec![json!("false"), Value::Null]));
-    let blank = http.get(format!("{}/deck?name=%20", link(0))).send().await.unwrap();
+    assert_eq!(
+        (sam["answered"].clone(), labels(&sam)),
+        (json!(1), vec![json!("false"), Value::Null])
+    );
+    let blank = http
+        .get(format!("{}/deck?name=%20", link(0)))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(blank.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         fs::metadata(&store).unwrap().permissions().mode() & 0o777,
@@ -307,7 +340,10 @@ async fn deck_links_are_isolated_scoped_and_revocable() {
     let limited = http.get(format!("{base}/s/nope")).send().await.unwrap();
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_headers(&limited);
-    assert_eq!(http.get(link(7)).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        http.get(link(7)).send().await.unwrap().status(),
+        StatusCode::OK
+    );
     let js = http.get(format!("{base}/s/_/app.js")).send().await.unwrap();
     assert_eq!(js.status(), StatusCode::OK);
 }
@@ -371,17 +407,34 @@ async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
     )
     .unwrap();
     daemon.restart();
-    let Response::DeckShares { port: Some(port), .. } = client.call(&Request::DeckShares).unwrap()
+    let Response::DeckShares {
+        port: Some(port), ..
+    } = client.call(&Request::DeckShares).unwrap()
     else {
         panic!("expected the share listener");
     };
     let link = format!("http://127.0.0.1:{port}/s/{token}");
-    let http = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+    let http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
 
-    let d: Value = http.get(format!("{link}/deck")).send().await.unwrap().json().await.unwrap();
+    let d: Value = http
+        .get(format!("{link}/deck"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(d["reviewers"], json!(["Anna", "Sam"]));
     // Someone not on the list can add their own name and label too.
-    let outsider = http.get(format!("{link}/deck?name=Eve")).send().await.unwrap();
+    let outsider = http
+        .get(format!("{link}/deck?name=Eve"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(outsider.status(), StatusCode::OK);
     let post = |name: &str, id: &str, label: &str| {
         http.post(format!("{link}/answers"))
@@ -389,18 +442,32 @@ async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
             .send()
     };
     // Names match the list ignoring case and are written as listed.
-    for (name, id, label) in [("Eve", "a", "real"), ("anna", "a", "real"), ("ANNA", "b", "skip"), ("Sam", "a", "false")] {
-        assert_eq!(post(name, id, label).await.unwrap().status(), StatusCode::OK);
+    for (name, id, label) in [
+        ("Eve", "a", "real"),
+        ("anna", "a", "real"),
+        ("ANNA", "b", "skip"),
+        ("Sam", "a", "false"),
+    ] {
+        assert_eq!(
+            post(name, id, label).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
     let log = fs::read_to_string(folder.join("answers.jsonl")).unwrap();
     let bys: Vec<String> = log
         .lines()
         .map(|l| serde_json::from_str::<AnswerLine>(l).unwrap().by)
         .collect();
-    assert_eq!(bys, ["Eve (link)", "Anna (link)", "Anna (link)", "Sam (link)"]);
+    assert_eq!(
+        bys,
+        ["Eve (link)", "Anna (link)", "Anna (link)", "Sam (link)"]
+    );
 
-    let Response::Deck { deck: status } =
-        client.call(&Request::DeckStatus { id: deck.id.clone() }).unwrap()
+    let Response::Deck { deck: status } = client
+        .call(&Request::DeckStatus {
+            id: deck.id.clone(),
+        })
+        .unwrap()
     else {
         panic!("expected a deck");
     };
@@ -412,16 +479,26 @@ async fn reviewer_lists_limit_names_and_status_reports_each_annotator() {
     // Eve shows in the progress but only the listed reviewers keep the deck open.
     assert_eq!(
         progress,
-        [("Anna (link)", 2, 2, true), ("Eve (link)", 1, 2, false), ("Sam (link)", 1, 2, false)]
+        [
+            ("Anna (link)", 2, 2, true),
+            ("Eve (link)", 1, 2, false),
+            ("Sam (link)", 1, 2, false)
+        ]
     );
     assert_eq!(status.pending, Some(vec!["Sam".to_string()]));
     // Anna has labelled every card, but the deck waits for Sam: it stays open,
     // and its count is the reviewers' average (Anna 2, Sam 1: 1 of 2).
     assert_eq!(status.state, DeckState::Open);
     assert_eq!(status.answered, 1);
-    assert_eq!(post("Sam", "b", "real").await.unwrap().status(), StatusCode::OK);
-    let Response::Deck { deck: status } =
-        client.call(&Request::DeckStatus { id: deck.id.clone() }).unwrap()
+    assert_eq!(
+        post("Sam", "b", "real").await.unwrap().status(),
+        StatusCode::OK
+    );
+    let Response::Deck { deck: status } = client
+        .call(&Request::DeckStatus {
+            id: deck.id.clone(),
+        })
+        .unwrap()
     else {
         panic!("expected a deck");
     };
@@ -499,11 +576,18 @@ async fn a_team_page_lists_decks_by_source_and_opens_only_those() {
     daemon.shutdown();
     fs::write(&store, serde_json::to_vec(&entries).unwrap()).unwrap();
     daemon.restart();
-    let Response::DeckShares { port: Some(port), .. } = client.call(&Request::DeckShares).unwrap() else {
+    let Response::DeckShares {
+        port: Some(port), ..
+    } = client.call(&Request::DeckShares).unwrap()
+    else {
         panic!("expected the deck share listener");
     };
     let base = format!("http://127.0.0.1:{port}/s/{board_token}");
-    let http = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+    let http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
 
     let page = http.get(&base).send().await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
@@ -518,7 +602,15 @@ async fn a_team_page_lists_decks_by_source_and_opens_only_those() {
     let board = |name: &'static str| {
         let http = http.clone();
         let url = format!("{base}/board?name={name}");
-        async move { http.get(url).send().await.unwrap().json::<Value>().await.unwrap() }
+        async move {
+            http.get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
     };
     let b = board("Marco").await;
     assert_eq!(b["title"], "Pictor decks");
@@ -533,7 +625,11 @@ async fn a_team_page_lists_decks_by_source_and_opens_only_those() {
     // A deck on the page opens, takes answers and shows them on the page.
     let deck = http.get(format!("{base}/d/{point}")).send().await.unwrap();
     assert!(deck.text().await.unwrap().contains("/s/_/app.js"));
-    let image = http.get(format!("{base}/d/{point}/items/0/image")).send().await.unwrap();
+    let image = http
+        .get(format!("{base}/d/{point}/items/0/image"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(image.status(), StatusCode::OK);
     let res = http
         .post(format!("{base}/d/{point}/answers"))
@@ -555,15 +651,45 @@ async fn a_team_page_lists_decks_by_source_and_opens_only_those() {
     assert_eq!(d["answered"], 1);
 
     // Decks from other sources, and the page's own deck routes, are not reachable.
-    assert_not_found(http.get(format!("{base}/d/{other}/deck")).send().await.unwrap()).await;
+    assert_not_found(
+        http.get(format!("{base}/d/{other}/deck"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_not_found(http.get(format!("{base}/deck")).send().await.unwrap()).await;
     // A single deck's link doesn't open a team page or other decks.
     let single = format!("http://127.0.0.1:{port}/s/{deck_token}");
-    assert_eq!(http.get(format!("{single}/deck")).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        http.get(format!("{single}/deck"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     assert_not_found(http.get(format!("{single}/board")).send().await.unwrap()).await;
-    assert_not_found(http.get(format!("{single}/d/{panorama}/deck")).send().await.unwrap()).await;
+    assert_not_found(
+        http.get(format!("{single}/d/{panorama}/deck"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
 
     // Only the owner turns team pages off; a refused call leaves the page up.
-    assert!(client.call(&Request::DeckUnshare { id: "board".into() }).is_err());
-    assert_eq!(http.get(format!("{base}/board")).send().await.unwrap().status(), StatusCode::OK);
+    assert!(
+        client
+            .call(&Request::DeckUnshare { id: "board".into() })
+            .is_err()
+    );
+    assert_eq!(
+        http.get(format!("{base}/board"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 }

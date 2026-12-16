@@ -88,7 +88,11 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
     let listener =
         UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
-    let _ = SOCKET.set(socket.canonicalize().unwrap_or_else(|_| socket.to_path_buf()));
+    let _ = SOCKET.set(
+        socket
+            .canonicalize()
+            .unwrap_or_else(|_| socket.to_path_buf()),
+    );
     Ok(listener)
 }
 
@@ -128,7 +132,10 @@ pub async fn serve(
 
 async fn connection(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
     // Tokio uses LOCAL_PEEREPID on macOS and SO_PEERCRED on Linux.
-    let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid())
+    let peer_pid = stream
+        .peer_cred()
+        .ok()
+        .and_then(|cred| cred.pid())
         .and_then(|pid| u32::try_from(pid).ok());
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read.take(MAX_FRAME_BYTES as u64));

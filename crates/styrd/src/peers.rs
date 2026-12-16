@@ -332,7 +332,10 @@ impl Daemon {
         text: &str,
     ) -> Result<crate::prompts::Delivery> {
         let from = self.peer_sender(launch)?;
-        anyhow::ensure!(&from.id != target, "an agent cannot send a prompt to itself");
+        anyhow::ensure!(
+            &from.id != target,
+            "an agent cannot send a prompt to itself"
+        );
         let target = self
             .summary(target)?
             .filter(|s| s.shared)
@@ -379,18 +382,25 @@ impl Daemon {
             Err(stop) => stop,
         };
         let sender = peer_session_label(from);
-        let recipient = target.map_or_else(|| format!("new {starting} session"), peer_session_label);
+        let recipient =
+            target.map_or_else(|| format!("new {starting} session"), peer_session_label);
         let (reason, pause) = match stop.limit {
             Limit::Pair => (
-                format!("{sender} and {recipient} have exchanged {PAIR_LIMIT} messages with no person in between."),
+                format!(
+                    "{sender} and {recipient} have exchanged {PAIR_LIMIT} messages with no person in between."
+                ),
                 "Messaging paused until you reply in one of them.",
             ),
             Limit::Sender => (
-                format!("{sender} reached its {SENDER_LIMIT}-message limit in 24 hours while messaging {recipient}."),
+                format!(
+                    "{sender} reached its {SENDER_LIMIT}-message limit in 24 hours while messaging {recipient}."
+                ),
                 "Messaging paused until older messages leave the 24-hour window.",
             ),
             Limit::Global => (
-                format!("Agents reached the {GLOBAL_LIMIT}-message limit in 24 hours while {sender} was messaging {recipient}."),
+                format!(
+                    "Agents reached the {GLOBAL_LIMIT}-message limit in 24 hours while {sender} was messaging {recipient}."
+                ),
                 "Messaging paused until older messages leave the 24-hour window.",
             ),
         };
@@ -588,7 +598,11 @@ impl Daemon {
 
     /// Do not replace a peer while either side is waiting for an answer.
     pub(crate) fn peer_is_busy(&self, id: &SessionId) -> bool {
-        let pending = self.peer_state.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = self
+            .peer_state
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         pending.contains_key(id) || pending.values().any(|lead| lead == id)
     }
 
@@ -596,7 +610,11 @@ impl Daemon {
     /// agent name. A dynamically borrowed reviewer stays dynamically borrowed:
     /// only the persisted started-by-agent relationship grants auto-refresh.
     pub(crate) fn move_fresh_crew(
-        &self, old: &SessionId, new: &SessionId, agent: AgentKind, parent: Option<&SessionId>,
+        &self,
+        old: &SessionId,
+        new: &SessionId,
+        agent: AgentKind,
+        parent: Option<&SessionId>,
     ) -> Result<()> {
         let children = self
             .summaries(false)?
@@ -613,9 +631,16 @@ impl Daemon {
         // message still comes from that lead. No auto-management is conferred.
         let moved = self.set_fresh_successor(old, new)?;
         {
-            let mut helpers = self.peer_state.helpers.lock().unwrap_or_else(|p| p.into_inner());
-            let remembered = helpers.iter().filter(|((lead, _), _)| lead == old)
-                .map(|((_, kind), child)| (*kind, child.clone())).collect::<Vec<_>>();
+            let mut helpers = self
+                .peer_state
+                .helpers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let remembered = helpers
+                .iter()
+                .filter(|((lead, _), _)| lead == old)
+                .map(|((_, kind), child)| (*kind, child.clone()))
+                .collect::<Vec<_>>();
             helpers.retain(|(lead, _), helper| lead != old && helper != old && helper != new);
             if let Some(parent) = parent {
                 helpers.insert((parent.clone(), agent), new.clone());

@@ -42,12 +42,9 @@ impl Daemon {
         let (stop, rx) = oneshot::channel::<()>();
         let p = paths.clone();
         let task = tokio::spawn(async move {
-            styrd::run_with_test_owner(
-                p,
-                config,
-                adapters,
-                async { let _ = rx.await; },
-            )
+            styrd::run_with_test_owner(p, config, adapters, async {
+                let _ = rx.await;
+            })
             .await
         });
         let mut d = Self {
@@ -59,7 +56,10 @@ impl Daemon {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if d.task.as_ref().unwrap().is_finished() {
-                panic!("daemon exited during startup: {:?}", d.task.take().unwrap().await);
+                panic!(
+                    "daemon exited during startup: {:?}",
+                    d.task.take().unwrap().await
+                );
             }
             if d.paths.socket.exists() && d.ready().await {
                 return d;

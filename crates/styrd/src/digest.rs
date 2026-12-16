@@ -20,9 +20,16 @@ impl Daemon {
         let floor = super::now_ms() - MAX_AWAY_MS;
         let items = compute(&self.lock().store, since_ms.max(floor))?;
         let person = self.lock().store.person_for_device(device)?;
-        let tasks = self.task_queue(person.as_ref(), false)?.into_iter()
-            .filter(|t| t.state == styr_core::deck::DeckState::Open).collect();
-        Ok(ServerMsg::Digest { since_ms, items, tasks })
+        let tasks = self
+            .task_queue(person.as_ref(), false)?
+            .into_iter()
+            .filter(|t| t.state == styr_core::deck::DeckState::Open)
+            .collect();
+        Ok(ServerMsg::Digest {
+            since_ms,
+            items,
+            tasks,
+        })
     }
 }
 

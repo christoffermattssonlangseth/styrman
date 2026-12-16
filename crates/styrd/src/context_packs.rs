@@ -203,7 +203,8 @@ impl Daemon {
         start: QueuedStart,
         deadline: tokio::time::Instant,
     ) -> Result<SessionId> {
-        self.await_detached_start(start, deadline, "context pack").await
+        self.await_detached_start(start, deadline, "context pack")
+            .await
     }
 
     pub(super) async fn await_detached_start(
@@ -214,7 +215,11 @@ impl Daemon {
     ) -> Result<SessionId> {
         loop {
             match start.state {
-                StartState::Started => return start.session.with_context(|| format!("{purpose} helper has no session")),
+                StartState::Started => {
+                    return start
+                        .session
+                        .with_context(|| format!("{purpose} helper has no session"));
+                }
                 StartState::Canceled | StartState::Failed => bail!(
                     "{purpose} start did not complete: {}",
                     start.note.unwrap_or(start.reason)

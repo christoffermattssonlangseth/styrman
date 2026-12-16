@@ -15,7 +15,11 @@ async fn the_owner_shares_and_stops_sharing_a_deck_from_the_phone() {
     let http = reqwest::Client::new();
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
-    std::fs::write(folder.path().join("items.json"), r#"[{"id":"a","image":"a.png"}]"#).unwrap();
+    std::fs::write(
+        folder.path().join("items.json"),
+        r#"[{"id":"a","image":"a.png"}]"#,
+    )
+    .unwrap();
     let Response::Deck { deck } = d
         .call(Request::DeckCreate {
             folder: folder.path().into(),
@@ -88,5 +92,12 @@ async fn the_owner_shares_and_stops_sharing_a_deck_from_the_phone() {
         .await
         .unwrap();
     assert_eq!(revoked["revoked"], true);
-    assert_eq!(http.get(format!("{url}/deck")).send().await.unwrap().status(), 404);
+    assert_eq!(
+        http.get(format!("{url}/deck"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
 }

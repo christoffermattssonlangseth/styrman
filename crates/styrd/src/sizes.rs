@@ -666,19 +666,20 @@ impl Daemon {
                     .find(|r| r.agent == crate::budget::agent_name(agent))
                     .and_then(|r| super::jobs::near_limit_at(r, budget.at_ms, 0.90))
             });
-        let (actual, choice) =
-            if let Some(why) = near.filter(|_| !named_model && choice.size.is_some()) {
-                if let Some(actual) = self.pick_for_start_for(agent, helper, probe, &budget, eligible) {
-                    (
-                        actual,
-                        substitute_choice(&self.size_table(), agent, actual, choice, &why),
-                    )
-                } else {
-                    (agent, choice)
-                }
+        let (actual, choice) = if let Some(why) =
+            near.filter(|_| !named_model && choice.size.is_some())
+        {
+            if let Some(actual) = self.pick_for_start_for(agent, helper, probe, &budget, eligible) {
+                (
+                    actual,
+                    substitute_choice(&self.size_table(), agent, actual, choice, &why),
+                )
             } else {
                 (agent, choice)
-            };
+            }
+        } else {
+            (agent, choice)
+        };
         if helper && let Some(reason) = self.reserve_reason(actual, &budget) {
             anyhow::bail!("Cannot start a helper. {reason}.");
         }
@@ -709,7 +710,8 @@ impl Daemon {
             .iter()
             .copied()
             .filter(|a| {
-                *a != requested && eligible(*a)
+                *a != requested
+                    && eligible(*a)
                     && (!unattended || self.reserve_reason(*a, &budget).is_none())
             })
             .map(crate::budget::agent_name)

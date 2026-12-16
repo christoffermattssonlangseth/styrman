@@ -2296,7 +2296,11 @@ async fn routing_and_usage_report_phone_protocol() {
     assert!(routing.rules.iter().all(|r| !r.overridden));
     assert_eq!(routing.bias.to_string(), "strong", "reset keeps the bias");
 
-    send(&mut ws, json!({"type":"get_usage_report","tz_offset_minutes":120})).await;
+    send(
+        &mut ws,
+        json!({"type":"get_usage_report","tz_offset_minutes":120}),
+    )
+    .await;
     let ServerMsg::UsageReport { report } = recv(&mut ws).await else {
         panic!("expected a usage report")
     };
@@ -2313,7 +2317,11 @@ async fn phone_dismisses_a_long_session_warning() {
     let d = Daemon::start().await;
     let dir = tempfile::tempdir().unwrap();
     let transcript = dir.path().join("fake.jsonl");
-    std::fs::write(&transcript, include_bytes!("fixtures/long-session-claude.jsonl")).unwrap();
+    std::fs::write(
+        &transcript,
+        include_bytes!("fixtures/long-session-claude.jsonl"),
+    )
+    .unwrap();
     // Recorded on claude-opus-5-5: measure against 200k as when it was recorded.
     d.call(Request::LongSessionConfig {
         set: Some(("window:claude-opus-5-5".into(), "200000".into())),
@@ -2328,8 +2336,14 @@ async fn phone_dismisses_a_long_session_warning() {
         payload["transcript_path"] = json!(transcript);
         d.call(Request::Hook {
             hook: RawHook {
-                agent: AgentKind::Claude, event, payload, launched_by_styr: false,
-                agent_pid: None, launch_id: None, agent_version: None, hook_timeout_secs: None,
+                agent: AgentKind::Claude,
+                event,
+                payload,
+                launched_by_styr: false,
+                agent_pid: None,
+                launch_id: None,
+                agent_version: None,
+                hook_timeout_secs: None,
             },
         })
         .await;
@@ -2339,8 +2353,14 @@ async fn phone_dismisses_a_long_session_warning() {
     payload["transcript_path"] = json!(transcript);
     d.call(Request::Hook {
         hook: RawHook {
-            agent: AgentKind::Claude, event, payload, launched_by_styr: false,
-            agent_pid: None, launch_id: None, agent_version: None, hook_timeout_secs: None,
+            agent: AgentKind::Claude,
+            event,
+            payload,
+            launched_by_styr: false,
+            agent_pid: None,
+            launch_id: None,
+            agent_version: None,
+            hook_timeout_secs: None,
         },
     })
     .await;
@@ -2353,27 +2373,43 @@ async fn phone_dismisses_a_long_session_warning() {
         send(&mut ws, json!({"type": "list_sessions"})).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < deadline {
-            let Ok(msg) = tokio::time::timeout(Duration::from_millis(300), recv(&mut ws)).await else { break };
+            let Ok(msg) = tokio::time::timeout(Duration::from_millis(300), recv(&mut ws)).await
+            else {
+                break;
+            };
             if let ServerMsg::Sessions { sessions } = msg
-                && let Some(s) = sessions.iter().find(|s| {
-                    s.long_session.as_ref().is_some_and(|l| l.warning.is_some())
-                })
+                && let Some(s) = sessions
+                    .iter()
+                    .find(|s| s.long_session.as_ref().is_some_and(|l| l.warning.is_some()))
             {
                 sid = Some(s.id.clone());
             }
         }
-        if sid.is_some() { break; }
+        if sid.is_some() {
+            break;
+        }
     }
     let sid = sid.expect("a long-session warning is offered");
 
-    send(&mut ws, json!({"type": "dismiss_long_session", "session": sid})).await;
+    send(
+        &mut ws,
+        json!({"type": "dismiss_long_session", "session": sid}),
+    )
+    .await;
     let mut cleared = false;
     for _ in 0..50 {
-        let Ok(msg) = tokio::time::timeout(Duration::from_millis(300), recv(&mut ws)).await else { continue };
+        let Ok(msg) = tokio::time::timeout(Duration::from_millis(300), recv(&mut ws)).await else {
+            continue;
+        };
         match msg {
             ServerMsg::SessionUpdated { session } if session.id == sid => {
-                cleared = session.long_session.as_ref().is_none_or(|l| l.warning.is_none());
-                if cleared { break; }
+                cleared = session
+                    .long_session
+                    .as_ref()
+                    .is_none_or(|l| l.warning.is_none());
+                if cleared {
+                    break;
+                }
             }
             ServerMsg::Error { message, .. } => panic!("{message}"),
             _ => {}
@@ -2382,9 +2418,14 @@ async fn phone_dismisses_a_long_session_warning() {
     assert!(cleared, "the warning is cleared for the session");
 
     // An unknown session is an error reply, not a silent success.
-    send(&mut ws, json!({"type": "dismiss_long_session", "session": "nope"})).await;
+    send(
+        &mut ws,
+        json!({"type": "dismiss_long_session", "session": "nope"}),
+    )
+    .await;
     loop {
-        if matches!(recv(&mut ws).await, ServerMsg::Error { .. }) { break; }
+        if matches!(recv(&mut ws).await, ServerMsg::Error { .. }) {
+            break;
+        }
     }
 }
-

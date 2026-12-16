@@ -56,18 +56,16 @@ pub enum BusMsg {
     ShellClosed(String, Option<i32>),
 }
 
-#[path = "agent_watch.rs"]
-pub mod agent_watch;
 #[path = "agent_replaced.rs"]
 pub(crate) mod agent_replaced;
+#[path = "agent_watch.rs"]
+pub mod agent_watch;
 #[path = "audit.rs"]
 pub mod audit;
-#[path = "caller.rs"]
-pub(crate) mod caller;
 #[path = "briefs.rs"]
 mod briefs;
-#[path = "reviews.rs"]
-pub(crate) mod reviews;
+#[path = "caller.rs"]
+pub(crate) mod caller;
 #[path = "context_packs.rs"]
 pub(crate) mod context_packs;
 #[path = "digest.rs"]
@@ -78,16 +76,18 @@ pub(crate) mod handoff;
 mod ideas;
 #[path = "learn.rs"]
 pub(crate) mod learn;
-#[path = "projects.rs"]
-mod projects;
-#[path = "morning.rs"]
-pub(crate) mod morning;
 #[path = "mail.rs"]
 mod mail;
+#[path = "morning.rs"]
+pub(crate) mod morning;
 #[path = "notes.rs"]
 pub(crate) mod notes;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;
+#[path = "projects.rs"]
+mod projects;
+#[path = "reviews.rs"]
+pub(crate) mod reviews;
 #[path = "sail.rs"]
 pub(crate) mod sail;
 pub use crate::policy;
@@ -104,24 +104,22 @@ pub(crate) mod team;
 #[path = "resume.rs"]
 pub(crate) mod resume;
 
-#[path = "checks.rs"]
-pub(crate) mod checks;
 #[path = "checkouts.rs"]
 pub(crate) mod checkouts;
+#[path = "checks.rs"]
+pub(crate) mod checks;
 #[path = "deck.rs"]
 pub(crate) mod deck;
 #[path = "deck_share.rs"]
 pub(crate) mod deck_share;
-#[path = "task.rs"]
-pub(crate) mod task;
 #[path = "forms.rs"]
 pub(crate) mod forms;
 #[path = "jobs.rs"]
 pub(crate) mod jobs;
-#[path = "slack.rs"]
-pub mod slack;
 #[path = "ladder.rs"]
 pub(crate) mod ladder;
+#[path = "long_sessions.rs"]
+pub(crate) mod long_sessions;
 #[path = "night.rs"]
 pub(crate) mod night;
 #[path = "results.rs"]
@@ -132,8 +130,10 @@ pub(crate) mod session_branches;
 pub(crate) mod session_updates;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
-#[path = "long_sessions.rs"]
-pub(crate) mod long_sessions;
+#[path = "slack.rs"]
+pub mod slack;
+#[path = "task.rs"]
+pub(crate) mod task;
 #[path = "tokens.rs"]
 pub(crate) mod tokens;
 #[path = "usage_history.rs"]
@@ -355,7 +355,9 @@ impl Daemon {
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
                 };
-                inner.store.append(&session, EventSource::Daemon, kind, now)?;
+                inner
+                    .store
+                    .append(&session, EventSource::Daemon, kind, now)?;
             }
         }
         for rec in inner.store.sessions()? {
@@ -755,7 +757,9 @@ impl Daemon {
             {
                 if !p.parts.is_empty() {
                     attributed.extend(p.into_parts().into_iter().map(|p| EventKind::UserMessage {
-                        text: p.text, origin: styr_core::event::Origin::Remote(p.device), prompt_id: p.id
+                        text: p.text,
+                        origin: styr_core::event::Origin::Remote(p.device),
+                        prompt_id: p.id,
                     }));
                     continue;
                 }
@@ -984,6 +988,23 @@ impl Daemon {
         self.bus.subscribe()
     }
 
+    /// A shared session's native ref and tracked status, read from memory.
+    pub(crate) fn pump_state(
+        &self,
+        id: &SessionId,
+    ) -> Option<(NativeSessionRef, styr_core::SessionStatus)> {
+        let g = self.lock();
+        if !g.shared_sessions.contains_key(id) {
+            return None;
+        }
+        let record = g.store.session(id).ok().flatten()?;
+        let status = g
+            .trackers
+            .get(id)
+            .map_or(styr_core::SessionStatus::Waiting, |t| t.status());
+        Some((record.native, status))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // A panic while holding the lock must not take the daemon down for good.
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
@@ -1139,7 +1160,9 @@ impl Daemon {
                     };
                     tracker.apply(&closed);
                     if shared || always_persisted(&closed) {
-                        let ev = inner.store.append(&rec.id, EventSource::Daemon, closed, now)?;
+                        let ev = inner
+                            .store
+                            .append(&rec.id, EventSource::Daemon, closed, now)?;
                         seqs.push(ev.seq);
                     }
                 }
@@ -1617,7 +1640,9 @@ impl Daemon {
     }
 
     fn fresh_successor_in(store: &Store, id: &SessionId) -> SessionId {
-        let links = store.meta_with_prefix("fresh_successor.").unwrap_or_default();
+        let links = store
+            .meta_with_prefix("fresh_successor.")
+            .unwrap_or_default();
         Self::fresh_successor_with(store, &links.into_iter().collect(), id)
     }
 
@@ -1630,15 +1655,25 @@ impl Daemon {
         let mut current = id.clone();
         let mut seen = HashSet::new();
         while seen.insert(current.clone()) {
-            let Some(next) = links.get(&format!("fresh_successor.{current}")) else { break };
+            let Some(next) = links.get(&format!("fresh_successor.{current}")) else {
+                break;
+            };
             current = SessionId::from(next.as_str());
         }
         if current == *id {
             return current;
         }
         // Intermediates may be unshared or forgotten after several refreshes.
-        if store.session(&current).ok().flatten().is_some_and(|s| s.shared)
-            && !store.last_session_ended(&current).ok().flatten().unwrap_or(false)
+        if store
+            .session(&current)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.shared)
+            && !store
+                .last_session_ended(&current)
+                .ok()
+                .flatten()
+                .unwrap_or(false)
         {
             current
         } else {
@@ -1647,7 +1682,9 @@ impl Daemon {
     }
 
     pub(crate) fn clear_started_by_agent(&self, id: &SessionId) -> Result<()> {
-        self.lock().store.delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))
+        self.lock()
+            .store
+            .delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))
     }
 
     pub(crate) fn save_started_by_agent(&self, id: &SessionId, asker: &SessionId) -> Result<()> {
@@ -1671,7 +1708,8 @@ impl Daemon {
         let asker = SessionId::from(device.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX)?);
         drop(g);
         let asker = self.fresh_successor(&asker);
-        (asker != *id && self.lock().store.session(&asker).ok().flatten().is_some()).then_some(asker)
+        (asker != *id && self.lock().store.session(&asker).ok().flatten().is_some())
+            .then_some(asker)
     }
 
     fn load_summary_tokens(store: &mut Store, s: &mut SessionSummary, prices: &tokens::Prices) {
@@ -1738,7 +1776,7 @@ impl Daemon {
             None => match g.store.session(id)? {
                 Some(record) => record,
                 None => return Ok(None),
-            }
+            },
         };
         let mut summary = Self::summary_of(&g, record.clone());
         if let Some(seed) = seed {
@@ -1816,7 +1854,13 @@ impl Daemon {
             g.store.delete_meta(&format!("name.{id}"))?;
             g.store
                 .delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))?;
-            for prefix in ["auto_fresh", "long_warning", "long_dismissed", "fresh_pending", "cache_offer"] {
+            for prefix in [
+                "auto_fresh",
+                "long_warning",
+                "long_dismissed",
+                "fresh_pending",
+                "cache_offer",
+            ] {
                 g.store.delete_meta(&format!("{prefix}.{id}"))?;
             }
             let existed = g.store.delete_session(id)?;
@@ -1895,7 +1939,10 @@ impl Daemon {
                 .filter_map(|r| Some((r.id, r.agent_pid?)))
                 .collect()
         };
-        for id in self.agent_replaced.update(&live, agent_replaced::image_of, agent_replaced::stat) {
+        for id in self
+            .agent_replaced
+            .update(&live, agent_replaced::image_of, agent_replaced::stat)
+        {
             self.notify_session_changed(&id);
         }
         Ok(())
@@ -3227,10 +3274,15 @@ impl Daemon {
                         }
                         _ => None,
                     };
-                    if action.as_ref().is_some_and(|tool| tool.name == mail::APPROVAL_TOOL)
-                        && mail::team_owner(&g.store).ok().flatten().as_deref() != Some(actor.id.as_str())
+                    if action
+                        .as_ref()
+                        .is_some_and(|tool| tool.name == mail::APPROVAL_TOOL)
+                        && mail::team_owner(&g.store).ok().flatten().as_deref()
+                            != Some(actor.id.as_str())
                     {
-                        return Err(denied(Denied::new("only the Mac owner can approve mail access")));
+                        return Err(denied(Denied::new(
+                            "only the Mac owner can approve mail access",
+                        )));
                     }
                     if actor.role == policy::Role::Owner {
                         continue;
@@ -3700,7 +3752,10 @@ impl Daemon {
         let Some(record) = g.store.session(session)?.filter(|s| s.shared) else {
             return Ok(None);
         };
-        Ok(Some((record.last_seq, Self::open_request_refs(&g, session)?)))
+        Ok(Some((
+            record.last_seq,
+            Self::open_request_refs(&g, session)?,
+        )))
     }
 
     pub(crate) fn phone_pending_requests(
@@ -3800,14 +3855,21 @@ impl Daemon {
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
             Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
-            Request::SetAutoFresh { session, enabled, state_folder } => self
+            Request::SetAutoFresh {
+                session,
+                enabled,
+                state_folder,
+            } => self
                 .set_auto_fresh(&session, enabled, state_folder)
                 .map(|_| Response::Ok),
             Request::FreshSession { session } => self
                 .fresh_session(&session)
                 .await
                 .map(|replacement| Response::FreshStarted { replacement }),
-            Request::ConfirmFresh { session, replacement } => self
+            Request::ConfirmFresh {
+                session,
+                replacement,
+            } => self
                 .confirm_fresh(&session, &replacement)
                 .map(|_| Response::Ok),
             Request::LongSessionConfig { set } => self
@@ -3820,18 +3882,26 @@ impl Daemon {
             Request::ListHandoffs { cwd, area } => self
                 .list_handoffs(&cwd, area.as_deref())
                 .map(|text| Response::ContextText { text }),
-            Request::Review { cwd, target, launch_id } => {
+            Request::Review {
+                cwd,
+                target,
+                launch_id,
+            } => {
                 let caller = self.local_caller(peer_pid, launch_id.as_deref());
                 self.review_target(cwd, target, caller)
                     .await
                     .map(|text| Response::ContextText { text })
             }
-            Request::ReviewConfig { large_lines, on_apply } => self
-                .review_config(large_lines)
-                .and_then(|large_lines| {
-                    self.review_on_apply(on_apply)
-                        .map(|on_apply| Response::ReviewConfig { large_lines, on_apply })
-                }),
+            Request::ReviewConfig {
+                large_lines,
+                on_apply,
+            } => self.review_config(large_lines).and_then(|large_lines| {
+                self.review_on_apply(on_apply)
+                    .map(|on_apply| Response::ReviewConfig {
+                        large_lines,
+                        on_apply,
+                    })
+            }),
             Request::ContextPack { cwd, area } => self
                 .context_pack(&cwd, area.as_deref())
                 .await
@@ -3928,7 +3998,9 @@ impl Daemon {
                 let launch = caller.launch()?;
                 let worker = launch.and_then(|l| self.session_of_launch(l));
                 if launch.is_some() && worker.is_none() {
-                    Err(anyhow::anyhow!("share this terminal’s agent session before finishing a pipeline task"))
+                    Err(anyhow::anyhow!(
+                        "share this terminal’s agent session before finishing a pipeline task"
+                    ))
                 } else {
                     let state = if failed {
                         styr_core::phone::TaskState::Failed
@@ -4245,7 +4317,9 @@ impl Daemon {
                 launch_id,
             } => {
                 let caller = self.local_caller(peer_pid, Some(&launch_id));
-                let launch = caller.launch()?.context("sending a peer prompt needs a launch id")?;
+                let launch = caller
+                    .launch()?
+                    .context("sending a peer prompt needs a launch id")?;
                 self.send_peer_prompt(launch, &session, &text)
                     .map(|d| Response::PromptAccepted {
                         delivered: d == crate::prompts::Delivery::Delivered,
@@ -4320,13 +4394,16 @@ impl Daemon {
                 self.press_keys(&session, &keys).map(|()| Response::Ok)
             }
             Request::AnswerPermission {
-                session,
-                request,
-                ..
-            } if self.permission_record(&session, &request).ok().flatten()
+                session, request, ..
+            } if self
+                .permission_record(&session, &request)
+                .ok()
+                .flatten()
                 .is_some_and(|(tool, _)| tool.name == mail::APPROVAL_TOOL) =>
             {
-                Err(anyhow::anyhow!("mail access must be approved on the Mac owner's phone"))
+                Err(anyhow::anyhow!(
+                    "mail access must be approved on the Mac owner's phone"
+                ))
             }
             Request::AnswerPermission {
                 session,
@@ -4344,13 +4421,12 @@ impl Daemon {
                 let daemon = self.clone();
                 tokio::task::spawn_blocking(move || {
                     let caller = daemon.local_caller(peer_pid, launch_id.as_deref());
-                    let launch = if launch_id.is_none()
-                        && action == styr_core::checks::ChecksAction::Show
-                    {
-                        None
-                    } else {
-                        caller.launch()?
-                    };
+                    let launch =
+                        if launch_id.is_none() && action == styr_core::checks::ChecksAction::Show {
+                            None
+                        } else {
+                            caller.launch()?
+                        };
                     daemon.checks_command(&folder, action, launch)
                 })
                 .await
@@ -4397,11 +4473,13 @@ impl Daemon {
                 .map(|night| Response::Night { night }),
             Request::Branch { session, action } => {
                 let d = self.clone();
-                tokio::task::spawn_blocking(move || d.review_session_branch_tiered(&session, action, None, &[]))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|result| result)
-                    .map(|result| Response::Branch { review: result })
+                tokio::task::spawn_blocking(move || {
+                    d.review_session_branch_tiered(&session, action, None, &[])
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+                .map(|result| Response::Branch { review: result })
             }
             Request::Forms { forms } => {
                 let d = self.clone();
@@ -4868,12 +4946,20 @@ impl Daemon {
                 }
                 self.deck_share_url().map(|url| Response::ShareUrl { url })
             })(),
-            Request::Mail { launch_id, request } => self.handle_mail(peer_pid, launch_id, request).await,
-            Request::MorningBrief { since_ms, include_mail } => {
-                self.morning_brief_with_mail(since_ms, None, include_mail && self.mail_peer_is_human(peer_pid))
-                    .await
-                    .map(|brief| Response::MorningBrief { brief })
+            Request::Mail { launch_id, request } => {
+                self.handle_mail(peer_pid, launch_id, request).await
             }
+            Request::MorningBrief {
+                since_ms,
+                include_mail,
+            } => self
+                .morning_brief_with_mail(
+                    since_ms,
+                    None,
+                    include_mail && self.mail_peer_is_human(peer_pid),
+                )
+                .await
+                .map(|brief| Response::MorningBrief { brief }),
             Request::ForgetSessions { ids } => ids
                 .iter()
                 .try_for_each(|id| self.forget_session(id).map(|_| ()))
@@ -5260,7 +5346,10 @@ mod tests {
         let dir = root.path().join("0.173.0");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::copy("/bin/sleep", dir.join("sleep")).unwrap();
-        let mut child = std::process::Command::new(dir.join("sleep")).arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new(dir.join("sleep"))
+            .arg("30")
+            .spawn()
+            .unwrap();
         let native = NativeSessionRef::new(AgentKind::Codex, "moved");
         let update = SessionUpdate {
             cwd: Some(std::env::current_dir().unwrap()),
@@ -5271,7 +5360,8 @@ mod tests {
         d.set_sharing(&native, true).unwrap();
         // Wait until the process has exec'd the copy, so its image path is known.
         for _ in 0..100 {
-            if matches!(agent_replaced::image_of(child.id()), agent_replaced::Image::At(p) if p.ends_with("sleep")) {
+            if matches!(agent_replaced::image_of(child.id()), agent_replaced::Image::At(p) if p.ends_with("sleep"))
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));

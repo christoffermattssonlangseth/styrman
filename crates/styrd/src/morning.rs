@@ -341,13 +341,15 @@ pub fn notification(b: &MorningBrief) -> crate::push::Notification {
 
 fn add_mail(brief: &mut MorningBrief, (mail, warnings): (Vec<MailNeed>, Vec<String>)) {
     brief.mail = mail;
-    brief.broke.extend(warnings.into_iter().map(|detail| BriefBroke {
-        kind: BrokeKind::Warning,
-        session: None,
-        title: "Mail".into(),
-        detail: Some(detail),
-        at_ms: 0,
-    }));
+    brief
+        .broke
+        .extend(warnings.into_iter().map(|detail| BriefBroke {
+            kind: BrokeKind::Warning,
+            session: None,
+            title: "Mail".into(),
+            detail: Some(detail),
+            at_ms: 0,
+        }));
 }
 
 /// Push the morning brief at `styr config brief-time`, once a day.
@@ -368,9 +370,11 @@ pub async fn run(daemon: std::sync::Arc<Daemon>, mut stop: tokio::sync::watch::R
         let briefs = if let Some(base) = base {
             let mail = daemon.brief_mail(&base).await;
             let d = daemon.clone();
-            tokio::task::spawn_blocking(move || d.briefs_for_push_from(base, mail).unwrap_or_default())
-                .await
-                .unwrap_or_default()
+            tokio::task::spawn_blocking(move || {
+                d.briefs_for_push_from(base, mail).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default()
         } else {
             vec![]
         };
@@ -412,7 +416,10 @@ impl Daemon {
             });
         }
         let people = self.lock().store.people()?;
-        let mail_owner = people.iter().find(|p| p.role == Role::Owner).map(|p| p.id.clone());
+        let mail_owner = people
+            .iter()
+            .find(|p| p.role == Role::Owner)
+            .map(|p| p.id.clone());
         let mut mail = Some(mail);
         Ok(people
             .into_iter()
@@ -421,7 +428,9 @@ impl Daemon {
                 let queue = self.task_queue(Some(&person), false).ok()?;
                 let mut brief = if person.role == Role::Owner {
                     let mut brief = base.clone();
-                    if mail_owner.as_deref() == Some(&person.id) && let Some(mail) = mail.take() {
+                    if mail_owner.as_deref() == Some(&person.id)
+                        && let Some(mail) = mail.take()
+                    {
                         add_mail(&mut brief, mail);
                     }
                     brief
@@ -575,9 +584,9 @@ impl Daemon {
     ) -> Result<MorningBrief> {
         let d = self.clone();
         let brief_device = device.clone();
-        let mut brief = tokio::task::spawn_blocking(move || {
-            d.morning_brief(since_ms, brief_device.as_deref())
-        }).await??;
+        let mut brief =
+            tokio::task::spawn_blocking(move || d.morning_brief(since_ms, brief_device.as_deref()))
+                .await??;
         if include_mail && self.brief_mail_visible(device.as_deref())? {
             let mail = self.brief_mail(&brief).await;
             if self.brief_mail_visible(device.as_deref())? {
@@ -595,9 +604,13 @@ impl Daemon {
     }
 
     fn brief_mail_visible(&self, device: Option<&str>) -> Result<bool> {
-        let Some(device) = device else { return Ok(true) };
+        let Some(device) = device else {
+            return Ok(true);
+        };
         let g = self.lock();
-        let Some(person) = g.store.active_phone_person(device)? else { return Ok(false) };
+        let Some(person) = g.store.active_phone_person(device)? else {
+            return Ok(false);
+        };
         if g.store.team_mode()? == crate::policy::Mode::Personal {
             return Ok(true);
         }

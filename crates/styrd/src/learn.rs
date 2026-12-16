@@ -294,7 +294,10 @@ const WRAPPERS: &[(&str, &[&str])] = &[
     ("time", &[]),
     ("caffeinate", &["-t", "-w"]),
     ("stdbuf", &["-i", "-o", "-e"]),
-    ("env", &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+    (
+        "env",
+        &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"],
+    ),
     ("command", &[]),
     ("exec", &["-a"]),
     ("nohup", &[]),
@@ -311,7 +314,9 @@ pub(crate) fn skip_wrappers(words: &[&str]) -> usize {
         let Some(w) = words.get(i) else { return i };
         // `NAME=value` before a command.
         if w.split_once('=').is_some_and(|(k, _)| {
-            !k.is_empty() && !k.starts_with('-') && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+            !k.is_empty()
+                && !k.starts_with('-')
+                && k.chars().all(|c| c.is_alphanumeric() || c == '_')
         }) {
             i += 1;
             continue;
@@ -323,7 +328,9 @@ pub(crate) fn skip_wrappers(words: &[&str]) -> usize {
         i += 1;
         while let Some(o) = words.get(i) {
             if o.split_once('=').is_some_and(|(k, _)| {
-                !k.is_empty() && !k.starts_with('-') && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+                !k.is_empty()
+                    && !k.starts_with('-')
+                    && k.chars().all(|c| c.is_alphanumeric() || c == '_')
             }) {
                 i += 1;
                 continue;
@@ -335,11 +342,17 @@ pub(crate) fn skip_wrappers(words: &[&str]) -> usize {
                 break;
             }
             let flag = o.split_once('=').map_or(*o, |(f, _)| f);
-            i += if valued.contains(&flag) && !o.contains('=') { 2 } else { 1 };
+            i += if valued.contains(&flag) && !o.contains('=') {
+                2
+            } else {
+                1
+            };
         }
         // `timeout 60 cargo test`, `chrt 10 make`: a number before the command.
         if matches!(*name, "timeout" | "chrt")
-            && words.get(i).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()))
+            && words
+                .get(i)
+                .is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()))
         {
             i += 1;
         }
@@ -873,7 +886,11 @@ impl Daemon {
                 "always-allow rule {id} added: {} in {}{}",
                 label(kind, key, &repo_name(repo)),
                 repo_name(repo),
-                if worktrees { ", linked worktrees on" } else { "" }
+                if worktrees {
+                    ", linked worktrees on"
+                } else {
+                    ""
+                }
             ),
         ))?;
         Ok(())
@@ -885,7 +902,12 @@ impl Daemon {
             g.store.set_allow_rule_worktrees(id, on)?,
             "no always-allow rule {id}"
         );
-        if let Some(rule) = g.store.allow_rules()?.into_iter().find(|rule| rule.id == id) {
+        if let Some(rule) = g
+            .store
+            .allow_rules()?
+            .into_iter()
+            .find(|rule| rule.id == id)
+        {
             g.store.insert_audit(&AuditEntry::new(
                 AuditKind::AllowRule,
                 format!(
@@ -1214,7 +1236,10 @@ mod tests {
         assert!(!inside(&repo, &out.join("x")));
         assert!(!inside(&repo, Path::new("../out/x")));
         // Absolute paths through the repo's own resolved form.
-        assert!(inside(&repo, &repo.canonicalize().unwrap().join("src/a.rs")));
+        assert!(inside(
+            &repo,
+            &repo.canonicalize().unwrap().join("src/a.rs")
+        ));
     }
 
     #[test]

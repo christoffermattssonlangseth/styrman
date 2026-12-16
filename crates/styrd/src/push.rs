@@ -1128,7 +1128,10 @@ mod tests {
 
     #[test]
     fn permission_reminder_threshold() {
-        assert!(!reminder_due(3, PERMISSION_REMINDER_DELAY - Duration::from_secs(1)));
+        assert!(!reminder_due(
+            3,
+            PERMISSION_REMINDER_DELAY - Duration::from_secs(1)
+        ));
         assert!(reminder_due(3, PERMISSION_REMINDER_DELAY));
         assert!(!reminder_due(5, PERMISSION_REMINDER_DELAY));
     }

@@ -227,7 +227,8 @@ impl Daemon {
         config_from: &Path,
         shell: &super::checks::Shell,
     ) -> Option<JobChecks> {
-        self.checks_in_with_tail(tree, config_from, shell).map(|(c, _)| c)
+        self.checks_in_with_tail(tree, config_from, shell)
+            .map(|(c, _)| c)
     }
 
     /// As `checks_in`, with the output's tail.

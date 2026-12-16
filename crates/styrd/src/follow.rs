@@ -64,13 +64,14 @@ impl Follower {
                 Some(f) => f,
             }
         };
-        let (texts, ended, consumed) = match read_new(&t.path, from, t.native.agent, &t.native.native_id) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!(session = %t.id, "reading transcript: {e:#}");
-                return;
-            }
-        };
+        let (texts, ended, consumed) =
+            match read_new(&t.path, from, t.native.agent, &t.native.native_id) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::debug!(session = %t.id, "reading transcript: {e:#}");
+                    return;
+                }
+            };
         {
             // Another reader (the loop, or a hook catching up) may have gone further.
             let mut offsets = self.offsets();
@@ -440,11 +441,15 @@ mod tests {
         );
     }
 
-    const CLAUDE_THINKING: &str = include_str!("../tests/fixtures/transcript-claude-thinking.jsonl");
-    const CODEX_REASONING: &str = include_str!("../tests/fixtures/transcript-codex-reasoning.jsonl");
+    const CLAUDE_THINKING: &str =
+        include_str!("../tests/fixtures/transcript-claude-thinking.jsonl");
+    const CODEX_REASONING: &str =
+        include_str!("../tests/fixtures/transcript-codex-reasoning.jsonl");
 
     fn lines(s: &str) -> Vec<serde_json::Value> {
-        s.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        s.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
     }
 
     #[test]
@@ -466,7 +471,8 @@ mod tests {
     #[test]
     fn codex_reasoning_summaries_and_plan_updates() {
         let rows = lines(CODEX_REASONING);
-        let reasoning: Vec<EventKind> = rows.iter().flat_map(|v| codex_reasoning(v, "c1")).collect();
+        let reasoning: Vec<EventKind> =
+            rows.iter().flat_map(|v| codex_reasoning(v, "c1")).collect();
         assert_eq!(
             reasoning,
             vec![EventKind::Reasoning {
@@ -480,9 +486,18 @@ mod tests {
             plans,
             vec![EventKind::Plan {
                 entries: vec![
-                    PlanEntry { content: "Read the tests".into(), status: PlanStatus::Completed },
-                    PlanEntry { content: "Fix the loop".into(), status: PlanStatus::InProgress },
-                    PlanEntry { content: "Run scripts/check".into(), status: PlanStatus::Pending },
+                    PlanEntry {
+                        content: "Read the tests".into(),
+                        status: PlanStatus::Completed
+                    },
+                    PlanEntry {
+                        content: "Fix the loop".into(),
+                        status: PlanStatus::InProgress
+                    },
+                    PlanEntry {
+                        content: "Run scripts/check".into(),
+                        status: PlanStatus::Pending
+                    },
                 ]
             }]
         );
