@@ -721,19 +721,30 @@ struct SessionListView: View {
     #if targetEnvironment(macCatalyst)
     /// The sessions in the order the list shows them (folded sections and helpers left out).
     private var shownOrder: [String] {
+        // The same groups the list draws (busy, Quiet, Done), skipping folded ones:
+        // ⌘↓/⌘↑ and ⌘1… never land on a session the list has tucked away.
+        func split(_ items: [SessionSummary]) -> [(String, [SessionSummary])] {
+            let parts = QuietSessions.split(items, families: SessionFamilies(items), nowMs: nowMs)
+            return [("", parts.busy), (QuietSessions.title, parts.quiet)]
+        }
+        let groups: [(String, [SessionSummary])]
         if !machines.isDemo && order.mode == .fixed {
             let tops = orderedSessions
             let topIds = Set(tops.map(\.id))
-            return SessionLine.lines(tops + all.filter { !topIds.contains($0.id) }, open: openHelpers, shut: shutHelpers)
-                .compactMap { if case .session(let s, _) = $0 { s.id } else { nil } }
+            groups = split(tops + all.filter { !topIds.contains($0.id) })
+        } else {
+            groups = split(active) + [(SessionSection.done.title, done)]
         }
-        return [
-            ("", active),
-            (SessionSection.done.title, done),
-        ]
+        return Self.navigationOrder(groups, folded: folded, open: openHelpers, shut: shutHelpers)
+    }
+
+    /// Session ids in list order, leaving out groups that are folded.
+    static func navigationOrder(_ groups: [(String, [SessionSummary])], folded: Set<String>,
+                                open: Set<String>, shut: Set<String>) -> [String] {
+        groups
             .filter { !folded.contains($0.0) }
-            .flatMap { title, items in
-                SessionLine.lines(items, open: openHelpers, shut: shutHelpers).compactMap { line in
+            .flatMap { _, items in
+                SessionLine.lines(items, open: open, shut: shut).compactMap { line in
                     if case .session(let s, _) = line { s.id } else { nil }
                 }
             }

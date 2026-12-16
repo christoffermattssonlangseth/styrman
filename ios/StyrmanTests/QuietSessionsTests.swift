@@ -37,4 +37,14 @@ import Testing
         let stale = session("helper", updatedMs: now - 4 * hour, helperOf: "lead")
         #expect(QuietSessions.split([lead, stale], nowMs: now).quiet.map(\.id) == ["lead", "helper"])
     }
+
+    @MainActor
+    @Test func arrowKeysSkipAFoldedQuietGroup() {
+        let busy = session("busy", updatedMs: now - hour)
+        let old = session("old", updatedMs: now - 5 * hour)
+        let split = QuietSessions.split([busy, old], nowMs: now)
+        let groups = [("", split.busy), (QuietSessions.title, split.quiet)]
+        #expect(SessionListView.navigationOrder(groups, folded: [QuietSessions.title], open: [], shut: []) == ["busy"])
+        #expect(SessionListView.navigationOrder(groups, folded: [], open: [], shut: []) == ["busy", "old"])
+    }
 }
