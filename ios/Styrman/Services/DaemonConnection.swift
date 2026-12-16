@@ -137,7 +137,7 @@ final class DaemonConnection {
     private var sessionListRevision = 0
     private var navigationRevision = 0
 
-    @Observable private final class SummarySlot {
+    @Observable final class SummarySlot {
         var summary: SessionSummary?
         init(_ summary: SessionSummary) { self.summary = summary }
     }
