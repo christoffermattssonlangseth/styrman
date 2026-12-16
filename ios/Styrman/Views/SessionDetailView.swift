@@ -92,8 +92,9 @@ struct SessionDetailView: View {
     private func agentTarget(_ direction: Int) -> String? {
         // Order only: reading helpers' timelines here redrew this view on every
         // token a helper streamed, and scanned their whole conversations each time.
-        let crew = CrewGraph.build(for: sessionId, in: connection.sessions, timelineFor: { _ in nil })
-        return AgentNavigation.target(from: sessionId, direction: direction, sessions: connection.sessions,
+        let sessions = connection.sessionsForNavigation
+        let crew = CrewGraph.build(for: sessionId, in: sessions, timelineFor: { _ in nil })
+        return AgentNavigation.target(from: sessionId, direction: direction, sessions: sessions,
                                       position: { crew?.position(of: $0) })
     }
 
@@ -590,7 +591,7 @@ struct SessionDetailView: View {
 
     /// The session whose goal brief this one shares: its asker, if it's a helper.
     private var briefLead: String {
-        connection.sessions.first { $0.id == sessionId }?.helperOf ?? sessionId
+        connection.session(sessionId)?.helperOf ?? sessionId
     }
 
     @ViewBuilder
@@ -799,7 +800,7 @@ struct SessionDetailView: View {
                     .help("View changes")
                 }
                 let others = AskAnother.agents(for: summary)
-                if !others.isEmpty || connection.sessions.count > 1 {
+                if !others.isEmpty || connection.hasMultipleSessions {
                     Menu {
                         ForEach(others, id: \.self) { a in
                             Section(a.displayName) {
@@ -927,7 +928,7 @@ struct SessionDetailView: View {
                     // Agents in other repos are listed in a sheet, not here: reading every
                     // session in this menu redrew it whenever any agent's status changed,
                     // and a menu redrawn under your finger closes or never opens.
-                    if !others.isEmpty || connection.sessions.count > 1 {
+                    if !others.isEmpty || connection.hasMultipleSessions {
                         Menu {
                             ForEach(others, id: \.self) { a in
                                 Section(a.displayName) {
@@ -4837,7 +4838,7 @@ struct AskPeersSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let me = connection.sessions.first(where: { $0.id == sessionId }) {
+                if let me = connection.session(sessionId) {
                     let peers = AskAnother.others(for: me, in: connection.sessions)
                     if peers.isEmpty {
                         ContentUnavailableView("No agents in other repos",

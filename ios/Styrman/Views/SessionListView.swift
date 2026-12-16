@@ -118,10 +118,7 @@ struct SessionListView: View {
     private var orderedSessions: [SessionSummary] { projectFilter.sessions(in: order.ordered(machines.sessions)) }
     /// Everything not done, in one list: where something happened last on top
     /// (each row shows whether it works or waits for you).
-    private var active: [SessionSummary] {
-        let ids = Set((machines.grouped.needsYou + machines.grouped.working).map(\.id))
-        return all.filter { ids.contains($0.id) }
-    }
+    private var active: [SessionSummary] { projectFilter.sessions(in: machines.activeSessions) }
     private var done: [SessionSummary] { projectFilter.sessions(in: machines.grouped.done) }
     /// Now, for what counts as quiet: moves on with each change to the list, so a
     /// session settles into Quiet the next time anything updates.
@@ -431,7 +428,7 @@ struct SessionListView: View {
                 }
                 .task { if !machines.isDemo { await AppDelegate.enablePush() } }
                 // Fetch the active sessions' conversations ahead, so opening one is instant.
-                .onChange(of: activeIds, initial: true) { _, ids in machines.preload(ids) }
+                .onChange(of: machines.activePreloadIDs, initial: true) { _, ids in machines.preload(ids) }
                 #if DEBUG && targetEnvironment(macCatalyst)
                 // Profiling hook: STYR_CYCLE=1 switches through the first 6 sessions every 1.2s.
                 .task {
@@ -487,6 +484,7 @@ struct SessionListView: View {
             #if targetEnvironment(macCatalyst)
             // Like Mail's mailboxes: the places that aren't a session, on top.
             if isMacSidebar {
+                let inboxCount = self.inboxCount
                 VStack(spacing: 0) {
                     MacSidebarPlace(title: "Inbox", symbol: inboxCount == 0 ? "tray" : "tray.full",
                                     badge: inboxCount) { showInbox = true }
@@ -566,13 +564,9 @@ struct SessionListView: View {
                 let tops = orderedSessions
                 let topIds = Set(tops.map(\.id))
                 // Ones quiet for a while fold away at the bottom (tap to open).
-                let split = QuietSessions.split(tops + all.filter { !topIds.contains($0.id) }, nowMs: nowMs)
-                cards(split.busy, arranging: true)
-                group(QuietSessions.title, split.quiet)
+                cardsWithQuietSection(tops + all.filter { !topIds.contains($0.id) }, arranging: true)
             } else {
-                let split = QuietSessions.split(active, nowMs: nowMs)
-                cards(split.busy)
-                group(QuietSessions.title, split.quiet)
+                cardsWithQuietSection(active)
                 group(SessionSection.done.title, done)
             }
         }
@@ -641,16 +635,20 @@ struct SessionListView: View {
 
     /// Agents waiting for you, as the Inbox lists them, plus any digest rows and open decks.
     private var inboxCount: Int {
-        max(WaitingRequest.all(in: machines).count,
-            InboxFilter.visible(machines.all.filter { $0.state == .connected }.flatMap(\.sessions),
-                                cleared: InboxCleared.load()).count)
+        let cleared = InboxCleared.load()
+        return max(WaitingRequest.count(in: machines),
+                   machines.all.filter { $0.state == .connected }.reduce(0) { count, connection in
+                       count + connection.inboxCandidates.count {
+                           !cleared.isCleared(sessionId: $0.id, updatedMs: $0.updatedMs)
+                       }
+                   })
             + machines.digestItems.count
             + machines.branchInbox.count + machines.jobInbox.count + machines.jobFileInbox.count
             + machines.untaskedOpenDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }.count
             + machines.openTasks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.task.id) }.count
     }
 
-    private var inboxIcon: some View {
+    private func inboxIcon(inboxCount: Int) -> some View {
         Image(systemName: inboxCount == 0 ? "tray" : "tray.full")
             .overlay(alignment: .topTrailing) {
                 if inboxCount > 0 {
@@ -678,7 +676,8 @@ struct SessionListView: View {
                 .disabled(machines.isDemo || !machines.all.contains { $0.state == .connected })
         }
         ToolbarItem(placement: .topBarTrailing) {
-            Button { showInbox = true } label: { inboxIcon }
+            let inboxCount = self.inboxCount
+            Button { showInbox = true } label: { inboxIcon(inboxCount: inboxCount) }
                 .accessibilityLabel(inboxCount == 0 ? "Inbox" : "Inbox, \(inboxCount) waiting")
         }
         if !machines.isDemo {
@@ -820,13 +819,6 @@ struct SessionListView: View {
                 set: { if !$0 { erring?.lastError = nil } })
     }
 
-    /// Kept live in the background, approvals first so their cards can show them.
-    private var activeIds: [String] {
-        let all = machines.grouped.working + machines.grouped.needsYou
-        let asking = all.filter { $0.status == .needsApproval }
-        return (asking + all.filter { $0.status != .needsApproval }).prefix(8).map(\.id)
-    }
-
     /// From a notification, the Live Activity or the widget: on top of everything.
     private func open(_ id: String?) {
         guard let id else { return }
@@ -897,7 +889,15 @@ struct SessionListView: View {
     }
 
     @ViewBuilder
-    private func group(_ title: String, _ items: [SessionSummary]) -> some View {
+    private func cardsWithQuietSection(_ items: [SessionSummary], arranging: Bool = false) -> some View {
+        let families = SessionFamilies(items)
+        let split = QuietSessions.split(items, families: families, nowMs: nowMs)
+        cards(split.busy, families: split.quiet.isEmpty ? families : nil, arranging: arranging)
+        group(QuietSessions.title, split.quiet, families: split.busy.isEmpty ? families : nil)
+    }
+
+    @ViewBuilder
+    private func group(_ title: String, _ items: [SessionSummary], families: SessionFamilies? = nil) -> some View {
         if !items.isEmpty {
             let shut = folded.contains(title)
             HStack(spacing: 6) {
@@ -942,7 +942,7 @@ struct SessionListView: View {
             } message: {
                 Text("They stop being shared and leave this list, as with Remove on one.")
             }
-            if !shut { cards(items) }
+            if !shut { cards(items, families: families) }
         }
     }
 
@@ -950,9 +950,10 @@ struct SessionListView: View {
     /// `arranging`: your own order, where a session's top line can be dragged
     /// up or down (its helpers go with it).
     @ViewBuilder
-    private func cards(_ items: [SessionSummary], arranging: Bool = false) -> some View {
-        let activity = SessionSummary.familyActivity(items)
-        let lines = SessionLine.lines(items, open: openHelpers, shut: shutHelpers)
+    private func cards(_ items: [SessionSummary], families: SessionFamilies? = nil, arranging: Bool = false) -> some View {
+        let families = families ?? SessionFamilies(items)
+        let activity = families.activity(items)
+        let lines = SessionLine.lines(items, families: families, open: openHelpers, shut: shutHelpers)
         ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
             let first = line.startsCard, last = i == lines.count - 1 || lines[i + 1].startsCard
             #if targetEnvironment(macCatalyst)
@@ -963,9 +964,9 @@ struct SessionListView: View {
             Group {
                 switch line {
                 case .session(let s, let parent):
-                    row(s, under: parent, helpers: SessionLine.helperAgents(of: s.id, in: items),
+                    row(s, under: parent, helpers: families.helpers(of: s.id).map(\.agent),
                         first: first, last: last, gap: gap,
-                        familyUpdatedMs: parent == nil ? activity.latest[activity.roots[s.id] ?? s.id] : nil)
+                        familyUpdatedMs: parent == nil ? activity[families.rootID(for: s.id)] : nil)
                 case .more(let parent, let hidden): moreRow(parent, hidden, last: last)
                 case .less(let parent): lessRow(parent, last: last)
                 }
@@ -1101,18 +1102,12 @@ struct SessionListView: View {
         .rowBlock(first: false, last: last)
     }
 
-    /// A helper of `s` waiting for your approval.
-    private func helperAsking(_ s: SessionSummary, in connection: DaemonConnection) -> SessionSummary? {
-        connection.sessions
-            .filter { $0.helperOf == s.id && $0.status == .needsApproval }
-            .max { $0.updatedMs < $1.updatedMs }
-    }
-
     /// The approval to show on `s`'s card: its own, else a helper's.
-    private func approval(for s: SessionSummary, in connection: DaemonConnection) -> (SessionSummary, PermissionItem)? {
-        for who in [s.status == .needsApproval ? s : nil, helperAsking(s, in: connection)].compactMap({ $0 }) {
-            let tl = connection.timeline(for: who.id)
-            if tl.isLive, let p = tl.openPermissions.last { return (who, p) }
+    private func approval(for s: SessionSummary, helper: SessionSummary?,
+                          in connection: DaemonConnection) -> (SessionSummary, PermissionItem)? {
+        for who in [s.status == .needsApproval ? s : nil, helper].compactMap({ $0 }) {
+            if let tl = connection.existingTimeline(for: who.id), tl.isLive,
+               let p = tl.openPermissions.last { return (who, p) }
         }
         return nil
     }
@@ -1139,7 +1134,7 @@ struct SessionListView: View {
                               familyUpdatedMs: Int64?) -> some View {
         let connection = owner(s.id)
         let helpersShut = shutHelpers.contains(s.id)
-        let helperNeedsApproval = parent == nil && helperAsking(s, in: connection) != nil
+        let helperNeedsApproval = parent == nil && connection.helperAsking(s.id) != nil
         return MacSidebarSessionRow(
             session: s,
             helping: parent != nil,
@@ -1197,8 +1192,8 @@ struct SessionListView: View {
     private func card(_ s: SessionSummary, under parent: SessionSummary?, helpers: [AgentKind],
                       first: Bool, last: Bool, gap: CGFloat, familyUpdatedMs: Int64?) -> some View {
         let connection = owner(s.id)
-        let timeline = connection.timeline(for: s.id)
         let asker = s.helperOf.flatMap { connection.session($0) }
+        let askingHelper = parent == nil ? connection.helperAsking(s.id) : nil
         let helpersShut = shutHelpers.contains(s.id)
         return VStack(alignment: .leading, spacing: 0) {
             if !first { Divider().overlay(Theme.hairline).padding(.leading, 28) }
@@ -1234,7 +1229,7 @@ struct SessionListView: View {
             }
             // A helper's question goes on its lead's card, right in front of you
             // (its own row, often folded away, only says Approve).
-            if parent == nil, let (who, permission) = approval(for: s, in: connection) {
+            if parent == nil, let (who, permission) = approval(for: s, helper: askingHelper, in: connection) {
                 Divider()
                     .overlay(Theme.hairline)
                     .padding(.horizontal, Theme.Spacing.lg)
@@ -1262,7 +1257,7 @@ struct SessionListView: View {
             first: first,
             last: last,
             gap: gap,
-            accentBar: s.status == .needsApproval || (parent == nil && helperAsking(s, in: connection) != nil)
+            accentBar: s.status == .needsApproval || askingHelper != nil
                 ? Theme.attention : (s.status == .error ? Theme.error : nil)
         )
         .swipeActions(edge: .trailing) {
@@ -1330,7 +1325,7 @@ private struct CatalystSessionDetail: View {
                 // going to another agent there glides instead of rebuilding.
                 let conn = machines.connection(for: id)
                 FamilyHost(start: id, elsewhere: elsewhere, onShow: { navigation.path = [$0] })
-                    .id("\(ObjectIdentifier(conn).hashValue)|\(conn.sessions.first { $0.id == id }?.cwd ?? id)")
+                    .id("\(ObjectIdentifier(conn).hashValue)|\(conn.session(id)?.cwd ?? id)")
                     .environment(conn)
                     .navigationDestination(for: String.self) { id in
                         FamilyHost(start: id, elsewhere: elsewhere).environment(machines.connection(for: id))
@@ -1568,7 +1563,7 @@ struct SessionQuickApproval: View {
     var body: some View {
         if let allow = permission.options.first(where: { $0.kind == .allowOnce }) {
             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                if let diffs = connection.timeline(for: session).diffs(for: permission) {
+                if let diffs = connection.existingTimeline(for: session)?.diffs(for: permission) {
                     DiffPreview(diffs: diffs, cwd: cwd, maxLines: 6)
                 } else if permission.tool.kind == .execute {
                     Text(displayTitle(permission.tool, cwd: cwd))
@@ -1835,24 +1830,19 @@ enum SessionLine: Identifiable, Equatable {
         items.filter { $0.helperOf == id && $0.id != id }.count
     }
 
-    /// Agent kinds of a session's helpers, newest first, for the overlapping avatar toggle.
-    static func helperAgents(of id: String, in items: [SessionSummary]) -> [AgentKind] {
-        items
-            .filter { $0.helperOf == id && $0.id != id }
-            .sorted(by: SessionSummary.newerFirst)
-            .map(\.agent)
-    }
-
     /// `open`: sessions whose older helpers are unfolded; `shut`: sessions whose
     /// helpers are all hidden.
     static func lines(_ items: [SessionSummary], open: Set<String>, shut: Set<String> = []) -> [SessionLine] {
-        let ids = Set(items.map(\.id))
+        lines(items, families: SessionFamilies(items), open: open, shut: shut)
+    }
+
+    static func lines(_ items: [SessionSummary], families: SessionFamilies,
+                      open: Set<String>, shut: Set<String>) -> [SessionLine] {
         var drawn = Set<String>()
         var out: [SessionLine] = []
         func add(_ t: SessionSummary) {
             drawn.insert(t.id)
-            let helpers = items.filter { $0.helperOf == t.id && !drawn.contains($0.id) }
-                .sorted(by: SessionSummary.newerFirst)
+            let helpers = families.helpers(of: t.id).filter { !drawn.contains($0.id) }
             // Hidden or folded helpers count as drawn: they're behind the toggle or "N more".
             drawn.formUnion(helpers.map(\.id))
             if shut.contains(t.id) {
@@ -1866,7 +1856,7 @@ enum SessionLine: Identifiable, Equatable {
                 + (fold ? [.more(parent: t.id, hidden: helpers.count - shown.count)]
                         : many ? [.less(parent: t.id)] : [])
         }
-        for t in items where t.helperOf.map({ !ids.contains($0) }) ?? true { add(t) }
+        for t in items where t.helperOf.map({ !families.contains($0) }) ?? true { add(t) }
         // A helper's helper (A asks B, B asks C) or two that asked each other: no
         // top to hang under, so each stands on its own rather than vanishing.
         for t in items where !drawn.contains(t.id) { add(t) }

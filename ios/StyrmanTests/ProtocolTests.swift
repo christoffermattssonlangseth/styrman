@@ -1057,6 +1057,7 @@ struct UsagePaceTests {
     let machines = DemoConnection.machines()
     let requests = WaitingRequest.all(in: machines)
     #expect(requests.count == 2)
+    #expect(WaitingRequest.count(in: machines) == requests.count)
     #expect((requests.first?.since ?? .distantFuture) <= (requests.last?.since ?? .distantPast))
     #expect(WaitingRequest.oldestVisible(requests, showingSession: nil)?.session.id == requests.first?.session.id)
     // On a waiting session's own screen, the bar shows the next one instead.

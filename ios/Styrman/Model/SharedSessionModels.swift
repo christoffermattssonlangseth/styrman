@@ -185,8 +185,9 @@ enum SessionSection: Comparable {
     }
 
     static func of(_ s: SessionSummary, in all: [SessionSummary]) -> SessionSection {
-        let top = root(of: s, in: all)
-        let family = all.filter { $0.id == top.id || root(of: $0, in: all).id == top.id } + [s]
+        let families = SessionFamilies(all)
+        let top = families.root(of: s)
+        let family = all.filter { $0.id == top || families.root(of: $0) == top } + [s]
         if family.contains(where: { $0.status == .needsApproval || $0.status == .error }) { return .needsYou }
         return family.map(own).min() ?? own(s)
     }
@@ -201,38 +202,113 @@ enum SessionSection: Comparable {
     }
 
     static func sections(_ all: [SessionSummary]) -> [String: SessionSection] {
-        var rootOf: [String: String] = [:]
-        var families: [String: [SessionSummary]] = [:]
-        for s in all {
-            let r = root(of: s, in: all).id
-            rootOf[s.id] = r
-            families[r, default: []].append(s)
-        }
-        var byRoot: [String: SessionSection] = [:]
-        var out: [String: SessionSection] = [:]
-        for s in all {
-            let r = rootOf[s.id] ?? s.id
-            if let known = byRoot[r] {
-                out[s.id] = known
-                continue
-            }
-            let family = families[r] ?? [s]
-            let section = family.contains { $0.status == .needsApproval || $0.status == .error } ? .needsYou : family.map(own).min() ?? own(s)
-            byRoot[r] = section
-            out[s.id] = section
-        }
-        return out
+        SessionFamilies(all).sections(all)
+    }
+}
+
+/// Relationships within a particular set of sessions. A filtered list has its
+/// own index because a helper whose parent is outside the list stands on its own.
+struct SessionFamilies {
+    private let byID: [String: SessionSummary]
+    private let children: [String: [SessionSummary]]
+    private let roots: [String: String]
+    private let hasDuplicateIDs: Bool
+
+    var count: Int { byID.count }
+    func contains(_ id: String) -> Bool { byID[id] != nil }
+    func helpers(of id: String) -> [SessionSummary] { children[id] ?? [] }
+    func rootID(for id: String) -> String { roots[id] ?? id }
+
+    private enum Root {
+        case found(String)
+        case cycle
     }
 
-    static func root(of s: SessionSummary, in all: [SessionSummary]) -> SessionSummary {
+    init(_ sessions: [SessionSummary]) {
+        let byID = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        self.byID = byID
+        hasDuplicateIDs = byID.count != sessions.count
+
+        var children: [String: [SessionSummary]] = [:]
+        for s in sessions {
+            if let parent = s.helperOf, parent != s.id { children[parent, default: []].append(s) }
+        }
+        self.children = children.mapValues { $0.sorted(by: SessionSummary.newerFirst) }
+
+        var resolved: [String: Root] = [:]
+        var roots: [String: String] = [:]
+        for s in sessions {
+            if hasDuplicateIDs {
+                roots[s.id] = Self.walkRoot(of: s, in: byID)
+                continue
+            }
+            var current = s
+            var path: [String] = []
+            var seen: Set<String> = []
+            while resolved[current.id] == nil, seen.insert(current.id).inserted {
+                path.append(current.id)
+                guard let up = current.helperOf, let parent = byID[up] else {
+                    resolved[current.id] = .found(current.id)
+                    break
+                }
+                current = parent
+            }
+            let result = resolved[current.id] ?? .cycle
+            for id in path { resolved[id] = result }
+            if case .found(let root) = result { roots[s.id] = root } else { roots[s.id] = s.id }
+        }
+        self.roots = roots
+    }
+
+    func root(of s: SessionSummary) -> String {
+        if !hasDuplicateIDs, let known = byID[s.id], known.helperOf == s.helperOf {
+            return rootID(for: s.id)
+        }
+        return Self.walkRoot(of: s, in: byID)
+    }
+
+    /// Also used for a summary outside the index and for ambiguous IDs.
+    private static func walkRoot(of s: SessionSummary, in byID: [String: SessionSummary]) -> String {
         var current = s
         var seen: Set<String> = [s.id]
-        while let up = current.helperOf, let parent = all.first(where: { $0.id == up }) {
-            if seen.contains(parent.id) { return s }
-            seen.insert(parent.id)
+        while let up = current.helperOf, let parent = byID[up] {
+            guard seen.insert(parent.id).inserted else { return s.id }
             current = parent
         }
-        return current
+        return current.id
+    }
+
+    func activity(_ sessions: [SessionSummary]) -> [String: Int64] {
+        var latest: [String: Int64] = [:]
+        for s in sessions {
+            let r = root(of: s)
+            guard s.id == r || s.status == .needsApproval || s.status == .error else { continue }
+            latest[r] = max(latest[r] ?? .min, s.spokeOrUpdatedMs)
+        }
+        return latest
+    }
+
+    func byActivity(_ sessions: [SessionSummary]) -> [SessionSummary] {
+        let latest = activity(sessions)
+        return sessions.sorted { a, b in
+            let ra = rootID(for: a.id), rb = rootID(for: b.id)
+            let la = latest[ra] ?? a.spokeOrUpdatedMs, lb = latest[rb] ?? b.spokeOrUpdatedMs
+            if la != lb { return la > lb }
+            if ra != rb { return ra > rb }
+            if (a.id == ra) != (b.id == rb) { return a.id == ra }
+            return SessionSummary.newerFirst(a, b)
+        }
+    }
+
+    func sections(_ sessions: [SessionSummary]) -> [String: SessionSection] {
+        var own: [String: SessionSection] = [:]
+        var promoted: Set<String> = []
+        for s in sessions {
+            let root = root(of: s)
+            own[root] = min(own[root] ?? .done, SessionSection.own(s))
+            if s.status == .needsApproval || s.status == .error { promoted.insert(root) }
+        }
+        return roots.mapValues { promoted.contains($0) ? .needsYou : own[$0] ?? .done }
     }
 }
 
@@ -243,28 +319,8 @@ extension SessionSummary {
 
     var spokeOrUpdatedMs: Int64 { spokeMs ?? updatedMs }
 
-    static func familyActivity(_ all: [SessionSummary]) -> (roots: [String: String], latest: [String: Int64]) {
-        var rootOf: [String: String] = [:]
-        var latest: [String: Int64] = [:]
-        for s in all {
-            let r = SessionSection.root(of: s, in: all).id
-            rootOf[s.id] = r
-            guard s.id == r || s.status == .needsApproval || s.status == .error else { continue }
-            latest[r] = max(latest[r] ?? .min, s.spokeOrUpdatedMs)
-        }
-        return (rootOf, latest)
-    }
-
     static func byActivity(_ all: [SessionSummary]) -> [SessionSummary] {
-        let (rootOf, latest) = familyActivity(all)
-        return all.sorted { a, b in
-            let ra = rootOf[a.id] ?? a.id, rb = rootOf[b.id] ?? b.id
-            let la = latest[ra] ?? a.spokeOrUpdatedMs, lb = latest[rb] ?? b.spokeOrUpdatedMs
-            if la != lb { return la > lb }
-            if ra != rb { return ra > rb }
-            if (a.id == ra) != (b.id == rb) { return a.id == ra }
-            return newerFirst(a, b)
-        }
+        SessionFamilies(all).byActivity(all)
     }
 
     var isResting: Bool { helperOf != nil && status == .waiting }
@@ -310,13 +366,15 @@ enum QuietSessions {
     static let after: TimeInterval = 2 * 60 * 60
     static let title = "Quiet"
 
-    static func split(_ items: [SessionSummary], nowMs: Int64) -> (busy: [SessionSummary], quiet: [SessionSummary]) {
+    static func split(_ items: [SessionSummary], families: SessionFamilies? = nil,
+                      nowMs: Int64) -> (busy: [SessionSummary], quiet: [SessionSummary]) {
         let cutoff = nowMs - Int64(after * 1000)
+        let families = families ?? SessionFamilies(items)
         var rootOf: [String: String] = [:]
         var live: Set<String> = []
         var latest: [String: Int64] = [:]
         for s in items {
-            let r = SessionSection.root(of: s, in: items).id
+            let r = families.root(of: s)
             rootOf[s.id] = r
             latest[r] = max(latest[r] ?? .min, s.spokeOrUpdatedMs)
             if s.status == .working || s.status == .needsApproval || s.status == .error { live.insert(r) }

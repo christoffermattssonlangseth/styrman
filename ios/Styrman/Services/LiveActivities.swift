@@ -6,7 +6,28 @@
 import ActivityKit
 #endif
 import Foundation
+import SwiftUI
 import WidgetKit
+
+/// Keep activity and widget updates scoped to the current connection's list batch.
+struct LiveActivityUpdates: View {
+    let connection: DaemonConnection
+
+    var body: some View {
+        Color.clear
+            .onChange(of: connection.sessions, initial: true) { _, sessions in
+                LiveActivities.shared.connection = connection
+                if connection.state == .connected {
+                    LiveActivities.shared.update(sessions, host: connection.host)
+                }
+            }
+            .onChange(of: connection.sessionsLoaded) { _, loaded in
+                if loaded {
+                    LiveActivities.shared.update(connection.sessions, host: connection.host)
+                }
+            }
+    }
+}
 
 @MainActor
 final class LiveActivities {

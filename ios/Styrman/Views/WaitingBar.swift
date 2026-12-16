@@ -37,7 +37,7 @@ struct WaitingRequest: Identifiable {
 
     @MainActor static func all(in machines: Machines) -> [WaitingRequest] {
         machines.all.filter { $0.state == .connected }.flatMap { connection in
-            connection.sessions.filter { $0.shared && $0.status == .needsApproval }.flatMap { session in
+            connection.approvalSessions.flatMap { session in
                 // Only a loaded timeline: views call this in their body, where creating one
                 // (and loading its history) is a side effect. Waiting sessions are preloaded.
                 let permissions = connection.existingTimeline(for: session.id)?.openPermissions ?? []
@@ -48,6 +48,14 @@ struct WaitingRequest: Identifiable {
         }.sorted {
             if $0.since != $1.since { return $0.since < $1.since }
             return $0.session.id < $1.session.id
+        }
+    }
+
+    @MainActor static func count(in machines: Machines) -> Int {
+        machines.all.filter { $0.state == .connected }.reduce(0) { count, connection in
+            count + connection.approvalSessions.reduce(0) { subtotal, session in
+                subtotal + max(1, connection.existingTimeline(for: session.id)?.openPermissions.count ?? 0)
+            }
         }
     }
 }
@@ -224,7 +232,7 @@ struct WaitingBadge: View {
 
     var body: some View {
         let connected = machines.all.filter { $0.state == .connected }
-        let waiting = connected.flatMap(\.sessions).filter { $0.shared && $0.status == .needsApproval }.count
+        let waiting = connected.reduce(0) { $0 + $1.approvalSessions.count }
         Color.clear
             .onChange(of: [waiting, connected.count], initial: true) { _, counts in
                 guard scenePhase == .active, counts[1] > 0 else { return }

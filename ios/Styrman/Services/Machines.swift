@@ -260,12 +260,20 @@ final class Machines {
         var done: [SessionSummary] = []
     }
 
+    private(set) var activeSessions: [SessionSummary] = []
+    private(set) var activePreloadIDs: [String] = []
+
     /// Bumped when a session joins, leaves or changes section: the list animates
     /// those moves, not every status or activity change.
     private(set) var layout = 0
     /// Which machine each listed session is on.
     @ObservationIgnored private var ownerOf: [String: DaemonConnection] = [:]
-    @ObservationIgnored private var pending = false
+    @ObservationIgnored private var sectionOf: [String: SessionSection] = [:]
+    @ObservationIgnored private var duplicateSessionIDs = false
+    @ObservationIgnored private var pendingRegroup: Task<Void, Never>?
+    @ObservationIgnored private var changedConnections: [ObjectIdentifier: DaemonConnection] = [:]
+    @ObservationIgnored private var needsReorder = false
+    private static let regroupWindow: Duration = .milliseconds(125)
     /// Active sessions the list asked to keep preloaded (paired with a few newest Done ones).
     @ObservationIgnored private var activePreload: [String] = []
     private static let donePreloadLimit = 6
@@ -276,39 +284,78 @@ final class Machines {
         pulsedWaitingRequests.insert(id).inserted
     }
 
-    /// A machine's sessions changed. One update from the Mac changes them in a few
-    /// steps: the list is worked out once, after the last.
-    func sessionsChanged() {
-        guard !pending else { return }
-        pending = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.pending = false
-            self.regroup()
+    /// Gather ordinary deltas across machines in one window. Structural changes
+    /// flush that window immediately, including any summaries already waiting.
+    func sessionsChanged(on connection: DaemonConnection? = nil, immediately: Bool, reorder: Bool = true) {
+        if let connection { changedConnections[ObjectIdentifier(connection)] = connection }
+        needsReorder = needsReorder || reorder
+        if immediately {
+            pendingRegroup?.cancel()
+            publishSessions()
+        } else if pendingRegroup == nil {
+            pendingRegroup = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: Self.regroupWindow)
+                guard !Task.isCancelled else { return }
+                self?.publishSessions()
+            }
         }
     }
 
-    private func regroup() {
-        var owners: [String: DaemonConnection] = [:]
-        for c in all { for s in c.sessions where owners[s.id] == nil { owners[s.id] = c } }
-        ownerOf = owners
-        let merged = SessionSummary.byActivity(all.flatMap(\.sessions))
-        let sections = SessionSection.sections(merged)
+    private func publishSessions() {
+        pendingRegroup = nil
+        let changed = changedConnections
+        changedConnections.removeAll()
+        let reorder = needsReorder
+        needsReorder = false
+        for connection in changed.values { connection.publishSessionChanges() }
+        regroup(reorder: reorder)
+    }
+
+    private func regroup(reorder: Bool = true) {
+        let merged: [SessionSummary]
+        let updateLayout = reorder || duplicateSessionIDs
+        if updateLayout {
+            var owners: [String: DaemonConnection] = [:]
+            let rows = all.flatMap { connection in
+                let rows = connection.sessions
+                for s in rows where owners[s.id] == nil { owners[s.id] = connection }
+                return rows
+            }
+            ownerOf = owners
+            let families = SessionFamilies(rows)
+            merged = families.byActivity(rows)
+            duplicateSessionIDs = families.count != rows.count
+            // A duplicate ID can have a different first occurrence after sorting.
+            sectionOf = duplicateSessionIDs ? SessionFamilies(merged).sections(merged) : families.sections(merged)
+        } else {
+            merged = sessions.map { ownerOf[$0.id]?.session($0.id) ?? $0 }
+        }
         var g = Grouped()
+        var active: [SessionSummary] = []
         for s in merged {
-            switch sections[s.id] ?? .done {
-            case .working: g.working.append(s)
-            case .needsYou: g.needsYou.append(s)
+            switch sectionOf[s.id] ?? .done {
+            case .working:
+                g.working.append(s)
+                active.append(s)
+            case .needsYou:
+                g.needsYou.append(s)
+                active.append(s)
             case .done: g.done.append(s)
             }
         }
         if merged != sessions { sessions = merged }
-        if g != grouped {
+        if active != activeSessions { activeSessions = active }
+        if updateLayout {
             let ids = { (g: Grouped) in [g.working.map(\.id), g.needsYou.map(\.id), g.done.map(\.id)] }
             if ids(g) != ids(grouped) { layout &+= 1 }
-            grouped = g
+            let running = g.working + g.needsYou
+            let approvals = running.lazy.filter { $0.status == .needsApproval }
+            let others = running.lazy.filter { $0.status != .needsApproval }
+            let preload = (Array(approvals.prefix(8)) + Array(others.prefix(8))).prefix(8).map(\.id)
+            if preload != activePreloadIDs { activePreloadIDs = preload }
         }
-        syncPreload()
+        if g != grouped { grouped = g }
+        if updateLayout { syncPreload() }
     }
 
     /// The machine a session is on.
@@ -358,14 +405,14 @@ final class Machines {
         #endif
         if current.credentials == nil || replaced.contains(where: { $0 === current }) { current = c }
         adding = false
-        sessionsChanged()
+        sessionsChanged(immediately: true)
     }
 
     /// A machine was forgotten.
     func drop(_ c: DaemonConnection) {
         all.removeAll { $0 === c }
         owners = owners.filter { $0.value !== c }
-        sessionsChanged()
+        sessionsChanged(immediately: true)
         guard current === c else { return }
         if let next = all.first {
             current = next
@@ -578,7 +625,8 @@ final class Machines {
     }
 
     private func syncPreload() {
-        let want = activePreload + sessions.filter { $0.shared && $0.status == .needsApproval }.map(\.id) + grouped.done.prefix(Self.donePreloadLimit).map(\.id)
+        let approvals = all.flatMap { $0.approvalSessions.map(\.id) }
+        let want = activePreload + approvals + grouped.done.prefix(Self.donePreloadLimit).map(\.id)
         var byMachine: [ObjectIdentifier: [String]] = [:]
         var seen: Set<String> = []
         for id in want where seen.insert(id).inserted {

@@ -130,19 +130,37 @@ final class DaemonConnection {
         }
     }
     private(set) var credentials: Credentials?
-    private(set) var sessions: [SessionSummary] = [] {
-        didSet {
-            if sessions != oldValue {
-                sessionById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                let count = sessionById.values.lazy.filter(\.isStoppable).count
-                if count != stoppableSessionCount { stoppableSessionCount = count }
-                machines?.sessionsChanged()
-            }
-        }
+    @ObservationIgnored private var sessionRows: [SessionSummary] = []
+    @ObservationIgnored private var sessionPositions: [String: Int] = [:]
+    @ObservationIgnored private var sessionSlots: [String: SummarySlot] = [:]
+    private var sessionMembership = 0
+    private var sessionListRevision = 0
+    private var navigationRevision = 0
+
+    @Observable private final class SummarySlot {
+        var summary: SessionSummary?
+        init(_ summary: SessionSummary) { self.summary = summary }
     }
+
+    /// Full-list consumers observe the batch, while `session(_:)` observes one row.
+    var sessions: [SessionSummary] {
+        _ = sessionListRevision
+        return sessionRows
+    }
+
+    /// Agent keyboard targets depend on IDs, folders, and family relationships.
+    var sessionsForNavigation: [SessionSummary] {
+        _ = navigationRevision
+        return sessionRows
+    }
+
+    private(set) var hasMultipleSessions = false
+
     /// Kept separate so the Stop all controls only observe changes to eligibility.
     private(set) var stoppableSessionCount = 0
-    @ObservationIgnored private var sessionById: [String: SessionSummary] = [:]
+    private(set) var approvalSessions: [SessionSummary] = []
+    private(set) var inboxCandidates: [SessionSummary] = []
+    private var askingHelpers: [String: SessionSummary] = [:]
     /// The Mac has sent its session list since connecting (empty means really empty).
     private(set) var sessionsLoaded = false
     private(set) var projects: [PinnedProject] = []
@@ -486,7 +504,7 @@ final class DaemonConnection {
         teamPeople = []
         teamWorkspaces = []
         adminRequests = []
-        sessions = []
+        replaceSessions([])
         timelines = [:]
         watched = []
         preloaded = []
@@ -523,7 +541,7 @@ final class DaemonConnection {
             outboxDefaults.removeObject(forKey: "outbox-\(creds.deviceId)")
         }
         credentials = nil
-        sessions = []
+        replaceSessions([])
         timelines = [:]
         watched = []
         preloaded = []
@@ -947,7 +965,7 @@ final class DaemonConnection {
             projects = list
         case .sessions(let list):
             for s in list { reconcileMovedPrompts(s) }
-            sessions = list.sorted { $0.updatedMs > $1.updatedMs }
+            replaceSessions(list.sorted { $0.updatedMs > $1.updatedMs })
             sessionsLoaded = true
             sendDiagnostics()
             let ids = Set(list.map(\.id))
@@ -986,20 +1004,15 @@ final class DaemonConnection {
             }
         case .sessionUpdated(let s):
             reconcileMovedPrompts(s)
-            let before = sessions.first { $0.id == s.id }
+            let before = session(s.id)
             if sessionBranchesSupported,
                s.ownBranch != before?.ownBranch || (s.ownBranch != nil && s.status != before?.status) {
                 getSessionBranches()
             }
-            var next = sessions
-            next.removeAll { $0.id == s.id }
-            next.append(s)
-            next.sort { $0.updatedMs > $1.updatedMs }
-            if next != sessions { sessions = next }
+            updateSession(s)
             if wantsSubscription(s.id), timelines[s.id]?.isLive != true { subscribe(s.id) }
         case .sessionRemoved(let id):
-            if sessions.first(where: { $0.id == id })?.ownBranch != nil { getSessionBranches() }
-            sessions.removeAll { $0.id == id }
+            if session(id)?.ownBranch != nil { getSessionBranches() }
             watched.remove(id)
             preloaded.remove(id)
             recent.removeAll { $0 == id }
@@ -1010,6 +1023,7 @@ final class DaemonConnection {
             } else if let key = cacheKey(id) {
                 queueCacheWork { await $0.remove(key) }
             }
+            removeSession(id)
         case .events(let sid, let events):
             applyEvents(events, session: sid, frame: frame)
         case .subscribed(let sid, let lastSeq):
@@ -1636,8 +1650,9 @@ final class DaemonConnection {
     /// Mark or unmark a session as taking queued tasks from the pipeline.
     func setWorker(_ session: String, on: Bool) {
         guard state == .connected else { return }
-        if let i = sessions.firstIndex(where: { $0.id == session }) {
-            sessions[i].worker = on
+        if var summary = self.session(session) {
+            summary.worker = on
+            updateSession(summary)
         }
         send(.setWorker(session: session, on: on))
     }
@@ -1801,8 +1816,148 @@ final class DaemonConnection {
     }
 
     func session(_ id: String) -> SessionSummary? {
-        _ = sessions // keep `@Observable` dependency on the session list
-        return sessionById[id]
+        if let slot = sessionSlots[id] { return slot.summary }
+        _ = sessionMembership
+        return nil
+    }
+
+    func helperAsking(_ id: String) -> SessionSummary? { askingHelpers[id] }
+
+    /// Publish once for all the summary changes collected by Machines.
+    func publishSessionChanges() {
+        var approvals: [SessionSummary] = []
+        var inbox: [SessionSummary] = []
+        var helpers: [String: SessionSummary] = [:]
+        for summary in sessionRows {
+            if summary.shared && summary.status.needsUser {
+                if summary.status == .needsApproval { approvals.append(summary) }
+                if summary.status == .needsApproval || (summary.helperOf == nil && !summary.worker) {
+                    inbox.append(summary)
+                }
+            }
+            if summary.status == .needsApproval, let parent = summary.helperOf,
+               helpers[parent].map({ $0.updatedMs < summary.updatedMs }) ?? true {
+                helpers[parent] = summary
+            }
+        }
+        if approvals != approvalSessions { approvalSessions = approvals }
+        if inbox != inboxCandidates { inboxCandidates = inbox }
+        if helpers != askingHelpers { askingHelpers = helpers }
+        sessionListRevision &+= 1
+    }
+
+    private func sessionsDidChange(immediately: Bool, reorder: Bool = true) {
+        let multiple = sessionRows.count > 1
+        if multiple != hasMultipleSessions { hasMultipleSessions = multiple }
+        if let machines {
+            machines.sessionsChanged(on: self, immediately: immediately, reorder: reorder)
+        } else {
+            publishSessionChanges()
+        }
+    }
+
+    private func replaceSessions(_ rows: [SessionSummary], immediately: Bool = true) {
+        guard rows != sessionRows else { return }
+        let previousPositions = sessionPositions
+        let sameIDOrder = rows.count == sessionRows.count
+            && zip(rows, sessionRows).allSatisfy { $0.id == $1.id }
+        let navigationChanged = !sameIDOrder
+            || zip(rows, sessionRows).contains { Self.navigationChanged(from: $0, to: $1) }
+        sessionRows = rows
+        if !sameIDOrder {
+            sessionPositions = Dictionary(rows.enumerated().map { ($0.element.id, $0.offset) },
+                                          uniquingKeysWith: { first, _ in first })
+            for id in previousPositions.keys where sessionPositions[id] == nil {
+                sessionSlots.removeValue(forKey: id)?.summary = nil
+            }
+        }
+        for (id, index) in sessionPositions {
+            let summary = rows[index]
+            if let slot = sessionSlots[id] {
+                if slot.summary != summary { slot.summary = summary }
+            } else {
+                sessionSlots[id] = SummarySlot(summary)
+            }
+        }
+        if !sameIDOrder, previousPositions.keys != sessionPositions.keys { sessionMembership &+= 1 }
+        if navigationChanged { navigationRevision &+= 1 }
+        let count = sessionPositions.values.count { rows[$0].isStoppable }
+        if count != stoppableSessionCount { stoppableSessionCount = count }
+        sessionsDidChange(immediately: immediately)
+    }
+
+    private func updateSession(_ summary: SessionSummary) {
+        let id = summary.id
+        if sessionPositions.count != sessionRows.count, sessionPositions[id] != nil {
+            // A snapshot can contain the same ID twice. A delta replaces all its copies.
+            var rows = sessionRows.filter { $0.id != id }
+            rows.append(summary)
+            replaceSessions(rows.sorted { $0.updatedMs > $1.updatedMs })
+            return
+        }
+
+        if let index = sessionPositions[id] {
+            let before = sessionRows[index]
+            guard before != summary else { return }
+            let movesEarlier = index > 0 && sessionRows[index - 1].updatedMs < summary.updatedMs
+            let movesLater = index + 1 < sessionRows.count && sessionRows[index + 1].updatedMs >= summary.updatedMs
+            if before.updatedMs == summary.updatedMs || (!movesEarlier && !movesLater) {
+                sessionRows[index] = summary
+            } else {
+                sessionRows.remove(at: index)
+                let destination = insertionIndex(for: summary.updatedMs)
+                sessionRows.insert(summary, at: destination)
+                indexSessions(in: min(index, destination)...max(index, destination))
+            }
+            sessionSlots[id]?.summary = summary
+            if Self.navigationChanged(from: before, to: summary) { navigationRevision &+= 1 }
+            if before.isStoppable != summary.isStoppable { stoppableSessionCount += summary.isStoppable ? 1 : -1 }
+            let structural = before.status != summary.status || before.shared != summary.shared
+                || before.helperOf != summary.helperOf || before.project != summary.project
+                || before.createdMs != summary.createdMs
+            sessionsDidChange(immediately: structural,
+                              reorder: structural || before.spokeOrUpdatedMs != summary.spokeOrUpdatedMs)
+        } else {
+            let index = insertionIndex(for: summary.updatedMs)
+            sessionRows.insert(summary, at: index)
+            indexSessions(in: index...(sessionRows.count - 1))
+            sessionSlots[id] = SummarySlot(summary)
+            sessionMembership &+= 1
+            navigationRevision &+= 1
+            if summary.isStoppable { stoppableSessionCount += 1 }
+            sessionsDidChange(immediately: true)
+        }
+    }
+
+    private static func navigationChanged(from before: SessionSummary, to after: SessionSummary) -> Bool {
+        before.cwd != after.cwd || before.createdMs != after.createdMs || before.helperOf != after.helperOf
+            || before.askedBy != after.askedBy
+    }
+
+    /// The stable timestamp sort places a moved or inserted row after existing ties.
+    private func insertionIndex(for updatedMs: Int64) -> Int {
+        var lower = 0
+        var upper = sessionRows.count
+        while lower < upper {
+            let mid = lower + (upper - lower) / 2
+            if sessionRows[mid].updatedMs >= updatedMs {
+                lower = mid + 1
+            } else {
+                upper = mid
+            }
+        }
+        return lower
+    }
+
+    private func indexSessions(in range: ClosedRange<Int>) {
+        for i in range {
+            sessionPositions[sessionRows[i].id] = i
+        }
+    }
+
+    private func removeSession(_ id: String) {
+        guard sessionPositions[id] != nil else { return }
+        replaceSessions(sessionRows.filter { $0.id != id })
     }
 
     /// Whether this machine has (or had, while this app ran) the session.
@@ -1854,7 +2009,7 @@ final class DaemonConnection {
         send(.setMode(session: session, mode: mode.rawValue))
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(6))
-            guard let self, let s = self.sessions.first(where: { $0.id == session }),
+            guard let self, let s = self.session(session),
                   s.mode != mode.rawValue, self.lastError == nil else { return }
             self.lastError = "Claude didn't switch to \(mode.label). This version may not have that mode, or a dialog is open in its terminal."
         }
@@ -2059,7 +2214,7 @@ final class DaemonConnection {
     /// from the list.
     func endSession(_ session: String) {
         guard state == .connected else { return }
-        sessions.removeAll { $0.id == session }
+        removeSession(session)
         send(.endSession(session: session))
     }
 
@@ -2067,15 +2222,16 @@ final class DaemonConnection {
     func rename(_ session: String, to name: String) {
         guard state == .connected else { return }
         let name = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        if let i = sessions.firstIndex(where: { $0.id == session }) {
-            sessions[i].name = name.isEmpty ? nil : name
+        if var summary = self.session(session) {
+            summary.name = name.isEmpty ? nil : name
+            updateSession(summary)
         }
         send(.rename(session: session, name: name))
     }
 
     func stopSharing(_ session: String) {
         guard state == .connected else { return }
-        sessions.removeAll { $0.id == session }
+        removeSession(session)
         send(.stopSharing(session: session))
     }
 
@@ -2668,7 +2824,8 @@ final class DaemonConnection {
     ) {
         self.state = state
         self.sessionsLoaded = sessionsLoaded
-        self.sessions = sessions
+        // Let projection tests inspect seeded rows before Machines starts preloading.
+        replaceSessions(sessions, immediately: false)
         self.briefs = briefs
         self.digest = digest
         self.changes = changes
