@@ -1099,7 +1099,7 @@ private struct DigestRow: View {
                             .lineLimit(1)
                     }
                     if let answer = answerPreview, !answer.isEmpty {
-                        Text(LivePreviewRow.formatted(answer)) // `code` and **bold**, not raw marks
+                        Text(ReplyText.inline(answer)) // `code` and **bold**, not raw marks
                             .font(.callout)
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(3)

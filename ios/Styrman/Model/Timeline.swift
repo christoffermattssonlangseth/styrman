@@ -103,8 +103,7 @@ final class SessionTimeline {
         withMutation(keyPath: \.items) { storedItems = items }
         itemsRevision &+= 1
         if refreshHistory {
-            historyItemsRevision &+= 1
-            historyChanged()
+            projectionChanged()
         }
     }
     @ObservationIgnored private var itemsRevision = 0
@@ -143,21 +142,33 @@ final class SessionTimeline {
     @ObservationIgnored private var windowEvents: [Event] = []
     @ObservationIgnored private var olderPromptReplay: (before: UInt64, prompts: Set<UUID>)?
     private var restoredOffline = false
+    @MainActor @Observable
+    final class LiveReply {
+        let id = "live-\(UUID())"
+        var text: String
+
+        init(_ text: String) { self.text = text }
+    }
+
+    /// The cached projection keeps its own reference until the recorded row
+    /// replaces it. Growth only invalidates the reply view reading its text.
+    @ObservationIgnored private var liveReply: LiveReply?
+    @ObservationIgnored private var liveReplyIndex = 0
+    var preview: String? { liveReply?.text }
+
     /// History caught up and live events flowing.
     var isLive = false {
         didSet {
             if isLive {
                 if restoredOffline { restoredOffline = false }
                 if !loaded { loaded = true }
+                if !oldValue, reasoningIndex == nil, !turnEnded { projectionChanged() }
             } else {
-                if preview != nil { preview = nil }
+                shrinkTask?.cancel()
                 if status != nil { status = nil }
             }
         }
     }
-    /// The reply the agent is writing right now, as its terminal shows it. Gone when
-    /// the real message (or anything else from the agent) arrives.
-    private(set) var preview: String?
 
     /// When the Mac began recording when background tasks end (`task_ended`): tasks
     /// started earlier have no ending on record and would look running forever.
@@ -222,26 +233,75 @@ final class SessionTimeline {
     @ObservationIgnored private var shrinkTask: Task<Void, Never>?
 
     func showPreview(_ text: String?) {
-        // A preview that gets shorter (or goes) waits a moment: a terminal redrawing
-        // can flip between two readings, and the conversation would jump with each.
-        // If a reading at least as long comes back meanwhile, the shorter one is
-        // never shown. (Real messages and the turn ending clear it at once.)
-        let now = (text ?? "").count
-        if let current = preview, now < current.count {
-            shrinkTask?.cancel()
-            shrinkTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { return }
-                self?.setPreview(text)
-            }
-            return
-        }
         shrinkTask?.cancel()
-        setPreview(text)
+        // The terminal can redraw, scroll, or stop sampling before the record arrives.
+        guard !turnEnded, let text, !text.isEmpty else { return }
+        acceptPreview(text, debounce: true)
+    }
+
+    private func acceptPreview(_ text: String, debounce: Bool) {
+        let visible: String?
+        if let lastPreview, lastPreview.raw == text, lastPreview.revision == itemsRevision {
+            visible = lastPreview.visible
+        } else {
+            var recent: [String: (raw: String, normalized: String)] = [:]
+            for case .assistant(let id, let raw, _) in storedItems[turnStartIndex...].suffix(12) {
+                if let cached = recentReplies[id], cached.raw == raw {
+                    recent[id] = cached
+                } else {
+                    recent[id] = (raw, Self.words(raw))
+                }
+            }
+            recentReplies = recent
+            visible = Self.unsaid(text, replies: recent.values.map(\.normalized))
+            lastPreview = (text, itemsRevision, visible)
+        }
+        guard let visible, visible != preview else { return }
+        if let current = liveReply {
+            if Self.covers(visible, in: current.text) { return }
+            if Self.covers(current.text, in: visible) {
+                current.text = visible
+                return
+            }
+            if debounce, visible.count < current.text.count {
+                // Debounce a shorter replacement while the terminal redraws.
+                shrinkTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
+                    self?.acceptPreview(text, debounce: false)
+                }
+                return
+            }
+        }
+        startPreview(visible)
+    }
+
+    private func startPreview(_ text: String) {
+        liveReply = LiveReply(text)
+        liveReplyIndex = storedItems.count
+        while liveReplyIndex > turnStartIndex, case .tool(let id, _) = storedItems[liveReplyIndex - 1],
+              holdUntil[id] != nil {
+            liveReplyIndex -= 1
+        }
+        projectionChanged()
     }
 
     private nonisolated static func words(_ text: String) -> String {
         text.filter { !"*`#>".contains($0) }.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private nonisolated static func previewWords(_ text: String) -> String {
+        words(text.hasPrefix("…") ? String(text.dropFirst()) : text)
+    }
+
+    /// A preview may end in an unfinished word. Match all of its normalized
+    /// text, starting at a word boundary, so sharing an opening is insufficient.
+    private nonisolated static func covers(_ preview: String, in reply: String) -> Bool {
+        let body = previewWords(preview)
+        guard !body.isEmpty else { return false }
+        let reply = words(reply)
+        return (body.contains(" ") && reply.hasPrefix(body))
+            || (" " + reply + " ").contains(" " + body + " ")
     }
 
     /// Compare the words, since the terminal and transcript mark up replies differently.
@@ -253,36 +313,12 @@ final class SessionTimeline {
     }
 
     private nonisolated static func alreadySaid(_ preview: String, replies: [String]) -> Bool {
-        let body = String(words(preview.hasPrefix("…") ? String(preview.dropFirst()) : preview).prefix(200))
-        return !body.isEmpty && replies.contains { $0.contains(body) }
+        let body = previewWords(preview)
+        return !body.isEmpty && replies.contains { (" " + $0).contains(" " + body) }
     }
 
     @ObservationIgnored private var recentReplies: [String: (raw: String, normalized: String)] = [:]
     @ObservationIgnored private var lastPreview: (raw: String, revision: Int, visible: String?)?
-
-    private func setPreview(_ text: String?) {
-        guard let text, !text.isEmpty else {
-            if preview != nil { preview = nil }
-            return
-        }
-        let visible: String?
-        if let lastPreview, lastPreview.raw == text, lastPreview.revision == itemsRevision {
-            visible = lastPreview.visible
-        } else {
-            var recent: [String: (raw: String, normalized: String)] = [:]
-            for case .assistant(let id, let raw, _) in items.suffix(12) {
-                if let cached = recentReplies[id], cached.raw == raw {
-                    recent[id] = cached
-                } else {
-                    recent[id] = (raw, Self.words(raw))
-                }
-            }
-            recentReplies = recent
-            visible = Self.unsaid(text, replies: recent.values.map(\.normalized))
-            lastPreview = (text, itemsRevision, visible)
-        }
-        if preview != visible { preview = visible }
-    }
 
     /// Drop leading paragraphs already in the transcript and a trailing status line.
     private nonisolated static func unsaid(_ text: String, replies: [String]) -> String? {
@@ -447,7 +483,21 @@ final class SessionTimeline {
     @ObservationIgnored private var reasoningIndex: Int?
     @ObservationIgnored private var reasoningNotes: [String: Int] = [:]
     @ObservationIgnored private var turnStartIndex = 0
-    @ObservationIgnored private var turnReplyIndex: Int?
+    @ObservationIgnored private var turnEnded = false
+    @ObservationIgnored private var reasoningSlotID: String?
+    /// Presentation identity is independent of the recorded IDs used by speech,
+    /// saved follow-ups and event replay.
+    @ObservationIgnored private var rowAliases: [String: String] = [:]
+    @ObservationIgnored private var projectedThrough: UInt64 = 0
+
+    private enum ReplyPlacement {
+        case before(String)
+        case beforeTool(String)
+        case end
+    }
+
+    /// Replay the placements already chosen for the newest window when paging.
+    @ObservationIgnored private var replyPlacements: [UInt64: ReplyPlacement] = [:]
     /// When each tool call first showed up (to place text read from the transcript).
     @ObservationIgnored private var toolSeen: [String: Date] = [:]
     @ObservationIgnored private var planIndex: Int?
@@ -503,6 +553,8 @@ final class SessionTimeline {
         let items: [TimelineItem]
         let exchanges: [PeerExchange]
         let openAsks: Set<String>
+        let liveReply: LiveReply?
+        let recordedIDs: [String: String]
     }
 
     @ObservationIgnored private var cachedHistory: (items: Int, reveals: Int, value: ConversationHistory)?
@@ -553,15 +605,60 @@ final class SessionTimeline {
             historyChanged()
             return cachedHistory.value
         }
-        let visible = shownItems
+        // Build both forms from the same snapshot. While a rebuild is throttled,
+        // its previous snapshot still owns the live row and displays its text.
+        let live = liveReply
+        let followsUser: Bool = if turnStartIndex > 0, case .user = storedItems[turnStartIndex - 1] {
+            true
+        } else { false }
+        if reasoningIndex == nil, reasoningSlotID == nil, isLive, !turnEnded,
+           live != nil || followsUser || (_hasContent && storedItems.count > turnStartIndex) {
+            reasoningSlotID = "reasoning-\(UUID())"
+        }
+        var visible: [TimelineItem] = []
+        var recordedIDs: [String: String] = [:]
+        visible.reserveCapacity(storedItems.count + 2)
+        for i in 0...storedItems.count {
+            if i == turnStartIndex, let id = reasoningSlotID, reasoningIndex == nil {
+                visible.append(.reasoning(id: id, notes: []))
+            }
+            if i == liveReplyIndex, let live {
+                visible.append(.assistant(id: live.id, text: "", at: .distantPast))
+            }
+            guard i < storedItems.count else { break }
+            let item = storedItems[i]
+            if case .tool(let id, _) = item, holdUntil[id] != nil { continue }
+            if let alias = rowAliases[item.id] {
+                switch item {
+                case .assistant(_, let text, let at):
+                    recordedIDs[alias] = item.id
+                    visible.append(.assistant(id: alias, text: text, at: at))
+                case .reasoning(_, let notes): visible.append(.reasoning(id: alias, notes: notes))
+                default: visible.append(item)
+                }
+            } else {
+                visible.append(item)
+            }
+        }
         let exchanges = PeerNote.exchanges(visible)
         let answered = Set(exchanges.map(\.askId))
         let items = Self.merged(visible.filter { !answered.contains($0.id) })
         let rows = DisplayRow.rows(items)
-        let value = ConversationHistory(rows: rows, items: items, exchanges: exchanges, openAsks: PeerNote.openAsks(visible))
+        let value = ConversationHistory(rows: rows, items: items, exchanges: exchanges,
+                                        openAsks: PeerNote.openAsks(visible), liveReply: live, recordedIDs: recordedIDs)
         cachedHistory = (revision, revealed, value)
+        // Tools only append, so the last item's sequence covers every tool
+        // in this build. Reading the transport cursor would observe each event.
+        if let tail = storedItems.last, let seq = UInt64(tail.id) {
+            projectedThrough = max(projectedThrough, seq)
+        }
         historyBuiltAt = Date()
         return value
+    }
+
+    private func projectionChanged() {
+        historyItemsRevision &+= 1
+        historyChanged()
     }
 
     /// The history changed: views showing it redraw now, or (a big session) once
@@ -597,26 +694,12 @@ final class SessionTimeline {
         return out
     }
 
-    /// `items` as shown: without tool calls still held back.
-    var shownItems: [TimelineItem] {
-        _ = historyRefresh // re-read when a held tool is let through
-        guard !holdUntil.isEmpty else { return storedItems }
-        let now = Date()
-        return storedItems.filter { item in
-            guard case .tool(let id, _) = item, let until = holdUntil[id] else { return true }
-            return until <= now
-        }
-    }
-
     private func hold(_ id: String) {
         let until = Date().addingTimeInterval(1.3)
         holdUntil[id] = until
-        let before = preview
         Task { [weak self] in
             try? await Task.sleep(for: Self.toolHold + .milliseconds(20))
             guard let self, self.holdUntil[id] == until else { return }
-            // The step shows now: the text before it is done, if it's still here.
-            if before != nil, self.preview == before { self.shrinkTask?.cancel(); self.preview = nil }
             self.holdUntil[id] = nil
             self.reveals &+= 1
             self.historyChanged()
@@ -674,6 +757,7 @@ final class SessionTimeline {
         merged.append(contentsOf: suffix)
         let rebuilt = SessionTimeline(sessionId: sessionId)
         rebuilt.historyBefore = next > 1 ? next : nil
+        rebuilt.replyPlacements = replyPlacements
         // Yield between batches so reading deeply into a conversation still
         // leaves room to apply live events and service the composer.
         let batchSize = 512
@@ -685,7 +769,26 @@ final class SessionTimeline {
             rebuilt.apply(merged[start..<min(start + batchSize, merged.count)], reconcilePending: false)
         }
         guard isCurrent(), historyBefore == before else { return false }
+        rebuilt.replyPlacements = replyPlacements
         rebuilt.apply(windowEvents.dropFirst(recordedCount), reconcilePending: false)
+
+        // Rebase the provisional slot onto the prepended history, using its
+        // neighbor in the old window (including a still-held tool).
+        if liveReply != nil {
+            let neighbor = storedItems.dropFirst(liveReplyIndex).first
+            let index: Int?
+            if case .tool(_, let tool) = neighbor, !tool.call.isEmpty {
+                index = rebuilt.toolIndex[tool.call]
+            } else {
+                index = rebuilt.storedItems.firstIndex { $0.id == neighbor?.id }
+            }
+            let firstReplyIndex = rebuilt.reasoningIndex.map { $0 + 1 } ?? rebuilt.turnStartIndex
+            liveReplyIndex = max(firstReplyIndex, index ?? rebuilt.storedItems.count)
+        }
+        if let reasoningSlotID, reasoningIndex == nil, let index = rebuilt.reasoningIndex {
+            rowAliases[rebuilt.storedItems[index].id] = reasoningSlotID
+        }
+        if next == 1 { replyPlacements.removeAll() }
 
         toolIndex = rebuilt.toolIndex
         permissionIndex = rebuilt.permissionIndex
@@ -693,7 +796,7 @@ final class SessionTimeline {
         reasoningIndex = rebuilt.reasoningIndex
         reasoningNotes = rebuilt.reasoningNotes
         turnStartIndex = rebuilt.turnStartIndex
-        turnReplyIndex = rebuilt.turnReplyIndex
+        turnEnded = rebuilt.turnEnded
         toolSeen = rebuilt.toolSeen
         planIndex = rebuilt.planIndex
         _hasContent = rebuilt._hasContent
@@ -738,6 +841,10 @@ final class SessionTimeline {
         loaded = false
         restoredOffline = false
         shrinkTask?.cancel()
+        resetTurn(at: 0)
+        rowAliases.removeAll()
+        projectedThrough = 0
+        replyPlacements.removeAll()
         replaceItems([], refreshHistory: true)
         lastSeq = 0
         historyBefore = nil
@@ -753,7 +860,6 @@ final class SessionTimeline {
         toolIndex.removeAll()
         permissionIndex.removeAll()
         messageIndex.removeAll()
-        resetTurnReasoning(at: 0)
         toolSeen.removeAll()
         planIndex = nil
         holdUntil.removeAll()
@@ -771,7 +877,6 @@ final class SessionTimeline {
         var newItems = items
         var newTasks = tasks
         var newLastSeq = lastSeq
-        var newPreview = preview
         var newStatus = status
         var itemsChanged = false
         var visibleItemsChanged = false
@@ -780,6 +885,8 @@ final class SessionTimeline {
         var permissionsChanged = false
         var repliesChanged = false
         var followUpTurnChanged = false
+        let previousPreviewID = liveReply?.id
+        let previousReasoningSlot = reasoningSlotID
 
         for e in events where e.seq > newLastSeq {
             if historyBefore != nil { windowEvents.append(e) }
@@ -788,12 +895,13 @@ final class SessionTimeline {
                 activity.note(e)
                 if trackTask(e, into: &newTasks) { tasksChanged = true }
             }
-            if apply(e, items: &newItems, preview: &newPreview, status: &newStatus, reconcilePending: reconcilePending) {
+            let promote = canPromotePreview(for: e, in: newItems, batch: events)
+            if apply(e, items: &newItems, promotePreview: promote, status: &newStatus, reconcilePending: reconcilePending) {
                 itemsChanged = true
                 if !visibleItemsChanged {
                     if case .toolCall(let call, _, _, _) = e.kind {
                         let id = toolIndex[call].map { newItems[$0].id } ?? "\(e.seq)"
-                        visibleItemsChanged = holdUntil[id].map { $0 <= Date() } ?? true
+                        visibleItemsChanged = holdUntil[id] == nil
                     } else {
                         visibleItemsChanged = true
                     }
@@ -816,18 +924,24 @@ final class SessionTimeline {
             }
             followUpTurns.record(e, replyID: replyID)
             if case .turnStarted = e.kind, followUpTurns.activeStart != previousTurn {
-                resetTurnReasoning(at: newItems.count)
+                // A hook can announce the same turn just after the user row.
+                // Keep the slot already reserved directly under that prompt.
+                let followsUser: Bool = if case .user = newItems.last { !turnEnded } else { false }
+                if !followsUser { resetTurn(at: newItems.count) }
             }
             if followUpTurns.activeStart != previousTurn || followUpTurns.replayedOutcome != previousReplayOutcome {
                 followUpTurnChanged = true
             }
         }
 
+        let slotChanged = previousPreviewID != liveReply?.id || previousReasoningSlot != reasoningSlotID
         if itemsChanged {
             // A held step doesn't change the recorded rows yet. In a long
             // conversation, rebuild once when it is revealed.
-            replaceItems(newItems, refreshHistory: visibleItemsChanged || !hadContent
+            replaceItems(newItems, refreshHistory: visibleItemsChanged || slotChanged || !hadContent
                          || newItems.count <= Self.throttledAbove)
+        } else if slotChanged {
+            projectionChanged()
         }
         if permissionsChanged { permissionsRevision &+= 1 }
         if repliesChanged {
@@ -838,7 +952,6 @@ final class SessionTimeline {
         if followUpTurnChanged { followUpTurnRevision &+= 1 }
         if tasksChanged { tasks = newTasks }
         if newLastSeq != lastSeq { lastSeq = newLastSeq }
-        if newPreview != preview { preview = newPreview }
         if newStatus != status { status = newStatus }
     }
 
@@ -856,14 +969,18 @@ final class SessionTimeline {
         shift(&toolIndex); shift(&permissionIndex); shift(&messageIndex)
         if let p = planIndex, p >= i { planIndex = p + 1 }
         if let r = reasoningIndex, r >= i { reasoningIndex = r + 1 }
-        if let r = turnReplyIndex, r >= i { turnReplyIndex = r + 1 }
+        if liveReply != nil, liveReplyIndex > i { liveReplyIndex += 1 }
     }
 
-    private func resetTurnReasoning(at start: Int) {
+    private func resetTurn(at start: Int) {
         reasoningIndex = nil
         reasoningNotes.removeAll()
+        reasoningSlotID = nil
         turnStartIndex = start
-        turnReplyIndex = nil
+        turnEnded = false
+        shrinkTask?.cancel()
+        liveReply = nil
+        lastPreview = nil
     }
 
     private func recordReasoning(_ text: String, message: String, delta: Bool, key: String,
@@ -884,29 +1001,47 @@ final class SessionTimeline {
             }
             items[i] = .reasoning(id: id, notes: notes)
         } else {
-            // The transcript can deliver its reply before the corresponding reasoning.
-            // Otherwise, place the row before any trailing tools to keep their group together.
-            var i = turnReplyIndex ?? items.count
-            if turnReplyIndex == nil {
-                while i > turnStartIndex, case .tool = items[i - 1] { i -= 1 }
+            if let reasoningSlotID { rowAliases[key] = reasoningSlotID }
+            insert(.reasoning(id: key, notes: [text]), at: turnStartIndex, in: &items)
+            if liveReply != nil, liveReplyIndex == turnStartIndex {
+                liveReplyIndex += 1
             }
-            insert(.reasoning(id: key, notes: [text]), at: i, in: &items)
-            reasoningIndex = i
+            reasoningIndex = turnStartIndex
             reasoningNotes[message] = 0
         }
         return true
     }
 
-    /// Where text the agent wrote goes when it's read from the transcript: Claude
-    /// announces a tool (by hook) just before it writes the text that came first, so
-    /// it goes above the tool calls that showed up in the last two seconds.
+    /// A hook can precede the transcript text the agent wrote just before the
+    /// tool. Only cross a tool that is still held, or one replay hasn't shown.
     private func placeForTranscriptText(at: Date, in items: [TimelineItem]) -> Int {
         var i = items.count
-        while i > 0, case .tool(_, let t) = items[i - 1],
-              let seen = toolSeen[t.call], seen >= at.addingTimeInterval(-2) {
+        let start = liveReply == nil ? turnStartIndex : liveReplyIndex
+        while i > start, case .tool(let id, let tool) = items[i - 1],
+              let seen = toolSeen[tool.call], seen >= at.addingTimeInterval(-2),
+              holdUntil[id] != nil || (!isLive && (UInt64(id) ?? 0) > projectedThrough) {
             i -= 1
         }
         return i
+    }
+
+    private func canPromotePreview(for event: Event, in items: [TimelineItem], batch: some Collection<Event>) -> Bool {
+        guard let preview, case .assistantMessage(let id, let text, _) = event.kind,
+              messageIndex[id] == nil, Self.covers(preview, in: text) else { return false }
+        // Replacing an already-recorded row would move it. Also avoid claiming
+        // text shared by several messages already known in this turn or batch.
+        for case .assistant(_, let reply, _) in items[turnStartIndex...] {
+            if Self.covers(preview, in: reply) { return false }
+        }
+        for later in batch where later.seq > event.seq {
+            switch later.kind {
+            case .userMessage, .turnStarted, .sessionStarted, .sessionEnded: return true
+            case .assistantMessage(let other, let reply, _) where other != id && Self.covers(preview, in: reply):
+                return false
+            default: break
+            }
+        }
+        return true
     }
 
     private static func unwrappedUserText(_ text: String) -> String {
@@ -917,26 +1052,17 @@ final class SessionTimeline {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func apply(_ e: Event, items: inout [TimelineItem], preview: inout String?, status: inout WorkStatus?, reconcilePending: Bool) -> Bool {
+    private func apply(_ e: Event, items: inout [TimelineItem], promotePreview: Bool,
+                       status: inout WorkStatus?, reconcilePending: Bool) -> Bool {
         let key = "\(e.seq)"
         switch e.kind {
-        case .assistantMessage, .userMessage, .permissionRequested, .turnEnded, .sessionEnded:
-            shrinkTask?.cancel()
-            preview = nil
-            if case .turnEnded = e.kind { status = nil }
-            if case .sessionEnded = e.kind { status = nil }
-        // Live, a new step is held back a moment (see `hold`) for the text written
-        // before it: that text, still showing as the preview, becomes the message in
-        // place instead of blinking out first.
-        case .toolCall where !isLive:
-            preview = nil
-        default:
-            break
-        }
-        switch e.kind {
-        // Keep the row available after the turn ends for late transcript events.
         case .sessionStarted, .sessionEnded, .userMessage:
-            resetTurnReasoning(at: items.count)
+            resetTurn(at: items.count + 1)
+        case .turnEnded:
+            // A final transcript record can still follow the turn-end hook.
+            turnEnded = true
+            shrinkTask?.cancel()
+            status = nil
         default:
             break
         }
@@ -951,6 +1077,8 @@ final class SessionTimeline {
             append(.divider(id: key, text: text, at: e.at), to: &items)
             return true
         case .sessionEnded:
+            turnEnded = true
+            status = nil
             append(.divider(id: key, text: "Session ended", at: e.at), to: &items)
             return true
         case .sharingChanged(let shared):
@@ -966,15 +1094,33 @@ final class SessionTimeline {
         case .assistantMessage(let id, let text, let delta):
             if let i = messageIndex[id], case .assistant(let iid, let old, let at) = items[i] {
                 items[i] = .assistant(id: iid, text: delta ? old + text : text, at: at)
-            } else if e.source == "transcript" {
-                let i = placeForTranscriptText(at: e.at, in: items)
+            } else {
+                let i: Int
+                if promotePreview, let live = liveReply {
+                    i = liveReplyIndex
+                    rowAliases[key] = live.id
+                    liveReply = nil
+                } else if let placement = replyPlacements[e.seq] {
+                    switch placement {
+                    case .before(let id): i = items.lastIndex(where: { $0.id == id }) ?? items.count
+                    case .beforeTool(let call):
+                        if let index = toolIndex[call], index >= turnStartIndex { i = index } else { i = items.count }
+                    case .end: i = items.count
+                    }
+                } else {
+                    i = e.source == "transcript" ? placeForTranscriptText(at: e.at, in: items) : items.count
+                }
+                if historyBefore != nil, isLive || projectedThrough > 0 {
+                    replyPlacements[e.seq] = if i == items.count {
+                        .end
+                    } else if case .tool(_, let tool) = items[i], !tool.call.isEmpty {
+                        .beforeTool(tool.call)
+                    } else {
+                        .before(items[i].id)
+                    }
+                }
                 insert(.assistant(id: key, text: text, at: e.at), at: i, in: &items)
                 messageIndex[id] = i
-                turnReplyIndex = i
-            } else {
-                messageIndex[id] = items.count
-                turnReplyIndex = items.count
-                append(.assistant(id: key, text: text, at: e.at), to: &items)
             }
             return true
         case .reasoning(let id, let text, let delta):

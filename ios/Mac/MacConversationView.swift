@@ -121,7 +121,8 @@ struct MacConversationView: View {
                             ForEach(textRows.suffix(shown)) { row in
                                 switch row {
                                 case .item(let item):
-                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent, quoteDrafts: quoteDrafts)
+                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent, quoteDrafts: quoteDrafts,
+                                                    liveReply: history.liveReply.flatMap { $0.id == item.id ? $0 : nil })
                                         .id(item.id)
                                 case .work(let id, let items):
                                     MacWorkFoldRow(
@@ -143,7 +144,8 @@ struct MacConversationView: View {
                             ForEach(displayRows.suffix(shown)) { row in
                                 switch row {
                                 case .item(let item):
-                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent, quoteDrafts: quoteDrafts)
+                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent, quoteDrafts: quoteDrafts,
+                                                    liveReply: history.liveReply.flatMap { $0.id == item.id ? $0 : nil })
                                         .id(item.id)
                                 case .tools(let id, let tools) where terminalLook:
                                     LazyVStack(alignment: .leading, spacing: 4) {
@@ -189,7 +191,6 @@ struct MacConversationView: View {
 
                         // Working indicator (in-between remarks stay in their own rows)
                         if sum?.status == .working && terminalLook {
-                            if let preview = tl.preview { ReplyText(raw: preview) }
                             TerminalCursor(agent: agent)
                         } else if sum?.status == .working {
                             HStack(alignment: .top, spacing: 8) {
@@ -202,7 +203,7 @@ struct MacConversationView: View {
                             .padding(.vertical, 4)
                         }
 
-                        if tl.isLive && !tl.hasContent && tl.pending.isEmpty {
+                        if tl.isLive && !tl.hasContent && tl.pending.isEmpty && history.liveReply == nil {
                             ContentUnavailableView(
                                 "Nothing yet",
                                 systemImage: "ellipsis.bubble",
@@ -385,6 +386,7 @@ private struct MacTimelineRow: View {
     let sessionId: String
     let agent: AgentKind
     let quoteDrafts: ComposerDrafts?
+    var liveReply: SessionTimeline.LiveReply? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.terminalLook) private var terminal
 
@@ -404,7 +406,7 @@ private struct MacTimelineRow: View {
         case .tool(_, let t) where terminal:
             TerminalToolRow(item: t, cwd: cwd, agent: agent)
         case .assistant(_, let text, _) where terminal:
-            replyText(text)
+            replyText(liveReply?.text ?? text)
         case .permission(_, let p) where terminal && p.isQuestion:
             QuestionCard(item: p, sessionId: sessionId)
         case .permission(_, let p) where terminal && p.isOpen:
@@ -427,19 +429,21 @@ private struct MacTimelineRow: View {
 
         case .assistant(_, let text, _):
             VStack(alignment: .leading, spacing: 6) {
-                replyText(text)
-                HStack(spacing: 8) {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                    } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
-                            .labelStyle(.iconOnly)
-                            .font(.caption)
+                replyText(liveReply?.text ?? text)
+                if liveReply == nil {
+                    HStack(spacing: 8) {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        } label: {
+                            Label("Copy", systemImage: "doc.on.doc")
+                                .labelStyle(.iconOnly)
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .help("Copy reply")
                     }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                    .help("Copy reply")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

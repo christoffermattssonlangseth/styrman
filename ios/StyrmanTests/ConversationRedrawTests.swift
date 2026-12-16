@@ -102,19 +102,61 @@ import UIKit
         #expect(t.latestReplyID == nil)
     }
 
-    @Test func livePreviewOnlyInvalidatesTheTail() throws {
+    @Test func previewGrowthOnlyInvalidatesTheLiveReply() throws {
         let t = try timeline(tools: SessionTimeline.throttledAbove + 10)
-        _ = t.conversationHistory
-        let history = fires({ _ = t.conversationHistory }, when: { t.showPreview("Checking") })
-        let tail = fires({ _ = t.preview }, when: { t.showPreview("Checking the retry limit") })
+        t.showPreview("Checking")
+        let live = try #require(t.conversationHistory.liveReply)
+        let history = fires({ _ = t.conversationHistory }, when: { t.showPreview("Checking the retry limit") })
+        let reply = fires({ _ = live.text }, when: { t.showPreview("Checking the retry limit again") })
         #expect(!history.fired)
-        #expect(tail.fired)
+        #expect(reply.fired)
+    }
+
+    @Test func aThrottledHandoffKeepsTheLiveRowUntilTheRecordedRowCanDraw() async throws {
+        let t = try timeline(tools: SessionTimeline.throttledAbove + 10)
+        t.showPreview("Checking the retry limit")
+        let before = t.conversationHistory
+        let live = try #require(before.liveReply)
+        let rowIDs = before.rows.map(\.id)
+        let textIDs = t.textRows(working: true).map(\.id)
+        let seq = t.lastSeq + 1
+        let body = "Checking the retry limit is complete."
+        t.apply([try event(seq, #"{"type":"assistant_message","message":"m","text":"\#(body)","mode":"final"}"#)])
+
+        let cached = t.conversationHistory
+        #expect(cached.liveReply === live)
+        #expect(cached.rows.map(\.id) == rowIDs)
+        #expect(live.text == "Checking the retry limit")
+
+        for _ in 0..<20 where t.conversationHistory.liveReply != nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let after = t.conversationHistory
+        #expect(after.liveReply == nil)
+        #expect(after.rows.map(\.id) == rowIDs)
+        #expect(t.textRows(working: true).map(\.id) == textIDs)
+        guard case .assistant(let id, let text, _)? = after.items.last else {
+            Issue.record("Expected the recorded reply in the live slot")
+            return
+        }
+        #expect(id == live.id && text == body)
+    }
+
+    @Test func theWorkingFooterDoesNotDependOnPreviewOrPendingPrompts() throws {
+        let t = try timeline(tools: 1)
+        let footer = ConversationWorkingFooter(timeline: t, agent: .claude, cwd: nil, working: true)
+        let preview = fires({ _ = footer.body }, when: { t.showPreview("Checking") })
+        let pending = fires({ _ = footer.body }, when: { _ = t.addPending("Next prompt") })
+        #expect(!preview.fired)
+        #expect(!pending.fired)
+        #expect(footer.working)
     }
 
     @Test func heldToolChangesDoNotInvalidateLongHistoryBeforeReveal() async throws {
         let t = try timeline(tools: SessionTimeline.throttledAbove + 10)
         t.isLive = true
         let count = t.conversationHistory.items.count
+        let recordedCount = t.items.count
         try await Task.sleep(for: .milliseconds(50))
         let seq = UInt64(SessionTimeline.throttledAbove + 20)
         let redraw = try fires({ _ = t.conversationHistory }, when: {
@@ -123,7 +165,7 @@ import UIKit
                 try event(seq + 1, #"{"type":"tool_call","call":"c\#(seq)","tool":{"name":"Read","kind":"read","title":"Updated","input":{}},"status":"completed"}"#),
             ])
         })
-        #expect(t.items.count == count + 1)
+        #expect(t.items.count == recordedCount + 1)
         try await Task.sleep(for: .milliseconds(350))
         #expect(!redraw.fired)
         #expect(t.conversationHistory.items.count == count)

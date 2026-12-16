@@ -8,8 +8,6 @@ import AppKit
 struct ReplyText: View {
     private let raw: String
     private let selectable: Bool
-    private let preview: Prepared?
-    private let revealed: Int?
     private let onQuote: ((String) -> Void)?
     private let sessionReply: Bool
     @Environment(\.terminalLook) private var terminal
@@ -27,22 +25,11 @@ struct ReplyText: View {
         self.selectable = selectable
         self.onQuote = onQuote
         self.sessionReply = sessionReply
-        preview = nil
-        revealed = nil
-    }
-
-    init(preview: Prepared, revealed: Int?) {
-        raw = ""
-        selectable = false
-        onQuote = nil
-        sessionReply = false
-        self.preview = preview
-        self.revealed = revealed
     }
 
     var body: some View {
-        let prepared = preview ?? Self.prepared(raw, terminal: terminal, inlineCommands: sessionReply)
-        let blocks = revealed.map(prepared.prefix) ?? prepared.blocks
+        let prepared = Self.prepared(raw, terminal: terminal, inlineCommands: sessionReply)
+        let blocks = prepared.blocks
         let capture = capture
         #if targetEnvironment(macCatalyst) || os(macOS)
         if onQuote != nil || capture != nil {
@@ -163,24 +150,18 @@ struct ReplyText: View {
         #endif
     }
 
-    fileprivate enum Block {
+    private enum Block {
         case text(AttributedString)
         case code(String)
         case table(header: [AttributedString], rows: [[AttributedString]], widths: [Int])
     }
 
-    final class Prepared {
-        fileprivate let blocks: [Block]
-        private let lengths: [Int]
-        let count: Int
+    private final class Prepared {
+        let blocks: [Block]
 
-        fileprivate init(_ blocks: [Block], lengths: [Int]) {
-            self.blocks = blocks
-            self.lengths = lengths
-            count = lengths.reduce(0, +)
-        }
+        init(_ blocks: [Block]) { self.blocks = blocks }
 
-        fileprivate var plainText: String {
+        var plainText: String {
             blocks.map { block in
                 switch block {
                 case .text(let text): String(text.characters)
@@ -191,35 +172,6 @@ struct ReplyText: View {
                     }.joined(separator: "\n")
                 }
             }.joined(separator: "\n\n")
-        }
-
-        fileprivate var hasTable: Bool {
-            blocks.contains { if case .table = $0 { true } else { false } }
-        }
-
-        /// Reveal parsed text and table rows without parsing partial Markdown.
-        fileprivate func prefix(_ count: Int) -> [Block] {
-            var remaining = count
-            var visible: [Block] = []
-            for (block, length) in zip(blocks, lengths) {
-                guard remaining > 0 else { break }
-                if remaining >= length {
-                    visible.append(block)
-                } else {
-                    switch block {
-                    case .text(let text):
-                        let end = text.characters.index(text.startIndex, offsetBy: min(remaining, text.characters.count))
-                        visible.append(.text(AttributedString(text[..<end])))
-                    case .code(let code):
-                        visible.append(.code(String(code.prefix(remaining))))
-                    case .table(let header, let rows, let widths):
-                        let rowsShown = rows.count * remaining / length
-                        visible.append(.table(header: header, rows: Array(rows.prefix(rowsShown)), widths: widths))
-                    }
-                }
-                remaining -= length
-            }
-            return visible
         }
     }
 
@@ -235,7 +187,6 @@ struct ReplyText: View {
         let key = ("\(terminal):\(inlineCommands):" + raw) as NSString
         if let cached = cache.object(forKey: key) { return cached }
         let parsed = ReplyMarkdown.blocks(raw)
-        var lengths: [Int] = []
         var blocks: [Block] = []
         for block in parsed {
             switch block {
@@ -247,30 +198,23 @@ struct ReplyText: View {
                             let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !trimmed.isEmpty else { continue }
                             let formatted = inlineProse(terminal ? terminalProse(trimmed) : trimmed, commands: inlineCommands)
-                            lengths.append(formatted.characters.count)
                             blocks.append(.text(formatted))
                         case .code(let c):
-                            lengths.append(c.count)
                             blocks.append(.code(c))
                         }
                     }
                 } else {
                     let formatted = inlineProse(terminal ? terminalProse(text) : text, commands: inlineCommands)
-                    lengths.append(formatted.characters.count)
                     blocks.append(.text(formatted))
                 }
             case .table(let header, let rows):
-                var length = header.reduce(1) { $0 + $1.count + 3 }
                 var widths = header.map(\.count)
                 for row in rows {
                     for (column, cell) in row.enumerated() {
                         let count = cell.count
                         widths[column] = max(widths[column], count)
-                        length += count + 3
                     }
-                    length += 1
                 }
-                lengths.append(length)
                 func formatCell(_ cell: String) -> AttributedString {
                     let parsed = inline(cell)
                     #if os(iOS)
@@ -281,19 +225,10 @@ struct ReplyText: View {
                 blocks.append(.table(header: header.map(formatCell), rows: rows.map { $0.map(formatCell) }, widths: widths))
             }
         }
-        let result = Prepared(blocks, lengths: lengths)
+        let result = Prepared(blocks)
         cache.setObject(result, forKey: key, cost: raw.utf8.count)
         return result
     }
-
-    static func tablePreview(_ raw: String) -> Prepared? {
-        guard raw.contains("|") else { return nil }
-        let result = prepared(raw)
-        return result.hasTable ? result : nil
-    }
-
-    /// Replies read as prose, in a serif.
-    static let prose = Font.system(.body, design: .serif)
 
     /// Inline Markdown (with file links), fenced code blocks kept as they are: read
     /// inline-only, a block became one squashed line with its language ("rust") in it.

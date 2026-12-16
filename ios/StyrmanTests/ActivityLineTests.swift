@@ -178,18 +178,34 @@ private func reasoning(_ id: String, _ text: String, mode: String = "final") -> 
         #expect(t.items == expected)
     }
 
-    @Test func lateReasoningSitsBeforeTheTranscriptReply() throws {
+    @Test func lateReasoningFillsTheSlotWithoutMovingVisibleStepsOrReplies() throws {
         let t = SessionTimeline(sessionId: "S")
         t.apply(try [
-            event(1, #"{"type":"turn_started"}"#),
-            event(2, #"{"type":"assistant_message","message":"reply","text":"Working","mode":"delta"}"#),
-            event(3, #"{"type":"turn_ended","reason":"completed"}"#),
-            event(4, reasoning("first", "First note")),
-            event(5, #"{"type":"assistant_message","message":"reply","text":"Done","mode":"final"}"#),
-            event(6, reasoning("second", "Second note")),
+            event(1, #"{"type":"user_message","text":"go","origin":{"from":"terminal"}}"#),
+            event(2, tool("first-step", "Read", "read", "Read file", "{}", status: "completed")),
         ])
-        #expect(t.items.map(\.id) == ["4", "2"])
-        #expect(t.items.first == .reasoning(id: "4", notes: ["First note", "Second note"]))
+        t.isLive = true
+        _ = t.conversationHistory
+        t.apply([try event(3, #"{"type":"assistant_message","message":"reply","text":"Working","mode":"delta"}"#)])
+        let before = t.conversationHistory.rows.map(\.id)
+        let textBefore = t.textRows(working: true).map(\.id)
+        #expect(before.count == 4)
+        #expect(before.first == "1" && before.suffix(2) == ["2", "3"])
+        if case .reasoning(_, let notes) = t.conversationHistory.items[1] {
+            #expect(notes.isEmpty)
+        } else {
+            Issue.record("Reasoning slot is missing")
+        }
+
+        t.apply(try [
+            event(4, #"{"type":"turn_ended","reason":"completed"}"#),
+            event(5, reasoning("first", "First note")),
+            event(6, #"{"type":"assistant_message","message":"reply","text":"Done","mode":"final"}"#),
+            event(7, reasoning("second", "Second note")),
+        ])
+        #expect(t.conversationHistory.rows.map(\.id) == before)
+        #expect(t.textRows(working: false).map(\.id) == textBefore)
+        #expect(t.items[1] == .reasoning(id: "5", notes: ["First note", "Second note"]))
         #expect(t.latestReply?.text == "Done")
     }
 

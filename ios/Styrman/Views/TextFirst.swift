@@ -180,6 +180,10 @@ struct ReasoningRow: View, Equatable {
         }
         .font(.footnote)
         .foregroundStyle(Theme.reasoning)
+        // Reserve the collapsed line's height before a turn's first note arrives.
+        .opacity(notes.isEmpty ? 0 : 1)
+        .accessibilityHidden(notes.isEmpty)
+        .disabled(notes.isEmpty)
     }
 }
 

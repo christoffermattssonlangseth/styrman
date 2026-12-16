@@ -195,10 +195,11 @@ struct TerminalReplyRow: View {
     let isLatest: Bool
     var quoteDrafts: ComposerDrafts? = nil
     var followUpReady = false
+    var liveReply: SessionTimeline.LiveReply? = nil
 
     var body: some View {
         ReplyView(id: id, raw: raw, agent: agent, isLatest: isLatest, quoteDrafts: quoteDrafts,
-                  followUpReady: followUpReady)
+                  followUpReady: followUpReady, liveReply: liveReply)
     }
 }
 #endif

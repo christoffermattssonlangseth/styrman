@@ -1347,15 +1347,7 @@ struct ConversationRows: View, Equatable {
                     connection.dismissPending(session: sessionId, p.id)
                 }
             }
-            if status == .working {
-                // The live reply as it streams, in both looks (it smooths text coming in;
-                // the raw preview the terminal look drew instead flickered and jumped).
-                LiveConversationTail(timeline: timeline, agent: agent, cwd: cwd)
-            }
-            if !timeline.runningTasks.isEmpty {
-                RunningTasksLink(timeline: timeline, cwd: cwd).id("tasks")
-            }
-            if timeline.isLive && !timeline.hasContent && timeline.pending.isEmpty {
+            if timeline.isLive && !timeline.hasContent && timeline.pending.isEmpty && history.liveReply == nil {
                 VStack(spacing: 6) {
                     Image(systemName: "ellipsis.bubble").font(.title2).foregroundStyle(.tertiary)
                     Text("Nothing yet").font(.headline)
@@ -1364,14 +1356,14 @@ struct ConversationRows: View, Equatable {
                 }
                 .frame(maxWidth: .infinity).padding(.top, 40)
             }
+            ConversationWorkingFooter(timeline: timeline, agent: agent, cwd: cwd, working: status == .working)
             Color.clear.frame(height: 1).id("bottom")
         }
     }
 
     private var spacing: CGFloat { terminalLook ? 5 : 12 }
 
-    /// Keep a separate layout for recorded rows so a height change in the live
-    /// tail doesn't reflow the stack containing every recorded message.
+    /// Live text has a slot in the same list and keeps that identity on confirmation.
     private func recordedRows(_ history: SessionTimeline.ConversationHistory, textRows: [TextRow]?,
                               rows: [DisplayRow], count: Int, latest: String?) -> some View {
         VStack(alignment: .leading, spacing: spacing) {
@@ -1419,10 +1411,12 @@ struct ConversationRows: View, Equatable {
     private func recordedItem(_ item: TimelineItem, history: SessionTimeline.ConversationHistory,
                               latest: String?) -> some View {
         let isNotice = if case .notice = item { true } else { false }
+        let recordedID = history.recordedIDs[item.id] ?? item.id
         return TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
-                           latestReplyId: item.id == latest ? latest : nil,
+                           latestReplyId: recordedID == latest ? latest : nil,
                            openAsks: isNotice ? history.openAsks : [], exchanges: isNotice ? history.exchanges : [],
-                           quoteDrafts: quoteDrafts, followUpReady: item.id == followUpReplyId)
+                           quoteDrafts: quoteDrafts, followUpReady: recordedID == followUpReplyId,
+                           recordedID: history.recordedIDs[item.id], liveReply: history.liveReply.flatMap { $0.id == item.id ? $0 : nil })
             .equatable().id(item.id)
     }
 }
@@ -1469,6 +1463,8 @@ struct TimelineRow: View, Equatable {
     var exchanges: [PeerExchange] = []
     var quoteDrafts: ComposerDrafts? = nil
     var followUpReady = false
+    var recordedID: String? = nil
+    var liveReply: SessionTimeline.LiveReply? = nil
     @Environment(\.terminalLook) private var terminal
     /// Optional: the steps sheet ("Running") draws these rows too, without it.
     @Environment(Machines.self) private var machines: Machines?
@@ -1476,7 +1472,8 @@ struct TimelineRow: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool {
         guard a.item == b.item, a.cwd == b.cwd, a.sessionId == b.sessionId, a.agent == b.agent,
               a.latestReplyId == b.latestReplyId, a.openAsks == b.openAsks, a.exchanges == b.exchanges,
-              a.quoteDrafts === b.quoteDrafts, a.followUpReady == b.followUpReady else { return false }
+              a.quoteDrafts === b.quoteDrafts, a.followUpReady == b.followUpReady,
+              a.recordedID == b.recordedID, a.liveReply === b.liveReply else { return false }
         // PermissionItem equality tracks request identity and open/closed state.
         // A rendered row also needs the tool details, answers and resolution.
         if case .permission(_, let x) = a.item, case .permission(_, let y) = b.item {
@@ -1530,12 +1527,14 @@ struct TimelineRow: View, Equatable {
                 }
             }
         case .assistant(let id, let text, _) where terminal:
-            TerminalReplyRow(id: id, raw: text, agent: agent, isLatest: id == latestReplyId,
-                             quoteDrafts: quoteDrafts, followUpReady: followUpReady)
+            let replyID = recordedID ?? id
+            TerminalReplyRow(id: replyID, raw: text, agent: agent, isLatest: replyID == latestReplyId,
+                             quoteDrafts: quoteDrafts, followUpReady: followUpReady, liveReply: liveReply)
                 .environment(\.replySessionId, sessionId)
         case .assistant(let id, let text, _):
-            ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, sessionId: sessionId,
-                      quoteDrafts: quoteDrafts, followUpReady: followUpReady)
+            let replyID = recordedID ?? id
+            ReplyView(id: replyID, raw: text, agent: agent, isLatest: replyID == latestReplyId, sessionId: sessionId,
+                      quoteDrafts: quoteDrafts, followUpReady: followUpReady, liveReply: liveReply)
         case .reasoning(_, let notes):
             ReasoningRow(notes: notes).equatable()
         case .tool(_, let tool) where terminal:
@@ -1601,6 +1600,7 @@ struct ReplyView: View {
     var sessionId: String = ""
     var quoteDrafts: ComposerDrafts? = nil
     var followUpReady = false
+    var liveReply: SessionTimeline.LiveReply? = nil
     @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     @Environment(\.replySessionId) private var envSessionId
     @State private var speaker = Speaker.shared
@@ -1609,8 +1609,9 @@ struct ReplyView: View {
     @Environment(\.terminalLook) private var terminal
 
     var body: some View {
-        let playing = speaker.speakingId == id
+        let playing = liveReply == nil && speaker.speakingId == id
         let tint = Theme.color(for: agent)
+        let raw = liveReply?.text ?? self.raw
         let parsed = NextSteps.split(raw)
         let displayText = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : raw
         let sid = sessionId.isEmpty ? envSessionId : sessionId
@@ -1627,52 +1628,56 @@ struct ReplyView: View {
             ReplyText(raw: displayText, selectable: true, sessionReply: true, onQuote: quoteDrafts.map { drafts in
                 { drafts.stageQuote($0, for: sid) }
             })
-            // Under every reply, as in the Claude app (a long-press selects text).
-            HStack(spacing: 2) {
-                ActionIcon(
-                    symbol: copied ? "checkmark" : "doc.on.doc",
-                    label: copied ? "Copied" : "Copy",
-                    tint: copied ? tint : .secondary
-                ) {
-                    UIPasteboard.general.string = displayText
-                    copied = true
-                    Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
-                }
-                ActionIcon(
-                    symbol: playing ? "stop.fill" : "speaker.wave.2",
-                    label: playing ? "Stop reading" : "Read aloud",
-                    tint: playing ? tint : .secondary,
-                    animating: playing
-                ) {
-                    speaker.toggle(displayText, id: id, agent: agent)
-                }
-                #if os(iOS) && !targetEnvironment(macCatalyst)
-                if let quoteDrafts {
-                    ActionIcon(symbol: "quote.opening", label: "Quote", tint: .secondary) {
-                        quoteDrafts.stageQuote(ReplyText.quoteText(displayText, terminal: terminal), for: sid)
+            .allowsHitTesting(liveReply == nil)
+            .accessibilityHint(liveReply == nil ? "" : "\(agent.displayName) is writing")
+            if liveReply == nil {
+                // Under every reply, as in the Claude app (a long-press selects text).
+                HStack(spacing: 2) {
+                    ActionIcon(
+                        symbol: copied ? "checkmark" : "doc.on.doc",
+                        label: copied ? "Copied" : "Copy",
+                        tint: copied ? tint : .secondary
+                    ) {
+                        UIPasteboard.general.string = displayText
+                        copied = true
+                        Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
                     }
-                }
-                #endif
-            }
-            .padding(.leading, -8)
-
-            if followUpReady {
-                Label("Follow-up ready", systemImage: "text.bubble")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.quaternary.opacity(0.5), in: Capsule())
-            }
-
-            if showSteps {
-                NextStepsBar(steps: parsed.steps, agent: agent) { step in
-                    if let connection, !sid.isEmpty, connection.sendPrompt(session: sid, text: step) {
-                        withAnimation(.snappy(duration: 0.2)) { pickedFor = raw }
+                    ActionIcon(
+                        symbol: playing ? "stop.fill" : "speaker.wave.2",
+                        label: playing ? "Stop reading" : "Read aloud",
+                        tint: playing ? tint : .secondary,
+                        animating: playing
+                    ) {
+                        speaker.toggle(displayText, id: id, agent: agent)
                     }
+                    #if os(iOS) && !targetEnvironment(macCatalyst)
+                    if let quoteDrafts {
+                        ActionIcon(symbol: "quote.opening", label: "Quote", tint: .secondary) {
+                            quoteDrafts.stageQuote(ReplyText.quoteText(displayText, terminal: terminal), for: sid)
+                        }
+                    }
+                    #endif
                 }
-                .padding(.top, 2)
-                .transition(.opacity)
+                .padding(.leading, -8)
+
+                if followUpReady {
+                    Label("Follow-up ready", systemImage: "text.bubble")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.quaternary.opacity(0.5), in: Capsule())
+                }
+
+                if showSteps {
+                    NextStepsBar(steps: parsed.steps, agent: agent) { step in
+                        if let connection, !sid.isEmpty, connection.sendPrompt(session: sid, text: step) {
+                            withAnimation(.snappy(duration: 0.2)) { pickedFor = raw }
+                        }
+                    }
+                    .padding(.top, 2)
+                    .transition(.opacity)
+                }
             }
         }
         .padding(.leading, playing ? 12 : 0)
@@ -3608,149 +3613,31 @@ final class GesturePin {
     }
 }
 
-/// Keep streamed text and work status updates out of the conversation history.
-private struct LiveConversationTail: View {
+/// The last conversation slot, after messages and pending prompts.
+struct ConversationWorkingFooter: View {
     let timeline: SessionTimeline
     let agent: AgentKind
-    var cwd: String? = nil
+    let cwd: String?
+    let working: Bool
 
     var body: some View {
-        let preview = timeline.preview
-        if timeline.pending.isEmpty || preview != nil {
-            // Only text still streaming: a remark already written stays in its own
-            // row in the conversation (Text First keeps it), never a second copy here.
-            if let text = preview {
-                LivePreviewRow(text: text, agent: agent, sessionId: timeline.sessionId).id("preview")
-            }
-            if timeline.status != nil || preview == nil {
-                WorkingRow(status: timeline.status, since: timeline.statusAt,
-                           thinkingSince: timeline.thinkingSince, agent: agent,
-                           timeline: timeline, cwd: cwd).id("status")
-            }
-        }
-    }
-}
-
-struct LivePreviewRow: View {
-    let text: String
-    let agent: AgentKind
-    var sessionId = ""
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var chunk: Chunk?
-    @State private var revealed = 0
-
-    private struct Chunk {
-        let source: String
-        let formatted: AttributedString
-        let plain: String
-        let count: Int
-        let table: ReplyText.Prepared?
-    }
-
-    private struct RevealInput: Equatable {
-        let text: String
-        let reduceMotion: Bool
-    }
-
-    @Environment(\.terminalLook) private var terminal
-    @Environment(\.terminalFont) private var terminalFont
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            // Drawn as the reply will be once it's done, so it doesn't change look.
-
-            VStack(alignment: .leading, spacing: 0) {
-                if let chunk {
-                    if let table = chunk.table {
-                        ReplyText(preview: table, revealed: reduceMotion ? nil : revealed)
-                    } else {
-                        Text(Self.reveal(chunk.formatted, upTo: reduceMotion ? chunk.count : revealed))
-                            .font(terminal ? terminalFont : ReplyText.prose).lineSpacing(terminal ? 2 : 3)
-                    }
+        let count = timeline.runningTasks.count
+        if working || count > 0 {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if working {
+                    WorkingRow(status: timeline.status, since: timeline.statusAt,
+                               thinkingSince: timeline.thinkingSince, agent: agent,
+                               timeline: timeline, cwd: cwd).id("status")
+                }
+                if count > 0 {
+                    RunningTasksLink(timeline: timeline, cwd: cwd, count: count)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .id("tasks")
                 }
             }
+            .padding(.top, working ? 0 : 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .foregroundStyle(Theme.textPrimary.opacity(0.85))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentTransition(.identity)
-        .accessibilityLabel("\(agent.displayName) is writing: \(chunk?.plain ?? "")")
-        .task(id: RevealInput(text: text, reduceMotion: reduceMotion)) {
-            let current: Chunk
-            if let chunk, chunk.source == text {
-                current = chunk
-            } else {
-                let formatted = Self.formatted(text)
-                let plain = String(formatted.characters)
-                let table = ReplyText.tablePreview(text)
-                current = Chunk(source: text, formatted: formatted, plain: plain,
-                                count: table?.count ?? plain.count, table: table)
-                revealed = chunk == nil ? Self.resume(Self.shown[sessionId], now: plain) : min(revealed, current.count)
-                chunk = current
-            }
-            if reduceMotion {
-                revealed = current.count
-                Self.shown[sessionId] = (current.plain, current.plain.count)
-            } else {
-                await flow(current)
-            }
-        }
-    }
-
-    /// How far each session's preview got: (its text, characters shown).
-    static var shown: [String: (text: String, count: Int)] = [:]
-
-    /// Where to pick up `now` after showing `before`: as far as before if it's the
-    /// same reply (its opening matches), from the start if it's another one.
-    static func resume(_ before: (text: String, count: Int)?, now: String) -> Int {
-        guard let before else { return 0 }
-        let same = before.text.commonPrefix(with: now).count
-        return same >= min(20, now.count, before.text.count) && same > 0 ? min(before.count, now.count) : 0
-    }
-
-    /// The preview's Markdown (bold, italic, code: what the Mac read off the
-    /// terminal's formatting), or the text as it is.
-    /// Drawn exactly as the finished reply will be (fenced code kept), so it doesn't change look.
-    static func formatted(_ text: String) -> AttributedString { ReplyText.inline(text) }
-
-    static func plain(_ text: String) -> String { String(formatted(text).characters) }
-
-    /// The first `n` characters of `full`, its last few words dimmed.
-    static func reveal(_ full: AttributedString, upTo n: Int) -> AttributedString {
-        let end = full.characters.index(full.startIndex, offsetBy: min(n, full.characters.count))
-        var shown = AttributedString(full[full.startIndex..<end])
-        let fresh = split(String(shown.characters)).1.count
-        let from = shown.characters.index(shown.endIndex, offsetBy: -fresh)
-        shown[from..<shown.endIndex].foregroundColor = .secondary
-        return shown
-    }
-
-    /// Reveal the rest at a pace that catches up in about half a second (the time
-    /// to the next chunk), never slower than a quick reader.
-    private func flow(_ chunk: Chunk) async {
-        let tick = 1.0 / 20
-        let total = chunk.count
-        while !Task.isCancelled, revealed < total {
-            let behind = Double(total - revealed)
-            let step = max(1, Int((max(60, behind / 0.5) * tick).rounded()))
-            revealed = min(total, revealed + step)
-            Self.shown[sessionId] = (chunk.plain, min(revealed, chunk.plain.count))
-            try? await Task.sleep(for: .seconds(tick))
-        }
-    }
-
-    /// The text up to its last few words, and those words (shown dimmed).
-    static func split(_ s: String) -> (String, String) {
-        var words = 0
-        var i = s.endIndex
-        while i > s.startIndex {
-            let j = s.index(before: i)
-            if s[j] == " " || s[j] == "\n" {
-                words += 1
-                if words == 4 { break }
-            }
-            i = j
-        }
-        return (String(s[..<i]), String(s[i...]))
     }
 }
 
@@ -4244,17 +4131,15 @@ extension EnvironmentValues {
 struct RunningTasksLink: View {
     let timeline: SessionTimeline
     let cwd: String?
+    let count: Int
     @State private var open = false
 
     var body: some View {
-        let n = timeline.runningTasks.count
         Button { open = true } label: {
-            Text(n == 1 ? "1 running task" : "\(n) running tasks").underline()
+            Text(count == 1 ? "1 running task" : "\(count) running tasks").underline()
         }
         .buttonStyle(.plain)
         .foregroundStyle(.blue)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 4)
         .conversationSheet(isPresented: $open) { BackgroundTasksSheet(timeline: timeline, cwd: cwd) }
     }
 }

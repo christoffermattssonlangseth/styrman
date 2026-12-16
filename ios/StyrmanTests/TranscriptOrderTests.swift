@@ -47,21 +47,82 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         guard case .assistant = t.items.last else { Issue.record("text should stay last"); return }
     }
 
-    /// The reply being written shows until the real message arrives, and a finished
-    /// reply redrawn on the Mac's screen doesn't come back as a preview.
-    @Test func previewUntilTheMessageArrives() throws {
+    @Test func previewBecomesTheRecordedRowInBothLooks() throws {
         let t = SessionTimeline(sessionId: "S")
         t.showPreview("Lighthouses trace their origins")
-        #expect(t.preview == "Lighthouses trace their origins")
+        let live = try #require(t.conversationHistory.liveReply)
+        let before = t.conversationHistory.rows.map(\.id)
+        #expect(before == [live.id])
+        #expect(t.textRows(working: true).map(\.id) == before)
         t.showPreview("Lighthouses trace their origins to antiquity, when")
-        #expect(t.preview?.hasSuffix("when") == true)
+        #expect(live.text.hasSuffix("when"))
+        #expect(t.latestReply == nil, "only recorded replies trigger speech")
+
+        let reply = "Lighthouses trace their origins to **antiquity**, when builders raised towers."
         t.apply([try event(1, ms: 5_000, source: "transcript",
-                           #"{"type":"assistant_message","message":"m1","text":"Lighthouses trace their origins to antiquity, when builders raised towers.","mode":"final"}"#)])
-        #expect(t.preview == nil)
+                           #"{"type":"assistant_message","message":"m1","text":"\#(reply)","mode":"final"}"#)])
+        let recorded = t.conversationHistory
+        #expect(recorded.liveReply == nil)
+        #expect(recorded.items == [.assistant(id: live.id, text: reply, at: Date(timeIntervalSince1970: 5))])
+        #expect(recorded.rows.map(\.id) == before)
+        #expect(t.textRows(working: true).map(\.id) == before)
+        #expect(recorded.recordedIDs[live.id] == "1")
+        #expect(t.latestReplyID == "1")
+
         t.showPreview("Lighthouses trace their origins to antiquity, when builders raised towers.")
         #expect(t.preview == nil, "no echo of what's already there")
-        t.showPreview(nil)
-        #expect(t.preview == nil)
+    }
+
+    @Test func aReplyCanTakeOverAfterTurnEndAndGrowUnderTheSameID() throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.showPreview("Checking the logs")
+        let live = try #require(t.conversationHistory.liveReply)
+        t.apply([try event(1, ms: 1_000, #"{"type":"turn_ended","reason":"completed"}"#)])
+        #expect(t.conversationHistory.liveReply === live)
+        t.apply([try event(2, ms: 1_100, #"{"type":"assistant_message","message":"m","text":"Checking the logs now","mode":"delta"}"#)])
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.conversationHistory.rows.map(\.id) == [live.id])
+        t.apply([try event(3, ms: 1_200, #"{"type":"assistant_message","message":"m","text":" finished.","mode":"delta"}"#)])
+        #expect(t.conversationHistory.rows.map(\.id) == [live.id])
+        #expect(t.latestReply?.text == "Checking the logs now finished.")
+    }
+
+    @Test func anAmbiguousOpeningStaysLiveUntilTheNextTurn() throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.showPreview("Checking the logs")
+        let live = try #require(t.conversationHistory.liveReply)
+        t.apply(try [
+            event(1, ms: 5_000, #"{"type":"assistant_message","message":"m1","text":"Checking the logs for warnings.","mode":"final"}"#),
+            event(2, ms: 5_100, #"{"type":"assistant_message","message":"m2","text":"Checking the logs for errors.","mode":"final"}"#),
+            event(3, ms: 5_200, #"{"type":"turn_ended","reason":"completed"}"#),
+        ])
+        #expect(t.conversationHistory.liveReply === live)
+        #expect(t.conversationHistory.rows.map(\.id) == [live.id, "1", "2"])
+        t.apply([try event(4, ms: 6_000, #"{"type":"turn_started"}"#)])
+        #expect(t.conversationHistory.liveReply == nil)
+        t.showPreview("Checking the logs")
+        #expect(t.preview == "Checking the logs", "a previous turn's words can be repeated")
+        #expect(t.conversationHistory.liveReply?.id != live.id)
+    }
+
+    @Test func pagingKeepsThePromotedRowAtItsLivePosition() async throws {
+        let t = SessionTimeline(sessionId: "S")
+        let user = try event(2, ms: 2_000, #"{"type":"user_message","text":"go","origin":{"from":"terminal"}}"#)
+        t.acceptWindow([user, try event(3, ms: 3_000, tool)], from: 2, through: 3)
+        t.isLive = true
+        t.showPreview("The step passed.")
+        let live = try #require(t.conversationHistory.liveReply)
+        let order = t.conversationHistory.rows.map(\.id)
+        t.apply([try event(4, ms: 3_100, source: "transcript",
+                           #"{"type":"assistant_message","message":"m","text":"The step passed.","mode":"final"}"#)])
+        #expect(t.conversationHistory.rows.map(\.id) == order)
+        #expect(order.suffix(2) == ["3", live.id])
+
+        let earlier = try event(1, ms: 1_000, #"{"type":"session_started","start":"new"}"#)
+        let prepended = await t.prependHistory([earlier], before: 2, next: 1)
+        #expect(prepended)
+        #expect(t.conversationHistory.rows.map(\.id) == ["1"] + order)
+        #expect(t.latestReplyID == "4")
     }
 
     /// A long message from the phone comes back from Claude rewrapped as a paste:
@@ -232,9 +293,8 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         try await Task.sleep(for: .milliseconds(1_200))
         #expect(t.preview == long, "it came back: the shorter one never showed")
         t.showPreview(nil)
-        #expect(t.preview == long)
-        for _ in 0..<30 where t.preview != nil { try await Task.sleep(for: .milliseconds(100)) }
-        #expect(t.preview == nil, "gone for real after a moment")
+        try await Task.sleep(for: .milliseconds(1_200))
+        #expect(t.preview == long, "missing samples never retire displayed text")
     }
 
     /// Live, a step that starts while its text still shows as the preview doesn't
@@ -245,27 +305,40 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         t.showPreview("I'll read the notes first.")
         t.apply([try event(1, ms: 2_000, tool)])
         #expect(t.preview == "I'll read the notes first.")
-        #expect(!t.shownItems.contains { if case .tool = $0 { true } else { false } }, "the step waits")
+        let liveID = try #require(t.conversationHistory.liveReply?.id)
+        #expect(!t.conversationHistory.rows.contains { $0.id == "1" }, "the step waits")
         t.apply([try event(2, ms: 1_900, source: "transcript",
                            #"{"type":"assistant_message","message":"m1","text":"I'll read the notes first.","mode":"final"}"#)])
         #expect(t.preview == nil)
-        for _ in 0..<30 where t.shownItems.count < 2 { try await Task.sleep(for: .milliseconds(100)) }
-        let kinds = t.shownItems.map { item -> String in
-            switch item { case .assistant: "assistant"; case .tool: "tool"; default: "other" }
+        #expect(t.conversationHistory.rows.last?.id == liveID)
+        for _ in 0..<30 where t.conversationHistory.rows.last?.id != "1" {
+            try await Task.sleep(for: .milliseconds(100))
         }
-        #expect(kinds == ["assistant", "tool"])
+        #expect(t.conversationHistory.rows.map(\.id).suffix(2) == [liveID, "1"])
     }
 
-    /// If no text comes, the preview left from before the step goes when it shows.
-    @Test func aLeftoverPreviewGoesWhenTheStepShows() async throws {
+    @Test func anUnmatchedPreviewSurvivesToolReleaseAndALateRemarkGoesAfterTheTool() async throws {
         let t = SessionTimeline(sessionId: "S")
         t.isLive = true
-        t.showPreview("Checking.")
+        t.showPreview("Checking the original input.")
+        let live = try #require(t.conversationHistory.liveReply)
         t.apply([try event(1, ms: 2_000, tool)])
-        // The step is held back 1.3 s; on a busy test machine the release can run
-        // late, so wait for it rather than a fixed time.
-        for _ in 0..<30 where t.preview != nil { try await Task.sleep(for: .milliseconds(100)) }
-        #expect(t.preview == nil)
+        for _ in 0..<30 where !t.conversationHistory.rows.contains(where: { $0.id == "1" }) {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let visible = t.conversationHistory.rows.map(\.id)
+        #expect(visible.suffix(2) == [live.id, "1"])
+        t.apply([try event(2, ms: 2_100, source: "transcript",
+                           #"{"type":"assistant_message","message":"m","text":"Checking the output instead.","mode":"final"}"#)])
+        t.showStatus(nil)
+        t.showPreview(nil)
+        #expect(t.conversationHistory.rows.map(\.id) == visible + ["2"])
+        #expect(t.conversationHistory.liveReply === live)
+        #expect(t.preview == "Checking the original input.")
+
+        t.showPreview("Now running the verification against the fixture.")
+        #expect(t.preview == "Now running the verification against the fixture.")
+        #expect(t.conversationHistory.liveReply?.id != live.id)
     }
 
     /// A command left running in the background counts until Claude says it's done;

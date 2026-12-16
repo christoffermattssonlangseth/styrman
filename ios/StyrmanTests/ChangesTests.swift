@@ -165,38 +165,6 @@ import Testing
     }
 }
 
-struct FlowingPreviewTests {
-    @Test func theLastFewWordsAreTheFreshOnes() {
-        let (settled, fresh) = LivePreviewRow.split("Yes, everything is fine. The one thing left")
-        #expect(settled == "Yes, everything is fine. ")
-        #expect(fresh == "The one thing left")
-        #expect(LivePreviewRow.split("Hi") == ("", "Hi"))
-        #expect(LivePreviewRow.split("") == ("", ""))
-    }
-}
-
-struct FormattedPreviewTests {
-    @Test func markersNeverShowWhileRevealing() {
-        let full = LivePreviewRow.formatted("Run `git status` for a **clean baseline** first.")
-        #expect(String(full.characters) == "Run git status for a clean baseline first.")
-        // Half-way through the bold words: no stray `**`.
-        let half = LivePreviewRow.reveal(full, upTo: 28)
-        #expect(String(half.characters) == "Run git status for a clean b")
-        #expect(LivePreviewRow.plain("a **b") == "a **b") // unclosed: as it is
-    }
-}
-
-struct PreviewResumeTests {
-    @Test @MainActor func theSameReplyCarriesOnAndANewOneStartsOver() {
-        let before = (text: "Keeping a git history tidy starts with small commits.", count: 40)
-        #expect(LivePreviewRow.resume(before, now: "Keeping a git history tidy starts with small commits. Then") == 40)
-        #expect(LivePreviewRow.resume(before, now: "All five commands ran one at a time.") == 0)
-        #expect(LivePreviewRow.resume(nil, now: "Anything") == 0)
-        // Shorter now (a reading that missed the end): no further than it goes.
-        #expect(LivePreviewRow.resume(before, now: "Keeping a git history tidy") == 26)
-    }
-}
-
 struct PreviewEchoTests {
     @Test func aReplyAlreadyHereIsNotShownAgainAsAPreview() {
         let said = "## Summary\n\nThe project is a **small harbour project** split across `note1.md` and `note2.md`."

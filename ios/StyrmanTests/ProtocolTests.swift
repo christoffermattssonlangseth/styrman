@@ -1052,10 +1052,9 @@ struct FixesTests {
     @Test func liveReplyKeepsCodeBlocks() {
         let text = "Done.\n\n```rust\nfn a() {\n    b()\n}\n```\nReady."
         #expect(ReplyText.fenceParts(text) == [.prose("Done.\n"), .code("fn a() {\n    b()\n}"), .prose("Ready.")])
-        let shown = String(LivePreviewRow.formatted(text).characters)
+        let shown = String(ReplyText.inline(text).characters)
         #expect(shown.contains("fn a() {\n    b()\n}"))
         #expect(!shown.contains("rust"))
-        #expect(String(ReplyText.inline(text).characters) == shown, "finished and live replies look the same")
         #expect(ReplyText.fenceParts("x\n```\nhalf") == [.prose("x"), .code("half")])
     }
 
