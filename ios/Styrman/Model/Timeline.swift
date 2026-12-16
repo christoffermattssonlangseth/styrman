@@ -68,6 +68,7 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
     case divider(id: String, text: String, at: Date)
     case user(id: String, text: String, fromPhone: Bool, at: Date)
     case assistant(id: String, text: String, at: Date)
+    case reasoning(id: String, notes: [String])
     case tool(id: String, ToolItem)
     case permission(id: String, PermissionItem)
     case plan(id: String, [PlanEntry])
@@ -80,7 +81,7 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
         switch self {
         case .divider(let id, _, _), .user(let id, _, _, _), .assistant(let id, _, _), .tool(let id, _),
              .permission(let id, _), .plan(let id, _), .notice(let id, _, _, _), .file(let id, _),
-             .checks(let id, _): id
+             .checks(let id, _), .reasoning(let id, _): id
         }
     }
 }
@@ -433,6 +434,10 @@ final class SessionTimeline {
     @ObservationIgnored private var toolIndex: [String: Int] = [:]
     @ObservationIgnored private var permissionIndex: [String: Int] = [:]
     @ObservationIgnored private var messageIndex: [String: Int] = [:]
+    @ObservationIgnored private var reasoningIndex: Int?
+    @ObservationIgnored private var reasoningNotes: [String: Int] = [:]
+    @ObservationIgnored private var turnStartIndex = 0
+    @ObservationIgnored private var turnReplyIndex: Int?
     /// When each tool call first showed up (to place text read from the transcript).
     @ObservationIgnored private var toolSeen: [String: Date] = [:]
     @ObservationIgnored private var planIndex: Int?
@@ -648,6 +653,7 @@ final class SessionTimeline {
         toolIndex.removeAll()
         permissionIndex.removeAll()
         messageIndex.removeAll()
+        resetTurnReasoning(at: 0)
         toolSeen.removeAll()
         planIndex = nil
         holdUntil.removeAll()
@@ -703,6 +709,9 @@ final class SessionTimeline {
                 replyID = nil
             }
             followUpTurns.record(e, replyID: replyID)
+            if case .turnStarted = e.kind, followUpTurns.activeStart != previousTurn {
+                resetTurnReasoning(at: newItems.count)
+            }
             if followUpTurns.activeStart != previousTurn || followUpTurns.replayedOutcome != previousReplayOutcome {
                 followUpTurnChanged = true
             }
@@ -741,6 +750,46 @@ final class SessionTimeline {
         func shift(_ d: inout [String: Int]) { for (k, v) in d where v >= i { d[k] = v + 1 } }
         shift(&toolIndex); shift(&permissionIndex); shift(&messageIndex)
         if let p = planIndex, p >= i { planIndex = p + 1 }
+        if let r = reasoningIndex, r >= i { reasoningIndex = r + 1 }
+        if let r = turnReplyIndex, r >= i { turnReplyIndex = r + 1 }
+    }
+
+    private func resetTurnReasoning(at start: Int) {
+        reasoningIndex = nil
+        reasoningNotes.removeAll()
+        turnStartIndex = start
+        turnReplyIndex = nil
+    }
+
+    private func recordReasoning(_ text: String, message: String, delta: Bool, key: String,
+                                 in items: inout [TimelineItem]) -> Bool {
+        let noteIndex = reasoningNotes[message]
+        // Redacted reasoning reaches the app as empty text. Preserve spacing in
+        // continuations of a visible note.
+        guard !text.isEmpty,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (delta && noteIndex != nil)
+        else { return false }
+
+        if let i = reasoningIndex, case .reasoning(let id, var notes) = items[i] {
+            if let noteIndex {
+                notes[noteIndex] = delta ? notes[noteIndex] + text : text
+            } else {
+                reasoningNotes[message] = notes.count
+                notes.append(text)
+            }
+            items[i] = .reasoning(id: id, notes: notes)
+        } else {
+            // The transcript can deliver its reply before the corresponding reasoning.
+            // Otherwise, place the row before any trailing tools to keep their group together.
+            var i = turnReplyIndex ?? items.count
+            if turnReplyIndex == nil {
+                while i > turnStartIndex, case .tool = items[i - 1] { i -= 1 }
+            }
+            insert(.reasoning(id: key, notes: [text]), at: i, in: &items)
+            reasoningIndex = i
+            reasoningNotes[message] = 0
+        }
+        return true
     }
 
     /// Where text the agent wrote goes when it's read from the transcript: Claude
@@ -768,6 +817,13 @@ final class SessionTimeline {
         // place instead of blinking out first.
         case .toolCall where !isLive:
             preview = nil
+        default:
+            break
+        }
+        switch e.kind {
+        // Keep the row available after the turn ends for late transcript events.
+        case .sessionStarted, .sessionEnded, .userMessage:
+            resetTurnReasoning(at: items.count)
         default:
             break
         }
@@ -806,11 +862,15 @@ final class SessionTimeline {
                 let i = placeForTranscriptText(at: e.at, in: items)
                 insert(.assistant(id: key, text: text, at: e.at), at: i, in: &items)
                 messageIndex[id] = i
+                turnReplyIndex = i
             } else {
                 messageIndex[id] = items.count
+                turnReplyIndex = items.count
                 append(.assistant(id: key, text: text, at: e.at), to: &items)
             }
             return true
+        case .reasoning(let id, let text, let delta):
+            return recordReasoning(text, message: id, delta: delta, key: key, in: &items)
         case .toolCall(let call, let tool, let status, let output):
             let item = ToolItem(call: call, tool: tool, status: status, output: output)
             if !call.isEmpty, let i = toolIndex[call], case .tool(let iid, _) = items[i] {
@@ -862,7 +922,7 @@ final class SessionTimeline {
         case .error(let message, _):
             append(.notice(id: key, text: message, warning: true), to: &items)
             return true
-        case .turnStarted, .turnEnded, .reasoning, .unknown, .taskEnded:
+        case .turnStarted, .turnEnded, .unknown, .taskEnded:
             return false
         }
     }

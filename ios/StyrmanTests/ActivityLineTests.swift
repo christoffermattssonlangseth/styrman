@@ -3,8 +3,8 @@ import Testing
 import SwiftUI
 @testable import Styrman
 
-private func event(_ seq: UInt64, _ kind: String) throws -> Event {
-    let json = #"{"session":"S","seq":\#(seq),"at_ms":1764000000000,"source":"transcript","kind":\#(kind)}"#
+private func event(_ seq: UInt64, _ kind: String, source: String = "transcript") throws -> Event {
+    let json = #"{"session":"S","seq":\#(seq),"at_ms":1764000000000,"source":"\#(source)","kind":\#(kind)}"#
     return try JSONDecoder().decode(Event.self, from: Data(json.utf8))
 }
 
@@ -120,8 +120,77 @@ private func reasoning(_ id: String, _ text: String, mode: String = "final") -> 
         #expect(t.turnTools().count == 1)
         let shown = ActivityPanel<EmptyView>.sections(todos: t.activity.todos, thought: t.activity.thought, stepCount: t.turnTools().count)
         #expect(shown.todos && shown.thought && shown.steps)
-        // Reasoning adds no row to the conversation (the plan row was there before).
-        #expect(t.items.count == 3)
+        #expect(t.items.contains(.reasoning(id: "3", notes: ["Look at the output"])))
+    }
+
+    @Test func historyKeepsOneReasoningRowPerTurn() throws {
+        let t = SessionTimeline(sessionId: "S")
+        let start = #"{"type":"turn_started"}"#
+        let end = #"{"type":"turn_ended","reason":"completed"}"#
+        t.apply(try [
+            event(1, start),
+            event(2, tool("first-step", "Read", "read", "Read file", "{}", status: "completed")),
+            event(3, reasoning("redacted", "")),
+            event(4, reasoning("first", "First note")),
+            event(5, reasoning("blank", " \n ")),
+        ])
+        #expect(t.items.first == .reasoning(id: "4", notes: ["First note"]))
+
+        t.apply(try [
+            event(6, tool("second-step", "Read", "read", "Read another file", "{}", status: "completed")),
+            event(7, reasoning("second", "Second note")),
+            event(8, #"{"type":"assistant_message","message":"reply","text":"Done","mode":"final"}"#, source: "hook"),
+            event(9, end),
+            event(10, start),
+            event(11, reasoning("first", "Next turn")),
+            event(12, end),
+            event(13, start),
+            event(14, reasoning("redacted", "")),
+            event(15, end),
+        ])
+        #expect(t.items.map(\.id) == ["4", "2", "6", "8", "11"])
+        #expect(t.items.first == .reasoning(id: "4", notes: ["First note", "Second note"]))
+        #expect(t.items.last == .reasoning(id: "11", notes: ["Next turn"]))
+        #expect(t.conversationHistory.rows.map(\.id) == ["4", "2", "8", "11"])
+        #expect(t.textRows(working: false).map(\.id) == ["4", "2", "8", "11"])
+    }
+
+    @Test func reasoningReplayKeepsTheRowAndContinuesStreamedNotes() throws {
+        let t = SessionTimeline(sessionId: "S")
+        let cached = try [
+            event(1, #"{"type":"user_message","text":"go","origin":{"from":"terminal"}}"#),
+            event(2, reasoning("first", "Look at ", mode: "delta")),
+        ]
+        let live = try [
+            event(3, reasoning("first", "the parser", mode: "delta")),
+            event(4, reasoning("second", "Check the output")),
+            event(5, reasoning("first", "Look at the parser.", mode: "final")),
+        ]
+        t.restoreHistory(cached)
+        t.apply(cached + live)
+        t.apply(cached + live)
+        #expect(t.items.map(\.id) == ["1", "2"])
+        #expect(t.items.last == .reasoning(id: "2", notes: ["Look at the parser.", "Check the output"]))
+
+        let expected = t.items
+        t.resetHistory()
+        t.apply(cached + live)
+        #expect(t.items == expected)
+    }
+
+    @Test func lateReasoningSitsBeforeTheTranscriptReply() throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.apply(try [
+            event(1, #"{"type":"turn_started"}"#),
+            event(2, #"{"type":"assistant_message","message":"reply","text":"Working","mode":"delta"}"#),
+            event(3, #"{"type":"turn_ended","reason":"completed"}"#),
+            event(4, reasoning("first", "First note")),
+            event(5, #"{"type":"assistant_message","message":"reply","text":"Done","mode":"final"}"#),
+            event(6, reasoning("second", "Second note")),
+        ])
+        #expect(t.items.map(\.id) == ["4", "2"])
+        #expect(t.items.first == .reasoning(id: "4", notes: ["First note", "Second note"]))
+        #expect(t.latestReply?.text == "Done")
     }
 
     @Test func firstLineStripsMarkdownMarks() {

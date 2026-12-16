@@ -450,6 +450,9 @@ private struct MacTimelineRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+        case .reasoning(_, let notes):
+            ReasoningRow(notes: notes).equatable()
+
         case .notice(_, let text, let warning, _):
             HStack(spacing: 6) {
                 Image(systemName: warning ? "exclamationmark.triangle" : "info.circle")

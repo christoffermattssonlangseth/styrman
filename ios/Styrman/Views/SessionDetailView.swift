@@ -1427,6 +1427,8 @@ struct TimelineRow: View, Equatable {
         case .assistant(let id, let text, _):
             ReplyView(id: id, raw: text, agent: agent, isLatest: id == latestReplyId, sessionId: sessionId,
                       quoteDrafts: quoteDrafts, followUpReady: followUpReady)
+        case .reasoning(_, let notes):
+            ReasoningRow(notes: notes).equatable()
         case .tool(_, let tool) where terminal:
             TerminalToolRow(item: tool, cwd: cwd, agent: agent)
         case .tool(_, let tool):

@@ -158,9 +158,49 @@ enum TextRow: Identifiable {
         case .assistant(_, _, let at), .user(_, _, _, let at), .divider(_, _, let at),
              .notice(_, _, _, let at):
             return at > .distantPast ? at : nil
-        case .tool, .permission, .plan, .file, .checks:
+        case .tool, .permission, .plan, .file, .checks, .reasoning:
             return nil
         }
+    }
+}
+
+/// One expandable line for the reasoning recorded during a turn.
+struct ReasoningRow: View, Equatable {
+    let notes: [String]
+    @State private var expanded = false
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.notes == b.notes }
+
+    var body: some View {
+        let title = notes.count == 1 ? "Reasoning" : "Reasoning · \(notes.count) notes"
+        VStack(alignment: .leading, spacing: 6) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.medium))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .frame(width: 16)
+                    Text(title).lineLimit(1).layoutPriority(1)
+                    if !expanded, let first = notes.first {
+                        Text(String(first.prefix(while: { !$0.isNewline })))
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+
+            if expanded {
+                Text(notes.joined(separator: "\n\n"))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(Theme.textSecondary)
     }
 }
 
