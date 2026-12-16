@@ -664,6 +664,7 @@ mod tests {
             model: None,
             shared: true,
             worker: false,
+            notify_replies: false,
             status: SessionStatus::Waiting,
             checkout_activity: None,
             created_ms: 100,

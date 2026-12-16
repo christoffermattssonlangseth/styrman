@@ -495,6 +495,18 @@ pub fn notification_for(
     details: bool,
     turn_took: Option<Duration>,
 ) -> Option<Notification> {
+    notification_for_event(kind, session, agent, repo, details, turn_took, false)
+}
+
+fn notification_for_event(
+    kind: &EventKind,
+    session: &SessionId,
+    agent: &str,
+    repo: &str,
+    details: bool,
+    turn_took: Option<Duration>,
+    notify_every_reply: bool,
+) -> Option<Notification> {
     let title = format!("{agent} · {repo}");
     match kind {
         EventKind::SharingChanged { shared: true } => Some(Notification {
@@ -570,7 +582,7 @@ pub fn notification_for(
             if *reason == TurnEndReason::Interrupted {
                 return None;
             }
-            if !failed && turn_took.is_none_or(|d| d < MIN_TURN_FOR_PUSH) {
+            if !failed && !notify_every_reply && turn_took.is_none_or(|d| d < MIN_TURN_FOR_PUSH) {
                 return None;
             }
             let body = if failed {
@@ -935,7 +947,10 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
             EventKind::SharingChanged { .. } => summary.helper_of.is_some(),
             _ => false,
         };
-        if quiet {
+        let notify_every_reply = summary.notify_replies
+            && matches!(&ev.kind, EventKind::TurnEnded { reason, .. }
+                if !matches!(reason, TurnEndReason::Interrupted | TurnEndReason::Failed));
+        if quiet && !notify_every_reply {
             continue;
         }
         let repo = summary
@@ -955,18 +970,27 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
         } else {
             None
         };
-        let Some(mut n) = notification_for(&ev.kind, &ev.session, agent, &repo, false, took) else {
+        let notification = |details| {
+            notification_for_event(
+                &ev.kind,
+                &ev.session,
+                agent,
+                &repo,
+                details,
+                took,
+                notify_every_reply,
+            )
+        };
+        let Some(mut n) = notification(false) else {
             continue;
         };
         if matches!(ev.kind, EventKind::TurnEnded { .. }) {
             n.request = Some(format!("turn-{}", ev.seq));
         }
-        let detailed = notification_for(&ev.kind, &ev.session, agent, &repo, true, took).map(
-            |mut detailed| {
-                detailed.request.clone_from(&n.request);
-                detailed
-            },
-        );
+        let detailed = notification(true).map(|mut detailed| {
+            detailed.request.clone_from(&n.request);
+            detailed
+        });
         // A recurring job's session: named after the job, not its worktree folder.
         let (mut n, mut detailed) = (n, detailed);
         if let Some((job, repo_name)) = daemon.job_of_session(&ev.session) {
@@ -1019,8 +1043,15 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
                 }
             });
         } else {
+            // The session setting only widens delivery to phones. Slack keeps its
+            // usual turn-length and peer-reply filters.
+            let notify_slack =
+                !quiet && (!notify_every_reply || took.is_some_and(|d| d >= MIN_TURN_FOR_PUSH));
             tokio::spawn(async move {
-                d.push_to_devices_with_details(&n, detailed.as_ref(), false)
+                if notify_slack {
+                    d.push_to_slack(&n, detailed.as_ref());
+                }
+                d.push_to_devices_filtered(&n, detailed.as_ref(), notify_every_reply, |_| true)
                     .await;
             });
         }

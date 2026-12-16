@@ -9,6 +9,45 @@ use styr_core::ipc::{Request, Response};
 use styr_core::phone::{AllowRule, ClientMsg, ServerMsg};
 
 #[test]
+fn notify_replies_wire_shape_is_additive() {
+    let update = json!({
+        "type": "session_updated",
+        "session": {"id":"S", "agent":"claude", "native_id":"n", "shared":true,
+                    "status":"waiting", "created_ms":0, "updated_ms":0, "last_seq":0}
+    });
+    let ServerMsg::SessionUpdated { mut session } = serde_json::from_value(update).unwrap() else {
+        panic!("expected session update")
+    };
+    assert!(!session.notify_replies);
+    let off = serde_json::to_value(ServerMsg::SessionUpdated {
+        session: session.clone(),
+    })
+    .unwrap();
+    assert!(off["session"].get("notify_replies").is_none());
+    session.notify_replies = true;
+    let on = serde_json::to_value(ServerMsg::SessionUpdated { session }).unwrap();
+    assert_eq!(on["session"]["notify_replies"], true);
+    assert!(matches!(
+        serde_json::from_value(on).unwrap(),
+        ServerMsg::SessionUpdated { session } if session.notify_replies
+    ));
+
+    let msg = json!({"type":"set_notify_replies", "session":"S", "on":true});
+    assert_eq!(
+        serde_json::to_value(ClientMsg::SetNotifyReplies {
+            session: "S".into(),
+            on: true
+        })
+        .unwrap(),
+        msg
+    );
+    assert!(matches!(
+        serde_json::from_value(msg).unwrap(),
+        ClientMsg::SetNotifyReplies { session, on: true } if session.as_str() == "S"
+    ));
+}
+
+#[test]
 fn checkout_activity_is_additive() {
     let legacy = json!({
         "type": "session_updated",

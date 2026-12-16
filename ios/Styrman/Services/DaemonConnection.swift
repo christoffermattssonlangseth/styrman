@@ -185,6 +185,7 @@ final class DaemonConnection {
     private(set) var checkpoints: [String: [CheckpointInfo]] = [:]
     private(set) var checkpointsSupported = true
     private(set) var resumeSupported = false
+    private(set) var notifyRepliesSupported = false
     /// You may open a terminal of your own on this machine (the owner; in team mode,
     /// approvers too when the owner allows it).
     private(set) var shellSupported = false
@@ -905,8 +906,9 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported):
             self.checkoutPeersSupported = checkoutPeersSupported
+            self.notifyRepliesSupported = notifyRepliesSupported
             self.projectsSupported = projectsSupported
             projects = []
             self.shellSupported = shellSupported
@@ -1645,6 +1647,11 @@ final class DaemonConnection {
         guard state == .connected else { return }
         pipelinePaused = paused
         send(.setPipelinePaused(paused: paused))
+    }
+
+    func setNotifyReplies(_ session: String, on: Bool) {
+        guard state == .connected, notifyRepliesSupported else { return }
+        send(.setNotifyReplies(session: session, on: on))
     }
 
     /// Mark or unmark a session as taking queued tasks from the pipeline.

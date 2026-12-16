@@ -362,6 +362,15 @@ pub enum Request {
         session: SessionId,
         name: String,
     },
+    /// Read or change the calling session's finished-turn notifications.
+    NotifyReplies {
+        #[serde(default)]
+        session: Option<SessionId>,
+        #[serde(default)]
+        launch_id: Option<String>,
+        #[serde(default)]
+        on: Option<bool>,
+    },
     /// Quit these sessions' agents, as the phone's End does.
     EndSessions {
         ids: Vec<SessionId>,
@@ -760,6 +769,9 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
+    NotifyReplies {
+        on: bool,
+    },
     TaskTokenCreated {
         token: String,
         signing_key: String,
@@ -1226,6 +1238,8 @@ pub struct SessionSummary {
     pub shared: bool,
     #[serde(default)]
     pub worker: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_replies: bool,
     pub status: SessionStatus,
     /// Advisory activity scoped to the phone receiving this summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]

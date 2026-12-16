@@ -2004,6 +2004,7 @@ impl Connection {
                 shell_supported: self.daemon.check(&self.device, Need::Shell, None).is_ok(),
                 projects_supported: true,
                 checkout_peers_supported: true,
+                notify_replies_supported: true,
                 pending_requests: self.daemon.phone_pending_requests(&sessions)?,
             },
         )
@@ -2855,6 +2856,16 @@ impl Connection {
             ClientMsg::SetPipelinePaused { paused } => {
                 self.task_reply(tx, self.daemon.set_pipeline_paused(paused))
                     .await
+            }
+            ClientMsg::SetNotifyReplies { session, on } => {
+                // The session refresh sends SessionUpdated to every phone that can see it.
+                action_reply(
+                    tx,
+                    self.daemon
+                        .notify_replies(&session, Some(on), true)
+                        .map(|_| ()),
+                )
+                .await
             }
             ClientMsg::SetWorker { session, on } => {
                 self.task_reply(tx, self.daemon.set_worker(&session, on))
@@ -3742,6 +3753,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::ProposeNote { .. } => (Need::Propose, None, ""),
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
+        | ClientMsg::SetNotifyReplies { session, .. }
         | ClientMsg::ReopenSession { session }
         | ClientMsg::SetAutoFresh { session, .. }
         | ClientMsg::FreshSession { session }
@@ -3852,6 +3864,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::ReopenSession { session } => {
             (AuditKind::StartSession, "reopened".into(), Some(session))
         }
+        ClientMsg::SetNotifyReplies { session, on } => (
+            AuditKind::Prompt,
+            format!("notify replies: {on}"),
+            Some(session),
+        ),
         ClientMsg::SetAutoFresh {
             session, enabled, ..
         } => (

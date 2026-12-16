@@ -435,6 +435,10 @@ pub enum ClientMsg {
     SetPipelinePaused {
         paused: bool,
     },
+    SetNotifyReplies {
+        session: SessionId,
+        on: bool,
+    },
     SetWorker {
         session: SessionId,
         on: bool,
@@ -884,6 +888,8 @@ pub enum ServerMsg {
         projects_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         checkout_peers_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notify_replies_supported: bool,
         /// Open permissions and questions in shared sessions. This snapshot does
         /// not advance a session's history cursor.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

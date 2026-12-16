@@ -208,6 +208,56 @@ fn append(daemon: &Daemon, name: &str, count: usize) -> u64 {
 }
 
 #[tokio::test(start_paused = true)]
+async fn phone_sets_notify_replies_and_it_survives_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let id = server.daemon.set_sharing(&native("replies"), true).unwrap();
+    let mut phone = server.connect().await;
+    assert!(matches!(
+        phone.recv().await,
+        ServerMsg::Hello {
+            notify_replies_supported: true,
+            ..
+        }
+    ));
+    let ServerMsg::Sessions { sessions } = phone.recv().await else {
+        panic!("expected sessions")
+    };
+    assert_eq!(sessions.len(), 1);
+    assert!(!sessions[0].notify_replies);
+    for on in [true, false, true] {
+        phone
+            .send(json!({"type":"set_notify_replies", "session":id, "on":on}))
+            .await;
+        assert!(matches!(
+            phone.recv().await,
+            ServerMsg::SessionUpdated { session } if session.id == id && session.notify_replies == on
+        ));
+    }
+    drop(phone);
+    server.stop().await;
+
+    let server = Server::open(&db);
+    let mut phone = server.connect().await;
+    assert!(matches!(phone.recv().await, ServerMsg::Hello { .. }));
+    assert!(matches!(
+        phone.recv().await,
+        ServerMsg::Sessions { sessions } if sessions.iter().any(|s| s.id == id && s.notify_replies)
+    ));
+    assert!(server.daemon.forget_session(&id).unwrap());
+    drop(phone);
+    server.stop().await;
+    let store = Store::open(&db).unwrap();
+    assert!(
+        store
+            .meta(&format!("notify_replies.{id}"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn session_update_burst_sends_one_final_summary() {
     let home = tempfile::tempdir().unwrap();
     let server = Server::open(&Paths::in_dir(home.path()).db);

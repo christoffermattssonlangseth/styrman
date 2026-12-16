@@ -162,10 +162,27 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         if allowed { UIApplication.shared.registerForRemoteNotifications() }
     }
 
-    // Foreground: styrd doesn't push to a connected app, but show anything that arrives.
+    nonisolated static func suppressForegroundNotification(
+        category: String, originalCategory: String?, isShowingSession: Bool
+    ) -> Bool {
+        let finished = originalCategory.map { $0 == "TURN" }
+            ?? (category == "TURN" || category == "TURN_REPLY" || category.hasPrefix("TURN_STEPS_"))
+        return finished && isShowingSession
+    }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)
         async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        let content = notification.request.content
+        let category = content.categoryIdentifier
+        let session = content.userInfo["session"] as? String
+        let machine = content.userInfo["machine"] as? String
+        let originalCategory = content.userInfo["original_category"] as? String
+        let isShowingSession = await MainActor.run {
+            session.map { machines?.showsForegroundConversation($0, machine: machine) == true } ?? false
+        }
+        return Self.suppressForegroundNotification(
+            category: category, originalCategory: originalCategory, isShowingSession: isShowingSession
+        ) ? [] : [.banner, .list, .sound]
     }
 
     // The completion-handler form, called back on the main thread: with the async

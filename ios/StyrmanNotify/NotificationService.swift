@@ -158,6 +158,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 if let b, b.status == "waiting" {
                     if unchanged.categoryIdentifier == "TURN", let line = b.line { content.body = line }
                     if b.acceptsPrompts == true {
+                        content.userInfo["original_category"] = unchanged.categoryIdentifier
                         content.categoryIdentifier = "TURN_REPLY"
                         // It ended with options: each a button (sent as your reply).
                         if let steps = b.nextSteps, !steps.isEmpty {

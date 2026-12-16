@@ -13,6 +13,7 @@ struct SessionDetailView: View {
     /// The boat and crew strip over the conversation: off when a FamilyHost draws
     /// them itself (so they stay still while the conversation changes).
     var familyHeader = true
+    @State private var foregroundConversationId = UUID()
     @State private var speaker = Speaker.shared
     /// Hands-free replies and dictation for this session (off until switched on here).
     @State private var walk: WalkMode?
@@ -283,6 +284,7 @@ struct SessionDetailView: View {
         }
 
         .onAppear {
+            syncForegroundConversation()
             syncWatch()
             // Wake the Mac's voice now, so a reply read aloud starts without a wait.
             if speaker.autoRead { Task { await speaker.refreshMac() } }
@@ -293,6 +295,7 @@ struct SessionDetailView: View {
         }
         #endif
         .onChange(of: sessionId) { _, _ in
+            syncForegroundConversation()
             walk?.turnOff()
             speaker.stop()
             shown = Self.firstRows
@@ -315,16 +318,19 @@ struct SessionDetailView: View {
         // Opened before its machine was known (a notification as the app starts):
         // follow it on the machine that turned out to have it.
         .onChange(of: ObjectIdentifier(connection)) { _, _ in
+            syncForegroundConversation()
             walk?.turnOff()
             syncWatch()
         }
         .onChange(of: scenePhase) { _, phase in
+            syncForegroundConversation()
             if phase != .active { walk?.takeOver() }
         }
         .onChange(of: timeline.isLive, initial: true) { _, live in
             if live, baseline == nil { baseline = .some(latestReplyId) }
         }
         .onDisappear {
+            machines.foregroundConversations.removeValue(forKey: foregroundConversationId)
             walk?.turnOff()
             if let prev = watchedTarget {
                 prev.connection.unwatch(prev.id)
@@ -346,6 +352,11 @@ struct SessionDetailView: View {
         .modifier(walkTriggers(summary: summary, timeline: timeline, replyId: latestReplyId, permission: permission))
         .environment(\.restoreConversationFocus, focusRestorer)
         .onAppear { focusRestorer.action = { composerFocusGeneration += 1 } }
+    }
+
+    private func syncForegroundConversation() {
+        machines.foregroundConversations[foregroundConversationId] = scenePhase == .active
+            ? (sessionId, connection.credentials?.deviceId) : nil
     }
 
     private func syncWatch() {
@@ -884,6 +895,13 @@ struct SessionDetailView: View {
                         }
                     }
                     Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }
+                    if connection.state == .connected, connection.notifyRepliesSupported, !connection.isDemo {
+                        Toggle(isOn: Binding(get: { summary.notifyReplies }, set: { on in
+                            connection.setNotifyReplies(sessionId, on: on)
+                        })) {
+                            Label("Notify on every reply", systemImage: "bell")
+                        }
+                    }
                     if !connection.isDemo {
                         Toggle(isOn: Binding(get: { speaker.autoRead }, set: { on in
                             speaker.autoRead = on

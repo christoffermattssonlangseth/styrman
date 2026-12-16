@@ -411,6 +411,13 @@ struct MacMainView: View {
                 renameText = s.name ?? ""
                 appState.renaming = s
             }
+            if conn.state == .connected, conn.notifyRepliesSupported, !conn.isDemo {
+                Toggle(isOn: Binding(get: { s.notifyReplies }, set: { on in
+                    conn.setNotifyReplies(s.id, on: on)
+                })) {
+                    Label("Notify on every reply", systemImage: "bell")
+                }
+            }
             PinProjectButton(path: s.cwd, connection: conn)
             if let cwd = s.cwd, MacHelpers.localFolderExists(cwd) {
                 Divider()

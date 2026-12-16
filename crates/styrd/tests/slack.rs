@@ -208,6 +208,7 @@ fn slack_notifications_and_phone_push_are_independent() {
 
             share(&daemon, "main");
             share(&daemon, "quiet");
+            share(&daemon, "replies");
             ingest(&daemon, "main", ended(TurnEndReason::Failed));
             quiet(&mut slack_rx).await;
 
@@ -225,10 +226,14 @@ fn slack_notifications_and_phone_push_are_independent() {
                 common::recv(&mut ws).await,
                 ServerMsg::Hello { .. }
             ));
-            assert!(matches!(
-                common::recv(&mut ws).await,
-                ServerMsg::Sessions { .. }
-            ));
+            let ServerMsg::Sessions { sessions } = common::recv(&mut ws).await else {
+                panic!("expected sessions");
+            };
+            let replies = sessions
+                .into_iter()
+                .find(|s| s.native_id == "replies")
+                .unwrap()
+                .id;
 
             config.write(dir).unwrap();
             assert_eq!(
@@ -297,6 +302,55 @@ fn slack_notifications_and_phone_push_are_independent() {
             .await;
             common::send(&mut ws, json!({"type": "get_usage"})).await;
             while !matches!(common::recv(&mut ws).await, ServerMsg::Usage { .. }) {}
+            common::send(
+                &mut ws,
+                json!({"type": "set_notify_replies", "session": replies, "on": true}),
+            )
+            .await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(
+                        common::recv(&mut ws).await,
+                        ServerMsg::SessionUpdated { session } if session.id == replies && session.notify_replies
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("phone got the updated reply notification setting");
+            ingest(&daemon, "replies", EventKind::TurnStarted { turn: None });
+            sleep(Duration::from_secs(1)).await;
+            ingest(&daemon, "replies", ended(TurnEndReason::EndTurn));
+            let relay = take(&mut relay_rx, Duration::from_secs(5)).await;
+            assert_eq!(relay["session"], replies.as_str());
+            assert_eq!(relay["category"], "TURN");
+            assert_eq!(relay["collapse_id"], format!("turn-{replies}"));
+            assert_eq!(relay["body"], "Finished, waiting for you");
+            quiet(&mut slack_rx).await;
+
+            common::send(
+                &mut ws,
+                json!({"type": "set_notifications", "on": true, "finished": false}),
+            )
+            .await;
+            common::send(&mut ws, json!({"type": "get_usage"})).await;
+            while !matches!(common::recv(&mut ws).await, ServerMsg::Usage { .. }) {}
+            ingest(&daemon, "replies", EventKind::TurnStarted { turn: None });
+            ingest(&daemon, "replies", ended(TurnEndReason::EndTurn));
+            assert!(
+                timeout(Duration::from_millis(350), relay_rx.recv())
+                    .await
+                    .is_err()
+            );
+
+            common::send(
+                &mut ws,
+                json!({"type": "set_notifications", "on": true, "finished": true}),
+            )
+            .await;
+            common::send(&mut ws, json!({"type": "get_usage"})).await;
+            while !matches!(common::recv(&mut ws).await, ServerMsg::Usage { .. }) {}
             ws.close(None).await.unwrap();
             timeout(Duration::from_secs(5), async {
                 while let Some(Ok(message)) = ws.next().await {
@@ -308,6 +362,16 @@ fn slack_notifications_and_phone_push_are_independent() {
             .await
             .expect("phone connection did not close");
             drop(ws);
+
+            ingest(&daemon, "quiet", EventKind::TurnStarted { turn: None });
+            sleep(Duration::from_secs(1)).await;
+            ingest(&daemon, "quiet", ended(TurnEndReason::EndTurn));
+            ingest(&daemon, "replies", ended(TurnEndReason::Interrupted));
+            assert!(
+                timeout(Duration::from_millis(350), relay_rx.recv())
+                    .await
+                    .is_err()
+            );
 
             ingest(&daemon, "main", ended(TurnEndReason::Failed));
             let rejected = take(&mut slack_rx, Duration::from_secs(5)).await;

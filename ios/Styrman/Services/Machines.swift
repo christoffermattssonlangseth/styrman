@@ -110,6 +110,14 @@ final class Machines {
     }
     /// The session currently open in the Mac window's detail column (used by menu bar commands).
     var activeSessionId: String?
+    @ObservationIgnored var foregroundConversations: [UUID: (session: String, machine: String?)] = [:]
+
+    func showsForegroundConversation(_ session: String, machine: String?) -> Bool {
+        foregroundConversations.values.contains {
+            $0.session == session && (machine == nil || $0.machine == machine)
+        }
+    }
+
     /// Menu-bar command for the session list and detail pane on the Mac (bumping `id` so repeats fire).
     enum MacCommand: Equatable, Sendable {
         case newSession

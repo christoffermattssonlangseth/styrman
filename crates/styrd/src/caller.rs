@@ -631,6 +631,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notify_replies_ipc_respects_caller_identity() {
+        let (_root, daemon) = daemon();
+        let own = session(&daemon, "own");
+        let other = session(&daemon, "other");
+        let request = |session, hint: Option<&str>, on| Request::NotifyReplies {
+            session,
+            launch_id: hint.map(str::to_owned),
+            on,
+        };
+
+        assert!(matches!(
+            daemon
+                .handle_from_peer(request(None, Some("own"), Some(true)), Some(AGENT))
+                .await,
+            Response::NotifyReplies { on: true }
+        ));
+        assert!(daemon.summary(&own).unwrap().unwrap().notify_replies);
+        refused(
+            daemon
+                .handle_from_peer(request(None, Some("other"), Some(true)), Some(AGENT))
+                .await,
+            "does not belong",
+        );
+        refused(
+            daemon
+                .handle_from_peer(
+                    request(Some(other.clone()), Some("own"), Some(true)),
+                    Some(AGENT),
+                )
+                .await,
+            "only the owner",
+        );
+        refused(
+            daemon
+                .handle_from_peer(request(Some(other.clone()), None, Some(true)), Some(AGENT))
+                .await,
+            "only the owner",
+        );
+        assert!(!daemon.summary(&other).unwrap().unwrap().notify_replies);
+        assert!(matches!(
+            daemon
+                .handle_from_peer(request(None, Some("own"), None), Some(AGENT))
+                .await,
+            Response::NotifyReplies { on: true }
+        ));
+        assert!(matches!(
+            daemon
+                .handle_from_peer(request(Some(other.clone()), None, Some(true)), Some(OWNER))
+                .await,
+            Response::NotifyReplies { on: true }
+        ));
+        assert!(daemon.summary(&other).unwrap().unwrap().notify_replies);
+    }
+
+    #[tokio::test]
     async fn only_the_bound_launch_can_supply_agent_identity() {
         let (root, daemon) = daemon();
         let own = session(&daemon, "own");

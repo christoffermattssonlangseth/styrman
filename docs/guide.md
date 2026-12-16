@@ -78,6 +78,8 @@ Approval notifications get **Allow once** and **Deny** buttons (long-press the n
 
 Every notification is made specific the same way: the subtitle is your latest message to that session (so two Codex sessions in one folder read differently), and the body is the command it wants to run or the first line of its reply. All of that comes from the Mac over Tailscale, never through Apple or the relay.
 
+Turn on **Notify on every reply** in a shared session’s menu or run `styr notify-replies on` from that session (`off` or `status` also work, and the owner can pass `--session <id>`). Finished turns of any length can then push to connected devices with **When a turn finishes** enabled, and the app skips the banner while that conversation is on screen.
+
 ### Slack notifications
 
 Create a Slack app from scratch, add the `chat:write` bot scope under **OAuth & Permissions**, and install it in your workspace. Invite the bot to the channel and copy the channel ID and the bot token. [Slack app dashboard](https://api.slack.com/apps).
@@ -402,8 +404,8 @@ On the phone:
   - Without the alias, an idle Claude still wakes up and answers, and busy sessions get it as soon as they finish.
 - **Notifications:**
   - *Needs your approval* arrives if a permission is still unanswered after 8 s.
-  - *Finished* arrives for turns of 30 s or more.
-  - Ordinary request and turn notifications are suppressed while the app is open. A still-unanswered approval or question gets one review reminder after 3 minutes by default; change the interval in Settings.
+  - *Finished* arrives for turns of 30 s or more by default.
+  - Ordinary request and turn notifications are suppressed while the app is open unless the session has opted into **Notify on every reply** for finished turns. A still-unanswered approval or question gets one review reminder after 3 minutes by default; change the interval in Settings.
   - The waiting bar shows the oldest connected request, its age and agent, plus a shortcut to the Inbox when more are waiting. Review opens the existing session review screen; the bar itself never decides a request. On the native Mac, the menu bar icon also shows the count.
   - Tapping a notification opens the session.
   - Notifications say only "Claude · repo" (or agy, Codex) unless you run `styr push details on`.

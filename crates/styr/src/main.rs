@@ -365,6 +365,13 @@ enum Cmd {
         /// The name; leave out to clear it.
         name: Vec<String>,
     },
+    /// Turn notifications for every reply on or off, or show their status.
+    NotifyReplies {
+        #[arg(value_enum)]
+        action: NotifyRepliesAction,
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// End sessions: quit their agents, as the phone's End does (history is kept)
     End {
         /// Session ids (the ID column of `styr status`).
@@ -802,6 +809,13 @@ fn absolute_folder(folder: Option<std::path::PathBuf>) -> Result<std::path::Path
         Some(p) => std::env::current_dir()?.join(p),
         None => std::env::current_dir()?,
     })
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum NotifyRepliesAction {
+    On,
+    Off,
+    Status,
 }
 
 fn launch_id() -> Option<String> {
@@ -1582,6 +1596,23 @@ fn main() -> Result<()> {
                     format!("named \"{name}\"")
                 }
             );
+        }
+        Cmd::NotifyReplies { action, session } => {
+            let session = session.as_deref().map(resolve_session).transpose()?;
+            let on = match action {
+                NotifyRepliesAction::On => Some(true),
+                NotifyRepliesAction::Off => Some(false),
+                NotifyRepliesAction::Status => None,
+            };
+            let Response::NotifyReplies { on } = call(Request::NotifyReplies {
+                session,
+                launch_id: launch_id(),
+                on,
+            })?
+            else {
+                bail!("unexpected notify-replies response");
+            };
+            println!("{}", if on { "on" } else { "off" });
         }
         Cmd::End { ids } => {
             let mut targets = Vec::new();

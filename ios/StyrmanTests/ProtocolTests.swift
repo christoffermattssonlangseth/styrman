@@ -15,6 +15,34 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 }
 
 @Suite struct ProtocolTests {
+    @Test func notifyRepliesIsAdditive() throws {
+        let off = #"{"id":"S","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0}"#
+        let on = #"{"id":"S","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0,"notify_replies":true}"#
+        #expect(try decode(SessionSummary.self, off).notifyReplies == false)
+        #expect(try decode(SessionSummary.self, on).notifyReplies)
+
+        let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","notify_replies_supported":true}"#)
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, let supported) = hello else {
+            Issue.record("Expected hello")
+            return
+        }
+        #expect(supported)
+
+        let encoded = try JSONEncoder().encode(ClientMsg.setNotifyReplies(session: "S", on: false))
+        let wire = try JSONDecoder().decode([String: JSONValue].self, from: encoded)
+        #expect(wire == ["type": .string("set_notify_replies"), "session": .string("S"), "on": .bool(false)])
+    }
+
+    @Test func finishedTurnBannerIsSuppressedOnlyForTheConversationOnScreen() {
+        #expect(AppDelegate.suppressForegroundNotification(category: "TURN", originalCategory: nil, isShowingSession: true))
+        #expect(AppDelegate.suppressForegroundNotification(category: "TURN_REPLY", originalCategory: "TURN", isShowingSession: true))
+        #expect(AppDelegate.suppressForegroundNotification(category: "TURN_STEPS_123", originalCategory: "TURN", isShowingSession: true))
+        #expect(!AppDelegate.suppressForegroundNotification(category: "TURN", originalCategory: nil, isShowingSession: false))
+        #expect(!AppDelegate.suppressForegroundNotification(category: "TURN_FAILED", originalCategory: nil, isShowingSession: true))
+        #expect(!AppDelegate.suppressForegroundNotification(category: "TURN_REPLY", originalCategory: "TURN_FAILED", isShowingSession: true))
+        #expect(!AppDelegate.suppressForegroundNotification(category: "PERMISSION", originalCategory: nil, isShowingSession: true))
+    }
+
     @Test func checkoutActivityDecodesAndFormatsTheWarning() throws {
         let legacy = #"{"id":"idle","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0}"#
         #expect(try decode(SessionSummary.self, legacy).checkoutActivity == nil)
@@ -153,20 +181,21 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func serverMessagesDecode() throws {
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac"}"#)
-        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _) = hello else { Issue.record("not hello"); return }
+        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _, let notifyRepliesSupported) = hello else { Issue.record("not hello"); return }
         #expect(!resumeSupported)
+        #expect(!notifyRepliesSupported)
         #expect((p, d, h) == (1, "D", "mac"))
         #expect(w.isEmpty, "warnings are optional")
         #expect(!usageSupported)
         let warned = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","warnings":["Claude Code 2.2.0 hasn't been checked"]}"#)
-        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
         #expect(w2.count == 1)
         let fp = String(repeating: "ab", count: 32)
         let lanHello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","lan_urls":["wss://192.168.1.20:4720/v1/ws","wss://8.8.8.8:4720/v1/ws","ws://10.0.0.2:4720/v1/ws"],"lan_cert":"\#(fp)"}"#)
-        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
         #expect(lan?.urls.map(\.absoluteString) == ["wss://192.168.1.20:4720/v1/ws"], "only wss on private addresses")
         #expect(lan?.cert == fp)
-        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _) = hello else { return }
+        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _, _) = hello else { return }
         #expect(none == nil)
         let sessions = try decode(ServerMsg.self, #"""
         {"type":"sessions","sessions":[{"id":"01S","agent":"claude","native_id":"abc","cwd":"/Users/dev/work/styrman",

@@ -1395,6 +1395,12 @@ impl Daemon {
     fn summary_of(inner: &Inner, rec: SessionRecord) -> SessionSummary {
         let mut s = Self::summary_base(inner, rec);
         Self::load_summary_metadata(&inner.store, &mut s);
+        s.notify_replies = inner
+            .store
+            .meta(&format!("notify_replies.{}", s.id))
+            .ok()
+            .flatten()
+            .is_some();
         s
     }
 
@@ -1435,6 +1441,7 @@ impl Daemon {
             model: rec.model,
             shared: rec.shared,
             worker: rec.worker,
+            notify_replies: false,
             status,
             checkout_activity: None,
             created_ms: rec.created_ms,
@@ -1524,6 +1531,13 @@ impl Daemon {
                 Some((id, serde_json::from_str(&v).ok()?))
             })
             .collect();
+        let notify_replies: HashSet<SessionId> = g
+            .store
+            .meta_with_prefix("notify_replies.")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(key, _)| Some(SessionId::from(key.strip_prefix("notify_replies.")?)))
+            .collect();
         let successors: HashMap<String, String> = g
             .store
             .meta_with_prefix("fresh_successor.")
@@ -1596,6 +1610,7 @@ impl Daemon {
                     return None;
                 }
                 s.name = r.name;
+                s.notify_replies = notify_replies.contains(&s.id);
                 autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_default());
                 s.checks = checks.remove(&s.id);
                 s.ladder = r.ladder;
@@ -1856,6 +1871,7 @@ impl Daemon {
                 .delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))?;
             for prefix in [
                 "auto_fresh",
+                "notify_replies",
                 "long_warning",
                 "long_dismissed",
                 "fresh_pending",
@@ -2338,6 +2354,32 @@ impl Daemon {
             .filter(|s| s.shared)
             .context("unknown session")?;
         self.rename(session, name)
+    }
+
+    /// Read or change the setting under the same lock used to forget sessions.
+    pub(crate) fn notify_replies(
+        &self,
+        session: &SessionId,
+        on: Option<bool>,
+        shared_only: bool,
+    ) -> Result<bool> {
+        let mut g = self.lock();
+        g.store
+            .session(session)?
+            .filter(|record| !shared_only || record.shared)
+            .context("unknown session")?;
+        let key = format!("notify_replies.{session}");
+        let Some(on) = on else {
+            return Ok(g.store.meta(&key)?.is_some());
+        };
+        if on {
+            g.store.set_meta(&key, "1")?;
+        } else {
+            g.store.delete_meta(&key)?;
+        }
+        drop(g);
+        self.notify_session_changed(session);
+        Ok(on)
     }
 
     /// From the phone: quit the agent in its terminal (and close the tab if the phone
@@ -4966,6 +5008,25 @@ impl Daemon {
                 .map(|()| Response::Ok),
             Request::RenameSession { session, name } => {
                 self.rename(&session, &name).map(|()| Response::Ok)
+            }
+            Request::NotifyReplies {
+                session,
+                launch_id,
+                on,
+            } => {
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                let session = if let Some(session) = session {
+                    anyhow::ensure!(caller.is_owner(), "only the owner can use --session");
+                    session
+                } else {
+                    caller
+                        .launch()?
+                        .and_then(|launch| self.session_of_launch(launch))
+                        .map(|s| s.id)
+                        .context("run this from a shared Styrman agent session or use --session from your own terminal")?
+                };
+                self.notify_replies(&session, on, false)
+                    .map(|on| Response::NotifyReplies { on })
             }
             Request::EndSessions { ids } => {
                 // Every one of them, even if one fails; then say which failed.

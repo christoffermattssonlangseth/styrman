@@ -132,6 +132,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var name: String? = nil
     /// Marked to take queued tasks from the pipeline when free.
     var worker: Bool = false
+    var notifyReplies = false
     /// When the agent last answered or asked something (newer daemons).
     var spokeMs: Int64? = nil
     /// The agent said it hit its usage limit (newer daemons).
@@ -161,6 +162,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case project
         case askedBy = "asked_by"
         case name, worker
+        case notifyReplies = "notify_replies"
         case spokeMs = "spoke_ms"
         case outOfBudget = "out_of_budget"
         case checks
@@ -202,6 +204,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         askedBy = (try? c.decodeIfPresent(String.self, forKey: .askedBy)) ?? nil
         name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         worker = (try? c.decodeIfPresent(Bool.self, forKey: .worker)) ?? false
+        notifyReplies = try c.decodeIfPresent(Bool.self, forKey: .notifyReplies) ?? false
         spokeMs = (try? c.decodeIfPresent(Int64.self, forKey: .spokeMs)) ?? nil
         outOfBudget = (try? c.decodeIfPresent(BudgetOut.self, forKey: .outOfBudget)) ?? nil
         checks = (try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)) ?? nil
@@ -599,7 +602,7 @@ struct SessionBranchResult: Decodable, Sendable {
 // MARK: - Server → phone
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false)
     case sessions([SessionSummary])
     case projects([PinnedProject])
     case usage([UsageProvider], Budget?)
@@ -685,6 +688,7 @@ enum ServerMsg: Decodable, Sendable {
     private enum K: String, CodingKey {
         case projects, projectsSupported = "projects_supported"
         case checkoutPeersSupported = "checkout_peers_supported", peers
+        case notifyRepliesSupported = "notify_replies_supported"
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
@@ -716,7 +720,8 @@ enum ServerMsg: Decodable, Sendable {
                 resumeSupported: try c.decodeIfPresent(Bool.self, forKey: .resumeSupported) ?? false,
                 shellSupported: try c.decodeIfPresent(Bool.self, forKey: .shellSupported) ?? false,
                 projectsSupported: try c.decodeIfPresent(Bool.self, forKey: .projectsSupported) ?? false,
-                checkoutPeersSupported: try c.decodeIfPresent(Bool.self, forKey: .checkoutPeersSupported) ?? false)
+                checkoutPeersSupported: try c.decodeIfPresent(Bool.self, forKey: .checkoutPeersSupported) ?? false,
+                notifyRepliesSupported: try c.decodeIfPresent(Bool.self, forKey: .notifyRepliesSupported) ?? false)
         case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
         case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
@@ -935,6 +940,7 @@ enum ClientMsg: Encodable, Sendable {
     case cancelTask(id: String)
     case requeueTask(id: String)
     case setPipelinePaused(paused: Bool)
+    case setNotifyReplies(session: String, on: Bool)
     case setWorker(session: String, on: Bool)
     /// End the session's old wrapper and resume its conversation in a new one.
     case reopenSession(session: String)
@@ -1299,6 +1305,10 @@ enum ClientMsg: Encodable, Sendable {
         case .setPipelinePaused(let paused):
             try c.encode("set_pipeline_paused", forKey: .type)
             try c.encode(paused, forKey: .paused)
+        case .setNotifyReplies(let session, let on):
+            try c.encode("set_notify_replies", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(on, forKey: .on)
         case .setWorker(let session, let on):
             try c.encode("set_worker", forKey: .type)
             try c.encode(session, forKey: .session)
