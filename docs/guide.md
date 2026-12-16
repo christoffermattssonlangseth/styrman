@@ -260,7 +260,7 @@ The commands run in order and stop at the first that fails. Without the file, St
 | pytest set up (`pyproject.toml` naming pytest, `pytest.ini`, `conftest.py`, …) | `pytest -q` |
 | `go.mod` | `go test ./...` |
 
-**When.** Only for sessions shared with Styrman, only after a turn that ends normally (not one you interrupted), and only when the working tree differs from when the turn began. One run per repository at a time: turns that end while it runs make it run once more afterwards. Checks don't run in team mode yet.
+**When.** Only for sessions shared with Styrman, only after a turn that ends normally (not one you interrupted), and only when the working tree differs from when the turn began. One run per repository at a time: turns that end while it runs make it run once more afterwards. Runs in different repositories, worktrees included, take turns: one run at a time on the whole Mac, and cargo in a check uses at most 4 jobs (unless `CARGO_BUILD_JOBS` is set), so several agents finishing at once don't freeze it. Checks don't run in team mode yet.
 
 **How.** In the repository's root, in your login shell (your PATH, as in a terminal), at low priority (`nice`), with `CI=true` and colour off, in a process group of its own that is stopped at the time limit. Styrman's own environment variables are left out. Test counts are read from cargo, pytest, jest/vitest and go output; for anything else the row just says pass or fail.
 

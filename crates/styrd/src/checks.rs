@@ -8,6 +8,8 @@
 //! - When: a shared session's turn ends normally and the working tree differs
 //!   from how it was when the turn began ([`fingerprint`]). One run per
 //!   repository at a time; turns ending meanwhile make it run once more after.
+//!   Runs of different repositories (worktrees too) wait for each other: one
+//!   run at a time on the whole Mac, with cargo held to [`CARGO_JOBS`] jobs.
 //! - How: in the repository's root, in the user's login shell (their PATH, as in
 //!   a terminal) under `nice`, in a process group of its own that is killed at
 //!   the time limit. Only the last [`MAX_LINES`] lines of output are kept.
@@ -396,6 +398,9 @@ pub struct Shell {
     /// `-l`: a login shell, which reads the user's profile.
     pub login: bool,
     pub nice: bool,
+    /// Wait for other runs on this Mac (see [`execute`]). The user's shell does;
+    /// tests' own shells don't, so parallel test daemons don't queue.
+    pub take_turns: bool,
     /// Run inside this (a night's jail): the program goes after `prefix`, with
     /// `env` set, and `preamble` before each script.
     pub prefix: Vec<String>,
@@ -409,6 +414,7 @@ impl Shell {
             program: crate::launcher::login_shell(),
             login: true,
             nice: true,
+            take_turns: true,
             ..Default::default()
         }
     }
@@ -448,6 +454,12 @@ pub struct Outcome {
     pub duration: Duration,
 }
 
+/// Held for the length of a run (see [`execute`]).
+static RUN_GATE: Mutex<()> = Mutex::new(());
+
+/// Cargo's parallel jobs in a check, unless the environment already says.
+const CARGO_JOBS: &str = "4";
+
 /// Run `commands` one after another in `root` (stopping at the first that
 /// fails), all within `timeout`.
 pub fn execute(
@@ -456,6 +468,12 @@ pub fn execute(
     timeout: Duration,
     shell: &Shell,
 ) -> Outcome {
+    // One run at a time on the whole Mac: every worktree is its own repository,
+    // and several full builds at once froze the machine. The others wait here,
+    // and their time limit starts when it's their turn.
+    let _turn = shell
+        .take_turns
+        .then(|| RUN_GATE.lock().unwrap_or_else(|p| p.into_inner()));
     let started = Instant::now();
     let deadline = started + timeout;
     let mut tail = Tail::new(MAX_LINES);
@@ -536,6 +554,9 @@ fn run_one(
         .env("NO_COLOR", "1")
         .env("CARGO_TERM_COLOR", "never")
         .env("TERM", "dumb");
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        cmd.env("CARGO_BUILD_JOBS", CARGO_JOBS);
+    }
     // Styrman's own variables (its terminal's launch id, …) aren't the project's.
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("STYR") {
@@ -1685,6 +1706,41 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
         assert_eq!(out.state, ChecksState::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(out.tail.text().contains("started"));
+    }
+
+    #[test]
+    fn runs_in_different_repositories_take_turns_and_cap_cargo_jobs() {
+        let shared = tempfile::tempdir().unwrap();
+        let lock = shared.path().join("busy");
+        let script = format!(
+            "mkdir '{l}' || exit 9; echo \"jobs=$CARGO_BUILD_JOBS\"; sleep 0.3; rmdir '{l}'",
+            l = lock.display()
+        );
+        let runs: Vec<_> = (0..3)
+            .map(|_| {
+                let script = script.clone();
+                std::thread::spawn(move || {
+                    let repo = tempfile::tempdir().unwrap();
+                    execute(
+                        repo.path(),
+                        &[cmd("tests", &script)],
+                        Duration::from_secs(1),
+                        &Shell {
+                            take_turns: true,
+                            ..sh()
+                        },
+                    )
+                })
+            })
+            .collect();
+        for run in runs {
+            let out = run.join().unwrap();
+            // Each run's time limit starts at its turn, so waiting doesn't time it out.
+            assert_eq!(out.state, ChecksState::Passed, "{}", out.tail.text());
+            if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+                assert!(out.tail.text().contains("jobs=4"), "{}", out.tail.text());
+            }
+        }
     }
 
     #[test]
