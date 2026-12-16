@@ -184,6 +184,7 @@ struct ReasoningRow: View, Equatable {
                     if !expanded, let first = notes.first {
                         Text(String(first.prefix(while: { !$0.isNewline })))
                             .lineLimit(1)
+                            .opacity(0.75)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -200,7 +201,7 @@ struct ReasoningRow: View, Equatable {
             }
         }
         .font(.footnote)
-        .foregroundStyle(Theme.textSecondary)
+        .foregroundStyle(Theme.reasoning)
     }
 }
 
