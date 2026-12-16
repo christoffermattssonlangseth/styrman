@@ -168,10 +168,11 @@ import UIKit
         #expect(sizing.size(text: "Hello", width: 200, font: .systemFont(ofSize: 30), lines: 1...8).height > single.height)
     }
 
-    /// Scrolled up, `shown` grows by the rows added so the top row stays put. Text
-    /// first folds a working turn's remarks and steps into one line: counting the
-    /// history's rows instead drew rows in above what you were reading (a jump).
-    @Test func textFirstRowCountIgnoresStepsAndRemarksWhileWorking() throws {
+    /// Scrolled up, `shown` grows by the rows added so the top row stays put. The
+    /// count must be Text First's own rows (a remark stays, a run of steps is one
+    /// line), not the history's: counting those drew rows in above what you were
+    /// reading (a jump).
+    @Test func textFirstRowCountFollowsItsOwnRowsWhileWorking() throws {
         let t = try timeline(tools: 2)
         let rows = ConversationRows.rowCount(t, textFirst: true, status: .working)
         let historyRows = t.conversationHistory.rows.count
@@ -180,7 +181,8 @@ import UIKit
             try toolCall(51),
         ])
         #expect(t.conversationHistory.rows.count == historyRows + 2)
-        #expect(ConversationRows.rowCount(t, textFirst: true, status: .working) == rows)
+        #expect(ConversationRows.rowCount(t, textFirst: true, status: .working) == rows + 2)
+        #expect(ConversationRows.rowCount(t, textFirst: true, status: .working) == t.textRows(working: true).count)
         #expect(ConversationRows.rowCount(t, textFirst: false, status: .working) == historyRows + 2)
     }
 

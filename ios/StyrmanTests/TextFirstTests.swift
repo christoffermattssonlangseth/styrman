@@ -33,7 +33,7 @@ final class TextFirstTests: XCTestCase {
         ))
     }
 
-    func testFoldsRemarksAndToolsBetweenUserAndFinalAnswer() {
+    func testKeepsRemarksVisibleAndFoldsEachRunOfTools() {
         let items = [
             user("u1"),
             assistant("r1", "Let me look."),
@@ -44,24 +44,16 @@ final class TextFirstTests: XCTestCase {
         ]
 
         let rows = TextRow.rows(items, working: false)
-        XCTAssertEqual(rows.count, 3)
-
-        guard case .item(.user(let uid, _, _, _)) = rows[0] else {
-            return XCTFail("expected user first")
+        XCTAssertEqual(rows.map(\.id), ["u1", "r1", "t1", "r2", "a1"])
+        guard case .work(let wid, let folded) = rows[2] else {
+            return XCTFail("expected the steps line between the remarks")
         }
-        XCTAssertEqual(uid, "u1")
-
-        guard case .work(let wid, let folded) = rows[1] else {
-            return XCTFail("expected work row second")
+        XCTAssertEqual(wid, "t1", "work id is the first tool's id")
+        XCTAssertEqual(folded.map(\.id), ["t1", "t2"])
+        guard case .item(.assistant(_, let text, _)) = rows[3] else {
+            return XCTFail("expected the in-between remark to stay visible")
         }
-        XCTAssertEqual(wid, "r1", "work id is the first folded item's id")
-        XCTAssertEqual(folded.map(\.id), ["r1", "t1", "t2", "r2"])
-
-        guard case .item(.assistant(let aid, let text, _)) = rows[2] else {
-            return XCTFail("expected final answer last")
-        }
-        XCTAssertEqual(aid, "a1")
-        XCTAssertEqual(text, "All done.")
+        XCTAssertEqual(text, "Almost there.")
     }
 
     func testTwoTurnsFoldIndependently() {
@@ -76,24 +68,15 @@ final class TextFirstTests: XCTestCase {
         ]
 
         let rows = TextRow.rows(items, working: false)
-        XCTAssertEqual(rows.map(\.id), ["u1", "t1", "a1", "u2", "r2", "a2"])
-
-        if case .work(let id1, let f1) = rows[1] {
-            XCTAssertEqual(id1, "t1")
-            XCTAssertEqual(f1.map(\.id), ["t1"])
-        } else {
-            XCTFail("expected first turn work row")
-        }
-
-        if case .work(let id2, let f2) = rows[4] {
-            XCTAssertEqual(id2, "r2")
-            XCTAssertEqual(f2.map(\.id), ["r2", "t2"])
+        XCTAssertEqual(rows.map(\.id), ["u1", "t1", "a1", "u2", "r2", "t2", "a2"])
+        if case .work(_, let f2) = rows[5] {
+            XCTAssertEqual(f2.map(\.id), ["t2"])
         } else {
             XCTFail("expected second turn work row")
         }
     }
 
-    func testWorkingTrueFoldsLastTurnAssistantRemark() {
+    func testWorkingTurnKeepsItsRemarksVisibleToo() {
         let items = [
             user("u1", "first"),
             tool("t1"),
@@ -104,13 +87,7 @@ final class TextFirstTests: XCTestCase {
         ]
 
         let rows = TextRow.rows(items, working: true)
-        XCTAssertEqual(rows.map(\.id), ["u1", "t1", "a1", "u2", "t2"])
-
-        guard case .work(let wid, let folded) = rows[4] else {
-            return XCTFail("expected work row for in-progress last turn")
-        }
-        XCTAssertEqual(wid, "t2")
-        XCTAssertEqual(folded.map(\.id), ["t2", "r2"])
+        XCTAssertEqual(rows.map(\.id), ["u1", "t1", "a1", "u2", "t2", "r2"])
     }
 
     func testPermissionInsideTurnStaysVisible() {
@@ -124,17 +101,27 @@ final class TextFirstTests: XCTestCase {
         ]
 
         let rows = TextRow.rows(items, working: false)
-        XCTAssertEqual(rows.map(\.id), ["u1", "r1", "p1", "a1"])
-
-        guard case .work(_, let folded) = rows[1] else {
-            return XCTFail("expected work row after user")
-        }
-        XCTAssertEqual(folded.map(\.id), ["r1", "t1", "t2"])
-
-        guard case .item(.permission(let pid, _)) = rows[2] else {
+        XCTAssertEqual(rows.map(\.id), ["u1", "r1", "t1", "p1", "t2", "a1"])
+        guard case .item(.permission(let pid, _)) = rows[3] else {
             return XCTFail("expected permission to stay visible")
         }
         XCTAssertEqual(pid, "p1")
+    }
+
+    func testOnlyTheFirstStepsLineOfATurnCarriesItsTimeAndUndo() {
+        let rows = TextRow.rows([
+            user("e7", offset: 0),
+            assistant("r1", "Looking.", offset: 5),
+            tool("t1"),
+            assistant("r2", "Now the fix.", offset: 60),
+            tool("t2", kind: .edit),
+            assistant("a1", "Fixed.", offset: 120),
+        ], working: false)
+        XCTAssertEqual(rows.map(\.id), ["e7", "r1", "t1", "r2", "t2", "a1"])
+        XCTAssertEqual(TextRow.turnSeq(at: 2, in: rows), 7)
+        XCTAssertEqual(TextRow.turnDuration(at: 2, in: rows), 120)
+        XCTAssertNil(TextRow.turnSeq(at: 4, in: rows))
+        XCTAssertNil(TextRow.turnDuration(at: 4, in: rows))
     }
 
     func testTurnWithOnlyAnswerHasNoWorkRow() {
@@ -221,7 +208,7 @@ final class TextFirstTests: XCTestCase {
             tool("t1"),
             assistant("a1", "done", offset: 3910),
         ], working: false)
-        XCTAssertEqual(TextRow.turnDuration(for: "r1", in: noUser), 3900)
+        XCTAssertEqual(TextRow.turnDuration(for: "t1", in: noUser), 3900)
 
         // No final answer: ends at last timestamped item of the group.
         let noAnswer = TextRow.rows([

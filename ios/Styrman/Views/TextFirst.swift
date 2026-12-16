@@ -1,5 +1,5 @@
-// "Text first" conversation layout: your message and the agent's final answer stay
-// prominent; every tool call and in-between remark in a turn folds into one quiet line.
+// "Text first" conversation layout: your messages and everything the agent writes to
+// you stay prominent; each run of tool calls folds into one quiet steps line.
 
 import SwiftUI
 
@@ -17,11 +17,9 @@ enum TextRow: Identifiable {
     }
 
     /// Group timeline items into turns (a turn starts at each `.user` item).
-    /// Within each turn, the last `.assistant` item stays visible as the answer
-    /// unless `working` is true on the last turn (in which case all its assistant
-    /// items are still in-progress work). All `.tool` items and earlier `.assistant`
-    /// items of a turn fold into one `.work` row placed right after the user message
-    /// (or at the first folded item for any leading items before the first `.user`).
+    /// Within a turn, each run of consecutive `.tool` items folds into one `.work`
+    /// row where it happened; everything else, including what the agent wrote
+    /// between steps, stays visible in order. `working` no longer changes this.
     static func rows(_ items: [TimelineItem], working: Bool) -> [TextRow] {
         guard !items.isEmpty else { return [] }
 
@@ -36,58 +34,24 @@ enum TextRow: Identifiable {
         }
         turns.append(items[start..<items.endIndex])
 
+        // Tool calls fold into a quiet steps line per run; what the agent wrote
+        // to you between them (and its answer) stays visible in order.
         var out: [TextRow] = []
-        for (turnIndex, turn) in turns.enumerated() {
-            let isLastTurn = turnIndex == turns.count - 1
-            let answerIndex: Int? = (isLastTurn && working) ? nil : turn.lastIndex {
-                if case .assistant = $0 { return true }
-                return false
+        for turn in turns {
+            var run: [TimelineItem] = []
+            func flush() {
+                if let first = run.first { out.append(.work(id: first.id, run)) }
+                run.removeAll()
             }
-
-            var folded: [TimelineItem] = []
-            var firstFoldedIndex: Int?
-            for i in turn.indices {
-                switch turn[i] {
-                case .tool:
-                    if firstFoldedIndex == nil { firstFoldedIndex = i }
-                    folded.append(turn[i])
-                case .assistant where i != answerIndex:
-                    if firstFoldedIndex == nil { firstFoldedIndex = i }
-                    folded.append(turn[i])
-                default:
-                    break
-                }
-            }
-
-            guard let firstFolded = folded.first, let insertAt = firstFoldedIndex else {
-                for item in turn { out.append(.item(item)) }
-                continue
-            }
-
-            let startsWithUser: Bool = if case .user = turn[turn.startIndex] { true } else { false }
-            var emittedWork = false
-
-            for i in turn.indices {
-                let item = turn[i]
-                if startsWithUser && i == turn.startIndex {
-                    out.append(.item(item))
-                    out.append(.work(id: firstFolded.id, folded))
-                    emittedWork = true
-                    continue
-                }
-                if !emittedWork && i == insertAt {
-                    out.append(.work(id: firstFolded.id, folded))
-                    emittedWork = true
-                }
-                switch item {
-                case .tool:
-                    continue
-                case .assistant where i != answerIndex:
-                    continue
-                default:
+            for item in turn {
+                if case .tool = item {
+                    run.append(item)
+                } else {
+                    flush()
                     out.append(.item(item))
                 }
             }
+            flush()
         }
         return out
     }
@@ -114,12 +78,20 @@ enum TextRow: Identifiable {
             return nil
         }
 
-        let start: Date? = {
-            if index > 0, case .item(.user(_, _, _, let at)) = rows[index - 1], at > .distantPast {
-                return at
+        // The turn's time goes on its first steps line only.
+        var turnUser: Date?
+        for j in stride(from: index - 1, through: 0, by: -1) {
+            if case .work = rows[j] { return nil }
+            if case .item(.user(_, _, _, let at)) = rows[j] {
+                turnUser = at > .distantPast ? at : nil
+                break
             }
-            return items.lazy.compactMap(Self.timestamp).first
-        }()
+        }
+        let start: Date? = turnUser ?? items.lazy.compactMap(Self.timestamp).first
+            ?? rows[..<index].lazy.reversed().compactMap { row -> Date? in
+                if case .item(let item) = row { return Self.timestamp(of: item) }
+                return nil
+            }.first
 
         let end: Date? = {
             var answerEnd: Date?
@@ -146,11 +118,17 @@ enum TextRow: Identifiable {
         return turnDuration(at: index, in: rows)
     }
 
+    /// The turn's user message seq, for the turn's first steps line only.
     static func turnSeq(at index: Int, in rows: [TextRow]) -> UInt64? {
         guard rows.indices.contains(index), index > 0, case .work = rows[index] else { return nil }
-        guard case .item(.user(let uid, _, _, _)) = rows[index - 1] else { return nil }
-        let digits = uid.hasPrefix("e") ? String(uid.dropFirst()) : uid
-        return UInt64(digits)
+        for j in stride(from: index - 1, through: 0, by: -1) {
+            if case .work = rows[j] { return nil }
+            if case .item(.user(let uid, _, _, _)) = rows[j] {
+                let digits = uid.hasPrefix("e") ? String(uid.dropFirst()) : uid
+                return UInt64(digits)
+            }
+        }
+        return nil
     }
 
     static func timestamp(of item: TimelineItem) -> Date? {
