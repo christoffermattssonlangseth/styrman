@@ -535,10 +535,10 @@ impl Daemon {
         })();
         match result {
             Ok(true) => {
-                self.notify_session_changed(id);
+                self.notify_session_progress(id);
                 if let Some(history) = self.ladder_history(id) {
                     for step in history.steps.iter().filter(|step| step.session != *id) {
-                        self.notify_session_changed(&step.session);
+                        self.notify_session_progress(&step.session);
                     }
                 }
             }

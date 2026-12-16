@@ -138,6 +138,7 @@ pub(crate) struct SummaryRow {
 
 pub struct Store {
     conn: Connection,
+    summary_token_totals: usage_store::SummaryTokenTotals,
 }
 
 fn enum_str<T: serde::Serialize>(v: &T) -> String {
@@ -503,7 +504,10 @@ impl Store {
         // Explore nights' attempts and unattended answers: new tables, created if missing.
         conn.execute_batch(night_explore_store::SCHEMA)?;
 
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            summary_token_totals: Default::default(),
+        };
         store.migrate_rules_to_notes()?;
         Ok(store)
     }
@@ -1224,10 +1228,12 @@ impl Store {
 
     /// Delete a session and (by cascade) its history. Returns whether it existed.
     pub fn delete_session(&mut self, id: &SessionId) -> Result<bool> {
-        Ok(self
+        let deleted = self
             .conn
             .execute("DELETE FROM sessions WHERE id = ?1", [id.as_str()])?
-            > 0)
+            > 0;
+        self.summary_token_totals.sessions.remove(id);
+        Ok(deleted)
     }
 
     pub fn set_title_if_empty(&mut self, id: &SessionId, title: &str) -> Result<()> {

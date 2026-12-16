@@ -1717,6 +1717,22 @@ pub(crate) fn submit_phone_start(
     }
 }
 
+struct KnownSession {
+    project: Option<String>,
+    last_seq: u64,
+    status: styr_core::SessionStatus,
+}
+
+impl From<&SessionSummary> for KnownSession {
+    fn from(summary: &SessionSummary) -> Self {
+        Self {
+            project: summary.project.clone(),
+            last_seq: summary.last_seq,
+            status: summary.status,
+        }
+    }
+}
+
 struct Connection {
     daemon: Arc<Daemon>,
     stop: watch::Receiver<bool>,
@@ -1724,7 +1740,7 @@ struct Connection {
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
     /// Sessions the client has been told about (so removals are only sent for those).
-    known: HashMap<SessionId, Option<String>>,
+    known: HashMap<SessionId, KnownSession>,
     checkout_inputs: HashMap<SessionId, crate::daemon::checkouts::CheckoutInput>,
     checkout_activity: HashMap<SessionId, CheckoutActivity>,
     /// Terminals of your own shown on this connection (their frames come here).
@@ -2008,7 +2024,7 @@ impl Connection {
                             }
                         }
                     }
-                    Ok(BusMsg::SessionChanged(id)) => self.on_session_changed(tx, id).await?,
+                    Ok(BusMsg::SessionChanged(change)) => self.on_session_changed(tx, &change).await?,
                     Ok(BusMsg::ProjectsChanged) => self.send_sessions(tx, true).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
@@ -2119,7 +2135,7 @@ impl Connection {
         }
         self.known = sessions
             .iter()
-            .map(|s| (s.id.clone(), s.project.clone()))
+            .map(|s| (s.id.clone(), KnownSession::from(s)))
             .collect();
         let projects = (with_projects && self.daemon.check(&self.device, Need::Read, None).is_ok())
             .then(|| self.daemon.projects_for_sessions(&sessions));
@@ -2185,51 +2201,79 @@ impl Connection {
         }
     }
 
-    async fn on_session_changed(&mut self, tx: &mut Tx, id: SessionId) -> anyhow::Result<()> {
-        let summary = self.daemon.summary(&id)?;
-        if let Some(s) = &summary
-            && s.shared
-            && self.known.get(&id).is_some_and(|prior| *prior != s.project)
+    async fn on_session_changed(
+        &mut self,
+        tx: &mut Tx,
+        change: &crate::daemon::session_updates::SessionChange,
+    ) -> anyhow::Result<()> {
+        let id = &change.id;
+        if !change.is_valid() {
+            return Ok(());
+        }
+        let base = if change.is_removal() {
+            None
+        } else {
+            let Some(base) = change.summary(&self.daemon)? else {
+                return Ok(());
+            };
+            if !change.is_valid() || !base.is_visible() {
+                return Ok(());
+            }
+            if self
+                .known
+                .get(id)
+                .is_some_and(|known| known.last_seq > base.summary.last_seq)
+            {
+                // A full list may already reflect a later transition.
+                return Ok(());
+            }
+            Some(base)
+        };
+        if let Some(base) = base
+            && self
+                .known
+                .get(id)
+                .is_some_and(|known| known.project != base.summary.project)
         {
             // A lead can move folders while running. Its helpers may now
             // have a different project even if they sent no update.
             return self.send_sessions(tx, true).await;
         }
-        let input = summary
-            .as_ref()
-            .and_then(|s| self.daemon.checkout_input(s).ok().flatten());
+        let input = base.and_then(|base| base.checkout.as_ref());
         let mut affected = Vec::new();
-        if self.checkout_inputs.get(&id) != input.as_ref() {
+        if self.checkout_inputs.get(id) != input {
             if let Some(input) = input {
-                self.checkout_inputs.insert(id.clone(), input);
+                self.checkout_inputs.insert(id.clone(), input.clone());
             } else {
-                self.checkout_inputs.remove(&id);
+                self.checkout_inputs.remove(id);
             }
             affected = self.refresh_checkout_activity().await;
         }
-        match summary {
-            Some(s) if s.shared => {
-                self.known.insert(id.clone(), s.project.clone());
-                self.send_session_update(tx, s).await?;
+        match base {
+            Some(base) => {
+                if self.send_session_update(tx, base, Some(change)).await? {
+                    self.known
+                        .insert(id.clone(), KnownSession::from(&base.summary));
+                }
             }
-            summary => {
-                self.subs.remove(&id);
-                if let Some(prior) = self.known.remove(&id) {
+            None => {
+                self.subs.remove(id);
+                if let Some(known) = self.known.remove(id) {
                     send(tx, &ServerMsg::SessionRemoved { id: id.clone() }).await?;
-                    if prior.is_some() && summary.is_none() {
+                    if known.project.is_some() && change.forgotten {
                         return self.send_sessions(tx, true).await;
                     }
                 }
             }
         }
         for affected_id in affected {
-            if affected_id != id
-                && self.known.contains_key(&affected_id)
-                && let Some(s) = self.daemon.summary(&affected_id)?
-                && s.shared
-                && s.status == styr_core::SessionStatus::Waiting
+            if affected_id != *id
+                && let Some(known) = self.known.get(&affected_id)
+                && known.status == styr_core::SessionStatus::Waiting
+                && let Some(s) = change.waiting_summary(&self.daemon, &affected_id)?
+                && s.summary.last_seq >= known.last_seq
             {
-                self.send_session_update(tx, s).await?;
+                self.send_session_update(tx, &s, None).await?;
             }
         }
         Ok(())
@@ -2238,8 +2282,10 @@ impl Connection {
     async fn send_session_update(
         &self,
         tx: &mut Tx,
-        mut summary: SessionSummary,
-    ) -> anyhow::Result<()> {
+        base: &crate::daemon::session_updates::PhoneSummary,
+        change: Option<&crate::daemon::session_updates::SessionChange>,
+    ) -> anyhow::Result<bool> {
+        let mut summary = base.summary.clone();
         if summary.own_branch.is_some() {
             let scope = self
                 .daemon
@@ -2247,7 +2293,11 @@ impl Connection {
             hide_out_of_scope_branch(&mut summary, &scope);
         }
         self.add_checkout_activity(&mut summary);
-        send(tx, &ServerMsg::SessionUpdated { session: summary }).await
+        if !base.is_visible() || change.is_some_and(|change| !change.is_valid()) {
+            return Ok(false);
+        }
+        send(tx, &ServerMsg::SessionUpdated { session: summary }).await?;
+        Ok(true)
     }
 
     /// Catch up through a fixed head. Later broadcasts resume after that cursor

@@ -56,7 +56,7 @@ fn resolve(cwd: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckoutInput {
     cwd: PathBuf,
     /// Present while the session is working. Otherwise it's waiting.
@@ -64,12 +64,12 @@ pub(crate) struct CheckoutInput {
 }
 
 impl CheckoutInput {
-    fn from_session(record: SessionRecord, summary: &SessionSummary) -> Option<Self> {
+    pub(super) fn from_session(record: &SessionRecord, summary: &SessionSummary) -> Option<Self> {
         if !record.shared || !(summary.status == Waiting || checkout_is_busy(summary.status)) {
             return None;
         }
         Some(Self {
-            cwd: current_cwd(record)?,
+            cwd: record.current_cwd.as_ref().or(record.cwd.as_ref())?.clone(),
             working: checkout_is_busy(summary.status).then(|| CheckoutPeer {
                 id: summary.id.clone(),
                 agent: summary.agent,
@@ -88,17 +88,6 @@ fn current_cwd(record: SessionRecord) -> Option<PathBuf> {
 }
 
 impl Daemon {
-    pub(crate) fn checkout_input(&self, summary: &SessionSummary) -> Result<Option<CheckoutInput>> {
-        if !summary.shared || !(summary.status == Waiting || checkout_is_busy(summary.status)) {
-            return Ok(None);
-        }
-        Ok(self
-            .lock()
-            .store
-            .session(&summary.id)?
-            .and_then(|record| CheckoutInput::from_session(record, summary)))
-    }
-
     pub(crate) fn checkout_inputs(
         &self,
         sessions: &[SessionSummary],
@@ -113,7 +102,7 @@ impl Daemon {
                 let summary = summaries.get(&record.id)?;
                 Some((
                     summary.id.clone(),
-                    CheckoutInput::from_session(record, summary)?,
+                    CheckoutInput::from_session(&record, summary)?,
                 ))
             })
             .collect())

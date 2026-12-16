@@ -1,7 +1,7 @@
 use super::{OptionalExtension, SessionRecord, Store, params};
 use crate::daemon::usage_history::CostRecord;
 use anyhow::Result;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use styr_core::ids::SessionId;
 use styr_core::size::TaskSize;
 
@@ -90,6 +90,11 @@ impl Store {
 use crate::daemon::tokens::{Cursor, Sample};
 use styr_core::usage::Tokens;
 type ModelTotals = Vec<(Option<String>, Tokens)>;
+#[derive(Default)]
+pub(super) struct SummaryTokenTotals {
+    pub(super) sessions: HashMap<SessionId, HashMap<i64, ModelTotals>>,
+    warmed: bool,
+}
 const TOTALS_CTE: &str = "WITH totals AS (
     SELECT session,model,SUM(input) AS input,SUM(output) AS output,
            SUM(cache_read) AS cache_read,SUM(cache_write) AS cache_write
@@ -148,6 +153,73 @@ impl Store {
         }
         tx.execute("INSERT INTO token_cursor(session,data) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET data=excluded.data",params![id.as_str(),serde_json::to_string(c)?])?;
         tx.commit()?;
+        if !samples.is_empty() {
+            self.summary_token_totals.sessions.remove(id);
+        }
+        Ok(())
+    }
+
+    /// Lifetime counts (i64::MAX) or the counts at a finished ladder step.
+    /// Keep raw counts so changes to model prices still apply on every read.
+    pub(crate) fn summary_token_totals(
+        &mut self,
+        id: &SessionId,
+        through: i64,
+    ) -> Result<ModelTotals> {
+        if let Some(counts) = self
+            .summary_token_totals
+            .sessions
+            .get(id)
+            .and_then(|cutoffs| cutoffs.get(&through))
+        {
+            return Ok(counts.clone());
+        }
+        let counts = self.token_totals_through(id, i64::MIN, through)?;
+        self.summary_token_totals
+            .sessions
+            .entry(id.clone())
+            .or_default()
+            .insert(through, counts.clone());
+        Ok(counts)
+    }
+
+    pub(crate) fn warm_summary_token_totals(
+        &mut self,
+        cutoffs: &HashSet<(SessionId, i64)>,
+    ) -> Result<()> {
+        if !self.summary_token_totals.warmed && !cutoffs.is_empty() {
+            // Keep the covering-index scan for the first full list. Later
+            // lists need to aggregate only sessions invalidated by new samples.
+            let mut lifetime = self.all_token_totals(i64::MIN)?;
+            for (id, at) in cutoffs.iter().filter(|(_, at)| *at == i64::MAX) {
+                self.summary_token_totals
+                    .sessions
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(*at, lifetime.remove(id).unwrap_or_default());
+            }
+            self.summary_token_totals.warmed = true;
+        }
+        let missing: Vec<_> = cutoffs
+            .iter()
+            .filter(|(id, at)| {
+                !self
+                    .summary_token_totals
+                    .sessions
+                    .get(id)
+                    .is_some_and(|cached| cached.contains_key(at))
+            })
+            .cloned()
+            .collect();
+        let mut loaded = self.batch_token_totals_through(&missing)?;
+        for (id, at) in missing {
+            let counts = loaded.remove(&(id.clone(), at)).unwrap_or_default();
+            self.summary_token_totals
+                .sessions
+                .entry(id)
+                .or_default()
+                .insert(at, counts);
+        }
         Ok(())
     }
     /// Token totals per local day and model since `since` (`offset_ms` east of UTC).

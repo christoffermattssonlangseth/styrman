@@ -907,27 +907,34 @@ fn native_of(s: &styr_core::ipc::SessionSummary) -> SessionUpdate {
 impl Daemon {
     /// Type the next queued phone prompt into the session's terminal, if it's safe now.
     pub fn pump_terminal(&self, session: &SessionId) -> bool {
-        let Some(summary) = self.summary(session).ok().flatten() else {
-            return false;
+        let (native, status) = {
+            let g = self.lock();
+            if !g.shared_sessions.contains_key(session) {
+                return false;
+            }
+            let Some(record) = g.store.session(session).ok().flatten() else {
+                return false;
+            };
+            let status = g
+                .trackers
+                .get(session)
+                .map_or(SessionStatus::Waiting, |t| t.status());
+            (record.native, status)
         };
-        if !summary.shared
-            || !matches!(
-                summary.status,
-                SessionStatus::Waiting | SessionStatus::Working | SessionStatus::Error
-            )
-        {
+        if !matches!(
+            status,
+            SessionStatus::Waiting | SessionStatus::Working | SessionStatus::Error
+        ) {
             return false;
         }
         // Claude's placeholder must acquire a native session before it takes its
         // first message. Codex and agy start their native sessions with that message.
-        let started = !summary.native_id.starts_with("launch:")
-            || matches!(
-                summary.agent,
-                styr_core::ids::AgentKind::Codex | styr_core::ids::AgentKind::Antigravity
-            );
+        let started = !native.native_id.starts_with("launch:")
+            || matches!(native.agent, AgentKind::Codex | AgentKind::Antigravity);
         // A terminal can come back after an idle cache expired. The send path
         // already holds the prompt gate; other pumps check newly reachable queues.
-        if summary.status == SessionStatus::Waiting && !self.terminals.queued(session).is_empty()
+        if status == SessionStatus::Waiting
+            && !self.terminals.queued(session).is_empty()
             && let Ok(_gate) = self.prompt_gate.try_lock()
         {
             self.hold_queued_cache_locked(session, true);
@@ -935,7 +942,7 @@ impl Daemon {
         let typed = started
             && self
                 .terminals
-                .try_deliver(session, summary.status == SessionStatus::Waiting);
+                .try_deliver(session, status == SessionStatus::Waiting);
         if typed {
             tracing::info!(%session, "typing a phone prompt into the terminal");
         }

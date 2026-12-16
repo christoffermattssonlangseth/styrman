@@ -12,7 +12,7 @@ use styr_core::event::{
     Resolver, ToolInfo, ToolKind, TurnEndReason, now_ms,
 };
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
-use styr_core::ipc::SessionUpdate;
+use styr_core::ipc::{SessionSummary, SessionUpdate};
 use styr_core::paths::Paths;
 use styr_core::phone::{PendingRequest, ServerMsg};
 use styr_testkit::ClaudeScript;
@@ -205,6 +205,213 @@ fn append(daemon: &Daemon, name: &str, count: usize) -> u64 {
         )
         .unwrap();
     *seqs.last().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_update_burst_sends_one_final_summary() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let id = server.daemon.set_sharing(&native("burst"), true).unwrap();
+    let mut phone = server.connect().await;
+    phone.hello().await;
+
+    let mut head = 0;
+    for _ in 0..11 {
+        head = append(&server.daemon, "burst", 1);
+        tokio::time::advance(Duration::from_millis(5)).await;
+    }
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("burst")),
+            EventSource::Hook,
+            vec![EventKind::AssistantMessage {
+                message: "burst-final".into(),
+                text: "Last activity in the burst".into(),
+                mode: styr_core::event::TextMode::Final,
+            }],
+        )
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(40), phone.recv())
+            .await
+            .is_err()
+    );
+    let ServerMsg::SessionUpdated { session } = phone.recv().await else {
+        panic!("expected the coalesced update");
+    };
+    assert_eq!(session.id, id);
+    assert_eq!(session.last_seq, head + 1);
+    assert_eq!(
+        session.activity.as_deref(),
+        Some("Last activity in the burst")
+    );
+    assert!(
+        timeout(Duration::from_millis(300), phone.recv())
+            .await
+            .is_err()
+    );
+
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_and_permission_updates_overtake_a_burst_and_keep_event_order() {
+    use styr_core::SessionStatus::{NeedsApproval, Waiting, Working};
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let native = native("urgent");
+    let id = server.daemon.set_sharing(&native, true).unwrap();
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&id, 1).await;
+    let (events, initial_head, _) = phone.backfill(&id).await;
+    assert!(events.is_empty());
+    let head = append(&server.daemon, "urgent", 4);
+    for seq in initial_head + 1..=head {
+        assert!(matches!(phone.recv().await, ServerMsg::Event { event } if event.seq == seq));
+    }
+
+    let started = tokio::time::Instant::now();
+    for event in [
+        EventKind::TurnStarted { turn: None },
+        fake_request("immediate", "Bash"),
+        EventKind::PermissionResolved {
+            request: "immediate".into(),
+            outcome: PermissionOutcome::Cancelled,
+            by: Resolver::Daemon,
+        },
+        EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::EndTurn,
+            last_message: None,
+        },
+    ] {
+        server
+            .daemon
+            .ingest(
+                &SessionUpdate::for_native(native.clone()),
+                EventSource::Hook,
+                vec![event],
+            )
+            .unwrap();
+    }
+    for (offset, status) in [Working, NeedsApproval, Working, Waiting]
+        .into_iter()
+        .enumerate()
+    {
+        let seq = head + offset as u64 + 1;
+        let ServerMsg::Event { event } = phone.recv().await else {
+            panic!("expected the persisted event before its summary");
+        };
+        assert_eq!(event.seq, seq);
+        if status == NeedsApproval {
+            assert!(matches!(event.kind, EventKind::PermissionRequested { .. }));
+        }
+        let ServerMsg::SessionUpdated { session } = phone.recv().await else {
+            panic!("expected a summary for each transition");
+        };
+        assert_eq!(
+            (session.id, session.last_seq, session.status),
+            (id.clone(), seq, status)
+        );
+    }
+    assert_eq!(tokio::time::Instant::now(), started);
+    assert!(
+        timeout(Duration::from_millis(300), phone.recv())
+            .await
+            .is_err()
+    );
+
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsharing_discards_the_pending_summary() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let native = native("unshare");
+    let id = server.daemon.set_sharing(&native, true).unwrap();
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    for _ in 0..6 {
+        append(&server.daemon, "unshare", 1);
+    }
+
+    let started = tokio::time::Instant::now();
+    server.daemon.set_sharing(&native, false).unwrap();
+    assert!(
+        matches!(phone.recv().await, ServerMsg::SessionRemoved { id: removed } if removed == id)
+    );
+    assert_eq!(tokio::time::Instant::now(), started);
+    assert!(
+        timeout(Duration::from_millis(300), phone.recv())
+            .await
+            .is_err()
+    );
+    phone.send(json!({"type": "list_sessions"})).await;
+    assert!(matches!(phone.recv().await, ServerMsg::Sessions { sessions } if sessions.is_empty()));
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn phone_summary_token_totals_follow_new_samples() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (script, id) = share(&server, "token-cache", home.path()).await;
+    let transcript = home.path().join("token-cache.jsonl");
+    let mut file = std::fs::File::create(&transcript).unwrap();
+    let mut phone = server.connect().await;
+    phone.hello().await; // Warm the empty lifetime total through the list.
+    assert!(
+        server
+            .daemon
+            .summary(&id)
+            .unwrap()
+            .unwrap()
+            .token_usage
+            .is_none()
+    );
+
+    for (key, input, total) in [("first", 17, 17), ("first", 25, 25), ("next", 12, 37)] {
+        writeln!(
+            file,
+            "{}",
+            json!({"type": "assistant", "message": {
+                "id": key, "model": "claude-sonnet-4-6", "usage": {"input_tokens": input}
+            }})
+        )
+        .unwrap();
+        let mut stop = hook(script.stop("Done"));
+        stop.payload["transcript_path"] = json!(transcript);
+        server.daemon.handle_hook(stop).await;
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let ServerMsg::SessionUpdated {
+                    session:
+                        SessionSummary {
+                            id: updated,
+                            token_usage: Some(usage),
+                            ..
+                        },
+                } = phone.recv().await
+                    && updated == id
+                    && usage.tokens.input == total
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("phone got the refreshed token total");
+    }
+    drop(phone);
+    server.stop().await;
 }
 
 fn assert_range(events: &[Event], since: u64, head: u64) {

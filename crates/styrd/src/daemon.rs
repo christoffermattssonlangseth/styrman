@@ -8,7 +8,8 @@
 use crate::store::{SessionRecord, Store};
 use crate::terminals::TerminalAction;
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use styr_core::StatusTracker;
@@ -37,7 +38,7 @@ pub enum BusMsg {
     /// A persisted event of a shared session.
     Event(Event),
     /// A session's summary (status, metadata, sharing) may have changed.
-    SessionChanged(SessionId),
+    SessionChanged(Arc<session_updates::SessionChange>),
     /// A phone registered a Live Activity token.
     LiveTokens,
     /// The reply being written in a session's terminal (see `ServerMsg::Preview`).
@@ -127,6 +128,8 @@ pub(crate) mod night;
 pub(crate) mod results;
 #[path = "session_branches.rs"]
 pub(crate) mod session_branches;
+#[path = "session_updates.rs"]
+pub(crate) mod session_updates;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
 #[path = "long_sessions.rs"]
@@ -144,6 +147,7 @@ pub struct Daemon {
     inner: Mutex<Inner>,
     resume_drafts: Mutex<HashMap<String, resume::Draft>>,
     bus: broadcast::Sender<BusMsg>,
+    session_changes: session_updates::SessionChanges,
     pub auth: crate::auth::Auth,
     pub(crate) jwks: std::sync::LazyLock<crate::idp::JwksCache>,
     pub auth_throttle: crate::api::AuthThrottle,
@@ -203,6 +207,8 @@ struct Inner {
     store: Store,
     projects: projects::Projects,
     trackers: HashMap<SessionId, StatusTracker>,
+    shared_sessions: HashMap<SessionId, session_updates::SharedSession>,
+    ingest_publications: HashMap<SessionId, VecDeque<IngestPublication>>,
     /// Ended sessions have no visible activity or pending requests. Replay
     /// their full tracker only if a hook/event changes them again.
     deferred_ended: HashSet<SessionId>,
@@ -213,6 +219,22 @@ struct Inner {
     /// The agent's texts this turn, per session: the same reply can come from the
     /// transcript (as it's written) and from the end-of-turn hook; keep the first.
     said: HashMap<SessionId, std::collections::HashSet<String>>,
+}
+
+enum IngestChange {
+    Ordinary(Arc<AtomicBool>),
+    Refresh(Arc<AtomicBool>),
+    Immediate(Arc<AtomicBool>, Box<session_updates::SessionSeed>),
+    Unshared,
+    Hidden,
+}
+
+/// Publish in commit order for each session, even if an ingest doing lifecycle
+/// bookkeeping finishes after a later ingest.
+struct IngestPublication {
+    ready: Arc<AtomicBool>,
+    events: Vec<Event>,
+    change: IngestChange,
 }
 
 /// A short session title from the first prompt (one line, ≤ 80 chars).
@@ -308,6 +330,8 @@ impl Daemon {
             projects: projects::Projects::new(store.projects()?),
             store,
             trackers: HashMap::new(),
+            shared_sessions: HashMap::new(),
+            ingest_publications: HashMap::new(),
             deferred_ended: HashSet::new(),
             reopening: HashSet::new(),
             reopened_from: HashMap::new(),
@@ -335,6 +359,11 @@ impl Daemon {
             }
         }
         for rec in inner.store.sessions()? {
+            if rec.shared {
+                inner
+                    .shared_sessions
+                    .insert(rec.id.clone(), Default::default());
+            }
             if inner.deferred_ended.contains(&rec.id) {
                 let mut tracker = StatusTracker::default();
                 tracker.apply(&EventKind::SessionEnded { reason: None });
@@ -383,6 +412,7 @@ impl Daemon {
             inner: Mutex::new(inner),
             checkout_roots: Default::default(),
             resume_drafts: Mutex::new(HashMap::new()),
+            session_changes: session_updates::SessionChanges::new(bus.clone()),
             bus,
             auth: crate::auth::Auth::default(),
             jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
@@ -1020,6 +1050,7 @@ impl Daemon {
         let tracker = inner.trackers.entry(rec.id.clone()).or_default();
         let old_status = tracker.status();
         let mut shared = rec.shared;
+        let mut urgent = false;
         let mut title: Option<String> = None;
         let mut checkpoint_turn: Option<(u64, String)> = None;
         // Turns beginning (true) and ending normally (false, with the event's seq).
@@ -1043,6 +1074,17 @@ impl Daemon {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                 continue;
             }
+            urgent |= matches!(
+                kind,
+                EventKind::SessionStarted { .. }
+                    | EventKind::SessionEnded { .. }
+                    | EventKind::SharingChanged { .. }
+                    | EventKind::UserMessage { .. }
+                    | EventKind::TurnStarted { .. }
+                    | EventKind::TurnEnded { .. }
+                    | EventKind::PermissionRequested { .. }
+                    | EventKind::PermissionResolved { .. }
+            );
             // Prompt attribution is settled here. A bus consumer can lag behind a
             // peer send or miss this event altogether during a burst.
             self.peer_state.runaway.observe(&rec.id, source, &kind);
@@ -1111,6 +1153,11 @@ impl Daemon {
             }
             if let EventKind::SharingChanged { shared: s } = kind {
                 inner.store.set_shared(&rec.id, s, now)?;
+                if s {
+                    inner.shared_sessions.entry(rec.id.clone()).or_default();
+                } else {
+                    inner.shared_sessions.remove(&rec.id);
+                }
                 shared = s;
             }
             if shared || always_persisted(&kind) {
@@ -1158,6 +1205,45 @@ impl Daemon {
         }
         let session_gone = tracker.status() == styr_core::SessionStatus::Done;
         let wake_pipeline = rec.worker && (old_status != tracker.status() || shared != rec.shared);
+        urgent |= old_status != tracker.status();
+        let change = if let Some(visibility) = inner.shared_sessions.get_mut(&rec.id) {
+            if urgent {
+                visibility.transition();
+                let record = inner
+                    .store
+                    .session(&rec.id)?
+                    .context("session vanished after ingest")?;
+                IngestChange::Immediate(
+                    visibility.visible.clone(),
+                    Box::new(session_updates::SessionSeed {
+                        record,
+                        status: tracker.status(),
+                        activity: tracker.activity(),
+                    }),
+                )
+            } else {
+                IngestChange::Ordinary(visibility.ordinary.clone())
+            }
+        } else if rec.shared {
+            IngestChange::Unshared
+        } else {
+            IngestChange::Hidden
+        };
+        let publication = if published.is_empty() && matches!(change, IngestChange::Hidden) {
+            None
+        } else {
+            let ready = Arc::new(AtomicBool::new(false));
+            inner
+                .ingest_publications
+                .entry(rec.id.clone())
+                .or_default()
+                .push_back(IngestPublication {
+                    ready: ready.clone(),
+                    events: published,
+                    change,
+                });
+            Some(ready)
+        };
         let checkpoint_job = checkpoint_turn.and_then(|(seq, label)| {
             rec.cwd
                 .clone()
@@ -1212,14 +1298,41 @@ impl Daemon {
             }
             self.pipeline_changed();
         }
-        // No subscribers is fine.
-        for ev in published {
-            let _ = self.bus.send(BusMsg::Event(ev));
+        if let Some(ready) = publication {
+            self.publish_ingests(&rec.id, ready);
         }
-        let _ = self.bus.send(BusMsg::SessionChanged(rec.id.clone()));
         // The status may now allow typing a held phone prompt.
         self.pump_terminal(&rec.id);
         Ok((rec.id, seqs))
+    }
+
+    fn publish_ingests(&self, id: &SessionId, ready: Arc<AtomicBool>) {
+        let mut g = self.lock();
+        ready.store(true, Ordering::Relaxed);
+        let Some(queue) = g.ingest_publications.get_mut(id) else {
+            return;
+        };
+        while queue
+            .front()
+            .is_some_and(|p| p.ready.load(Ordering::Relaxed))
+        {
+            let publication = queue.pop_front().expect("ready ingest");
+            for event in publication.events {
+                let _ = self.bus.send(BusMsg::Event(event));
+            }
+            match publication.change {
+                IngestChange::Ordinary(valid) => self.session_changes.ordinary(id, valid),
+                IngestChange::Refresh(valid) => self.session_changes.immediate(id, valid, None),
+                IngestChange::Immediate(valid, seed) => {
+                    self.session_changes.immediate(id, valid, Some(seed));
+                }
+                IngestChange::Unshared => self.session_changes.remove(id, false),
+                IngestChange::Hidden => {}
+            }
+        }
+        if queue.is_empty() {
+            g.ingest_publications.remove(id);
+        }
     }
 
     /// Turn sharing on/off for a native session (creating the record if needed).
@@ -1257,18 +1370,17 @@ impl Daemon {
     }
 
     fn summary_of(inner: &Inner, rec: SessionRecord) -> SessionSummary {
-        let own_branch = inner.store.session_branch(&rec.id).ok().flatten();
-        let form_title = inner.store.session_form_title(&rec.id).ok().flatten();
-        let size = inner
-            .store
-            .size_record(&rec.id)
-            .ok()
-            .flatten()
-            .map(|r| r.choice);
         let mut s = Self::summary_base(inner, rec);
-        Self::summary_metadata(&mut s, own_branch, form_title, size);
-        s.ladder = inner.store.ladder_history(&s.id).ok().flatten();
+        Self::load_summary_metadata(&inner.store, &mut s);
         s
+    }
+
+    fn load_summary_metadata(store: &Store, s: &mut SessionSummary) {
+        let own_branch = store.session_branch(&s.id).ok().flatten();
+        let form_title = store.session_form_title(&s.id).ok().flatten();
+        let size = store.size_record(&s.id).ok().flatten().map(|r| r.choice);
+        Self::summary_metadata(s, own_branch, form_title, size);
+        s.ladder = store.ladder_history(&s.id).ok().flatten();
     }
 
     fn summary_metadata(
@@ -1403,24 +1515,22 @@ impl Daemon {
             .collect();
         let mut checks = g.store.latest_checks_of_sessions().unwrap_or_default();
         let prompts = g.store.last_prompt_devices(include_unshared).ok();
-        let totals = g.store.all_token_totals(i64::MIN).unwrap_or_else(|e| {
-            tracing::warn!(%e, "could not load session token totals");
-            Default::default()
-        });
-        let finished_steps: HashSet<_> = rows
+        let cutoffs: HashSet<_> = rows
             .iter()
             .filter(|r| include_unshared || r.record.shared)
-            .filter_map(|r| r.ladder.as_ref())
-            .flat_map(|history| &history.steps)
-            .filter_map(|step| step.finished_ms.map(|at| (step.session.clone(), at)))
-            .collect();
-        let finished_totals = g
-            .store
-            .batch_token_totals_through(&finished_steps.into_iter().collect::<Vec<_>>())
-            .inspect_err(|e| {
-                tracing::warn!(%e, "could not load finished ladder token totals");
+            .flat_map(|r| {
+                std::iter::once((r.record.id.clone(), i64::MAX)).chain(
+                    r.ladder
+                        .iter()
+                        .flat_map(|history| &history.steps)
+                        .map(|step| (step.session.clone(), step.finished_ms.unwrap_or(i64::MAX))),
+                )
             })
-            .ok();
+            .collect();
+        if let Err(e) = g.store.warm_summary_token_totals(&cutoffs) {
+            // Fall back to the individual reads below if the batch fails.
+            tracing::warn!(%e, "could not load session token totals");
+        }
         let mut autos = Vec::new();
         let has_projects = !g.projects.is_empty();
         let mut family = HashMap::new();
@@ -1466,29 +1576,7 @@ impl Daemon {
                 autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_default());
                 s.checks = checks.remove(&s.id);
                 s.ladder = r.ladder;
-                if let Some(counts) = totals.get(&s.id) {
-                    s.token_usage = tokens::breakdown(&prices, counts.clone()).0;
-                }
-                if let Some(history) = &mut s.ladder {
-                    for step in &mut history.steps {
-                        let counts = match (step.finished_ms, &finished_totals) {
-                            (Some(at), Some(totals)) => {
-                                totals.get(&(step.session.clone(), at)).cloned()
-                            }
-                            // Keep successful steps visible if a batch query fails.
-                            (Some(at), None) => g
-                                .store
-                                .token_totals_through(&step.session, i64::MIN, at)
-                                .ok(),
-                            (None, _) => totals.get(&step.session).cloned(),
-                        };
-                        if let Some(counts) = counts
-                            && let Some(usage) = tokens::breakdown(&prices, counts).0
-                        {
-                            step.token_usage = Some(usage);
-                        }
-                    }
-                }
+                Self::load_summary_tokens(&mut g.store, &mut s, &prices);
                 Some(s)
             })
             .collect();
@@ -1586,56 +1674,117 @@ impl Daemon {
         (asker != *id && self.lock().store.session(&asker).ok().flatten().is_some()).then_some(asker)
     }
 
+    fn load_summary_tokens(store: &mut Store, s: &mut SessionSummary, prices: &tokens::Prices) {
+        if let Ok(counts) = store.summary_token_totals(&s.id, i64::MAX) {
+            s.token_usage = tokens::breakdown(prices, counts).0;
+        }
+        if let Some(history) = &mut s.ladder {
+            for step in &mut history.steps {
+                if let Ok(counts) =
+                    store.summary_token_totals(&step.session, step.finished_ms.unwrap_or(i64::MAX))
+                    && let Some(usage) = tokens::breakdown(prices, counts).0
+                {
+                    step.token_usage = Some(usage);
+                }
+            }
+        }
+    }
+
+    fn finish_summary(&self, s: SessionSummary) -> SessionSummary {
+        let mut s = self.with_capabilities(s);
+        if self.has_projects() {
+            let mut family = HashMap::new();
+            family.insert(s.id.clone(), (s.cwd.clone(), s.helper_of.clone()));
+            let mut parent = s.helper_of.clone();
+            while let Some(id) = parent.filter(|id| !family.contains_key(id)) {
+                let record = self.lock().store.session(&id).ok().flatten();
+                let Some(record) = record else { break };
+                parent = self.helper_of(&id);
+                family.insert(id, (record.cwd, parent.clone()));
+            }
+            s.project = self.lock().projects.membership(&s.id, |id| {
+                let (folder, parent) = family.get(id)?;
+                Some((folder.as_deref(), parent.as_ref()))
+            });
+        }
+        s
+    }
+
     pub fn summary(&self, id: &SessionId) -> Result<Option<SessionSummary>> {
         let prices = self.token_prices();
-        let s = {
-            let g = self.lock();
-            if let Some(r) = g.store.session(id)? {
-                let mut s = Self::summary_of(&g, r);
-                if let Ok(counts) = g.store.token_totals(id, i64::MIN) {
-                    s.token_usage = tokens::breakdown(&prices, counts).0;
-                }
-                if let Some(history) = &mut s.ladder {
-                    for step in &mut history.steps {
-                        if let Ok(counts) = g.store.token_totals_through(
-                            &step.session,
-                            i64::MIN,
-                            step.finished_ms.unwrap_or(i64::MAX),
-                        ) {
-                            if let Some(usage) = tokens::breakdown(&prices, counts).0 {
-                                step.token_usage = Some(usage);
-                            }
-                        }
-                    }
-                }
-                Some(s)
-            } else {
-                None
+        let mut g = self.lock();
+        let Some(record) = g.store.session(id)? else {
+            return Ok(None);
+        };
+        let mut s = Self::summary_of(&g, record);
+        Self::load_summary_tokens(&mut g.store, &mut s, &prices);
+        drop(g);
+        Ok(Some(self.finish_summary(s)))
+    }
+
+    fn phone_summary(
+        &self,
+        id: &SessionId,
+        seed: Option<&session_updates::SessionSeed>,
+    ) -> Result<Option<session_updates::PhoneSummary>> {
+        let prices = self.token_prices();
+        let mut g = self.lock();
+        let Some(shared) = g.shared_sessions.get(id) else {
+            return Ok(None);
+        };
+        let visible = shared.visible.clone();
+        let record = match seed {
+            Some(seed) => seed.record.clone(),
+            None => match g.store.session(id)? {
+                Some(record) => record,
+                None => return Ok(None),
             }
         };
-        Ok(s.map(|s| {
-            let mut s = self.with_capabilities(s);
-            if self.has_projects() {
-                let mut family = HashMap::new();
-                family.insert(s.id.clone(), (s.cwd.clone(), s.helper_of.clone()));
-                let mut parent = s.helper_of.clone();
-                while let Some(id) = parent.filter(|id| !family.contains_key(id)) {
-                    let record = self.lock().store.session(&id).ok().flatten();
-                    let Some(record) = record else { break };
-                    parent = self.helper_of(&id);
-                    family.insert(id, (record.cwd, parent.clone()));
-                }
-                s.project = self.lock().projects.membership(&s.id, |id| {
-                    let (folder, parent) = family.get(id)?;
-                    Some((folder.as_deref(), parent.as_ref()))
-                });
-            }
-            s
+        let mut summary = Self::summary_of(&g, record.clone());
+        if let Some(seed) = seed {
+            summary.status = seed.status;
+            summary.activity.clone_from(&seed.activity);
+        }
+        Self::load_summary_tokens(&mut g.store, &mut summary, &prices);
+        drop(g);
+        let summary = self.finish_summary(summary);
+        let checkout = checkouts::CheckoutInput::from_session(&record, &summary);
+        Ok(Some(session_updates::PhoneSummary {
+            summary,
+            checkout,
+            visible,
         }))
     }
 
     pub fn notify_session_changed(&self, id: &SessionId) {
-        let _ = self.bus.send(BusMsg::SessionChanged(id.clone()));
+        self.notify_session(id, true);
+    }
+
+    fn notify_session_progress(&self, id: &SessionId) {
+        self.notify_session(id, false);
+    }
+
+    fn notify_session(&self, id: &SessionId, immediate: bool) {
+        let mut g = self.lock();
+        let Some(shared) = g.shared_sessions.get(id) else {
+            return;
+        };
+        let valid = shared.ordinary.clone();
+        if let Some(queue) = g.ingest_publications.get_mut(id) {
+            queue.push_back(IngestPublication {
+                ready: Arc::new(AtomicBool::new(true)),
+                events: Vec::new(),
+                change: if immediate {
+                    IngestChange::Refresh(valid)
+                } else {
+                    IngestChange::Ordinary(valid)
+                },
+            });
+        } else if immediate {
+            self.session_changes.immediate(id, valid, None);
+        } else {
+            self.session_changes.ordinary(id, valid);
+        }
     }
 
     /// Delete a session and its history; phones drop it from their list.
@@ -1670,12 +1819,17 @@ impl Daemon {
             for prefix in ["auto_fresh", "long_warning", "long_dismissed", "fresh_pending", "cache_offer"] {
                 g.store.delete_meta(&format!("{prefix}.{id}"))?;
             }
-            g.store.delete_session(id)?
+            let existed = g.store.delete_session(id)?;
+            g.shared_sessions.remove(id);
+            g.ingest_publications.remove(id);
+            if existed {
+                self.session_changes.remove(id, true);
+            }
+            existed
         };
         self.prompts.clear(id);
         self.clear_long_session(id);
         self.forget_shown(id);
-        let _ = self.bus.send(BusMsg::SessionChanged(id.clone()));
         Ok(existed)
     }
 
@@ -1742,7 +1896,7 @@ impl Daemon {
                 .collect()
         };
         for id in self.agent_replaced.update(&live, agent_replaced::image_of, agent_replaced::stat) {
-            let _ = self.bus.send(BusMsg::SessionChanged(id));
+            self.notify_session_changed(&id);
         }
         Ok(())
     }
@@ -2126,7 +2280,7 @@ impl Daemon {
         {
             self.terminals.set_title(&launch, &name);
         }
-        let _ = self.bus.send(BusMsg::SessionChanged(session.clone()));
+        self.notify_session_changed(session);
         tracing::info!(%session, "renamed");
         Ok(())
     }
@@ -4581,10 +4735,12 @@ impl Daemon {
                 status,
             } => {
                 // Only while it's working: a finished reply comes as a message.
-                for id in self.terminals.sessions_of(&launch_id) {
-                    let working =
-                        self.summary(&id).ok().flatten().is_some_and(|s| {
-                            s.shared && s.status == styr_core::SessionStatus::Working
+                let sessions = self.terminals.sessions_of(&launch_id);
+                let g = self.lock();
+                for id in sessions {
+                    let working = g.shared_sessions.contains_key(&id)
+                        && g.trackers.get(&id).is_some_and(|tracker| {
+                            tracker.status() == styr_core::SessionStatus::Working
                         });
                     let text = text.clone().filter(|_| working);
                     let status = status.clone().filter(|_| working);
@@ -4595,7 +4751,7 @@ impl Daemon {
             Request::TerminalMode { launch_id, mode } => {
                 if self.terminals.note_mode(&launch_id, mode) {
                     for id in self.terminals.sessions_of(&launch_id) {
-                        let _ = self.bus.send(BusMsg::SessionChanged(id));
+                        self.notify_session_progress(&id);
                     }
                 }
                 Ok(Response::Ok)
@@ -5011,7 +5167,7 @@ mod tests {
             vec![(Some("model-a".into()), counts(1))]
         );
         assert_eq!(
-            grouped[&(finished, 20)],
+            grouped[&(finished.clone(), 20)],
             vec![(None, counts(2)), (Some("model-a".into()), counts(1))]
         );
 
@@ -5032,6 +5188,29 @@ mod tests {
                 counts(7)
             );
         }
+
+        // A corrected sample invalidates the lifetime and finished-step totals
+        // for its session. The other step keeps its own samples.
+        let [first, ..] = samples;
+        let corrected = tokens::Sample {
+            tokens: counts(3),
+            ..first
+        };
+        d.lock()
+            .store
+            .save_token_samples(&finished, &tokens::Cursor::default(), &[corrected])
+            .unwrap();
+        let detail = d.summary(&finished).unwrap().unwrap();
+        assert_eq!(detail.token_usage.unwrap().tokens, counts(9));
+        let ladder = detail.ladder.unwrap();
+        assert_eq!(
+            ladder.steps[0].token_usage.as_ref().unwrap().tokens,
+            counts(5)
+        );
+        assert_eq!(
+            ladder.steps[1].token_usage.as_ref().unwrap().tokens,
+            counts(7)
+        );
     }
 
     #[tokio::test]
@@ -5108,7 +5287,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&s).unwrap()["agent_updated"], true);
         let mut told = false;
         while let Ok(msg) = bus.try_recv() {
-            told |= matches!(msg, BusMsg::SessionChanged(changed) if changed == id);
+            told |= matches!(msg, BusMsg::SessionChanged(changed) if changed.id == id);
         }
         assert!(told, "the phones hear about the change");
         // Unchanged on the next pass: no second notice.

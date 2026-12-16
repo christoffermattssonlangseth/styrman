@@ -491,6 +491,35 @@ async fn checkout_activity_respects_nested_workspace_membership_and_revocation()
     assert_eq!(hint(sessions).unwrap().peers, peers);
     assert_eq!(launch_peers(&mut owner_ws, &repo).await, peers);
 
+    // Both open phones get the same base transition for the waiting session.
+    // Only the owner may see the restricted working peer in its checkout hint.
+    ingest(
+        &daemon,
+        "idle",
+        &repo,
+        vec![EventKind::TurnStarted { turn: None }],
+    );
+    assert_eq!(updated(&mut ws, &idle).await.status, SessionStatus::Working);
+    assert_eq!(
+        updated(&mut owner_ws, &idle).await.status,
+        SessionStatus::Working
+    );
+    ingest(
+        &daemon,
+        "idle",
+        &repo,
+        vec![EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::EndTurn,
+            last_message: None,
+        }],
+    );
+    let member_update = updated(&mut ws, &idle).await;
+    let mut owner_update = updated(&mut owner_ws, &idle).await;
+    assert_eq!(member_update.status, SessionStatus::Waiting);
+    assert_eq!(owner_update.checkout_activity.take().unwrap().peers, peers);
+    assert_eq!(owner_update, member_update);
+
     assert!(matches!(
         call(
             &daemon,
