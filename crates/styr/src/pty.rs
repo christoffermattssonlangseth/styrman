@@ -1338,6 +1338,9 @@ pub fn detect_claude_prompt(screen: &str) -> Option<TerminalPrompt> {
     while first > 0 && !lines[first - 1].trim().is_empty() {
         first -= 1;
     }
+    if let Some(paused) = claude_session_paused(&lines[..end]) {
+        return Some(paused);
+    }
     let mut options = Vec::new();
     let mut selected = None;
     for l in &lines[first..end] {
@@ -1378,6 +1381,55 @@ pub fn detect_claude_prompt(screen: &str) -> Option<TerminalPrompt> {
         detail: folder.unwrap_or_default().to_owned(),
         options,
         selected,
+        keys: Vec::new(),
+    })
+}
+
+/// Claude's "Session paused" menu, when its safeguards flag a turn: "❯ 1. Switch to
+/// Opus 5 / 2. Edit prompt and retry". It sits right under the explanation with no
+/// blank line, so read the numbered lines just above the footer, not a paragraph.
+fn claude_session_paused(lines: &[&str]) -> Option<TerminalPrompt> {
+    let mut first = lines.len();
+    while first > 0 {
+        let t = lines[first - 1].trim();
+        let t = t.strip_prefix('❯').or_else(|| t.strip_prefix('>')).unwrap_or(t).trim_start();
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 || !t[digits..].starts_with(". ") {
+            break;
+        }
+        first -= 1;
+    }
+    let menu = &lines[first..];
+    if menu.len() < 2 {
+        return None;
+    }
+    let above = &lines[first.saturating_sub(20)..first];
+    let paused = above.iter().rposition(|l| l.trim() == "Session paused")?;
+    if !above[paused..].iter().any(|l| l.contains("safeguards")) {
+        return None;
+    }
+    let mut options = Vec::new();
+    let mut selected = None;
+    for l in menu {
+        let mut t = l.trim();
+        if let Some(rest) = t.strip_prefix('❯').or_else(|| t.strip_prefix('>')) {
+            selected = Some(options.len());
+            t = rest.trim_start();
+        }
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        options.push(t[digits + 2..].trim().to_owned());
+    }
+    let detail = above[paused + 1..]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(TerminalPrompt {
+        title: "Claude paused this session".into(),
+        detail,
+        options,
+        selected: selected?,
         keys: Vec::new(),
     })
 }
@@ -3364,6 +3416,25 @@ mod tests {
         let q = " Which new tests should I add?\n\n ❯ 1. Unit\n   2. Both\n\n Enter to select · ↑/↓ to navigate · Esc to cancel\n";
         assert!(detect_claude_prompt(q).is_none());
         assert!(detect_claude_prompt("❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n").is_none());
+    }
+
+    /// Opus 5.5's safeguards pause a turn with a menu of their own (recorded screen,
+    /// 2026-12-16): the phone gets both choices, not "Waiting for you in the terminal".
+    #[test]
+    fn claude_session_paused_by_safeguards_is_a_menu() {
+        let s = "     field; for \"allow\" use hookSpecificOutput.permissionDec…\n∷ Opus 5.5's safeguards stopped the response above · continuing once\n  with that noted\n────────────────────────────────────────────────────────────────────────────────\n  Session paused\n  Opus 5.5's safeguards flagged this session. You may be seeing this for the\n  first time: Opus 5.5 is more capable and has stronger safeguards as a\n  result, which can sometimes flag biology-research-adjacent work. We're\n  improving these safeguards to reduce the amount of incorrectly flagged\n  messages. Edit and retry, or continue with Opus 5. Send feedback with\n  /feedback or learn more\n  Details: `[bio]`\n  ❯ 1. Switch to Opus 5\n    2. Edit prompt and retry with Opus 5.5\n  enter to confirm · esc to cancel\n";
+        let p = detect_claude_prompt(s).expect("the paused-session menu");
+        assert_eq!(p.title, "Claude paused this session");
+        assert_eq!(p.options, ["Switch to Opus 5", "Edit prompt and retry with Opus 5.5"]);
+        assert_eq!(p.selected, 0);
+        assert!(p.detail.starts_with("Opus 5.5's safeguards flagged this session."), "{}", p.detail);
+        assert!(p.detail.ends_with("Details: `[bio]`"), "{}", p.detail);
+        // The arrow moved to the second choice: still read, selection follows.
+        let moved = s.replace("❯ 1. Switch", "  1. Switch").replace("    2. Edit", "  ❯ 2. Edit");
+        assert_eq!(detect_claude_prompt(&moved).unwrap().selected, 1);
+        // Numbered lines without the paused heading are not this menu.
+        let other = "  Pick one\n  ❯ 1. A\n    2. B\n  enter to confirm · esc to cancel\n";
+        assert!(detect_claude_prompt(other).is_none());
     }
 
     #[test]
