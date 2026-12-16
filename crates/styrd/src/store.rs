@@ -209,6 +209,10 @@ impl Store {
         if !has_pid {
             conn.execute_batch("ALTER TABLE sessions ADD COLUMN agent_pid INTEGER;")?;
         }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS sessions_agent_pid ON sessions(agent_pid)
+             WHERE agent_pid IS NOT NULL;",
+        )?;
         // v3: the `styr <agent>` wrapper a session runs in (survives daemon restarts).
         let has_launch: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'launch_id'")?
@@ -984,6 +988,14 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn sessions_at_pid(&self, pid: u32) -> Result<Vec<SessionRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT * FROM sessions WHERE agent_pid = ?1")?;
+        let rows = stmt.query_map([pid], Self::row_to_session)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn transcript_sessions(&self) -> Result<Vec<SessionRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT * FROM sessions WHERE shared != 0 AND transcript_path IS NOT NULL
@@ -1289,7 +1301,58 @@ impl Store {
         at_ms: TimestampMs,
     ) -> Result<Event> {
         let tx = self.conn.transaction()?;
-        let seq: i64 = tx
+        let event = Self::append_event(&tx, session, source, kind, at_ms)?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// Sharing and its event commit together, with the lead and owner for a
+    /// directly started helper. A phone must only see the complete relationship.
+    pub(crate) fn append_sharing(
+        &mut self,
+        session: &SessionId,
+        source: EventSource,
+        shared: bool,
+        at_ms: TimestampMs,
+        helper: Option<(&SessionId, Option<&str>)>,
+    ) -> Result<Event> {
+        let tx = self.conn.transaction()?;
+        if let Some((lead, owner)) = helper {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                params![
+                    format!("{}{session}", crate::peers::HELPER_OF_KEY),
+                    lead.as_str()
+                ],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET started_by = ?2 WHERE id = ?1",
+                params![session.as_str(), owner],
+            )?;
+        }
+        tx.execute(
+            "UPDATE sessions SET shared = ?2 WHERE id = ?1",
+            params![session.as_str(), shared],
+        )?;
+        let event = Self::append_event(
+            &tx,
+            session,
+            source,
+            EventKind::SharingChanged { shared },
+            at_ms,
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    fn append_event(
+        conn: &Connection,
+        session: &SessionId,
+        source: EventSource,
+        kind: EventKind,
+        at_ms: TimestampMs,
+    ) -> Result<Event> {
+        let seq: i64 = conn
             .query_row(
                 "UPDATE sessions SET last_seq = last_seq + 1, updated_ms = ?2,
                      spoke_ms = CASE WHEN ?3 THEN ?2 ELSE spoke_ms END
@@ -1313,7 +1376,7 @@ impl Store {
             source,
             kind,
         };
-        tx.execute(
+        conn.execute(
             "INSERT INTO events (session_id, seq, at_ms, source, kind, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 session.as_str(),
@@ -1324,7 +1387,6 @@ impl Store {
                 serde_json::to_string(&event.kind)?
             ],
         )?;
-        tx.commit()?;
         Ok(event)
     }
 

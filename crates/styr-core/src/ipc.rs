@@ -321,6 +321,11 @@ pub enum Request {
     SetAgentWatch {
         mode: AgentWatchMode,
     },
+    /// Read or set automatic sharing for agents started directly by a shared session.
+    AutoHelpers {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
     /// The morning brief since `since_ms` (default: since a phone last opened it,
     /// or 16 hours) (`styr brief`).
     MorningBrief {
@@ -998,6 +1003,9 @@ pub enum Response {
         /// The agent being checked right now, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checking: Option<AgentKind>,
+    },
+    AutoHelpers {
+        enabled: bool,
     },
     TypePrompt {
         text: String,

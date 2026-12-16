@@ -7,6 +7,9 @@ use super::{
 };
 use anyhow::{Result, bail};
 use std::{collections::HashMap, sync::Mutex};
+use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
+
+const MAX_ANCESTRY_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Identity {
@@ -38,7 +41,7 @@ pub(crate) struct Peers {
     #[cfg(any(test, feature = "testkit"))]
     test_owner_pid: std::sync::OnceLock<u32>,
     wrappers: Mutex<HashMap<String, Identity>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub(super) processes: std::sync::OnceLock<HashMap<u32, Process>>,
 }
 
@@ -49,7 +52,7 @@ impl Peers {
     }
 
     fn lookup(&self, pid: u32) -> Option<Process> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         if let Some(processes) = self.processes.get() {
             return processes.get(&pid).map(|p| Process {
                 id: p.id,
@@ -118,7 +121,7 @@ impl Peers {
         let mut agent = false;
         let mut launch = None;
         let mut unbound_wrapper = false;
-        for depth in 0..64 {
+        for depth in 0..MAX_ANCESTRY_DEPTH {
             let Some(process) = self.lookup(pid) else {
                 return Origin::Agent(None);
             };
@@ -165,15 +168,17 @@ impl Peers {
 }
 
 fn agent_name(name: &str) -> bool {
-    let name = name.trim_start_matches('-');
     ["claude", "codex", "agy", "gemini", "antigravity"]
         .iter()
-        .any(|agent| {
-            name == *agent
-                || name
-                    .strip_prefix(*agent)
-                    .is_some_and(|suffix| suffix.starts_with(['-', '.']))
-        })
+        .any(|agent| matches_agent_name(name, agent))
+}
+
+fn matches_agent_name(name: &str, agent: &str) -> bool {
+    let name = name.trim_start_matches('-');
+    name == agent
+        || name
+            .strip_prefix(agent)
+            .is_some_and(|suffix| suffix.starts_with(['-', '.']))
 }
 
 fn agent_argument(arg: &[u8]) -> bool {
@@ -375,6 +380,125 @@ impl LocalCaller<'_> {
 }
 
 impl Daemon {
+    /// Resolve the hook's agent before looking for a lead. A known session in
+    /// the reporting process itself may be a resume or another conversation in
+    /// the same runtime. A wrapper below any lead belongs to the reporting agent.
+    pub(super) fn hook_lead(
+        &self,
+        peer: u32,
+        native: &NativeSessionRef,
+        reported_pid: Option<u32>,
+    ) -> Result<Option<(u32, SessionId)>> {
+        let Some(mut pid) = self.callers.lookup(peer).map(|p| p.parent) else {
+            return Ok(None);
+        };
+        let shell_roots = self.shells.pids_of(|_| true);
+        let mut reporting_pid = None;
+        let mut saw_lead_process = false;
+        for _ in 0..MAX_ANCESTRY_DEPTH {
+            if pid <= 1 || pid == std::process::id() || shell_roots.contains(&pid) {
+                break;
+            }
+            let Some(process) = self.callers.lookup(pid) else {
+                break;
+            };
+            let named_agent = agent_name(&process.name);
+            let wrapper = process.name == "styr" && process.agent_command;
+            let node_agent = !wrapper && process.agent_command;
+            if wrapper {
+                let launch = self
+                    .callers
+                    .wrappers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find_map(|(launch, id)| (*id == process.id).then(|| launch.clone()));
+                if let Some(reporting_pid) = reporting_pid
+                    && let Some(launch) = launch
+                    && let Some(lead) =
+                        self.hook_lead_in_launch(&launch, native, saw_lead_process)?
+                {
+                    return Ok(Some((reporting_pid, lead)));
+                }
+                break;
+            }
+            if let Some(reporting_pid) = reporting_pid {
+                let sessions = self.live_sessions_at_pid(pid)?;
+                let mut at_pid = sessions.into_iter();
+                if let Some(lead) = at_pid.next() {
+                    // A shared runtime can have several conversations. If the
+                    // process alone can't distinguish them, leave the hook alone.
+                    return Ok((lead.native != *native && at_pid.next().is_none())
+                        .then(|| (reporting_pid, lead.id.clone())));
+                }
+                saw_lead_process |= named_agent;
+            } else if matches_agent_name(&process.name, native.agent.as_str())
+                || (native.agent == AgentKind::Antigravity
+                    && ["agy", "gemini"]
+                        .iter()
+                        .any(|name| matches_agent_name(&process.name, name)))
+                || node_agent
+                || (reported_pid == Some(pid) && !named_agent)
+            {
+                if self
+                    .live_sessions_at_pid(pid)?
+                    .iter()
+                    .any(|r| r.native != *native && !r.native.native_id.starts_with("launch:"))
+                {
+                    break;
+                }
+                reporting_pid = Some(pid);
+            }
+            if process.parent == pid {
+                break;
+            }
+            pid = process.parent;
+        }
+        Ok(None)
+    }
+
+    fn live_sessions_at_pid(&self, pid: u32) -> Result<Vec<crate::store::SessionRecord>> {
+        let g = self.lock();
+        let mut sessions = g.store.sessions_at_pid(pid)?;
+        sessions.retain(|r| {
+            !g.trackers
+                .get(&r.id)
+                .is_some_and(|t| t.status() == styr_core::SessionStatus::Done)
+        });
+        Ok(sessions)
+    }
+
+    fn hook_lead_in_launch(
+        &self,
+        launch: &str,
+        native: &NativeSessionRef,
+        saw_lead_process: bool,
+    ) -> Result<Option<SessionId>> {
+        let linked = self.terminals.sessions_of(launch);
+        let g = self.lock();
+        let mut lead = None;
+        for id in linked {
+            let Some(r) = g.store.session(&id)? else {
+                continue;
+            };
+            if r.native == *native || r.native.native_id.starts_with("launch:") {
+                return Ok(None);
+            }
+            if g.trackers
+                .get(&id)
+                .is_some_and(|t| t.status() == styr_core::SessionStatus::Done)
+                || (!saw_lead_process && r.native.agent == native.agent)
+            {
+                continue;
+            }
+            if lead.is_some() {
+                return Ok(None);
+            }
+            lead = Some(id);
+        }
+        Ok(lead)
+    }
+
     /// Processes of sessions that aren't done.
     pub(super) fn agent_pids(&self) -> Result<Vec<u32>> {
         let pids = {
@@ -442,14 +566,52 @@ impl Daemon {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 impl Daemon {
-    pub(crate) fn handle_as_test_owner(
+    #[doc(hidden)]
+    pub fn handle_as_test_owner(
         self: &std::sync::Arc<Self>,
         request: styr_core::ipc::Request,
     ) -> impl Future<Output = styr_core::ipc::Response> {
         let pid = self.callers.allow_test_owner();
         self.handle_from_peer(request, Some(pid))
+    }
+
+    #[doc(hidden)]
+    pub fn set_test_processes(&self, processes: &[(u32, u32, &str, bool)]) {
+        assert!(
+            self.callers
+                .processes
+                .set(
+                    processes
+                        .iter()
+                        .map(|&(pid, parent, name, agent_command)| {
+                            (
+                                pid,
+                                Process {
+                                    id: Identity {
+                                        pid,
+                                        started: (1, 0),
+                                    },
+                                    parent,
+                                    name: name.into(),
+                                    agent_command,
+                                },
+                            )
+                        })
+                        .collect()
+                )
+                .is_ok()
+        );
+    }
+
+    #[doc(hidden)]
+    pub async fn handle_from_test_peer(
+        self: &std::sync::Arc<Self>,
+        request: styr_core::ipc::Request,
+        pid: u32,
+    ) -> styr_core::ipc::Response {
+        self.handle_from_peer(request, Some(pid)).await
     }
 }
 
@@ -487,29 +649,7 @@ mod tests {
             (OTHER_WRAPPER, 1, "styr", true),
             (UNBOUND_AGENT, 1, "claude", false),
         ];
-        assert!(
-            daemon
-                .callers
-                .processes
-                .set(
-                    table
-                        .into_iter()
-                        .map(|(pid, parent, name, agent_command)| (
-                            pid,
-                            Process {
-                                id: Identity {
-                                    pid,
-                                    started: (1, 0)
-                                },
-                                parent,
-                                name: name.into(),
-                                agent_command,
-                            }
-                        ),)
-                        .collect()
-                )
-                .is_ok()
-        );
+        daemon.set_test_processes(&table);
         daemon.callers.note_wrapper("own", Some(WRAPPER));
         daemon.callers.note_wrapper("other", Some(OTHER_WRAPPER));
         (root, daemon)

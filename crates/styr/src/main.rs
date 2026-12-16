@@ -179,7 +179,8 @@ enum Cmd {
         json: bool,
     },
     /// Settings: `styr config agent-watch on|all|off` (check new agent versions on
-    /// their own; `all` also pushes passing checks); `styr config brief-time 08:00|off`
+    /// their own; `all` also pushes passing checks); `styr config auto-helpers on|off`
+    /// (share agents started directly by shared sessions); `styr config brief-time 08:00|off`
     /// (a daily morning-brief push); `styr config my-name <name>|off` (your app
     /// answers count as yours on decks that list you as a reviewer); `styr config
     /// share-url https://…|off` (the public address deck links use); `styr config
@@ -1500,6 +1501,9 @@ fn main() -> Result<()> {
                     print_sessions(&group.sessions, all)?;
                 }
             }
+            if !json {
+                print_auto_helpers_status()?;
+            }
         }
         Cmd::Status { all, json, .. } => {
             let Response::Sessions { sessions } = call(Request::ListSessions {
@@ -1512,6 +1516,7 @@ fn main() -> Result<()> {
                 stdout_line(format_args!("{}", serde_json::to_string_pretty(&sessions)?))?;
             } else {
                 print_sessions(&sessions, all)?;
+                print_auto_helpers_status()?;
                 let _ = usage_cli::show(false);
                 if let Ok(Response::Diagnostics { warnings, .. }) =
                     client().call(&Request::Diagnostics)
@@ -3138,9 +3143,34 @@ fn ago_at(at_ms: i64) -> String {
     format!("{} ago", ago(styr_core::event::now_ms() - at_ms))
 }
 
+fn print_auto_helpers_status() -> Result<()> {
+    if let Ok(Response::AutoHelpers { enabled }) =
+        client().call(&Request::AutoHelpers { enabled: None })
+    {
+        stdout_line(format_args!(
+            "auto-helpers: {}",
+            if enabled { "on" } else { "off" }
+        ))?;
+    }
+    Ok(())
+}
+
 /// `styr config <key> [value]`.
 fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Result<()> {
     match key {
+        "auto-helpers" => {
+            let enabled = match (value, rest) {
+                (None, []) => None,
+                (Some("on"), []) => Some(true),
+                (Some("off"), []) => Some(false),
+                _ => bail!("usage: styr config auto-helpers [on|off]"),
+            };
+            let Response::AutoHelpers { enabled } = call(Request::AutoHelpers { enabled })? else {
+                bail!("unexpected response");
+            };
+            println!("auto-helpers: {}", if enabled { "on" } else { "off" });
+            Ok(())
+        }
         "tasks" => {
             ensure!(
                 value == Some("agents-to-people"),
@@ -3356,7 +3386,7 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
         other => anyhow::bail!(
-            "unknown setting '{other}' (known: agent-watch, brief-time, my-name, share-url, sizes, size, routing, usage)"
+            "unknown setting '{other}' (known: agent-watch, auto-helpers, brief-time, my-name, share-url, sizes, size, routing, usage)"
         ),
     }
 }

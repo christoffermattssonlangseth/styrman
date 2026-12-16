@@ -62,6 +62,8 @@ pub(crate) mod agent_replaced;
 pub mod agent_watch;
 #[path = "audit.rs"]
 pub mod audit;
+#[path = "auto_helpers.rs"]
+mod auto_helpers;
 #[path = "briefs.rs"]
 mod briefs;
 #[path = "caller.rs"]
@@ -578,6 +580,14 @@ impl Daemon {
     /// Handle one hook. Never fails: anything unexpected becomes `PassThrough`,
     /// so the agent behaves exactly as it would without Styrman.
     pub async fn handle_hook(self: &Arc<Self>, hook: RawHook) -> styr_core::ipc::HookOutput {
+        self.handle_hook_from_peer(hook, None).await
+    }
+
+    async fn handle_hook_from_peer(
+        self: &Arc<Self>,
+        hook: RawHook,
+        peer_pid: Option<u32>,
+    ) -> styr_core::ipc::HookOutput {
         let Some(adapter) = self.adapter(hook.agent).cloned() else {
             return Default::default();
         };
@@ -595,8 +605,7 @@ impl Daemon {
                 return Default::default();
             }
         }
-        let hook = self.fix_codex_launch(adapter.as_ref(), hook);
-        let decision = match self.process_hook(adapter.as_ref(), &hook).await {
+        let decision = match self.process_hook(adapter.as_ref(), &hook, peer_pid).await {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(agent = %hook.agent, event = %hook.event, "hook failed open: {e:#}");
@@ -618,9 +627,31 @@ impl Daemon {
         self: &Arc<Self>,
         adapter: &dyn AgentAdapter,
         hook: &RawHook,
+        peer_pid: Option<u32>,
     ) -> Result<HookDecision> {
         let Some(native) = adapter.native_session(hook) else {
             return Ok(HookDecision::PassThrough);
+        };
+        let continuing = hook.event == "SessionStart"
+            && matches!(
+                hook.payload["source"].as_str(),
+                Some("resume" | "fork" | "clear" | "compact")
+            );
+        let direct = if continuing {
+            None
+        } else {
+            self.direct_hook_lead(peer_pid, &native, hook.agent_pid)?
+        };
+        let hook = if let Some((pid, _)) = &direct {
+            // A nested agent can inherit the lead's launch ID. It has no
+            // terminal of its own to adopt or to match by folder.
+            RawHook {
+                launch_id: None,
+                agent_pid: Some(*pid),
+                ..hook.clone()
+            }
+        } else {
+            self.fix_codex_launch(adapter, hook.clone())
         };
         // The first hook from a terminal that had a placeholder adopts it.
         let adopted = match &hook.launch_id {
@@ -642,7 +673,7 @@ impl Daemon {
         {
             self.continue_in_terminal(hook.agent, l, &native)?;
         }
-        let view = self.session_view(&native)?;
+        let mut view = self.session_view(&native)?;
         if let Some(v) = &hook.agent_version {
             self.saw_agent_version(hook.agent, v);
         }
@@ -659,13 +690,19 @@ impl Daemon {
         ) {
             self.terminals.dialog_closed(&view.id);
         }
-        let plan = adapter.on_hook(hook, &view)?;
+        let plan = adapter.on_hook(&hook, &view)?;
         tracing::debug!(session = %view.id, event = %hook.event, shared = view.shared, n = plan.events.len(), "hook");
         let update = plan
             .session
             .clone()
             .unwrap_or_else(|| SessionUpdate::for_native(native.clone()));
         let mut events = plan.events;
+        if let Some((_, lead)) = &direct {
+            if plan.set_sharing != Some(false) && auto_helpers::can_auto_share(&events) {
+                view.shared |= self.share_direct_helper(&update, lead)?;
+            }
+            self.attribute_direct_prompt(&view.id, lead, &mut events)?;
+        }
         // A finished tool closes only its own question: a background task, a
         // subagent or a parallel tool finishing must not cancel the question
         // (AskUserQuestion, an approval) still waiting on the phone.
@@ -1018,18 +1055,19 @@ impl Daemon {
         source: EventSource,
         events: Vec<EventKind>,
     ) -> Result<(SessionId, Vec<u64>)> {
-        self.ingest_current(update, source, events, None)
+        self.ingest_current(self.lock(), update, source, events, None, None)
     }
 
     fn ingest_current(
         &self,
+        mut g: std::sync::MutexGuard<'_, Inner>,
         update: &SessionUpdate,
         source: EventSource,
         events: Vec<EventKind>,
         reaping: Option<&SessionRecord>,
+        auto_helper: Option<(&SessionId, Option<&str>)>,
     ) -> Result<(SessionId, Vec<u64>)> {
         let now = now_ms();
-        let mut g = self.lock();
         let inner = &mut *g;
         if let Some(previous) = reaping
             && (inner.reopening.contains(&previous.id)
@@ -1174,21 +1212,23 @@ impl Daemon {
             {
                 title = Some(first_line_title(text));
             }
-            if let EventKind::SharingChanged { shared: s } = kind {
-                inner.store.set_shared(&rec.id, s, now)?;
+            let event = if let EventKind::SharingChanged { shared: s } = kind {
+                let event = inner
+                    .store
+                    .append_sharing(&rec.id, source, s, now, auto_helper)?;
                 if s {
                     inner.shared_sessions.entry(rec.id.clone()).or_default();
                 } else {
                     inner.shared_sessions.remove(&rec.id);
                 }
                 shared = s;
-            }
-            if shared || always_persisted(&kind) {
-                let user_label = match &kind {
-                    EventKind::UserMessage { text, .. } => Some(first_line_title(text)),
-                    _ => None,
-                };
-                let ev = inner.store.append(&rec.id, source, kind, now)?;
+                Some(event)
+            } else if shared || always_persisted(&kind) {
+                Some(inner.store.append(&rec.id, source, kind, now)?)
+            } else {
+                None
+            };
+            if let Some(ev) = event {
                 seqs.push(ev.seq);
                 if matches!(
                     ev.kind,
@@ -1200,8 +1240,8 @@ impl Daemon {
                         .store
                         .clear_claim(styr_core::team::ClaimKind::Session, rec.id.as_str());
                 }
-                if shared && let Some(label) = user_label {
-                    checkpoint_turn = Some((ev.seq, label));
+                if shared && let EventKind::UserMessage { text, .. } = &ev.kind {
+                    checkpoint_turn = Some((ev.seq, first_line_title(text)));
                     checks_turns.push((true, ev.seq));
                 }
                 if shared
@@ -2000,12 +2040,14 @@ impl Daemon {
             // Revalidate under the store lock. A replacement could have reserved its
             // launch and cleared the old PID since the reaper collected this record.
             let (_, ended) = self.ingest_current(
+                self.lock(),
                 &SessionUpdate::for_native(rec.native.clone()),
                 EventSource::Daemon,
                 vec![EventKind::SessionEnded {
                     reason: Some("the agent process exited".into()),
                 }],
                 Some(&rec),
+                None,
             )?;
             if ended.is_empty() {
                 continue;
@@ -4094,13 +4136,13 @@ impl Daemon {
                 source,
                 events,
             } => self
-                .ingest(&session, source, events)
+                .ingest_hook_report(session, source, events, peer_pid)
                 .map(|(session, seqs)| Response::Ingested { session, seqs }),
             Request::SetSharing { native, shared } => {
                 self.set_sharing(&native, shared).map(|_| Response::Ok)
             }
             Request::Hook { hook } => {
-                let out = self.handle_hook(hook).await;
+                let out = self.handle_hook_from_peer(hook, peer_pid).await;
                 Ok(Response::HookReply {
                     stdout: out.stdout,
                     exit: out.exit,
@@ -4939,6 +4981,9 @@ impl Daemon {
             Request::SetAgentWatch { mode } => {
                 self.set_agent_watch_mode(mode).map(|()| Response::Ok)
             }
+            Request::AutoHelpers { enabled } => self
+                .auto_helpers_config(enabled, peer_pid)
+                .map(|enabled| Response::AutoHelpers { enabled }),
             Request::Sizes {
                 set,
                 reset,

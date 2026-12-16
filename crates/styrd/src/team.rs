@@ -1735,7 +1735,7 @@ pub(crate) mod tests {
         // 1. Auto-allow: Claude PermissionRequest hook for `cargo test --workspace` is answered immediately.
         let hook = make_hook("cargo test --workspace");
         let decision = d
-            .process_hook(&ClaudeAdapter::default(), &hook)
+            .process_hook(&ClaudeAdapter::default(), &hook, None)
             .await
             .unwrap();
         match decision {
@@ -1765,7 +1765,7 @@ pub(crate) mod tests {
         // 2. Deny: `rm -rf /tmp/foo` is automatically denied.
         let deny_hook = make_hook("rm -rf /tmp/foo");
         let deny_decision = d
-            .process_hook(&ClaudeAdapter::default(), &deny_hook)
+            .process_hook(&ClaudeAdapter::default(), &deny_hook, None)
             .await
             .unwrap();
         match deny_decision {
@@ -2760,7 +2760,7 @@ mod scenario_tests {
             hook_timeout_secs: None,
         };
         match d
-            .process_hook(&ClaudeAdapter::default(), &hook)
+            .process_hook(&ClaudeAdapter::default(), &hook, None)
             .await
             .unwrap()
         {
