@@ -4502,6 +4502,14 @@ impl Daemon {
                         reply: None,
                         timed_out: true,
                     }),
+                    // A timed-out response can carry status text in the existing IPC shape.
+                    crate::peers::AskOutcome::LateReplyPending => Ok(Response::AskReply {
+                        reply: Some(
+                            "The peer is still working. Its reply will be delivered to this session as a message when it's ready."
+                                .into(),
+                        ),
+                        timed_out: true,
+                    }),
                     crate::peers::AskOutcome::NotPickedUp => Err(anyhow::anyhow!(
                         "the agent started for this never took the message; it may be stuck starting up (see its terminal tab)"
                     )),

@@ -1734,6 +1734,10 @@ fn main() -> Result<()> {
                 })?;
             match r {
                 Response::AskReply {
+                    reply: Some(status),
+                    timed_out: true,
+                } => println!("No reply within {timeout} s. {status}"),
+                Response::AskReply {
                     reply: Some(reply), ..
                 } => println!("{reply}"),
                 Response::AskReply {
