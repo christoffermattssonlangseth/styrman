@@ -191,6 +191,9 @@ pub struct Daemon {
     pub(crate) budget: Mutex<crate::budget::BudgetMem>,
     /// The project's checks after turns that changed it (`daemon/checks.rs`).
     pub(crate) checks: checks::Checks,
+    pub(crate) checkpoint_revert: Mutex<()>,
+    #[cfg(test)]
+    pub(crate) turn_capture_gate: Mutex<Option<TurnCaptureGate>>,
     checkout_roots: checkouts::Roots,
     /// Recurring jobs' runs and watch folders (`daemon/jobs.rs`).
     pub(crate) jobs: jobs::Jobs,
@@ -246,6 +249,23 @@ struct IngestPublication {
     events: Vec<Event>,
     change: IngestChange,
 }
+
+const TURN_BASELINE_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct TurnBaseline {
+    session: SessionId,
+    seq: u64,
+    checks_seq: Option<u64>,
+    cwd: std::path::PathBuf,
+    at_ms: i64,
+    label: String,
+}
+
+#[cfg(test)]
+type TurnCaptureGate = (
+    std::sync::mpsc::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+);
 
 /// A short session title from the first prompt (one line, ≤ 80 chars).
 fn first_line_title(text: &str) -> String {
@@ -455,6 +475,9 @@ impl Daemon {
             agent_replaced: Default::default(),
             budget: Default::default(),
             checks: Default::default(),
+            checkpoint_revert: Default::default(),
+            #[cfg(test)]
+            turn_capture_gate: Default::default(),
             jobs: Default::default(),
             explore: Default::default(),
             routing_corrupt_warned: std::sync::Once::new(),
@@ -599,6 +622,7 @@ impl Daemon {
         hook: &RawHook,
         peer_pid: Option<u32>,
     ) -> Result<HookDecision> {
+        let baseline_deadline = tokio::time::Instant::now() + TURN_BASELINE_TIMEOUT;
         let Some(native) = adapter.native_session(hook) else {
             return Ok(HookDecision::PassThrough);
         };
@@ -875,7 +899,7 @@ impl Daemon {
             )),
             _ => None,
         };
-        let (id, _) = {
+        let (id, _, baseline) = {
             // Match and record under the same lock so a concurrent hook cannot
             // change which requests are open between the lookup and resolution.
             let g = self.lock();
@@ -901,6 +925,10 @@ impl Daemon {
             }
             self.ingest_current(g, &update, EventSource::Hook, events, None, None, None)?
         };
+        if let Some(baseline) = baseline {
+            self.capture_turn_baseline(baseline, baseline_deadline)
+                .await;
+        }
         if refresh {
             let d = self.clone();
             tokio::task::spawn_blocking(move || d.refresh_tokens(&id));
@@ -1043,7 +1071,148 @@ impl Daemon {
         source: EventSource,
         events: Vec<EventKind>,
     ) -> Result<(SessionId, Vec<u64>)> {
-        self.ingest_current(self.lock(), update, source, events, None, None, None)
+        let (id, seqs, _) =
+            self.ingest_current(self.lock(), update, source, events, None, None, None)?;
+        Ok((id, seqs))
+    }
+
+    async fn capture_turn_baseline(
+        self: &Arc<Self>,
+        turn: TurnBaseline,
+        deadline: tokio::time::Instant,
+    ) {
+        use crate::checkpoints;
+        use tokio::time::{Instant, timeout_at};
+
+        if Instant::now() >= deadline {
+            return;
+        }
+        let cwd = turn.cwd.clone();
+        let (session, seq) = (turn.session.clone(), turn.seq);
+        let check_changes = turn.checks_seq.is_some();
+        let daemon = self.clone();
+        #[cfg(test)]
+        let gate = self.turn_capture_gate.lock().unwrap().take();
+        // The worker can create Git objects, but only the hook can accept them
+        // for this turn. A timed-out or disconnected hook drops the result.
+        let mut capture = tokio::task::spawn_blocking(move || {
+            let root = checkpoints::git_root(&cwd);
+            if let Some(root) = &root
+                && let Err(error) = daemon
+                    .lock()
+                    .store
+                    .identify_turn_checkout(&session, seq, root)
+            {
+                tracing::warn!(%error, %session, seq, "could not record turn checkout");
+            }
+            #[cfg(test)]
+            if let Some((release, _)) = &gate {
+                let _ = release.recv_timeout(Duration::from_secs(20));
+            }
+            let baseline = root.map(|root| {
+                let tree = checkpoints::capture_turn_tree(&root);
+                // Checks also detect HEAD changes and use a read-only comparison
+                // after the turn. Keep that fingerprint tied to the same barrier.
+                let fingerprint = check_changes.then(|| checks::fingerprint(&root)).flatten();
+                (root, tree, fingerprint)
+            });
+            #[cfg(test)]
+            if let Some((_, finished)) = gate {
+                let _ = finished.send(());
+            }
+            (Instant::now(), baseline)
+        });
+        let baseline = match timeout_at(deadline, &mut capture).await {
+            Ok(Ok((finished, baseline))) if finished <= deadline => baseline,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, session = %turn.session, seq = turn.seq, "turn baseline worker failed");
+                return;
+            }
+            _ => {
+                capture.abort();
+                return;
+            }
+        };
+        let daemon = self.clone();
+        let publish = tokio::task::spawn_blocking(move || {
+            let Some((root, tree, fingerprint)) = baseline else {
+                daemon.finish_turn_baseline(&turn, None, None);
+                return;
+            };
+            if let (Some(seq), Some(fingerprint)) = (turn.checks_seq, fingerprint) {
+                daemon.checks_accept_baseline(&turn.session, seq, root.clone(), fingerprint);
+            }
+            let tree = match tree {
+                Ok(tree) => tree,
+                Err(error) => {
+                    daemon.finish_turn_baseline(
+                        &turn,
+                        Some(&format!("before-turn capture failed: {error}")),
+                        None,
+                    );
+                    return;
+                }
+            };
+            match checkpoints::store_turn_tree(
+                &root,
+                &turn.session,
+                turn.seq,
+                turn.at_ms,
+                &turn.label,
+                &tree,
+            ) {
+                Ok(reused) => daemon.finish_turn_baseline(&turn, None, reused),
+                Err(error) => {
+                    tracing::warn!(%error, session = %turn.session, seq = turn.seq, "could not store turn checkpoint");
+                    daemon.finish_turn_baseline(
+                        &turn,
+                        Some("the before-turn snapshot could not be saved"),
+                        None,
+                    );
+                }
+            }
+        });
+        // Publishing uses only the accepted tree. It can finish later if the
+        // hook has used up its wait budget.
+        let _ = timeout_at(deadline, publish).await;
+    }
+
+    fn finish_turn_baseline(&self, turn: &TurnBaseline, reason: Option<&str>, reused: Option<u64>) {
+        if let Err(error) =
+            self.lock()
+                .store
+                .finish_turn_baseline(&turn.session, turn.seq, reason, reused)
+        {
+            tracing::warn!(%error, session = %turn.session, seq = turn.seq, "could not finish recording turn baseline");
+        }
+    }
+
+    pub(crate) fn checkpoint_history_seq(&self, session: &SessionId) -> Result<u64> {
+        Ok(self
+            .lock()
+            .store
+            .session(session)?
+            .context("unknown session")?
+            .last_seq)
+    }
+
+    pub(crate) fn turn_baselines_for_checkout(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<Vec<crate::store::TurnBaselineRecord>> {
+        let mut rows = self.lock().store.turn_baselines_for_checkout(root)?;
+        // A deadline can expire before Git identifies the checkout. Resolve
+        // those rows from the folder recorded at the turn, even if it has moved since.
+        let mut roots = HashMap::new();
+        rows.retain(|row| {
+            row.checkout.is_some()
+                || roots
+                    .entry(row.cwd.clone())
+                    .or_insert_with(|| crate::checkpoints::git_root(&row.cwd))
+                    .as_deref()
+                    == Some(root)
+        });
+        Ok(rows)
     }
 
     /// Resolve a screen card only while its request is still open. A confirmed
@@ -1103,7 +1272,7 @@ impl Daemon {
         reaping: Option<&SessionRecord>,
         auto_helper: Option<(&SessionId, Option<&str>)>,
         mut menu_resolution: Option<&mut MenuResolution<'_>>,
-    ) -> Result<(SessionId, Vec<u64>)> {
+    ) -> Result<(SessionId, Vec<u64>, Option<TurnBaseline>)> {
         let now = now_ms();
         let inner = &mut *g;
         if let Some(previous) = reaping
@@ -1118,7 +1287,7 @@ impl Daemon {
                     .get(&previous.id)
                     .is_some_and(|t| t.status() == styr_core::SessionStatus::Done))
         {
-            return Ok((previous.id.clone(), vec![]));
+            return Ok((previous.id.clone(), vec![], None));
         }
         let (rec, _) = inner.store.upsert_session(update, now)?;
         let mut seqs = Vec::new();
@@ -1148,9 +1317,9 @@ impl Daemon {
         let mut shared = rec.shared;
         let mut urgent = false;
         let mut title: Option<String> = None;
-        let mut checkpoint_turn: Option<(u64, String)> = None;
-        // Turns beginning (true) and ending normally (false, with the event's seq).
-        let mut checks_turns: Vec<(bool, u64)> = Vec::new();
+        let mut baseline = None;
+        let mut checks_seq = None;
+        let mut checks_turns = Vec::new();
         let mut discarded = Vec::new();
         let mut budget_events = Vec::new();
         let mut usage_started = false;
@@ -1284,17 +1453,42 @@ impl Daemon {
                         .store
                         .clear_claim(styr_core::team::ClaimKind::Session, rec.id.as_str());
                 }
-                if shared && let EventKind::UserMessage { text, .. } = &ev.kind {
-                    checkpoint_turn = Some((ev.seq, first_line_title(text)));
-                    checks_turns.push((true, ev.seq));
-                }
-                if shared
-                    && let EventKind::TurnEnded {
-                        reason: styr_core::event::TurnEndReason::EndTurn,
+                match &ev.kind {
+                    EventKind::UserMessage { text, .. } if shared => {
+                        if self.checks_turn_started(&rec.id, ev.seq) {
+                            checks_seq = Some(ev.seq);
+                        }
+                        baseline = rec.cwd.clone().map(|cwd| TurnBaseline {
+                            session: rec.id.clone(),
+                            seq: ev.seq,
+                            checks_seq,
+                            cwd,
+                            at_ms: ev.at_ms,
+                            label: first_line_title(text),
+                        });
+                    }
+                    EventKind::TurnEnded { reason, .. } => {
+                        if let Some(start) = self.checks_take_turn(&rec.id)
+                            && shared
+                            && *reason == styr_core::event::TurnEndReason::EndTurn
+                        {
+                            checks_turns.push((ev.seq, start));
+                        }
+                        baseline = None;
+                        checks_seq = None;
+                    }
+                    EventKind::SessionStarted {
+                        start: styr_core::event::StartKind::Compact,
                         ..
-                    } = &ev.kind
-                {
-                    checks_turns.push((false, ev.seq));
+                    } => {}
+                    EventKind::SessionStarted { .. }
+                    | EventKind::SessionEnded { .. }
+                    | EventKind::SharingChanged { shared: false } => {
+                        self.checks_take_turn(&rec.id);
+                        baseline = None;
+                        checks_seq = None;
+                    }
+                    _ => {}
                 }
                 if let Some(prompt) =
                     pipeline::on_event(&mut inner.store, &rec.id, Some(ev.seq), &ev.kind)?
@@ -1336,6 +1530,16 @@ impl Daemon {
         } else {
             IngestChange::Hidden
         };
+        // A timeout or disconnect can leave this row behind without doing any
+        // additional work on the hook's path.
+        if let Some(turn) = &baseline
+            && let Err(error) =
+                inner
+                    .store
+                    .begin_turn_baseline(&turn.session, turn.seq, &turn.label, &turn.cwd)
+        {
+            tracing::warn!(%error, session = %turn.session, seq = turn.seq, "could not record unavailable turn baseline");
+        }
         let publication = if published.is_empty() && matches!(change, IngestChange::Hidden) {
             None
         } else {
@@ -1351,11 +1555,6 @@ impl Daemon {
                 });
             Some(ready)
         };
-        let checkpoint_job = checkpoint_turn.and_then(|(seq, label)| {
-            rec.cwd
-                .clone()
-                .map(|cwd| (rec.id.clone(), cwd, seq, now, label))
-        });
         drop(g);
         if session_gone {
             self.clear_long_session(&rec.id);
@@ -1378,23 +1577,8 @@ impl Daemon {
             usage_ended,
             now,
         );
-        if let Some((session_id, cwd, seq, at_ms, label)) = checkpoint_job
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn_blocking(move || {
-                if let Err(error) =
-                    crate::checkpoints::create(&cwd, &session_id, seq, at_ms, &label)
-                {
-                    tracing::warn!(%error, %session_id, seq, "could not create turn checkpoint");
-                }
-            });
-        }
-        for (start, seq) in checks_turns {
-            if start {
-                self.checks_turn_started(&rec);
-            } else {
-                self.checks_turn_ended(&rec, seq);
-            }
+        for (seq, start) in checks_turns {
+            self.checks_turn_ended(&rec, seq, start);
         }
         if wake_pipeline {
             self.wake_pipeline();
@@ -1410,7 +1594,7 @@ impl Daemon {
         }
         // The status may now allow typing a held phone prompt.
         self.pump_terminal(&rec.id);
-        Ok((rec.id, seqs))
+        Ok((rec.id, seqs, baseline))
     }
 
     fn publish_ingests(&self, id: &SessionId, ready: Arc<AtomicBool>) {
@@ -2115,7 +2299,7 @@ impl Daemon {
             }
             // Revalidate under the store lock. A replacement could have reserved its
             // launch and cleared the old PID since the reaper collected this record.
-            let (_, ended) = self.ingest_current(
+            let (_, ended, _) = self.ingest_current(
                 self.lock(),
                 &SessionUpdate::for_native(rec.native.clone()),
                 EventSource::Daemon,

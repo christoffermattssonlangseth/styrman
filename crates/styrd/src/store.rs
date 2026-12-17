@@ -11,6 +11,17 @@ use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
+pub(crate) struct TurnBaselineRecord {
+    pub session: SessionId,
+    pub seq: u64,
+    pub at_ms: TimestampMs,
+    pub label: String,
+    pub cwd: PathBuf,
+    pub checkout: Option<PathBuf>,
+    pub reason: Option<String>,
+    pub checkpoint_seq: Option<u64>,
+}
+
 pub(crate) struct PromptDispatch {
     pub batch: String,
     pub route: String,
@@ -52,6 +63,18 @@ CREATE TABLE IF NOT EXISTS events (
     body       TEXT    NOT NULL,
     PRIMARY KEY (session_id, seq)
 );
+CREATE TABLE IF NOT EXISTS turn_baselines (
+    session_id TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    label      TEXT NOT NULL,
+    cwd        TEXT NOT NULL,
+    checkout   TEXT,
+    reason     TEXT,
+    checkpoint_seq INTEGER,
+    PRIMARY KEY (session_id, seq),
+    FOREIGN KEY (session_id, seq) REFERENCES events(session_id, seq) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS turn_baselines_checkout ON turn_baselines(checkout);
 -- Latest prompts (including the terminal-echo check) should only visit prompts,
 -- not walk backwards through thousands of tool calls and assistant messages.
 CREATE INDEX IF NOT EXISTS events_prompts ON events(session_id, seq)
@@ -1272,6 +1295,89 @@ impl Store {
         self.conn
             .execute("DELETE FROM meta WHERE key = ?1", [key])?;
         Ok(())
+    }
+
+    pub(crate) fn begin_turn_baseline(
+        &mut self,
+        session: &SessionId,
+        seq: u64,
+        label: &str,
+        cwd: &Path,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO turn_baselines (session_id, seq, label, cwd, reason)
+             VALUES (?1, ?2, ?3, ?4, 'the before-turn capture did not finish in time')",
+            params![session.as_str(), seq as i64, label, cwd.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
+    /// Recording checkout identity is safe even if the snapshot itself times out.
+    pub(crate) fn identify_turn_checkout(
+        &mut self,
+        session: &SessionId,
+        seq: u64,
+        checkout: &Path,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE turn_baselines SET checkout = ?3 WHERE session_id = ?1 AND seq = ?2",
+            params![session.as_str(), seq as i64, checkout.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_turn_baseline(
+        &mut self,
+        session: &SessionId,
+        seq: u64,
+        reason: Option<&str>,
+        checkpoint_seq: Option<u64>,
+    ) -> Result<()> {
+        if reason.is_some() || checkpoint_seq.is_some() {
+            self.conn.execute(
+                "UPDATE turn_baselines SET reason = ?3, checkpoint_seq = ?4
+                 WHERE session_id = ?1 AND seq = ?2",
+                params![
+                    session.as_str(),
+                    seq as i64,
+                    reason,
+                    checkpoint_seq.map(|s| s as i64)
+                ],
+            )?;
+            return Ok(());
+        }
+        self.conn.execute(
+            "DELETE FROM turn_baselines WHERE session_id = ?1 AND seq = ?2",
+            params![session.as_str(), seq as i64],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn turn_baselines_for_checkout(
+        &self,
+        checkout: &Path,
+    ) -> Result<Vec<TurnBaselineRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.session_id, b.seq, e.at_ms, b.label, b.cwd, b.checkout, b.reason, b.checkpoint_seq
+             FROM turn_baselines b
+             JOIN events e ON e.session_id = b.session_id AND e.seq = b.seq
+             WHERE b.checkout = ?1 OR b.checkout IS NULL",
+        )?;
+        let rows = stmt
+            .query_map([checkout.to_string_lossy()], |row| {
+                Ok(TurnBaselineRecord {
+                    session: SessionId::from(row.get::<_, String>(0)?.as_str()),
+                    seq: row.get::<_, i64>(1)? as u64,
+                    at_ms: row.get(2)?,
+                    label: row.get(3)?,
+                    cwd: PathBuf::from(row.get::<_, String>(4)?),
+                    checkout: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
+                    reason: row.get(6)?,
+                    checkpoint_seq: row.get::<_, Option<i64>>(7)?.map(|s| s as u64),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     /// Move persisted crew links and night starters together. An attempt linked

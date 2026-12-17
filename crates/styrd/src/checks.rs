@@ -49,8 +49,6 @@ const OFF_PREFIX: &str = "checks.off:";
 pub const SEND_BACK_KEY: &str = "checks.send_back";
 /// Failures sent back to the same session in a row before it stops (no loops).
 const MAX_SEND_BACKS: u32 = 2;
-/// How long a turn's end waits for its start's snapshot (taken in the background).
-const START_WAIT: Duration = Duration::from_secs(30);
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 // Leave time to return the run even if a large checkout exceeds the app's wait.
 const FRESHNESS_WAIT: Duration = Duration::from_secs(10);
@@ -798,12 +796,10 @@ impl Repos {
 
 // -------------------------------------------------------------- daemon state
 
-#[derive(Debug, Clone, PartialEq)]
-enum Start {
-    /// Being taken.
-    Pending,
-    /// The working tree's fingerprint when the turn began (`None`: not a repository).
-    Ready(Option<String>),
+pub(super) struct Start {
+    seq: u64,
+    /// Unknown until a pre-edit fingerprint is accepted within the hook deadline.
+    before: Option<(PathBuf, String)>,
 }
 
 #[derive(Default)]
@@ -837,7 +833,7 @@ impl Checks {
 
     /// Unit tests of the daemon run sessions in this very repository: checks
     /// there would start its own test suite. Only tests that ask get them.
-    fn live(&self) -> bool {
+    pub(super) fn live(&self) -> bool {
         !cfg!(test) || self.shell.get().is_some()
     }
 
@@ -893,42 +889,40 @@ impl Daemon {
         }
     }
 
-    /// A shared session's turn began: note how its repository looks, to tell
-    /// at its end whether the turn changed anything. A turn that's already
-    /// noted (a second prompt mid-turn, an interrupted turn going on) keeps
-    /// its first snapshot.
-    pub(crate) fn checks_turn_started(&self, rec: &SessionRecord) {
-        if !self.checks.live() {
-            return;
-        }
-        let Some(cwd) = rec.cwd.clone() else { return };
+    /// Register the turn while ingest still holds the session lock.
+    pub(super) fn checks_turn_started(&self, session: &SessionId, seq: u64) -> bool {
+        if self.checks.live()
+            && let std::collections::hash_map::Entry::Vacant(slot) =
+                self.checks.state().starts.entry(session.clone())
         {
-            let mut st = self.checks.state();
-            if st.starts.contains_key(&rec.id) {
-                return;
-            }
-            st.starts.insert(rec.id.clone(), Start::Pending);
+            slot.insert(Start { seq, before: None });
+            return true;
         }
-        let Some(me) = self.checks.daemon() else {
-            self.checks.state().starts.remove(&rec.id);
-            return;
-        };
-        let id = rec.id.clone();
-        std::thread::spawn(move || {
-            let fp = repo_root(&cwd).and_then(|root| fingerprint(&root));
-            let mut st = me.checks.state();
-            if st.starts.get(&id) == Some(&Start::Pending) {
-                st.starts.insert(id, Start::Ready(fp));
-            }
-        });
+        false
+    }
+
+    pub(super) fn checks_accept_baseline(
+        &self,
+        session: &SessionId,
+        seq: u64,
+        root: PathBuf,
+        fingerprint: String,
+    ) {
+        if let Some(start) = self.checks.state().starts.get_mut(session)
+            && start.seq == seq
+        {
+            start.before = Some((root, fingerprint));
+        }
+    }
+
+    /// Move the snapshot out before another turn can claim the session's slot.
+    pub(super) fn checks_take_turn(&self, session: &SessionId) -> Option<Start> {
+        self.checks.state().starts.remove(session)
     }
 
     /// A shared session's turn ended normally (event `seq`): if it changed its
-    /// repository, run the checks there.
-    pub(crate) fn checks_turn_ended(&self, rec: &SessionRecord, seq: u64) {
-        if !self.checks.live() {
-            return;
-        }
+    /// repository, or if its baseline is unknown, run the checks there.
+    pub(super) fn checks_turn_ended(&self, rec: &SessionRecord, seq: u64, start: Start) {
         let Some(cwd) = rec.cwd.clone() else { return };
         let Some(me) = self.checks.daemon() else {
             return;
@@ -939,7 +933,6 @@ impl Daemon {
                 .iter()
                 .any(|s| s.session == rec.id && s.outcome.is_none())
         }) {
-            self.checks.state().starts.remove(&rec.id);
             return;
         }
         // A recurring job's run checks its worktree itself when it ends.
@@ -951,11 +944,7 @@ impl Daemon {
             .flatten()
             .is_some()
         {
-            self.checks.state().starts.remove(&rec.id);
             return;
-        }
-        if !self.checks.state().starts.contains_key(&rec.id) {
-            return; // a turn we didn't see begin (styrd started mid-turn)
         }
         let job = Job {
             session: Some(rec.id.clone()),
@@ -963,28 +952,15 @@ impl Daemon {
             turn_seq: Some(seq),
         };
         std::thread::spawn(move || {
-            let session = job.session.clone().expect("a turn's job has a session");
-            // Its start's snapshot may still be in the making.
-            let waited = Instant::now();
-            let before = loop {
-                let mut st = me.checks.state();
-                match st.starts.remove(&session) {
-                    Some(Start::Ready(fp)) => break fp,
-                    Some(Start::Pending) if waited.elapsed() < START_WAIT => {
-                        st.starts.insert(session.clone(), Start::Pending);
-                    }
-                    _ => return,
-                }
-                drop(st);
-                std::thread::sleep(Duration::from_millis(100));
-            };
-            let Some(before) = before else { return }; // not a repository
             let Some(root) = repo_root(&cwd) else { return };
             if let Err(why) = me.checks_allowed(&root) {
                 tracing::debug!(root = %root.display(), "no checks: {why}");
                 return;
             }
-            if fingerprint(&root).is_none_or(|after| after == before) {
+            if let Some((before_root, before)) = start.before
+                && before_root == root
+                && fingerprint(&root).is_some_and(|after| after == before)
+            {
                 return; // the turn changed nothing
             }
             let plan = plan_for(&root);
@@ -1789,12 +1765,62 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
         }
     }
 
-    #[tokio::test]
-    async fn a_turn_that_changes_the_repo_gets_checked() {
-        use crate::store::Store;
-        use styr_core::event::{Origin, TurnEndReason};
-        use styr_core::ids::AgentKind;
+    fn turn_baseline_daemon() -> (Arc<Daemon>, SessionId) {
+        let d = Daemon::open(
+            crate::store::Store::open_in_memory().unwrap(),
+            crate::default_adapters(),
+        )
+        .unwrap();
+        d.checks.use_shell(sh());
+        let native = NativeSessionRef::new(styr_core::ids::AgentKind::Claude, "checked");
+        let id = d.set_sharing(&native, true).unwrap();
+        (d, id)
+    }
 
+    async fn turn_hook(d: &Arc<Daemon>, root: &Path, event: &str) {
+        turn_hook_for(d, root, event, "checked", "fix it", None).await;
+    }
+
+    async fn turn_hook_for(
+        d: &Arc<Daemon>,
+        root: &Path,
+        event: &str,
+        native: &str,
+        prompt: &str,
+        source: Option<&str>,
+    ) {
+        let reply = d
+            .handle_hook(styr_core::adapter::RawHook {
+                agent: styr_core::ids::AgentKind::Claude,
+                event: event.into(),
+                payload: serde_json::json!({
+                    "session_id": native,
+                    "cwd": root,
+                    "prompt": prompt,
+                    "source": source,
+                    "last_assistant_message": "Done.",
+                }),
+                launch_id: None,
+                agent_pid: None,
+                agent_version: None,
+                launched_by_styr: false,
+                hook_timeout_secs: None,
+            })
+            .await;
+        assert!(reply.exit.is_none() && reply.stdout.is_none(), "{reply:?}");
+    }
+
+    fn turn_seq(d: &Daemon, id: &SessionId) -> u64 {
+        d.events(id, 0, 1000)
+            .unwrap()
+            .into_iter()
+            .rfind(|event| matches!(event.kind, EventKind::UserMessage { .. }))
+            .unwrap()
+            .seq
+    }
+
+    #[tokio::test]
+    async fn turn_baseline_reverts_and_checks_edits_after_the_hook() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         git(root, &["init", "-q"]);
@@ -1805,60 +1831,22 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
         )
         .unwrap();
         std::fs::write(root.join("broken"), "").unwrap();
+        std::fs::write(root.join("lib.txt"), "before").unwrap();
         git(root, &["add", "."]);
         git(root, &["commit", "-qm", "init"]);
 
-        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
-        d.checks.use_shell(sh());
-        let native = NativeSessionRef::new(AgentKind::Claude, "checked");
-        let update = SessionUpdate {
-            cwd: Some(root.to_owned()),
-            ..SessionUpdate::for_native(native.clone())
-        };
-        d.ingest(&update, EventSource::Daemon, vec![]).unwrap();
-        let id = d.set_sharing(&native, true).unwrap();
-        let turn = |d: &Daemon| {
-            d.ingest(
-                &update,
-                EventSource::Hook,
-                vec![EventKind::UserMessage {
-                    text: "fix it".into(),
-                    origin: Origin::Terminal,
-                    prompt_id: None,
-                }],
-            )
-            .unwrap();
-            // Its start snapshot is taken in the background.
-            let t = Instant::now();
-            while d.checks.state().starts.get(&id) == Some(&Start::Pending)
-                && t.elapsed() < Duration::from_secs(10)
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-        let end = |d: &Daemon| {
-            d.ingest(
-                &update,
-                EventSource::Hook,
-                vec![EventKind::TurnEnded {
-                    turn: None,
-                    reason: TurnEndReason::EndTurn,
-                    last_message: Some("Done.".into()),
-                }],
-            )
-            .unwrap();
-        };
+        let (d, id) = turn_baseline_daemon();
 
         // A turn that changes nothing: no checks.
-        turn(&d);
-        end(&d);
+        turn_hook(&d, root, "UserPromptSubmit").await;
+        turn_hook(&d, root, "Stop").await;
         std::thread::sleep(Duration::from_millis(500));
         assert!(wait_for_checks(&d, &id, |_| true).is_empty());
 
         // A turn that edits a file: running, then the failure.
-        turn(&d);
+        turn_hook(&d, root, "UserPromptSubmit").await;
         std::fs::write(root.join("lib.txt"), "changed").unwrap();
-        end(&d);
+        turn_hook(&d, root, "Stop").await;
         let briefs = wait_for_checks(&d, &id, |b| b.len() >= 2);
         assert_eq!(briefs.len(), 2, "{briefs:?}");
         assert_eq!(briefs[0].state, ChecksState::Running);
@@ -1879,11 +1867,16 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
                 .await
                 .is_err()
         );
+        d.revert_turn(&id, turn_seq(&d, &id)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("lib.txt")).unwrap(),
+            "before"
+        );
 
         // Fixed: passes.
-        turn(&d);
+        turn_hook(&d, root, "UserPromptSubmit").await;
         std::fs::remove_file(root.join("broken")).unwrap();
-        end(&d);
+        turn_hook(&d, root, "Stop").await;
         let briefs = wait_for_checks(&d, &id, |b| b.len() >= 4);
         assert_eq!(briefs[3].state, ChecksState::Passed, "{briefs:?}");
 
@@ -1894,9 +1887,9 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
             report.last.map(|l| l.brief.state),
             Some(ChecksState::Passed)
         );
-        turn(&d);
+        turn_hook(&d, root, "UserPromptSubmit").await;
         std::fs::write(root.join("lib.txt"), "again").unwrap();
-        end(&d);
+        turn_hook(&d, root, "Stop").await;
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(wait_for_checks(&d, &id, |_| true).len(), 4);
         let report = d.checks_command(root, ChecksAction::On, None).unwrap();
@@ -1908,6 +1901,279 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
         let last = report.last.unwrap();
         assert_eq!(last.brief.state, ChecksState::Passed);
         assert_eq!(last.session, None);
+    }
+
+    #[tokio::test]
+    async fn turn_baseline_timeout_disables_undo_and_cannot_fill_the_next_turn() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]);
+        std::fs::create_dir(root.join(".styrman")).unwrap();
+        std::fs::write(root.join(CONFIG_PATH), "[[check]]\nrun = 'true'\n").unwrap();
+        let file = root.join("lib.txt");
+        std::fs::write(&file, "before").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "init"]);
+        let (d, id) = turn_baseline_daemon();
+        let (release, pause) = std::sync::mpsc::channel();
+        let (finished, late) = tokio::sync::oneshot::channel();
+        *d.turn_capture_gate.lock().unwrap() = Some((pause, finished));
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            turn_hook(&d, root, "UserPromptSubmit"),
+        )
+        .await
+        .expect("the hook must return while capture is still blocked");
+        std::fs::write(&file, "first edit").unwrap();
+        let first = turn_seq(&d, &id);
+        turn_hook(&d, root, "Stop").await;
+        let error = d.revert_turn(&id, first).unwrap_err();
+        assert!(
+            error.to_string().contains("capture did not finish in time"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first edit");
+        let briefs = wait_for_checks(&d, &id, |b| b.len() >= 2);
+        assert_eq!(briefs[1].state, ChecksState::Passed, "{briefs:?}");
+
+        let (release_second, pause_second) = std::sync::mpsc::channel();
+        let (finished_second, _) = tokio::sync::oneshot::channel();
+        *d.turn_capture_gate.lock().unwrap() = Some((pause_second, finished_second));
+        let second_hook = {
+            let d = d.clone();
+            let root = root.to_owned();
+            tokio::spawn(async move { turn_hook(&d, &root, "UserPromptSubmit").await })
+        };
+        let second = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let seq = turn_seq(&d, &id);
+                if seq > first {
+                    break seq;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        late.await.unwrap();
+        {
+            let state = d.checks.state();
+            let start = &state.starts[&id];
+            assert_eq!(start.seq, second);
+            assert!(start.before.is_none());
+        }
+        release_second.send(()).unwrap();
+        second_hook.await.unwrap();
+        std::fs::write(&file, "second edit").unwrap();
+        turn_hook(&d, root, "Stop").await;
+        let briefs = wait_for_checks(&d, &id, |b| b.len() >= 4);
+        assert_eq!(briefs[3].state, ChecksState::Passed, "{briefs:?}");
+        let checkpoints = d.checkpoints(&id).unwrap();
+        let unavailable = checkpoints.iter().find(|cp| cp.seq == first).unwrap();
+        assert_eq!(
+            unavailable.too_big.as_deref(),
+            Some("the before-turn capture did not finish in time")
+        );
+        assert!(
+            crate::checkpoints::list(root, &id)
+                .unwrap()
+                .iter()
+                .all(|cp| cp.seq != first)
+        );
+        d.revert_turn(&id, second).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first edit");
+    }
+
+    fn turn_baseline_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]);
+        std::fs::create_dir(root.join(".styrman")).unwrap();
+        std::fs::write(root.join(CONFIG_PATH), "[[check]]\nrun = 'true'\n").unwrap();
+        std::fs::write(root.join("lib.txt"), "before").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "init"]);
+        repo
+    }
+
+    #[tokio::test]
+    async fn turn_baseline_continues_through_compaction() {
+        turn_baseline_checks_continuation("SessionStart", Some("compact")).await;
+    }
+
+    #[tokio::test]
+    async fn turn_baseline_continues_through_a_second_prompt() {
+        turn_baseline_checks_continuation("UserPromptSubmit", None).await;
+    }
+
+    async fn turn_baseline_checks_continuation(event: &str, source: Option<&str>) {
+        let repo = turn_baseline_repo();
+        let root = repo.path();
+        let (d, id) = turn_baseline_daemon();
+        turn_hook(&d, root, "UserPromptSubmit").await;
+        let first = turn_seq(&d, &id);
+        std::fs::write(root.join("lib.txt"), "only edit").unwrap();
+        turn_hook_for(&d, root, event, "checked", "continue", source).await;
+        {
+            let state = d.checks.state();
+            let start = &state.starts[&id];
+            assert_eq!(start.seq, first);
+            assert!(start.before.is_some());
+        }
+        turn_hook(&d, root, "Stop").await;
+        let briefs = wait_for_checks(&d, &id, |b| b.len() >= 2);
+        assert_eq!(briefs.len(), 2, "{briefs:?}");
+        assert_eq!(briefs[1].state, ChecksState::Passed, "{briefs:?}");
+        assert_eq!(briefs[0].run, briefs[1].run);
+    }
+
+    async fn turn_baseline_force_timeout(d: &Arc<Daemon>, root: &Path, native: &str, prompt: &str) {
+        let (release, pause) = std::sync::mpsc::channel();
+        let (finished, late) = tokio::sync::oneshot::channel();
+        *d.turn_capture_gate.lock().unwrap() = Some((pause, finished));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            turn_hook_for(d, root, "UserPromptSubmit", native, prompt, None),
+        )
+        .await
+        .expect("the hook must return while capture is still blocked");
+        std::fs::write(root.join("timeout-edit.txt"), prompt).unwrap();
+        release.send(()).unwrap();
+        late.await.unwrap();
+        turn_hook_for(d, root, "Stop", native, prompt, None).await;
+    }
+
+    #[tokio::test]
+    async fn turn_baseline_timeout_warns_when_reverting_an_earlier_turn_and_backups_round_trip() {
+        let repo = turn_baseline_repo();
+        let root = repo.path();
+        let (d, id) = turn_baseline_daemon();
+        turn_hook(&d, root, "UserPromptSubmit").await;
+        let first = turn_seq(&d, &id);
+        let file = root.join("lib.txt");
+        let timeout_edit = root.join("timeout-edit.txt");
+        std::fs::write(&file, "first edit").unwrap();
+        turn_hook(&d, root, "Stop").await;
+        assert_eq!(wait_for_checks(&d, &id, |b| b.len() >= 2).len(), 2);
+        turn_baseline_force_timeout(&d, root, "checked", "later timeout").await;
+        let missed = turn_seq(&d, &id);
+        assert_eq!(wait_for_checks(&d, &id, |b| b.len() >= 4).len(), 4);
+
+        let preview = d.preview_revert(&id, first).unwrap();
+        assert_eq!(preview.later_turns, ["later timeout"]);
+        assert!(preview.diff.contains("timeout-edit.txt"), "{preview:?}");
+        let history = d.checkpoints(&id).unwrap();
+        assert!(
+            history
+                .iter()
+                .find(|c| c.seq == first)
+                .unwrap()
+                .files
+                .is_empty()
+        );
+        assert!(
+            history
+                .iter()
+                .find(|c| c.seq == missed)
+                .unwrap()
+                .too_big
+                .is_some()
+        );
+
+        let mut target = first;
+        for restoring_original in [true, false, true, false] {
+            let result = d.revert_turn(&id, target).unwrap();
+            assert_eq!(result.reverted_to_seq, target);
+            let backup = result.undo_seq.unwrap();
+            assert!(backup > missed && backup > target);
+            assert_eq!(d.preview_revert(&id, backup).unwrap().seq, backup);
+            if restoring_original {
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+                assert!(!timeout_edit.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "first edit");
+                assert_eq!(
+                    std::fs::read_to_string(&timeout_edit).unwrap(),
+                    "later timeout"
+                );
+            }
+            target = backup;
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_baseline_timeout_warns_about_a_peer_in_its_original_checkout() {
+        let repo = turn_baseline_repo();
+        let root = repo.path();
+        let subdir = root.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let (d, id) = turn_baseline_daemon();
+        turn_hook(&d, root, "UserPromptSubmit").await;
+        let first = turn_seq(&d, &id);
+        turn_hook(&d, root, "Stop").await;
+
+        let peer = NativeSessionRef::new(styr_core::ids::AgentKind::Claude, "peer");
+        let peer_id = d.set_sharing(&peer, true).unwrap();
+        turn_baseline_force_timeout(&d, &subdir, "peer", "peer timeout").await;
+        assert_eq!(wait_for_checks(&d, &peer_id, |b| b.len() >= 2).len(), 2);
+        let different_checkout = turn_baseline_repo();
+        d.ingest(
+            &SessionUpdate {
+                cwd: Some(different_checkout.path().to_owned()),
+                ..SessionUpdate::for_native(peer)
+            },
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+
+        let preview = d.preview_revert(&id, first).unwrap();
+        assert_eq!(preview.other_sessions, ["claude (peer timeout)"]);
+        assert!(preview.diff.contains("timeout-edit.txt"), "{preview:?}");
+        let history = d.checkpoints(&id).unwrap();
+        assert!(
+            history
+                .iter()
+                .find(|c| c.seq == first)
+                .unwrap()
+                .files
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_baseline_reuses_unchanged_trees_without_evicting_older_undo_states() {
+        let repo = turn_baseline_repo();
+        let root = repo.path();
+        let (d, id) = turn_baseline_daemon();
+        d.checks_command(root, ChecksAction::Off, None).unwrap();
+        turn_hook(&d, root, "UserPromptSubmit").await;
+        let first = turn_seq(&d, &id);
+        let file = root.join("lib.txt");
+        std::fs::write(&file, "edited").unwrap();
+        turn_hook(&d, root, "Stop").await;
+        for _ in 0..51 {
+            turn_hook(&d, root, "UserPromptSubmit").await;
+            turn_hook(&d, root, "Stop").await;
+        }
+        let last = turn_seq(&d, &id);
+        let refs = crate::checkpoints::list(root, &id).unwrap();
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        let history = d.checkpoints(&id).unwrap();
+        assert_eq!(history.len(), 52);
+        assert!(history.iter().any(|c| c.seq == last && c.too_big.is_none()));
+        assert!(
+            history
+                .iter()
+                .any(|c| c.seq == first && c.files == ["lib.txt"])
+        );
+        assert_eq!(d.preview_revert(&id, last).unwrap().seq, last);
+        d.revert_turn(&id, first).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+        d.revert_turn(&id, last).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited");
     }
 
     #[tokio::test]

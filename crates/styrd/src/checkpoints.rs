@@ -6,9 +6,10 @@
 //! stash are never touched.
 
 use crate::daemon::Daemon;
+use crate::store::TurnBaselineRecord;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +22,9 @@ use styr_core::phone::{CheckpointInfo, RevertPreview};
 const REF_PREFIX: &str = "refs/styrman/checkpoints/";
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_CHECKPOINTS_PER_SESSION: usize = 50;
+// Backup IDs share the wire field with event sequences. Keep them above event
+// IDs, with room to allocate more within the exact JSON integer range.
+const BACKUP_SEQ_FLOOR: u64 = 1 << 52;
 const MAX_DIFF_BYTES: usize = 400 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -205,6 +209,7 @@ pub(crate) fn git_root(dir: &Path) -> Option<PathBuf> {
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.canonicalize().unwrap_or(p))
 }
 
 fn sanitize_ref_segment(s: &str) -> String {
@@ -353,11 +358,51 @@ fn prune_session(root: &Path, session: &str) -> Result<()> {
     if existing.len() <= MAX_CHECKPOINTS_PER_SESSION {
         return Ok(());
     }
+    existing.sort_by_key(|c| (c.meta.at_ms, c.meta.seq));
     let drop_count = existing.len() - MAX_CHECKPOINTS_PER_SESSION;
     for old in existing.drain(..drop_count) {
         let _ = git_cmd(root, &["update-ref", "-d", &old.ref_name], None, &[]);
     }
     Ok(())
+}
+
+/// Read the working tree while the turn-start hook still holds the agent.
+pub(crate) fn capture_turn_tree(root: &Path) -> Result<String> {
+    if let Some(reason) = check_limits(root, Limits::default())? {
+        bail!("{reason}");
+    }
+    snapshot_tree(root)
+}
+
+/// Publish an already captured tree, or return the existing ref's sequence
+/// when this turn can share an identical tree.
+pub(crate) fn store_turn_tree(
+    root: &Path,
+    session: &SessionId,
+    seq: u64,
+    at_ms: TimestampMs,
+    label: &str,
+    tree: &str,
+) -> Result<Option<u64>> {
+    let existing = load_checkpoints_under(root, &session_ref_prefix(session.as_str()))?;
+    let parent = existing
+        .iter()
+        .rev()
+        .find(|c| c.meta.seq < seq && c.meta.too_big.is_none());
+    if let Some(parent) = parent.filter(|parent| parent.tree == tree) {
+        return Ok(Some(parent.meta.seq));
+    }
+    let meta = CheckpointMeta {
+        session: session.as_str().to_owned(),
+        seq,
+        at_ms,
+        label: label.to_owned(),
+        kind: CheckpointKind::Turn,
+        too_big: None,
+    };
+    commit_and_store(root, tree, parent.map(|p| p.commit.as_str()), &meta)?;
+    prune_session(root, session.as_str())?;
+    Ok(None)
 }
 
 /// Record a checkpoint of `dir` before turn `seq` starts.
@@ -452,48 +497,135 @@ fn diff_name_only(root: &Path, a_tree: &str, b_tree: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
+struct CheckpointEntry {
+    session: SessionId,
+    info: CheckpointInfo,
+    tree: Option<String>,
+}
+
+fn checkpoint_history(
+    root: &Path,
+    prefix: &str,
+    baselines: Vec<TurnBaselineRecord>,
+) -> Result<Vec<CheckpointEntry>> {
+    let mut entries = HashMap::new();
+    for cp in load_checkpoints_under(root, prefix)? {
+        let session = SessionId::from(cp.meta.session.as_str());
+        entries.insert(
+            (session.clone(), cp.meta.seq),
+            CheckpointEntry {
+                session,
+                tree: cp.meta.too_big.is_none().then_some(cp.tree),
+                info: CheckpointInfo {
+                    seq: cp.meta.seq,
+                    at_ms: cp.meta.at_ms,
+                    label: cp.meta.label,
+                    before_revert: cp.meta.kind == CheckpointKind::BeforeRevert,
+                    files: Vec::new(),
+                    too_big: cp.meta.too_big,
+                },
+            },
+        );
+    }
+    for row in baselines {
+        let tree = match row.checkpoint_seq {
+            Some(seq) => {
+                let Some(tree) = entries
+                    .get(&(row.session.clone(), seq))
+                    .and_then(|entry| entry.tree.clone())
+                else {
+                    continue; // The shared Git checkpoint has aged out.
+                };
+                Some(tree)
+            }
+            None => None,
+        };
+        // A successful ref can be visible just before its pending row is cleared.
+        entries
+            .entry((row.session.clone(), row.seq))
+            .or_insert(CheckpointEntry {
+                session: row.session,
+                tree,
+                info: CheckpointInfo {
+                    seq: row.seq,
+                    at_ms: row.at_ms,
+                    label: row.label,
+                    before_revert: false,
+                    files: Vec::new(),
+                    // Existing clients use this field for the reason undo is disabled.
+                    too_big: row.reason,
+                },
+            });
+    }
+    let mut history: Vec<_> = entries.into_values().collect();
+    history.sort_by_key(|c| (c.info.at_ms, c.info.seq, c.session.clone()));
+    Ok(history)
+}
+
 /// List checkpoints for `session`, newest first, with files changed during each turn.
 pub fn list(dir: &Path, session: &SessionId) -> Result<Vec<CheckpointInfo>> {
     let Some(root) = git_root(dir) else {
         return Ok(Vec::new());
     };
-    let stored = load_checkpoints_under(&root, &session_ref_prefix(session.as_str()))?;
-    if stored.is_empty() {
-        return Ok(Vec::new());
-    }
-    let current_tree = check_limits(&root, Limits::default())
-        .ok()
-        .flatten()
-        .is_none()
-        .then(|| snapshot_tree(&root).ok())
-        .flatten();
+    let history = checkpoint_history(&root, &session_ref_prefix(session.as_str()), Vec::new())?;
+    Ok(list_history(&root, session, &history))
+}
 
-    let mut out = Vec::with_capacity(stored.len());
-    for (i, cp) in stored.iter().enumerate() {
-        let files = if cp.meta.kind == CheckpointKind::TooBig {
-            Vec::new()
-        } else {
-            let next_tree = stored[i + 1..]
-                .iter()
-                .find(|c| c.meta.kind != CheckpointKind::TooBig)
-                .map(|c| c.tree.as_str())
-                .or(current_tree.as_deref());
-            match next_tree {
-                Some(nt) => diff_name_only(&root, &cp.tree, nt),
-                None => Vec::new(),
-            }
-        };
-        out.push(CheckpointInfo {
-            seq: cp.meta.seq,
-            at_ms: cp.meta.at_ms,
-            label: cp.meta.label.clone(),
-            before_revert: cp.meta.kind == CheckpointKind::BeforeRevert,
-            files,
-            too_big: cp.meta.too_big.clone(),
-        });
+fn list_history(
+    root: &Path,
+    session: &SessionId,
+    history: &[CheckpointEntry],
+) -> Vec<CheckpointInfo> {
+    let turns: Vec<_> = history.iter().filter(|c| &c.session == session).collect();
+    let unknown_peers: Vec<_> = history
+        .iter()
+        .filter(|c| &c.session != session && c.tree.is_none())
+        .map(|c| c.info.at_ms)
+        .collect();
+    let current_tree = turns
+        .last()
+        .filter(|c| c.tree.is_some())
+        .and_then(|_| capture_turn_tree(root).ok());
+
+    let mut out = Vec::with_capacity(turns.len());
+    for (i, cp) in turns.iter().enumerate() {
+        let next = turns.get(i + 1);
+        let mut info = cp.info.clone();
+        let crosses_unknown_peer = unknown_peers
+            .iter()
+            .any(|&at_ms| at_ms >= info.at_ms && next.is_none_or(|next| at_ms <= next.info.at_ms));
+        if !crosses_unknown_peer
+            && let Some(tree) = &cp.tree
+            && let Some(next_tree) =
+                next.map_or(current_tree.as_deref(), |next| next.tree.as_deref())
+        {
+            info.files = diff_name_only(root, tree, next_tree);
+        }
+        out.push(info);
     }
     out.reverse();
-    Ok(out)
+    out
+}
+
+fn find_checkpoint<'a>(
+    history: &'a [CheckpointEntry],
+    session: &SessionId,
+    seq: u64,
+) -> Result<(&'a CheckpointEntry, &'a str)> {
+    let target = history
+        .iter()
+        .find(|c| &c.session == session && c.info.seq == seq)
+        .context("checkpoint not found")?;
+    if let Some(reason) = &target.info.too_big {
+        bail!("no checkpoint for this turn: {reason}");
+    }
+    Ok((
+        target,
+        target
+            .tree
+            .as_deref()
+            .context("checkpoint tree unavailable")?,
+    ))
 }
 
 /// Preview reverting `dir` to `session`'s checkpoint `seq`: unified diff from
@@ -501,28 +633,31 @@ pub fn list(dir: &Path, session: &SessionId) -> Result<Vec<CheckpointInfo>> {
 /// in the same repo that recorded checkpoints since.
 pub fn preview_revert(dir: &Path, session: &SessionId, seq: u64) -> Result<RevertPreview> {
     let root = git_root(dir).context("This folder isn't a git repository.")?;
-    let all = load_checkpoints_under(&root, REF_PREFIX)?;
-    let target = all
-        .iter()
-        .find(|c| c.meta.session == session.as_str() && c.meta.seq == seq)
-        .context("checkpoint not found")?;
-    if let Some(reason) = &target.meta.too_big {
-        bail!("no checkpoint for this turn: {reason}");
-    }
+    let history = checkpoint_history(&root, REF_PREFIX, Vec::new())?;
+    preview_history(&root, session, seq, &history)
+}
 
-    if let Some(reason) = check_limits(&root, Limits::default())? {
+fn preview_history(
+    root: &Path,
+    session: &SessionId,
+    seq: u64,
+    history: &[CheckpointEntry],
+) -> Result<RevertPreview> {
+    let (target, tree) = find_checkpoint(history, session, seq)?;
+
+    if let Some(reason) = check_limits(root, Limits::default())? {
         bail!("cannot preview revert: {reason}");
     }
-    let current_tree = snapshot_tree(&root)?;
+    let current_tree = snapshot_tree(root)?;
     let mut diff = git_cmd(
-        &root,
+        root,
         &[
             "diff",
             "--no-color",
             "--no-ext-diff",
             "-U3",
             &current_tree,
-            &target.tree,
+            tree,
         ],
         None,
         &[],
@@ -536,38 +671,42 @@ pub fn preview_revert(dir: &Path, session: &SessionId, seq: u64) -> Result<Rever
         diff.truncate(cut);
     }
 
-    let later_turns: Vec<String> = all
+    let later_turns: Vec<String> = history
         .iter()
         .filter(|c| {
-            c.meta.session == session.as_str()
-                && c.meta.seq > target.meta.seq
-                && c.meta.kind == CheckpointKind::Turn
+            &c.session == session
+                && !c.info.before_revert
+                && if target.info.before_revert {
+                    c.info.at_ms > target.info.at_ms
+                } else {
+                    c.info.seq > target.info.seq
+                }
         })
         .map(|c| {
-            if c.meta.label.is_empty() {
-                format!("turn #{}", c.meta.seq)
+            if c.info.label.is_empty() {
+                format!("turn #{}", c.info.seq)
             } else {
-                c.meta.label.clone()
+                c.info.label.clone()
             }
         })
         .collect();
 
     let mut seen_other = HashSet::new();
     let mut other_sessions = Vec::new();
-    for c in &all {
-        if c.meta.session != session.as_str()
-            && c.meta.at_ms >= target.meta.at_ms
-            && seen_other.insert(c.meta.session.clone())
+    for c in history {
+        if &c.session != session
+            && c.info.at_ms >= target.info.at_ms
+            && seen_other.insert(c.session.clone())
         {
-            other_sessions.push(c.meta.session.clone());
+            other_sessions.push(c.session.to_string());
         }
     }
 
     Ok(RevertPreview {
         session: session.clone(),
-        seq: target.meta.seq,
-        label: target.meta.label.clone(),
-        at_ms: target.meta.at_ms,
+        seq: target.info.seq,
+        label: target.info.label.clone(),
+        at_ms: target.info.at_ms,
         diff,
         truncated,
         later_turns,
@@ -599,25 +738,32 @@ pub fn revert(
     now_ms: TimestampMs,
 ) -> Result<RevertResult> {
     let root = git_root(dir).context("This folder isn't a git repository.")?;
-    let session_cps = load_checkpoints_under(&root, &session_ref_prefix(session.as_str()))?;
-    let target = session_cps
-        .iter()
-        .find(|c| c.meta.seq == seq)
-        .cloned()
-        .context("checkpoint not found")?;
-    if let Some(reason) = &target.meta.too_big {
-        bail!("no checkpoint for this turn: {reason}");
-    }
+    let history = checkpoint_history(&root, &session_ref_prefix(session.as_str()), Vec::new())?;
+    revert_history(&root, session, seq, now_ms, &history, 0)
+}
 
+fn revert_history(
+    root: &Path,
+    session: &SessionId,
+    seq: u64,
+    now_ms: TimestampMs,
+    history: &[CheckpointEntry],
+    event_seq: u64,
+) -> Result<RevertResult> {
+    let (_, tree) = find_checkpoint(history, session, seq)?;
     // Save current state as a "before revert" checkpoint so this revert can be undone.
-    let next_seq = session_cps
+    let next_seq = history
         .iter()
-        .map(|c| c.meta.seq)
+        .filter(|c| &c.session == session)
+        .map(|c| c.info.seq)
         .max()
-        .unwrap_or(seq)
-        .saturating_add(1);
+        .unwrap_or(0)
+        .max(event_seq)
+        .max(BACKUP_SEQ_FLOOR)
+        .checked_add(1)
+        .context("checkpoint sequence exhausted")?;
     let undo_seq = match create_with_limits(
-        &root,
+        root,
         session,
         next_seq,
         now_ms,
@@ -636,7 +782,7 @@ pub fn revert(
     // Files currently present in the work tree (tracked + untracked-not-ignored).
     // Ignored files are excluded by `--exclude-standard` and are never touched.
     let current_raw = git_cmd(
-        &root,
+        root,
         &[
             "ls-files",
             "-z",
@@ -648,8 +794,8 @@ pub fn revert(
         &[],
     )?;
     let target_raw = git_cmd(
-        &root,
-        &["ls-tree", "-r", "-z", "--name-only", &target.tree],
+        root,
+        &["ls-tree", "-r", "-z", "--name-only", tree],
         None,
         &[],
     )?;
@@ -683,8 +829,8 @@ pub fn revert(
 
     // Checkout all files from the checkpoint tree using a temporary index.
     let tmp = TempIndex::new();
-    git_cmd(&root, &["read-tree", &target.tree], Some(&tmp.path), &[])?;
-    git_cmd(&root, &["checkout-index", "-a", "-f"], Some(&tmp.path), &[])?;
+    git_cmd(root, &["read-tree", tree], Some(&tmp.path), &[])?;
+    git_cmd(root, &["checkout-index", "-a", "-f"], Some(&tmp.path), &[])?;
 
     Ok(RevertResult {
         reverted_to_seq: seq,
@@ -698,10 +844,12 @@ impl Daemon {
             .summary(session)?
             .filter(|s| s.shared)
             .and_then(|s| s.cwd);
-        let Some(cwd) = cwd else {
+        let Some(root) = cwd.as_deref().and_then(git_root) else {
             return Ok(Vec::new());
         };
-        list(&cwd, session)
+        let baselines = self.turn_baselines_for_checkout(&root)?;
+        let history = checkpoint_history(&root, &session_ref_prefix(session.as_str()), baselines)?;
+        Ok(list_history(&root, session, &history))
     }
 
     pub fn preview_revert(&self, session: &SessionId, seq: u64) -> Result<RevertPreview> {
@@ -710,7 +858,10 @@ impl Daemon {
             .filter(|s| s.shared)
             .and_then(|s| s.cwd)
             .context("This session has no folder to look at.")?;
-        let mut preview = preview_revert(&cwd, session, seq)?;
+        let root = git_root(&cwd).context("This folder isn't a git repository.")?;
+        let history =
+            checkpoint_history(&root, REF_PREFIX, self.turn_baselines_for_checkout(&root)?)?;
+        let mut preview = preview_history(&root, session, seq, &history)?;
         if !preview.other_sessions.is_empty()
             && let Ok(summaries) = self.summaries(true)
         {
@@ -740,6 +891,10 @@ impl Daemon {
     /// Ensure neither `session` nor any other session in the same git work tree
     /// is currently working, then revert `session`'s folder to before turn `seq`.
     pub fn revert_turn(&self, session: &SessionId, seq: u64) -> Result<RevertResult> {
+        let _guard = self
+            .checkpoint_revert
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let summary = self
             .summary(session)?
             .filter(|s| s.shared)
@@ -772,7 +927,15 @@ impl Daemon {
             }
         }
 
-        revert(&cwd, session, seq, now_ms())
+        let baselines = self.turn_baselines_for_checkout(&target_root)?;
+        let history = checkpoint_history(
+            &target_root,
+            &session_ref_prefix(session.as_str()),
+            baselines,
+        )?;
+        // The SQLite event high-water mark includes unavailable and pending turns.
+        let event_seq = self.checkpoint_history_seq(session)?;
+        revert_history(&target_root, session, seq, now_ms(), &history, event_seq)
     }
 }
 
