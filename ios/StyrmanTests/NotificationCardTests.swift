@@ -68,5 +68,7 @@ import UserNotifications
         #expect(NotificationActionResult.failure(URLError(.timedOut)) == .unavailable)
         #expect(NotificationActionResult.failure(QuickAnswer.Failure.status(403, "Not allowed")) == .rejected("Not allowed"))
         #expect(NotificationActionResult.deniedWithoutReply.message?.hasPrefix("Denied.") == true)
+        #expect(NotificationActionResult.answerUnconfirmed.message == "Answer sent · Unconfirmed")
+        #expect(NotificationActionResult.sentWithoutReply.message?.hasPrefix("Answer sent · Unconfirmed.") == true)
     }
 }

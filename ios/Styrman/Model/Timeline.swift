@@ -58,6 +58,7 @@ struct PermissionItem: Hashable, Sendable {
         }
         switch outcome {
         case .selected(_, let kind): return (kind.isAllow ? "Allowed " : kind == .other ? "Answered " : "Denied ") + who
+        case .sentUnconfirmed: return "Answer sent · Unconfirmed"
         case .timedOut: return "Not answered from the phone in time"
         case .cancelled: return by == .daemon ? "Request closed" : "Answered " + who
         }

@@ -118,6 +118,12 @@ pub struct PromptBody {
     pub text: String,
 }
 
+#[derive(Debug)]
+pub struct PermissionAnswer {
+    pub confirmed: bool,
+    pub suggestion: Option<styr_core::phone::AllowSuggestion>,
+}
+
 impl Daemon {
     /// The open (or closed) request `request` of shared session `session`.
     pub fn permission_details(
@@ -252,6 +258,7 @@ impl Daemon {
     ) -> Result<Option<styr_core::phone::AllowSuggestion>, String> {
         self.answer_permission_with_audit(session, request, option, device, None)
             .await
+            .map(|answer| answer.suggestion)
     }
 
     pub(crate) async fn answer_permission_with_audit(
@@ -261,7 +268,7 @@ impl Daemon {
         option: &str,
         device: DeviceId,
         audit: Option<styr_core::audit::AuditEntry>,
-    ) -> Result<Option<styr_core::phone::AllowSuggestion>, String> {
+    ) -> Result<PermissionAnswer, String> {
         let visible = self
             .summary(session)
             .map_err(|e| format!("{e:#}"))?
@@ -296,7 +303,10 @@ impl Daemon {
             audit.at_ms = styr_core::event::now_ms();
             self.audit(audit);
         }
-        Ok(self.note_permission_answer(session, request, option))
+        Ok(PermissionAnswer {
+            confirmed: true,
+            suggestion: self.note_permission_answer(session, request, option),
+        })
     }
 }
 

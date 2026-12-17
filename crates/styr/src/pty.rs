@@ -530,13 +530,16 @@ fn same_menu(a: &TerminalPrompt, b: &TerminalPrompt) -> bool {
 /// The current readable menu, with an identity that survives highlight changes.
 /// Once the screen leaves it, even an identical drawing gets a new identity.
 #[derive(Default)]
-struct MenuIdentity(Option<(RequestId, TerminalPrompt)>);
+struct MenuIdentity {
+    current: Option<(RequestId, TerminalPrompt)>,
+    manually_answered: bool,
+}
 
 impl MenuIdentity {
     fn observe(&mut self, prompt: Option<&TerminalPrompt>) -> Option<RequestId> {
         self.invalidate_unless(prompt);
         prompt.map(|prompt| {
-            self.0
+            self.current
                 .get_or_insert_with(|| (RequestId::generate(), prompt.clone()))
                 .0
                 .clone()
@@ -545,19 +548,28 @@ impl MenuIdentity {
 
     fn invalidate_unless(&mut self, prompt: Option<&TerminalPrompt>) {
         if self
-            .0
+            .current
             .as_ref()
             .is_some_and(|(_, current)| !prompt.is_some_and(|prompt| same_menu(current, prompt)))
         {
-            self.0 = None;
+            self.current = None;
+            self.manually_answered = false;
         }
     }
 
     fn matching(&self, id: &RequestId) -> Option<&TerminalPrompt> {
-        self.0
+        self.current
             .as_ref()
-            .filter(|(current, _)| current == id)
+            .filter(|(current, _)| current == id && !self.manually_answered)
             .map(|(_, p)| p)
+    }
+
+    fn note_manual_keys(&mut self, bytes: &[u8]) {
+        if self.current.is_some()
+            && (bytes.contains(&b'\r') || bytes.contains(&b'\n') || bytes == b"\x1b")
+        {
+            self.manually_answered = true;
+        }
     }
 }
 
@@ -1402,24 +1414,42 @@ pub fn detect_claude_prompt(screen: &str) -> Option<TerminalPrompt> {
     let selected = selected?;
     let above = &lines[first.saturating_sub(20)..first];
     let about_trust = options.iter().any(|o| o.to_lowercase().contains("trust"))
-        || above
-            .iter()
-            .any(|l| l.to_lowercase().contains("do you trust"));
+        || above.iter().any(|line| {
+            line.trim_start().starts_with("Accessing workspace")
+                || line.to_ascii_lowercase().contains("do you trust")
+        });
     if options.len() < 2 || !about_trust {
         return None;
     }
-    let folder = above
+    let (heading, inline) = above
         .iter()
-        .position(|l| l.contains("Accessing workspace:"))
-        .and_then(|i| {
-            above[i + 1..]
+        .enumerate()
+        .rev()
+        .find_map(|(i, line)| {
+            line.trim()
+                .strip_prefix("Accessing workspace")
+                .map(|inline| (i, inline.trim_start_matches(':').trim()))
+        })
+        .or_else(|| {
+            above
                 .iter()
-                .map(|l| l.trim())
-                .find(|l| !l.is_empty())
-        });
+                .rposition(|line| line.to_ascii_lowercase().contains("do you trust"))
+                .map(|i| (i, ""))
+        })?;
+    let folder = if inline.is_empty() {
+        above[heading + 1..]
+            .iter()
+            .map(|line| line.trim())
+            .find(|line| !line.is_empty())?
+    } else {
+        inline
+    };
+    if !folder.starts_with('/') && !folder.starts_with("~/") {
+        return None;
+    }
     Some(TerminalPrompt {
         title: "Do you trust this folder?".into(),
-        detail: folder.unwrap_or_default().to_owned(),
+        detail: folder.to_owned(),
         options,
         selected,
         keys: Vec::new(),
@@ -1558,6 +1588,7 @@ pub fn run(
     // Keyboard → agent.
     {
         let (w, line, done) = (master_write.clone(), line.clone(), done.clone());
+        let menu_identity = menu_identity.clone();
         let launch_id = launch_id.to_owned();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -1607,12 +1638,12 @@ pub fn run(
                     None => (buf[..n].to_vec(), None),
                 };
                 line.lock().unwrap_or_else(|p| p.into_inner()).feed(&bytes);
-                if w.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .write_all(&bytes)
-                    .is_err()
                 {
-                    break;
+                    let mut writer = lock(&w);
+                    lock(&menu_identity).note_manual_keys(&bytes);
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
                 }
                 if let Some(cmd) = caught {
                     let launch_id = launch_id.clone();
@@ -1645,7 +1676,7 @@ pub fn run(
                     let mut screen = lock(&screen);
                     screen.process(chunk);
                     let mut identity = lock(&menu_identity);
-                    if identity.0.is_some() {
+                    if identity.current.is_some() {
                         let current = detector.and_then(|d| d(&screen.screen().contents()));
                         identity.invalidate_unless(current.as_ref());
                     }
@@ -2564,6 +2595,27 @@ fn inject_loop(
     let (w, done, on_screen, screen) = (&*ctx.w, &*ctx.done, &*ctx.on_screen, &*ctx.screen);
     let client = Client::new(Paths::resolve().socket).with_timeout(None);
     let outcome_client = Client::new(client.socket()).with_timeout(Some(Duration::from_secs(2)));
+    let (retry_outcome, retries) = std::sync::mpsc::channel::<Request>();
+    {
+        let client = Client::new(client.socket()).with_timeout(Some(Duration::from_secs(2)));
+        let done = ctx.done.clone();
+        std::thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError;
+            while !done.load(Ordering::Relaxed) {
+                match retries.recv_timeout(Duration::from_millis(200)) {
+                    Ok(report) => {
+                        while !done.load(Ordering::Relaxed)
+                            && !matches!(client.call(&report), Ok(Response::Ok))
+                        {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+    }
     let report_outcome = |attempt: RequestId, outcome| {
         let report = Request::TerminalMenuOutcome {
             launch_id: launch_id.to_owned(),
@@ -2571,7 +2623,7 @@ fn inject_loop(
             outcome,
         };
         if !matches!(outcome_client.call(&report), Ok(Response::Ok)) {
-            let _ = outcome_client.call(&report);
+            let _ = retry_outcome.send(report);
         }
     };
     let mut last_sent: Option<(RequestId, RequestId)> = None;
@@ -2638,6 +2690,7 @@ fn inject_loop(
                         .unwrap_or_else(|p| p.into_inner())
                         .feed(&bytes);
                     let mut f = w.lock().unwrap_or_else(|p| p.into_inner());
+                    lock(&ctx.menu_identity).note_manual_keys(&bytes);
                     let _ = f.write_all(&bytes);
                     let _ = f.flush();
                 }
@@ -2657,6 +2710,7 @@ fn inject_loop(
                     if let Some(b) = styr_core::ipc::key_bytes(&k) {
                         {
                             let mut f = w.lock().unwrap_or_else(|p| p.into_inner());
+                            lock(&ctx.menu_identity).note_manual_keys(b);
                             let _ = f.write_all(b);
                             let _ = f.flush();
                         }
@@ -3570,7 +3624,13 @@ mod tests {
         assert_eq!(p.selected, 0);
         let old = " Do you trust the files in this folder?\n\n /Users/me/x\n\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to exit\n";
         let p = detect_claude_prompt(old).expect("the older wording too");
+        assert_eq!(p.detail, "/Users/me/x");
         assert_eq!(p.options, ["Yes, proceed", "No, exit"]);
+        let inline = old.replace(
+            "Do you trust the files in this folder?\n\n /Users/me/x",
+            "Accessing workspace /Users/me/y",
+        );
+        assert_eq!(detect_claude_prompt(&inline).unwrap().detail, "/Users/me/y");
         // Claude's own questions (asked through its hooks) are not this menu.
         let q = " Which new tests should I add?\n\n ❯ 1. Unit\n   2. Both\n\n Enter to select · ↑/↓ to navigate · Esc to cancel\n";
         assert!(detect_claude_prompt(q).is_none());
@@ -4273,7 +4333,14 @@ mod wrapper_tests {
         let c = ctx(hook_menu);
         let prompt = c.menu(&c.contents()).unwrap();
         let old = lock(&c.menu_identity).observe(Some(&prompt)).unwrap();
-        lock(&c.menu_identity).invalidate_unless(None);
+        redraw(
+            &c.screen,
+            "Event   PreToolUse\nCommand   styr-hook codex PreToolUse\n",
+        );
+        let incomplete = c.menu(&c.contents());
+        assert!(incomplete.is_none());
+        lock(&c.menu_identity).invalidate_unless(incomplete.as_ref());
+        redraw(&c.screen, hook_menu);
         let current = lock(&c.menu_identity).observe(Some(&prompt)).unwrap();
         assert_ne!(old, current);
         let key = || TerminalMenuAnswer::Key { key: "t".into() };
@@ -4298,6 +4365,39 @@ mod wrapper_tests {
             TerminalMenuOutcome::StaleMenu
         );
         assert_eq!(written(&c), b"t");
+    }
+
+    #[test]
+    fn a_claude_folder_answer_rejects_the_same_options_for_a_different_path() {
+        let original = "Do you trust the files in this folder?\n\n /Users/me/x\n\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to exit\n";
+        let mut c = ctx(original);
+        c.codex = false;
+        c.detector = Some(detect_claude_prompt);
+        let prompt = c.menu(&c.contents()).unwrap();
+        let id = lock(&c.menu_identity).observe(Some(&prompt)).unwrap();
+        redraw(&c.screen, &original.replace("/Users/me/x", "/Users/me/y"));
+        assert_eq!(
+            c.answer_menu(Some(&id), TerminalMenuAnswer::Select { index: 0 }, None),
+            TerminalMenuOutcome::StaleMenu
+        );
+        assert!(written(&c).is_empty());
+    }
+
+    #[test]
+    fn local_enter_blocks_a_menu_answer_before_the_screen_updates() {
+        let c = ctx(CODEX_MENU);
+        let prompt = c.menu(&c.contents()).unwrap();
+        let id = lock(&c.menu_identity).observe(Some(&prompt)).unwrap();
+        lock(&c.menu_identity).note_manual_keys(b"\r");
+        assert_eq!(
+            lock(&c.menu_identity).observe(Some(&prompt)).as_ref(),
+            Some(&id)
+        );
+        assert_eq!(
+            c.answer_menu(Some(&id), TerminalMenuAnswer::Select { index: 0 }, None),
+            TerminalMenuOutcome::StaleMenu
+        );
+        assert!(written(&c).is_empty());
     }
 }
 

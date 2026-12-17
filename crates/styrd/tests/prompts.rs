@@ -1159,9 +1159,10 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     .await;
 
     // The wrapper reports agy's menu; the phone gets a card with its options.
+    let menu_id = styr_core::ids::RequestId::generate();
     d.call(Request::TerminalPrompt {
         launch_id: l.into(),
-        menu_id: None,
+        menu_id: Some(menu_id.clone()),
         prompt: Some(menu()),
     })
     .await;
@@ -1192,7 +1193,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     // Repeated reports of the same menu don't create new requests.
     d.call(Request::TerminalPrompt {
         launch_id: l.into(),
-        menu_id: None,
+        menu_id: Some(menu_id.clone()),
         prompt: Some(styr_core::ipc::TerminalPrompt {
             selected: 1,
             keys: Vec::new(),
@@ -1201,15 +1202,36 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     })
     .await;
 
-    // An older wrapper still receives SelectOption and resolves immediately.
-    let wrapper = attach_at(&d, l, 5);
+    let wrapper = attach(&d, l);
     settle().await;
     send(&mut ws, json!({"type": "command", "session": sid, "command": {"type": "resolve_permission", "request": request, "option": "opt-1"}})).await;
     let action = tokio::time::timeout(Duration::from_secs(15), wrapper)
         .await
         .expect("select")
         .unwrap();
-    assert_eq!(action, Response::SelectOption { index: 1 });
+    let Response::AnswerTerminalMenu {
+        menu_id: actual,
+        attempt,
+        answer,
+        ..
+    } = action
+    else {
+        panic!("expected a verified menu answer, got {action:?}");
+    };
+    assert_eq!(actual, menu_id);
+    assert_eq!(
+        answer,
+        styr_core::ipc::TerminalMenuAnswer::Select { index: 1 }
+    );
+    assert_eq!(
+        d.call(Request::TerminalMenuOutcome {
+            launch_id: l.into(),
+            attempt,
+            outcome: styr_core::ipc::TerminalMenuOutcome::Sent,
+        })
+        .await,
+        Response::Ok
+    );
     loop {
         if let ServerMsg::Event { event } = recv(&mut ws).await
             && let EventKind::PermissionResolved { by, outcome, .. } = event.kind

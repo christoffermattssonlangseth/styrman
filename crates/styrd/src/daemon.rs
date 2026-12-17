@@ -6,7 +6,7 @@
 //! in-memory status and are otherwise dropped; nothing of them reaches the phone.
 
 use crate::store::{SessionRecord, Store};
-use crate::terminals::TerminalAction;
+use crate::terminals::{self, TerminalAction};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -239,6 +239,7 @@ enum IngestChange {
 
 struct MenuResolution<'a> {
     audit: Option<&'a audit::AuditEntry>,
+    key: Option<&'a str>,
     committed: bool,
 }
 
@@ -374,6 +375,12 @@ impl Daemon {
         }
         inner.store.prune_handoff_context(now)?;
         inner.store.fail_interrupted_tasks(now)?;
+        let menu_answers = terminals::saved_menu_answers(&inner.store);
+        let recovering_requests: HashSet<_> = menu_answers
+            .iter()
+            .filter(|(_, answer)| answer.confirmed)
+            .map(|(_, answer)| (answer.session.clone(), answer.request.clone()))
+            .collect();
         let mut relink = Vec::new();
         inner.deferred_ended = inner.store.completed_sessions()?;
         // Ended sessions skip the replay below, so close their unanswered
@@ -422,6 +429,11 @@ impl Daemon {
             }
             dangling.extend(unanswered);
             for request in dangling {
+                if tracker.open_requests().any(|open| open == &request)
+                    && recovering_requests.contains(&(rec.id.clone(), request.clone()))
+                {
+                    continue;
+                }
                 let kind = EventKind::PermissionResolved {
                     request,
                     outcome: PermissionOutcome::Cancelled,
@@ -496,6 +508,7 @@ impl Daemon {
         }
         daemon.keep_queues()?;
         daemon.restore_fresh_replacements()?;
+        daemon.recover_menu_answers(menu_answers);
         Ok((daemon, stale_checks))
     }
 
@@ -1021,7 +1034,7 @@ impl Daemon {
                     });
                 }
                 // Unanswered: it asks in the terminal until it moves on.
-                PermissionOutcome::TimedOut => {}
+                PermissionOutcome::TimedOut | PermissionOutcome::SentUnconfirmed { .. } => {}
             }
             return Ok(HookDecision::Permission(outcome));
         }
@@ -1035,6 +1048,50 @@ impl Daemon {
             .trackers
             .get(session)
             .is_some_and(|t| t.open_requests().any(|r| r == request))
+    }
+
+    pub(crate) fn save_menu_dispatch(
+        &self,
+        key: &str,
+        answer: &terminals::SavedMenuAnswer,
+    ) -> Result<()> {
+        let mut g = self.lock();
+        anyhow::ensure!(
+            g.shared_sessions.contains_key(&answer.session)
+                && g.trackers
+                    .get(&answer.session)
+                    .is_some_and(|t| t.open_requests().any(|r| r == &answer.request)),
+            "that menu is gone or its session is no longer shared"
+        );
+        g.store.set_meta(key, &serde_json::to_string(answer)?)
+    }
+
+    pub(crate) fn saved_menu_answer(
+        &self,
+        key: &str,
+    ) -> Result<Option<terminals::SavedMenuAnswer>> {
+        self.lock()
+            .store
+            .meta(key)?
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(crate) fn save_menu_confirmation(
+        &self,
+        key: &str,
+        answer: &terminals::SavedMenuAnswer,
+    ) -> Result<bool> {
+        let mut g = self.lock();
+        if g.store.meta(key)?.is_none() {
+            return Ok(false);
+        }
+        g.store.set_meta(key, &serde_json::to_string(answer)?)?;
+        Ok(true)
+    }
+
+    pub(crate) fn drop_menu_dispatch(&self, key: &str) -> Result<()> {
+        self.lock().store.delete_meta(key)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BusMsg> {
@@ -1096,6 +1153,10 @@ impl Daemon {
         // The worker can create Git objects, but only the hook can accept them
         // for this turn. A timed-out or disconnected hook drops the result.
         let mut capture = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some((release, _)) = &gate {
+                let _ = release.recv_timeout(Duration::from_secs(20));
+            }
             let root = checkpoints::git_root(&cwd);
             if let Some(root) = &root
                 && let Err(error) = daemon
@@ -1104,10 +1165,6 @@ impl Daemon {
                     .identify_turn_checkout(&session, seq, root)
             {
                 tracing::warn!(%error, %session, seq, "could not record turn checkout");
-            }
-            #[cfg(test)]
-            if let Some((release, _)) = &gate {
-                let _ = release.recv_timeout(Duration::from_secs(20));
             }
             let baseline = root.map(|root| {
                 let tree = checkpoints::capture_turn_tree(&root);
@@ -1187,13 +1244,22 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn checkpoint_history_seq(&self, session: &SessionId) -> Result<u64> {
-        Ok(self
-            .lock()
+    pub(crate) fn reserve_checkpoint_backup(
+        &self,
+        session: &SessionId,
+        highest_ref: u64,
+    ) -> Result<u64> {
+        let mut g = self.lock();
+        let event_seq = g
             .store
             .session(session)?
             .context("unknown session")?
-            .last_seq)
+            .last_seq;
+        let key = format!("checkpoint_backup_seq:{session}");
+        let reserved = g.store.meta(&key)?.map_or(Ok(0), |seq| seq.parse())?;
+        let seq = crate::checkpoints::next_backup_seq(highest_ref.max(event_seq).max(reserved))?;
+        g.store.set_meta(&key, &seq.to_string())?;
+        Ok(seq)
     }
 
     pub(crate) fn turn_baselines_for_checkout(
@@ -1206,11 +1272,20 @@ impl Daemon {
         let mut roots = HashMap::new();
         rows.retain(|row| {
             row.checkout.is_some()
-                || roots
-                    .entry(row.cwd.clone())
-                    .or_insert_with(|| crate::checkpoints::git_root(&row.cwd))
-                    .as_deref()
-                    == Some(root)
+                || *roots.entry(row.cwd.clone()).or_insert_with(|| {
+                    if let Some(resolved) = crate::checkpoints::git_root(&row.cwd) {
+                        return resolved == root;
+                    }
+                    // A renamed subfolder can still have left edits in its original
+                    // checkout. Resolve an existing parent to account for symlinks.
+                    row.cwd.starts_with(root)
+                        || row
+                            .cwd
+                            .ancestors()
+                            .skip(1)
+                            .find_map(|parent| parent.canonicalize().ok())
+                            .is_some_and(|parent| parent.starts_with(root))
+                })
         });
         Ok(rows)
     }
@@ -1224,21 +1299,23 @@ impl Daemon {
         outcome: PermissionOutcome,
         by: Resolver,
         audit: Option<&audit::AuditEntry>,
-    ) -> Result<()> {
-        let g = self.lock();
+        menu_key: Option<&str>,
+    ) -> Result<bool> {
+        let mut g = self.lock();
         let rec = g.store.session(session)?;
         let open = g
             .trackers
             .get(session)
             .is_some_and(|t| t.open_requests().any(|r| r == request));
         let Some(rec) = rec.filter(|rec| rec.shared && open) else {
-            if let Some(audit) = audit {
-                g.store.insert_audit(audit)?;
+            if let Some(key) = menu_key {
+                g.store.finish_closed_menu_answer(key, audit)?;
             }
-            return Ok(());
+            return Ok(false);
         };
         let mut menu = MenuResolution {
             audit,
+            key: menu_key,
             committed: false,
         };
         let result = self.ingest_current(
@@ -1260,7 +1337,7 @@ impl Daemon {
             }
             tracing::warn!(%error, %session, %request, "permission committed but publication failed");
         }
-        Ok(())
+        Ok(true)
     }
 
     fn ingest_current(
@@ -1420,7 +1497,7 @@ impl Daemon {
             let event = if let Some(menu) = menu_resolution.as_mut() {
                 let event = inner
                     .store
-                    .append_with_audit(&rec.id, source, kind, now, menu.audit)?;
+                    .append_with_audit(&rec.id, source, kind, now, menu.audit, menu.key)?;
                 menu.committed = true;
                 Some(event)
             } else if let EventKind::SharingChanged { shared: s } = kind {
@@ -1443,6 +1520,10 @@ impl Daemon {
             if let Some(ev) = event {
                 tracker.apply(&ev.kind);
                 seqs.push(ev.seq);
+                if matches!(ev.kind, EventKind::SessionEnded { .. }) {
+                    self.prompts.clear(&rec.id);
+                    self.terminals.clear_queue(&rec.id);
+                }
                 if matches!(
                     ev.kind,
                     EventKind::PermissionResolved { .. }
@@ -1591,6 +1672,13 @@ impl Daemon {
         }
         if let Some(ready) = publication {
             self.publish_ingests(&rec.id, ready);
+        }
+        if usage_ended
+            && self
+                .prompt_reviews(&rec.id)
+                .is_ok_and(|reviews| !reviews.is_empty())
+        {
+            let _ = self.bus.send(BusMsg::PromptReviewsChanged(rec.id.clone()));
         }
         // The status may now allow typing a held phone prompt.
         self.pump_terminal(&rec.id);
@@ -2169,6 +2257,7 @@ impl Daemon {
             g.store.delete_meta(&format!("name.{id}"))?;
             g.store
                 .delete_meta(&format!("{}{id}", crate::peers::HELPER_OF_KEY))?;
+            terminals::forget_menu_answers(&mut g.store, id)?;
             for prefix in [
                 "auto_fresh",
                 "notify_replies",
@@ -2584,7 +2673,7 @@ impl Daemon {
         let offers = g.store.prompt_dispatches(session)?;
         let mut offers = offers
             .into_iter()
-            .filter(|offer| offer.route == route)
+            .filter(|offer| offer.route == route && !offer.review_only)
             .collect::<Vec<_>>();
         let index = offers
             .iter()
@@ -2674,18 +2763,12 @@ impl Daemon {
         retry: bool,
     ) -> Result<()> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
-        let mut g = self.lock();
+        let g = self.lock();
         let record = g
             .store
             .session(session)?
             .filter(|s| s.shared)
             .context("unknown session")?;
-        anyhow::ensure!(
-            g.trackers
-                .get(session)
-                .is_none_or(|t| t.status() != styr_core::SessionStatus::Done),
-            "the session has ended"
-        );
         let offer = g
             .store
             .prompt_dispatches(session)?
@@ -2694,6 +2777,12 @@ impl Daemon {
             .context("this prompt no longer needs review")?;
 
         if retry {
+            anyhow::ensure!(
+                g.trackers
+                    .get(session)
+                    .is_none_or(|t| t.status() != styr_core::SessionStatus::Done),
+                "the session has ended"
+            );
             let terminal = self.terminals.is_live(session)
                 || (record.native.agent != AgentKind::Claude && offer.route == "terminal");
             let queue = if terminal { "terminal" } else { "hook" };
@@ -2709,7 +2798,9 @@ impl Daemon {
                 self.prompts.submit_many(session, parts);
             }
         } else {
-            g.store.finish_prompt_dispatch(session, batch)?;
+            g.store.dismiss_prompt_dispatch(session, batch)?;
+            drop(g);
+            self.prompts.forget_reviewed(session, &offer.prompt);
         }
         let _ = self.bus.send(BusMsg::PromptReviewsChanged(session.clone()));
         Ok(())
@@ -5407,11 +5498,9 @@ impl Daemon {
                     Some(crate::terminals::TerminalAction::Type(text)) => {
                         Ok(Response::TypePrompt { text })
                     }
-                    Some(crate::terminals::TerminalAction::Select(index)) => {
-                        Ok(Response::SelectOption { index })
-                    }
+                    Some(TerminalAction::Select(index)) => Ok(Response::SelectOption { index }),
                     Some(TerminalAction::AnswerMenu {
-                        menu_id,
+                        menu_id: Some(menu_id),
                         attempt,
                         answer,
                         expires_at_ms,
@@ -5446,6 +5535,9 @@ impl Daemon {
                     }
                     Some(TerminalAction::TerminalResize { cols, rows }) => {
                         Ok(Response::TerminalResize { cols, rows })
+                    }
+                    Some(TerminalAction::AnswerMenu { menu_id: None, .. }) => {
+                        Err(anyhow::anyhow!("terminal menu has no identity"))
                     }
                     None => Err(anyhow::anyhow!("detached")),
                 }

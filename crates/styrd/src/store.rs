@@ -27,6 +27,7 @@ pub(crate) struct PromptDispatch {
     pub route: String,
     pub review_after_ms: Option<i64>,
     pub recovered: bool,
+    pub review_only: bool,
     pub prompt: QueuedPrompt,
 }
 
@@ -322,6 +323,7 @@ impl Store {
             ("batch_pos", "INTEGER"),
             ("review_after_ms", "INTEGER"),
             ("recovered", "INTEGER NOT NULL DEFAULT 0"),
+            ("review_only", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !conn
                 .prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = ?1")?
@@ -1475,7 +1477,7 @@ impl Store {
         kind: EventKind,
         at_ms: TimestampMs,
     ) -> Result<Event> {
-        self.append_with_audit(session, source, kind, at_ms, None)
+        self.append_with_audit(session, source, kind, at_ms, None, None)
     }
 
     pub(crate) fn append_with_audit(
@@ -1485,10 +1487,21 @@ impl Store {
         kind: EventKind,
         at_ms: TimestampMs,
         audit: Option<&AuditEntry>,
+        menu_key: Option<&str>,
     ) -> Result<Event> {
         let tx = self.conn.transaction()?;
         match &kind {
-            EventKind::SessionEnded { .. } => Self::clear_prompt_queues(&tx, session)?,
+            EventKind::SessionEnded { .. } => {
+                tx.execute(
+                    "DELETE FROM queued_prompts WHERE session = ?1 AND batch IS NULL",
+                    [session.as_str()],
+                )?;
+                tx.execute(
+                    "UPDATE queued_prompts SET review_after_ms = MIN(review_after_ms, ?2), review_only = 1
+                     WHERE session = ?1 AND batch IS NOT NULL",
+                    params![session.as_str(), at_ms],
+                )?;
+            }
             EventKind::UserMessage {
                 prompt_id: Some(id),
                 ..
@@ -1503,6 +1516,9 @@ impl Store {
         let event = Self::append_event(&tx, session, source, kind, at_ms)?;
         if let Some(audit) = audit {
             Self::write_audit(&tx, audit)?;
+        }
+        if let Some(key) = menu_key {
+            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
         }
         tx.commit()?;
         Ok(event)
@@ -2127,7 +2143,7 @@ impl Store {
                  SELECT COALESCE(MAX(pos) + 1, 0) FROM queued_prompts WHERE session = ?1 AND queue = ?3
              )
              UPDATE queued_prompts SET queue = ?3, pos = batch_pos + (SELECT pos FROM tail),
-                 batch = NULL, route = NULL, batch_pos = NULL, review_after_ms = NULL, recovered = 0
+                 batch = NULL, route = NULL, batch_pos = NULL, review_after_ms = NULL, recovered = 0, review_only = 0
              WHERE session = ?1 AND batch = ?2",
             params![session.as_str(), batch, queue],
         )?;
@@ -2154,6 +2170,14 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn dismiss_prompt_dispatch(&self, session: &SessionId, batch: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM queued_prompts WHERE session = ?1 AND batch = ?2",
+            params![session.as_str(), batch],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn active_prompt_dispatch(&self, session: &SessionId) -> Result<bool> {
         Ok(self
             .conn
@@ -2175,7 +2199,7 @@ impl Store {
 
     pub(crate) fn prompt_dispatches(&self, session: &SessionId) -> Result<Vec<PromptDispatch>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT batch, route, review_after_ms, recovered, text, device, prompt_id, anonymous
+            "SELECT batch, route, review_after_ms, recovered, review_only, text, device, prompt_id, anonymous
              FROM queued_prompts WHERE session = ?1 AND batch IS NOT NULL
              ORDER BY MIN(rowid) OVER (PARTITION BY batch), batch_pos",
         )?;
@@ -2185,12 +2209,13 @@ impl Store {
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<i64>>(2)?,
                 row.get::<_, bool>(3)?,
-                Self::decode_queued_prompt(row, 4)?,
+                row.get::<_, bool>(4)?,
+                Self::decode_queued_prompt(row, 5)?,
             ))
         })?;
         let mut batches: Vec<PromptDispatch> = vec![];
         for row in rows {
-            let (batch, route, review_after_ms, recovered, prompt) = row?;
+            let (batch, route, review_after_ms, recovered, review_only, prompt) = row?;
             if let Some(last) = batches.last_mut().filter(|last| last.batch == batch) {
                 last.prompt.parts.push(prompt);
             } else {
@@ -2201,6 +2226,7 @@ impl Store {
                     route,
                     review_after_ms,
                     recovered,
+                    review_only,
                     prompt: group,
                 });
             }
@@ -2334,6 +2360,20 @@ impl Store {
 impl Store {
     pub fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
         Self::write_audit(&self.conn, entry)
+    }
+
+    pub(crate) fn finish_closed_menu_answer(
+        &mut self,
+        key: &str,
+        audit: Option<&AuditEntry>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if let Some(audit) = audit {
+            Self::write_audit(&tx, audit)?;
+        }
+        tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn write_audit(conn: &Connection, entry: &AuditEntry) -> Result<()> {

@@ -2144,6 +2144,51 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
     }
 
     #[tokio::test]
+    async fn turn_baseline_timeout_warns_about_a_peer_in_a_renamed_subfolder() {
+        let repo = turn_baseline_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let subdir = root.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let (d, id) = turn_baseline_daemon();
+        turn_hook(&d, &root, "UserPromptSubmit").await;
+        let first = turn_seq(&d, &id);
+        turn_hook(&d, &root, "Stop").await;
+
+        let peer = NativeSessionRef::new(styr_core::ids::AgentKind::Claude, "missing-root");
+        d.set_sharing(&peer, true).unwrap();
+        let (release, pause) = std::sync::mpsc::channel();
+        let (finished, late) = tokio::sync::oneshot::channel();
+        *d.turn_capture_gate.lock().unwrap() = Some((pause, finished));
+        turn_hook_for(
+            &d,
+            &subdir,
+            "UserPromptSubmit",
+            "missing-root",
+            "unresolved peer",
+            None,
+        )
+        .await;
+        std::fs::write(subdir.join("edit.txt"), "peer edit").unwrap();
+        std::fs::rename(&subdir, root.join("renamed")).unwrap();
+        turn_hook_for(&d, &root, "Stop", "missing-root", "", None).await;
+
+        let preview = d.preview_revert(&id, first).unwrap();
+        assert_eq!(preview.other_sessions, ["claude (unresolved peer)"]);
+        assert!(preview.diff.contains("renamed/edit.txt"));
+        assert!(
+            d.checkpoints(&id)
+                .unwrap()
+                .iter()
+                .find(|c| c.seq == first)
+                .unwrap()
+                .files
+                .is_empty()
+        );
+        release.send(()).unwrap();
+        late.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn turn_baseline_reuses_unchanged_trees_without_evicting_older_undo_states() {
         let repo = turn_baseline_repo();
         let root = repo.path();

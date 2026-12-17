@@ -22,9 +22,10 @@ use styr_core::phone::{CheckpointInfo, RevertPreview};
 const REF_PREFIX: &str = "refs/styrman/checkpoints/";
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_CHECKPOINTS_PER_SESSION: usize = 50;
-// Backup IDs share the wire field with event sequences. Keep them above event
-// IDs, with room to allocate more within the exact JSON integer range.
-const BACKUP_SEQ_FLOOR: u64 = 1 << 52;
+// Leave space above the legacy starting value for backup IDs pruned before
+// the daemon began recording reservations. Both ranges fit exact JSON integers.
+const BACKUP_SEQ_FLOOR: u64 = (1 << 52) + (1 << 40);
+const MAX_EXACT_JSON_SEQ: u64 = (1 << 53) - 1;
 const MAX_DIFF_BYTES: usize = 400 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -731,15 +732,19 @@ fn is_safe_rel_path(rel: &Path) -> bool {
 ///
 /// Takes a "before revert" checkpoint first so the revert can itself be undone.
 /// Never touches ignored files, `.git`, the user's index, `HEAD`, or stash.
-pub fn revert(
-    dir: &Path,
-    session: &SessionId,
-    seq: u64,
-    now_ms: TimestampMs,
-) -> Result<RevertResult> {
+#[cfg(test)]
+fn revert(dir: &Path, session: &SessionId, seq: u64, now_ms: TimestampMs) -> Result<RevertResult> {
     let root = git_root(dir).context("This folder isn't a git repository.")?;
     let history = checkpoint_history(&root, &session_ref_prefix(session.as_str()), Vec::new())?;
-    revert_history(&root, session, seq, now_ms, &history, 0)
+    revert_history(&root, session, seq, now_ms, &history, next_backup_seq)
+}
+
+pub(crate) fn next_backup_seq(high_water: u64) -> Result<u64> {
+    high_water
+        .max(BACKUP_SEQ_FLOOR)
+        .checked_add(1)
+        .filter(|&seq| seq <= MAX_EXACT_JSON_SEQ)
+        .context("checkpoint sequence exhausted")
 }
 
 fn revert_history(
@@ -748,20 +753,17 @@ fn revert_history(
     seq: u64,
     now_ms: TimestampMs,
     history: &[CheckpointEntry],
-    event_seq: u64,
+    reserve_backup: impl FnOnce(u64) -> Result<u64>,
 ) -> Result<RevertResult> {
     let (_, tree) = find_checkpoint(history, session, seq)?;
     // Save current state as a "before revert" checkpoint so this revert can be undone.
-    let next_seq = history
+    let highest_ref = history
         .iter()
         .filter(|c| &c.session == session)
         .map(|c| c.info.seq)
         .max()
-        .unwrap_or(0)
-        .max(event_seq)
-        .max(BACKUP_SEQ_FLOOR)
-        .checked_add(1)
-        .context("checkpoint sequence exhausted")?;
+        .unwrap_or(0);
+    let next_seq = reserve_backup(highest_ref)?;
     let undo_seq = match create_with_limits(
         root,
         session,
@@ -933,9 +935,14 @@ impl Daemon {
             &session_ref_prefix(session.as_str()),
             baselines,
         )?;
-        // The SQLite event high-water mark includes unavailable and pending turns.
-        let event_seq = self.checkpoint_history_seq(session)?;
-        revert_history(&target_root, session, seq, now_ms(), &history, event_seq)
+        revert_history(
+            &target_root,
+            session,
+            seq,
+            now_ms(),
+            &history,
+            |highest_ref| self.reserve_checkpoint_backup(session, highest_ref),
+        )
     }
 }
 
@@ -1134,5 +1141,38 @@ mod tests {
             std::fs::read_to_string(p.join("a.txt")).unwrap(),
             "edited\n"
         );
+    }
+
+    #[test]
+    fn revert_turn_never_reuses_a_pruned_backup_id_after_restart() {
+        let repo = init_repo();
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("store.sqlite");
+        let open = || Daemon::open(crate::store::Store::open(&db).unwrap(), vec![]).unwrap();
+        let d = open();
+        let mut u = styr_core::ipc::SessionUpdate::for_native(
+            styr_core::ids::NativeSessionRef::new(styr_core::ids::AgentKind::Claude, "backup"),
+        );
+        u.cwd = Some(repo.path().to_path_buf());
+        let (session, _) = d
+            .ingest(
+                &u,
+                styr_core::event::EventSource::Hook,
+                vec![styr_core::event::EventKind::SharingChanged { shared: true }],
+            )
+            .unwrap();
+        create(repo.path(), &session, 10, 1_000, "first").unwrap();
+        let old = d.revert_turn(&session, 10).unwrap().undo_seq.unwrap();
+        assert!(old > (1 << 52) + 1, "leave earlier backup IDs unused on upgrade");
+        drop(d);
+        // Simulate retention removing the backup while the original is still usable.
+        let name = format!("{}{old}", session_ref_prefix(session.as_str()));
+        git_cmd(repo.path(), &["update-ref", "-d", &name], None, &[]).unwrap();
+
+        let d = open();
+        let new = d.revert_turn(&session, 10).unwrap().undo_seq.unwrap();
+        assert!(new > old);
+        assert!(d.preview_revert(&session, old).is_err());
+        assert_eq!(d.preview_revert(&session, new).unwrap().seq, new);
     }
 }

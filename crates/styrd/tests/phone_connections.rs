@@ -12,12 +12,12 @@ use styr_core::event::{
     Resolver, ToolInfo, ToolKind, TurnEndReason, now_ms,
 };
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
-use styr_core::ipc::{SessionSummary, SessionUpdate};
+use styr_core::ipc::{Request, Response, SessionSummary, SessionUpdate, TerminalPrompt};
 use styr_core::paths::Paths;
 use styr_core::phone::{PendingRequest, SESSION_ENRICHMENT_HEADER, ServerMsg};
 use styr_testkit::ClaudeScript;
 use styrd::{Daemon, auth, store::Store};
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -992,6 +992,9 @@ async fn prompt(phone: &mut Phone, session_id: &SessionId) {
                 assert_eq!(id.as_deref(), Some("retry-me"));
                 return;
             }
+            ServerMsg::PromptDelivered { .. } => {
+                panic!("a prompt without pickup was acknowledged as delivered")
+            }
             ServerMsg::Error { message, .. } => panic!("{message}"),
             _ => {}
         }
@@ -1130,6 +1133,284 @@ async fn durable_prompt_review_requires_an_explicit_retry_after_restart() {
             .await
             .is_none()
     );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ended_terminal_prompt_is_reviewed_even_if_the_phone_missed_the_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    let (mut script, session) = share(&server, "terminal-ended", home.path()).await;
+    let mut start = hook(script.start());
+    start.launch_id = Some("terminal-wrapper".into());
+    start.launched_by_styr = true;
+    server.daemon.handle_hook(start).await;
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+    phone.backfill(&session).await;
+    prompt(&mut phone, &session).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(2), server.daemon.attach_terminal("terminal-wrapper", false))
+            .await.unwrap(),
+        Some(styrd::terminals::TerminalAction::Type(text)) if text == "fake phone prompt"
+    ));
+
+    let mut bus = server.daemon.subscribe();
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("terminal-ended")),
+            EventSource::Hook,
+            vec![EventKind::SessionEnded { reason: None }],
+        )
+        .unwrap();
+    // Keep the socket task from draining the bus until the review notice has
+    // fallen off it. Lag recovery must still find the dispatched batch.
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("terminal-ended")),
+            EventSource::Daemon,
+            (0..1100)
+                .map(|i| EventKind::Notice {
+                    level: Level::Info,
+                    text: format!("backlog {i}"),
+                })
+                .collect(),
+        )
+        .unwrap();
+    assert!(matches!(
+        bus.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ));
+    loop {
+        if let ServerMsg::PromptReviews {
+            session: actual,
+            reviews,
+        } = phone.recv().await
+        {
+            assert_eq!(actual, session);
+            assert_eq!(reviews.len(), 1);
+            assert_eq!(reviews[0].prompt_ids, ["retry-me"]);
+            break;
+        }
+    }
+    drop(phone);
+    server.stop().await;
+
+    let server = Server::open(&paths.db);
+    let mut resume = hook(script.start());
+    resume.payload["source"] = json!("resume");
+    resume.launch_id = Some("resumed-wrapper".into());
+    resume.launched_by_styr = true;
+    server.daemon.handle_hook(resume).await;
+    let mut local = hook(script.prompt("fake phone prompt"));
+    local.launch_id = Some("resumed-wrapper".into());
+    local.launched_by_styr = true;
+    server.daemon.handle_hook(local).await;
+    let events = server.daemon.events(&session, 0, 2_000).unwrap();
+    assert!(matches!(
+        events.iter().rev().find(|ev| matches!(&ev.kind, EventKind::UserMessage { text, .. } if text == "fake phone prompt")).map(|ev| &ev.kind),
+        Some(EventKind::UserMessage { origin: styr_core::event::Origin::Terminal, prompt_id: None, .. })
+    ));
+    let receipt: bool = rusqlite::Connection::open(&paths.db)
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM prompt_receipts WHERE session = ?1 AND id = 'retry-me')",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!receipt);
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+    assert!(
+        matches!(phone.recv().await, ServerMsg::PromptReviews { reviews, .. }
+        if reviews.len() == 1 && reviews[0].prompt_ids == ["retry-me"])
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn phone_can_answer_a_legacy_terminal_menu_and_sees_an_unconfirmed_resolution() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (script, session) = share(&server, "legacy-phone-menu", home.path()).await;
+    let launch = "older-wrapper";
+    let mut start = hook(script.start());
+    start.launch_id = Some(launch.into());
+    start.launched_by_styr = true;
+    server.daemon.handle_hook(start).await;
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+    phone.backfill(&session).await;
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::TerminalPrompt {
+                launch_id: launch.into(),
+                menu_id: None,
+                prompt: Some(TerminalPrompt {
+                    title: "Do you trust this folder?".into(),
+                    detail: home.path().to_string_lossy().into(),
+                    options: vec!["Yes, proceed".into(), "No, exit".into()],
+                    selected: 0,
+                    keys: vec![],
+                }),
+            })
+            .await,
+        Response::Ok
+    );
+    let request = loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::PermissionRequested {
+                request, options, ..
+            } = event.kind
+        {
+            assert_eq!(
+                options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+                ["Yes, proceed", "No, exit"]
+            );
+            break request;
+        }
+    };
+    let (mut client, stream) = tokio::io::duplex(16 * 1024);
+    server.connections.send(stream).await.unwrap();
+    let token = auth::make_token(DEVICE, SECRET);
+    let body = r#"{"option":"opt-1"}"#;
+    let post = format!(
+        "POST /v1/permission/{session}/{request} HTTP/1.1\r\nHost: styr.test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let answer = async {
+        client.write_all(post.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    };
+    let attach = server.daemon.handle(Request::AttachTerminal {
+        launch_id: launch.into(),
+        agent: None,
+        cwd: None,
+        level: 5,
+    });
+    let (response, action) = timeout(Duration::from_secs(2), async {
+        tokio::join!(answer, attach)
+    })
+    .await
+    .unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["confirmed"],
+        false
+    );
+    assert_eq!(action, Response::SelectOption { index: 1 });
+    loop {
+        match phone.recv().await {
+            ServerMsg::Event { event } => {
+                if let EventKind::PermissionResolved {
+                    request: actual,
+                    outcome,
+                    by,
+                } = event.kind
+                {
+                    assert_eq!(actual, request);
+                    assert_eq!(
+                        outcome,
+                        PermissionOutcome::SentUnconfirmed {
+                            option: "opt-1".into()
+                        }
+                    );
+                    assert_eq!(by, Resolver::Phone(DEVICE.into()));
+                    break;
+                }
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn dismissing_a_hook_review_clears_resubscription_without_creating_a_receipt() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    let (script, session) = share(&server, "dismiss-review", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    prompt(&mut phone, &session).await;
+    let mut wait = hook(script.stop(""));
+    wait.event = "StopWait".into();
+    let reply = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))
+        .await
+        .unwrap();
+    assert!(reply.exit.unwrap().stderr.contains("fake phone prompt"));
+    // Simulate the review deadline passing without waiting a real minute.
+    rusqlite::Connection::open(&paths.db)
+        .unwrap()
+        .execute(
+            "UPDATE queued_prompts SET review_after_ms = 0 WHERE batch IS NOT NULL",
+            [],
+        )
+        .unwrap();
+    phone.subscribe(&session, 0).await;
+    let ServerMsg::PromptReviews { reviews, .. } = phone.recv().await else {
+        panic!("expected the parked review");
+    };
+    let (_, head, _) = phone.backfill(&session).await;
+    phone
+        .send(json!({"type": "unsubscribe", "session": session}))
+        .await;
+    // A reply from the same socket establishes that Unsubscribe was processed.
+    prompt(&mut phone, &session).await;
+    let mut other = server.connect().await;
+    other.hello().await;
+    other
+        .send(json!({"type": "command", "session": session, "command": {
+            "type": "review_prompt", "batch": reviews[0].batch, "retry": false,
+        }}))
+        .await;
+    loop {
+        match other.recv().await {
+            ServerMsg::PromptReviews { reviews, .. } => {
+                assert!(reviews.is_empty());
+                break;
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    phone.subscribe(&session, head).await;
+    assert!(
+        matches!(phone.recv().await, ServerMsg::PromptReviews { reviews, .. } if reviews.is_empty())
+    );
+    drop(phone);
+    drop(other);
+    server.stop().await;
+
+    let server = Server::open(&paths.db);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    prompt(&mut phone, &session).await;
+    let mut wait = hook(script.stop(""));
+    wait.event = "StopWait".into();
+    let reply = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))
+        .await
+        .unwrap();
+    assert!(reply.exit.unwrap().stderr.contains("fake phone prompt"));
     drop(phone);
     server.stop().await;
 }

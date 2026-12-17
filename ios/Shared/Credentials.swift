@@ -259,12 +259,19 @@ enum QuickAnswer {
         return try JSONDecoder().decode(Details.self, from: data)
     }
 
-    static func answer(_ c: Credentials, session: String, request: String, option: String) async throws {
+    private struct AnswerStatus: Decodable {
+        let confirmed: Bool?
+    }
+
+    @discardableResult
+    static func answer(_ c: Credentials, session: String, request: String, option: String) async throws -> Bool {
         var r = Self.request(c, session: session, request: request)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try JSONEncoder().encode(["option": option])
         let (data, resp) = try await URLSession.shared.data(for: r)
         try check(data, resp)
+        // An older daemon doesn't report it: its answers count as confirmed, as before.
+        return (try? JSONDecoder().decode(AnswerStatus.self, from: data).confirmed ?? true) ?? true
     }
 }

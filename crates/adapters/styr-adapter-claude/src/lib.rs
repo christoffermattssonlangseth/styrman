@@ -512,7 +512,9 @@ impl AgentAdapter for ClaudeAdapter {
                     "decision": {"behavior": "deny", "message": "Denied from the Styrman app."}
                 }})),
                 // No answer from the phone: let Claude show its own prompt.
-                PermissionOutcome::Cancelled | PermissionOutcome::TimedOut => None,
+                PermissionOutcome::Cancelled
+                | PermissionOutcome::TimedOut
+                | PermissionOutcome::SentUnconfirmed { .. } => None,
             },
             ("Stop", HookDecision::Prompt(text)) => {
                 Some(json!({"decision": "block", "reason": text}))

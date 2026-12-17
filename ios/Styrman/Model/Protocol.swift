@@ -312,7 +312,7 @@ enum Resolver: Hashable, Sendable {
 }
 
 enum PermissionOutcome: Hashable, Sendable {
-    case selected(option: String, kind: OptionKind), cancelled, timedOut
+    case selected(option: String, kind: OptionKind), sentUnconfirmed(option: String), cancelled, timedOut
 }
 
 /// "Done, checked": the project's checks styrd ran after a turn that changed the
@@ -486,6 +486,8 @@ extension EventKind: Decodable {
             switch try o.decode(String.self, forKey: .outcome) {
             case "selected":
                 outcome = .selected(option: try o.decode(String.self, forKey: .option), kind: try o.decode(OptionKind.self, forKey: .kind))
+            case "sent_unconfirmed":
+                outcome = .sentUnconfirmed(option: try o.decode(String.self, forKey: .option))
             case "timed_out": outcome = .timedOut
             default: outcome = .cancelled
             }

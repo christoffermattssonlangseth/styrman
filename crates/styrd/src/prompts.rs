@@ -190,6 +190,18 @@ impl Prompts {
         let _ = self.once(session, id, || Ok(delivery));
     }
 
+    pub(crate) fn forget_reviewed(&self, session: &SessionId, prompt: &QueuedPrompt) {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ids) = seen.get_mut(session) {
+            ids.retain(|(id, _)| {
+                !prompt
+                    .members()
+                    .iter()
+                    .any(|part| part.id.as_ref() == Some(id))
+            });
+        }
+    }
+
     pub fn submit(&self, session: &SessionId, prompt: QueuedPrompt) -> Delivery {
         let mut g = self.lock();
         let prompt = match g.waiters.remove(session) {

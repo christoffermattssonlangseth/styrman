@@ -361,6 +361,7 @@ class SessionTimeline(val sessionId: String) {
                     k.optionKind == null || k.optionKind == OptionKind.Other -> "Answered $who"
                     else -> "Denied $who"
                 }
+                "sent_unconfirmed" -> "Answer sent · Unconfirmed"
                 "timed_out" -> TIMED_OUT
                 "cancelled" -> if (k.by == "daemon") "Request closed" else "Answered $who"
                 else -> "Answered $who"

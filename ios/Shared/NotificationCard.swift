@@ -161,16 +161,18 @@ struct NotificationCard: Sendable {
 }
 
 enum NotificationActionResult: Equatable {
-    case idle, sending, sent, allowed, denied, deniedWithoutReply, unavailable, rejected(String)
+    case idle, sending, sent, answerUnconfirmed, allowed, denied, deniedWithoutReply, sentWithoutReply, unavailable, rejected(String)
 
     var message: String? {
         switch self {
         case .idle: nil
         case .sending: "Sending…"
         case .sent: "Sent ✓"
+        case .answerUnconfirmed: "Answer sent · Unconfirmed"
         case .allowed: "Allowed"
         case .denied: "Denied"
         case .deniedWithoutReply: "Denied. Couldn't send the reason. Open the app to follow up."
+        case .sentWithoutReply: "Answer sent · Unconfirmed. Couldn't send the reason. Open the app to follow up."
         case .unavailable: "Couldn't reach the Mac. Open the app to try again."
         case .rejected(let reason): reason
         }

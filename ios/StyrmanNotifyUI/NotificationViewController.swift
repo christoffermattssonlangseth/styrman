@@ -166,16 +166,16 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
                 result = .sent
             case .answer(let option, let success):
                 guard let request = card.request else { throw URLError(.badURL) }
-                try await QuickAnswer.answer(target, session: session, request: request, option: option)
-                result = success
+                let confirmed = try await QuickAnswer.answer(target, session: session, request: request, option: option)
+                result = confirmed ? success : .answerUnconfirmed
             case .denyWithReply(let option, let reason):
                 guard let request = card.request else { throw URLError(.badURL) }
-                try await QuickAnswer.answer(target, session: session, request: request, option: option)
+                let confirmed = try await QuickAnswer.answer(target, session: session, request: request, option: option)
                 do {
                     try await QuickAnswer.reply(target, session: session, text: reason)
-                    result = .denied
+                    result = confirmed ? .denied : .answerUnconfirmed
                 } catch {
-                    result = .deniedWithoutReply
+                    result = confirmed ? .deniedWithoutReply : .sentWithoutReply
                 }
             }
         } catch {

@@ -282,6 +282,20 @@ fn permission_shapes() {
     roundtrip(
         &EventKind::PermissionResolved {
             request: "r1".into(),
+            outcome: PermissionOutcome::SentUnconfirmed {
+                option: "allow".into(),
+            },
+            by: Resolver::Phone("iphone".into()),
+        },
+        json!({
+            "type": "permission_resolved", "request": "r1",
+            "outcome": {"outcome": "sent_unconfirmed", "option": "allow"},
+            "by": {"by": "phone", "device": "iphone"}
+        }),
+    );
+    roundtrip(
+        &EventKind::PermissionResolved {
+            request: "r1".into(),
             outcome: PermissionOutcome::Cancelled,
             by: Resolver::Terminal,
         },

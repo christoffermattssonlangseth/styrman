@@ -1627,9 +1627,9 @@ async fn permission_answer(
         )
         .await
     {
-        Ok(suggestion) => {
+        Ok(answer) => {
             tracing::info!(%device, %request, option = %body.option, "permission answered from a notification");
-            Json(serde_json::json!({"ok": true, "suggestion": suggestion})).into_response()
+            Json(serde_json::json!({"ok": true, "confirmed": answer.confirmed, "suggestion": answer.suggestion})).into_response()
         }
         Err(message) => error(StatusCode::CONFLICT, &message),
     }
@@ -1802,6 +1802,8 @@ struct Connection {
     session_enrichment: bool,
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
+    /// Keep these across Unsubscribe so a later subscription can clear stale rows.
+    shown_prompt_reviews: HashSet<SessionId>,
     paged: HashMap<SessionId, PagedHistory>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashMap<SessionId, KnownSession>,
@@ -1943,6 +1945,7 @@ impl Connection {
             device,
             session_enrichment,
             subs: HashMap::new(),
+            shown_prompt_reviews: HashSet::new(),
             paged: HashMap::new(),
             known: HashMap::new(),
             checkout_inputs: HashMap::new(),
@@ -2221,6 +2224,7 @@ impl Connection {
                         let subs: Vec<_> = self.subs.keys().cloned().collect();
                         for s in subs {
                             if let Some(head) = self.daemon.phone_head(&s)? {
+                                self.send_prompt_reviews(tx, &s, false).await?;
                                 if let Some(work) = self.paged.get_mut(&s) {
                                     work.through = work.through.max(head);
                                 } else {
@@ -2737,13 +2741,14 @@ impl Connection {
     }
 
     async fn send_prompt_reviews(
-        &self,
+        &mut self,
         tx: &mut Tx,
         session: &SessionId,
         include_empty: bool,
     ) -> anyhow::Result<()> {
         let reviews = self.daemon.prompt_reviews(session)?;
-        if include_empty || !reviews.is_empty() {
+        let has_reviews = !reviews.is_empty();
+        if include_empty || has_reviews || self.shown_prompt_reviews.contains(session) {
             send(
                 tx,
                 &ServerMsg::PromptReviews {
@@ -2752,6 +2757,11 @@ impl Connection {
                 },
             )
             .await?;
+            if has_reviews {
+                self.shown_prompt_reviews.insert(session.clone());
+            } else {
+                self.shown_prompt_reviews.remove(session);
+            }
         }
         Ok(())
     }
@@ -3669,12 +3679,16 @@ impl Connection {
                         )
                         .await;
                     let message = match result {
-                        Ok(Some(suggestion)) => ServerMsg::AllowSuggestion {
-                            session,
-                            request,
-                            suggestion,
-                        },
-                        Ok(None) => return,
+                        Ok(answer) => {
+                            let Some(suggestion) = answer.suggestion else {
+                                return;
+                            };
+                            ServerMsg::AllowSuggestion {
+                                session,
+                                request,
+                                suggestion,
+                            }
+                        }
                         Err(message) => ServerMsg::Error {
                             message,
                             id: Some(format!("permission-{request}")),

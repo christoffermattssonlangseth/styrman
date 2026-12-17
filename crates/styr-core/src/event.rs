@@ -306,6 +306,10 @@ pub enum PermissionOutcome {
         option: String,
         kind: OptionKind,
     },
+    /// Handed to a terminal wrapper that cannot report whether the input applied.
+    SentUnconfirmed {
+        option: String,
+    },
     /// Withdrawn: answered in the terminal, turn ended, hook gave up, daemon restarted.
     Cancelled,
     TimedOut,

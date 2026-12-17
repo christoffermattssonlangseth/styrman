@@ -233,7 +233,7 @@ sealed interface EventKind {
         val reason: String?,
         val options: List<PermissionOption>,
     ) : EventKind
-    /** `by`: "phone", "terminal", "other_client" or "daemon"; `outcome`: "selected", "cancelled", "timed_out".
+    /** `by`: "phone", "terminal", "other_client" or "daemon"; `outcome`: "selected", "sent_unconfirmed", "cancelled", "timed_out".
      *  [option]: the option picked (for a question, `answer:{…}` with what was answered). */
     data class PermissionResolved(
         val request: String,

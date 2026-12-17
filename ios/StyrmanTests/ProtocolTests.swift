@@ -157,7 +157,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
          "options":[{"id":"allow","kind":"allow_once","label":"Allow once"},{"id":"deny","kind":"reject_once","label":"Deny"}],
          "expires_at_ms":1000}
         """#)
-        guard case .permissionRequested(_, _, _, let options, let exp) = req else { Issue.record("wrong kind"); return }
+        guard case .permissionRequested(_, let tool, _, let options, let exp) = req else { Issue.record("wrong kind"); return }
         #expect(options.map(\.kind) == [.allowOnce, .rejectOnce])
         #expect(exp == 1000)
 
@@ -167,6 +167,12 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(res == .permissionResolved(request: "r1", outcome: .selected(option: "allow", kind: .allowOnce), by: .phone("iphone")))
         let term = try decode(EventKind.self, #"{"type":"permission_resolved","request":"r1","outcome":{"outcome":"cancelled"},"by":{"by":"terminal"}}"#)
         #expect(term == .permissionResolved(request: "r1", outcome: .cancelled, by: .terminal))
+        let legacy = try decode(EventKind.self, #"{"type":"permission_resolved","request":"r1","outcome":{"outcome":"sent_unconfirmed","option":"allow"},"by":{"by":"phone","device":"iphone"}}"#)
+        #expect(legacy == .permissionResolved(request: "r1", outcome: .sentUnconfirmed(option: "allow"), by: .phone("iphone")))
+        if case .permissionResolved(let request, let outcome, let by) = legacy {
+            let card = PermissionItem(request: request, tool: tool, reason: nil, options: options, expiresAt: nil, resolution: (outcome, by))
+            #expect(card.resolutionText == "Answer sent · Unconfirmed")
+        }
     }
 
     @Test func messagesAndUnknownTypes() throws {
