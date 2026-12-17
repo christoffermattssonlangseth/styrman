@@ -14,7 +14,7 @@ use styr_core::event::{
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{SessionSummary, SessionUpdate};
 use styr_core::paths::Paths;
-use styr_core::phone::{PendingRequest, ServerMsg};
+use styr_core::phone::{PendingRequest, SESSION_ENRICHMENT_HEADER, ServerMsg};
 use styr_testkit::ClaudeScript;
 use styrd::{Daemon, auth, store::Store};
 use tokio::io::DuplexStream;
@@ -84,6 +84,10 @@ impl Server {
     }
 
     async fn connect(&self) -> Phone {
+        self.connect_with_enrichment(false).await
+    }
+
+    async fn connect_with_enrichment(&self, enrichment: bool) -> Phone {
         // Small enough that large history pages wait for the fake phone to read.
         let (phone, server) = tokio::io::duplex(16 * 1024);
         self.connections.send(server).await.unwrap();
@@ -94,6 +98,11 @@ impl Server {
                 .parse()
                 .unwrap(),
         );
+        if enrichment {
+            request
+                .headers_mut()
+                .insert(SESSION_ENRICHMENT_HEADER, "1".parse().unwrap());
+        }
         Phone(
             timeout(
                 Duration::from_secs(5),
@@ -404,6 +413,132 @@ async fn unsharing_discards_the_pending_summary() {
     phone.send(json!({"type": "list_sessions"})).await;
     assert!(matches!(phone.recv().await, ServerMsg::Sessions { sessions } if sessions.is_empty()));
     drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn phone_negotiates_initial_session_enrichment() {
+    let home = tempfile::tempdir().unwrap();
+    // A minimal checkout fixture. Only read-only root discovery runs in the daemon.
+    let git = home.path().join(".git");
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    std::fs::create_dir_all(git.join("refs")).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (script, id) = share(&server, "enriched", home.path()).await;
+    let transcript = home.path().join("enriched.jsonl");
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            json!({
+                "type":"assistant", "message":{
+                    "id":"sample", "model":"claude-sonnet-4-6", "usage":{"input_tokens":45}
+                }
+            })
+        ),
+    )
+    .unwrap();
+    let mut stop = hook(script.stop("Done"));
+    stop.payload["transcript_path"] = json!(transcript);
+    server.daemon.handle_hook(stop).await;
+    let mut update = SessionUpdate::for_native(native("enriched"));
+    update.title = Some("Enrichment fixture".into());
+    let (_, seqs) = server
+        .daemon
+        .ingest(
+            &update,
+            EventSource::Daemon,
+            vec![fake_request("from-first-frame", "Edit")],
+        )
+        .unwrap();
+    let head = seqs[0];
+    let waiting_native = native("waiting-for-checkout");
+    let waiting = server.daemon.set_sharing(&waiting_native, true).unwrap();
+    let mut update = SessionUpdate::for_native(waiting_native);
+    update.cwd = Some(home.path().to_path_buf());
+    server
+        .daemon
+        .ingest(&update, EventSource::Daemon, vec![])
+        .unwrap();
+
+    let mut phone = server.connect_with_enrichment(true).await;
+    assert!(
+        matches!(phone.recv().await, ServerMsg::Hello { pending_requests, .. }
+        if pending_requests.len() == 1 && pending_requests[0].session == id && pending_requests[0].seq == head)
+    );
+    let ServerMsg::SessionsCore { sessions } = phone.recv().await else {
+        panic!("expected core sessions immediately after hello");
+    };
+    let row = sessions.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.status, styr_core::SessionStatus::NeedsApproval);
+    assert_eq!(row.last_seq, head);
+    assert!(row.shared);
+    assert_eq!(row.title.as_deref(), Some("Enrichment fixture"));
+    assert_eq!(row.cwd.as_deref(), Some(home.path()));
+    assert!(row.token_usage.is_none());
+    assert!(sessions.iter().all(|row| row.checkout_activity.is_none()));
+
+    phone.subscribe(&id, head).await;
+    let (mut metadata, mut checkout, mut subscribed) = (false, false, false);
+    while !(metadata && checkout && subscribed) {
+        match phone.recv().await {
+            ServerMsg::SessionsEnriched {
+                sessions,
+                checkout: None,
+            } => {
+                let row = sessions.iter().find(|row| row.id == id).unwrap();
+                assert_eq!(row.token_usage.as_ref().unwrap().tokens.input, 45);
+                metadata = true;
+            }
+            ServerMsg::SessionsEnriched {
+                checkout: Some(activity),
+                ..
+            } => {
+                assert_eq!(activity[&waiting].peers[0].id, id);
+                checkout = true;
+            }
+            ServerMsg::Subscribed {
+                session,
+                last_seq,
+                pending_requests,
+            } => {
+                assert_eq!(session, id);
+                assert_eq!(last_seq, head);
+                assert_eq!(pending_requests[0].request.as_str(), "from-first-frame");
+                subscribed = true;
+            }
+            ServerMsg::Sessions { .. } => panic!("enrichment must not replace the list"),
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+
+    let mut old = server.connect().await;
+    assert!(
+        matches!(old.recv().await, ServerMsg::Hello { pending_requests, .. }
+        if pending_requests.len() == 1 && pending_requests[0].session == id)
+    );
+    let ServerMsg::Sessions { sessions } = old.recv().await else {
+        panic!("expected full snapshot for the legacy phone");
+    };
+    let row = sessions.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.status, styr_core::SessionStatus::NeedsApproval);
+    assert_eq!(row.last_seq, head);
+    assert_eq!(row.token_usage.as_ref().unwrap().tokens.input, 45);
+    let activity = sessions
+        .iter()
+        .find(|row| row.id == waiting)
+        .unwrap()
+        .checkout_activity
+        .as_ref()
+        .unwrap();
+    assert_eq!(activity.peers[0].id, id);
+    old.subscribe(&id, head).await;
+    assert_eq!(old.backfill(&id).await.1, head);
+    drop(phone);
+    drop(old);
     server.stop().await;
 }
 

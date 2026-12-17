@@ -1556,10 +1556,26 @@ impl Daemon {
     }
 
     pub fn summaries(&self, include_unshared: bool) -> Result<Vec<SessionSummary>> {
-        let prices = self.token_prices();
+        Ok(self.summary_list(include_unshared, true, false)?.0)
+    }
+
+    pub(crate) fn phone_snapshot(
+        &self,
+        full: bool,
+    ) -> Result<(Vec<SessionSummary>, Vec<PendingRequest>)> {
+        self.summary_list(false, full, true)
+    }
+
+    fn summary_list(
+        &self,
+        include_unshared: bool,
+        full: bool,
+        with_pending: bool,
+    ) -> Result<(Vec<SessionSummary>, Vec<PendingRequest>)> {
+        let prices = full.then(|| self.token_prices());
         let parents = self.helper_parents();
         let mut g = self.lock();
-        let rows = g.store.summary_rows()?;
+        let rows = g.store.summary_rows(full)?;
         // One query each, instead of one per session.
         let auto_by_session: HashMap<SessionId, long_sessions::AutoFresh> = g
             .store
@@ -1592,21 +1608,25 @@ impl Daemon {
             .collect();
         let mut checks = g.store.latest_checks_of_sessions().unwrap_or_default();
         let prompts = g.store.last_prompt_devices(include_unshared).ok();
-        let cutoffs: HashSet<_> = rows
-            .iter()
-            .filter(|r| include_unshared || r.record.shared)
-            .flat_map(|r| {
-                std::iter::once((r.record.id.clone(), i64::MAX)).chain(
-                    r.ladder
-                        .iter()
-                        .flat_map(|history| &history.steps)
-                        .map(|step| (step.session.clone(), step.finished_ms.unwrap_or(i64::MAX))),
-                )
-            })
-            .collect();
-        if let Err(e) = g.store.warm_summary_token_totals(&cutoffs) {
-            // Fall back to the individual reads below if the batch fails.
-            tracing::warn!(%e, "could not load session token totals");
+        if full {
+            let cutoffs: HashSet<_> = rows
+                .iter()
+                .filter(|r| include_unshared || r.record.shared)
+                .flat_map(|r| {
+                    std::iter::once((r.record.id.clone(), i64::MAX)).chain(
+                        r.ladder
+                            .iter()
+                            .flat_map(|history| &history.steps)
+                            .map(|step| {
+                                (step.session.clone(), step.finished_ms.unwrap_or(i64::MAX))
+                            }),
+                    )
+                })
+                .collect();
+            if let Err(e) = g.store.warm_summary_token_totals(&cutoffs) {
+                // Fall back to the individual reads below if the batch fails.
+                tracing::warn!(%e, "could not load session token totals");
+            }
         }
         let mut autos = Vec::new();
         let has_projects = !g.projects.is_empty();
@@ -1654,7 +1674,9 @@ impl Daemon {
                 autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_default());
                 s.checks = checks.remove(&s.id);
                 s.ladder = r.ladder;
-                Self::load_summary_tokens(&mut g.store, &mut s, &prices);
+                if let Some(prices) = &prices {
+                    Self::load_summary_tokens(&mut g.store, &mut s, prices);
+                }
                 Some(s)
             })
             .collect();
@@ -1665,12 +1687,22 @@ impl Daemon {
                 });
             }
         }
+        let pending = if with_pending {
+            Self::phone_pending_requests(&g, &list)?
+        } else {
+            vec![]
+        };
         drop(g);
-        Ok(list
+        let list = list
             .into_iter()
             .zip(autos)
             .map(|(s, auto)| self.with_live_capabilities(s, auto))
-            .collect())
+            .collect();
+        Ok((list, pending))
+    }
+
+    pub(crate) fn shared_session_ids(&self) -> HashSet<SessionId> {
+        self.lock().shared_sessions.keys().cloned().collect()
     }
 
     /// The agent session that sent `id`'s latest prompt, if an agent did.
@@ -3879,20 +3911,19 @@ impl Daemon {
         Ok(Some(g.store.events_between(session, from, through)?))
     }
 
-    pub(crate) fn phone_pending_requests(
-        &self,
+    fn phone_pending_requests(
+        g: &Inner,
         visible_sessions: &[SessionSummary],
     ) -> Result<Vec<PendingRequest>> {
-        let g = self.lock();
         let mut pending = Vec::new();
         for summary in visible_sessions {
             let session = &summary.id;
             if g.trackers
                 .get(session)
                 .is_some_and(|tracker| tracker.open_requests().next().is_some())
-                && g.store.session(session)?.is_some_and(|s| s.shared)
+                && summary.shared
             {
-                pending.extend(Self::open_request_refs(&g, session)?);
+                pending.extend(Self::open_request_refs(g, session)?);
             }
         }
         pending.sort_unstable_by(|a, b| (&a.session, a.seq).cmp(&(&b.session, b.seq)));
@@ -5334,6 +5365,91 @@ mod tests {
 
     fn daemon() -> Arc<Daemon> {
         Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap()
+    }
+
+    #[test]
+    #[ignore = "timing run performs 200 cold git lookups"]
+    fn phone_snapshot_timing_for_200_sessions() {
+        use std::time::Instant;
+        use styr_core::phone::ServerMsg;
+        use styr_core::usage::Tokens;
+
+        let folders = tempfile::tempdir().unwrap();
+        let daemon = daemon();
+        let samples: Vec<_> = (0..100)
+            .map(|at| tokens::Sample {
+                key: at.to_string(),
+                turn: 1,
+                model: Some("claude-sonnet-5".into()),
+                at,
+                tokens: Tokens {
+                    input: 100,
+                    output: 20,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        for index in 0..200 {
+            let cwd = folders.path().join(index.to_string());
+            std::fs::create_dir(&cwd).unwrap();
+            let native = NativeSessionRef::new(AgentKind::Claude, index.to_string());
+            let id = daemon.set_sharing(&native, true).unwrap();
+            daemon
+                .ingest(
+                    &SessionUpdate {
+                        cwd: Some(cwd),
+                        ..SessionUpdate::for_native(native)
+                    },
+                    EventSource::Daemon,
+                    vec![EventKind::TurnStarted { turn: None }],
+                )
+                .unwrap();
+            daemon
+                .lock()
+                .store
+                .save_token_samples(&id, &tokens::Cursor::default(), &samples)
+                .unwrap();
+        }
+
+        let start = Instant::now();
+        let (sessions, _) = daemon.phone_snapshot(true).unwrap();
+        let cold_summaries = start.elapsed();
+        assert_eq!(sessions.len(), 200);
+        assert!(sessions.iter().all(|s| s.token_usage.is_some()));
+        let phase = Instant::now();
+        let inputs = daemon.checkout_inputs(&sessions).unwrap();
+        assert_eq!(inputs.len(), sessions.len());
+        let checkout = daemon.phone_checkout_activity("timing", &inputs).unwrap();
+        let cold_checkout = phase.elapsed();
+        assert!(checkout.is_empty());
+        let phase = Instant::now();
+        let json = serde_json::to_vec(&ServerMsg::Sessions { sessions }).unwrap();
+        let encoding = phase.elapsed();
+        let total = start.elapsed();
+
+        let phase = Instant::now();
+        let _ = daemon.summaries(false).unwrap();
+        let warm_summaries = phase.elapsed();
+        let phase = Instant::now();
+        let _ = daemon.lock().store.summary_rows(true).unwrap();
+        let joined_rows = phase.elapsed();
+        let phase = Instant::now();
+        let _ = daemon.phone_checkout_activity("timing", &inputs).unwrap();
+        let warm_checkout_roots = phase.elapsed();
+        let phase = Instant::now();
+        let (sessions, _) = daemon.phone_snapshot(false).unwrap();
+        assert_eq!(sessions.len(), 200);
+        assert!(sessions.iter().all(|s| s.token_usage.is_none()));
+        let _ = daemon.checkout_inputs(&sessions).unwrap();
+        let core_json = serde_json::to_vec(&ServerMsg::SessionsCore { sessions }).unwrap();
+        let core = phase.elapsed();
+        eprintln!(
+            "200 sessions: full {total:?} ({full_bytes} bytes), core {core:?} ({core_bytes} bytes)\n\
+             Full summaries {cold_summaries:?} cold / {warm_summaries:?} warm (joined rows {joined_rows:?})\n\
+             Checkout {cold_checkout:?} cold / {warm_checkout_roots:?} warm roots, full encoding {encoding:?}",
+            full_bytes = json.len(),
+            core_bytes = core_json.len(),
+        );
     }
 
     #[test]

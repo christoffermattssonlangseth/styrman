@@ -9,6 +9,32 @@ use styr_core::ipc::{Request, Response};
 use styr_core::phone::{AllowRule, ClientMsg, ServerMsg};
 
 #[test]
+fn staged_session_snapshots_wire_shape() {
+    let core = json!({
+        "type":"sessions_core",
+        "sessions":[{
+            "id":"S","agent":"claude","native_id":"n","shared":true,"status":"needs_approval",
+            "created_ms":1,"updated_ms":2,"last_seq":3
+        }]
+    });
+    let decoded: ServerMsg = serde_json::from_value(core).unwrap();
+    assert!(matches!(&decoded, ServerMsg::SessionsCore { sessions }
+        if sessions[0].last_seq == 3 && sessions[0].token_usage.is_none()));
+    let encoded = serde_json::to_value(decoded).unwrap();
+    assert_eq!(encoded["type"], "sessions_core");
+    assert_eq!(encoded["sessions"][0]["status"], "needs_approval");
+
+    for enriched in [
+        json!({"type":"sessions_enriched","sessions":[{"id":"S","own_branch":"feature","own_branch_repo":"/repo"}]}),
+        json!({"type":"sessions_enriched","checkout":{"S":{"cwd":"/repo","peers":[{"id":"T","agent":"codex"}]}}}),
+        json!({"type":"sessions_enriched","checkout":{}}),
+    ] {
+        let decoded: ServerMsg = serde_json::from_value(enriched.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), enriched);
+    }
+}
+
+#[test]
 fn notify_replies_wire_shape_is_additive() {
     let update = json!({
         "type": "session_updated",

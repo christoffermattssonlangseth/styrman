@@ -381,6 +381,59 @@ struct DaemonReconnectTests {
         #expect(!connection.troubled)
     }
 
+    @Test func coreSnapshotSubscribesAndEnrichesRowsInPlaceAcrossReconnect() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        let machines = Machines(offline: [connection])
+        connection.watch("lead")
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        #expect(first.enrichmentHeader == "1")
+        first.hello()
+        try await wait { connection.state == .connected }
+        #expect(first.messages(of: "get_usage_queue").isEmpty)
+        #expect(first.messages(of: "get_jobs").isEmpty)
+        let rows = [
+            stopSession("waiting", status: .waiting),
+            stopSession("lead", status: .needsApproval),
+        ]
+        first.sessions(rows, core: true)
+        try await wait { connection.sessionsLoaded && first.messages(of: "subscribe").count >= 1 }
+        #expect(connection.approvalSessions.map(\.id) == ["lead"])
+        #expect(connection.session("waiting")?.ownBranch == nil)
+        #expect(first.messages(of: "subscribe").contains { $0["session"] as? String == "lead" })
+        try await wait { first.messages(of: "get_jobs").count == 1 }
+
+        let connectionOrder = connection.sessions.map(\.id)
+        let machineOrder = machines.sessions.map(\.id)
+        first.push(#"{"type":"sessions_enriched","sessions":[{"id":"waiting","own_branch":"topic","own_branch_repo":"/work/harbor"},{"id":"gone","own_branch":"unused"}]}"#)
+        first.push(#"{"type":"sessions_enriched","checkout":{"waiting":{"cwd":"/work/harbor","peers":[{"id":"lead","agent":"claude"}]}}}"#)
+        try await wait { machines.sessions.first { $0.id == "waiting" }?.checkoutActivity != nil }
+        #expect(connection.sessions.map(\.id) == connectionOrder)
+        #expect(machines.sessions.map(\.id) == machineOrder)
+        #expect(connection.session("waiting")?.ownBranch == "topic")
+        #expect(connection.session("waiting")?.checkoutActivity?.peers.map(\.id) == ["lead"])
+        #expect(connection.session("gone") == nil)
+        #expect(connection.approvalSessions.map(\.id) == ["lead"])
+
+        connection.networkPathChanged()
+        try #require(first.pings.count == 1)
+        first.pings[0](false)
+        try await wait { test.sockets.count == 2 }
+        let second = test.sockets[1]
+        second.hello()
+        second.sessions(rows, core: true)
+        try await wait { connection.sessionsLoaded && !second.messages(of: "subscribe").isEmpty }
+        #expect(connection.session("waiting")?.ownBranch == "topic")
+        #expect(connection.session("waiting")?.checkoutActivity != nil)
+        second.push(#"{"type":"sessions_enriched","sessions":[{"id":"waiting"}],"checkout":{}}"#)
+        try await wait { connection.session("waiting")?.ownBranch == nil }
+        #expect(connection.session("waiting")?.checkoutActivity == nil)
+        #expect(connection.sessions.map(\.id) == connectionOrder)
+    }
+
     @Test func reconnectResumesBothTimelinesAndSendsOnlyPromptsStillPending() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
@@ -597,6 +650,7 @@ private final class TestConnection {
                                            eventCache: cache, makeSocket: { [unowned self] request in
         let socket = TestSocket()
         socket.url = request.url
+        socket.enrichmentHeader = request.value(forHTTPHeaderField: "Styr-Session-Enrichment")
         sockets.append(socket)
         return socket
     })
@@ -619,6 +673,7 @@ private final class TestConnection {
 private final class TestSocket: DaemonSocket {
     var statusCode: Int? { nil }
     var url: URL?
+    var enrichmentHeader: String?
     private(set) var closed = false
     private(set) var pings: [@Sendable (Bool) -> Void] = []
     private var writes: [[String: Any]] = []
@@ -688,8 +743,9 @@ private final class TestSocket: DaemonSocket {
         sessions(rows)
     }
 
-    func sessions(_ rows: [String]) {
-        push(#"{"type":"sessions","sessions":[\#(rows.joined(separator: ","))]}"#)
+    func sessions(_ rows: [String], core: Bool = false) {
+        let type = core ? "sessions_core" : "sessions"
+        push(#"{"type":"\#(type)","sessions":[\#(rows.joined(separator: ","))]}"#)
     }
 
     func subscribed(_ session: String, at seq: Int) {

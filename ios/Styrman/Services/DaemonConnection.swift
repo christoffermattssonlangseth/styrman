@@ -361,6 +361,7 @@ final class DaemonConnection {
     private static let recentLimit = 12
     /// Connected anew: subscribe again when the session list arrives.
     @ObservationIgnored private var resubscribe = false
+    @ObservationIgnored private var helloRoutes: (lan: LanRoute?, frame: Data)?
     @ObservationIgnored private var task: (any DaemonSocket)?
     /// Injected sockets exercise live WebSocket handling without reaching a daemon's HTTP API.
     @ObservationIgnored private let makeSocket: (@MainActor (URLRequest) -> any DaemonSocket)?
@@ -640,6 +641,7 @@ final class DaemonConnection {
         backgroundSubscription = nil
         openingShell = false
         sessionsLoaded = false
+        helloRoutes = nil
         queueCacheWork { await $0.flushAll() }
         for tl in timelines.values {
             tl.isLive = false
@@ -789,6 +791,7 @@ final class DaemonConnection {
         var req = URLRequest(url: url)
         if let timeout { req.timeoutInterval = timeout }
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+        req.setValue("1", forHTTPHeaderField: "Styr-Session-Enrichment")
         let socket: any DaemonSocket
         if let makeSocket {
             socket = makeSocket(req)
@@ -921,6 +924,92 @@ final class DaemonConnection {
         }
     }
 
+    private func refreshAfterInitialList() {
+        let routes = helloRoutes
+        helloRoutes = nil
+        guard let socket = task else { return }
+        Task { @MainActor [weak self, weak socket] in
+            guard let self, let socket, self.task === socket else { return }
+            if let routes {
+                self.remember(routes.lan)
+                self.rememberTailscaleURLs(from: routes.frame)
+            }
+            if self.shellSupported {
+                self.send(.listShells)
+                // Terminals on screen get a whole frame again after a reconnect.
+                for id in self.shellSinks.keys { self.send(.attachShell(shell: id)) }
+            }
+            self.send(.getUsageQueue)
+            self.registerPush()
+            self.sendNotificationSettings()
+            for (kind, token) in self.activityTokens {
+                self.send(.registerActivityToken(kind: kind, token: token ?? nil))
+            }
+            self.send(.getIdeas)
+            self.send(.getNotes)
+            self.getJobs()
+            self.getSessionBranches()
+            self.send(.getBriefs)
+            if let sinceMs = self.pendingDigestSinceMs {
+                self.pendingDigestSinceMs = nil
+                self.send(.getDigest(sinceMs: sinceMs))
+            }
+            self.sendDiagnostics()
+            if self.makeSocket == nil {
+                Task { [weak self] in await self?.refreshTeamState() }
+                Task { [weak self] in await self?.refreshDecks() }
+            }
+        }
+    }
+
+    private func handleSessionList(_ list: [SessionSummary], awaitingEnrichment: Bool) {
+        let busy = awaitingEnrichment ? Set(list.lazy.filter {
+            $0.shared && ($0.status == .working || $0.status == .needsApproval)
+        }.map(\.id)) : []
+        let rows = list.map { summary in
+            reconcileMovedPrompts(summary)
+            // Keep the metadata already on screen for an unchanged row on reconnect.
+            guard awaitingEnrichment, let before = session(summary.id),
+                  before.lastSeq == summary.lastSeq, before.updatedMs == summary.updatedMs,
+                  before.status == summary.status, before.cwd == summary.cwd,
+                  before.project == summary.project, before.shared == summary.shared else { return summary }
+            var row = SessionEnrichment(before).applying(to: summary)
+            if let activity = before.checkoutActivity, activity.peers.allSatisfy({ busy.contains($0.id) }) {
+                row.checkoutActivity = activity
+            }
+            return row
+        }
+        replaceSessions(rows.sorted { $0.updatedMs > $1.updatedMs })
+        sessionsLoaded = true
+        let ids = Set(list.map(\.id))
+        watched.formIntersection(ids)
+        preloaded.formIntersection(ids)
+        recent.removeAll { !ids.contains($0) }
+        let first = resubscribe
+        if first {
+            resubscribe = false
+            // Older daemons echo an oversized cursor in Subscribed. Their first
+            // session snapshot still gives us the actual head before we subscribe.
+            for summary in list {
+                if let tl = timelines[summary.id],
+                   SessionEventCache.needsReset(requested: tl.lastSeq, reported: summary.lastSeq) {
+                    resetHistory(summary.id, timeline: tl)
+                }
+            }
+            let live = watched.union(preloaded).union(recent)
+            // Messages still to go for a session that isn't open: subscribing
+            // sends them (see `.subscribed`). One no longer shared can't take them.
+            for (id, tl) in timelines where tl.hasResendable && !live.contains(id) {
+                if !ids.contains(id) {
+                    for p in tl.takeResendable() { _ = tl.markFailed(id: p.wireId, "this session is no longer shared") }
+                    saveOutbox()
+                }
+            }
+        }
+        subscribeWanted()
+        if first { refreshAfterInitialList() } else { sendDiagnostics() }
+    }
+
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
         case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported):
@@ -930,19 +1019,11 @@ final class DaemonConnection {
             self.projectsSupported = projectsSupported
             projects = []
             self.shellSupported = shellSupported
-            if shellSupported {
-                send(.listShells)
-                // Terminals on screen get a whole frame again after a reconnect.
-                for id in shellSinks.keys { send(.attachShell(shell: id)) }
-            } else {
-                shells = []
-            }
+            if !shellSupported { shells = [] }
             self.resumeSupported = resumeSupported
-            remember(lan)
-            rememberTailscaleURLs(from: frame)
+            helloRoutes = (lan, frame)
             self.usageSupported = usageSupported
             usageStarts = []
-            send(.getUsageQueue)
             self.host = host
             self.warnings = warnings
             resetOlderClosedTasks()
@@ -950,69 +1031,34 @@ final class DaemonConnection {
             // Re-subscribe once the list (sent right after hello) says what's still
             // shared: a subscribe to one that's gone is an "unknown session" error.
             resubscribe = true
-            registerPush()
-            sendNotificationSettings()
-            for (kind, token) in activityTokens { send(.registerActivityToken(kind: kind, token: token ?? nil)) }
             ideasSupported = true
-            send(.getIdeas)
-            // Notes (and agents' proposals, for the Inbox).
             notesSupported = true
-            send(.getNotes)
             jobsSupported = true
-            getJobs()
             sessionBranchesUnavailable = false
             sessionBranchesSupported = false
             pendingBranchActions.removeAll()
             branchResults.removeAll()
             branchErrors.removeAll()
             sessionBranches.removeAll()
-            getSessionBranches()
             sailBoardSupported = true
             briefsSupported = true
-            send(.getBriefs)
             digestSupported = true
             morningBriefSupported = true
             checkpointsSupported = true
-            if let sinceMs = pendingDigestSinceMs {
-                pendingDigestSinceMs = nil
-                send(.getDigest(sinceMs: sinceMs))
-            }
-            if makeSocket == nil {
-                Task { [weak self] in await self?.refreshTeamState() }
-                Task { [weak self] in await self?.refreshDecks() }
-            }
         case .projects(let list):
             projects = list
         case .sessions(let list):
-            for s in list { reconcileMovedPrompts(s) }
-            replaceSessions(list.sorted { $0.updatedMs > $1.updatedMs })
-            sessionsLoaded = true
-            sendDiagnostics()
-            let ids = Set(list.map(\.id))
-            watched.formIntersection(ids)
-            preloaded.formIntersection(ids)
-            recent.removeAll { !ids.contains($0) }
-            if resubscribe {
-                resubscribe = false
-                // Older daemons echo an oversized cursor in Subscribed. Their first
-                // session snapshot still gives us the actual head before we subscribe.
-                for summary in list {
-                    if let tl = timelines[summary.id],
-                       SessionEventCache.needsReset(requested: tl.lastSeq, reported: summary.lastSeq) {
-                        resetHistory(summary.id, timeline: tl)
-                    }
-                }
-                let live = watched.union(preloaded).union(recent)
-                // Messages still to go for a session that isn't open: subscribing
-                // sends them (see `.subscribed`). One no longer shared can't take them.
-                for (id, tl) in timelines where tl.hasResendable && !live.contains(id) {
-                    if !ids.contains(id) {
-                        for p in tl.takeResendable() { _ = tl.markFailed(id: p.wireId, "this session is no longer shared") }
-                        saveOutbox()
-                    }
-                }
+            handleSessionList(list, awaitingEnrichment: false)
+        case .sessionsCore(let list):
+            handleSessionList(list, awaitingEnrichment: true)
+        case .sessionsEnriched(let items, let checkout):
+            let metadata = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            let rows = sessionRows.map { summary in
+                var row = metadata[summary.id]?.applying(to: summary) ?? summary
+                if let checkout { row.checkoutActivity = checkout[row.id] }
+                return row
             }
-            subscribeWanted()
+            replaceSessions(rows, immediately: false, reorder: false)
         case .checkoutPeers(let id, let peers):
             if let reply = checkoutRequests.removeValue(forKey: id) {
                 reply.yield(peers)
@@ -1968,7 +2014,7 @@ final class DaemonConnection {
         }
     }
 
-    private func replaceSessions(_ rows: [SessionSummary], immediately: Bool = true) {
+    private func replaceSessions(_ rows: [SessionSummary], immediately: Bool = true, reorder: Bool = true) {
         guard rows != sessionRows else { return }
         let previousPositions = sessionPositions
         let sameIDOrder = rows.count == sessionRows.count
@@ -1995,7 +2041,7 @@ final class DaemonConnection {
         if navigationChanged { navigationRevision &+= 1 }
         let count = sessionPositions.values.count { rows[$0].isStoppable }
         if count != stoppableSessionCount { stoppableSessionCount = count }
-        sessionsDidChange(immediately: immediately)
+        sessionsDidChange(immediately: immediately, reorder: reorder)
     }
 
     private func updateSession(_ summary: SessionSummary) {

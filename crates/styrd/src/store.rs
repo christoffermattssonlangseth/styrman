@@ -1010,20 +1010,31 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn summary_rows(&self) -> Result<Vec<SummaryRow>> {
-        let sql = "SELECT s.*, b.data AS branch_data, sz.data AS size_data,
-                    f.title AS form_title, n.value AS custom_name, h.value AS summary_helper_id,
-                    lh.value AS ladder_data
+    pub(crate) fn summary_rows(&self, full: bool) -> Result<Vec<SummaryRow>> {
+        let (columns, joins) = if full {
+            (
+                "b.data AS branch_data, sz.data AS size_data, f.title AS form_title, lh.value AS ladder_data",
+                "LEFT JOIN session_branches b ON b.session = s.id
+                 LEFT JOIN session_sizes sz ON sz.session = s.id
+                 LEFT JOIN form_runs f ON f.session = s.id
+                 LEFT JOIN meta lk ON lk.key = 'ladder.link.' || s.id
+                 LEFT JOIN meta lh ON lh.key = 'ladder.history.' || lk.value",
+            )
+        } else {
+            (
+                "NULL AS branch_data, NULL AS size_data, NULL AS form_title, NULL AS ladder_data",
+                "",
+            )
+        };
+        let sql = format!(
+            "SELECT s.*, n.value AS custom_name, h.value AS summary_helper_id, {columns}
              FROM sessions s
-             LEFT JOIN session_branches b ON b.session = s.id
-             LEFT JOIN session_sizes sz ON sz.session = s.id
-             LEFT JOIN form_runs f ON f.session = s.id
              LEFT JOIN meta n ON n.key = 'name.' || s.id
              LEFT JOIN meta h ON h.key = 'helper_of.' || s.id
-             LEFT JOIN meta lk ON lk.key = 'ladder.link.' || s.id
-             LEFT JOIN meta lh ON lh.key = 'ladder.history.' || lk.value
-             ORDER BY s.updated_ms DESC";
-        let mut stmt = self.conn.prepare(sql)?;
+             {joins}
+             ORDER BY s.updated_ms DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             let optional = |name| r.get::<_, Option<String>>(name).ok().flatten();
             Ok(SummaryRow {

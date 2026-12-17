@@ -8,6 +8,7 @@
 //! API (without pairing) is served over TLS on private local-network addresses;
 //! see `lan`. See `styr_core::phone` for the message protocol.
 
+use crate::daemon::checkouts::CheckoutInput;
 use crate::daemon::{BusMsg, Daemon, PhoneDisconnect};
 use crate::policy::{Denied, Person};
 use anyhow::Context;
@@ -26,7 +27,9 @@ use styr_core::audit::{AuditEntry, AuditKind};
 use styr_core::event::{Event, OptionKind};
 use styr_core::ids::{RequestId, SessionId};
 use styr_core::ipc::{CheckoutActivity, SessionSummary};
-use styr_core::phone::{ClientMsg, PHONE_PROTOCOL, PairRequest, ServerMsg};
+use styr_core::phone::{
+    ClientMsg, PHONE_PROTOCOL, PairRequest, SESSION_ENRICHMENT_HEADER, ServerMsg, SessionEnrichment,
+};
 use tokio::sync::{broadcast, mpsc, watch};
 
 const PAGE: u32 = 500;
@@ -1654,11 +1657,14 @@ async fn ws(State(st): State<AppState>, headers: HeaderMap, upgrade: WebSocketUp
         st.daemon.auth_throttle.failed();
         return error(StatusCode::UNAUTHORIZED, "missing or invalid device token");
     };
+    let session_enrichment = headers
+        .get(SESSION_ENRICHMENT_HEADER)
+        .is_some_and(|value| value == "1");
     upgrade
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
             tracing::info!(%device, "phone connected");
-            if let Err(e) = Connection::new(st, device.clone())
+            if let Err(e) = Connection::new(st, device.clone(), session_enrichment)
                 .run(socket, disconnect)
                 .await
             {
@@ -1747,6 +1753,7 @@ struct KnownSession {
     project: Option<String>,
     last_seq: u64,
     status: styr_core::SessionStatus,
+    needs_metadata: bool,
 }
 
 impl From<&SessionSummary> for KnownSession {
@@ -1755,20 +1762,27 @@ impl From<&SessionSummary> for KnownSession {
             project: summary.project.clone(),
             last_seq: summary.last_seq,
             status: summary.status,
+            needs_metadata: false,
         }
     }
+}
+
+struct InitialCheckout {
+    inputs: HashMap<SessionId, CheckoutInput>,
+    activity: HashMap<SessionId, CheckoutActivity>,
 }
 
 struct Connection {
     daemon: Arc<Daemon>,
     stop: watch::Receiver<bool>,
     device: String,
+    session_enrichment: bool,
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
     paged: HashMap<SessionId, PagedHistory>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashMap<SessionId, KnownSession>,
-    checkout_inputs: HashMap<SessionId, crate::daemon::checkouts::CheckoutInput>,
+    checkout_inputs: HashMap<SessionId, CheckoutInput>,
     checkout_activity: HashMap<SessionId, CheckoutActivity>,
     /// Terminals of your own shown on this connection (their frames come here).
     shells: HashMap<String, String>,
@@ -1898,12 +1912,13 @@ impl Connection {
         }
     }
 
-    fn new(st: AppState, device: String) -> Self {
+    fn new(st: AppState, device: String, session_enrichment: bool) -> Self {
         let (jobs, done) = mpsc::unbounded_channel();
         Self {
             daemon: st.daemon,
             stop: st.stop,
             device,
+            session_enrichment,
             subs: HashMap::new(),
             paged: HashMap::new(),
             known: HashMap::new(),
@@ -2027,7 +2042,7 @@ impl Connection {
         let _live = Live(self.daemon.clone(), self.device.clone());
         let (lan_urls, lan_cert) = self.daemon.lan();
         // Bound the hello's pending requests to the session snapshot this phone receives.
-        let sessions = self.daemon.summaries(false)?;
+        let (sessions, pending_requests) = self.daemon.phone_snapshot(!self.session_enrichment)?;
         send(
             tx,
             &ServerMsg::Hello {
@@ -2051,12 +2066,24 @@ impl Connection {
                 checkout_peers_supported: true,
                 notify_replies_supported: true,
                 history_windows_supported: true,
-                pending_requests: self.daemon.phone_pending_requests(&sessions)?,
+                pending_requests,
             },
         )
         .await?;
-        self.send_session_list(tx, self.daemon.has_projects(), sessions)
-            .await?;
+        let with_projects = self.daemon.has_projects();
+        let (mut metadata, mut checkout) = if self.session_enrichment {
+            self.checkout_inputs = self.daemon.checkout_inputs(&sessions).unwrap_or_default();
+            self.send_snapshot(tx, with_projects, sessions, true)
+                .await?;
+            let daemon = self.daemon.clone();
+            (
+                Some(tokio::task::spawn_blocking(move || daemon.summaries(false))),
+                Some(self.start_initial_checkout()),
+            )
+        } else {
+            self.send_session_list(tx, with_projects, sessions).await?;
+            (None, None)
+        };
         loop {
             let history = self
                 .paged
@@ -2095,7 +2122,7 @@ impl Connection {
                             }
                         }
                     }
-                    Ok(BusMsg::SessionChanged(change)) => self.on_session_changed(tx, &change).await?,
+                    Ok(BusMsg::SessionChanged(change)) => self.on_session_changed(tx, &change, checkout.is_some()).await?,
                     Ok(BusMsg::ProjectsChanged) => self.send_sessions(tx, true).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
@@ -2179,6 +2206,20 @@ impl Connection {
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 },
+                result = async { metadata.as_mut().expect("pending metadata").await }, if metadata.is_some() => {
+                    metadata = None;
+                    self.send_initial_metadata(tx, result??).await?;
+                }
+                result = async { checkout.as_mut().expect("pending checkout").await }, if checkout.is_some() => {
+                    let result = result?;
+                    if result.inputs == self.checkout_inputs {
+                        checkout = None;
+                        self.send_initial_checkout(tx, result.activity).await?;
+                    } else {
+                        // A session changed checkout while roots were being resolved.
+                        checkout = Some(self.start_initial_checkout());
+                    }
+                }
                 Some(msgs) = done.recv() => {
                     for m in msgs {
                         send(tx, &m).await?;
@@ -2220,17 +2261,109 @@ impl Connection {
             hide_out_of_scope_branch(summary, &scope);
             self.add_checkout_activity(summary);
         }
+        self.send_snapshot(tx, with_projects, sessions, false).await
+    }
+
+    async fn send_snapshot(
+        &mut self,
+        tx: &mut Tx,
+        with_projects: bool,
+        sessions: Vec<SessionSummary>,
+        core_only: bool,
+    ) -> anyhow::Result<()> {
         self.known = sessions
             .iter()
-            .map(|s| (s.id.clone(), KnownSession::from(s)))
+            .map(|s| {
+                let mut known = KnownSession::from(s);
+                known.needs_metadata = core_only;
+                (s.id.clone(), known)
+            })
             .collect();
         let projects = (with_projects && self.daemon.check(&self.device, Need::Read, None).is_ok())
             .then(|| self.daemon.projects_for_sessions(&sessions));
-        send(tx, &ServerMsg::Sessions { sessions }).await?;
+        let snapshot = if core_only {
+            ServerMsg::SessionsCore { sessions }
+        } else {
+            ServerMsg::Sessions { sessions }
+        };
+        send(tx, &snapshot).await?;
         if let Some(projects) = projects {
             send(tx, &ServerMsg::Projects { projects }).await?;
         }
         Ok(())
+    }
+
+    async fn send_initial_metadata(
+        &self,
+        tx: &mut Tx,
+        sessions: Vec<SessionSummary>,
+    ) -> anyhow::Result<()> {
+        let shared = self.daemon.shared_session_ids();
+        let scope = self
+            .daemon
+            .jobs_scope(self.daemon.person_for_device(self.device.as_str()).as_ref())?;
+        let sessions: Vec<_> = sessions
+            .into_iter()
+            .filter(|s| {
+                // A live update or replacement snapshot already carried complete metadata.
+                self.known
+                    .get(&s.id)
+                    .is_some_and(|known| known.needs_metadata)
+                    && shared.contains(&s.id)
+            })
+            .map(|mut summary| {
+                hide_out_of_scope_branch(&mut summary, &scope);
+                SessionEnrichment::from(summary)
+            })
+            .collect();
+        if !sessions.is_empty() {
+            send(
+                tx,
+                &ServerMsg::SessionsEnriched {
+                    sessions,
+                    checkout: None,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn start_initial_checkout(&self) -> tokio::task::JoinHandle<InitialCheckout> {
+        let daemon = self.daemon.clone();
+        let device = self.device.clone();
+        let inputs = self.checkout_inputs.clone();
+        tokio::task::spawn_blocking(move || {
+            let activity = daemon
+                .phone_checkout_activity(&device, &inputs)
+                .unwrap_or_default();
+            InitialCheckout { inputs, activity }
+        })
+    }
+
+    async fn send_initial_checkout(
+        &mut self,
+        tx: &mut Tx,
+        mut activity: HashMap<SessionId, CheckoutActivity>,
+    ) -> anyhow::Result<()> {
+        let shared = self.daemon.shared_session_ids();
+        activity.retain(|id, activity| {
+            activity.peers.retain(|peer| shared.contains(&peer.id));
+            !activity.peers.is_empty() && shared.contains(id) && self.known.contains_key(id)
+        });
+        let checkout = activity
+            .iter()
+            .map(|(id, activity)| (id.clone(), activity.clone()))
+            .collect();
+        self.checkout_activity = activity;
+        send(
+            tx,
+            &ServerMsg::SessionsEnriched {
+                sessions: vec![],
+                checkout: Some(checkout),
+            },
+        )
+        .await
     }
 
     async fn refresh_checkout_activity(&mut self) -> Vec<SessionId> {
@@ -2294,6 +2427,7 @@ impl Connection {
         &mut self,
         tx: &mut Tx,
         change: &crate::daemon::session_updates::SessionChange,
+        initial_checkout_pending: bool,
     ) -> anyhow::Result<()> {
         let id = &change.id;
         if !change.is_valid() {
@@ -2336,7 +2470,9 @@ impl Connection {
             } else {
                 self.checkout_inputs.remove(id);
             }
-            affected = self.refresh_checkout_activity().await;
+            if !initial_checkout_pending {
+                affected = self.refresh_checkout_activity().await;
+            }
         }
         match base {
             Some(base) => {
@@ -2363,7 +2499,11 @@ impl Connection {
                 && let Some(s) = change.waiting_summary(&self.daemon, &affected_id)?
                 && s.summary.last_seq >= known.last_seq
             {
-                self.send_session_update(tx, &s, None).await?;
+                if self.send_session_update(tx, &s, None).await?
+                    && let Some(known) = self.known.get_mut(&affected_id)
+                {
+                    known.needs_metadata = false;
+                }
             }
         }
         Ok(())

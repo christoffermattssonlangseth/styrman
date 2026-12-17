@@ -601,9 +601,51 @@ struct SessionBranchResult: Decodable, Sendable {
 
 // MARK: - Server → phone
 
+/// Metadata attached to an existing row after the initial list.
+struct SessionEnrichment: Decodable, Sendable {
+    let id: String
+    let ownBranch: String?
+    let ownBranchRepo: String?
+    let size: SizeChoice?
+    let formTitle: String?
+    let tokenUsage: TokenUsage?
+    let ladder: LadderHistory?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, size, ladder
+        case ownBranch = "own_branch"
+        case ownBranchRepo = "own_branch_repo"
+        case formTitle = "form_title"
+        case tokenUsage = "token_usage"
+    }
+
+    init(_ summary: SessionSummary) {
+        id = summary.id
+        ownBranch = summary.ownBranch
+        ownBranchRepo = summary.ownBranchRepo
+        size = summary.size
+        formTitle = summary.formTitle
+        tokenUsage = summary.tokenUsage
+        ladder = summary.ladder
+    }
+
+    func applying(to summary: SessionSummary) -> SessionSummary {
+        var row = summary
+        row.ownBranch = ownBranch
+        row.ownBranchRepo = ownBranchRepo
+        row.size = size
+        row.formTitle = formTitle
+        row.tokenUsage = tokenUsage
+        row.ladder = ladder
+        return row
+    }
+}
+
 enum ServerMsg: Decodable, Sendable {
     case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false)
     case sessions([SessionSummary])
+    case sessionsCore([SessionSummary])
+    case sessionsEnriched([SessionEnrichment], checkout: [String: CheckoutActivity]?)
     case projects([PinnedProject])
     case usage([UsageProvider], Budget?)
     case sessionUpdated(SessionSummary)
@@ -689,7 +731,7 @@ enum ServerMsg: Decodable, Sendable {
 
     private enum K: String, CodingKey {
         case projects, projectsSupported = "projects_supported"
-        case checkoutPeersSupported = "checkout_peers_supported", peers
+        case checkoutPeersSupported = "checkout_peers_supported", peers, checkout
         case notifyRepliesSupported = "notify_replies_supported"
         case historyWindowsSupported = "history_windows_supported"
         case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
@@ -732,6 +774,11 @@ enum ServerMsg: Decodable, Sendable {
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
         case "projects": self = .projects(try c.decodeIfPresent([PinnedProject].self, forKey: .projects) ?? [])
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
+        case "sessions_core": self = .sessionsCore(try c.decode([SessionSummary].self, forKey: .sessions))
+        case "sessions_enriched":
+            self = .sessionsEnriched(
+                try c.decodeIfPresent(Lossy<SessionEnrichment>.self, forKey: .sessions)?.values ?? [],
+                checkout: try c.decodeIfPresent([String: CheckoutActivity].self, forKey: .checkout))
         case "session_updated": self = .sessionUpdated(try c.decode(SessionSummary.self, forKey: .session))
         case "checkout_peers": self = .checkoutPeers(id: try c.decode(String.self, forKey: .id), peers: try c.decode([CheckoutPeer].self, forKey: .peers))
         case "session_removed": self = .sessionRemoved(id: try c.decode(String.self, forKey: .id))

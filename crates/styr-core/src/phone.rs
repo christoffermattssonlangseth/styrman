@@ -4,6 +4,8 @@
 //! Flow: the server sends `hello` and a `sessions` snapshot; the client
 //! `subscribe`s to a session with the last seq it has (0 for none), receives the
 //! missing history as `events` pages and a `subscribed` marker, then live `event`s.
+//! Clients sending `Styr-Session-Enrichment: 1` receive `sessions_core` in
+//! place of the first `sessions` and optional fields in `sessions_enriched`.
 //! `session_updated` / `session_removed` keep the list current without polling.
 //! Only shared sessions are ever visible here.
 
@@ -12,8 +14,11 @@ use crate::event::Event;
 use crate::ids::{AgentKind, RequestId, SessionId};
 use crate::ipc::{CheckoutPeer, SessionSummary};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const PHONE_PROTOCOL: u32 = 1;
+/// WebSocket upgrade header. A value of "1" opts into staged initial snapshots.
+pub const SESSION_ENRICHMENT_HEADER: &str = "styr-session-enrichment";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
 /// The local-network fallback (TLS with a self-signed certificate the phone pins).
@@ -752,6 +757,37 @@ pub struct PendingRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEnrichment {
+    pub id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_branch_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::size::SizeChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<crate::usage::TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder: Option<crate::ipc::LadderHistory>,
+}
+
+impl From<SessionSummary> for SessionEnrichment {
+    fn from(summary: SessionSummary) -> Self {
+        Self {
+            id: summary.id,
+            own_branch: summary.own_branch,
+            own_branch_repo: summary.own_branch_repo,
+            size: summary.size,
+            form_title: summary.form_title,
+            token_usage: summary.token_usage,
+            ladder: summary.ladder,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Projects {
@@ -910,6 +946,18 @@ pub enum ServerMsg {
     },
     Sessions {
         sessions: Vec<SessionSummary>,
+    },
+    /// Initial rows for clients that opt in during the WebSocket handshake.
+    SessionsCore {
+        sessions: Vec<SessionSummary>,
+    },
+    /// Optional fields for rows the phone already has. When present, checkout
+    /// is the current activity map, including an empty map to clear old activity.
+    SessionsEnriched {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<SessionEnrichment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<BTreeMap<SessionId, crate::ipc::CheckoutActivity>>,
     },
     SessionUpdated {
         session: SessionSummary,
