@@ -1,4 +1,4 @@
-// QuickPromptButton: the capsule that sends the first saved quick prompt with one tap.
+// QuickPromptButton: the small icon that sends the first saved quick prompt with one tap.
 // Shared by the session composer, Inbox and brief replies; one saved list
 // (@AppStorage QuickPrompt.listKey). Long-press / right-click lists all prompts
 // (choosing one sends it) and "Edit prompts…".
@@ -18,17 +18,15 @@ struct QuickPromptButton: View {
         Button {
             send(first)
         } label: {
-            Text(first)
-                .font(.caption2.weight(.medium))
+            // A small icon; the prompt itself shows in the long-press menu and on hover.
+            Image(systemName: "checkmark.bubble")
+                .font(.footnote)
                 .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1).truncationMode(.tail)
-                .frame(maxWidth: 140)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Theme.bubble, in: Capsule())
-                .padding(.vertical, 5)
+                .padding(.horizontal, 4).padding(.vertical, 5)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help("Send \u{201C}\(first)\u{201D}")
         .disabled(disabled)
         .contextMenu {
             ForEach(prompts, id: \.self) { prompt in
