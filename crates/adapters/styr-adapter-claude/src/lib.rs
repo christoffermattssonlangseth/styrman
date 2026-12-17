@@ -98,8 +98,7 @@ fn start_kind(source: Option<&str>) -> StartKind {
     }
 }
 
-/// Close any permission requests still open: if Claude moved on (the tool ran, failed,
-/// was denied, or the turn ended), they were answered in the terminal.
+/// Close any permission requests still open when Claude moves to another turn.
 fn close_open_requests(view: &SessionView, events: &mut Vec<EventKind>) {
     for request in &view.open_requests {
         events.push(EventKind::PermissionResolved {
@@ -108,6 +107,30 @@ fn close_open_requests(view: &SessionView, events: &mut Vec<EventKind>) {
             by: Resolver::Terminal,
         });
     }
+}
+
+/// Match a completed tool against a permission request, which has no tool call ID.
+pub fn matches_permission_input(finished: &ToolInfo, requested: &ToolInfo) -> bool {
+    if finished.name.is_empty() || finished.name != requested.name || finished.input.is_null() {
+        return false;
+    }
+    if finished.name != "AskUserQuestion" {
+        return finished.input == requested.input;
+    }
+
+    // Claude can add answers to the input after the user responds.
+    let (Some(finished_input), Some(requested_input)) =
+        (finished.input.as_object(), requested.input.as_object())
+    else {
+        return false;
+    };
+    let field_count = |input: &serde_json::Map<String, Value>| {
+        input.len() - usize::from(input.contains_key("answers"))
+    };
+    field_count(finished_input) == field_count(requested_input)
+        && finished_input
+            .iter()
+            .all(|(key, value)| key == "answers" || requested_input.get(key) == Some(value))
 }
 
 /// Prompts Claude Code submits on its own, such as the wake-up turn after an
@@ -350,7 +373,6 @@ impl AgentAdapter for ClaudeAdapter {
                 plan.wait = Some(WaitFor::Permission { request, timeout });
             }
             "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
-                close_open_requests(view, ev);
                 let failed = hook.event != "PostToolUse";
                 let output = if hook.event == "PostToolUse" {
                     p.get("tool_response").and_then(tool_output)
@@ -521,6 +543,43 @@ impl AgentAdapter for ClaudeAdapter {
                 ("STYR_WRAPPED".into(), "1".into()),
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_tool_matches_its_permission_input() {
+        let request = tool_info("Bash", json!({"command": "ls", "timeout": 500}));
+        let finished = tool_info("Bash", json!({"timeout": 500, "command": "ls"}));
+        assert!(matches_permission_input(&finished, &request));
+        for other in [
+            tool_info("Bash", json!({"command": "pwd", "timeout": 500})),
+            tool_info("Bash", json!({"command": "ls", "timeout": 600})),
+            tool_info("Read", finished.input.clone()),
+            tool_info("Bash", Value::Null),
+        ] {
+            assert!(!matches_permission_input(&other, &request));
+        }
+        assert!(!matches_permission_input(
+            &finished,
+            &tool_info("Bash", Value::Null)
+        ));
+    }
+
+    #[test]
+    fn completed_question_matches_even_with_answers() {
+        let input = json!({"questions": [{"question": "Colour?"}]});
+        let request = tool_info("AskUserQuestion", input.clone());
+        let mut answered = input;
+        answered["answers"] = json!({"Colour?": "Blue"});
+        let finished = tool_info("AskUserQuestion", answered.clone());
+        assert!(matches_permission_input(&finished, &request));
+        answered["questions"][0]["question"] = json!("Size?");
+        let other = tool_info("AskUserQuestion", answered);
+        assert!(!matches_permission_input(&other, &request));
     }
 }
 

@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use styr_core::StatusTracker;
 use styr_core::adapter::{AgentAdapter, HookDecision, RawHook, SessionView, WaitFor};
-use styr_core::event::{Event, EventKind, EventSource, PermissionOutcome, Resolver, now_ms};
+use styr_core::event::{
+    Event, EventKind, EventSource, PermissionOutcome, Resolver, ToolInfo, now_ms,
+};
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{Request, Response, SessionSummary, SessionUpdate};
 use styr_core::phone::PendingRequest;
@@ -703,32 +705,6 @@ impl Daemon {
             }
             self.attribute_direct_prompt(&view.id, lead, &mut events)?;
         }
-        // A finished tool closes only its own question: a background task, a
-        // subagent or a parallel tool finishing must not cancel the question
-        // (AskUserQuestion, an approval) still waiting on the phone.
-        if hook.agent == AgentKind::Claude
-            && matches!(
-                hook.event.as_str(),
-                "PostToolUse" | "PostToolUseFailure" | "PermissionDenied"
-            )
-            && let Some(name) = hook
-                .payload
-                .get("tool_name")
-                .and_then(serde_json::Value::as_str)
-        {
-            events.retain(|e| match e {
-                EventKind::PermissionResolved {
-                    request,
-                    by: Resolver::Terminal,
-                    ..
-                } => self
-                    .permission_record(&view.id, request)
-                    .ok()
-                    .flatten()
-                    .is_none_or(|(tool, _)| tool.name == name),
-                _ => true,
-            });
-        }
         if adopted {
             // The placeholder already announced the session.
             events.retain(|e| !matches!(e, EventKind::SessionStarted { .. }));
@@ -909,7 +885,32 @@ impl Daemon {
             )),
             _ => None,
         };
-        let (id, _) = self.ingest(&update, EventSource::Hook, events)?;
+        let (id, _) = {
+            // Match and record under the same lock so a concurrent hook cannot
+            // change which requests are open between the lookup and resolution.
+            let g = self.lock();
+            if hook.agent == AgentKind::Claude
+                && matches!(
+                    hook.event.as_str(),
+                    "PostToolUse" | "PostToolUseFailure" | "PermissionDenied"
+                )
+                && let Some(tool) = events.iter().find_map(|event| match event {
+                    EventKind::ToolCall { tool, .. } => Some(tool),
+                    _ => None,
+                })
+                && let Some(request) = Self::completed_permission_request(&g, &view.id, tool)
+            {
+                events.insert(
+                    0,
+                    EventKind::PermissionResolved {
+                        request,
+                        outcome: PermissionOutcome::Cancelled,
+                        by: Resolver::Terminal,
+                    },
+                );
+            }
+            self.ingest_current(g, &update, EventSource::Hook, events, None, None)?
+        };
         if refresh {
             let d = self.clone();
             tokio::task::spawn_blocking(move || d.refresh_tokens(&id));
@@ -3650,6 +3651,34 @@ impl Daemon {
         )>,
     > {
         self.lock().store.permission_request(session, request)
+    }
+
+    fn completed_permission_request(
+        g: &Inner,
+        session: &SessionId,
+        finished: &ToolInfo,
+    ) -> Option<RequestId> {
+        // Open requests for the same tool. An unreadable request could be
+        // another match, so it makes the result ambiguous.
+        let mut same_tool = Vec::new();
+        for request in g.trackers.get(session)?.open_requests() {
+            let (tool, _) = g.store.permission_request(session, request).ok()??;
+            if !finished.name.is_empty() && tool.name == finished.name {
+                same_tool.push((request, tool));
+            }
+        }
+        // One open request for this tool: it was this one (its input may have
+        // been rewritten after approval). Several: only an exact input match.
+        if let [(request, _)] = same_tool.as_slice() {
+            return Some((*request).clone());
+        }
+        let mut matches = same_tool
+            .iter()
+            .filter(|(_, tool)| styr_adapter_claude::matches_permission_input(finished, tool));
+        match (matches.next(), matches.next()) {
+            (Some((request, _)), None) => Some((*request).clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn can_receive_notification(

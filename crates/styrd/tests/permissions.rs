@@ -101,11 +101,20 @@ async fn next_request(ws: &mut Ws) -> String {
 }
 
 async fn next_resolution(ws: &mut Ws) -> (PermissionOutcome, Resolver) {
+    let (_, outcome, by) = next_resolved_request(ws).await;
+    (outcome, by)
+}
+
+async fn next_resolved_request(ws: &mut Ws) -> (String, PermissionOutcome, Resolver) {
     loop {
         if let ServerMsg::Event { event } = recv(ws).await
-            && let EventKind::PermissionResolved { outcome, by, .. } = event.kind
+            && let EventKind::PermissionResolved {
+                request,
+                outcome,
+                by,
+            } = event.kind
         {
-            return (outcome, by);
+            return (request.to_string(), outcome, by);
         }
     }
 }
@@ -263,6 +272,132 @@ async fn hook_going_away_means_answered_in_the_terminal() {
     d.stop().await;
 }
 
+fn parallel_permission_hooks(session: &str) -> [RawHook; 3] {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/claude-parallel-permissions.jsonl"
+    );
+    styr_testkit::load_fixture(path)
+        .into_iter()
+        .map(|(event, payload)| hook(session, &event, payload))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_tool_completion_keeps_the_other_bash_approval_answerable() {
+    let d = daemon(60).await;
+    let session = "parallel-bash";
+    share(&d, session).await;
+    let (mut ws, sid) = phone_on_session(&d, session).await;
+    let [first, second, finished] = parallel_permission_hooks(session);
+    let _first_hook = spawn_hook(&d, first);
+    let first = next_request(&mut ws).await;
+    let second_hook = spawn_hook(&d, second);
+    let second = next_request(&mut ws).await;
+
+    d.call(Request::Hook { hook: finished }).await;
+    assert_eq!(
+        next_resolved_request(&mut ws).await,
+        (first, PermissionOutcome::Cancelled, Resolver::Terminal)
+    );
+    answer(&mut ws, &sid, &second, "allow").await;
+    let (resolved, outcome, by) = next_resolved_request(&mut ws).await;
+    assert_eq!(resolved, second);
+    assert!(matches!(outcome, PermissionOutcome::Selected { .. }));
+    assert!(matches!(by, Resolver::Phone(_)));
+    let reply = second_hook
+        .await
+        .unwrap()
+        .expect("phone answer reached the hook");
+    assert_eq!(reply["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_tool_completion_closes_a_single_terminal_answer() {
+    let d = daemon(60).await;
+    let session = "single-bash";
+    share(&d, session).await;
+    let (mut ws, sid) = phone_on_session(&d, session).await;
+    let [request, _, finished] = parallel_permission_hooks(session);
+    let _pending = spawn_hook(&d, request);
+    let request = next_request(&mut ws).await;
+
+    d.call(Request::Hook { hook: finished }).await;
+    assert_eq!(
+        next_resolved_request(&mut ws).await,
+        (
+            request.clone(),
+            PermissionOutcome::Cancelled,
+            Resolver::Terminal
+        )
+    );
+    answer(&mut ws, &sid, &request, "allow").await;
+    let msg = expect_error(&mut ws).await;
+    assert!(msg.contains("already answered or closed"), "{msg}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_tool_completion_leaves_ambiguous_approvals_open() {
+    let d = daemon(60).await;
+    let session = "identical-bash";
+    share(&d, session).await;
+    let (mut ws, sid) = phone_on_session(&d, session).await;
+    let [request, _, finished] = parallel_permission_hooks(session);
+    let first_hook = spawn_hook(&d, request.clone());
+    let first = next_request(&mut ws).await;
+    let second_hook = spawn_hook(&d, request);
+    let second = next_request(&mut ws).await;
+
+    d.call(Request::Hook { hook: finished }).await;
+    for (request, pending) in [(first, first_hook), (second, second_hook)] {
+        answer(&mut ws, &sid, &request, "allow").await;
+        let (resolved, outcome, by) = next_resolved_request(&mut ws).await;
+        assert_eq!(resolved, request);
+        assert!(matches!(outcome, PermissionOutcome::Selected { .. }));
+        assert!(matches!(by, Resolver::Phone(_)));
+        let reply = pending
+            .await
+            .unwrap()
+            .expect("phone answer reached the hook");
+        assert_eq!(reply["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_tool_completion_leaves_approvals_open_when_a_record_is_missing() {
+    let d = daemon(60).await;
+    let session = "unrecorded-bash";
+    let [request, _, finished] = parallel_permission_hooks(session);
+    // The tracker sees the private request, but the daemon has no stored input.
+    d.call(Request::Hook {
+        hook: request.clone(),
+    })
+    .await;
+    d.ingest(session, vec![EventKind::SharingChanged { shared: true }])
+        .await;
+    let (mut ws, sid) = phone_on_session(&d, session).await;
+    let pending = spawn_hook(&d, request);
+    let request = next_request(&mut ws).await;
+
+    d.call(Request::Hook { hook: finished }).await;
+    answer(&mut ws, &sid, &request, "allow").await;
+    let (resolved, outcome, by) = next_resolved_request(&mut ws).await;
+    assert_eq!(resolved, request);
+    assert!(matches!(outcome, PermissionOutcome::Selected { .. }));
+    assert!(matches!(by, Resolver::Phone(_)));
+    let reply = pending
+        .await
+        .unwrap()
+        .expect("phone answer reached the hook");
+    assert_eq!(reply["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    d.stop().await;
+}
+
 /// A background task's (or subagent's) tool finishing must not cancel the question
 /// still waiting on the phone; its own tool finishing does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -270,11 +405,12 @@ async fn another_tool_finishing_keeps_the_question_open() {
     let d = daemon(60).await;
     share(&d, "s9").await;
     let (mut ws, _sid) = phone_on_session(&d, "s9").await;
+    let question = json!({"questions": [
+        {"question": "Colour?", "options": [{"label": "Red"}, {"label": "Blue"}]}]});
     let ask = hook(
         "s9",
         "PermissionRequest",
-        json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [
-            {"question": "Colour?", "options": [{"label": "Red"}, {"label": "Blue"}]}]}}),
+        json!({"tool_name": "AskUserQuestion", "tool_input": question}),
     );
     let _pending = spawn_hook(&d, ask);
     loop {
@@ -299,11 +435,13 @@ async fn another_tool_finishing_keeps_the_question_open() {
             .is_err(),
         "the question was cancelled by another tool finishing"
     );
+    let mut answered = question;
+    answered["answers"] = json!({"Colour?": "Blue"});
     d.call(Request::Hook {
         hook: hook(
             "s9",
             "PostToolUse",
-            json!({"tool_name": "AskUserQuestion", "tool_use_id": "q1", "tool_input": {},
+            json!({"tool_name": "AskUserQuestion", "tool_use_id": "q1", "tool_input": answered,
                    "tool_response": {}}),
         ),
     })

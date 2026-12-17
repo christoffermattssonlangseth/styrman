@@ -1,0 +1,3 @@
+{"event":"PermissionRequest","payload":{"tool_name":"Bash","tool_input":{"command":"ls -la","description":"List files"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls -la"}],"behavior":"allow","destination":"localSettings"}]}}
+{"event":"PermissionRequest","payload":{"tool_name":"Bash","tool_input":{"command":"pwd","description":"Print the current directory"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"pwd"}],"behavior":"allow","destination":"localSettings"}]}}
+{"event":"PostToolUse","payload":{"tool_name":"Bash","tool_input":{"description":"List files","command":"ls -la"},"tool_use_id":"toolu_list","tool_response":{"stdout":"file.txt","stderr":""}}}
