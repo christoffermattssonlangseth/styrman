@@ -361,7 +361,6 @@ final class DaemonConnection {
     private static let recentLimit = 12
     /// Connected anew: subscribe again when the session list arrives.
     @ObservationIgnored private var resubscribe = false
-    @ObservationIgnored private var helloRoutes: (lan: LanRoute?, frame: Data)?
     @ObservationIgnored private var task: (any DaemonSocket)?
     /// Injected sockets exercise live WebSocket handling without reaching a daemon's HTTP API.
     @ObservationIgnored private let makeSocket: (@MainActor (URLRequest) -> any DaemonSocket)?
@@ -641,7 +640,6 @@ final class DaemonConnection {
         backgroundSubscription = nil
         openingShell = false
         sessionsLoaded = false
-        helloRoutes = nil
         queueCacheWork { await $0.flushAll() }
         for tl in timelines.values {
             tl.isLive = false
@@ -925,15 +923,9 @@ final class DaemonConnection {
     }
 
     private func refreshAfterInitialList() {
-        let routes = helloRoutes
-        helloRoutes = nil
         guard let socket = task else { return }
         Task { @MainActor [weak self, weak socket] in
             guard let self, let socket, self.task === socket else { return }
-            if let routes {
-                self.remember(routes.lan)
-                self.rememberTailscaleURLs(from: routes.frame)
-            }
             if self.shellSupported {
                 self.send(.listShells)
                 // Terminals on screen get a whole frame again after a reconnect.
@@ -1021,7 +1013,9 @@ final class DaemonConnection {
             self.shellSupported = shellSupported
             if !shellSupported { shells = [] }
             self.resumeSupported = resumeSupported
-            helloRoutes = (lan, frame)
+            // Routes are cheap and must be kept even if the list never arrives.
+            remember(lan)
+            rememberTailscaleURLs(from: frame)
             self.usageSupported = usageSupported
             usageStarts = []
             self.host = host
