@@ -95,6 +95,7 @@ impl Daemon {
             vec![EventKind::SharingChanged { shared: true }],
             None,
             Some((lead, owner.as_deref())),
+            None,
         )?;
         Ok(true)
     }

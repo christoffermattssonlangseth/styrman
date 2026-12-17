@@ -225,7 +225,7 @@ class MessagesAndQuestionsTest {
             SessionTimeline.resolutionText(EventKind.PermissionResolved("r", outcome, kind, by))
         assertEquals("Denied in the terminal", r("selected", OptionKind.RejectOnce, "terminal"))
         assertEquals("Answered elsewhere", r("selected", OptionKind.Other, "other_client"))
-        assertEquals("Answered by Styrman", r("cancelled", null, "daemon"))
+        assertEquals("Request closed", r("cancelled", null, "daemon"))
         assertEquals("Not answered from the phone in time", r("timed_out", null, "daemon"))
         assertEquals(OptionKind.Other, OptionKind.of("something_new"))
     }

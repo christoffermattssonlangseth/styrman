@@ -314,6 +314,10 @@ class DaemonConnection(context: Context, initial: Credentials?, demo: Boolean = 
             is ServerMsg.Error -> {
                 // A refused message says so on its own bubble, with Retry.
                 val id = msg.id
+                if (id?.startsWith("permission-") == true) {
+                    lastError = msg.message
+                    return
+                }
                 if (id != null && timelines.values.any { it.markFailed(id, msg.message) }) return
                 val waiting = awaitingChanges
                 if (waiting != null) {

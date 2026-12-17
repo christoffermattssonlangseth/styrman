@@ -2273,8 +2273,8 @@ impl Daemon {
     /// Requests the agent shows in its terminal (not through a hook): answered
     /// the same way. `seen`: the last event looked at. Err: a request that
     /// couldn't be answered (the attempt can't go on without someone there).
-    fn answer_open_requests(
-        &self,
+    async fn answer_open_requests(
+        self: &Arc<Self>,
         session: &SessionId,
         seen: &mut u64,
     ) -> std::result::Result<(), String> {
@@ -2307,7 +2307,9 @@ impl Daemon {
             let PermissionOutcome::Selected { option, .. } = outcome_for(options, allowed) else {
                 continue;
             };
-            let answered = self.answer_permission_only_for_night(session, request, &option);
+            let answered = self
+                .answer_permission_only_for_night(session, request, &option)
+                .await;
             let g = self.lock();
             match answered {
                 Ok(()) => {
@@ -2330,15 +2332,18 @@ impl Daemon {
         Ok(())
     }
 
-    fn answer_permission_only_for_night(
-        &self,
+    async fn answer_permission_only_for_night(
+        self: &Arc<Self>,
         session: &SessionId,
         request: &styr_core::ids::RequestId,
         option: &str,
     ) -> std::result::Result<(), String> {
         let device = DeviceId::from(DEVICE);
-        if let Some(r) = self.resolve_screen_permission(session, request, option, device.clone()) {
-            return r.map_err(|e| format!("{e:#}"));
+        if let Some(r) = self
+            .resolve_screen_permission(session, request, option, device.clone(), false, None)
+            .await
+        {
+            return r.map(|_| ()).map_err(|e| format!("{e:#}"));
         }
         self.broker
             .resolve(session, request, option, device)
@@ -3371,7 +3376,7 @@ impl Daemon {
                         };
                         let since = a.a.started_ms.unwrap_or(now);
                         let cursor = seen.entry(index).or_insert(0);
-                        let unanswered = self.answer_open_requests(&session, cursor).err();
+                        let unanswered = self.answer_open_requests(&session, cursor).await.err();
                         let mut end = self.job_end_so_far(&session, since);
                         let mut note = None;
                         if end.is_none()

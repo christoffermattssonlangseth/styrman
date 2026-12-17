@@ -233,6 +233,11 @@ enum IngestChange {
     Hidden,
 }
 
+struct MenuResolution<'a> {
+    audit: Option<&'a audit::AuditEntry>,
+    committed: bool,
+}
+
 /// Publish in commit order for each session, even if an ingest doing lifecycle
 /// bookkeeping finishes after a later ingest.
 struct IngestPublication {
@@ -909,7 +914,7 @@ impl Daemon {
                     },
                 );
             }
-            self.ingest_current(g, &update, EventSource::Hook, events, None, None)?
+            self.ingest_current(g, &update, EventSource::Hook, events, None, None, None)?
         };
         if refresh {
             let d = self.clone();
@@ -1056,7 +1061,55 @@ impl Daemon {
         source: EventSource,
         events: Vec<EventKind>,
     ) -> Result<(SessionId, Vec<u64>)> {
-        self.ingest_current(self.lock(), update, source, events, None, None)
+        self.ingest_current(self.lock(), update, source, events, None, None, None)
+    }
+
+    /// Resolve a screen card only while its request is still open. A confirmed
+    /// write is audited even when the turn already closed the request.
+    pub(crate) fn persist_menu_resolution(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        outcome: PermissionOutcome,
+        by: Resolver,
+        audit: Option<&audit::AuditEntry>,
+    ) -> Result<()> {
+        let g = self.lock();
+        let rec = g.store.session(session)?;
+        let open = g
+            .trackers
+            .get(session)
+            .is_some_and(|t| t.open_requests().any(|r| r == request));
+        let Some(rec) = rec.filter(|rec| rec.shared && open) else {
+            if let Some(audit) = audit {
+                g.store.insert_audit(audit)?;
+            }
+            return Ok(());
+        };
+        let mut menu = MenuResolution {
+            audit,
+            committed: false,
+        };
+        let result = self.ingest_current(
+            g,
+            &SessionUpdate::for_native(rec.native),
+            EventSource::Pty,
+            vec![EventKind::PermissionResolved {
+                request: request.clone(),
+                outcome,
+                by,
+            }],
+            None,
+            None,
+            Some(&mut menu),
+        );
+        if let Err(error) = result {
+            if !menu.committed {
+                return Err(error);
+            }
+            tracing::warn!(%error, %session, %request, "permission committed but publication failed");
+        }
+        Ok(())
     }
 
     fn ingest_current(
@@ -1067,6 +1120,7 @@ impl Daemon {
         events: Vec<EventKind>,
         reaping: Option<&SessionRecord>,
         auto_helper: Option<(&SessionId, Option<&str>)>,
+        mut menu_resolution: Option<&mut MenuResolution<'_>>,
     ) -> Result<(SessionId, Vec<u64>)> {
         let now = now_ms();
         let inner = &mut *g;
@@ -1206,14 +1260,19 @@ impl Daemon {
                     }
                 }
             }
-            tracker.apply(&kind);
             if let EventKind::UserMessage { text, .. } = &kind
                 && rec.title.is_none()
                 && title.is_none()
             {
                 title = Some(first_line_title(text));
             }
-            let event = if let EventKind::SharingChanged { shared: s } = kind {
+            let event = if let Some(menu) = menu_resolution.as_mut() {
+                let event = inner
+                    .store
+                    .append_with_audit(&rec.id, source, kind, now, menu.audit)?;
+                menu.committed = true;
+                Some(event)
+            } else if let EventKind::SharingChanged { shared: s } = kind {
                 let event = inner
                     .store
                     .append_sharing(&rec.id, source, s, now, auto_helper)?;
@@ -1227,9 +1286,11 @@ impl Daemon {
             } else if shared || always_persisted(&kind) {
                 Some(inner.store.append(&rec.id, source, kind, now)?)
             } else {
+                tracker.apply(&kind);
                 None
             };
             if let Some(ev) = event {
+                tracker.apply(&ev.kind);
                 seqs.push(ev.seq);
                 if matches!(
                     ev.kind,
@@ -2080,6 +2141,7 @@ impl Daemon {
                     reason: Some("the agent process exited".into()),
                 }],
                 Some(&rec),
+                None,
                 None,
             )?;
             if ended.is_empty() {
@@ -4602,6 +4664,7 @@ impl Daemon {
                     "mail access must be approved on the Mac owner's phone"
                 );
                 self.answer_permission(&session, &request, &option, "mac".into())
+                    .await
                     .map(|_| Response::Ok)
                     .map_err(|e| anyhow::anyhow!(e))
             }
@@ -4926,6 +4989,17 @@ impl Daemon {
                     Some(crate::terminals::TerminalAction::Select(index)) => {
                         Ok(Response::SelectOption { index })
                     }
+                    Some(TerminalAction::AnswerMenu {
+                        menu_id,
+                        attempt,
+                        answer,
+                        expires_at_ms,
+                    }) => Ok(Response::AnswerTerminalMenu {
+                        menu_id,
+                        attempt,
+                        answer,
+                        expires_at_ms: Some(expires_at_ms),
+                    }),
                     Some(crate::terminals::TerminalAction::Mode(mode)) => {
                         Ok(Response::SetMode { mode })
                     }
@@ -4955,8 +5029,13 @@ impl Daemon {
                     None => Err(anyhow::anyhow!("detached")),
                 }
             }
-            Request::TerminalPrompt { launch_id, prompt } => {
-                self.terminal_prompt(&launch_id, prompt).map(|later| {
+            Request::TerminalPrompt {
+                launch_id,
+                prompt,
+                menu_id,
+            } => self
+                .terminal_prompt(&launch_id, prompt, menu_id)
+                .map(|later| {
                     if later {
                         let me = self.clone();
                         tokio::spawn(async move {
@@ -4965,8 +5044,14 @@ impl Daemon {
                         });
                     }
                     Response::Ok
-                })
-            }
+                }),
+            Request::TerminalMenuOutcome {
+                launch_id,
+                attempt,
+                outcome,
+            } => self
+                .finish_menu_answer(&launch_id, &attempt, outcome)
+                .map(|()| Response::Ok),
             Request::TerminalScreen {
                 launch_id,
                 text,
@@ -5271,6 +5356,7 @@ mod tests {
         .unwrap();
         d.handle(Request::TerminalPrompt {
             launch_id: "L".into(),
+            menu_id: None,
             prompt: Some(styr_core::ipc::TerminalPrompt {
                 title: "Do you trust this folder?".into(),
                 detail: dir.path().display().to_string(),

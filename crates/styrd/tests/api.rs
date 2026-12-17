@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use styr_core::event::*;
 use styr_core::ids::*;
-use styr_core::ipc::{Request, Response};
+use styr_core::ipc::{Request, Response, TerminalMenuAnswer, TerminalMenuOutcome};
 use styr_core::phone::{PairResponse, ServerMsg};
 use tokio_tungstenite::tungstenite;
 
@@ -474,8 +474,10 @@ async fn screen_permission_reaches_a_watching_phone_live() {
         selected: 0,
         keys: Vec::new(),
     };
+    let menu_id = RequestId::generate();
     d.call(Request::TerminalPrompt {
         launch_id: "L".into(),
+        menu_id: Some(menu_id.clone()),
         prompt: Some(prompt),
     })
     .await;
@@ -507,8 +509,45 @@ async fn screen_permission_reaches_a_watching_phone_live() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(r, Response::SelectOption { index: 1 });
-    // The audit entry is written after the answer goes out: wait for it.
+    let Response::AnswerTerminalMenu {
+        menu_id: actual,
+        attempt,
+        answer,
+        ..
+    } = r
+    else {
+        panic!("{r:?}");
+    };
+    assert_eq!(actual, menu_id);
+    assert_eq!(answer, TerminalMenuAnswer::Select { index: 1 });
+    // The pending answer must not hold up the next command on this socket.
+    send(&mut ws, json!({"type": "list_sessions"})).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(recv(&mut ws).await, ServerMsg::Sessions { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("session list while the menu answer is pending");
+    ws.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(message)) = ws.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the phone socket closed before the wrapper confirms");
+    d.call(Request::TerminalMenuOutcome {
+        launch_id: "L".into(),
+        attempt,
+        outcome: TerminalMenuOutcome::Sent,
+    })
+    .await;
+    // Completion audits the authorized answer even though its phone disconnected.
     let mut entries = vec![];
     for _ in 0..100 {
         let audit = d

@@ -476,6 +476,9 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(item.status == .completed)
         guard case .permission(_, let p) = t.items[3] else { Issue.record("permission row moved"); return }
         #expect(p.resolutionText == "Answered in the terminal")
+        var closed = p
+        closed.resolution = (.cancelled, .daemon)
+        #expect(closed.resolutionText == "Request closed")
     }
 
     @Test func streamedTextMerges() throws {

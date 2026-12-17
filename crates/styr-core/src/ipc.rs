@@ -6,7 +6,7 @@
 //! mode (no socket, refused, timeout, EOF) is easy to turn into a fail-open no-op.
 
 use crate::event::{Event, EventKind, EventSource, TimestampMs};
-use crate::ids::{AgentKind, NativeSessionRef, SessionId};
+use crate::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use crate::status::SessionStatus;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -46,7 +46,9 @@ pub const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
 /// 3: title its terminal tab (`Response::SetTitle`).
 /// 4: press keys the phone sends (`Response::PressKeys`).
 /// 5: a live terminal for the app (`Request::TerminalFrame`, `Response::TerminalInput`, `Response::TerminalResize`).
-pub const WRAPPER_LEVEL: u32 = 5;
+/// 6: menu answers bound to a screen identity, with a delivery outcome.
+pub const WRAPPER_LEVEL: u32 = WRAPPER_LEVEL_MENU_OUTCOME;
+pub const WRAPPER_LEVEL_MENU_OUTCOME: u32 = 6;
 /// Below this a wrapper lacks Stop or Terminal: the phone says to restart it.
 pub const WRAPPER_LEVEL_FULL: u32 = 2;
 
@@ -250,6 +252,15 @@ pub enum Request {
     TerminalPrompt {
         launch_id: String,
         prompt: Option<TerminalPrompt>,
+        /// Identifies this appearance of a menu, independently of its text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        menu_id: Option<RequestId>,
+    },
+    /// What happened to one `AnswerTerminalMenu` action.
+    TerminalMenuOutcome {
+        launch_id: String,
+        attempt: RequestId,
+        outcome: TerminalMenuOutcome,
     },
     /// From a terminal wrapper: its screen, while a phone watches it.
     TerminalScreen {
@@ -1014,6 +1025,14 @@ pub enum Response {
     SelectOption {
         index: usize,
     },
+    /// Version 6 wrappers check the current screen before applying the answer.
+    AnswerTerminalMenu {
+        menu_id: RequestId,
+        attempt: RequestId,
+        answer: TerminalMenuAnswer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<TimestampMs>,
+    },
     /// Switch the agent's permission mode (see `Command::SetMode`).
     SetMode {
         mode: String,
@@ -1395,6 +1414,21 @@ pub fn key_bytes(name: &str) -> Option<&'static [u8]> {
 /// The title of a "waiting in the terminal" report: something on the agent's screen
 /// waits for an answer that Styrman can't read as a menu (no options).
 pub const WAITING_IN_TERMINAL: &str = "Waiting for you in the terminal";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalMenuAnswer {
+    Select { index: usize },
+    Key { key: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalMenuOutcome {
+    Sent,
+    StaleMenu,
+    Failed,
+}
 
 /// A permission menu read off the agent's screen by a terminal wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

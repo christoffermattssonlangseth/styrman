@@ -15,7 +15,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use styr_core::ipc::{Client, IpcError, Request, Response, TerminalPrompt};
+use styr_core::ids::RequestId;
+use styr_core::ipc::{
+    Client, IpcError, Request, Response, TerminalMenuAnswer, TerminalMenuOutcome, TerminalPrompt,
+};
 use styr_core::paths::Paths;
 use styr_core::phone::WorkStatus;
 
@@ -517,6 +520,44 @@ impl Announcer {
 
     fn sent(&mut self, now: Option<TerminalPrompt>, at: std::time::Instant) {
         self.last = Some((now, at));
+    }
+}
+
+fn same_menu(a: &TerminalPrompt, b: &TerminalPrompt) -> bool {
+    a.title == b.title && a.detail == b.detail && a.options == b.options && a.keys == b.keys
+}
+
+/// The current readable menu, with an identity that survives highlight changes.
+/// Once the screen leaves it, even an identical drawing gets a new identity.
+#[derive(Default)]
+struct MenuIdentity(Option<(RequestId, TerminalPrompt)>);
+
+impl MenuIdentity {
+    fn observe(&mut self, prompt: Option<&TerminalPrompt>) -> Option<RequestId> {
+        self.invalidate_unless(prompt);
+        prompt.map(|prompt| {
+            self.0
+                .get_or_insert_with(|| (RequestId::generate(), prompt.clone()))
+                .0
+                .clone()
+        })
+    }
+
+    fn invalidate_unless(&mut self, prompt: Option<&TerminalPrompt>) {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(_, current)| !prompt.is_some_and(|prompt| same_menu(current, prompt)))
+        {
+            self.0 = None;
+        }
+    }
+
+    fn matching(&self, id: &RequestId) -> Option<&TerminalPrompt> {
+        self.0
+            .as_ref()
+            .filter(|(current, _)| current == id)
+            .map(|(_, p)| p)
     }
 }
 
@@ -1507,6 +1548,9 @@ pub fn run(
     let on_screen: Arc<Mutex<Option<TerminalPrompt>>> = Arc::new(Mutex::new(None));
     // The menu the daemon last heard about (what a phone's answer is for).
     let reported: Arc<Mutex<Option<TerminalPrompt>>> = Arc::new(Mutex::new(None));
+    let menu_identity = Arc::new(Mutex::new(MenuIdentity::default()));
+    // Send an answer's outcome before a report that its keys dismissed the menu.
+    let menu_reports = Arc::new(Mutex::new(()));
     // Codex says when it waits for an approval (OSC 7501 state=blocked); used to
     // notice a menu we failed to read.
     let blocked = Arc::new(AtomicBool::new(false));
@@ -1582,14 +1626,14 @@ pub fn run(
         let mut r = master_read;
         let screen = screen.clone();
         let blocked = blocked.clone();
+        let menu_identity = menu_identity.clone();
         std::thread::spawn(move || {
             let mut out = std::io::stdout();
             let mut buf = [0u8; 16384];
             while let Ok(n) = r.read(&mut buf) {
-                if n == 0 || out.write_all(&buf[..n]).is_err() {
+                if n == 0 {
                     break;
                 }
-                let _ = out.flush();
                 let chunk = &buf[..n];
                 if let Some(i) = find(chunk, b"\x1b]7501;state=") {
                     blocked.store(
@@ -1597,10 +1641,19 @@ pub fn run(
                         Ordering::Relaxed,
                     );
                 }
-                screen
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .process(chunk);
+                {
+                    let mut screen = lock(&screen);
+                    screen.process(chunk);
+                    let mut identity = lock(&menu_identity);
+                    if identity.0.is_some() {
+                        let current = detector.and_then(|d| d(&screen.screen().contents()));
+                        identity.invalidate_unless(current.as_ref());
+                    }
+                }
+                if out.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = out.flush();
             }
         })
     };
@@ -1615,6 +1668,7 @@ pub fn run(
             blocked.clone(),
             line.clone(),
         );
+        let (menu_identity, menu_reports) = (menu_identity.clone(), menu_reports.clone());
         let launch_id = launch_id.to_owned();
         let version = crate::unread_menus::version_of_bin(bin);
         std::thread::spawn(move || {
@@ -1622,23 +1676,38 @@ pub fn run(
                 Client::new(Paths::resolve().socket).with_timeout(Some(Duration::from_secs(2)));
             let mut unread = UnreadCapture::default();
             let mut announcer = Announcer::default();
+            let mut announced_id = None;
+            let mut unreadable_id = None;
             let mut waiting = Waiting::default();
             let mut blocked_since: Option<std::time::Instant> = None;
             while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(150));
-                let contents = screen
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .screen()
-                    .contents();
+                let (contents, known, menu_id) = {
+                    let screen = lock(&screen);
+                    let contents = screen.screen().contents();
+                    let known = detector.and_then(|d| d(&contents));
+                    let menu_id = lock(&menu_identity).observe(known.as_ref());
+                    (contents, known, menu_id)
+                };
                 let at = std::time::Instant::now();
-                let known = detector.and_then(|d| d(&contents));
                 let now = match known.clone() {
                     Some(p) => {
                         waiting = Waiting::default();
                         Some(p)
                     }
                     None => waiting.check(&contents, at),
+                };
+                // Identify reports before the first attach too. An unreadable
+                // menu has an ID for the daemon but is never eligible for a write.
+                let menu_id = if menu_id.is_none() && now.is_some() {
+                    Some(
+                        unreadable_id
+                            .get_or_insert_with(RequestId::generate)
+                            .clone(),
+                    )
+                } else {
+                    unreadable_id = None;
+                    menu_id
                 };
                 // A dialog the reader couldn't read ("Waiting for you in the terminal"
                 // on the phone), or Codex waiting for an approval with no menu we can
@@ -1662,13 +1731,16 @@ pub fn run(
                 line.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .menu(now.is_some());
-                if announcer.due(&now, at, MENU_REANNOUNCE) {
+                if menu_id != announced_id || announcer.due(&now, at, MENU_REANNOUNCE) {
+                    let _report = lock(&menu_reports);
                     let sent = client.call(&Request::TerminalPrompt {
                         launch_id: launch_id.clone(),
                         prompt: now.clone(),
+                        menu_id: menu_id.clone(),
                     });
                     if delivered(&sent) {
                         *reported.lock().unwrap_or_else(|p| p.into_inner()) = now.clone();
+                        announced_id = menu_id;
                         announcer.sent(now, at);
                     }
                 }
@@ -1866,6 +1938,8 @@ pub fn run(
             done: done.clone(),
             on_screen: on_screen.clone(),
             reported: reported.clone(),
+            menu_identity,
+            menu_reports,
             screen: screen.clone(),
             detector,
             codex: agent == Some(styr_core::ids::AgentKind::Codex),
@@ -2206,6 +2280,8 @@ struct Ctx<W> {
     on_screen: Arc<Mutex<Option<TerminalPrompt>>>,
     /// The menu the daemon last heard about.
     reported: Arc<Mutex<Option<TerminalPrompt>>>,
+    menu_identity: Arc<Mutex<MenuIdentity>>,
+    menu_reports: Arc<Mutex<()>>,
     screen: Arc<Mutex<vt100::Parser>>,
     detector: Option<PromptDetector>,
     codex: bool,
@@ -2222,6 +2298,8 @@ impl<W> Clone for Ctx<W> {
             done: self.done.clone(),
             on_screen: self.on_screen.clone(),
             reported: self.reported.clone(),
+            menu_identity: self.menu_identity.clone(),
+            menu_reports: self.menu_reports.clone(),
             screen: self.screen.clone(),
             detector: self.detector,
             codex: self.codex,
@@ -2377,40 +2455,86 @@ impl<W: Write> Ctx<W> {
         }
     }
 
-    /// Answer the menu on screen with option `index`, if it's still the menu the
-    /// daemon was told about (the phone answered that one); the highlight must be on
-    /// the option before Enter confirms it.
-    fn select_option(&self, index: usize) -> bool {
-        let Some(reported) = lock(&self.reported).clone() else {
-            return false;
+    fn write_menu_key(w: &mut W, bytes: &[u8]) -> TerminalMenuOutcome {
+        // The PTY is an unbuffered File. A successful write already sent the key.
+        if w.write_all(bytes).is_ok() {
+            TerminalMenuOutcome::Sent
+        } else {
+            TerminalMenuOutcome::Failed
+        }
+    }
+
+    /// Apply a literal key or navigation to the menu the phone saw. Check the
+    /// screen again before each write, including the Enter that confirms selection.
+    fn answer_menu(
+        &self,
+        menu_id: Option<&RequestId>,
+        answer: TerminalMenuAnswer,
+        expires_at_ms: Option<i64>,
+    ) -> TerminalMenuOutcome {
+        use TerminalMenuOutcome::{Failed, StaleMenu};
+        let expected = match menu_id {
+            Some(id) => lock(&self.menu_identity).matching(id).cloned(),
+            None => lock(&self.reported).clone(), // SelectOption from an older daemon.
         };
-        let same = |m: &TerminalPrompt| {
-            m.title == reported.title
-                && m.detail == reported.detail
-                && m.options == reported.options
+        let Some(expected) = expected else {
+            return StaleMenu;
+        };
+        let current = |screen: &vt100::Parser| {
+            if self.done()
+                || expires_at_ms.is_some_and(|deadline| styr_core::event::now_ms() >= deadline)
+                || menu_id.is_some_and(|id| lock(&self.menu_identity).matching(id).is_none())
+            {
+                return None;
+            }
+            self.menu(&screen.screen().contents())
+                .filter(|p| same_menu(p, &expected))
         };
         let mut w = lock(&self.w);
-        let Some(now) = self.menu(&self.contents()).filter(|m| same(m)) else {
-            return false;
+        let index = match answer {
+            TerminalMenuAnswer::Key { key } => {
+                let Some(bytes) = styr_core::ipc::key_bytes(&key) else {
+                    return Failed;
+                };
+                let screen = lock(&self.screen);
+                return if current(&screen).is_some() {
+                    Self::write_menu_key(&mut w, bytes)
+                } else {
+                    StaleMenu
+                };
+            }
+            TerminalMenuAnswer::Select { index } => index,
+        };
+        let Some(now) = current(&lock(&self.screen)) else {
+            return StaleMenu;
         };
         if index >= now.options.len() {
-            return false;
+            return Failed;
         }
         let mut keys = menu_keys(now.selected, index);
         let enter = keys.pop().expect("menu_keys ends with Enter");
         for key in keys {
-            Self::write(&mut w, &key);
+            {
+                let screen = lock(&self.screen);
+                if current(&screen).is_none() {
+                    return StaleMenu;
+                }
+                if Self::write_menu_key(&mut w, &key) == Failed {
+                    return Failed;
+                }
+            }
             std::thread::sleep(Duration::from_millis(60));
         }
         let until = std::time::Instant::now() + Duration::from_millis(1500);
         loop {
-            match self.menu(&self.contents()) {
-                Some(m) if same(&m) && m.selected == index => {
-                    Self::write(&mut w, &enter);
-                    return true;
+            {
+                let screen = lock(&self.screen);
+                match current(&screen) {
+                    Some(m) if m.selected == index => return Self::write_menu_key(&mut w, &enter),
+                    Some(_) if std::time::Instant::now() < until => {}
+                    Some(_) => return Failed,
+                    None => return StaleMenu,
                 }
-                Some(m) if same(&m) && std::time::Instant::now() < until => {}
-                _ => return false,
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -2439,6 +2563,18 @@ fn inject_loop(
 ) {
     let (w, done, on_screen, screen) = (&*ctx.w, &*ctx.done, &*ctx.on_screen, &*ctx.screen);
     let client = Client::new(Paths::resolve().socket).with_timeout(None);
+    let outcome_client = Client::new(client.socket()).with_timeout(Some(Duration::from_secs(2)));
+    let report_outcome = |attempt: RequestId, outcome| {
+        let report = Request::TerminalMenuOutcome {
+            launch_id: launch_id.to_owned(),
+            attempt,
+            outcome,
+        };
+        if !matches!(outcome_client.call(&report), Ok(Response::Ok)) {
+            let _ = outcome_client.call(&report);
+        }
+    };
+    let mut last_sent: Option<(RequestId, RequestId)> = None;
     let cwd = std::env::current_dir().ok();
     let (prompts, queued) = std::sync::mpsc::channel::<String>();
     {
@@ -2458,7 +2594,30 @@ fn inject_loop(
                 let _ = prompts.send(text);
             }
             Ok(Response::SelectOption { index }) => {
-                ctx.select_option(index);
+                ctx.answer_menu(None, TerminalMenuAnswer::Select { index }, None);
+            }
+            Ok(Response::AnswerTerminalMenu {
+                menu_id,
+                attempt,
+                answer,
+                expires_at_ms,
+            }) => {
+                let _report = lock(&ctx.menu_reports);
+                let outcome =
+                    if let Some((_, sent)) = last_sent.as_ref().filter(|(id, _)| id == &menu_id) {
+                        // Reconcile the original write if the phone retried after losing its reply.
+                        report_outcome(sent.clone(), TerminalMenuOutcome::Sent);
+                        if sent == &attempt {
+                            continue;
+                        }
+                        TerminalMenuOutcome::Failed
+                    } else {
+                        ctx.answer_menu(Some(&menu_id), answer, expires_at_ms)
+                    };
+                if outcome == TerminalMenuOutcome::Sent {
+                    last_sent = Some((menu_id, attempt.clone()));
+                }
+                report_outcome(attempt, outcome);
             }
             Ok(Response::WatchScreen) => {
                 let mut state = live_terminal
@@ -3976,6 +4135,8 @@ mod wrapper_tests {
             done: Arc::default(),
             on_screen: Arc::default(),
             reported: Arc::default(),
+            menu_identity: Arc::default(),
+            menu_reports: Arc::default(),
             screen: Arc::new(Mutex::new(parser(screen))),
             detector: Some(detect_codex_prompt),
             codex: true,
@@ -4011,7 +4172,10 @@ mod wrapper_tests {
         tx.send("second".into()).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(written(&c), b"", "nothing typed into the menu");
-        assert!(c.select_option(0));
+        assert_eq!(
+            c.answer_menu(None, TerminalMenuAnswer::Select { index: 0 }, None),
+            TerminalMenuOutcome::Sent
+        );
         assert_eq!(written(&c), b"\r");
         redraw(&c.screen, CODEX_IDLE);
         wait_for("both prompts", || {
@@ -4056,10 +4220,16 @@ mod wrapper_tests {
     fn a_menu_answer_needs_the_menu_the_phone_saw() {
         // Never reported: refused.
         let c = ctx(CODEX_MENU);
-        assert!(!c.select_option(0));
+        assert_ne!(
+            c.answer_menu(None, TerminalMenuAnswer::Select { index: 0 }, None),
+            TerminalMenuOutcome::Sent
+        );
         // Another menu on screen than the one reported: refused.
         *lock(&c.reported) = Some(menu("Something else?"));
-        assert!(!c.select_option(0));
+        assert_ne!(
+            c.answer_menu(None, TerminalMenuAnswer::Select { index: 0 }, None),
+            TerminalMenuOutcome::Sent
+        );
         assert_eq!(written(&c), b"");
         // The same menu: arrows to the option, Enter once it's highlighted.
         *lock(&c.reported) = detect_codex_prompt(CODEX_MENU);
@@ -4074,16 +4244,60 @@ mod wrapper_tests {
                 redraw(&screen, &moved);
             })
         };
-        assert!(c.select_option(1));
+        assert_eq!(
+            c.answer_menu(None, TerminalMenuAnswer::Select { index: 1 }, None),
+            TerminalMenuOutcome::Sent
+        );
         mover.join().unwrap();
         assert_eq!(written(&c), b"\x1b[B\r");
         // Out of range: refused.
-        assert!(!c.select_option(5));
+        assert_ne!(
+            c.answer_menu(None, TerminalMenuAnswer::Select { index: 5 }, None),
+            TerminalMenuOutcome::Sent
+        );
         // The highlight never gets there: no Enter.
         let c = ctx(CODEX_MENU);
-        *lock(&c.reported) = detect_codex_prompt(CODEX_MENU);
-        assert!(!c.select_option(1));
+        let menu = c.menu(&c.contents()).unwrap();
+        let id = lock(&c.menu_identity).observe(Some(&menu)).unwrap();
+        assert_eq!(
+            c.answer_menu(Some(&id), TerminalMenuAnswer::Select { index: 1 }, None),
+            TerminalMenuOutcome::Failed
+        );
         assert_eq!(written(&c), b"\x1b[B");
+    }
+
+    #[test]
+    fn a_literal_menu_answer_rejects_an_old_identity_even_if_the_menu_looks_the_same() {
+        let hook_menu =
+            "Event   PreToolUse\nCommand   styr-hook codex PreToolUse\n\nt trust · esc back\n";
+        let c = ctx(hook_menu);
+        let prompt = c.menu(&c.contents()).unwrap();
+        let old = lock(&c.menu_identity).observe(Some(&prompt)).unwrap();
+        lock(&c.menu_identity).invalidate_unless(None);
+        let current = lock(&c.menu_identity).observe(Some(&prompt)).unwrap();
+        assert_ne!(old, current);
+        let key = || TerminalMenuAnswer::Key { key: "t".into() };
+        assert_eq!(
+            c.answer_menu(Some(&current), key(), Some(0)),
+            TerminalMenuOutcome::StaleMenu
+        );
+        assert_eq!(
+            c.answer_menu(Some(&old), key(), None),
+            TerminalMenuOutcome::StaleMenu
+        );
+        assert!(written(&c).is_empty());
+        assert_eq!(
+            c.answer_menu(Some(&current), key(), None),
+            TerminalMenuOutcome::Sent
+        );
+        assert_eq!(written(&c), b"t");
+
+        redraw(&c.screen, &hook_menu.replace("styr-hook", "another-hook"));
+        assert_eq!(
+            c.answer_menu(Some(&current), key(), None),
+            TerminalMenuOutcome::StaleMenu
+        );
+        assert_eq!(written(&c), b"t");
     }
 }
 

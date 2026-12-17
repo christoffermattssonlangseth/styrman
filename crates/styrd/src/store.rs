@@ -1316,8 +1316,22 @@ impl Store {
         kind: EventKind,
         at_ms: TimestampMs,
     ) -> Result<Event> {
+        self.append_with_audit(session, source, kind, at_ms, None)
+    }
+
+    pub(crate) fn append_with_audit(
+        &mut self,
+        session: &SessionId,
+        source: EventSource,
+        kind: EventKind,
+        at_ms: TimestampMs,
+        audit: Option<&AuditEntry>,
+    ) -> Result<Event> {
         let tx = self.conn.transaction()?;
         let event = Self::append_event(&tx, session, source, kind, at_ms)?;
+        if let Some(audit) = audit {
+            Self::write_audit(&tx, audit)?;
+        }
         tx.commit()?;
         Ok(event)
     }
@@ -1882,7 +1896,11 @@ impl Store {
 
 impl Store {
     pub fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
-        self.conn.execute(
+        Self::write_audit(&self.conn, entry)
+    }
+
+    fn write_audit(conn: &Connection, entry: &AuditEntry) -> Result<()> {
+        conn.execute(
             "INSERT INTO audit_log (at_ms, kind, device_id, person_id, session, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![

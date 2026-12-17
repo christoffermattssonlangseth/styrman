@@ -243,24 +243,25 @@ impl Daemon {
     /// Answer a permission request for `device`: the terminal menu if the agent shows one,
     /// else the hook broker. Shared sessions only. The answer is counted (see
     /// `learn`): an allow that earns it brings the offer to always allow it.
-    pub fn answer_permission(
-        &self,
+    pub async fn answer_permission(
+        self: &std::sync::Arc<Self>,
         session: &SessionId,
         request: &RequestId,
         option: &str,
         device: DeviceId,
     ) -> Result<Option<styr_core::phone::AllowSuggestion>, String> {
-        self.answer_permission_only(session, request, option, device)?;
-        Ok(self.note_permission_answer(session, request, option))
+        self.answer_permission_with_audit(session, request, option, device, None)
+            .await
     }
 
-    fn answer_permission_only(
-        &self,
+    pub(crate) async fn answer_permission_with_audit(
+        self: &std::sync::Arc<Self>,
         session: &SessionId,
         request: &RequestId,
         option: &str,
         device: DeviceId,
-    ) -> Result<(), String> {
+        audit: Option<styr_core::audit::AuditEntry>,
+    ) -> Result<Option<styr_core::phone::AllowSuggestion>, String> {
         let visible = self
             .summary(session)
             .map_err(|e| format!("{e:#}"))?
@@ -271,7 +272,17 @@ impl Daemon {
         if !self.request_open(session, request) {
             return Err("that request was already answered or closed".into());
         }
-        if let Some(r) = self.resolve_screen_permission(session, request, option, device.clone()) {
+        if let Some(r) = self
+            .resolve_screen_permission(
+                session,
+                request,
+                option,
+                device.clone(),
+                true,
+                audit.clone(),
+            )
+            .await
+        {
             return r.map_err(|e| format!("{e:#}"));
         }
         self.broker
@@ -280,7 +291,12 @@ impl Daemon {
                 crate::permissions::ResolveError::NotPending =>
                     "that request is no longer waiting for an answer from Styrman. Check the agent's terminal.".into(),
                 other => other.to_string(),
-            })
+            })?;
+        if let Some(mut audit) = audit {
+            audit.at_ms = styr_core::event::now_ms();
+            self.audit(audit);
+        }
+        Ok(self.note_permission_answer(session, request, option))
     }
 }
 

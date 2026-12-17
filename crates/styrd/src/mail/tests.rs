@@ -751,6 +751,7 @@ async fn exercise_gate(daemon: &Arc<Daemon>, dir: &Path, gmail_id: &str, graph_i
     ));
     daemon
         .answer_permission(&id, &denied, "deny", "phone".into())
+        .await
         .unwrap();
     assert!(
         matches!(first.await.unwrap(), Response::Error { message } if message.contains("denied"))
@@ -776,6 +777,7 @@ async fn exercise_gate(daemon: &Arc<Daemon>, dir: &Path, gmail_id: &str, graph_i
     );
     daemon
         .answer_permission(&id, &approved, "allow", "phone".into())
+        .await
         .unwrap();
     let Response::Mail {
         reply: MailReply::Search { messages },
@@ -911,6 +913,7 @@ async fn phone_approval_grants_the_session_and_reused_launch_is_refused() {
     let denied = pending(&daemon, &session_id, None).await;
     daemon
         .answer_permission(&session_id, &denied, "deny", "phone".into())
+        .await
         .unwrap();
     assert!(
         matches!(first.await.unwrap(), Response::Error { message } if message.contains("denied for 10 minutes"))
@@ -937,6 +940,7 @@ async fn phone_approval_grants_the_session_and_reused_launch_is_refused() {
     assert!(!waiting.is_finished());
     daemon
         .answer_permission(&session_id, &approval, "allow", "phone".into())
+        .await
         .unwrap();
     assert!(
         matches!(waiting.await.unwrap(), Response::Mail { reply: MailReply::Search { messages } } if messages.is_empty())

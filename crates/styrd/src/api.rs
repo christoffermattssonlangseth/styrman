@@ -1598,13 +1598,23 @@ async fn permission_answer(
         Err(r) => return r,
     };
     // Audit only an answer that took effect (not a lost race or a bad option).
-    let audit = permission_audit(&st.daemon, &session, &request, &body.option);
+    let audit = audit_actor(
+        &device,
+        person.as_ref(),
+        permission_audit(&st.daemon, &session, &request, &body.option),
+    );
     match st
         .daemon
-        .answer_permission(&session, &request, &body.option, device.as_str().into())
+        .answer_permission_with_audit(
+            &session,
+            &request,
+            &body.option,
+            device.as_str().into(),
+            Some(audit),
+        )
+        .await
     {
         Ok(suggestion) => {
-            audit_as(&st.daemon, &device, person.as_ref(), audit);
             tracing::info!(%device, %request, option = %body.option, "permission answered from a notification");
             Json(serde_json::json!({"ok": true, "suggestion": suggestion})).into_response()
         }
@@ -3602,35 +3612,38 @@ impl Connection {
                 session,
                 command: styr_core::Command::ResolvePermission { request, option },
             } => {
-                // Audit only an answer that took effect.
-                let audit = permission_audit(&self.daemon, &session, &request, &option);
-                let result = self.daemon.answer_permission(
-                    &session,
-                    &request,
-                    &option,
-                    self.device.as_str().into(),
+                let audit = audit_actor(
+                    &self.device,
+                    actor,
+                    permission_audit(&self.daemon, &session, &request, &option),
                 );
-                match result {
-                    Ok(suggestion) => {
-                        audit_as(&self.daemon, &self.device, actor, audit);
-                        tracing::info!(device = %self.device, %request, %option, "permission answered from the phone");
-                        match suggestion {
-                            Some(suggestion) => {
-                                send(
-                                    tx,
-                                    &ServerMsg::AllowSuggestion {
-                                        session,
-                                        request,
-                                        suggestion,
-                                    },
-                                )
-                                .await
-                            }
-                            None => Ok(()),
-                        }
-                    }
-                    Err(message) => send(tx, &ServerMsg::Error { message, id: None }).await,
-                }
+                let (daemon, device, jobs) =
+                    (self.daemon.clone(), self.device.clone(), self.jobs.clone());
+                tokio::spawn(async move {
+                    let result = daemon
+                        .answer_permission_with_audit(
+                            &session,
+                            &request,
+                            &option,
+                            device.into(),
+                            Some(audit),
+                        )
+                        .await;
+                    let message = match result {
+                        Ok(Some(suggestion)) => ServerMsg::AllowSuggestion {
+                            session,
+                            request,
+                            suggestion,
+                        },
+                        Ok(None) => return,
+                        Err(message) => ServerMsg::Error {
+                            message,
+                            id: Some(format!("permission-{request}")),
+                        },
+                    };
+                    let _ = jobs.send(vec![message]);
+                });
+                Ok(())
             }
             ClientMsg::Command {
                 session,
@@ -4218,11 +4231,15 @@ fn audit_denial(
 }
 
 fn audit_as(daemon: &Daemon, device: &str, person: Option<&Person>, entry: AuditEntry) {
+    daemon.audit(audit_actor(device, person, entry));
+}
+
+fn audit_actor(device: &str, person: Option<&Person>, entry: AuditEntry) -> AuditEntry {
     let mut entry = entry.device(device);
     if let Some(person) = person {
         entry = entry.person(person.id.as_str());
     }
-    daemon.audit(entry);
+    entry
 }
 
 fn permission_audit(

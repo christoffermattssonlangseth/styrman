@@ -762,6 +762,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     // The wrapper reports agy's menu; the phone gets a card with its options.
     d.call(Request::TerminalPrompt {
         launch_id: l.into(),
+        menu_id: None,
         prompt: Some(menu()),
     })
     .await;
@@ -792,6 +793,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     // Repeated reports of the same menu don't create new requests.
     d.call(Request::TerminalPrompt {
         launch_id: l.into(),
+        menu_id: None,
         prompt: Some(styr_core::ipc::TerminalPrompt {
             selected: 1,
             keys: Vec::new(),
@@ -800,8 +802,8 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     })
     .await;
 
-    // Phone picks "always" → the wrapper is told to select option 1.
-    let wrapper = attach(&d, l);
+    // An older wrapper still receives SelectOption and resolves immediately.
+    let wrapper = attach_at(&d, l, 5);
     settle().await;
     send(&mut ws, json!({"type": "command", "session": sid, "command": {"type": "resolve_permission", "request": request, "option": "opt-1"}})).await;
     let action = tokio::time::timeout(Duration::from_secs(15), wrapper)
@@ -826,6 +828,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     }
     d.call(Request::TerminalPrompt {
         launch_id: l.into(),
+        menu_id: None,
         prompt: None,
     })
     .await;
@@ -833,6 +836,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     // Next menu answered at the keyboard: it disappears → resolved by the terminal.
     d.call(Request::TerminalPrompt {
         launch_id: l.into(),
+        menu_id: None,
         prompt: Some(styr_core::ipc::TerminalPrompt {
             detail: "rm -rf dist".into(),
             ..menu()
@@ -848,6 +852,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     }
     d.call(Request::TerminalPrompt {
         launch_id: l.into(),
+        menu_id: None,
         prompt: None,
     })
     .await;

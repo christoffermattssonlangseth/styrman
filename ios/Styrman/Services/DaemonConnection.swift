@@ -1268,6 +1268,14 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            if let id, id.hasPrefix("permission-") {
+                let request = String(id.dropFirst("permission-".count))
+                if let key = permissionAnswers.keys.first(where: { $0.request == request }) {
+                    permissionAnswers.removeValue(forKey: key)?.failed()
+                }
+                lastError = message
+                break
+            }
             if id == "projects" {
                 projectError = message
                 if TeamAPIError.isReauthMessage(message) { needsReauth = true }

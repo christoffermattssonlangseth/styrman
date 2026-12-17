@@ -362,6 +362,7 @@ class SessionTimeline(val sessionId: String) {
                     else -> "Denied $who"
                 }
                 "timed_out" -> TIMED_OUT
+                "cancelled" -> if (k.by == "daemon") "Request closed" else "Answered $who"
                 else -> "Answered $who"
             }
         }
