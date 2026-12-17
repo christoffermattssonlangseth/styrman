@@ -178,17 +178,28 @@ pub fn resolve(scope: &Scope, raw: &str) -> Result<PathBuf> {
     if raw.contains('\0') {
         return Err(FileError::new(400, "bad path"));
     }
+    resolve_path(scope, &written)
+}
+
+/// Check a path whose base folder has already been chosen by the caller.
+pub(crate) fn resolve_path(scope: &Scope, written: &Path) -> Result<PathBuf> {
     let real = written.canonicalize().map_err(|_| FileError::not_found())?;
-    if scope.root_of(&real).is_none() {
+    check_path(scope, written, &real)?;
+    Ok(real)
+}
+
+/// Check a canonical path and the spelling through which it was requested.
+pub(crate) fn check_path(scope: &Scope, written: &Path, real: &Path) -> Result<()> {
+    if scope.root_of(real).is_none() {
         return Err(FileError::outside());
     }
     let below_home = |p: &Path| p.strip_prefix(&scope.home).map(Path::to_path_buf).ok();
-    if below_home(&real).is_some_and(|p| secret_path(&p))
-        || below_home(&written).is_some_and(|p| secret_path(&p))
+    if below_home(real).is_some_and(|p| secret_path(&p))
+        || below_home(written).is_some_and(|p| secret_path(&p))
     {
         return Err(FileError::secret());
     }
-    Ok(real)
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

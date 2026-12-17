@@ -7,14 +7,27 @@
 //! go when the session is forgotten.
 
 use crate::daemon::Daemon;
+use crate::files::{self, Scope};
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::ffi::CString;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use styr_core::event::{EventKind, EventSource};
 use styr_core::ids::SessionId;
 use styr_core::ipc::SessionUpdate;
 
 /// Largest file shown (a phone has to download it).
 pub const MAX_BYTES: u64 = 25 * 1024 * 1024;
+
+pub struct MentionedFile {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub path: PathBuf,
+}
 
 /// What a file is, by its extension: only kinds a phone can show.
 pub fn mime_of(path: &Path) -> Option<&'static str> {
@@ -155,74 +168,72 @@ impl Daemon {
 
     /// A file the session mentions or changed (a PDF, image or document), for the phone
     /// to open: `path` as written, relative to the session's folder or absolute. A
-    /// bare name not found there is looked for in its subfolders (agents often name
-    /// just the file). Not there: the folders of the other shared sessions, newest
-    /// first (a file one agent made is often talked about in another session); the
-    /// phone already sees those. Only kinds the phone can show, only inside them.
-    pub fn mentioned_file(
-        &self,
-        session: &SessionId,
-        path: &str,
-    ) -> Result<(Vec<u8>, &'static str, String)> {
-        self.mentioned_file_for(session, path, None)
-    }
-
-    /// As `mentioned_file`; with `browser` (the asking person, as the file browser
-    /// knows them), a full or `~/` path outside the sessions' folders is opened
-    /// when the file browser would open it (home or workspaces, never secrets).
+    /// bare name is also looked for below each shared session's folder, newest
+    /// first after this session. Every match must be allowed by the file browser.
     pub fn mentioned_file_for(
         &self,
         session: &SessionId,
         path: &str,
-        browser: Option<Option<&crate::policy::Person>>,
-    ) -> Result<(Vec<u8>, &'static str, String)> {
+        person: Option<&crate::policy::Person>,
+    ) -> Result<MentionedFile> {
+        self.mentioned_file_in_scope(session, path, &self.file_scope(person)?)
+    }
+
+    fn mentioned_file_in_scope(
+        &self,
+        session: &SessionId,
+        path: &str,
+        scope: &Scope,
+    ) -> Result<MentionedFile> {
         let s = self
             .summary(session)?
             .filter(|s| s.shared)
             .context("no such session")?;
         let path = path.trim().trim_start_matches("./");
-        let mime = mime_of(Path::new(path)).context("not a kind of file the phone can open")?;
         let own = s.cwd.clone().context("this session has no folder")?;
-        let mut roots = vec![own.clone()];
-        for p in self.peers(Some(&s.id))? {
-            if let Some(c) = p.cwd
-                && !roots.contains(&c)
+        let absolute = path.strip_prefix("~/").map(|rest| scope.home.join(rest));
+        let absolute = absolute.as_deref().or_else(|| {
+            let path = Path::new(path);
+            path.is_absolute().then_some(path)
+        });
+        if let Some(written) = absolute {
+            // Explicit paths may also name browsable files outside session folders.
+            // A path written inside a session folder must still resolve inside it.
+            let root = match absolute_root(&own, written)? {
+                Some(root) => Some(root),
+                None => {
+                    let mut closest = None;
+                    for peer in self.peers(Some(&s.id))?.into_iter().filter_map(|p| p.cwd) {
+                        if let Some(root) = absolute_root(&peer, written)?
+                            && closest.as_ref().is_none_or(|other: &PathBuf| {
+                                root.components().count() > other.components().count()
+                            })
+                        {
+                            closest = Some(root);
+                        }
+                    }
+                    closest
+                }
+            };
+            return DocumentCandidate::resolve(scope, written, root.as_deref())?.read(scope);
+        }
+
+        if let Some(candidate) = find_in(scope, &own, path)? {
+            return candidate.read(scope);
+        }
+        let mut searched = std::collections::HashSet::from([own.clone()]);
+        for root in self.peers(Some(&s.id))?.into_iter().filter_map(|p| p.cwd) {
+            if searched.insert(root.clone())
+                && let Some(candidate) = find_in(scope, &root, path)?
             {
-                roots.push(c);
+                return candidate.read(scope);
             }
         }
-        let in_roots = roots
-            .iter()
-            .filter_map(|r| r.canonicalize().ok())
-            .find_map(|root| find_in(&root, path));
-        let found = in_roots
-            .or_else(|| {
-                let person = browser?;
-                if !(path.starts_with('/') || path.starts_with("~/")) {
-                    return None;
-                }
-                let scope = self.file_scope(person).ok()?;
-                crate::files::resolve(&scope, path).ok()
-            })
-            .with_context(|| {
-                let here = own
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                format!("it isn't in {here} or the other shared sessions' folders")
-            })?;
-        let meta = std::fs::metadata(&found).context("not found")?;
-        if !meta.is_file() {
-            bail!("not a file");
-        }
-        if meta.len() > MAX_BYTES {
-            bail!("too big to open on the phone");
-        }
-        let name = found
+        let here = own
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".into());
-        Ok((std::fs::read(&found)?, mime, name))
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        bail!("it isn't in {here} or the other shared sessions' folders")
     }
 
     /// Remove a forgotten session's shown files.
@@ -233,40 +244,182 @@ impl Daemon {
     }
 }
 
-/// `path` inside the (canonical) folder `root`, or a bare name a few levels down;
-/// never anything outside it (symlinks resolved).
-fn find_in(root: &Path, path: &str) -> Option<PathBuf> {
-    let wanted = match path.strip_prefix("~/") {
-        Some(rest) => dirs_home()?.join(rest),
-        None => root.join(path),
-    };
-    let found = match wanted.canonicalize() {
-        Ok(p) => p,
-        Err(_) if !path.contains('/') => find_below(root, path)?,
-        Err(_) => return None,
-    };
-    found.starts_with(root).then_some(found)
+fn absolute_root(root: &Path, written: &Path) -> Result<Option<PathBuf>> {
+    match root.canonicalize() {
+        Ok(real) if written.starts_with(root) || written.starts_with(&real) => Ok(Some(real)),
+        Err(error) if written.starts_with(root) => {
+            Err(error).context("can't resolve session folder")
+        }
+        _ => Ok(None),
+    }
 }
 
-fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+fn find_in(scope: &Scope, root: &Path, path: &str) -> Result<Option<DocumentCandidate>> {
+    let written = root.join(path);
+    match written.symlink_metadata() {
+        Ok(_) => {
+            let real_root = root
+                .canonicalize()
+                .context("can't resolve session folder")?;
+            return DocumentCandidate::resolve(scope, &written, Some(&real_root)).map(Some);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("can't inspect document"),
+    }
+    if path.contains('/') {
+        return Ok(None);
+    }
+    match root.canonicalize() {
+        Ok(real_root) => Ok(find_below(root, path, |written| {
+            DocumentCandidate::resolve(scope, written, Some(&real_root)).ok()
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("can't resolve session folder"),
+    }
+}
+
+struct DocumentCandidate {
+    path: PathBuf,
+    root: Option<PathBuf>,
+    metadata: Metadata,
+}
+
+impl DocumentCandidate {
+    fn resolve(scope: &Scope, written: &Path, root: Option<&Path>) -> Result<Self> {
+        let path =
+            files::resolve_path(scope, written).map_err(|error| anyhow::anyhow!("{error}"))?;
+        if root.is_some_and(|root| !path.starts_with(root)) {
+            bail!("that's outside the session folder");
+        }
+        mime_of(&path).context("not a kind of file the phone can open")?;
+        let metadata = path.symlink_metadata().context("can't inspect document")?;
+        if !metadata.is_file() {
+            bail!("not a file");
+        }
+        Ok(Self {
+            path,
+            root: root.map(Path::to_path_buf),
+            metadata,
+        })
+    }
+
+    fn read(self, scope: &Scope) -> Result<MentionedFile> {
+        let file = open_without_symlinks(&self.path).context("can't open document")?;
+        let metadata = file.metadata()?;
+        let path = opened_path(&file).context("can't locate opened document")?;
+        if !metadata.is_file()
+            || metadata.dev() != self.metadata.dev()
+            || metadata.ino() != self.metadata.ino()
+        {
+            bail!("document changed while opening it");
+        }
+        files::check_path(scope, &self.path, &path).map_err(|error| anyhow::anyhow!("{error}"))?;
+        if self.root.is_some_and(|root| !path.starts_with(root)) {
+            bail!("that's outside the session folder");
+        }
+        let mime = mime_of(&path).context("not a kind of file the phone can open")?;
+        if metadata.len() > MAX_BYTES {
+            bail!("too big to open on the phone");
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            bail!("too big to open on the phone");
+        }
+        Ok(MentionedFile { bytes, mime, path })
+    }
+}
+
+// Open one component at a time relative to its already-open parent. Applying
+// O_NOFOLLOW only to a full pathname would leave its parent directories exposed.
+fn open_without_symlinks(path: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    const SEARCH: libc::c_int = libc::O_PATH;
+    #[cfg(target_os = "macos")]
+    const SEARCH: libc::c_int = libc::O_SEARCH;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const SEARCH: libc::c_int = libc::O_RDONLY;
+    const DIR_FLAGS: libc::c_int = SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+
+    let mut parts = path.components().peekable();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(io::Error::other("expected an absolute path"));
+    }
+    let mut parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(DIR_FLAGS)
+        .open("/")?;
+    while let Some(Component::Normal(name)) = parts.next() {
+        let name = CString::new(name.as_bytes())?;
+        let flags = if parts.peek().is_some() {
+            DIR_FLAGS
+        } else {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK
+        };
+        // SAFETY: parent is live, name is NUL-terminated, and no flags create a file.
+        let fd =
+            unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor owned by this function.
+        let opened = unsafe { File::from_raw_fd(fd) };
+        if parts.peek().is_none() {
+            return Ok(opened);
+        }
+        parent = opened;
+    }
+    Err(io::Error::other("expected a canonical file path"))
+}
+
+#[cfg(target_os = "macos")]
+fn opened_path(file: &File) -> io::Result<PathBuf> {
+    use std::ffi::OsStr;
+
+    let mut path = [0u8; libc::MAXPATHLEN as usize];
+    // SAFETY: F_GETPATH expects a writable MAXPATHLEN buffer and a live descriptor.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = path
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| io::Error::other("unterminated file path"))?;
+    Ok(PathBuf::from(OsStr::from_bytes(&path[..end])))
+}
+
+#[cfg(target_os = "linux")]
+fn opened_path(file: &File) -> io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn opened_path(_file: &File) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "can't locate an open file on this platform",
+    ))
 }
 
 /// The newest file called `name` a few levels below `root`, skipping hidden folders
 /// and build output; gives up after a few thousand entries.
-fn find_below(root: &Path, name: &str) -> Option<PathBuf> {
+fn find_below(
+    root: &Path,
+    name: &str,
+    candidate: impl Fn(&Path) -> Option<DocumentCandidate>,
+) -> Option<DocumentCandidate> {
     const SKIP: [&str; 5] = ["node_modules", "target", "build", "DerivedData", "venv"];
     let mut todo = vec![(root.to_path_buf(), 0)];
     let mut seen = 0;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    while let Some((dir, depth)) = todo.pop() {
+    let mut best = None;
+    'search: while let Some((dir, depth)) = todo.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for e in entries.flatten() {
             seen += 1;
             if seen > 5000 {
-                return best.map(|(_, p)| p);
+                break 'search;
             }
             let n = e.file_name();
             let n = n.to_string_lossy();
@@ -275,18 +428,20 @@ fn find_below(root: &Path, name: &str) -> Option<PathBuf> {
                 if depth < 4 && !n.starts_with('.') && !SKIP.contains(&n.as_ref()) {
                     todo.push((e.path(), depth + 1));
                 }
-            } else if n == name {
+            } else if n == name
+                && let Some(document) = candidate(&e.path())
+            {
                 let at = e
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::UNIX_EPOCH);
                 if best.as_ref().is_none_or(|(t, _)| at > *t) {
-                    best = Some((at, e.path()));
+                    best = Some((at, document));
                 }
             }
         }
     }
-    best.and_then(|(_, p)| p.canonicalize().ok())
+    best.map(|(_, document)| document)
 }
 
 #[cfg(test)]
@@ -337,14 +492,21 @@ mod tests {
     }
 
     /// A PDF a reply names opens on the phone: by its path, or by its bare name from
-    /// a subfolder; nothing outside the session's folder, nothing but PDFs and images.
+    /// a subfolder, within the shared folders and the reader's scope.
     #[test]
     fn a_mentioned_pdf_opens_and_nothing_else_does() {
         use crate::store::Store;
         use styr_core::ids::{AgentKind, NativeSessionRef};
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("skrivbok");
+        let home = tmp.path().canonicalize().unwrap();
+        let repo = home.join("skrivbok");
+        let other = home.join("styrman");
+        let scope = Scope {
+            home,
+            roots: vec![repo.clone(), other.clone()],
+        };
+        let open = |session, path| d.mentioned_file_in_scope(session, path, &scope);
         std::fs::create_dir_all(repo.join("out")).unwrap();
         std::fs::write(repo.join("out/BOOK.pdf"), b"%PDF-1.7").unwrap();
         std::fs::write(repo.join("notes.txt"), b"notes").unwrap();
@@ -355,55 +517,79 @@ mod tests {
         up.cwd = Some(repo.clone());
         d.ingest(&up, EventSource::Daemon, vec![]).unwrap();
         let s = d.set_sharing(&native, false).unwrap();
-        assert!(d.mentioned_file(&s, "out/BOOK.pdf").is_err(), "not shared");
+        assert!(open(&s, "out/BOOK.pdf").is_err(), "not shared");
         d.set_sharing(&native, true).unwrap();
 
-        let (bytes, mime, name) = d.mentioned_file(&s, "./out/BOOK.pdf").unwrap();
-        assert_eq!(
-            (bytes.as_slice(), mime, name.as_str()),
-            (&b"%PDF-1.7"[..], "application/pdf", "BOOK.pdf")
-        );
-        assert_eq!(
-            d.mentioned_file(&s, "BOOK.pdf").unwrap().2,
-            "BOOK.pdf",
-            "found by name"
-        );
         let abs = repo.join("out/BOOK.pdf");
-        assert!(
-            d.mentioned_file(&s, abs.to_str().unwrap()).is_ok(),
-            "absolute, inside"
-        );
-        assert!(d.mentioned_file(&s, "notes.txt").is_ok(), "a document");
-        assert!(
-            d.mentioned_file(&s, ".env").is_err(),
-            "not a kind the phone opens"
-        );
-        assert!(
-            d.mentioned_file(&s, "../outside.pdf").is_err(),
-            "outside the folder"
-        );
+        let file = open(&s, "./out/BOOK.pdf").unwrap();
+        assert_eq!(file.bytes, b"%PDF-1.7");
+        assert_eq!(file.mime, "application/pdf");
+        assert_eq!(file.path, abs);
+        assert_eq!(open(&s, "BOOK.pdf").unwrap().path, abs, "found by name");
+        assert!(open(&s, abs.to_str().unwrap()).is_ok(), "absolute, inside");
+        assert!(open(&s, "notes.txt").is_ok(), "a document");
+        assert!(open(&s, ".env").is_err(), "blocked by the browser");
+        assert!(open(&s, "../outside.pdf").is_err(), "outside the folder");
         let out = tmp.path().join("outside.pdf");
-        assert!(d.mentioned_file(&s, out.to_str().unwrap()).is_err());
-        assert!(d.mentioned_file(&s, "nope.pdf").is_err());
+        assert!(open(&s, out.to_str().unwrap()).is_err());
+        assert!(open(&s, "nope.pdf").is_err());
 
         // Named in another shared session (one in another folder): found there.
-        let other = tmp.path().join("styrman");
         std::fs::create_dir_all(&other).unwrap();
         let native2 = NativeSessionRef::new(AgentKind::Claude, "m");
         let mut up2 = SessionUpdate::for_native(native2.clone());
         up2.cwd = Some(other.clone());
         d.ingest(&up2, EventSource::Daemon, vec![]).unwrap();
         let s2 = d.set_sharing(&native2, true).unwrap();
-        assert_eq!(d.mentioned_file(&s2, "BOOK.pdf").unwrap().2, "BOOK.pdf");
+        assert_eq!(open(&s2, "BOOK.pdf").unwrap().path, abs);
         assert!(
-            d.mentioned_file(&s2, "../outside.pdf").is_err(),
+            open(&s2, "../outside.pdf").is_err(),
             "still nothing outside"
         );
         d.set_sharing(&native, false).unwrap();
         assert!(
-            d.mentioned_file(&s2, "BOOK.pdf").is_err(),
+            open(&s2, "BOOK.pdf").is_err(),
             "not once that session isn't shared"
         );
+    }
+
+    #[test]
+    fn a_replaced_recursive_candidate_is_refused() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        for replacement in ["file", "symlink", "ancestor"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().canonicalize().unwrap();
+            let repo = home.join("repo");
+            let output = repo.join("output");
+            let outside = home.join("outside");
+            fs::create_dir_all(&output).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let report = output.join("report.pdf");
+            let other = outside.join("report.pdf");
+            fs::write(&report, b"original").unwrap();
+            fs::write(&other, b"replacement").unwrap();
+            let scope = Scope {
+                home,
+                roots: vec![repo.clone()],
+            };
+            let candidate = find_in(&scope, &repo, "report.pdf").unwrap().unwrap();
+
+            // Replace the selected name or its parent before opening the candidate.
+            if replacement == "ancestor" {
+                fs::rename(&output, repo.join("saved-output")).unwrap();
+                symlink(&outside, &output).unwrap();
+            } else {
+                fs::rename(&report, output.join("saved.pdf")).unwrap();
+                if replacement == "symlink" {
+                    symlink(&other, &report).unwrap();
+                } else {
+                    fs::copy(&other, &report).unwrap();
+                }
+            }
+            assert!(candidate.read(&scope).is_err(), "{replacement}");
+        }
     }
 
     #[test]

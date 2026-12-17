@@ -1387,30 +1387,43 @@ async fn mentioned_file(
     axum::extract::Query(q): axum::extract::Query<MentionedQuery>,
 ) -> Response {
     let session = SessionId::from(session.as_str());
-    let person = match authed(&st, &headers, Need::Read, Some(&session)) {
-        Ok((_, person)) => person,
+    let (device, person) = match authed(&st, &headers, Need::Read, Some(&session)) {
+        Ok(a) => a,
         Err(r) => return r,
     };
     let daemon = st.daemon.clone();
+    let who = person.clone();
     let found = tokio::task::spawn_blocking(move || {
-        daemon.mentioned_file_for(&session, &q.path, Some(person.as_ref()))
+        daemon.mentioned_file_for(&session, &q.path, who.as_ref())
     })
     .await;
-    match found {
-        Ok(Ok((bytes, mime, name))) => (
-            [
-                (axum::http::header::CONTENT_TYPE, mime.to_owned()),
-                (
-                    axum::http::header::CONTENT_DISPOSITION,
-                    format!("inline; filename=\"{}\"", name.replace('"', "")),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Ok(Err(e)) => error(StatusCode::NOT_FOUND, &format!("{e:#}")),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read it"),
-    }
+    let file = match found {
+        Ok(Ok(file)) => file,
+        Ok(Err(e)) => return error(StatusCode::NOT_FOUND, &format!("{e:#}")),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read it"),
+    };
+    audit_as(
+        &st.daemon,
+        &device,
+        person.as_ref(),
+        AuditEntry::new(AuditKind::FileOpen, format!("opened {}", file.path.display())),
+    );
+    let name = file
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, file.mime.to_owned()),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("inline; filename=\"{}\"", name.replace('"', "")),
+            ),
+        ],
+        file.bytes,
+    )
+        .into_response()
 }
 
 #[derive(serde::Deserialize)]
