@@ -14,6 +14,11 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// Resolve a batch that might already have reached its agent.
+    ReviewPrompt {
+        batch: String,
+        retry: bool,
+    },
     /// Answer a pending permission with one of its `PermissionOption::id`s.
     ResolvePermission {
         request: RequestId,

@@ -461,6 +461,7 @@ final class DaemonConnection {
         let id: UUID
         let text: String
         let unconfirmed: Bool
+        let failed: String?
     }
 
     /// Each machine's outbox apart (session ids are unique, but one machine's
@@ -469,15 +470,21 @@ final class DaemonConnection {
     /// Before several machines: the one Mac's outbox.
     private static let oldOutboxKey = "outbox"
 
-    /// Keep each prompt on disk until the Mac acknowledges or refuses it.
+    /// Keep each prompt on disk until the Mac takes responsibility for it or refuses it permanently.
     func saveOutbox() {
         #if DEBUG
         if isFixture { return }
         #endif
         guard let key = outboxKey else { return }
-        let all = timelines.flatMap { sid, tl in
-            tl.pending.filter { !$0.queued && !$0.delivered && $0.failed == nil }
-                .map { Unsent(session: sid, id: $0.id, text: $0.text, unconfirmed: !$0.outbox) }
+        let all: [Unsent] = timelines.flatMap { sid, tl in
+            tl.pending.compactMap { prompt in
+                guard prompt.reviewBatch == nil && !prompt.queued && !prompt.delivered else { return nil }
+                if let failure = prompt.failed, !failure.hasPrefix("Couldn't save the prompt. Try again.") {
+                    return nil
+                }
+                return Unsent(session: sid, id: prompt.id, text: prompt.text,
+                              unconfirmed: !prompt.outbox, failed: prompt.failed)
+            }
         }
         if all.isEmpty {
             outboxDefaults.removeObject(forKey: key)
@@ -495,12 +502,21 @@ final class DaemonConnection {
         }
         guard let data = defaults.data(forKey: key),
               let all = try? JSONDecoder().decode([Unsent].self, from: data) else { return }
-        for u in all { timeline(for: u.session).restore(id: u.id, text: u.text, unconfirmed: u.unconfirmed) }
+        for u in all {
+            timeline(for: u.session).restore(id: u.id, text: u.text, unconfirmed: u.unconfirmed, failed: u.failed)
+        }
     }
 
     /// Take a message off the phone (Dismiss).
     func dismissPending(session: String, _ id: UUID) {
-        timeline(for: session).dismissUnconfirmed(id)
+        let tl = timeline(for: session)
+        if let batch = tl.promptReviewBatch(for: id) {
+            if state == .connected && tl.isLive {
+                send(.reviewPrompt(session: session, batch: batch, retry: false))
+            }
+            return
+        }
+        tl.dismissUnconfirmed(id)
         saveOutbox()
     }
 
@@ -644,6 +660,7 @@ final class DaemonConnection {
         for tl in timelines.values {
             tl.isLive = false
             tl.loadingEarlier = false
+            tl.applyPromptReviews([])
             tl.markInFlightUnconfirmed()
         }
         saveOutbox()
@@ -1138,6 +1155,9 @@ final class DaemonConnection {
         case .promptDelivered(let sid, let text, let id):
             timelines[sid]?.markDelivered(text, id: id)
             saveOutbox()
+        case .promptReviews(let sid, let reviews):
+            timeline(for: sid).applyPromptReviews(reviews)
+            saveOutbox()
         case .usage(let providers, let budget):
             usage = providers
             self.budget = budget
@@ -1264,7 +1284,7 @@ final class DaemonConnection {
             usageStarts.insert(start, at: 0)
         case .sessionStarting(let sid):
             // Open it right away; it fills in as the agent starts.
-            if let p = startPrompt { timeline(for: sid).addPending(p); startPrompt = nil }
+            if let p = startPrompt { timeline(for: sid).addStartupPending(p); startPrompt = nil }
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
@@ -2713,7 +2733,12 @@ final class DaemonConnection {
     @discardableResult
     func retryPrompt(session: String, _ id: UUID) -> Bool {
         let tl = timeline(for: session)
-        guard state == .connected, tl.isLive, let p = tl.prepareRetry(id) else { return false }
+        guard state == .connected, tl.isLive else { return false }
+        if let batch = tl.promptReviewBatch(for: id) {
+            send(.reviewPrompt(session: session, batch: batch, retry: true))
+            return true
+        }
+        guard let p = tl.prepareRetry(id) else { return false }
         saveOutbox()
         transmit(session: session, tl, p)
         return true

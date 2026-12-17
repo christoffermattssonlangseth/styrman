@@ -37,6 +37,7 @@ pub enum BusMsg {
     UsageQueueChanged,
     BriefsChanged,
     PipelineWake,
+    PromptReviewsChanged(SessionId),
     /// A persisted event of a shared session.
     Event(Event),
     /// A session's summary (status, metadata, sharing) may have changed.
@@ -475,21 +476,15 @@ impl Daemon {
         Ok((daemon, stale_checks))
     }
 
-    /// Prompts from the phone waiting for their agent survive a restart: put back
-    /// the ones kept from before (for sessions still shared and running), then keep
-    /// every change to the queues. A writer thread does the keeping, so a queue
-    /// never waits on the store.
-    fn keep_queues(self: &Arc<Self>) -> Result<()> {
-        let kept = self.lock().store.queued_prompts()?;
-        let mut stale = std::collections::HashSet::new();
-        let mut back = std::collections::HashSet::new();
-        for (session, queue, p) in kept {
-            // Kept in both queues (moved between them as styrd stopped): once.
-            if let Some(id) = &p.id
-                && !back.insert((session.clone(), id.clone()))
-            {
-                continue;
-            }
+    /// Rebuild the in-memory queues from the prompts still awaiting pickup.
+    fn keep_queues(&self) -> Result<()> {
+        let kept = {
+            let g = self.lock();
+            g.store.reconcile_prompt_queues()?;
+            g.store.queued_prompts()?
+        };
+        let mut stale = HashSet::new();
+        for (session, queue, prompt) in kept {
             let open = {
                 let g = self.lock();
                 g.store.session(&session)?.is_some_and(|s| s.shared)
@@ -498,60 +493,28 @@ impl Daemon {
                         .is_none_or(|t| t.status() != styr_core::SessionStatus::Done)
             };
             if !open {
-                stale.insert((session, queue));
+                stale.insert(session);
                 continue;
             }
-            let id = p.id.clone();
-            let n = if queue == "cache" {
-                self.restore_cache_prompt(&session, p)
-            } else if queue == "terminal" {
-                self.terminals.enqueue(&session, p)
-            } else {
-                match self.prompts.submit(&session, p) {
+            let id = prompt.id.clone();
+            let position = match queue.as_str() {
+                "cache" => self.restore_cache_prompt(&session, prompt),
+                "terminal" => self.terminals.enqueue(&session, prompt),
+                _ => match self.prompts.submit(&session, prompt) {
                     crate::prompts::Delivery::Queued(n) => n,
-                    crate::prompts::Delivery::Delivered => 0,
-                }
+                    crate::prompts::Delivery::Delivered => unreachable!("no hooks at startup"),
+                },
             };
             if let Some(id) = id {
                 self.prompts
-                    .remember(&session, &id, crate::prompts::Delivery::Queued(n.max(1)));
+                    .remember(&session, &id, crate::prompts::Delivery::Queued(position));
             }
         }
-        {
-            let mut g = self.lock();
-            for (session, queue) in &stale {
-                g.store.save_queue(session, queue, &[])?;
-            }
+        let g = self.lock();
+        for session in stale {
+            g.store.clear_queued_prompts(&session)?;
         }
-        let (tx, rx) = std::sync::mpsc::channel::<crate::prompts::QueueWrite>();
-        self.prompts.saver.connect(tx.clone());
-        self.terminals.saver.connect(tx);
-        let weak = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("styrd-queues".into())
-            .spawn(move || {
-                for msg in rx {
-                    match msg {
-                        crate::prompts::QueueWrite::Save(q) => {
-                            let Some(d) = weak.upgrade() else { break };
-                            if let Err(e) =
-                                d.lock().store.save_queue(&q.session, q.queue, &q.prompts)
-                            {
-                                tracing::warn!(session = %q.session, "couldn't keep the prompt queue: {e:#}");
-                            }
-                        }
-                        crate::prompts::QueueWrite::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            })?;
         Ok(())
-    }
-
-    /// Before stopping: every change to the queues so far is in the store.
-    pub fn flush_queues(&self) {
-        self.prompts.saver.flush();
     }
 
     pub fn adapter(&self, agent: AgentKind) -> Option<&Arc<dyn AgentAdapter>> {
@@ -763,6 +726,16 @@ impl Daemon {
         }
         // A prompt we typed into the terminal for the phone comes back as a normal
         // UserPromptSubmit: attribute it to the phone.
+        let wake = if hook.agent == AgentKind::Claude && hook.event == "UserPromptSubmit" {
+            match hook.payload["prompt"].as_str() {
+                Some(text) if text.contains("Stop hook blocking error") => {
+                    self.claim_hook_prompt(&view.id, text)?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut attributed = Vec::with_capacity(events.len());
         for mut e in events {
             if let EventKind::UserMessage {
@@ -771,7 +744,7 @@ impl Daemon {
                 prompt_id,
             } = &mut e
                 && *origin == styr_core::event::Origin::Terminal
-                && let Some(p) = self.terminals.claim_typed(&view.id, text)
+                && let Some(p) = self.claim_terminal_prompt(&view.id, text)?
             {
                 if !p.parts.is_empty() {
                     attributed.extend(p.into_parts().into_iter().map(|p| EventKind::UserMessage {
@@ -794,6 +767,18 @@ impl Daemon {
                 }
             }
             attributed.push(e);
+        }
+        if let Some(prompt) = wake {
+            attributed.extend(
+                prompt
+                    .into_parts()
+                    .into_iter()
+                    .map(|p| EventKind::UserMessage {
+                        text: p.text,
+                        origin: styr_core::event::Origin::Remote(p.device),
+                        prompt_id: p.id,
+                    }),
+            );
         }
         let mut events = attributed;
         let options_for = |request: &styr_core::ids::RequestId| {
@@ -962,14 +947,11 @@ impl Daemon {
                     }
                     tracing::info!(session = %view.id, "delivering a prompt from the phone");
                     let text = p.text.clone();
-                    let mut ev = vec![EventKind::TurnStarted { turn: None }];
-                    ev.extend(p.into_parts().into_iter().map(|p| EventKind::UserMessage {
-                        text: p.text,
-                        origin: styr_core::event::Origin::Remote(p.device),
-                        prompt_id: p.id,
-                    }));
-                    self.ingest(&SessionUpdate::for_native(native), EventSource::Daemon, ev)?;
-                    HookDecision::Prompt(text)
+                    if self.offer_hook_prompt(&view.id, p) {
+                        HookDecision::Prompt(text)
+                    } else {
+                        HookDecision::PassThrough
+                    }
                 }
                 None => HookDecision::PassThrough,
             });
@@ -2330,6 +2312,225 @@ impl Daemon {
             .contains_key(device)
     }
 
+    pub(crate) fn deliver_terminal_prompt(&self, session: &SessionId, idle: bool) -> bool {
+        // Queue transfers acquire these locks in the same order.
+        let _delivery = self
+            .terminals
+            .delivery_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
+        self.terminals
+            .try_deliver_locked(session, idle, Some(&mut g.store))
+    }
+
+    fn offer_hook_prompt(&self, session: &SessionId, prompt: crate::prompts::QueuedPrompt) -> bool {
+        let result = self
+            .lock()
+            .store
+            .mark_prompt_dispatch(session, "hook", &prompt);
+        match result {
+            Ok(batch) => {
+                if batch.is_none() {
+                    self.prompts.offer(session, prompt);
+                }
+                self.schedule_prompt_review(session);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%session, %error, "could not record background prompt offer");
+                let waiting = {
+                    let g = self.lock();
+                    prompt
+                        .into_parts()
+                        .into_iter()
+                        .filter(|part| {
+                            part.key
+                                .as_deref()
+                                .is_none_or(|key| g.store.waiting_key(session, key).unwrap_or(true))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if !waiting.is_empty() {
+                    self.prompts
+                        .requeue_front(session, crate::prompts::QueuedPrompt::combine(waiting));
+                }
+                false
+            }
+        }
+    }
+
+    pub(crate) fn schedule_prompt_review(&self, session: &SessionId) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let bus = self.bus.clone();
+            let session = session.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(crate::prompts::PICKUP_GRACE).await;
+                let _ = bus.send(BusMsg::PromptReviewsChanged(session));
+                let _ = bus.send(BusMsg::PipelineWake);
+            });
+        }
+    }
+
+    pub(crate) fn has_active_prompt_offer(&self, session: &SessionId) -> bool {
+        self.prompts.has_offered(session)
+            || self
+                .lock()
+                .store
+                .active_prompt_dispatch(session)
+                .unwrap_or(true)
+    }
+
+    fn has_pending_prompt_work(&self, session: &SessionId) -> bool {
+        self.prompts.queued(session) != 0
+            || self.terminals.has_pending_prompt(session)
+            || self.prompts.has_offered(session)
+            // While a StopWait is receiving its channel value, the durable row
+            // still counts as waiting until the offer is recorded.
+            || self.lock().store.waiting_or_active_prompt(session).unwrap_or(true)
+    }
+
+    fn claim_prompt_dispatch(
+        &self,
+        session: &SessionId,
+        route: &str,
+        matches: impl Fn(&crate::prompts::QueuedPrompt, bool) -> bool,
+    ) -> Result<Option<crate::prompts::QueuedPrompt>> {
+        let mut g = self.lock();
+        let offers = g.store.prompt_dispatches(session)?;
+        let mut offers = offers
+            .into_iter()
+            .filter(|offer| offer.route == route)
+            .collect::<Vec<_>>();
+        let index = offers
+            .iter()
+            .position(|offer| matches(&offer.prompt, false))
+            .or_else(|| offers.iter().position(|offer| matches(&offer.prompt, true)));
+        let Some(index) = index else { return Ok(None) };
+        let offer = offers.swap_remove(index);
+        g.store.finish_prompt_dispatch(session, &offer.batch)?;
+        drop(g);
+        if offer.needs_review(now_ms()) {
+            let _ = self.bus.send(BusMsg::PromptReviewsChanged(session.clone()));
+        }
+        Ok(Some(offer.prompt))
+    }
+
+    fn claim_hook_prompt(
+        &self,
+        session: &SessionId,
+        text: &str,
+    ) -> Result<Option<crate::prompts::QueuedPrompt>> {
+        Ok(self
+            .claim_prompt_dispatch(session, "hook", |prompt, wrapped| {
+                !wrapped && prompt.matches_wake(text)
+            })?
+            .or_else(|| self.prompts.claim_wake(session, text)))
+    }
+
+    fn claim_terminal_prompt(
+        &self,
+        session: &SessionId,
+        text: &str,
+    ) -> Result<Option<crate::prompts::QueuedPrompt>> {
+        Ok(self
+            .claim_prompt_dispatch(session, "terminal", |prompt, wrapped| {
+                crate::terminals::terminal_prompt_matches(&prompt.text, text, wrapped)
+            })?
+            .or_else(|| self.terminals.claim_typed(session, text)))
+    }
+
+    fn cancel_queued_prompt(&self, session: &SessionId, id: &str) -> Result<()> {
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
+        let result = g.store.cancel_prompt(session, id);
+        self.terminals.remove_prompt(session, id);
+        self.prompts.remove_prompt(session, id);
+        result
+    }
+
+    pub(crate) fn prompt_confirmed(&self, session: &SessionId, id: &str) -> bool {
+        self.lock()
+            .store
+            .prompt_delivered(session, id)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn prompt_reviews(
+        &self,
+        session: &SessionId,
+    ) -> Result<Vec<styr_core::phone::PromptReview>> {
+        let g = self.lock();
+        if !g.store.session(session)?.is_some_and(|s| s.shared) {
+            return Ok(vec![]);
+        }
+        let now = now_ms();
+        Ok(g.store
+            .prompt_dispatches(session)?
+            .into_iter()
+            .filter(|offer| offer.needs_review(now))
+            .map(|offer| styr_core::phone::PromptReview {
+                batch: offer.batch,
+                prompt_ids: offer
+                    .prompt
+                    .members()
+                    .iter()
+                    .filter_map(|p| p.id.clone())
+                    .collect(),
+                includes_anonymous: offer.prompt.members().iter().any(|p| p.id.is_none()),
+                text: offer.prompt.text,
+            })
+            .collect())
+    }
+
+    pub(crate) fn review_prompt(
+        &self,
+        session: &SessionId,
+        batch: &str,
+        retry: bool,
+    ) -> Result<()> {
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
+        let record = g
+            .store
+            .session(session)?
+            .filter(|s| s.shared)
+            .context("unknown session")?;
+        anyhow::ensure!(
+            g.trackers
+                .get(session)
+                .is_none_or(|t| t.status() != styr_core::SessionStatus::Done),
+            "the session has ended"
+        );
+        let offer = g
+            .store
+            .prompt_dispatches(session)?
+            .into_iter()
+            .find(|offer| offer.batch == batch && offer.needs_review(now_ms()))
+            .context("this prompt no longer needs review")?;
+
+        if retry {
+            let terminal = self.terminals.is_live(session)
+                || (record.native.agent != AgentKind::Claude && offer.route == "terminal");
+            let queue = if terminal { "terminal" } else { "hook" };
+            g.store.retry_prompt_dispatch(session, batch, queue)?;
+            let parts = offer.prompt.into_parts();
+            if terminal {
+                for part in parts {
+                    self.terminals.enqueue(session, part);
+                }
+                drop(g);
+                self.pump_terminal(session);
+            } else {
+                self.prompts.submit_many(session, parts);
+            }
+        } else {
+            g.store.finish_prompt_dispatch(session, batch)?;
+        }
+        let _ = self.bus.send(BusMsg::PromptReviewsChanged(session.clone()));
+        Ok(())
+    }
+
     /// A prompt typed on the phone for a shared session.
     pub fn send_prompt(
         &self,
@@ -2343,6 +2544,21 @@ impl Daemon {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(key) = id.as_deref() {
             return self.prompts.once(session, key, || {
+                {
+                    let g = self.lock();
+                    if g.store
+                        .prompt_pending(session, key)
+                        .context(crate::prompts::SAVE_ERROR)?
+                    {
+                        return Ok(crate::prompts::Delivery::Queued(1));
+                    }
+                    if g.store
+                        .prompt_delivered(session, key)
+                        .context(crate::prompts::SAVE_ERROR)?
+                    {
+                        return Ok(crate::prompts::Delivery::Delivered);
+                    }
+                }
                 self.send_phone_prompt(session, text, device, id.clone())
             });
         }
@@ -2372,6 +2588,32 @@ impl Daemon {
         self.send_user_prompt(session, text, device, id)
     }
 
+    pub(crate) fn enqueue_terminal_prompt(
+        &self,
+        session: &SessionId,
+        mut prompt: crate::prompts::QueuedPrompt,
+    ) -> Result<usize> {
+        let g = self.lock();
+        Self::persist_prompt(&g, session, "terminal", &mut prompt)?;
+        Ok(self.terminals.enqueue(session, prompt))
+    }
+
+    fn persist_prompt(
+        inner: &Inner,
+        session: &SessionId,
+        queue: &str,
+        prompt: &mut crate::prompts::QueuedPrompt,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            inner
+                .trackers
+                .get(session)
+                .is_none_or(|t| t.status() != styr_core::SessionStatus::Done),
+            "the session has ended"
+        );
+        inner.store.enqueue_prompt(session, queue, prompt)
+    }
+
     fn send_prompt_once(
         &self,
         session: &SessionId,
@@ -2391,33 +2633,19 @@ impl Daemon {
             summary.accepts_prompts,
             "This session wasn't started through Styrman, so it can't take messages from the phone. Start it again in a new terminal tab after `styr setup`."
         );
-        let prompt = crate::prompts::QueuedPrompt {
-            parts: vec![],
-            text: text.to_owned(),
-            device: device.clone(),
-            id: id.clone(),
-        };
-        if self.terminals.is_live(session) {
-            // Runs inside `styr claude`: type it into the terminal (when it's safe).
-            let n = self.terminals.enqueue(session, prompt);
-            let typed = n == 1 && self.pump_terminal(session);
-            let delivery = if typed {
+        let mut prompt = crate::prompts::QueuedPrompt::new(text, device, id);
+        let delivery = if self.terminals.is_live(session) {
+            let position = self.enqueue_terminal_prompt(session, prompt)?;
+            if position == 1 && self.pump_terminal(session) {
                 crate::prompts::Delivery::Delivered
             } else {
-                crate::prompts::Delivery::Queued(n)
-            };
-            tracing::info!(%session, ?delivery, "prompt from the phone (terminal)");
-            return Ok(delivery);
-        }
-        let delivery = self.prompts.submit(
-            session,
-            crate::prompts::QueuedPrompt {
-                parts: vec![],
-                text: text.to_owned(),
-                device,
-                id,
-            },
-        );
+                crate::prompts::Delivery::Queued(position)
+            }
+        } else {
+            let g = self.lock();
+            Self::persist_prompt(&g, session, "hook", &mut prompt)?;
+            self.prompts.submit(session, prompt)
+        };
         tracing::info!(%session, ?delivery, "prompt from the phone");
         Ok(delivery)
     }
@@ -2920,15 +3148,24 @@ impl Daemon {
     /// (here and on disk); prompts waiting to be typed go to its Stop hook instead.
     fn unlink_terminal(&self, session: &SessionId) -> Result<()> {
         let launch = self.terminals.launch_of(session);
-        // Into the hook's queue first, then out of the terminal's: kept on disk in
-        // that order, a crash between can't lose them (a copy kept twice is put back once).
-        let waiting = self.terminals.queued(session);
-        for p in &waiting {
-            self.prompts.submit(session, p.clone());
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _delivery = self
+            .terminals
+            .delivery_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        {
+            let g = self.lock();
+            g.store
+                .move_prompt_queue(session, "terminal", "hook", None)?;
         }
-        self.terminals.unlink(session);
+        let waiting = self.terminals.unlink(session);
+        let n = waiting.len();
+        for prompt in waiting {
+            self.prompts.submit(session, prompt);
+        }
         self.lock().store.clear_launch(session)?;
-        tracing::info!(%session, ?launch, n = waiting.len(), "session is not in its terminal; unlinked");
+        tracing::info!(%session, ?launch, n, "session is not in its terminal; unlinked");
         Ok(())
     }
 

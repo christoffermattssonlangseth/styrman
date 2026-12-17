@@ -659,6 +659,39 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 }
 
 @Suite @MainActor struct SendConfirmationTests {
+    @Test func possiblyDeliveredBatchRequiresExplicitReview() throws {
+        let timeline = SessionTimeline(sessionId: "S")
+        let first = timeline.addPending("first")
+        timeline.markUnconfirmed(first)
+        let json = #"{"type":"prompt_reviews","session":"S","reviews":[{"batch":"offer","text":"first\n\nsecond","prompt_ids":["\#(first.uuidString)"]}]}"#
+        guard case .promptReviews(_, let reviews) = try decode(ServerMsg.self, json) else {
+            Issue.record("expected prompt review")
+            return
+        }
+        timeline.applyPromptReviews(reviews)
+        #expect(timeline.pending.count == 1)
+        #expect(timeline.pending.first?.reviewBatch == "offer")
+        timeline.markInFlightUnconfirmed()
+        #expect(timeline.takeResendable().isEmpty)
+        timeline.applyPromptReviews([])
+        #expect(timeline.pending.isEmpty)
+    }
+
+    @Test func acceptedStartupPromptStaysOffTheResendQueue() throws {
+        let timeline = SessionTimeline(sessionId: "S")
+        timeline.addStartupPending("start this")
+        timeline.markInFlightUnconfirmed()
+        #expect(timeline.takeResendable().isEmpty)
+        let json = #"{"type":"prompt_reviews","session":"S","reviews":[{"batch":"startup","text":"start this","prompt_ids":[],"includes_anonymous":true}]}"#
+        guard case .promptReviews(_, let reviews) = try decode(ServerMsg.self, json) else {
+            Issue.record("expected startup prompt review")
+            return
+        }
+        timeline.applyPromptReviews(reviews)
+        #expect(timeline.pending.count == 1)
+        #expect(timeline.pending.first?.reviewBatch == "startup")
+    }
+
     @Test func timeoutTargetsTheOriginalSendAndLateConfirmationClearsIt() {
         let t = SessionTimeline(sessionId: "S")
         let first = t.addPending("hello")

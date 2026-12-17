@@ -350,6 +350,8 @@ final class SessionTimeline {
         var outbox = false
         /// Why the Mac refused it (session ended, not started through Styrman, …).
         var failed: String?
+        var reviewBatch: String?
+        var startup = false
 
         /// Handed over a while ago and still not seen coming back: offer to dismiss
         /// it, whatever the reason (the last resort against a stuck bubble).
@@ -359,9 +361,30 @@ final class SessionTimeline {
         var wireId: String { id.uuidString }
     }
 
+    func applyPromptReviews(_ reviews: [PromptReview]) {
+        let promptIds = Set(reviews.flatMap(\.promptIds))
+        let previous = pending.filter { $0.reviewBatch != nil }
+        pending.removeAll { prompt in
+            prompt.reviewBatch != nil || promptIds.contains(prompt.wireId)
+                || (prompt.startup && reviews.contains {
+                    $0.includesAnonymous == true && $0.text.contains(prompt.text)
+                })
+        }
+        for review in reviews {
+            var prompt = previous.first { $0.reviewBatch == review.batch }
+                ?? PendingPrompt(text: review.text)
+            prompt.reviewBatch = review.batch
+            pending.append(prompt)
+        }
+    }
+
+    func promptReviewBatch(for id: UUID) -> String? {
+        pending.first { $0.id == id }?.reviewBatch
+    }
+
     private func pendingIndex(id: String?, text: String, where ok: (PendingPrompt) -> Bool) -> Int? {
         if let id, let i = pending.firstIndex(where: { $0.wireId == id }) { return ok(pending[i]) ? i : nil }
-        return pending.firstIndex { $0.text == text && ok($0) }
+        return pending.firstIndex { $0.reviewBatch == nil && $0.text == text && ok($0) }
     }
 
     func markUnconfirmed(_ id: UUID) {
@@ -374,7 +397,7 @@ final class SessionTimeline {
     /// have arrived, and goes again (same id) once it's back.
     func markInFlightUnconfirmed() {
         for i in pending.indices
-        where !pending[i].queued && !pending[i].delivered && pending[i].failed == nil && !pending[i].outbox {
+        where pending[i].reviewBatch == nil && !pending[i].queued && !pending[i].delivered && pending[i].failed == nil && !pending[i].outbox {
             pending[i].unconfirmed = true
         }
     }
@@ -394,16 +417,24 @@ final class SessionTimeline {
         return prompt.id
     }
 
+    func addStartupPending(_ text: String) {
+        var prompt = PendingPrompt(text: text)
+        prompt.startup = true
+        prompt.queued = true
+        pending.append(prompt)
+    }
+
     /// Some prompt still has to go (again) once the Mac is back.
     var hasResendable: Bool { pending.contains { $0.outbox || $0.unconfirmed } }
 
     /// A prompt kept on the phone from before the app last quit, with its id.
-    func restore(id: UUID, text: String, unconfirmed: Bool) {
+    func restore(id: UUID, text: String, unconfirmed: Bool, failed: String? = nil) {
         guard !pending.contains(where: { $0.id == id }) else { return }
         var p = PendingPrompt(text: text)
         p.id = id
-        p.outbox = !unconfirmed
-        p.unconfirmed = unconfirmed
+        p.outbox = failed == nil && !unconfirmed
+        p.unconfirmed = failed == nil && unconfirmed
+        p.failed = failed
         pending.append(p)
     }
 
@@ -467,7 +498,7 @@ final class SessionTimeline {
             if let i = pending.firstIndex(where: { $0.wireId == promptId }) { pending.remove(at: i) }
             return
         }
-        func canMatch(_ prompt: PendingPrompt) -> Bool { eligible?.contains(prompt.id) ?? true }
+        func canMatch(_ prompt: PendingPrompt) -> Bool { prompt.reviewBatch == nil && (eligible?.contains(prompt.id) ?? true) }
         let words = text.split(whereSeparator: \.isWhitespace)
         if let i = pending.firstIndex(where: { canMatch($0) && !$0.outbox && $0.text.split(whereSeparator: \.isWhitespace) == words }) {
             pending.remove(at: i)

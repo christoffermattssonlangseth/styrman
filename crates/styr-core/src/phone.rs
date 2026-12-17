@@ -787,6 +787,15 @@ impl From<SessionSummary> for SessionEnrichment {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptReview {
+    pub batch: String,
+    pub text: String,
+    pub prompt_ids: Vec<String>,
+    #[serde(default)]
+    pub includes_anonymous: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -1009,6 +1018,11 @@ pub enum ServerMsg {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+    },
+    /// Possibly dispatched prompts for a subscribed session. Replaces its previous list.
+    PromptReviews {
+        session: SessionId,
+        reviews: Vec<PromptReview>,
     },
     /// A prompt from the phone is waiting until the agent next stops.
     PromptQueued {

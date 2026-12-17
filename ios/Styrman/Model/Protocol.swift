@@ -641,6 +641,19 @@ struct SessionEnrichment: Decodable, Sendable {
     }
 }
 
+struct PromptReview: Decodable, Sendable {
+    let batch: String
+    let text: String
+    let promptIds: [String]
+    let includesAnonymous: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case batch, text
+        case promptIds = "prompt_ids"
+        case includesAnonymous = "includes_anonymous"
+    }
+}
+
 enum ServerMsg: Decodable, Sendable {
     case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false)
     case sessions([SessionSummary])
@@ -658,6 +671,7 @@ enum ServerMsg: Decodable, Sendable {
     case event(Event)
     case promptQueued(session: String, text: String, position: Int, id: String? = nil)
     case promptDelivered(session: String, text: String, id: String? = nil)
+    case promptReviews(session: String, reviews: [PromptReview])
     /// `id`: the prompt it's about, if any.
     case error(String, id: String? = nil)
     case folders(FolderListing)
@@ -741,7 +755,7 @@ enum ServerMsg: Decodable, Sendable {
         case starts, start
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case ids, rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing
+        case ids, rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing, reviews
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
         case sinceMs = "since_ms", items
@@ -805,6 +819,9 @@ enum ServerMsg: Decodable, Sendable {
                                  text: try c.decode(String.self, forKey: .text),
                                  position: try c.decode(Int.self, forKey: .position),
                                  id: try c.decodeIfPresent(String.self, forKey: .id))
+        case "prompt_reviews":
+            self = .promptReviews(session: try c.decode(String.self, forKey: .session),
+                                  reviews: try c.decode([PromptReview].self, forKey: .reviews))
         case "error": self = .error(try c.decode(String.self, forKey: .message),
                                     id: try c.decodeIfPresent(String.self, forKey: .id))
         case "folders": self = .folders(try c.decode(FolderListing.self, forKey: .listing))
@@ -914,6 +931,7 @@ enum ClientMsg: Encodable, Sendable {
     case unsubscribe(session: String)
     case resolvePermission(session: String, request: String, option: String)
     case sendPrompt(session: String, text: String, id: String? = nil)
+    case reviewPrompt(session: String, batch: String, retry: Bool)
     case registerPush(token: String, env: String)
     case stopSharing(session: String)
     case listFolders(path: String?)
@@ -1033,6 +1051,7 @@ enum ClientMsg: Encodable, Sendable {
     case revertTurn(session: String, seq: UInt64)
 
     private enum K: String, CodingKey {
+        case batch, retry
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case tail, background, beforeSeq = "before_seq", limit
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
@@ -1220,6 +1239,13 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encode("send_prompt", forKey: .type)
             try cmd.encode(text, forKey: .text)
             try cmd.encodeIfPresent(id, forKey: .id)
+        case .reviewPrompt(let session, let batch, let retry):
+            try c.encode("command", forKey: .type)
+            try c.encode(session, forKey: .session)
+            var cmd = c.nestedContainer(keyedBy: K.self, forKey: .command)
+            try cmd.encode("review_prompt", forKey: .type)
+            try cmd.encode(batch, forKey: .batch)
+            try cmd.encode(retry, forKey: .retry)
         case .getRules:
             try c.encode("get_rules", forKey: .type)
         case .getSizes:

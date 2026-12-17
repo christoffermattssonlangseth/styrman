@@ -344,7 +344,7 @@ impl Daemon {
     pub(super) fn clear_long_session(&self, id: &SessionId) {
         if self.entries().remove(id).is_some() {
             let mut g = self.lock();
-            let _ = g.store.save_queue(id, "cache", &[]);
+            let _ = g.store.clear_cache_prompts(id);
             let _ = g.store.delete_meta(&format!("fresh_pending.{id}"));
             let _ = g.store.delete_meta(&format!("cache_offer.{id}"));
         }
@@ -656,25 +656,20 @@ impl Daemon {
                     "a handoff note is being collected; send the prompt after it finishes"
                 );
                 if e.state.cache.is_some() || e.restored {
-                    e.held.push_back(QueuedPrompt::new(text, device, prompt_id));
-                    if let Err(err) =
-                        self.lock()
-                            .store
-                            .save_queue(id, "cache", e.held.make_contiguous())
-                    {
-                        e.held.pop_back();
-                        return Err(err);
-                    }
+                    let mut prompt = QueuedPrompt::new(text, device, prompt_id);
+                    Self::persist_prompt(&self.lock(), id, "cache", &mut prompt)?;
+                    e.held.push_back(prompt);
                     return Ok(Delivery::Queued(e.held.len()));
                 }
             }
         }
         if !self.terminals.has_pending_prompt(id)
             && self.prompts.queued(id) == 0
+            && !self.has_active_prompt_offer(id)
             && let Some(offer) = self.cache_offer(&s)
         {
             let p = QueuedPrompt::new(text, device, prompt_id);
-            self.hold_cache(id, offer, vec![p])?;
+            self.hold_cache(id, offer, vec![p], None)?;
             return Ok(Delivery::Queued(1));
         }
         self.send_prompt_once(id, text, device, prompt_id)
@@ -728,18 +723,26 @@ impl Daemon {
         &self,
         id: &SessionId,
         offer: CacheOffer,
-        prompts: Vec<QueuedPrompt>,
+        mut prompts: Vec<QueuedPrompt>,
+        source: Option<&str>,
     ) -> Result<()> {
         let mut entries = self.entries();
         let e = entries.entry(id.clone()).or_default();
         ensure!(e.held.is_empty(), "cache decision is already pending");
         {
             let mut g = self.lock();
-            g.store.set_meta(
-                &format!("cache_offer.{id}"),
-                &serde_json::to_string(&offer)?,
-            )?;
-            g.store.save_queue(id, "cache", &prompts)?;
+            g.store
+                .set_meta(
+                    &format!("cache_offer.{id}"),
+                    &serde_json::to_string(&offer)?,
+                )
+                .context(crate::prompts::SAVE_ERROR)?;
+            if let Some(source) = source {
+                g.store
+                    .move_prompt_queue(id, source, "cache", Some(&prompts))?;
+            } else {
+                Self::persist_prompt(&g, id, "cache", &mut prompts[0])?;
+            }
         }
         e.held.extend(prompts);
         e.state.cache = Some(offer);
@@ -767,7 +770,7 @@ impl Daemon {
         }
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-        if terminal && self.terminals.has_typed_prompt(id) {
+        if (terminal && self.terminals.has_typed_prompt(id)) || self.has_active_prompt_offer(id) {
             return;
         }
         let Some(s) = self.summary(id).ok().flatten() else {
@@ -788,8 +791,8 @@ impl Daemon {
         {
             return;
         }
-        // Persist the held copy before clearing the original queue.
-        if self.hold_cache(id, offer, queued).is_ok() {
+        let source = if terminal { "terminal" } else { "hook" };
+        if self.hold_cache(id, offer, queued, Some(source)).is_ok() {
             if terminal {
                 self.terminals.clear_queue(id);
             } else {
@@ -798,8 +801,7 @@ impl Daemon {
         }
     }
 
-    /// Release all held prompts together to the original session. The queue
-    /// writer keeps the destination before the cache copy is removed.
+    /// Release all held prompts together to the original session.
     fn resume_cache_locked(&self, id: &SessionId) -> Result<()> {
         let s = self
             .summary(id)?
@@ -807,6 +809,13 @@ impl Daemon {
             .context("session ended")?;
         let mut entries = self.entries();
         let e = entries.get_mut(id).context("no cache offer")?;
+        let terminal = self.terminals.launch_of(id).is_some();
+        let destination = if terminal { "terminal" } else { "hook" };
+        {
+            let mut g = self.lock();
+            g.store.delete_meta(&format!("cache_offer.{id}"))?;
+            g.store.move_prompt_queue(id, "cache", destination, None)?;
+        }
         let prompts = e.held.drain(..).collect::<Vec<_>>();
         e.state.cache = None;
         e.restored = false;
@@ -814,19 +823,13 @@ impl Daemon {
         drop(entries);
         // A wrapper can disappear while the choice is on screen. Preserve its
         // queue for reattach (a Claude StopWait can also drain it as fallback).
-        if self.terminals.launch_of(id).is_some() {
+        if terminal {
             for p in prompts {
                 self.terminals.enqueue(id, p);
             }
             self.pump_terminal(id);
         } else {
             self.prompts.submit_many(id, prompts);
-        }
-        self.flush_queues();
-        {
-            let mut g = self.lock();
-            g.store.save_queue(id, "cache", &[])?;
-            g.store.delete_meta(&format!("cache_offer.{id}"))?;
         }
         self.notify_session_changed(id);
         Ok(())
@@ -880,7 +883,7 @@ impl Daemon {
                 "session must be shared and idle"
             );
             ensure!(
-                !self.terminals.has_pending_prompt(id) && self.prompts.queued(id) == 0,
+                !self.has_pending_prompt_work(id),
                 "session has queued prompts"
             );
             ensure!(
@@ -1141,8 +1144,7 @@ impl Daemon {
         ensure!(
             old.status == SessionStatus::Waiting
                 && last_user == Some(seq)
-                && !self.terminals.has_pending_prompt(id)
-                && self.prompts.queued(id) == 0
+                && !self.has_pending_prompt_work(id)
                 && !self.peer_is_busy(id)
                 && !assigned,
             "the original session has new work; it was left open"
@@ -1566,8 +1568,8 @@ mod tests {
             assert!(ask.contains("Update "));
         }
         let p = d
-            .terminals
-            .claim_typed(id, &ask)
+            .claim_terminal_prompt(id, &ask)
+            .unwrap()
             .expect("claimed fake typed prompt");
         assert_eq!(p.text, ask);
         ingest(
@@ -1660,6 +1662,8 @@ mod tests {
                 .unwrap(),
             Delivery::Queued(1)
         );
+        d.send_prompt(&old, "A message without a wire id", "phone".into(), None)
+            .unwrap();
         let c = offer(&d, &old);
         let (new, ()) = tokio::join!(
             d.fresh_with(&old, Some(&c.id), false, fake_open),

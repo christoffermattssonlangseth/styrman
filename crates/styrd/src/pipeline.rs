@@ -284,8 +284,7 @@ impl Daemon {
             if (!terminal
                 && !(summary.agent == AgentKind::Claude && self.prompts.is_waiting(session)))
                 || self.long_session_busy(session)
-                || self.prompts.queued(session) != 0
-                || self.terminals.has_pending_prompt(session)
+                || self.has_pending_prompt_work(session)
             {
                 continue;
             }
@@ -308,6 +307,7 @@ impl Daemon {
                     text: format!("Task from Styrman's pipeline (id {id}):\n\n{text}"),
                     device: DEVICE.into(),
                     id: Some(prompt),
+                    key: None,
                 };
                 if terminal {
                     self.terminals.enqueue(session, prompt);

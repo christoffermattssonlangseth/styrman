@@ -15,13 +15,20 @@ use styr_core::ids::{DeviceId, SessionId};
 use tokio::sync::oneshot;
 
 pub const MAX_PROMPT_CHARS: usize = 32_000;
+pub(crate) const PICKUP_GRACE: Duration = Duration::from_secs(60);
+pub(crate) const SAVE_ERROR: &str = "Couldn't save the prompt. Try again.";
+
+pub(crate) fn new_prompt_id() -> String {
+    format!("styr:{}", crate::launcher::random_hex())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueuedPrompt {
     pub text: String,
     pub device: DeviceId,
-    /// The phone's id for it, if the phone gave one.
     pub id: Option<String>,
+    /// SQLite key, kept separate from the optional wire id.
+    pub(crate) key: Option<String>,
     /// Only set while delivering a batch, never persisted as one queue entry.
     pub parts: Vec<QueuedPrompt>,
 }
@@ -32,8 +39,49 @@ impl QueuedPrompt {
             text: text.to_owned(),
             device,
             id,
+            key: None,
             parts: vec![],
         }
+    }
+
+    pub(crate) fn members(&self) -> &[Self] {
+        if self.parts.is_empty() {
+            std::slice::from_ref(self)
+        } else {
+            &self.parts
+        }
+    }
+
+    pub(crate) fn combine(mut parts: Vec<Self>) -> Self {
+        if parts.len() == 1 {
+            return parts.pop().unwrap();
+        }
+        let text = parts
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Self {
+            text,
+            device: parts[0].device.clone(),
+            id: None,
+            key: None,
+            parts,
+        }
+    }
+
+    pub(crate) fn matches_wake(&self, text: &str) -> bool {
+        if !text.trim_start().starts_with("<task-notification>")
+            || !text.contains("Stop hook blocking error")
+        {
+            return false;
+        }
+        let frame = styr_adapter_claude::frame_phone_prompt(&self.text);
+        text.match_indices(&frame).any(|(start, _)| {
+            text[start + frame.len()..]
+                .trim_start()
+                .starts_with("</system-reminder>")
+        })
     }
 
     pub fn into_parts(self) -> Vec<Self> {
@@ -61,26 +109,17 @@ pub(crate) fn take_batch(queue: &mut VecDeque<QueuedPrompt>) -> Option<QueuedPro
     if !can_batch(&first) {
         return Some(first);
     }
-    let mut text = first.text.clone();
+    let mut len = first.text.len();
     let mut parts = vec![first];
     while let Some(p) = queue.front() {
-        if !can_batch(p) || text.len() + p.text.len() + 2 > MAX_PROMPT_CHARS {
+        if !can_batch(p) || len + p.text.len() + 2 > MAX_PROMPT_CHARS {
             break;
         }
         let p = queue.pop_front().unwrap();
-        text.push_str("\n\n");
-        text.push_str(&p.text);
+        len += p.text.len() + 2;
         parts.push(p);
     }
-    if parts.len() == 1 {
-        return parts.pop();
-    }
-    Some(QueuedPrompt {
-        text,
-        device: parts[0].device.clone(),
-        id: None,
-        parts,
-    })
+    Some(QueuedPrompt::combine(parts))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,64 +132,12 @@ pub enum Delivery {
 
 type Waiter = (u64, oneshot::Sender<Option<QueuedPrompt>>);
 
-/// A queue's new contents, to be kept in the store so prompts waiting for an agent
-/// survive styrd restarting (see `Daemon::keep_queues`).
-pub struct SavedQueue {
-    pub session: SessionId,
-    /// "hook" (for the agent's Stop hook) or "terminal" (to be typed in).
-    pub queue: &'static str,
-    pub prompts: Vec<QueuedPrompt>,
-}
-
-/// What the queue writer is told: keep a queue, or say when all before is kept.
-pub enum QueueWrite {
-    Save(SavedQueue),
-    Flush(std::sync::mpsc::Sender<()>),
-}
-
-/// Where a queue reports its changes: a channel to the writer, so the queue's own
-/// lock is never held while the store's is taken.
-#[derive(Default)]
-pub struct QueueSaver(std::sync::OnceLock<std::sync::mpsc::Sender<QueueWrite>>);
-
-impl QueueSaver {
-    pub fn connect(&self, tx: std::sync::mpsc::Sender<QueueWrite>) {
-        let _ = self.0.set(tx);
-    }
-
-    pub fn save(
-        &self,
-        session: &SessionId,
-        queue: &'static str,
-        now: Option<&VecDeque<QueuedPrompt>>,
-    ) {
-        if let Some(tx) = self.0.get() {
-            let _ = tx.send(QueueWrite::Save(SavedQueue {
-                session: session.clone(),
-                queue,
-                prompts: now.map(|q| q.iter().cloned().collect()).unwrap_or_default(),
-            }));
-        }
-    }
-
-    /// Wait (a little) until every change so far is in the store: before stopping.
-    pub fn flush(&self) {
-        if let Some(tx) = self.0.get() {
-            let (done, wait) = std::sync::mpsc::channel();
-            if tx.send(QueueWrite::Flush(done)).is_ok() {
-                let _ = wait.recv_timeout(Duration::from_secs(3));
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Prompts {
     inner: Mutex<Inner>,
     /// A canceled wait can requeue independently of prompt_gate. Serialize it
     /// with a cold-cache queue move so no prompt is cleared from under it.
     pub(crate) delivery_gate: Mutex<()>,
-    pub(crate) saver: QueueSaver,
     /// The ids of prompts recently taken, and what became of them: a phone that
     /// lost its connection before hearing back sends a prompt again with the same
     /// id, and it must not reach the agent twice.
@@ -164,6 +151,8 @@ const SEEN_IDS: usize = 256;
 struct Inner {
     queues: HashMap<SessionId, VecDeque<QueuedPrompt>>,
     waiters: HashMap<SessionId, Waiter>,
+    /// Sent to a StopWait hook, waiting for Claude to report the wake-up.
+    offered: HashMap<SessionId, VecDeque<(tokio::time::Instant, QueuedPrompt)>>,
     next_gen: u64,
 }
 
@@ -196,8 +185,7 @@ impl Prompts {
         Ok(delivery)
     }
 
-    /// Known to have been taken already (kept through a restart): sent again with
-    /// this id, it isn't taken twice.
+    /// Remember the position of a prompt restored from disk.
     pub fn remember(&self, session: &SessionId, id: &str, delivery: Delivery) {
         let _ = self.once(session, id, || Ok(delivery));
     }
@@ -214,7 +202,6 @@ impl Prompts {
         let q = g.queues.entry(session.clone()).or_default();
         q.push_back(prompt);
         let n = q.len();
-        self.saver.save(session, "hook", g.queues.get(session));
         Delivery::Queued(n)
     }
 
@@ -234,17 +221,12 @@ impl Prompts {
                 let _ = tx.send(None);
             }
         }
-        self.saver.save(session, "hook", g.queues.get(session));
     }
 
     pub fn remove_prompt(&self, session: &SessionId, id: &str) {
         let mut g = self.lock();
         if let Some(queue) = g.queues.get_mut(session) {
-            let before = queue.len();
             queue.retain(|p| p.id.as_deref() != Some(id));
-            if queue.len() != before {
-                self.saver.save(session, "hook", Some(queue));
-            }
         }
     }
 
@@ -262,9 +244,9 @@ impl Prompts {
     /// Release the waiter and drop queued prompts (unshared / ended).
     pub fn clear(&self, session: &SessionId) {
         self.release(session);
-        if self.lock().queues.remove(session).is_some() {
-            self.saver.save(session, "hook", None);
-        }
+        let mut g = self.lock();
+        g.queues.remove(session);
+        g.offered.remove(session);
     }
 
     pub(crate) fn snapshot(&self, session: &SessionId) -> Vec<QueuedPrompt> {
@@ -276,9 +258,7 @@ impl Prompts {
     }
 
     pub(crate) fn clear_queued(&self, session: &SessionId) {
-        if self.lock().queues.remove(session).is_some() {
-            self.saver.save(session, "hook", None);
-        }
+        self.lock().queues.remove(session);
     }
 
     pub fn queued(&self, session: &SessionId) -> usize {
@@ -286,20 +266,37 @@ impl Prompts {
     }
 
     fn take_queued(&self, session: &SessionId) -> Option<QueuedPrompt> {
-        let mut g = self.lock();
-        let p = take_batch(g.queues.get_mut(session)?)?;
-        self.saver.save(session, "hook", g.queues.get(session));
-        Some(p)
+        take_batch(self.lock().queues.get_mut(session)?)
     }
 
-    fn requeue_front(&self, session: &SessionId, p: QueuedPrompt) {
+    pub(crate) fn offer(&self, session: &SessionId, prompt: QueuedPrompt) {
+        let mut g = self.lock();
+        let offers = g.offered.entry(session.clone()).or_default();
+        offers.retain(|(at, _)| at.elapsed() < PICKUP_GRACE);
+        offers.push_back((tokio::time::Instant::now(), prompt));
+    }
+
+    pub(crate) fn claim_wake(&self, session: &SessionId, text: &str) -> Option<QueuedPrompt> {
+        let mut g = self.lock();
+        let offered = g.offered.get_mut(session)?;
+        let index = offered.iter().position(|(_, p)| p.matches_wake(text))?;
+        offered.remove(index).map(|(_, p)| p)
+    }
+
+    pub(crate) fn has_offered(&self, session: &SessionId) -> bool {
+        self.lock()
+            .offered
+            .get(session)
+            .is_some_and(|q| q.iter().any(|(at, _)| at.elapsed() < PICKUP_GRACE))
+    }
+
+    pub(crate) fn requeue_front(&self, session: &SessionId, p: QueuedPrompt) {
         let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
         let q = g.queues.entry(session.clone()).or_default();
         for p in p.into_parts().into_iter().rev() {
             q.push_front(p);
         }
-        self.saver.save(session, "hook", g.queues.get(session));
     }
 
     fn register(&self, session: &SessionId) -> (u64, oneshot::Receiver<Option<QueuedPrompt>>) {
@@ -313,7 +310,6 @@ impl Prompts {
         // A prompt can arrive between checking the queue and registering the hook.
         // Take it while holding the same lock used to install the waiter.
         if let Some(prompt) = g.queues.get_mut(session).and_then(take_batch) {
-            self.saver.save(session, "hook", g.queues.get(session));
             let _ = tx.send(Some(prompt));
         } else {
             g.waiters.insert(session.clone(), (generation, tx));
@@ -399,6 +395,7 @@ mod tests {
             text: t.into(),
             device: "d".into(),
             id: None,
+            key: None,
         }
     }
 
@@ -437,16 +434,7 @@ mod tests {
                 .unwrap();
             d.send_prompt(&s, "then commit", "phone".into(), None)
                 .unwrap();
-            // Kept by the writer; a flush waits for it (as styrd does when stopping).
-            d.flush_queues();
-            let check = Store::open(&db).unwrap();
-            for _ in 0..100 {
-                if check.queued_prompts().unwrap().len() == 2 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert_eq!(check.queued_prompts().unwrap().len(), 2);
+            assert_eq!(Store::open(&db).unwrap().queued_prompts().unwrap().len(), 2);
             s
         };
         let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
@@ -464,15 +452,8 @@ mod tests {
             ("run the tests\n\nthen commit", None)
         );
         assert_eq!(first.parts[0].id.as_deref(), Some("p1"));
-        // Taking it is kept too.
-        let check = Store::open(&db).unwrap();
-        for _ in 0..100 {
-            if check.queued_prompts().unwrap().is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(check.queued_prompts().unwrap().is_empty());
+        // A hook receiving the batch does not remove its persisted entries.
+        assert_eq!(Store::open(&db).unwrap().queued_prompts().unwrap().len(), 2);
         // Ended meanwhile: not put back, and no longer kept.
         d.set_sharing(&native, false).unwrap();
         drop(d);
@@ -506,11 +487,11 @@ mod tests {
         )
         .unwrap();
         let s = d.set_sharing(&native, true).unwrap();
-        d.terminals.enqueue(&s, p("typed later"));
-        d.flush_queues();
+        d.terminals.link(&s, "wrap");
+        d.send_prompt(&s, "typed later", "phone".into(), Some("p1".into()))
+            .unwrap();
         assert_eq!(Store::open(&db).unwrap().queued_prompts().unwrap().len(), 1);
         d.set_sharing(&native, false).unwrap();
-        d.flush_queues();
         assert!(d.terminals.queued(&s).is_empty());
         assert!(
             Store::open(&db)

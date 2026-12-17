@@ -3229,6 +3229,7 @@ struct PendingPromptRow: View {
     @Environment(\.terminalLook) private var terminal
 
     private var label: String {
+        if prompt.reviewBatch != nil { return "The agent may already have this prompt. Check before retrying." }
         if let why = prompt.failed { return "Not sent: \(why)" }
         if prompt.outbox { return "Sends when your Mac is connected" }
         if prompt.delivered { return "Handed to agent" }
@@ -3290,7 +3291,7 @@ struct PendingPromptRow: View {
                         Button("Dismiss", action: dismiss).font(.footnote)
                     }
                 }
-                if prompt.unconfirmed || prompt.failed != nil || prompt.outbox {
+                if prompt.reviewBatch != nil || prompt.unconfirmed || prompt.failed != nil || prompt.outbox {
                     HStack(spacing: 14) {
                         if let retry, !prompt.outbox { Button("Retry", action: retry).fontWeight(.semibold) }
                         Button("Copy") { UIPasteboard.general.string = prompt.text }

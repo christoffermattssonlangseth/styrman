@@ -336,6 +336,11 @@ fn listed_people_can_reply_and_answer_once_in_their_session_threads() {
             }));
             let prompt = timeout(WAIT, waiting).await.unwrap().unwrap().exit.unwrap();
             assert!(prompt.stderr.contains("Run the local checks."), "{prompt:?}");
+            let confirm = spawn_hook(&daemon, "main", "UserPromptSubmit", json!({
+                "session_id": "main", "cwd": "/work/slack-test",
+                "prompt": styr_testkit::ClaudeScript::rewake_prompt(&prompt.stderr)
+            }));
+            timeout(WAIT, confirm).await.unwrap().unwrap();
             assert!(events(&daemon, &main).await.iter().any(|event| matches!(event,
                 EventKind::UserMessage { origin: Origin::Remote(source), .. } if source.as_str() == "slack:UALLOWED")));
             assert!(!events(&daemon, &other).await.iter().any(|event| matches!(event, EventKind::UserMessage { .. })));

@@ -2132,6 +2132,11 @@ impl Connection {
                             }
                         }
                     }
+                    Ok(BusMsg::PromptReviewsChanged(session)) => {
+                        if self.subs.contains_key(&session) {
+                            self.send_prompt_reviews(tx, &session, true).await?;
+                        }
+                    }
                     Ok(BusMsg::SessionChanged(change)) => self.on_session_changed(tx, &change, checkout.is_some()).await?,
                     Ok(BusMsg::ProjectsChanged) => self.send_sessions(tx, true).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
@@ -2715,6 +2720,26 @@ impl Connection {
             .await?;
         }
         self.paged.insert(session.clone(), work);
+        Ok(())
+    }
+
+    async fn send_prompt_reviews(
+        &self,
+        tx: &mut Tx,
+        session: &SessionId,
+        include_empty: bool,
+    ) -> anyhow::Result<()> {
+        let reviews = self.daemon.prompt_reviews(session)?;
+        if include_empty || !reviews.is_empty() {
+            send(
+                tx,
+                &ServerMsg::PromptReviews {
+                    session: session.clone(),
+                    reviews,
+                },
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -3327,6 +3352,7 @@ impl Connection {
                 background,
             } => {
                 self.paged.remove(&session);
+                self.send_prompt_reviews(tx, &session, false).await?;
                 if let Some(tail) = tail.filter(|tail| *tail > 0 && since_seq == 0)
                     && let Some((head, from, older_requests)) =
                         self.daemon.phone_window(&session, tail.min(HISTORY_PAGE))?
@@ -3654,7 +3680,11 @@ impl Connection {
                 self.device.as_str().into(),
                 id.clone(),
             ) {
-                Ok(crate::prompts::Delivery::Delivered) => {
+                Ok(crate::prompts::Delivery::Delivered)
+                    if id
+                        .as_deref()
+                        .is_some_and(|id| self.daemon.prompt_confirmed(&session, id)) =>
+                {
                     send(
                         tx,
                         &ServerMsg::PromptDelivered {
@@ -3665,7 +3695,11 @@ impl Connection {
                     )
                     .await
                 }
-                Ok(crate::prompts::Delivery::Queued(position)) => {
+                Ok(delivery) => {
+                    let position = match delivery {
+                        crate::prompts::Delivery::Queued(position) => position,
+                        crate::prompts::Delivery::Delivered => 1,
+                    };
                     send(
                         tx,
                         &ServerMsg::PromptQueued {
@@ -3688,6 +3722,22 @@ impl Connection {
                     .await
                 }
             },
+            ClientMsg::Command {
+                session,
+                command: styr_core::Command::ReviewPrompt { batch, retry },
+            } => {
+                if let Err(error) = self.daemon.review_prompt(&session, &batch, retry) {
+                    send(
+                        tx,
+                        &ServerMsg::Error {
+                            message: format!("{error:#}"),
+                            id: None,
+                        },
+                    )
+                    .await?;
+                }
+                self.send_prompt_reviews(tx, &session, true).await
+            }
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::SetSharing { shared: false },
@@ -4364,6 +4414,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ),
         ClientMsg::Command { session, command } => match command {
             C::SendPrompt { text, .. } => (AuditKind::Prompt, text.clone(), Some(session)),
+            C::ReviewPrompt { retry: true, .. } => (
+                AuditKind::Prompt,
+                "retry possibly delivered prompt".into(),
+                Some(session),
+            ),
             // Audited once it resolves, in `handle_client`.
             C::ResolvePermission { .. } => return None,
             C::PressKeys { keys } => (AuditKind::Answer, keys.join(" "), Some(session)),

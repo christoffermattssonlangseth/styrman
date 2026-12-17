@@ -358,6 +358,39 @@ fn every_variant_roundtrips_and_names_match_tag() {
 }
 
 #[test]
+fn prompt_review_wire_shape() {
+    let review = ServerMsg::PromptReviews {
+        session: "S".into(),
+        reviews: vec![styr_core::phone::PromptReview {
+            batch: "batch".into(),
+            text: "prompt".into(),
+            prompt_ids: vec!["P".into()],
+            includes_anonymous: true,
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(review).unwrap(),
+        json!({
+            "type": "prompt_reviews", "session": "S",
+            "reviews": [{"batch":"batch", "text":"prompt", "prompt_ids":["P"], "includes_anonymous":true}]
+        })
+    );
+    let command = ClientMsg::Command {
+        session: "S".into(),
+        command: Command::ReviewPrompt {
+            batch: "batch".into(),
+            retry: true,
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(command).unwrap(),
+        json!({
+            "type":"command", "session":"S", "command":{"type":"review_prompt", "batch":"batch", "retry":true}
+        })
+    );
+}
+
+#[test]
 fn command_and_ipc_shapes() {
     let c = Command::ResolvePermission {
         request: "r1".into(),

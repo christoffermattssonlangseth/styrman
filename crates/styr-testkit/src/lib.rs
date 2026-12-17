@@ -327,6 +327,17 @@ impl ClaudeScript {
         self.with("UserPromptSubmit", json!({"prompt": text}))
     }
 
+    /// The UserPromptSubmit payload Claude sends after a StopWait exits with feedback.
+    pub fn rewake_prompt(stderr: &str) -> String {
+        format!(
+            concat!(
+                "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n",
+                "<system-reminder>\nStop hook blocking error from command \"Stop\": {}\n</system-reminder>"
+            ),
+            stderr
+        )
+    }
+
     pub fn next_tool_id(&mut self) -> String {
         self.tool_n += 1;
         format!("toolu_{:04}", self.tool_n)

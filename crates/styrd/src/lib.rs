@@ -283,8 +283,6 @@ async fn run_daemon(
         let _ = slack.await;
         let _ = task_deadlines.await;
         let _ = task_callbacks.await;
-        // Every change to the prompt queues is in the store before stopping.
-        daemon.flush_queues();
         daemon.shells.shutdown();
         result
     }).await;

@@ -2,13 +2,29 @@
 
 use crate::daemon::audit::AuditEntry;
 use crate::policy::{Mode, Person, Role};
-use anyhow::{Context, Result, bail};
+use crate::prompts::QueuedPrompt;
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use styr_core::event::{Event, EventKind, EventSource, TimestampMs};
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
+
+pub(crate) struct PromptDispatch {
+    pub batch: String,
+    pub route: String,
+    pub review_after_ms: Option<i64>,
+    pub recovered: bool,
+    pub prompt: QueuedPrompt,
+}
+
+impl PromptDispatch {
+    pub fn needs_review(&self, now: i64) -> bool {
+        self.review_after_ms
+            .is_some_and(|deadline| self.recovered || deadline <= now)
+    }
+}
 
 const SCHEMA_VERSION: i64 = 18;
 
@@ -48,6 +64,9 @@ CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(session_id, seq)
 CREATE INDEX IF NOT EXISTS events_request_id ON events(
     session_id, (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END), seq
 ) WHERE kind = 'permission_requested';
+CREATE INDEX IF NOT EXISTS events_prompt_id ON events(
+    session_id, (CASE WHEN json_valid(body) THEN json_extract(body, '$.prompt_id') END)
+) WHERE kind = 'user_message';
 CREATE INDEX IF NOT EXISTS events_at_ms ON events(at_ms);
 "#;
 
@@ -261,8 +280,42 @@ impl Store {
                 pos INTEGER NOT NULL,
                 text TEXT NOT NULL,
                 device TEXT NOT NULL,
-                prompt_id TEXT
-            );",
+                prompt_id TEXT,
+                anonymous INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS queued_prompts_id ON queued_prompts (session, prompt_id);",
+        )?;
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'anonymous'")?
+            .exists([])?
+        {
+            conn.execute_batch(
+                "ALTER TABLE queued_prompts ADD COLUMN anonymous INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        for (name, kind) in [
+            ("batch", "TEXT"),
+            ("route", "TEXT"),
+            ("batch_pos", "INTEGER"),
+            ("review_after_ms", "INTEGER"),
+            ("recovered", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !conn
+                .prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = ?1")?
+                .exists([name])?
+            {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE queued_prompts ADD COLUMN {name} {kind};"
+                ))?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS queued_prompts_batch ON queued_prompts(session, batch);
+             CREATE TABLE IF NOT EXISTS prompt_receipts (
+                session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                id TEXT NOT NULL,
+                PRIMARY KEY (session, id)
+             );",
         )?;
         if version < 4 {
             let tx = conn.unchecked_transaction()?;
@@ -1257,10 +1310,10 @@ impl Store {
 
     /// Delete a session and (by cascade) its history. Returns whether it existed.
     pub fn delete_session(&mut self, id: &SessionId) -> Result<bool> {
-        let deleted = self
-            .conn
-            .execute("DELETE FROM sessions WHERE id = ?1", [id.as_str()])?
-            > 0;
+        let tx = self.conn.transaction()?;
+        let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", [id.as_str()])? > 0;
+        Self::clear_prompt_queues(&tx, id)?;
+        tx.commit()?;
         self.summary_token_totals.sessions.remove(id);
         Ok(deleted)
     }
@@ -1328,6 +1381,19 @@ impl Store {
         audit: Option<&AuditEntry>,
     ) -> Result<Event> {
         let tx = self.conn.transaction()?;
+        match &kind {
+            EventKind::SessionEnded { .. } => Self::clear_prompt_queues(&tx, session)?,
+            EventKind::UserMessage {
+                prompt_id: Some(id),
+                ..
+            } => {
+                tx.execute(
+                    "DELETE FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND NOT anonymous AND batch IS NULL",
+                    params![session.as_str(), id],
+                )?;
+            }
+            _ => {}
+        }
         let event = Self::append_event(&tx, session, source, kind, at_ms)?;
         if let Some(audit) = audit {
             Self::write_audit(&tx, audit)?;
@@ -1364,6 +1430,9 @@ impl Store {
             "UPDATE sessions SET shared = ?2 WHERE id = ?1",
             params![session.as_str(), shared],
         )?;
+        if !shared {
+            Self::clear_prompt_queues(&tx, session)?;
+        }
         let event = Self::append_event(
             &tx,
             session,
@@ -1806,52 +1875,314 @@ impl Store {
         Ok(())
     }
 
-    /// Keep a session's queue (`queue`: "hook" or "terminal") as it now is.
-    pub fn save_queue(
-        &mut self,
+    /// Append before the prompt can be handed to any consumer or acknowledged.
+    pub(crate) fn enqueue_prompt(
+        &self,
         session: &SessionId,
         queue: &str,
-        prompts: &[crate::prompts::QueuedPrompt],
+        prompt: &mut crate::prompts::QueuedPrompt,
     ) -> Result<()> {
+        // Older callers omit the wire id. Give those rows a private key so the
+        // pickup can remove them atomically while their events still omit the id.
+        let anonymous = prompt.id.is_none();
+        let id = prompt
+            .id
+            .clone()
+            .unwrap_or_else(crate::prompts::new_prompt_id);
+        let inserted = self.conn.execute(
+            "INSERT INTO queued_prompts (session, queue, pos, text, device, prompt_id, anonymous)
+             SELECT ?1, ?2,
+                (SELECT COALESCE(MAX(pos) + 1, 0) FROM queued_prompts WHERE session = ?1 AND queue = ?2),
+                ?3, ?4, ?5, ?6
+             FROM sessions WHERE id = ?1 AND shared",
+            params![session.as_str(), queue, prompt.text, prompt.device.as_str(), id, anonymous],
+        ).context(crate::prompts::SAVE_ERROR)?;
+        ensure!(inserted == 1, "unknown session");
+        prompt.key = Some(id);
+        Ok(())
+    }
+
+    pub(crate) fn move_prompt_queue(
+        &self,
+        session: &SessionId,
+        from: &str,
+        to: &str,
+        prompts: Option<&[crate::prompts::QueuedPrompt]>,
+    ) -> Result<()> {
+        let ids = prompts
+            .map(|prompts| {
+                serde_json::to_string(
+                    &prompts
+                        .iter()
+                        .filter_map(|p| p.key.as_deref())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .transpose()?;
+        self.conn.execute(
+            "WITH tail(pos) AS MATERIALIZED (
+                 SELECT COALESCE(MAX(pos) + 1, 0) FROM queued_prompts WHERE session = ?1 AND queue = ?3
+             )
+             UPDATE queued_prompts SET queue = ?3, pos = pos + (SELECT pos FROM tail)
+             WHERE session = ?1 AND queue = ?2 AND batch IS NULL
+             AND (?4 IS NULL OR prompt_id IN (SELECT value FROM json_each(?4)))",
+            params![session.as_str(), from, to, ids],
+        )?;
+        Ok(())
+    }
+
+    fn clear_prompt_queues(conn: &Connection, session: &SessionId) -> Result<()> {
+        conn.execute(
+            "DELETE FROM queued_prompts WHERE session = ?1",
+            [session.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_queued_prompts(&self, session: &SessionId) -> Result<()> {
+        Self::clear_prompt_queues(&self.conn, session)
+    }
+
+    pub(crate) fn clear_cache_prompts(&self, session: &SessionId) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM queued_prompts WHERE session = ?1 AND queue = 'cache'",
+            [session.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn cancel_prompt(&mut self, session: &SessionId, id: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "DELETE FROM queued_prompts WHERE session = ?1 AND queue = ?2",
-            params![session.as_str(), queue],
+            "DELETE FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND NOT anonymous AND batch IS NULL",
+            params![session.as_str(), id],
         )?;
-        for (pos, p) in prompts.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO queued_prompts (session, queue, pos, text, device, prompt_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    session.as_str(),
-                    queue,
-                    pos as i64,
-                    p.text,
-                    p.device.as_str(),
-                    p.id
-                ],
-            )?;
-        }
+        // A cancelled offer can still echo. Keep its attribution, with no Retry
+        // action or scheduling hold for the cancelled request.
+        tx.execute(
+            "UPDATE queued_prompts SET review_after_ms = NULL
+             WHERE session = ?1 AND prompt_id = ?2 AND NOT anonymous AND batch IS NOT NULL",
+            params![session.as_str(), id],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Every kept queue, in order: (session, queue, prompt).
-    pub fn queued_prompts(&self) -> Result<Vec<(SessionId, String, crate::prompts::QueuedPrompt)>> {
+    /// Commit the whole batch before exposing any of its text to a recipient.
+    pub(crate) fn mark_prompt_dispatch(
+        &mut self,
+        session: &SessionId,
+        route: &str,
+        prompt: &QueuedPrompt,
+    ) -> Result<Option<String>> {
+        let members = prompt.members();
+        if members.iter().all(|p| p.key.is_none()) {
+            return Ok(None);
+        }
+        let batch = crate::launcher::random_hex();
+        let deadline = styr_core::event::now_ms() + crate::prompts::PICKUP_GRACE.as_millis() as i64;
+        let tx = self.conn.transaction()?;
+        for (index, member) in members.iter().enumerate() {
+            let count = tx.execute(
+                "UPDATE queued_prompts SET batch = ?3, route = ?4, batch_pos = ?5, review_after_ms = ?6, recovered = 0
+                 WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
+                params![session.as_str(), member.key, batch, route, index as i64, deadline],
+            )?;
+            ensure!(count == 1, "prompt is no longer waiting");
+        }
+        tx.commit()?;
+        Ok(Some(batch))
+    }
+
+    pub(crate) fn waiting_key(&self, session: &SessionId, key: &str) -> Result<bool> {
+        Ok(self.conn.prepare_cached(
+            "SELECT 1 FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
+        )?.exists(params![session.as_str(), key])?)
+    }
+
+    /// Clear the marker only after a channel send has definitively failed.
+    pub(crate) fn undo_prompt_dispatch(&self, session: &SessionId, batch: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE queued_prompts SET batch = NULL, route = NULL, batch_pos = NULL, review_after_ms = NULL, recovered = 0
+             WHERE session = ?1 AND batch = ?2",
+            params![session.as_str(), batch],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn retry_prompt_dispatch(
+        &self,
+        session: &SessionId,
+        batch: &str,
+        queue: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "WITH tail(pos) AS MATERIALIZED (
+                 SELECT COALESCE(MAX(pos) + 1, 0) FROM queued_prompts WHERE session = ?1 AND queue = ?3
+             )
+             UPDATE queued_prompts SET queue = ?3, pos = batch_pos + (SELECT pos FROM tail),
+                 batch = NULL, route = NULL, batch_pos = NULL, review_after_ms = NULL, recovered = 0
+             WHERE session = ?1 AND batch = ?2",
+            params![session.as_str(), batch, queue],
+        )?;
+        Ok(())
+    }
+
+    /// A pickup confirms every member, including guidance later rendered as notices.
+    pub(crate) fn finish_prompt_dispatch(
+        &mut self,
+        session: &SessionId,
+        batch: &str,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO prompt_receipts(session, id)
+             SELECT session, prompt_id FROM queued_prompts WHERE session = ?1 AND batch = ?2 AND NOT anonymous",
+            params![session.as_str(), batch],
+        )?;
+        tx.execute(
+            "DELETE FROM queued_prompts WHERE session = ?1 AND batch = ?2",
+            params![session.as_str(), batch],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn active_prompt_dispatch(&self, session: &SessionId) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM queued_prompts WHERE session = ?1 AND review_after_ms > ?2",
+            )?
+            .exists(params![session.as_str(), styr_core::event::now_ms()])?)
+    }
+
+    pub(crate) fn waiting_or_active_prompt(&self, session: &SessionId) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM queued_prompts WHERE session = ?1
+             AND ((batch IS NULL AND queue != 'cache') OR review_after_ms > ?2)",
+            )?
+            .exists(params![session.as_str(), styr_core::event::now_ms()])?)
+    }
+
+    pub(crate) fn prompt_dispatches(&self, session: &SessionId) -> Result<Vec<PromptDispatch>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT batch, route, review_after_ms, recovered, text, device, prompt_id, anonymous
+             FROM queued_prompts WHERE session = ?1 AND batch IS NOT NULL
+             ORDER BY MIN(rowid) OVER (PARTITION BY batch), batch_pos",
+        )?;
+        let rows = st.query_map([session.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, bool>(3)?,
+                Self::decode_queued_prompt(row, 4)?,
+            ))
+        })?;
+        let mut batches: Vec<PromptDispatch> = vec![];
+        for row in rows {
+            let (batch, route, review_after_ms, recovered, prompt) = row?;
+            if let Some(last) = batches.last_mut().filter(|last| last.batch == batch) {
+                last.prompt.parts.push(prompt);
+            } else {
+                let mut group = QueuedPrompt::new("", prompt.device.clone(), None);
+                group.parts.push(prompt);
+                batches.push(PromptDispatch {
+                    batch,
+                    route,
+                    review_after_ms,
+                    recovered,
+                    prompt: group,
+                });
+            }
+        }
+        for offer in &mut batches {
+            offer.prompt = QueuedPrompt::combine(std::mem::take(&mut offer.prompt.parts));
+        }
+        Ok(batches)
+    }
+
+    pub(crate) fn prompt_pending(&self, session: &SessionId, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND NOT anonymous")?
+            .exists(params![session.as_str(), id])?)
+    }
+
+    pub(crate) fn prompt_delivered(&self, session: &SessionId, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM events WHERE session_id = ?1 AND kind = 'user_message'
+             AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.prompt_id') END) = ?2
+                 UNION ALL SELECT 1 FROM prompt_receipts WHERE session = ?1 AND id = ?2",
+            )?
+            .exists(params![session.as_str(), id])?)
+    }
+
+    /// Rebuild waiting queues after removing snapshots of work already recorded.
+    /// A possibly dispatched copy takes precedence over a waiting copy.
+    pub(crate) fn reconcile_prompt_queues(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "UPDATE queued_prompts SET prompt_id = 'styr:' || lower(hex(randomblob(16))), anonymous = 1 WHERE prompt_id IS NULL;
+             DELETE FROM queued_prompts WHERE rowid IN (
+                 SELECT rowid FROM (
+                     SELECT rowid, row_number() OVER (PARTITION BY session, prompt_id ORDER BY batch IS NULL, queue, pos, rowid) AS copy
+                     FROM queued_prompts
+                 ) WHERE copy > 1
+             );
+             DELETE FROM queued_prompts AS q WHERE batch IS NULL AND NOT anonymous AND (
+                 EXISTS (SELECT 1 FROM prompt_receipts WHERE session = q.session AND id = q.prompt_id)
+                 OR EXISTS (
+                     SELECT 1 FROM events WHERE session_id = q.session AND kind = 'user_message'
+                     AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.prompt_id') END) = q.prompt_id
+                 )
+             );
+             UPDATE queued_prompts SET recovered = 1 WHERE batch IS NOT NULL;",
+        )?;
+        let prefix = crate::daemon::notes::HANDOFF_PROMPT_PREFIX;
+        self.conn.execute(
+            "DELETE FROM queued_prompts WHERE batch IS NULL AND NOT anonymous AND device = 'cli'
+             AND substr(text, 1, length(?1)) = ?1",
+            [prefix],
+        )?;
+        self.conn.execute(
+            "UPDATE queued_prompts SET review_after_ms = NULL WHERE batch IS NOT NULL AND NOT anonymous
+             AND device = 'cli' AND substr(text, 1, length(?1)) = ?1",
+            [prefix],
+        )?;
+        Ok(())
+    }
+
+    fn decode_queued_prompt(
+        row: &rusqlite::Row<'_>,
+        start: usize,
+    ) -> rusqlite::Result<QueuedPrompt> {
+        let key: Option<String> = row.get(start + 2)?;
+        let anonymous: bool = row.get(start + 3)?;
+        Ok(QueuedPrompt {
+            text: row.get(start)?,
+            device: row.get::<_, String>(start + 1)?.as_str().into(),
+            id: if anonymous { None } else { key.clone() },
+            key,
+            parts: vec![],
+        })
+    }
+
+    /// Every queue of work still waiting for its first offer, in order.
+    pub fn queued_prompts(&self) -> Result<Vec<(SessionId, String, QueuedPrompt)>> {
         let mut st = self.conn.prepare(
-            "SELECT session, queue, text, device, prompt_id FROM queued_prompts
-             ORDER BY session, queue, pos",
+            "SELECT session, queue, text, device, prompt_id, anonymous FROM queued_prompts
+             WHERE batch IS NULL ORDER BY session, queue, pos, rowid",
         )?;
         let rows = st.query_map([], |r| {
             Ok((
                 SessionId::from(r.get::<_, String>(0)?.as_str()),
-                r.get::<_, String>(1)?,
-                crate::prompts::QueuedPrompt {
-                    parts: vec![],
-                    text: r.get(2)?,
-                    device: r.get::<_, String>(3)?.as_str().into(),
-                    id: r.get(4)?,
-                },
+                r.get(1)?,
+                Self::decode_queued_prompt(r, 2)?,
             ))
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

@@ -122,7 +122,6 @@ pub struct Terminals {
     menu_gate: Mutex<()>,
     /// Prevent delivery while the daemon persists and moves a cold-cache queue.
     pub(crate) delivery_gate: Mutex<()>,
-    pub(crate) saver: crate::prompts::QueueSaver,
 }
 
 #[derive(Default)]
@@ -431,18 +430,13 @@ impl Terminals {
         let mut g = self.lock();
         let q = g.queue.entry(session.clone()).or_default();
         q.push_back(p);
-        let n = q.len();
-        self.saver.save(session, "terminal", g.queue.get(session));
-        n
+        q.len()
     }
 
     /// Take a queued prompt back (the wrapper is gone; deliver another way).
     pub fn take_queued(&self, session: &SessionId) -> Option<QueuedPrompt> {
         let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
-        let mut g = self.lock();
-        let p = crate::prompts::take_batch(g.queue.get_mut(session)?)?;
-        self.saver.save(session, "terminal", g.queue.get(session));
-        Some(p)
+        crate::prompts::take_batch(self.lock().queue.get_mut(session)?)
     }
 
     /// Record which actions a wrapper understands (sent with every attach).
@@ -590,8 +584,18 @@ impl Terminals {
         self.lock().dialog.remove(session);
     }
 
+    #[cfg(test)]
     pub fn try_deliver(&self, session: &SessionId, pipeline_idle: bool) -> bool {
         let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
+        self.try_deliver_locked(session, pipeline_idle, None)
+    }
+
+    pub(crate) fn try_deliver_locked(
+        &self,
+        session: &SessionId,
+        pipeline_idle: bool,
+        mut store: Option<&mut crate::store::Store>,
+    ) -> bool {
         let mut g = self.lock();
         match g.dialog.get(session) {
             Some(Some(until)) if *until <= Instant::now() => {
@@ -626,18 +630,49 @@ impl Terminals {
         }) else {
             return false;
         };
+        let batch = match store
+            .as_mut()
+            .map(|store| store.mark_prompt_dispatch(session, "terminal", &p))
+            .transpose()
+        {
+            Ok(batch) => batch.flatten(),
+            Err(error) => {
+                tracing::warn!(%session, %error, "could not record terminal prompt offer");
+                let q = g.queue.entry(session.clone()).or_default();
+                for part in p.into_parts().into_iter().rev() {
+                    if part.key.as_deref().is_none_or(|key| {
+                        store
+                            .as_ref()
+                            .unwrap()
+                            .waiting_key(session, key)
+                            .unwrap_or(true)
+                    }) {
+                        q.push_front(part);
+                    }
+                }
+                return false;
+            }
+        };
         let tx = g.attached.remove(&launch).expect("checked");
         g.last_seen.insert(launch, Instant::now());
         match tx.send(TerminalAction::Type(p.text.clone())) {
             Ok(()) => {
-                g.typed.entry(session.clone()).or_default().push_back(p);
-                self.saver.save(session, "terminal", g.queue.get(session));
+                if batch.is_none() {
+                    g.typed.entry(session.clone()).or_default().push_back(p);
+                }
                 true
             }
             Err(_) => {
+                if let Some(batch) = batch
+                    && let Err(error) = store.unwrap().undo_prompt_dispatch(session, &batch)
+                {
+                    tracing::warn!(%session, %error, "could not restore prompt after terminal send failed");
+                    // The durable marker still prevents automatic replay.
+                    return true;
+                }
                 let q = g.queue.entry(session.clone()).or_default();
-                for p in p.into_parts().into_iter().rev() {
-                    q.push_front(p);
+                for part in p.into_parts().into_iter().rev() {
+                    q.push_front(part);
                 }
                 false
             }
@@ -885,14 +920,14 @@ impl Terminals {
     pub fn claim_typed(&self, session: &SessionId, text: &str) -> Option<QueuedPrompt> {
         let mut g = self.lock();
         let q = g.typed.get_mut(session)?;
-        // The agent may hand back the text with its spacing changed.
-        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-        let got = words(text);
-        let i = q.iter().position(|p| words(&p.text) == got).or_else(|| {
-            q.iter()
-                .position(|p| p.text.len() >= 40 && got.contains(&words(&p.text)))
-        })?;
-        q.remove(i)
+        let index = q
+            .iter()
+            .position(|p| terminal_prompt_matches(&p.text, text, false))
+            .or_else(|| {
+                q.iter()
+                    .position(|p| terminal_prompt_matches(&p.text, text, true))
+            })?;
+        q.remove(index)
     }
 
     /// The session turned out not to run in its terminal: drop the link and hand
@@ -900,20 +935,13 @@ impl Terminals {
     pub fn unlink(&self, session: &SessionId) -> Vec<QueuedPrompt> {
         let mut g = self.lock();
         g.launch_of.remove(session);
-        g.typed.remove(session);
-        let back = g.queue.remove(session).map(Vec::from).unwrap_or_default();
-        self.saver.save(session, "terminal", None);
-        back
+        g.queue.remove(session).map(Vec::from).unwrap_or_default()
     }
 
     pub fn remove_prompt(&self, session: &SessionId, id: &str) {
         let mut g = self.lock();
         if let Some(queue) = g.queue.get_mut(session) {
-            let before = queue.len();
             queue.retain(|p| p.id.as_deref() != Some(id));
-            if queue.len() != before {
-                self.saver.save(session, "terminal", Some(queue));
-            }
         }
     }
 
@@ -932,9 +960,9 @@ impl Terminals {
 
     /// Drop the prompts waiting to be typed for it (no longer shared).
     pub fn clear_queue(&self, session: &SessionId) {
-        if self.lock().queue.remove(session).is_some() {
-            self.saver.save(session, "terminal", None);
-        }
+        let mut g = self.lock();
+        g.queue.remove(session);
+        g.typed.remove(session);
     }
 
     /// What's waiting to be typed for it, left in place.
@@ -952,12 +980,21 @@ impl Terminals {
             g.on_screen.remove(&l);
             g.drop_queued_menu_answer(&l);
         }
-        if g.queue.remove(session).is_some() {
-            self.saver.save(session, "terminal", None);
-        }
+        g.queue.remove(session);
         g.typed.remove(session);
         g.last_tool.remove(session);
         g.last_question.remove(session);
+    }
+}
+
+pub(crate) fn terminal_prompt_matches(prompt: &str, echo: &str, wrapped: bool) -> bool {
+    let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let expected = words(prompt);
+    let echo = words(echo);
+    if wrapped {
+        prompt.len() >= 40 && echo.contains(&expected)
+    } else {
+        expected == echo
     }
 }
 
@@ -989,12 +1026,11 @@ impl Daemon {
         {
             self.hold_queued_cache_locked(session, true);
         }
-        let typed = started
-            && self
-                .terminals
-                .try_deliver(session, status == SessionStatus::Waiting);
+        let typed =
+            started && self.deliver_terminal_prompt(session, status == SessionStatus::Waiting);
         if typed {
             tracing::info!(%session, "typing a phone prompt into the terminal");
+            self.schedule_prompt_review(session);
         }
         typed
     }
@@ -1660,6 +1696,7 @@ mod tests {
             text: t.into(),
             device: "phone".into(),
             id: Some(format!("id-{t}")),
+            key: None,
         }
     }
 

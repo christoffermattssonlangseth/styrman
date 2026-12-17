@@ -35,6 +35,15 @@ fn stop_wait(session: &str) -> RawHook {
     h
 }
 
+fn wake_confirmed(session: &str, reply: &HookOutput) -> RawHook {
+    let stderr = &reply.exit.as_ref().unwrap().stderr;
+    hook(
+        session,
+        "UserPromptSubmit",
+        json!({"prompt": styr_testkit::ClaudeScript::rewake_prompt(stderr)}),
+    )
+}
+
 fn spawn_hook(d: &Daemon, h: RawHook) -> tokio::task::JoinHandle<HookOutput> {
     let c = Client::new(&d.paths.socket).with_timeout(None);
     tokio::task::spawn_blocking(move || styr_core::ipc::forward_hook(&c, h).expect("hook call"))
@@ -121,6 +130,10 @@ async fn idle_session_wakes_with_the_phone_prompt() {
     prompt(&mut ws, &sid, "  now run the tests  ").await;
     let out = waiting.await.unwrap();
     assert_wakes(&out, "now run the tests");
+    d.call(Request::Hook {
+        hook: wake_confirmed("s1", &out),
+    })
+    .await;
     assert_eq!(next_remote_message(&mut ws).await, "now run the tests");
     d.stop().await;
 }
@@ -141,14 +154,400 @@ async fn prompts_sent_while_busy_are_queued_for_the_next_stop() {
     assert_eq!(positions, vec![1, 2]);
     // Next stop: both queued phone prompts go out in one turn, oldest first.
     let started = Instant::now();
-    assert_wakes(
-        &spawn_hook(&d, stop_wait("s2")).await.unwrap(),
-        "first\n\nsecond",
-    );
+    let out = spawn_hook(&d, stop_wait("s2")).await.unwrap();
+    assert_wakes(&out, "first\n\nsecond");
     assert!(started.elapsed() < Duration::from_secs(1));
+    d.call(Request::Hook {
+        hook: wake_confirmed("s2", &out),
+    })
+    .await;
     assert_eq!(next_remote_message(&mut ws).await, "first");
     assert_eq!(next_remote_message(&mut ws).await, "second");
     d.stop().await;
+}
+
+#[tokio::test]
+async fn durable_prompt_hook_waits_for_review_and_accepts_a_late_wake() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = styr_core::paths::Paths::in_dir(home.path());
+    let open = || {
+        styrd::Daemon::open(
+            styrd::store::Store::open(&paths.db).unwrap(),
+            styrd::default_adapters(),
+        )
+        .unwrap()
+    };
+    let native = NativeSessionRef::new(AgentKind::Claude, "hook-restart");
+    let session = {
+        let d = open();
+        d.handle_hook(hook(
+            "hook-restart",
+            "SessionStart",
+            json!({"source": "startup"}),
+        ))
+        .await;
+        let session = d.set_sharing(&native, true).unwrap();
+        d.send_prompt(
+            &session,
+            "a queued prompt",
+            "phone".into(),
+            Some("p-hook".into()),
+        )
+        .unwrap();
+        d.send_prompt(&session, "a legacy prompt", "phone".into(), None)
+            .unwrap();
+        session
+    };
+
+    let received = {
+        let d = open();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            d.handle_hook(stop_wait("hook-restart")),
+        )
+        .await
+        .expect("queued batch reached the hook");
+        assert_wakes(&reply, "a queued prompt\n\na legacy prompt");
+        reply
+    };
+    {
+        let d = open();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                d.handle_hook(stop_wait("hook-restart")),
+            )
+            .await
+            .is_err(),
+            "a second hook gets no copy of the batch"
+        );
+        // The first hook was still holding the work and submits it once.
+        d.handle_hook(wake_confirmed("hook-restart", &received))
+            .await;
+        let messages: Vec<_> = d
+            .events(&session, 0, 100)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::UserMessage {
+                    text,
+                    prompt_id,
+                    origin: Origin::Remote(_),
+                } => Some((text, prompt_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                ("a queued prompt".into(), Some("p-hook".into())),
+                ("a legacy prompt".into(), None),
+            ]
+        );
+        assert!(
+            styrd::store::Store::open(&paths.db)
+                .unwrap()
+                .queued_prompts()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    // A snapshot from an older daemon can contain a prompt it already recorded.
+    rusqlite::Connection::open(&paths.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO queued_prompts (session, queue, pos, text, device, prompt_id)
+         VALUES (?1, 'hook', 0, 'a queued prompt', 'phone', 'p-hook')",
+            [session.as_str()],
+        )
+        .unwrap();
+
+    let d = open();
+    assert_eq!(
+        d.send_prompt(
+            &session,
+            "a queued prompt",
+            "phone".into(),
+            Some("p-hook".into())
+        )
+        .unwrap(),
+        styrd::prompts::Delivery::Delivered,
+    );
+    assert!(d.wait_for_prompt(&session, Duration::ZERO).await.is_none());
+}
+
+#[tokio::test]
+async fn durable_prompt_wrapper_accepts_a_late_echo_without_typing_again() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = styr_core::paths::Paths::in_dir(home.path());
+    let open = || {
+        styrd::Daemon::open(
+            styrd::store::Store::open(&paths.db).unwrap(),
+            styrd::default_adapters(),
+        )
+        .unwrap()
+    };
+    let native = NativeSessionRef::new(AgentKind::Claude, "wrapper-restart");
+    let launch = "wrapper";
+    let (session, received) = {
+        let d = open();
+        d.handle_hook(with_launch(
+            hook(
+                "wrapper-restart",
+                "SessionStart",
+                json!({"source": "startup"}),
+            ),
+            launch,
+        ))
+        .await;
+        let session = d.set_sharing(&native, true).unwrap();
+        d.send_prompt(
+            &session,
+            "type me once",
+            "phone".into(),
+            Some("p-wrapper".into()),
+        )
+        .unwrap();
+        let action = tokio::time::timeout(Duration::from_secs(2), d.attach_terminal(launch, false))
+            .await
+            .unwrap();
+        let Some(styrd::terminals::TerminalAction::Type(received)) = action else {
+            panic!("first wrapper did not get the prompt");
+        };
+        assert_eq!(received, "type me once");
+        (session, received)
+    };
+
+    {
+        let d = open();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), d.attach_terminal(launch, false))
+                .await
+                .is_err(),
+            "reattaching does not type a second copy"
+        );
+        d.handle_hook(with_launch(
+            hook(
+                "wrapper-restart",
+                "UserPromptSubmit",
+                json!({"prompt": received}),
+            ),
+            launch,
+        ))
+        .await;
+        assert_eq!(d.events(&session, 0, 100).unwrap().iter().filter(|e| {
+            matches!(&e.kind, EventKind::UserMessage { prompt_id: Some(id), .. } if id == "p-wrapper")
+        }).count(), 1);
+    }
+
+    let d = open();
+    assert_eq!(
+        d.send_prompt(
+            &session,
+            "type me once",
+            "phone".into(),
+            Some("p-wrapper".into())
+        )
+        .unwrap(),
+        styrd::prompts::Delivery::Delivered,
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), d.attach_terminal(launch, false))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn durable_prompt_cancelled_hook_wait_still_has_waiting_work() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = styr_core::paths::Paths::in_dir(home.path());
+    let open = || {
+        styrd::Daemon::open(
+            styrd::store::Store::open(&paths.db).unwrap(),
+            styrd::default_adapters(),
+        )
+        .unwrap()
+    };
+    let native = NativeSessionRef::new(AgentKind::Claude, "cancelled-wait");
+    {
+        let d = open();
+        let session = d.set_sharing(&native, true).unwrap();
+        let mut wait = Box::pin(d.handle_hook(stop_wait("cancelled-wait")));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        d.send_prompt(
+            &session,
+            "never handed out",
+            "phone".into(),
+            Some("p-wait".into()),
+        )
+        .unwrap();
+        // Cancel before the waiting request observes its channel value.
+        drop(wait);
+        let rows = styrd::store::Store::open(&paths.db)
+            .unwrap()
+            .queued_prompts()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let d = open();
+    let received = tokio::time::timeout(
+        Duration::from_secs(2),
+        d.handle_hook(stop_wait("cancelled-wait")),
+    )
+    .await
+    .unwrap();
+    assert_wakes(&received, "never handed out");
+    d.handle_hook(wake_confirmed("cancelled-wait", &received))
+        .await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            d.handle_hook(stop_wait("cancelled-wait"))
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn durable_prompt_confirmed_startup_guidance_is_retired_without_a_user_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("styrd.sqlite");
+    let open = || {
+        styrd::Daemon::open(
+            styrd::store::Store::open(&db).unwrap(),
+            styrd::default_adapters(),
+        )
+        .unwrap()
+    };
+    let native = NativeSessionRef::new(AgentKind::Claude, "checks-startup");
+    let launch = "checks-wrapper";
+    let startup = "[Styrman note: This repository has configured checks. Run `styr check` to see failures and summaries; full logs are saved to disk.]";
+    let session = {
+        let d = open();
+        d.handle_hook(with_launch(
+            hook(
+                "checks-startup",
+                "SessionStart",
+                json!({"source": "startup"}),
+            ),
+            launch,
+        ))
+        .await;
+        let session = d.set_sharing(&native, true).unwrap();
+        d.send_prompt(&session, startup, "phone".into(), None)
+            .unwrap();
+        let action = tokio::time::timeout(Duration::from_secs(2), d.attach_terminal(launch, false))
+            .await
+            .unwrap();
+        let Some(styrd::terminals::TerminalAction::Type(received)) = action else {
+            panic!("wrapper did not get startup guidance");
+        };
+        d.handle_hook(with_launch(
+            hook(
+                "checks-startup",
+                "UserPromptSubmit",
+                json!({"prompt": received}),
+            ),
+            launch,
+        ))
+        .await;
+        let events = d.events(&session, 0, 100).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Notice { text, .. } if text == startup))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::UserMessage { .. }))
+        );
+        session
+    };
+    let d = open();
+    assert!(d.summary(&session).unwrap().unwrap().shared);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), d.attach_terminal(launch, false))
+            .await
+            .is_err()
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let count: u32 = conn
+        .query_row("SELECT COUNT(*) FROM queued_prompts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn durable_prompt_cannot_reach_a_ready_wrapper_if_the_offer_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("styrd.sqlite");
+    let open = || {
+        styrd::Daemon::open(
+            styrd::store::Store::open(&db).unwrap(),
+            styrd::default_adapters(),
+        )
+        .unwrap()
+    };
+    let native = NativeSessionRef::new(AgentKind::Claude, "failed-offer");
+    let launch = "ready-wrapper";
+    let session = {
+        let d = open();
+        d.handle_hook(with_launch(
+            hook("failed-offer", "SessionStart", json!({"source": "startup"})),
+            launch,
+        ))
+        .await;
+        let session = d.set_sharing(&native, true).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_offer BEFORE UPDATE OF batch ON queued_prompts
+             WHEN NEW.batch IS NOT NULL BEGIN SELECT RAISE(FAIL, 'test offer write failed'); END;",
+        )
+        .unwrap();
+        let mut recipient = Box::pin(d.attach_terminal(launch, false));
+        assert!(futures_util::poll!(&mut recipient).is_pending());
+        assert_eq!(
+            d.send_prompt(
+                &session,
+                "still waiting",
+                "phone".into(),
+                Some("waiting".into())
+            )
+            .unwrap(),
+            styrd::prompts::Delivery::Queued(1)
+        );
+        assert!(futures_util::poll!(&mut recipient).is_pending());
+        conn.execute_batch("DROP TRIGGER reject_offer").unwrap();
+        session
+    };
+    let d = open();
+    let action = tokio::time::timeout(Duration::from_secs(2), d.attach_terminal(launch, false))
+        .await
+        .unwrap();
+    let Some(styrd::terminals::TerminalAction::Type(received)) = action else {
+        panic!("wrapper did not get the still-waiting prompt");
+    };
+    assert_eq!(received, "still waiting");
+    d.handle_hook(with_launch(
+        hook(
+            "failed-offer",
+            "UserPromptSubmit",
+            json!({"prompt": received}),
+        ),
+        launch,
+    ))
+    .await;
+    assert!(d.events(&session, 0, 100).unwrap().iter().any(|e| {
+        matches!(&e.kind, EventKind::UserMessage { prompt_id: Some(id), .. } if id == "waiting")
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), d.attach_terminal(launch, false))
+            .await
+            .is_err()
+    );
 }
 
 /// A phone that lost its connection before hearing back sends a prompt again with

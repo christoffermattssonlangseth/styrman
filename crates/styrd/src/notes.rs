@@ -393,8 +393,10 @@ pub(crate) fn handoff_ask(state: Option<&Path>) -> String {
     }
 }
 
+pub(crate) const HANDOFF_PROMPT_PREFIX: &str = "Write a short handoff note for the next agent:";
+
 pub(crate) fn is_handoff_prompt(text: &str) -> bool {
-    text.starts_with("Write a short handoff note for the next agent:")
+    text.starts_with(HANDOFF_PROMPT_PREFIX)
 }
 
 use super::context_packs::{cap, scope};
@@ -409,12 +411,12 @@ struct HandoffRequest<'a> {
 
 impl Drop for HandoffRequest<'_> {
     fn drop(&mut self) {
-        self.daemon
-            .terminals
-            .remove_prompt(self.session, &self.prompt_id);
-        self.daemon
-            .prompts
-            .remove_prompt(self.session, &self.prompt_id);
+        if let Err(error) = self
+            .daemon
+            .cancel_queued_prompt(self.session, &self.prompt_id)
+        {
+            tracing::warn!(session = %self.session, %error, "could not cancel handoff prompt");
+        }
         self.daemon
             .handoff_in_flight
             .lock()
@@ -526,8 +528,7 @@ impl Daemon {
             );
             ensure!(
                 summary.status == styr_core::SessionStatus::Waiting
-                    && !self.terminals.has_pending_prompt(session)
-                    && self.prompts.queued(session) == 0,
+                    && !self.has_pending_prompt_work(session),
                 "session is busy; request a handoff when it is waiting"
             );
             ensure!(
@@ -688,6 +689,121 @@ mod tests {
             .is_none()
         );
         assert!(d.notes_context(Some(dir.path())).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_handoff_is_gone_from_the_queue_after_reopening() {
+        use crate::store::Store;
+        use styr_core::event::{EventKind, EventSource, TurnEndReason};
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("styrd.sqlite");
+        let open = || Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "cancel-handoff");
+        let session = {
+            let d = open();
+            let update = SessionUpdate {
+                cwd: Some(dir.path().to_owned()),
+                ..SessionUpdate::for_native(native.clone())
+            };
+            let session = d.set_sharing(&native, true).unwrap();
+            d.ingest(
+                &update,
+                EventSource::Daemon,
+                vec![EventKind::TurnEnded {
+                    turn: None,
+                    reason: TurnEndReason::EndTurn,
+                    last_message: Some("initial work".into()),
+                }],
+            )
+            .unwrap();
+            let mut request = Box::pin(d.request_fresh_handoff(&session, HANDOFF_ASK));
+            assert!(futures_util::poll!(&mut request).is_pending());
+            assert_eq!(Store::open(&db).unwrap().queued_prompts().unwrap().len(), 1);
+            drop(request);
+            assert!(
+                Store::open(&db)
+                    .unwrap()
+                    .queued_prompts()
+                    .unwrap()
+                    .is_empty()
+            );
+            session
+        };
+        let d = open();
+        assert!(d.summary(&session).unwrap().unwrap().shared);
+        assert!(d.wait_for_prompt(&session, Duration::ZERO).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unmatched_hook_offer_blocks_handoff_only_until_its_deadline() {
+        use crate::store::Store;
+        use styr_core::adapter::RawHook;
+        use styr_core::event::{EventKind, EventSource, TurnEndReason};
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("styrd.sqlite");
+        let d = Daemon::open(Store::open(&db).unwrap(), crate::default_adapters()).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "lost-wake");
+        let session = d.set_sharing(&native, true).unwrap();
+        let update = SessionUpdate {
+            cwd: Some(dir.path().to_owned()),
+            ..SessionUpdate::for_native(native)
+        };
+        d.ingest(
+            &update,
+            EventSource::Daemon,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: Some("initial work".into()),
+            }],
+        )
+        .unwrap();
+        d.send_prompt(
+            &session,
+            "an unmatched wake",
+            "phone".into(),
+            Some("p-wake".into()),
+        )
+        .unwrap();
+        let wake = RawHook {
+            agent: AgentKind::Claude,
+            event: "StopWait".into(),
+            payload: serde_json::json!({"session_id": "lost-wake", "cwd": dir.path()}),
+            launched_by_styr: false,
+            agent_pid: None,
+            launch_id: None,
+            agent_version: None,
+            hook_timeout_secs: None,
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), d.handle_hook(wake))
+                .await
+                .unwrap()
+                .exit
+                .is_some()
+        );
+        assert!(d.has_active_prompt_offer(&session));
+        let error = d
+            .request_fresh_handoff(&session, HANDOFF_ASK)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("busy"));
+        rusqlite::Connection::open(&db).unwrap().execute(
+            "UPDATE queued_prompts SET review_after_ms = 0 WHERE session = ?1 AND batch IS NOT NULL", [session.as_str()],
+        ).unwrap();
+        assert!(!d.has_active_prompt_offer(&session));
+        assert_eq!(d.prompt_reviews(&session).unwrap().len(), 1);
+        let mut next = Box::pin(d.request_fresh_handoff(&session, HANDOFF_ASK));
+        assert!(
+            futures_util::poll!(&mut next).is_pending(),
+            "the expired offer leaves the worker available"
+        );
     }
 
     #[tokio::test]

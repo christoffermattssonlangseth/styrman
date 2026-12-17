@@ -999,10 +999,146 @@ async fn prompt(phone: &mut Phone, session_id: &SessionId) {
 }
 
 #[tokio::test]
+async fn durable_prompt_ack_follows_commit_and_failed_insert_can_retry() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    let (_, sid) = share(&server, "store-failure", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let conn = rusqlite::Connection::open(&paths.db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_prompt BEFORE INSERT ON queued_prompts
+         BEGIN SELECT RAISE(FAIL, 'test queue write failed'); END;",
+    )
+    .unwrap();
+    let command = json!({"type": "command", "session": sid,
+        "command": {"type": "send_prompt", "text": "retry the save", "id": "p-save"}});
+    phone.send(command.clone()).await;
+    loop {
+        match phone.recv().await {
+            ServerMsg::Error { id, message } => {
+                assert_eq!(id.as_deref(), Some("p-save"));
+                assert!(message.contains("test queue write failed"), "{message}");
+                break;
+            }
+            ServerMsg::PromptQueued { .. } | ServerMsg::PromptDelivered { .. } => {
+                panic!("acknowledged a failed insert")
+            }
+            _ => {}
+        }
+    }
+    conn.execute_batch("DROP TRIGGER reject_prompt").unwrap();
+    phone.send(command).await;
+    loop {
+        match phone.recv().await {
+            ServerMsg::PromptQueued { id, position, .. } => {
+                assert_eq!(id.as_deref(), Some("p-save"));
+                assert_eq!(position, 1, "failed insert left no in-memory copy");
+                break;
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    let stored = Store::open(&paths.db).unwrap().queued_prompts().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].2.id.as_deref(), Some("p-save"));
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn durable_prompt_review_requires_an_explicit_retry_after_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let mut script;
+    let session;
+    {
+        let server = Server::open(&paths.db);
+        (script, session) = share(&server, "review", home.path()).await;
+        let mut phone = server.connect().await;
+        phone.hello().await;
+        prompt(&mut phone, &session).await;
+        let mut wait = hook(script.stop(""));
+        wait.event = "StopWait".into();
+        let reply = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))
+            .await
+            .unwrap();
+        assert!(reply.exit.unwrap().stderr.contains("fake phone prompt"));
+        drop(phone);
+        server.stop().await;
+    }
+
+    let server = Server::open(&paths.db);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+    let ServerMsg::PromptReviews {
+        session: actual,
+        reviews,
+    } = phone.recv().await
+    else {
+        panic!("phone did not see the uncertain prompt on subscription");
+    };
+    assert_eq!(actual, session);
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].prompt_ids, ["retry-me"]);
+    assert_eq!(reviews[0].text, "fake phone prompt");
+
+    // An ordinary reconnect resend with the same id must leave the batch parked.
+    prompt(&mut phone, &session).await;
+    assert!(
+        server
+            .daemon
+            .wait_for_prompt(&session, Duration::ZERO)
+            .await
+            .is_none()
+    );
+    phone
+        .send(json!({"type": "command", "session": session, "command": {
+            "type": "review_prompt", "batch": reviews[0].batch, "retry": true,
+        }}))
+        .await;
+    loop {
+        match phone.recv().await {
+            ServerMsg::PromptReviews { reviews, .. } => {
+                assert!(reviews.is_empty());
+                break;
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    let mut wait = hook(script.stop(""));
+    wait.event = "StopWait".into();
+    let reply = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))
+        .await
+        .unwrap();
+    let exit = reply.exit.unwrap();
+    assert!(exit.stderr.contains("fake phone prompt"));
+    server
+        .daemon
+        .handle_hook(hook(
+            script.prompt(&ClaudeScript::rewake_prompt(&exit.stderr)),
+        ))
+        .await;
+    assert!(
+        server
+            .daemon
+            .wait_for_prompt(&session, Duration::ZERO)
+            .await
+            .is_none()
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn phone_prompt_id_is_acknowledged_on_retry_and_scoped_to_session() {
     let home = tempfile::tempdir().unwrap();
     let server = Server::open(&Paths::in_dir(home.path()).db);
-    let (script, first) = share(&server, "first", home.path()).await;
+    let (mut script, first) = share(&server, "first", home.path()).await;
     let (_, second) = share(&server, "second", home.path()).await;
     let mut phone = server.connect().await;
     phone.hello().await;
@@ -1028,6 +1164,8 @@ async fn phone_prompt_id_is_acknowledged_on_retry_and_scoped_to_session() {
     let exit = reply.exit.expect("Claude's StopWait wakes via exit 2");
     assert_eq!(exit.code, 2);
     assert!(exit.stderr.contains("fake phone prompt"));
+    let wake = ClaudeScript::rewake_prompt(&exit.stderr);
+    server.daemon.handle_hook(hook(script.prompt(&wake))).await;
     assert!(
         server
             .daemon

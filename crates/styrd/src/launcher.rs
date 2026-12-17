@@ -445,15 +445,14 @@ impl Daemon {
                     .runaway
                     .initial_message(&SessionId::from(sender), &session);
             }
-            self.terminals.enqueue(
-                &session,
-                crate::prompts::QueuedPrompt {
-                    parts: vec![],
-                    text,
-                    device,
-                    id: None,
-                },
-            );
+            let prompt = crate::prompts::QueuedPrompt::new(&text, device, None);
+            if let Err(error) = self.enqueue_terminal_prompt(&session, prompt) {
+                if form.is_some() {
+                    self.remove_form_submission(&session)?;
+                }
+                self.end_unstarted(&session, &format!("{error:#}"));
+                return Err(error);
+            }
         }
         let folder = cwd
             .file_name()
