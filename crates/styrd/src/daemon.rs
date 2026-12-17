@@ -4580,28 +4580,31 @@ impl Daemon {
                 })
             }
             Request::PressKeys { session, keys } => {
+                anyhow::ensure!(
+                    self.caller_is_owner(peer_pid),
+                    "only the machine owner may send keys over local IPC. Run this from your own terminal."
+                );
                 self.press_keys(&session, &keys).map(|()| Response::Ok)
-            }
-            Request::AnswerPermission {
-                session, request, ..
-            } if self
-                .permission_record(&session, &request)
-                .ok()
-                .flatten()
-                .is_some_and(|(tool, _)| tool.name == mail::APPROVAL_TOOL) =>
-            {
-                Err(anyhow::anyhow!(
-                    "mail access must be approved on the Mac owner's phone"
-                ))
             }
             Request::AnswerPermission {
                 session,
                 request,
                 option,
-            } => self
-                .answer_permission(&session, &request, &option, "mac".into())
-                .map(|_| Response::Ok)
-                .map_err(|e| anyhow::anyhow!(e)),
+            } => {
+                anyhow::ensure!(
+                    self.caller_is_owner(peer_pid),
+                    "only the machine owner may answer approvals over local IPC. Run this from your own terminal."
+                );
+                anyhow::ensure!(
+                    !self
+                        .permission_record(&session, &request)?
+                        .is_some_and(|(tool, _)| tool.name == mail::APPROVAL_TOOL),
+                    "mail access must be approved on the Mac owner's phone"
+                );
+                self.answer_permission(&session, &request, &option, "mac".into())
+                    .map(|_| Response::Ok)
+                    .map_err(|e| anyhow::anyhow!(e))
+            }
             Request::Checks {
                 folder,
                 action,
