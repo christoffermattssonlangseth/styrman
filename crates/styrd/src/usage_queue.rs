@@ -693,13 +693,48 @@ impl Daemon {
     }
 
     fn tick_usage_queue(self: &Arc<Self>, now: i64) -> Result<()> {
-        self.tick_usage_queue_with(now, |entry| self.perform_queued(entry))
+        self.dispatch_usage_queue(now, |entry| {
+            if let Target::Job { name, .. } = &entry.target {
+                let ticket = self.queue_job(&entry.start.id, name);
+                let d = self.clone();
+                tokio::spawn(async move {
+                    let admission = ticket.wait().await;
+                    let result = tokio::task::spawn_blocking(move || match admission {
+                        Ok(permit) => {
+                            let result = d.perform_queued(&entry, Some(permit));
+                            d.complete_usage_start(&entry.start.id, now_ms(), result)
+                        }
+                        Err(error) => d.cancel_dispatched_job(&entry.start.id, error.to_string()),
+                    })
+                    .await;
+                    if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+                        tracing::warn!(%error, "finishing a queued usage job");
+                    }
+                });
+                Ok(())
+            } else {
+                let result = self.perform_queued(&entry, None);
+                self.complete_usage_start(&entry.start.id, now, result)
+            }
+        })
     }
 
+    #[cfg(test)]
     fn tick_usage_queue_with(
         self: &Arc<Self>,
         now: i64,
         launch: impl Fn(&Entry) -> Result<SessionId>,
+    ) -> Result<()> {
+        self.dispatch_usage_queue(now, |entry| {
+            let result = launch(&entry);
+            self.complete_usage_start(&entry.start.id, now, result)
+        })
+    }
+
+    fn dispatch_usage_queue(
+        self: &Arc<Self>,
+        now: i64,
+        dispatch: impl Fn(Entry) -> Result<()>,
     ) -> Result<()> {
         let pending = self.starts()?.into_values().any(|e| match e.start.state {
             StartState::Asking => e.start.deadline_ms.is_some_and(|at| at <= now),
@@ -772,34 +807,37 @@ impl Daemon {
             });
         }
         for e in ready {
-            let result = launch(&e);
-            self.complete_usage_start(&e.start.id, now, result)?;
+            dispatch(e)?;
         }
         Ok(())
     }
 
-    fn perform_queued(self: &Arc<Self>, e: &Entry) -> Result<SessionId> {
-        let budget = self.budget_for_start(e.actual, true);
-        if e.unattended
-            && !matches!(
-                e.target,
-                Target::Job {
-                    trigger: RunTrigger::Manual,
-                    ..
-                }
-            )
-            && let Some(why) = self.reserve_reason(e.actual, &budget)
-        {
-            anyhow::bail!("{why}");
+    fn perform_queued(
+        self: &Arc<Self>,
+        e: &Entry,
+        permit: Option<crate::workload::Permit>,
+    ) -> Result<SessionId> {
+        let automatic_job =
+            matches!(&e.target, Target::Job { trigger, .. } if *trigger != RunTrigger::Manual);
+        if !automatic_job {
+            let budget = self.budget_for_start(e.actual, true);
+            if e.unattended
+                && !matches!(e.target, Target::Job { .. })
+                && let Some(why) = self.reserve_reason(e.actual, &budget)
+            {
+                anyhow::bail!("{why}");
+            }
+            if let Some((_, why)) = budget
+                .agents
+                .iter()
+                .find(|b| b.agent == crate::budget::agent_name(e.actual))
+                .and_then(|b| hard_limit(b, budget.at_ms))
+            {
+                anyhow::bail!("{} is still out of usage. {why}", label(e.actual));
+            }
         }
-        if let Some((_, why)) = budget
-            .agents
-            .iter()
-            .find(|b| b.agent == crate::budget::agent_name(e.actual))
-            .and_then(|b| hard_limit(b, budget.at_ms))
-        {
-            anyhow::bail!("{} is still out of usage. {why}", label(e.actual));
-        }
+        // Automatic jobs recheck usage after workload admission in the job runner,
+        // which records the skip and keeps watch files pending.
         match &e.target {
             Target::Session(launch) => {
                 let device = launch.device.as_str();
@@ -833,11 +871,26 @@ impl Daemon {
                 e.actual,
                 &e.start.reason,
                 routed.as_ref(),
+                permit.context("missing workload permit for job")?,
             ),
             Target::Night { .. } | Target::Ladder { .. } => {
                 unreachable!("the owning runner launches these starts")
             }
         }
+    }
+
+    fn cancel_dispatched_job(&self, id: &str, reason: String) -> Result<()> {
+        let now = now_ms();
+        let start = self.edit_starts(|queue| {
+            let entry = queue.get_mut(id).context("No such queued start.")?;
+            entry.start.state = StartState::Canceled;
+            entry.start.note = Some(reason);
+            entry.updated_ms = now;
+            Ok(entry.start.clone())
+        })?;
+        self.sync_queued_job_history(&start, now)?;
+        self.usage_queue_changed();
+        Ok(())
     }
 
     pub(crate) fn complete_usage_start(

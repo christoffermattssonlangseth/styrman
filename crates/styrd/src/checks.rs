@@ -21,6 +21,7 @@
 use super::Daemon;
 use crate::store::SessionRecord;
 use crate::store::checks_store::StoredChecksRun;
+use crate::workload::Ticket;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -36,6 +37,7 @@ use styr_core::checks::{
 use styr_core::event::{EventKind, EventSource, now_ms};
 use styr_core::ids::{NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
+use styr_core::workload::WorkloadKind;
 
 /// Time limit for all of a run's commands together, unless the checks file says.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
@@ -752,44 +754,62 @@ pub struct Job {
     pub session: Option<SessionId>,
     pub native: Option<NativeSessionRef>,
     pub turn_seq: Option<u64>,
+    respect_settings: bool,
 }
 
-/// One run per repository at a time. A turn ending while its repository's
-/// checks run doesn't start another run beside it: the running one is told to
-/// go once more when done (for the latest such turn).
-#[derive(Debug, Default)]
-pub struct Repos(HashMap<PathBuf, Option<Job>>);
+/// Keep one follow-up per repository, reporting to the latest turn.
+#[derive(Default)]
+struct Repos(HashMap<PathBuf, RepoRuns>);
 
-#[derive(Debug, PartialEq)]
-pub enum Admit {
-    Run,
-    Queued,
+struct RepoRuns {
+    active: String,
+    next: Option<(Job, Ticket)>,
 }
 
 impl Repos {
-    pub fn admit(&mut self, root: &Path, job: Job) -> Admit {
+    fn admit(
+        &mut self,
+        root: &Path,
+        job: &Job,
+        queue: impl FnOnce(Option<String>) -> Ticket,
+    ) -> Option<Ticket> {
         match self.0.get_mut(root) {
-            Some(again) => {
-                *again = Some(job);
-                Admit::Queued
+            Some(runs) => {
+                if let Some((latest, ticket)) = &mut runs.next
+                    && ticket.update_session(job.session.clone())
+                {
+                    *latest = job.clone();
+                } else {
+                    runs.next = Some((job.clone(), queue(Some(runs.active.clone()))));
+                }
+                None
             }
             None => {
-                self.0.insert(root.to_owned(), None);
-                Admit::Run
+                let ticket = queue(None);
+                self.0.insert(
+                    root.to_owned(),
+                    RepoRuns {
+                        active: ticket.id().to_owned(),
+                        next: None,
+                    },
+                );
+                Some(ticket)
             }
         }
     }
 
-    /// After a run: the next one to do, or `None` (and the repository is free).
-    pub fn finished(&mut self, root: &Path) -> Option<Job> {
-        let next = self.0.get_mut(root)?.take();
-        if next.is_none() {
+    fn finished(&mut self, root: &Path) -> Option<(Job, Ticket)> {
+        let runs = self.0.get_mut(root)?;
+        if let Some((job, ticket)) = runs.next.take() {
+            runs.active = ticket.id().to_owned();
+            Some((job, ticket))
+        } else {
             self.0.remove(root);
+            None
         }
-        next
     }
 
-    pub fn running(&self, root: &Path) -> bool {
+    fn running(&self, root: &Path) -> bool {
         self.0.contains_key(root)
     }
 }
@@ -818,6 +838,29 @@ pub struct Checks {
     shell: OnceLock<Shell>,
 }
 
+/// Releases a repository's follow-up ticket if its checks worker unwinds.
+struct RepoWorker<'a> {
+    checks: &'a Checks,
+    root: &'a Path,
+    active: bool,
+}
+
+impl RepoWorker<'_> {
+    fn next(&mut self) -> Option<(Job, Ticket)> {
+        let next = self.checks.state().repos.finished(self.root);
+        self.active = next.is_some();
+        next
+    }
+}
+
+impl Drop for RepoWorker<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.checks.state().repos.0.remove(self.root);
+        }
+    }
+}
+
 impl Checks {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -837,7 +880,7 @@ impl Checks {
         !cfg!(test) || self.shell.get().is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn use_shell(&self, shell: Shell) {
         let _ = self.shell.set(shell);
     }
@@ -950,6 +993,7 @@ impl Daemon {
             session: Some(rec.id.clone()),
             native: Some(rec.native.clone()),
             turn_seq: Some(seq),
+            respect_settings: true,
         };
         std::thread::spawn(move || {
             let Some(root) = repo_root(&cwd) else { return };
@@ -967,10 +1011,9 @@ impl Daemon {
             if plan.config_off || plan.commands.is_empty() {
                 return;
             }
-            if me.checks.state().repos.admit(&root, job.clone()) == Admit::Queued {
-                return;
+            if let Some(ticket) = me.admit_checks(&root, &job) {
+                me.checks_loop(&root, job, ticket, None);
             }
-            me.checks_loop(&root, job);
         });
     }
 
@@ -981,23 +1024,96 @@ impl Daemon {
         if g.store.team_mode().ok() != Some(crate::policy::Mode::Personal) {
             return Err("team mode".into());
         }
-        if g.store.meta(&off_key(root)).ok().flatten().is_some() {
+        if g.store
+            .meta(&off_key(root))
+            .map_err(|e| format!("couldn't read checks settings: {e}"))?
+            .is_some()
+        {
             return Err("turned off here (styr checks on)".into());
         }
         Ok(())
     }
 
+    pub(super) fn queue_checks(&self, root: &Path, session: Option<SessionId>) -> Ticket {
+        self.queue_checks_after(root, session, None)
+    }
+
+    fn queue_checks_after(
+        &self,
+        root: &Path,
+        session: Option<SessionId>,
+        after: Option<String>,
+    ) -> Ticket {
+        let label = root
+            .file_name()
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        self.workload.enqueue_after(
+            ulid::Ulid::generate().to_string().to_lowercase(),
+            WorkloadKind::Checks,
+            label,
+            session,
+            after,
+        )
+    }
+
+    fn admit_checks(&self, root: &Path, job: &Job) -> Option<Ticket> {
+        self.checks.state().repos.admit(root, job, |after| {
+            self.queue_checks_after(root, job.session.clone(), after)
+        })
+    }
+
     /// Run `job` and then whatever turns ended meanwhile asked for.
-    fn checks_loop(self: &Arc<Self>, root: &Path, mut job: Job) -> ChecksRun {
+    fn checks_loop(
+        self: &Arc<Self>,
+        root: &Path,
+        mut job: Job,
+        mut ticket: Ticket,
+        mut reply: Option<std::sync::mpsc::SyncSender<Result<ChecksRun>>>,
+    ) {
+        let mut worker = RepoWorker {
+            checks: &self.checks,
+            root,
+            active: true,
+        };
         loop {
-            // Read again each time: the checks file may have just changed.
-            let plan = plan_for(root);
-            let run = self.checks_run_once(root, &plan, &job);
-            match self.checks.state().repos.finished(root) {
-                Some(next) => job = next,
-                None => return run,
+            let result = self.run_queued_checks(root, &job, ticket);
+            let next = worker.next();
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(result);
+            } else if let Err(error) = result {
+                tracing::debug!(root = %root.display(), "checks skipped: {error:#}");
+            }
+            let Some((next, queued)) = next else { return };
+            job = next;
+            ticket = queued;
+        }
+    }
+
+    fn run_queued_checks(
+        self: &Arc<Self>,
+        root: &Path,
+        job: &Job,
+        ticket: Ticket,
+    ) -> Result<ChecksRun> {
+        let id = ticket.id().to_owned();
+        let _permit = ticket.blocking_wait()?;
+        if job.respect_settings {
+            self.checks_allowed(root).map_err(anyhow::Error::msg)?;
+            if let Some(session) = &job.session {
+                anyhow::ensure!(
+                    self.lock()
+                        .store
+                        .session(session)?
+                        .is_some_and(|rec| rec.shared),
+                    "The session is no longer shared."
+                );
             }
         }
+        let plan = plan_for(root);
+        anyhow::ensure!(!plan.config_off, "Checks are disabled in {CONFIG_PATH}.");
+        Ok(self.checks_run_once(root, &plan, job, id))
     }
 
     /// A standalone ladder verifies its first turn with the same check result
@@ -1008,31 +1124,47 @@ impl Daemon {
         session: &SessionId,
         tree: &Path,
         repo: &Path,
-    ) -> Option<styr_core::jobs::JobChecks> {
-        if !repo.join(styr_core::checks::CONFIG_PATH).is_file() {
-            return None;
+    ) -> Result<Option<styr_core::jobs::JobChecks>> {
+        let config = repo.join(CONFIG_PATH);
+        if !config.is_file() || plan_for(repo).config_off {
+            return Ok(None);
         }
+        let ticket = self.queue_checks(repo, Some(session.clone()));
+        let id = ticket.id().to_owned();
+        let _permit = ticket.blocking_wait()?;
         let plan = plan_for(repo);
-        if plan.config_off {
-            return None;
+        if !config.is_file() || plan.config_off {
+            return Ok(None);
         }
-        let rec = self.lock().store.session(session).ok().flatten()?;
+        let rec = self
+            .lock()
+            .store
+            .session(session)?
+            .filter(|rec| rec.shared)
+            .context("The session is no longer shared.")?;
         let job = Job {
             session: Some(session.clone()),
             native: Some(rec.native),
             turn_seq: None,
+            respect_settings: false,
         };
-        let run = self.checks_run_once(tree, &plan, &job);
-        Some(styr_core::jobs::JobChecks {
+        let run = self.checks_run_once(tree, &plan, &job, id);
+        Ok(Some(styr_core::jobs::JobChecks {
             state: run.brief.state,
             summary: run.brief.summary,
-        })
+        }))
     }
 
-    fn checks_run_once(self: &Arc<Self>, root: &Path, plan: &Plan, job: &Job) -> ChecksRun {
+    fn checks_run_once(
+        self: &Arc<Self>,
+        root: &Path,
+        plan: &Plan,
+        job: &Job,
+        id: String,
+    ) -> ChecksRun {
         let mut run = ChecksRun {
             brief: ChecksBrief {
-                run: ulid::Ulid::generate().to_string().to_lowercase(),
+                run: id,
                 state: ChecksState::Running,
                 summary: summarize(ChecksState::Running, None, None, None, 0),
                 passed: None,
@@ -1220,10 +1352,11 @@ impl Daemon {
             session: Some(rec.id.clone()),
             native: Some(rec.native.clone()),
             turn_seq: None,
+            respect_settings: true,
         };
-        if me.checks.state().repos.admit(&root, job.clone()) == Admit::Run {
+        if let Some(ticket) = me.admit_checks(&root, &job) {
             std::thread::spawn(move || {
-                me.checks_loop(&root, job);
+                me.checks_loop(&root, job, ticket, None);
             });
         }
         Ok(())
@@ -1250,6 +1383,16 @@ impl Daemon {
             (Some(r), ChecksAction::Off) => self.lock().store.set_meta(&off_key(r), "1")?,
             (Some(r), ChecksAction::On) => self.lock().store.delete_meta(&off_key(r))?,
             (Some(r), ChecksAction::Run) => {
+                if let Some(launch) = launch_id {
+                    for session in self.terminals.sessions_of(launch) {
+                        let rec = self.lock().store.session(&session)?;
+                        let cwd = rec.as_ref().and_then(|rec| rec.cwd.as_deref());
+                        anyhow::ensure!(
+                            !self.workload.manages_agent(&session, cwd),
+                            "This run already holds the workload slot. Styrman runs its checks when the run finishes."
+                        );
+                    }
+                }
                 let plan = plan_for(r);
                 anyhow::ensure!(
                     !plan.commands.is_empty(),
@@ -1265,16 +1408,28 @@ impl Daemon {
                     session: rec.as_ref().map(|r| r.id.clone()),
                     native: rec.map(|r| r.native),
                     turn_seq: None,
+                    respect_settings: false,
                 };
-                let queued = me.checks.state().repos.admit(r, job.clone()) == Admit::Queued;
-                if queued {
+                let Some(ticket) = me.admit_checks(r, &job) else {
                     let mut report = self.checks_report(folder, Some(r))?;
                     report.note = Some(
                         "checks are running here already; they'll run once more when done".into(),
                     );
                     return Ok(report);
-                }
-                me.checks_loop(r, job);
+                };
+                let root = r.clone();
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || me.checks_loop(&root, job, ticket, Some(send)));
+                let mut run = receive.recv().context("The checks worker stopped.")??;
+                let baseline = self
+                    .lock()
+                    .store
+                    .checks_run(&run.brief.run)?
+                    .and_then(|stored| stored.baseline);
+                run.freshness = Some(checkout_freshness(r, baseline.as_deref()));
+                let mut report = self.checks_report(folder, Some(r))?;
+                report.last = Some(run);
+                return Ok(report);
             }
             (Some(_), ChecksAction::Show) => {}
         }
@@ -1601,26 +1756,147 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
     }
 
     #[test]
+    fn workload_checks_unwind_removes_the_pending_repo_ticket() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let root = Path::new("/repo");
+        let job = Job {
+            session: None,
+            native: None,
+            turn_seq: None,
+            respect_settings: true,
+        };
+        let first = d.admit_checks(root, &job).unwrap();
+        assert!(d.admit_checks(root, &job).is_none());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _worker = RepoWorker {
+                checks: &d.checks,
+                root,
+                active: true,
+            };
+            let _permit = first.blocking_wait().unwrap();
+            panic!("simulated checks worker panic");
+        }));
+        assert!(result.is_err());
+        assert!(!d.checks.state().repos.running(root));
+        assert!(d.workload.snapshot().items.is_empty());
+        assert!(
+            d.queue_checks(Path::new("/other"), None)
+                .try_start()
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn workload_queued_checks_revalidate_configuration_and_permissions() {
+        use styr_core::workload::WorkloadAction;
+        for change in ["off", "team mode", "disabled config", "new command"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            git(&root, &["init", "-q"]);
+            std::fs::create_dir(root.join(".styrman")).unwrap();
+            std::fs::write(
+                root.join(CONFIG_PATH),
+                "[[check]]
+run = 'touch old-command'
+",
+            )
+            .unwrap();
+            let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+            d.checks.use_shell(sh());
+            d.workload
+                .apply(WorkloadAction::Pause { paused: true })
+                .unwrap();
+            let ticket = d.queue_checks(&root, None);
+            let job = Job {
+                session: None,
+                native: None,
+                turn_seq: Some(1),
+                respect_settings: true,
+            };
+            match change {
+                "off" => {
+                    d.checks_command(&root, ChecksAction::Off, None).unwrap();
+                }
+                "team mode" => d
+                    .lock()
+                    .store
+                    .set_team_mode(crate::policy::Mode::Team)
+                    .unwrap(),
+                "disabled config" => std::fs::write(
+                    root.join(CONFIG_PATH),
+                    "enabled = false
+[[check]]
+run = 'touch disabled-command'
+",
+                )
+                .unwrap(),
+                _ => std::fs::write(
+                    root.join(CONFIG_PATH),
+                    "[[check]]
+run = 'touch new-command'
+",
+                )
+                .unwrap(),
+            }
+            d.workload
+                .apply(WorkloadAction::Pause { paused: false })
+                .unwrap();
+            let result = d.run_queued_checks(&root, &job, ticket);
+            assert!(!root.join("old-command").exists());
+            assert!(!root.join("disabled-command").exists());
+            if change == "new command" {
+                assert_eq!(result.unwrap().brief.state, ChecksState::Passed);
+                assert!(root.join("new-command").exists());
+            } else {
+                assert!(result.is_err(), "{change}");
+            }
+        }
+    }
+
+    #[test]
     fn debounce_runs_once_more_for_turns_ending_meanwhile() {
-        let mut r = Repos::default();
+        use styr_core::workload::WorkloadAction;
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
         let root = Path::new("/repo");
         let job = |seq| Job {
-            session: Some(SessionId::from("s")),
+            session: Some(SessionId::from(format!("s{seq}"))),
             native: None,
             turn_seq: Some(seq),
+            respect_settings: true,
         };
-        assert_eq!(r.admit(root, job(1)), Admit::Run);
-        assert!(r.running(root));
-        // Two more turns end while it runs: one more run, for the latest.
-        assert_eq!(r.admit(root, job(2)), Admit::Queued);
-        assert_eq!(r.admit(root, job(3)), Admit::Queued);
-        // Another repository isn't held up.
-        assert_eq!(r.admit(Path::new("/other"), job(9)), Admit::Run);
-        assert_eq!(r.finished(root), Some(job(3)));
-        assert!(r.running(root));
-        assert_eq!(r.finished(root), None);
-        assert!(!r.running(root));
-        assert_eq!(r.admit(root, job(4)), Admit::Run);
+        let first = d.admit_checks(root, &job(1)).unwrap();
+        // Two more turns end while it waits: one follow-up, for the latest.
+        assert!(d.admit_checks(root, &job(2)).is_none());
+        assert!(d.admit_checks(root, &job(3)).is_none());
+        let next_id = {
+            let snapshot = d.workload.snapshot();
+            assert_eq!(snapshot.items.len(), 2);
+            assert_eq!(snapshot.items[1].session, job(3).session);
+            snapshot.items[1].id.clone()
+        };
+        d.workload
+            .apply(WorkloadAction::MoveFirst {
+                id: next_id.clone(),
+            })
+            .unwrap();
+        let other = d.admit_checks(Path::new("/other"), &job(9)).unwrap();
+        let permit = first
+            .try_start()
+            .unwrap()
+            .expect("same-repo predecessor stays eligible");
+        assert!(other.try_start().unwrap().is_none());
+        drop(permit);
+        let (queued, second) = d.checks.state().repos.finished(root).unwrap();
+        assert_eq!(queued, job(3));
+        assert_eq!(second.id(), next_id);
+        let permit = second.try_start().unwrap().expect("prioritized follow-up");
+        assert!(other.try_start().unwrap().is_none());
+        drop(permit);
+        assert!(d.checks.state().repos.finished(root).is_none());
+        assert!(!d.checks.state().repos.running(root));
+        assert!(d.admit_checks(root, &job(4)).is_some());
+        assert!(other.try_start().unwrap().is_some());
     }
 
     fn sh() -> Shell {

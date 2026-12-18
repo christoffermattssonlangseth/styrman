@@ -19,6 +19,7 @@
 use super::Daemon;
 use crate::push::Notification;
 use crate::store::night_store::{NightRow, RunRow, StoredVariant};
+use crate::workload::{Permit, WaitError};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,6 +34,7 @@ use styr_core::night::{
     NightState, NightSummary, NightVariant, Verdict,
 };
 use styr_core::results::{CodeVersion, ResultInput, ResultVersion};
+use styr_core::workload::WorkloadKind;
 
 #[path = "night_chart.rs"]
 mod chart;
@@ -415,6 +417,12 @@ fn change_words(metric: &str, lower_better: bool, delta: f64, relative: Option<f
         }
         None => format!("{metric} {delta:+.3}"),
     }
+}
+
+enum NightAdmission {
+    Run(Permit),
+    Finished,
+    Shutdown,
 }
 
 impl Daemon {
@@ -1029,14 +1037,15 @@ impl Daemon {
 
     /// Pick up started nights after a restart.
     pub fn resume_nights(self: &Arc<Self>) {
-        self.sweep_builds(explore::BUILDS_KEPT);
-        let nights = match self.lock().store.unfinished_nights() {
+        let mut nights = match self.lock().store.unfinished_nights() {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!("listing night runs: {e:#}");
                 return;
             }
         };
+        // Register inherited running work before spawning nights that still need admission.
+        nights.sort_by_key(|night| night.started_ms.is_none());
         for n in nights {
             tracing::info!(night = %n.id, state = n.state.as_str(), "resuming night run");
             self.spawn_night(&n.id);
@@ -1053,16 +1062,34 @@ impl Daemon {
             }
             m.insert(id.to_owned(), flag.clone());
         }
+        let restored = self.night_row(id).ok().and_then(|n| {
+            let started = n.started_ms?;
+            Some(self.workload.restore(
+                format!("night-{id}"),
+                WorkloadKind::Night,
+                n.name,
+                self.night_starter(id),
+                started,
+            ))
+        });
         let d = self.clone();
         let id = id.to_owned();
         tokio::spawn(async move {
-            // Its own task, so a panic in it comes back here as an error.
-            let run = {
-                let (d, id, flag) = (d.clone(), id.clone(), flag.clone());
-                tokio::spawn(async move { d.run_night(&id, &flag).await }).await
+            // Keep the permit through agent and checkout cleanup, even if the runner panics.
+            let admission = match restored {
+                Some(permit) => Ok(NightAdmission::Run(permit)),
+                None => d.admit_night(&id, &flag).await,
             };
-            let run =
-                run.unwrap_or_else(|e| Err(anyhow::anyhow!("the night's runner stopped: {e}")));
+            let run = match &admission {
+                Ok(NightAdmission::Run(_permit)) => {
+                    let (d, id, flag) = (d.clone(), id.clone(), flag.clone());
+                    tokio::spawn(async move { d.run_night(&id, &flag).await })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("the night's runner stopped: {e}")))
+                }
+                Ok(NightAdmission::Finished | NightAdmission::Shutdown) => Ok(()),
+                Err(error) => Err(anyhow::anyhow!("{error:#}")),
+            };
             let explore = d.night_row(&id).is_ok_and(|n| n.kind == NightKind::Explore);
             if let Err(e) = run {
                 tracing::warn!(night = %id, "night run failed: {e:#}");
@@ -1079,13 +1106,84 @@ impl Daemon {
                     d.notify_night(&n, format!("Night run {} failed: {e:#}", n.name));
                 }
             }
-            if explore {
+            if explore && !matches!(admission, Ok(NightAdmission::Shutdown)) {
                 d.release_night(&id, "stopped with the night");
             }
             if let Some(m) = running().as_mut() {
                 m.remove(&id);
             }
         });
+    }
+
+    fn night_starter(&self, id: &str) -> Option<SessionId> {
+        self.lock()
+            .store
+            .meta(&format!(
+                "{}{id}",
+                crate::store::night_store::NIGHT_STARTER_KEY
+            ))
+            .ok()
+            .flatten()
+            .map(SessionId::from)
+    }
+
+    async fn admit_night(self: &Arc<Self>, id: &str, flag: &AtomicBool) -> Result<NightAdmission> {
+        let n = self.night_row(id)?;
+        let stopped =
+            || flag.load(Ordering::SeqCst) || n.stop_at_ms.is_some_and(|at| now_ms() >= at);
+        let pause = Duration::from_millis(250);
+        while n.start_at_ms.is_some_and(|at| now_ms() < at) && !stopped() {
+            if self.workload.is_stopped() {
+                return Ok(NightAdmission::Shutdown);
+            }
+            tokio::time::sleep(pause).await;
+        }
+        if !stopped() {
+            let wait = self
+                .workload
+                .enqueue(
+                    format!("night-{id}"),
+                    WorkloadKind::Night,
+                    n.name,
+                    self.night_starter(id),
+                )
+                .wait();
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    result = &mut wait => {
+                        match result {
+                            Ok(permit) => return Ok(NightAdmission::Run(permit)),
+                            Err(error) if error.downcast_ref() == Some(&WaitError::Shutdown) => {
+                                return Ok(NightAdmission::Shutdown);
+                            }
+                            Err(error) if error.downcast_ref() == Some(&WaitError::Canceled) => {
+                                self.update_night(id, |n| {
+                                    n.state = NightState::Stopped;
+                                    n.finished_ms = Some(now_ms());
+                                    n.error = Some("Canceled from the workload queue.".into());
+                                })?;
+                                return Ok(NightAdmission::Finished);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    _ = tokio::time::sleep(pause) => {
+                        if stopped() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // A stop time or the night-specific Stop command still writes its report.
+        // With no work started, it has no agents or tasks to run.
+        if n.kind == NightKind::Explore {
+            self.write_notebook(id, true).await?;
+        } else {
+            self.finish_night(id, true).await?;
+        }
+        Ok(NightAdmission::Finished)
     }
 
     fn checkout_dir(&self, id: &str, variant: &str) -> Result<PathBuf> {
@@ -1182,15 +1280,6 @@ impl Daemon {
         let should_stop =
             || flag.load(Ordering::SeqCst) || stop_at().is_some_and(|s| now_ms() >= s);
 
-        // Wait for the start time.
-        if n.state == NightState::Locked {
-            while n.start_at_ms.is_some_and(|s| now_ms() < s) {
-                if should_stop() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
         let mut n = self.night_row(id)?;
         if should_stop() && matches!(n.state, NightState::Locked) {
             return self.finish_night(id, true).await;

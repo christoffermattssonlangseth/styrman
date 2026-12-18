@@ -32,6 +32,7 @@ pub mod tailscale;
 pub mod team;
 pub mod usage;
 pub mod voice;
+pub mod workload;
 
 pub use command::Command;
 pub use event::{Event, EventKind, EventSource};

@@ -31,6 +31,7 @@ use styr_core::phone::{
     ClientMsg, PHONE_PROTOCOL, PROMPT_RECEIPTS_HEADER, PairRequest, SESSION_ENRICHMENT_HEADER,
     ServerMsg, SessionEnrichment,
 };
+use styr_core::workload::{Workload, WorkloadAction};
 use tokio::sync::{broadcast, mpsc, watch};
 
 const PAGE: u32 = 500;
@@ -1805,6 +1806,9 @@ struct Connection {
     device: String,
     session_enrichment: bool,
     prompt_receipts: bool,
+    workload_subscribed: bool,
+    last_workload: Option<Workload>,
+    next_workload: tokio::time::Instant,
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
     /// Keep these across Unsubscribe so a later subscription can clear stale rows.
@@ -1950,6 +1954,9 @@ impl Connection {
             device,
             session_enrichment,
             prompt_receipts,
+            workload_subscribed: false,
+            last_workload: None,
+            next_workload: tokio::time::Instant::now(),
             subs: HashMap::new(),
             shown_prompt_reviews: HashSet::new(),
             paged: HashMap::new(),
@@ -2099,6 +2106,7 @@ impl Connection {
                 notify_replies_supported: true,
                 history_windows_supported: true,
                 prompt_recall_supported: true,
+                workload_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 pending_requests,
             },
         )
@@ -2269,6 +2277,20 @@ impl Connection {
                 Some(msgs) = done.recv() => {
                     for m in msgs {
                         send(tx, &m).await?;
+                    }
+                }
+                _ = tokio::time::sleep_until(self.next_workload), if self.workload_subscribed => {
+                    self.next_workload = tokio::time::Instant::now() + Duration::from_secs(1);
+                    if self.daemon.check(&self.device, Need::Manage, None).is_err() {
+                        self.workload_subscribed = false;
+                        self.last_workload = None;
+                        send(tx, &workload_error("Workload access ended.")).await?;
+                    } else {
+                        let workload = self.daemon.workload.snapshot();
+                        if self.last_workload.as_ref() != Some(&workload) {
+                            self.last_workload = Some(workload.clone());
+                            send(tx, &ServerMsg::Workload { workload }).await?;
+                        }
                     }
                 }
                 _ = tokio::time::sleep_until(tx.next_ping) => tx.ping_if_due().await?,
@@ -2851,6 +2873,9 @@ impl Connection {
                     )
                     .await;
                 }
+                if matches!(msg, ClientMsg::WorkloadSubscribe) || workload_action(&msg).is_some() {
+                    return send(tx, &workload_error(format!("Not allowed: {denied}."))).await;
+                }
                 let mut reply = denial_message(&denied);
                 if let ClientMsg::ReviewSessionBranch { session, .. } = &msg
                     && let ServerMsg::Error { id, .. } = &mut reply
@@ -2889,7 +2914,26 @@ impl Connection {
         mode: crate::policy::Mode,
     ) -> anyhow::Result<()> {
         let person = actor.map(|p| p.id.as_str());
+        if let Some(action) = workload_action(&msg) {
+            return match self.daemon.workload.apply(action) {
+                Ok(()) => Ok(()),
+                Err(error) => send(tx, &workload_error(error.to_string())).await,
+            };
+        }
         match msg {
+            ClientMsg::WorkloadSubscribe => {
+                self.workload_subscribed = true;
+                self.last_workload = None;
+                Ok(())
+            }
+            ClientMsg::WorkloadUnsubscribe => {
+                self.workload_subscribed = false;
+                self.last_workload = None;
+                Ok(())
+            }
+            ClientMsg::WorkloadMoveFirst { .. }
+            | ClientMsg::WorkloadCancel { .. }
+            | ClientMsg::WorkloadPause { .. } => unreachable!("handled as a workload action"),
             ClientMsg::GetRules => {
                 self.orchestration_reply(
                     tx,
@@ -4241,6 +4285,22 @@ fn hide_out_of_scope_branch(
     }
 }
 
+fn workload_action(msg: &ClientMsg) -> Option<WorkloadAction> {
+    Some(match msg {
+        ClientMsg::WorkloadMoveFirst { id } => WorkloadAction::MoveFirst { id: id.clone() },
+        ClientMsg::WorkloadCancel { id } => WorkloadAction::Cancel { id: id.clone() },
+        ClientMsg::WorkloadPause { paused } => WorkloadAction::Pause { paused: *paused },
+        _ => return None,
+    })
+}
+
+fn workload_error(message: impl Into<String>) -> ServerMsg {
+    ServerMsg::Error {
+        message: message.into(),
+        id: Some("workload".into()),
+    }
+}
+
 /// The message, or an `error` with what went wrong.
 fn or_error(r: anyhow::Result<ServerMsg>) -> ServerMsg {
     r.unwrap_or_else(|e| ServerMsg::Error {
@@ -4286,7 +4346,9 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
     match msg {
         ClientMsg::Forms { request: styr_core::forms::PhoneFormRequest::Run { form, .. }, .. } => (Need::Start, None, &form.repo),
         ClientMsg::Forms { .. } => (Need::Read, None, ""),
-        ClientMsg::ListSessions
+        ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
+        | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. } => (Need::Manage, None, ""),
+        ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions
         | ClientMsg::Projects
         | ClientMsg::GetUsage
         | ClientMsg::GetUsageQueue
@@ -4476,6 +4538,9 @@ fn permission_audit(
 /// (the caller adds them); None for reads and housekeeping.
 fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
     use styr_core::Command as C;
+    if let Some(detail) = workload_action(msg).and_then(|action| action.audit_detail()) {
+        return Some(AuditEntry::new(AuditKind::Workload, detail));
+    }
     let (kind, detail, session) = match msg {
         ClientMsg::RecallPrompt { session, id } => (
             AuditKind::Prompt,

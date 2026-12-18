@@ -99,6 +99,7 @@ struct StyrmanApp: App {
                     ForEach(ConversationStyle.allCases) { Text($0.rawValue).tag($0) }
                 }
             }
+            WorkloadMachineCommands(machines: machines)
             CommandMenu("Session") {
                 // ⌘↓/⌘↑ walk the list, as in Mail and Messages.
                 Button("Next Session") { machines.perform(.step(1)) }

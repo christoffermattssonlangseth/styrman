@@ -11,6 +11,10 @@ Design for Styrman's overnight experiments. Two kinds of run, kept apart on purp
 
 Rhythm: explore one night, confirm the next ("Confirm tonight" on a lead pre-fills a plan).
 
+When a night is due to start, it joins the [Mac workload queue](guide.md#mac-workload).
+It waits for a slot before starting its checkouts or agents. The plan's stop time
+still applies while it waits.
+
 ## The plan
 
 A plan is a YAML file in the folder, `.styrman/nights/<name>.yaml`, so it lives with the code and

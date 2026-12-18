@@ -8,6 +8,10 @@ ever pushes or merges by itself.
 
 This file is the contract for the daemon, the CLI and the apps.
 
+Job runs wait in the [Mac workload queue](guide.md#mac-workload) before creating
+their worktree and starting their agent. The run budget starts at admission
+and the job keeps its slot through its final checks.
+
 ## The file: `.styrman/jobs.toml`
 
 In the repository's top folder, next to `.styrman/checks.toml`. It's read strictly: an unknown

@@ -2382,8 +2382,11 @@ impl Daemon {
         let (Some(s), Some(tree)) = (&a.a.session, &a.worktree) else {
             return;
         };
+        let session = SessionId::from(s.as_str());
+        self.workload
+            .track_agent(&format!("night-{}", n.id), &session);
         self.explore.sessions().insert(
-            SessionId::from(s.as_str()),
+            session,
             NightSession {
                 night: n.id.clone(),
                 attempt: a.a.index,
@@ -3130,14 +3133,6 @@ impl Daemon {
         let should_stop =
             || flag.load(Ordering::SeqCst) || stop_at().is_some_and(|s| now_ms() >= s);
 
-        if n.state == NightState::Locked {
-            while n.start_at_ms.is_some_and(|s| now_ms() < s) {
-                if should_stop() {
-                    break;
-                }
-                tokio::time::sleep(poll.min(Duration::from_millis(500))).await;
-            }
-        }
         let n = self.night_row(id)?;
         if matches!(n.state, NightState::Locked | NightState::Building) {
             self.update_night(id, |n| {
@@ -3606,7 +3601,7 @@ impl Daemon {
     }
 
     /// Build, store and save the notebook, push it, and end the night.
-    async fn write_notebook(self: &Arc<Self>, id: &str, stopped: bool) -> Result<()> {
+    pub(super) async fn write_notebook(self: &Arc<Self>, id: &str, stopped: bool) -> Result<()> {
         let n = self.update_night(id, |n| {
             n.state = NightState::Analysing;
             stage(n, "notebook", true);

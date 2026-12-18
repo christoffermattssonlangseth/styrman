@@ -22,7 +22,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(try decode(SessionSummary.self, on).notifyReplies)
 
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","notify_replies_supported":true}"#)
-        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, let supported, _, _) = hello else {
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, let supported, _, _, _) = hello else {
             Issue.record("Expected hello")
             return
         }
@@ -187,21 +187,21 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func serverMessagesDecode() throws {
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac"}"#)
-        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _, let notifyRepliesSupported, _, _) = hello else { Issue.record("not hello"); return }
+        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _, let notifyRepliesSupported, _, _, _) = hello else { Issue.record("not hello"); return }
         #expect(!resumeSupported)
         #expect(!notifyRepliesSupported)
         #expect((p, d, h) == (1, "D", "mac"))
         #expect(w.isEmpty, "warnings are optional")
         #expect(!usageSupported)
         let warned = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","warnings":["Claude Code 2.2.0 hasn't been checked"]}"#)
-        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
         #expect(w2.count == 1)
         let fp = String(repeating: "ab", count: 32)
         let lanHello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","lan_urls":["wss://192.168.1.20:4720/v1/ws","wss://8.8.8.8:4720/v1/ws","ws://10.0.0.2:4720/v1/ws"],"lan_cert":"\#(fp)"}"#)
-        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
         #expect(lan?.urls.map(\.absoluteString) == ["wss://192.168.1.20:4720/v1/ws"], "only wss on private addresses")
         #expect(lan?.cert == fp)
-        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _, _, _, _) = hello else { return }
+        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _, _, _, _, _) = hello else { return }
         #expect(none == nil)
         let sessions = try decode(ServerMsg.self, #"""
         {"type":"sessions","sessions":[{"id":"01S","agent":"claude","native_id":"abc","cwd":"/Users/dev/work/styrman",
@@ -259,7 +259,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func historyWindowsAreNegotiatedAndHaveIndependentCursors() throws {
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"D","host":"Mac","history_windows_supported":true}"#)
-        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, let supported, _) = hello else {
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, let supported, _, _) = hello else {
             Issue.record("Expected hello")
             return
         }
@@ -497,8 +497,8 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
     @Test func recallAndStatusTimestampsDecodeAdditively() throws {
         let old = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"Mac"}"#)
         let new = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"Mac","prompt_recall_supported":true}"#)
-        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, let oldSupport) = old,
-              case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, let newSupport) = new else {
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, let oldSupport, _) = old,
+              case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, let newSupport, _) = new else {
             Issue.record("Expected hello")
             return
         }

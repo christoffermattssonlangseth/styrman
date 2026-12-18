@@ -46,6 +46,7 @@ mod slack;
 mod unread_menus;
 mod usage_cli;
 mod voice;
+mod workload;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -249,6 +250,11 @@ enum Cmd {
     Jobs {
         #[command(subcommand)]
         action: Option<jobs::JobsCmd>,
+    },
+    /// Show or manage this Mac's checks, job runs and night runs.
+    Workload {
+        #[command(subcommand)]
+        action: Option<workload::WorkloadCmd>,
     },
     /// Overnight experiments: plan, check, start, and read the morning's verdict.
     Night {
@@ -1363,6 +1369,7 @@ fn main() -> Result<()> {
         Cmd::Night { action } => night::run(action)?,
         Cmd::Forms { action } => forms::run(action)?,
         Cmd::Jobs { action } => jobs::run(action)?,
+        Cmd::Workload { action } => workload::run(action)?,
         Cmd::Results {
             action,
             all,

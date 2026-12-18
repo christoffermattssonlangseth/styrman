@@ -355,6 +355,32 @@ The file is read strictly: a typo is an error naming its line (`styr jobs check`
 
 Automatic jobs are limited to 150 starts across all repositories in a rolling 24 hours, with a configurable `max_runs_per_day` per job (24 for watch jobs and 48 for scheduled jobs by default). Watch changes wait for room, and manual runs bypass both limits.
 
+## Mac workload
+
+Open **Workload** from the Jobs header on iPhone or Mac, or from the Mac app's
+**Machine** menu. Each Mac runs one daemon workload at a time. That includes
+project checks, job runs and night runs. The owner can see running and waiting
+work, choose **Run next** or **Cancel** for a waiting item, or pause new starts
+and let active work finish. Canceling a queued check skips that run. **Other
+heavy processes** counts builds observed outside the daemon's work.
+
+From the Mac's terminal, use `styr workload`, `styr workload pause`,
+`styr workload resume`, `styr workload first <id>` or `styr workload cancel <id>`.
+
+When the Mac is under pressure, new work waits and Styrman checks again every
+15 seconds. To override the defaults below, create `workload.toml` in the
+daemon's data directory and restart the daemon.
+
+```toml
+load_per_core = 1.5          # hold above this × CPU cores (one-minute load)
+min_free_gb = 10.0           # hold below this much free space on the data volume
+critical_memory_pressure = 4 # hold at or above this macOS pressure level, when available
+```
+
+The workload pause and queue order last for the daemon's lifetime. A restart
+picks up active jobs and nights, including nights still waiting to start. Jobs
+waiting for the workload queue at restart are recorded as skipped.
+
 ## Night runs
 
 On the native Mac app, choose **Night runs** under Places in the sidebar, or open a finished night directly from the morning brief.

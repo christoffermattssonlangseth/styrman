@@ -61,6 +61,7 @@ struct SessionListView: View {
     @State private var showNights = false
     @State private var showMorningBrief = false
     @State private var showJobs = false
+    @State private var workloadMachine: WorkloadDestination?
     @State private var showForms = false
     @State private var pushedJob: Machines.RequestedJob?
     @State private var showTerminals = false
@@ -331,6 +332,9 @@ struct SessionListView: View {
                         showForms = false
                         machines.request(id, on: conn)
                     }
+                }
+                .waitingSheet(item: $workloadMachine) { destination in
+                    WorkloadSheet(connection: destination.connection)
                 }
                 .waitingSheet(isPresented: $showJobs) {
                     JobsView { id, conn in
@@ -791,6 +795,7 @@ struct SessionListView: View {
                     columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
                 }
             case .showJobs: showJobs = true
+            case .showWorkload(let id): workloadMachine = machines.workloadDestination(id)
             case .showInbox: showInbox = true
             case .showUsage: showUsage = true
             case .open(let n): if let id = shownOrder.dropFirst(n - 1).first { path = [id] }

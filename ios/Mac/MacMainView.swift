@@ -11,6 +11,7 @@ struct MacMainView: View {
     @State private var showDone = false
     @State private var showMorningBrief = false
     @State private var showJobs = false
+    @State private var workloadMachine: WorkloadDestination?
     @State private var showForms = false
     @State private var pushedJob: Machines.RequestedJob?
     @State private var renameText = ""
@@ -128,6 +129,9 @@ struct MacMainView: View {
                 showForms = false
                 machines.request(id, on: connection)
             }
+        }
+        .waitingSheet(item: $workloadMachine) { destination in
+            WorkloadSheet(connection: destination.connection)
         }
         .waitingSheet(isPresented: $showJobs) {
             JobsView { id, connection in
@@ -598,6 +602,7 @@ struct MacMainView: View {
         case .showInbox:
             appState.selection = .inbox
         case .showJobs: showJobs = true
+        case .showWorkload(let id): workloadMachine = machines.workloadDestination(id)
         case .showUsage:
             appState.showUsage = true
         case .open(let n):

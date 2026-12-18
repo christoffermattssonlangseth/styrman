@@ -55,6 +55,9 @@ pub const WRAPPER_LEVEL_FULL: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    Workload {
+        action: crate::workload::WorkloadAction,
+    },
     Projects,
     AddProject {
         path: String,
@@ -785,6 +788,9 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
+    Workload {
+        workload: crate::workload::Workload,
+    },
     NotifyReplies {
         on: bool,
     },

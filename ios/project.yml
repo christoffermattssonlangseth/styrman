@@ -252,6 +252,7 @@ targets:
       - path: Styrman/Views/ResultsView.swift
       - path: Styrman/Views/MarkdownDocument.swift
       - path: Styrman/Views/JobsView.swift
+      - path: Styrman/Views/WorkloadView.swift
       - path: Styrman/Views/UsageStartRow.swift
       - path: Styrman/Views/FormsView.swift
       - path: Styrman/Views/SyntaxColor.swift

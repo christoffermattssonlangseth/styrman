@@ -192,6 +192,7 @@ pub struct Daemon {
     pub(crate) budget: Mutex<crate::budget::BudgetMem>,
     /// The project's checks after turns that changed it (`daemon/checks.rs`).
     pub(crate) checks: checks::Checks,
+    pub(crate) workload: Arc<crate::workload::Gate>,
     pub(crate) checkpoint_revert: Mutex<()>,
     #[cfg(test)]
     pub(crate) turn_capture_gate: Mutex<Option<TurnCaptureGate>>,
@@ -488,6 +489,7 @@ impl Daemon {
             agent_replaced: Default::default(),
             budget: Default::default(),
             checks: Default::default(),
+            workload: Default::default(),
             checkpoint_revert: Default::default(),
             #[cfg(test)]
             turn_capture_gate: Default::default(),
@@ -3682,6 +3684,30 @@ impl Daemon {
         }
     }
 
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn use_workload_test_runner(
+        &self,
+        launch: impl Fn(&Daemon, AgentKind, &std::path::Path) -> Result<SessionId>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.checks.use_shell(checks::Shell {
+            program: "/bin/sh".into(),
+            ..Default::default()
+        });
+        self.jobs
+            .use_launcher(Arc::new(move |daemon, agent, cwd, _, _, _| {
+                launch(daemon, agent, cwd)
+            }));
+        self.jobs.use_near_limit(Arc::new(|_| None));
+    }
+
+    pub(crate) fn workload_agent_pid(&self, session: &SessionId) -> Option<u32> {
+        self.lock().store.session(session).ok().flatten()?.agent_pid
+    }
+
     /// Styrman's data folder (once the daemon has started).
     pub fn data_dir_path(&self) -> Option<std::path::PathBuf> {
         self.data_dir()
@@ -5307,6 +5333,26 @@ impl Daemon {
                     .await
                     .map(|_| Response::Ok)
                     .map_err(|e| anyhow::anyhow!(e))
+            }
+            Request::Workload { action } => {
+                anyhow::ensure!(
+                    self.caller_is_owner(peer_pid),
+                    "only the machine owner may manage workload. Run this from your own terminal."
+                );
+                let detail = action.audit_detail();
+                self.workload.apply(action)?;
+                if let Some(detail) = detail {
+                    self.audit(
+                        styr_core::audit::AuditEntry::new(
+                            styr_core::audit::AuditKind::Workload,
+                            detail,
+                        )
+                        .device("cli"),
+                    );
+                }
+                Ok(Response::Workload {
+                    workload: self.workload.snapshot(),
+                })
             }
             Request::Checks {
                 folder,

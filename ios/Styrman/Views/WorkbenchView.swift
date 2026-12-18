@@ -17,6 +17,7 @@ struct WorkbenchView: View {
     @State private var conversationFocusGeneration = 0
     @State private var query = ""
     @State private var sheet: Sheet?
+    @State private var workloadMachine: WorkloadDestination?
     @State private var activeTask: ActiveTask?
     @State private var dragging: WorkbenchTab?
     @FocusState private var paletteFocused: Bool
@@ -75,6 +76,9 @@ struct WorkbenchView: View {
         }
         .background { shortcuts }
         .waitingSheet(item: $sheet, onDismiss: { conversationFocusGeneration += 1 }) { item in sheetView(item) }
+        .waitingSheet(item: $workloadMachine) { destination in
+            WorkloadSheet(connection: destination.connection)
+        }
         .waitingSheet(item: $activeTask, onDismiss: { conversationFocusGeneration += 1 }) { active in
             TaskSheet(task: active.task, initialDetail: active.initialDetail)
                 .environment(active.connection)
@@ -138,6 +142,7 @@ struct WorkbenchView: View {
                 #endif
                 case .showInbox: sheet = .inbox
                 case .showJobs: sheet = .jobs
+                case .showWorkload(let id): workloadMachine = machines.workloadDestination(id)
                 case .showUsage: sheet = .usage
                 case .toggleSidebar: sidebar.toggle()
                 case .step(let delta):

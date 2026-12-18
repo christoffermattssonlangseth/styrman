@@ -3,6 +3,7 @@ import SwiftUI
 struct JobsView: View {
     @Environment(Machines.self) private var machines
     @Environment(\.dismiss) private var dismiss
+    @State private var workloadMachine: WorkloadDestination?
     var openSession: (String, DaemonConnection) -> Void
 
     var body: some View {
@@ -20,10 +21,31 @@ struct JobsView: View {
             .background(Theme.canvas)
             .navigationTitle("Jobs")
             .toolbar {
+                let eligible = machines.all.filter(\.workloadSupported)
+                if !eligible.isEmpty {
+                    ToolbarItem(placement: .primaryAction) {
+                        if eligible.count == 1, let connection = eligible.first {
+                            Button("Workload", systemImage: "list.bullet.rectangle") {
+                                workloadMachine = WorkloadDestination(connection: connection)
+                            }
+                        } else {
+                            Menu("Workload", systemImage: "list.bullet.rectangle") {
+                                ForEach(eligible, id: \.credentials?.deviceId) { connection in
+                                    Button(connection.host) {
+                                        workloadMachine = WorkloadDestination(connection: connection)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+        .waitingSheet(item: $workloadMachine) { destination in
+            WorkloadSheet(connection: destination.connection)
         }
         .onAppear { machines.all.forEach { $0.getJobs() } }
         .macRunSheetSize()

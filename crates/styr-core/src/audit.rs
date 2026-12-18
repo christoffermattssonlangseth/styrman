@@ -26,6 +26,7 @@ pub enum AuditKind {
     AgentUpdate,
     /// A personal always-allow rule was added or removed.
     AllowRule,
+    Workload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

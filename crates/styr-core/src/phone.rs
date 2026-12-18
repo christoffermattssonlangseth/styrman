@@ -218,6 +218,17 @@ impl PushPlatform {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    WorkloadSubscribe,
+    WorkloadUnsubscribe,
+    WorkloadMoveFirst {
+        id: String,
+    },
+    WorkloadCancel {
+        id: String,
+    },
+    WorkloadPause {
+        paused: bool,
+    },
     RecallPrompt {
         session: SessionId,
         id: String,
@@ -822,6 +833,10 @@ pub enum PromptStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Workload {
+        #[serde(flatten)]
+        workload: crate::workload::Workload,
+    },
     Projects {
         projects: Vec<crate::project::Project>,
     },
@@ -973,6 +988,8 @@ pub enum ServerMsg {
         history_windows_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         prompt_recall_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        workload_supported: bool,
         /// Open permissions and questions in shared sessions. This snapshot does
         /// not advance a session's history cursor.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

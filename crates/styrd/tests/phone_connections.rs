@@ -2447,3 +2447,449 @@ async fn a_slow_phone_on_a_busy_session_keeps_its_connection() {
     drop(phone);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn workload_orders_two_checks_and_a_job_and_accepts_owner_controls() {
+    use styr_core::{
+        checks::{ChecksAction, ChecksState},
+        jobs::{JobOutcome, JobsRequest, JobsResponse},
+        workload::{Workload, WorkloadAction, WorkloadKind, WorkloadState},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(&dir.path().join("db"));
+    let first = workload_repo(
+        dir.path(),
+        "first",
+        "touch began; while [ ! -e release ]; do sleep 0.05; done",
+    );
+    let second = workload_repo(dir.path(), "second", "touch began");
+    let job_repo = workload_repo(dir.path(), "job", "true");
+    std::fs::write(
+        job_repo.join(".styrman/jobs.toml"),
+        "[[job]]\nname = 'Index'\nagent = 'claude'\nschedule = 'daily 03:00'\nprompt = 'Index files'\n",
+    ).unwrap();
+    let fake = native("workload-job");
+    let job_session = fake.clone();
+    server.daemon.use_workload_test_runner(move |d, _, cwd| {
+        let session = d.set_sharing(&job_session, true)?;
+        d.ingest(
+            &SessionUpdate {
+                cwd: Some(cwd.to_owned()),
+                ..SessionUpdate::for_native(job_session.clone())
+            },
+            EventSource::Hook,
+            vec![],
+        )?;
+        Ok(session)
+    });
+    let cli = &server.daemon;
+    let repo = job_repo.to_string_lossy().into_owned();
+    assert!(matches!(
+        cli.handle_as_test_owner(Request::Jobs {
+            jobs: JobsRequest::Accept {
+                repo: repo.clone(),
+                sha256: None
+            },
+        })
+        .await,
+        Response::Jobs {
+            jobs: JobsResponse::Accepted { .. }
+        }
+    ));
+
+    let mut phone = server.connect().await;
+    assert!(matches!(
+        phone.recv().await,
+        ServerMsg::Hello {
+            workload_supported: true,
+            ..
+        }
+    ));
+    phone.send(json!({"type":"workload_subscribe"})).await;
+    async fn snapshot(phone: &mut Phone, ready: impl Fn(&Workload) -> bool) -> Workload {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                if let ServerMsg::Workload { workload } = phone.recv().await
+                    && ready(&workload)
+                {
+                    return workload;
+                }
+            }
+        })
+        .await
+        .expect("workload snapshot")
+    }
+    snapshot(&mut phone, |w| w.items.is_empty()).await;
+    phone
+        .send(json!({"type":"workload_pause","paused":true}))
+        .await;
+    snapshot(&mut phone, |w| w.paused).await;
+
+    let start_checks = |folder| {
+        let daemon = server.daemon.clone();
+        tokio::spawn(async move {
+            daemon
+                .handle_as_test_owner(Request::Checks {
+                    folder,
+                    action: ChecksAction::Run,
+                    launch_id: None,
+                })
+                .await
+        })
+    };
+    let a = start_checks(first.clone());
+    let q = snapshot(&mut phone, |w| w.items.len() == 1).await;
+    let first_id = q.items[0].id.clone();
+    let b = start_checks(second.clone());
+    let q = snapshot(&mut phone, |w| w.items.len() == 2).await;
+    let second_id = q.items[1].id.clone();
+    let Response::Jobs {
+        jobs: JobsResponse::Run { run },
+    } = cli
+        .handle_as_test_owner(Request::Jobs {
+            jobs: JobsRequest::Run {
+                repo,
+                name: "Index".into(),
+            },
+        })
+        .await
+    else {
+        panic!("expected queued job")
+    };
+    assert_eq!(run.outcome, JobOutcome::Queued);
+
+    let q = snapshot(&mut phone, |w| w.items.len() == 3).await;
+    assert_eq!(
+        q.items.iter().map(|item| item.kind).collect::<Vec<_>>(),
+        [
+            WorkloadKind::Checks,
+            WorkloadKind::Checks,
+            WorkloadKind::Job
+        ]
+    );
+    assert!(
+        q.items
+            .iter()
+            .all(|item| item.state == WorkloadState::Held && item.started_at.is_none())
+    );
+    assert!(!first.join("began").exists() && !second.join("began").exists());
+
+    phone
+        .send(json!({"type":"workload_pause","paused":false}))
+        .await;
+    snapshot(&mut phone, |w| {
+        w.items.first().is_some_and(|item| {
+            item.id == first_id && item.state == WorkloadState::Running && item.started_at.is_some()
+        })
+    })
+    .await;
+    phone
+        .send(json!({"type":"workload_move_first","id":run.id}))
+        .await;
+    snapshot(&mut phone, |w| {
+        w.items.get(1).is_some_and(|item| item.id == run.id)
+    })
+    .await;
+
+    phone
+        .send(json!({"type":"workload_cancel","id":first_id}))
+        .await;
+    loop {
+        if let ServerMsg::Error { id, message } = phone.recv().await {
+            assert_eq!(id.as_deref(), Some("workload"));
+            assert!(message.contains("no longer waiting"));
+            break;
+        }
+    }
+    assert!(matches!(
+        cli.handle_as_test_owner(Request::Workload { action: WorkloadAction::Pause { paused: true } }).await,
+        Response::Workload { workload } if workload.paused && workload.items[0].state == WorkloadState::Running
+    ));
+    std::fs::write(first.join("release"), "").unwrap();
+    let Response::Checks { report } = timeout(Duration::from_secs(6), a).await.unwrap().unwrap()
+    else {
+        panic!("expected finished checks")
+    };
+    assert_eq!(report.last.unwrap().brief.state, ChecksState::Passed);
+    assert!(first.join("began").exists());
+    snapshot(&mut phone, |w| {
+        w.paused && w.items.len() == 2 && w.items[0].state == WorkloadState::Held
+    })
+    .await;
+
+    phone
+        .send(json!({"type":"workload_cancel","id":second_id}))
+        .await;
+    let Response::Error { message } = timeout(Duration::from_secs(6), b).await.unwrap().unwrap()
+    else {
+        panic!("expected a cancellation error")
+    };
+    assert!(message.contains("canceled"), "{message}");
+    assert!(!second.join("began").exists());
+    let b = start_checks(second.clone());
+    snapshot(&mut phone, |w| {
+        w.items.len() == 2 && w.items[0].id == run.id
+    })
+    .await;
+    phone
+        .send(json!({"type":"workload_pause","paused":false}))
+        .await;
+    snapshot(&mut phone, |w| {
+        w.items.len() == 2
+            && w.items[0].id == run.id
+            && w.items[0].state == WorkloadState::Running
+            && w.items[0].session.is_some()
+    })
+    .await;
+    assert!(!second.join("began").exists());
+    cli.ingest(
+        &SessionUpdate::for_native(fake),
+        EventSource::Hook,
+        vec![EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::EndTurn,
+            last_message: Some("done".into()),
+        }],
+    )
+    .unwrap();
+    let Response::Checks { report } = timeout(Duration::from_secs(6), b).await.unwrap().unwrap()
+    else {
+        panic!("expected second checks to finish")
+    };
+    assert_eq!(report.last.unwrap().brief.state, ChecksState::Passed);
+    assert!(second.join("began").exists());
+    snapshot(&mut phone, |w| w.items.is_empty()).await;
+
+    phone.send(json!({"type":"workload_unsubscribe"})).await;
+    phone
+        .send(json!({"type":"workload_pause","paused":true}))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(1200), async {
+            loop {
+                if matches!(phone.recv().await, ServerMsg::Workload { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err()
+    );
+    let Response::Audit { entries } = cli
+        .handle_as_test_owner(Request::Audit {
+            since_ms: 0,
+            limit: 50,
+            person: None,
+        })
+        .await
+    else {
+        panic!("expected audit log")
+    };
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.kind == styr_core::audit::AuditKind::Workload
+                && entry.detail == format!("run next {}", run.id)
+                && entry.device_id.as_deref() == Some(DEVICE))
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+fn workload_repo(root: &Path, name: &str, check: &str) -> std::path::PathBuf {
+    let path = root.join(name);
+    std::fs::create_dir_all(path.join(".styrman")).unwrap();
+    std::fs::write(
+        path.join(".styrman/checks.toml"),
+        format!("timeout = 30\n[[check]]\nname = 'marker'\nrun = {check:?}\n"),
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "Fixture",
+        ],
+    ] {
+        let result = std::process::Command::new("git")
+            .current_dir(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    path
+}
+
+#[tokio::test]
+async fn workload_is_owner_only_in_team_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let server = Server::open(&db);
+    let mut store = Store::open(&db).unwrap();
+    store
+        .add_person(
+            "approver",
+            "Approver",
+            styrd::policy::Role::Approver,
+            now_ms(),
+        )
+        .unwrap();
+    store
+        .link_device_to_person(DEVICE, Some("approver"))
+        .unwrap();
+    store.set_team_mode(styrd::policy::Mode::Team).unwrap();
+    drop(store);
+    let mut phone = server.connect().await;
+    assert!(matches!(
+        phone.recv().await,
+        ServerMsg::Hello {
+            workload_supported: false,
+            ..
+        }
+    ));
+    for msg in [
+        json!({"type":"workload_subscribe"}),
+        json!({"type":"workload_pause","paused":true}),
+    ] {
+        phone.send(msg).await;
+        loop {
+            if let ServerMsg::Error { id, message } = phone.recv().await {
+                assert_eq!(id.as_deref(), Some("workload"));
+                assert!(message.contains("only an owner"));
+                break;
+            }
+        }
+    }
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn workload_cancels_a_night_before_creating_checkouts() {
+    use styr_core::{
+        night::NightState,
+        workload::{WorkloadAction, WorkloadKind, WorkloadState},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(&dir.path().join("db"));
+    let repo = workload_repo(dir.path(), "night", "true");
+    let plans = repo.join(".styrman/nights");
+    std::fs::create_dir(&plans).unwrap();
+    std::fs::write(
+        repo.join("tasks.jsonl"),
+        "{\"id\":\"one\"}\n{\"id\":\"two\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plans.join("compare.yaml"),
+        r#"
+kind: confirm
+title: Compare
+goal: Compare the variants
+baseline: main
+variants:
+  - { name: A, ref: main }
+evaluation:
+  command: sh task.sh {tasks} {out} {seed}
+  tasks: tasks.jsonl
+metrics:
+  primary: { name: seconds, better: lower }
+"#,
+    )
+    .unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "Plan",
+        ],
+    ] {
+        let result = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    let daemon = &server.daemon;
+    daemon.reload_push(Some(dir.path())).unwrap();
+    daemon
+        .handle_as_test_owner(Request::Workload {
+            action: WorkloadAction::Pause { paused: true },
+        })
+        .await;
+    let night = daemon.night_start(Some(&repo), "compare", None).unwrap();
+    let id = night.summary.id;
+    let item = timeout(Duration::from_secs(5), async {
+        loop {
+            let Response::Workload { workload } = daemon
+                .handle_as_test_owner(Request::Workload {
+                    action: WorkloadAction::Show,
+                })
+                .await
+            else {
+                panic!("expected workload")
+            };
+            if let Some(item) = workload.items.into_iter().next() {
+                break item;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(item.kind, WorkloadKind::Night);
+    assert_eq!(item.state, WorkloadState::Held);
+    assert!(matches!(daemon.handle_as_test_owner(Request::Workload {
+        action: WorkloadAction::Cancel { id: item.id },
+    }).await, Response::Workload { workload } if workload.items.is_empty()));
+    let stopped = timeout(Duration::from_secs(5), async {
+        loop {
+            let night = daemon.night_detail(&id).unwrap();
+            if night.summary.state == NightState::Stopped {
+                break night;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(stopped.summary.started_ms.is_none());
+    assert!(
+        !dir.path()
+            .join("nights")
+            .join(id)
+            .join("checkouts")
+            .exists()
+    );
+    server.stop().await;
+}

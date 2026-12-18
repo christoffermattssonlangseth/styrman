@@ -21,6 +21,7 @@ use super::{BusMsg, Daemon};
 use crate::policy::{Mode, Person, Role};
 use crate::push::Notification;
 use crate::store::jobs_store::{AcceptedFile, JobState, RunRow};
+use crate::workload::{Permit, Ticket};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ use styr_core::jobs::{
     JobRun, JobsFileError, JobsFilePending, JobsRequest, JobsResponse, RunTrigger, TriggerKind,
 };
 use styr_core::phone::ServerMsg;
+use styr_core::workload::WorkloadKind;
 
 #[path = "jobs_config.rs"]
 pub(crate) mod config;
@@ -55,6 +57,8 @@ const LATE_MS: i64 = 6 * 3_600_000;
 const WAKE_MS: i64 = 2 * 60_000;
 /// Maximum automatic job starts across all repositories in a rolling 24 hours.
 const GLOBAL_MAX_RUNS_PER_DAY: u32 = 150;
+const WAITING_FOR_WORKLOAD: &str = "Waiting in the Mac workload queue";
+const PREVIOUS_IN_WORKLOAD: &str = "the previous run is waiting in the workload queue";
 const LIMIT_REASON: &str = "skipped: daily limit reached";
 /// An agent whose window is used past this is near its limit.
 const NEAR_LIMIT: f64 = 0.90;
@@ -116,12 +120,12 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn use_launcher(&self, l: Launch) {
         let _ = self.launcher.set(l);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn use_near_limit(&self, f: Arc<dyn Fn(AgentKind) -> Option<String> + Send + Sync>) {
         let _ = self.near_limit.set(f);
     }
@@ -1014,10 +1018,18 @@ impl Daemon {
         def: &JobDef,
         picked: AgentKind,
         check_usage: bool,
+        except: Option<&str>,
     ) -> Result<Option<String>> {
         let runs = self.lock().store.job_runs(Some(repo), Some(&def.name))?;
         if runs.iter().any(|r| r.run.outcome == JobOutcome::Running) {
             return Ok(Some("the previous run is still running".into()));
+        }
+        if runs.iter().any(|r| {
+            r.run.outcome == JobOutcome::Queued
+                && r.run.reason.as_deref() == Some(WAITING_FOR_WORKLOAD)
+                && Some(r.run.id.as_str()) != except
+        }) {
+            return Ok(Some(PREVIOUS_IN_WORKLOAD.into()));
         }
         if runs.iter().any(|r| r.run.waiting()) {
             return Ok(Some("the previous run is waiting for review".into()));
@@ -1041,12 +1053,14 @@ impl Daemon {
             None => {
                 let name = crate::budget::agent_name(agent);
                 let b = self.budget_for_start(agent, self.jobs.launcher.get().is_none());
-                self.reserve_reason(agent, &b).or_else(|| {
-                    b.agents
-                        .iter()
-                        .find(|a| a.agent == name)
-                        .and_then(|a| near_limit_at(a, b.at_ms, NEAR_LIMIT))
-                })
+                self.reserve_reason(agent, &b)
+                    .or_else(|| {
+                        b.agents
+                            .iter()
+                            .find(|a| a.agent == name)
+                            .and_then(|a| near_limit_at(a, b.at_ms, NEAR_LIMIT))
+                    })
+                    .or_else(|| self.usage_limit_reason(agent, &b))
             }
         }
     }
@@ -1174,7 +1188,10 @@ impl Daemon {
             return Ok(None);
         }
         let repo_key = repo.to_string_lossy();
-        if self.job_blocked(&repo_key, def, routed.0, false)?.is_some() {
+        if self
+            .job_blocked(&repo_key, def, routed.0, false, None)?
+            .is_some()
+        {
             return Ok(None);
         }
         let (picked, choice) = routed.clone();
@@ -1267,6 +1284,7 @@ impl Daemon {
         actual: AgentKind,
         reason: &str,
         routed: Option<&(AgentKind, styr_core::size::SizeChoice)>,
+        permit: Permit,
     ) -> Result<SessionId> {
         let path = Path::new(repo);
         let status = self.file_status(path)?;
@@ -1297,8 +1315,16 @@ impl Daemon {
             }
             _ => None,
         };
-        let row =
-            self.start_job_run_with(path, &def, trigger, files, actor, route, Some(id), now_ms())?;
+        let row = self.start_job_run_with(
+            path,
+            &def,
+            trigger,
+            files,
+            actor,
+            route,
+            Some((id, permit)),
+            now_ms(),
+        )?;
         if let Some(look) = look {
             if row.run.outcome == JobOutcome::Skipped {
                 self.update_watch_seen(repo, name, None, |w| w.keep_pending(&row.run.new_files))?;
@@ -1342,9 +1368,10 @@ impl Daemon {
             &str,
             Option<&(AgentKind, styr_core::size::SizeChoice)>,
         )>,
-        queued_id: Option<&str>,
+        admission: Option<(&str, Permit)>,
         now: i64,
     ) -> Result<RunRow> {
+        let queued_id = admission.as_ref().map(|(id, _)| *id);
         let (picked, choice) = match route.and_then(|(_, _, r)| r).cloned() {
             Some(r) => r,
             None => self.job_route(def)?,
@@ -1354,17 +1381,17 @@ impl Daemon {
             &self.size_table(),
             picked,
             actual,
-            choice,
+            choice.clone(),
             route.map_or("", |(_, why, _)| why),
         ));
         let key = repo.to_string_lossy().into_owned();
-        if trigger != RunTrigger::Manual {
+        if trigger != RunTrigger::Manual && queued_id.is_none() {
             let b = self.budget_for_start(actual, self.jobs.launcher.get().is_none());
             if let Some(why) = self.reserve_reason(actual, &b) {
                 bail!("{} can't run now: {why}", def.name);
             }
         }
-        let mut row = {
+        let (mut row, permit) = {
             // Checked and recorded under one lock: no second run slips in between.
             let _one = locked(&self.jobs.starting);
             if let Some(skip) = self.check_job_run_limit(&key, def, trigger, now)? {
@@ -1382,7 +1409,7 @@ impl Daemon {
                 }
                 return Ok(skip);
             }
-            if let Some(why) = self.job_blocked(&key, def, actual, false)? {
+            if let Some(why) = self.job_blocked(&key, def, actual, false, queued_id)? {
                 bail!("{} can't run now: {why}", def.name);
             }
             // The cap check above uses the scheduler's `now`; the run itself is
@@ -1393,18 +1420,51 @@ impl Daemon {
             }
             row.run.agent = actual;
             row.run.new_files = files.clone();
+            let permit = match admission {
+                Some((_, permit)) => permit,
+                None => {
+                    let ticket = self.queue_job(&row.run.id, &def.name);
+                    if let Some(permit) = ticket.try_start()? {
+                        permit
+                    } else {
+                        let config = self.file_status(repo)?.sha256;
+                        row.run.outcome = JobOutcome::Queued;
+                        row.run.reason = Some(WAITING_FOR_WORKLOAD.into());
+                        self.save_run(&row)?;
+                        self.wait_for_job_workload(
+                            ticket,
+                            &row,
+                            actor,
+                            config,
+                            (picked, choice),
+                            actual,
+                            route.map_or("", |(_, why, _)| why),
+                        );
+                        return Ok(row);
+                    }
+                }
+            };
+            if trigger != RunTrigger::Manual
+                && let Some(why) = self.job_usage_block(actual)
+            {
+                row.run.outcome = JobOutcome::Skipped;
+                row.run.reason = Some(format!("skipped: {why}"));
+                row.run.finished_ms = Some(now_ms());
+                self.save_run(&row)?;
+                return Ok(row);
+            }
             if trigger == RunTrigger::Manual {
                 self.save_run(&row)?;
             } else {
                 self.lock().store.admit_automatic_job_run(&row)?;
                 self.jobs_changed();
             }
-            row
+            (row, permit)
         };
         match self.prepare_and_launch(repo, def, &mut row, &files, actor, size) {
             Ok(()) => {
                 self.save_run(&row)?;
-                self.spawn_job_waiter(&row.run.id, false);
+                self.spawn_job_waiter(&row.run.id, false, permit);
                 Ok(row)
             }
             Err(e) => {
@@ -1418,6 +1478,70 @@ impl Daemon {
                 self.job_run_row(&id)
             }
         }
+    }
+
+    pub(crate) fn queue_job(&self, id: &str, name: &str) -> Ticket {
+        self.workload
+            .enqueue(id.to_owned(), WorkloadKind::Job, name.to_owned(), None)
+    }
+
+    pub(crate) fn cancel_waiting_job(&self, id: &str, reason: &str) -> Result<()> {
+        let mut row = self.job_run_row(id)?;
+        if row.run.outcome == JobOutcome::Queued {
+            row.run.outcome = JobOutcome::Skipped;
+            row.run.reason = Some(reason.into());
+            row.run.finished_ms = Some(now_ms());
+            self.save_run(&row)?;
+            if row.run.trigger == RunTrigger::Watch {
+                self.watch_saw(&row.run.repo, &row.run.job, &row.run.new_files);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_for_job_workload(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        row: &RunRow,
+        actor: Option<&str>,
+        config: String,
+        routed: (AgentKind, styr_core::size::SizeChoice),
+        actual: AgentKind,
+        reason: &str,
+    ) {
+        let d = self.clone();
+        let run = row.run.clone();
+        let actor = actor.map(str::to_owned);
+        let reason = reason.to_owned();
+        tokio::spawn(async move {
+            let admission = ticket.wait().await;
+            let result = tokio::task::spawn_blocking(move || {
+                let result = admission.and_then(|permit| {
+                    d.launch_deferred_job(
+                        &run.id,
+                        &run.repo,
+                        &run.job,
+                        run.trigger,
+                        run.new_files,
+                        actor.as_deref(),
+                        &config,
+                        actual,
+                        &reason,
+                        Some(&routed),
+                        permit,
+                    )
+                });
+                if let Err(error) = result {
+                    d.cancel_waiting_job(&run.id, &format!("{error:#}"))?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+                tracing::warn!(%error, "finishing a queued workload job");
+            }
+        });
     }
 
     fn prepare_and_launch(
@@ -1451,6 +1575,7 @@ impl Daemon {
         row.run.branch = Some(branch.clone());
         row.worktree = Some(tree.to_string_lossy().into_owned());
         self.save_run(row)?;
+        self.workload.track_job_tree(&row.run.id, &tree);
         let text = prompt(def, repo, &branch, &base, files);
         // The ladder needs a routed size; a named agent or an unsure
         // classifier runs the job without it rather than failing after launch.
@@ -1476,6 +1601,7 @@ impl Daemon {
             self.record_ladder_location(&session, &branch, Some(&tree))?;
         }
         row.run.session = Some(session.clone());
+        self.workload.track_agent(&row.run.id, &session);
         // Kept before anything else: a crash now still finds the live agent.
         self.save_run(row)?;
         let _ = self.rename_shared(&session, &format!("job · {}", def.name));
@@ -1484,7 +1610,7 @@ impl Daemon {
     }
 
     /// `resumed`: picked up after a restart (its agent must reconnect).
-    fn spawn_job_waiter(self: &Arc<Self>, id: &str, resumed: bool) {
+    fn spawn_job_waiter(self: &Arc<Self>, id: &str, resumed: bool, permit: Permit) {
         {
             let mut w = self.jobs.waiting.lock().unwrap_or_else(|p| p.into_inner());
             if !w.insert(id.to_owned()) {
@@ -1494,6 +1620,7 @@ impl Daemon {
         let d = self.clone();
         let id = id.to_owned();
         tokio::spawn(async move {
+            let _permit = permit;
             let mut resumed = resumed;
             loop {
                 let pending = if resumed {
@@ -2078,6 +2205,7 @@ impl Daemon {
             let stem = format!("{old_branch}-retry");
             let (branch, tree) =
                 create(&repo, "styrman-jobs", &format!("{id}-retry"), &stem, commit)?;
+            d.workload.track_job_tree(&id, &tree);
             let prompt = original.replace(
                 &format!("on branch {old_branch}, made from {base}"),
                 &format!("on branch {branch}, made from {base}"),
@@ -2129,6 +2257,7 @@ impl Daemon {
             d.record_ladder_step(&session, &retry.choice, minutes, Some(&retry))?;
             d.record_ladder_location(&session, &branch, Some(&tree))?;
             row.run.session = Some(session.clone());
+            d.workload.track_agent(&id, &session);
             row.run.branch = Some(branch);
             row.worktree = Some(tree.to_string_lossy().into_owned());
             row.run.waiting = None;
@@ -2305,7 +2434,7 @@ impl Daemon {
     /// Measure a waiting run's branch again and rerun its checks (after it
     /// moved): its agent is stopped first, and the outcome follows the branch.
     pub(crate) fn recheck_job_run(&self, id: &str) -> Result<(RunRow, String)> {
-        let _one = locked(&self.jobs.reviewing);
+        let mut review = locked(&self.jobs.reviewing);
         let mut row = self.job_run_row(id)?;
         ensure!(
             row.run.waiting(),
@@ -2329,32 +2458,46 @@ impl Daemon {
                 reason = Some(format!("the run's worktree isn't on {branch} any more"));
             }
         }
-        row.run.commits = commit_count(&repo, &base_commit, &format!("refs/heads/{branch}"))?;
-        let (files, ins, del) = shortstat(
-            &git(
-                &repo,
-                &[
-                    "diff",
-                    "--shortstat",
-                    &base_commit,
-                    &format!("refs/heads/{branch}"),
-                ],
-            )
-            .unwrap_or_default(),
-        );
-        (row.run.files_changed, row.run.insertions, row.run.deletions) = (files, ins, del);
-        row.tip = Some(branch_tip(&repo, &branch)?);
-        row.run.checks = None;
+        let tip = branch_tip(&repo, &branch)?;
+        let mut checks = None;
         if reason.is_none()
             && let Some(t) = &tree
         {
-            row.run.checks = self.worktree_checks(t);
-            if let Some(c) = &row.run.checks
+            let plan = super::checks::plan_for(t);
+            if !plan.config_off && !plan.commands.is_empty() {
+                let fingerprint = super::checks::fingerprint(t)
+                    .context("couldn't read the worktree before checks")?;
+                let ticket = self.queue_checks(&repo, row.run.session.clone());
+                drop(review);
+                let _permit = ticket.blocking_wait()?;
+                review = locked(&self.jobs.reviewing);
+                ensure!(
+                    self.job_run_row(&row.run.id)? == row
+                        && branch_tip(&repo, &branch)? == tip
+                        && on_branch(t, &branch)
+                        && super::checks::fingerprint(t).as_deref() == Some(fingerprint.as_str()),
+                    "job branch or worktree moved while waiting for checks; recheck first"
+                );
+                checks = self.worktree_checks(t);
+                ensure!(
+                    branch_tip(&repo, &branch)? == tip && on_branch(t, &branch),
+                    "job branch moved during checks; recheck first"
+                );
+            }
+            if let Some(c) = &checks
                 && c.state != ChecksState::Passed
             {
                 reason = Some(format!("checks failed: {}", c.summary));
             }
         }
+        let _review = review;
+        row.run.commits = commit_count(&repo, &base_commit, &tip)?;
+        let (files, ins, del) = shortstat(
+            &git(&repo, &["diff", "--shortstat", &base_commit, &tip]).unwrap_or_default(),
+        );
+        (row.run.files_changed, row.run.insertions, row.run.deletions) = (files, ins, del);
+        row.tip = Some(tip);
+        row.run.checks = checks;
         if row.run.commits == 0 {
             reason.get_or_insert_with(|| "the branch has no commits".into());
         }
@@ -2493,11 +2636,32 @@ impl Daemon {
 
     /// Pick up runs a previous styrd left running.
     pub(crate) fn resume_job_runs(self: &Arc<Self>) {
+        let waiting = self.lock().store.queued_job_runs().unwrap_or_default();
+        for row in waiting {
+            if row.run.reason.as_deref() == Some(WAITING_FOR_WORKLOAD)
+                && let Err(error) = self.cancel_waiting_job(
+                    &row.run.id,
+                    "Daemon restarted while the job was waiting in the workload queue.",
+                )
+            {
+                tracing::warn!(%error, "recovering queued workload job");
+            }
+        }
         let runs = self.lock().store.running_job_runs().unwrap_or_default();
         for r in runs {
             tracing::info!(run = %r.run.id, job = %r.run.job, "picking up a job run");
             if r.run.session.is_some() {
-                self.spawn_job_waiter(&r.run.id, true);
+                let permit = self.workload.restore(
+                    r.run.id.clone(),
+                    WorkloadKind::Job,
+                    r.run.job,
+                    r.run.session,
+                    r.run.started_ms,
+                );
+                if let Some(tree) = &r.worktree {
+                    self.workload.track_job_tree(&r.run.id, Path::new(tree));
+                }
+                self.spawn_job_waiter(&r.run.id, true, permit);
             } else {
                 let d = self.clone();
                 let id = r.run.id.clone();
@@ -2688,8 +2852,12 @@ impl Daemon {
         {
             return Ok(false);
         }
-        if let Some(why) = self.job_blocked(key, def, routed.0, true)? {
-            return skip(&why);
+        if let Some(why) = self.job_blocked(key, def, routed.0, true, None)? {
+            return if why == PREVIOUS_IN_WORKLOAD {
+                Ok(false)
+            } else {
+                skip(&why)
+            };
         }
         let row = self.start_job_run_with(
             repo,
@@ -2701,7 +2869,10 @@ impl Daemon {
             None,
             now,
         )?;
-        Ok(row.run.outcome != JobOutcome::Skipped)
+        Ok(!matches!(
+            row.run.outcome,
+            JobOutcome::Skipped | JobOutcome::Queued
+        ))
     }
 
     /// `styr jobs …`.
@@ -2848,7 +3019,6 @@ impl Daemon {
 
 /// Look at schedules and watch folders until `stop`.
 pub(crate) async fn run(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    daemon.resume_job_runs();
     loop {
         let d = daemon.clone();
         let _ = tokio::task::spawn_blocking(move || d.jobs_tick(now_ms(), &LocalZone)).await;
@@ -3033,6 +3203,204 @@ mod tests {
         let choice = d.size_of(row.run.session.as_ref().unwrap()).unwrap();
         assert_eq!(choice, routed.1);
         settle(&d, &row.run.id).await;
+    }
+
+    #[tokio::test]
+    async fn workload_job_recheck_allows_discard_and_rejects_stale_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        std::fs::write(
+            r.join(".styrman/checks.toml"),
+            "[[check]]
+run = 'true'
+",
+        )
+        .unwrap();
+        commit_in(
+            &r,
+            "a.txt",
+            "with checks
+",
+        );
+        let d = daemon(
+            Arc::new(|tree| {
+                commit_in(
+                    tree,
+                    "a.txt",
+                    "job change
+",
+                )
+            }),
+            Some("Done."),
+        );
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let id = d
+            .start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+            .unwrap()
+            .run
+            .id;
+        assert_eq!(settle(&d, &id).await.outcome, JobOutcome::Ready);
+        let permit = d
+            .workload
+            .enqueue("night".into(), WorkloadKind::Night, "Night".into(), None)
+            .wait()
+            .await
+            .unwrap();
+
+        let d2 = d.clone();
+        let recheck_id = id.clone();
+        let recheck = tokio::task::spawn_blocking(move || d2.recheck_job_run(&recheck_id));
+        d.workload.wait_for_waiting(WorkloadKind::Checks).await;
+        let d2 = d.clone();
+        let discard = tokio::task::spawn_blocking(move || d2.discard_job_run(&id));
+        let discarded = tokio::time::timeout(Duration::from_secs(5), discard).await;
+        drop(permit);
+        assert_eq!(
+            discarded
+                .expect("discard blocked by queued recheck")
+                .unwrap()
+                .unwrap()
+                .0
+                .run
+                .review,
+            Some(JobReview::Discarded)
+        );
+        let error = recheck.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("moved while waiting"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn workload_job_agent_checks_run_fails_fast_even_during_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        write_jobs(&r, "");
+        std::fs::write(
+            r.join(".styrman/checks.toml"),
+            "[[check]]
+run = 'touch ran-check'
+",
+        )
+        .unwrap();
+        commit_in(
+            &r,
+            "a.txt",
+            "with checks
+",
+        );
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.jobs
+            .use_launcher(Arc::new(|daemon, agent, tree, _, _, _| {
+                let launch = "job-agent-launch";
+                daemon.share_launch(launch, true, Some(agent), Some(tree.to_owned()), None)?;
+                // This is before prepare_and_launch has saved the job's session id.
+                let error = daemon
+                    .checks_command(tree, styr_core::checks::ChecksAction::Run, Some(launch))
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("already holds the workload slot"), "{error}");
+                assert!(!tree.join("ran-check").exists());
+                let session = daemon.session_of_launch(launch).unwrap();
+                let native = NativeSessionRef::new(agent, session.native_id);
+                daemon.ingest(
+                    &SessionUpdate::for_native(native),
+                    EventSource::Hook,
+                    vec![EventKind::SessionEnded { reason: None }],
+                )?;
+                Ok(session.id)
+            }));
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let d2 = d.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            d2.start_job_run(&r, &def, RunTrigger::Manual, vec![], None)
+        });
+        let result = tokio::time::timeout(Duration::from_secs(6), job).await;
+        if result.is_err() {
+            d.workload.stop();
+        }
+        let row = result
+            .expect("job agent waited for its own permit")
+            .unwrap()
+            .unwrap();
+        assert!(row.run.session.is_some());
+    }
+
+    #[tokio::test]
+    async fn workload_queued_watch_rechecks_usage_and_leaves_files_pending() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use styr_core::workload::WorkloadAction;
+        let tmp = tempfile::tempdir().unwrap();
+        let r = repo(tmp.path());
+        std::fs::write(
+            r.join(CONFIG_PATH),
+            "[[job]]
+name = 'deps'
+agent = 'claude'
+watch = 'in'
+prompt = 'Read files'
+",
+        )
+        .unwrap();
+        std::fs::create_dir(r.join("in")).unwrap();
+        std::fs::write(r.join("in/file"), "watch input").unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.jobs.use_launcher(Arc::new(|_, _, _, _, _, _| {
+            panic!("job must not launch over usage limit")
+        }));
+        let at_limit = Arc::new(AtomicBool::new(false));
+        let fixture = at_limit.clone();
+        d.jobs.use_near_limit(Arc::new(move |_| {
+            fixture
+                .load(Ordering::SeqCst)
+                .then(|| "Claude near its limit (5h 95%)".into())
+        }));
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let def = Daemon::job_def(&r, "deps").unwrap();
+        let key = r.to_string_lossy().into_owned();
+        let files = vec!["in/file".into()];
+        // Older queued watches may have saved their inputs as seen.
+        let look = watch::snapshot(&r, "in");
+        d.update_watch_seen(&key, "deps", None, |watch| watch.seen = Some(look.clone()))
+            .unwrap();
+
+        d.workload
+            .apply(WorkloadAction::Pause { paused: true })
+            .unwrap();
+        let row = d
+            .start_job_run(&r, &def, RunTrigger::Watch, files.clone(), None)
+            .unwrap();
+        assert_eq!(row.run.outcome, JobOutcome::Queued);
+        at_limit.store(true, Ordering::SeqCst);
+        d.workload
+            .apply(WorkloadAction::Pause { paused: false })
+            .unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = d.job_run_row(&row.run.id).unwrap().run;
+                if current.outcome != JobOutcome::Queued {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("usage-blocked job stayed queued");
+        assert_eq!(settled.outcome, JobOutcome::Skipped);
+        assert!(settled.reason.unwrap().contains("95%"));
+        let seen = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state = d.lock().store.job_state(&key, "deps").unwrap();
+                let seen: watch::Snapshot =
+                    serde_json::from_str(state.watch_seen.as_deref().unwrap()).unwrap();
+                if watch::changed(&seen, &look) == files {
+                    break seen;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("usage-blocked watch took its input as seen");
+        assert!(!seen.contains_key("in/file"));
     }
 
     #[tokio::test]
@@ -4020,6 +4388,7 @@ mod tests {
                 AgentKind::Claude,
                 "fixture",
                 None,
+                d.queue_job("deferred", "deps").blocking_wait().unwrap(),
             )
             .unwrap_err();
         assert!(error.to_string().contains("global: 150 runs in 24 h"));

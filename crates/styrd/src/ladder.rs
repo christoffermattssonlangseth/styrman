@@ -772,6 +772,9 @@ impl Daemon {
                 )
                 .await
             {
+                if error.downcast_ref() == Some(&crate::workload::WaitError::Shutdown) {
+                    return;
+                }
                 tracing::warn!(%root, "ladder: {error:#}");
             }
             let _ = d.lock().store.delete_meta(&standalone_key(&root));
@@ -856,10 +859,27 @@ impl Daemon {
                             let d = self.clone();
                             let repo = spec.repo.clone();
                             let checked_session = session.clone();
-                            let checks = tokio::task::spawn_blocking(move || {
+                            let checks = match tokio::task::spawn_blocking(move || {
                                 d.ladder_session_checks(&checked_session, &tree, &repo)
                             })
-                            .await?;
+                            .await?
+                            {
+                                Ok(checks) => checks,
+                                Err(error)
+                                    if error.downcast_ref()
+                                        == Some(&crate::workload::WaitError::Shutdown) =>
+                                {
+                                    return Err(error);
+                                }
+                                Err(error) => {
+                                    self.ladder_abandon_async(
+                                        &session,
+                                        &format!("verification stopped: {error:#}"),
+                                    )
+                                    .await?;
+                                    return Ok(());
+                                }
+                            };
                             if let Some(c) =
                                 checks.as_ref().filter(|c| c.state == ChecksState::Error)
                             {
@@ -1210,10 +1230,31 @@ mod tests {
 
     #[tokio::test]
     async fn failure_with_no_retry_leaves_the_session_running() {
-        let Some(tmp) = crate::isolated_test_home(concat!(
-            module_path!(),
-            "::failure_with_no_retry_leaves_the_session_running"
-        )) else {
+        ladder_without_retry(
+            concat!(
+                module_path!(),
+                "::failure_with_no_retry_leaves_the_session_running"
+            ),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn workload_canceled_ladder_verification_is_abandoned() {
+        ladder_without_retry(
+            concat!(
+                module_path!(),
+                "::workload_canceled_ladder_verification_is_abandoned"
+            ),
+            true,
+        )
+        .await;
+    }
+
+    async fn ladder_without_retry(test: &str, cancel: bool) {
+        use styr_core::workload::{WorkloadAction, WorkloadKind};
+        let Some(tmp) = crate::isolated_test_home(test) else {
             return;
         };
         let repo = tmp.path().canonicalize().unwrap().join("repo");
@@ -1280,7 +1321,12 @@ mod tests {
         let open = Arc::new(|_: &str, _: &Path, _: &str, _: &str, _: Option<&str>| {
             panic!("no retry may start")
         });
-        d.standalone_ladder(
+        if cancel {
+            d.workload
+                .apply(WorkloadAction::Pause { paused: true })
+                .unwrap();
+        }
+        let ladder = d.standalone_ladder(
             first.clone(),
             AgentKind::Claude,
             spec,
@@ -1288,17 +1334,26 @@ mod tests {
             summary.created_ms,
             15,
             open,
-        )
-        .await
-        .unwrap();
+        );
+        let (result, ()) = tokio::join!(ladder, async {
+            if cancel {
+                let id = d.workload.wait_for_waiting(WorkloadKind::Checks).await;
+                d.workload.apply(WorkloadAction::Cancel { id }).unwrap();
+            }
+        });
+        result.unwrap();
         let history = d.summary(&first).unwrap().unwrap().ladder.unwrap();
         assert_eq!(history.steps.len(), 1);
-        assert!(
-            history.steps[0]
-                .outcome
-                .as_deref()
-                .is_some_and(|o| o.starts_with("checks failed"))
-        );
+        let outcome = history.steps[0].outcome.as_deref().unwrap();
+        if cancel {
+            assert!(
+                outcome.starts_with("verification stopped:") && outcome.contains("canceled"),
+                "{outcome}"
+            );
+            assert!(d.checks_brief(&first).is_none());
+        } else {
+            assert!(outcome.starts_with("checks failed"), "{outcome}");
+        }
         assert!(rx.try_recv().is_err(), "the session was not told to quit");
     }
 

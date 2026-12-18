@@ -381,6 +381,14 @@ impl Store {
             .collect())
     }
 
+    pub(crate) fn queued_job_runs(&self) -> Result<Vec<RunRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT data, worktree, budget_min, tip, id FROM job_runs WHERE outcome = 'queued'",
+        )?;
+        let rows = stmt.query_map([], row)?.collect::<rusqlite::Result<_>>()?;
+        Ok(decode(rows))
+    }
+
     pub(crate) fn running_job_runs(&self) -> Result<Vec<RunRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT data, worktree, budget_min, tip, id FROM job_runs WHERE outcome = 'running'",

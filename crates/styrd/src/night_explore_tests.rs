@@ -1037,7 +1037,11 @@ fn daemon(data: &Path, work: Work) -> Arc<Daemon> {
 }
 
 fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
-    let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+    daemon_with_store(data, Store::open_in_memory().unwrap(), work, near)
+}
+
+fn daemon_with_store(data: &Path, store: Store, work: Work, near: NearLimit) -> Arc<Daemon> {
+    let d = Daemon::open(store, vec![]).unwrap();
     d.reload_push(Some(data)).unwrap();
     d.checks.use_shell(super::super::super::checks::Shell {
         program: "/bin/sh".into(),
@@ -1093,6 +1097,58 @@ fn daemon_near(data: &Path, work: Work, near: NearLimit) -> Arc<Daemon> {
         },
     ));
     d
+}
+
+#[tokio::test]
+async fn workload_shutdown_preserves_unstarted_explore_attempts() {
+    use styr_core::workload::{WorkloadAction, WorkloadKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let data = tmp.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let db = data.join("test.sqlite");
+    let d = daemon_with_store(
+        &data,
+        Store::open(&db).unwrap(),
+        Arc::new(|_, _, _, _, _| panic!("queued night tried to launch")),
+        Arc::new(|_| None),
+    );
+    write_plan(
+        &r,
+        "queued",
+        "kind: explore
+direction: Try.
+agents: { claude: 1 }
+",
+    );
+    d.workload
+        .apply(WorkloadAction::Pause { paused: true })
+        .unwrap();
+    let id = d.night_start(Some(&r), "queued", None).unwrap().summary.id;
+    d.workload.wait_for_waiting(WorkloadKind::Night).await;
+    d.workload.stop();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while super::super::stop_flag(&id).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let detail = d.night_detail(&id).unwrap();
+    assert_eq!(detail.summary.state, NightState::Locked);
+    assert_eq!(detail.summary.attempts[0].state, "waiting");
+    drop(d);
+
+    let d = daemon_with_store(
+        &data,
+        Store::open(&db).unwrap(),
+        Arc::new(|_, _, _, _, _| Some("Done.".into())),
+        Arc::new(|_| None),
+    );
+    d.resume_nights();
+    let detail = settle(&d, &id).await;
+    assert_eq!(detail.summary.attempts[0].state, "done");
+    assert!(detail.summary.attempts[0].started_ms.is_some());
 }
 
 fn write_plan(repo: &Path, name: &str, text: &str) {

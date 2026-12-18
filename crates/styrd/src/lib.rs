@@ -32,6 +32,7 @@ pub mod terminals;
 pub mod uploads;
 mod usage;
 mod usage_probe;
+pub mod workload;
 
 #[cfg(test)]
 #[path = "../tests/common/limits.rs"]
@@ -137,7 +138,11 @@ pub async fn run_with_adapters(
     adapters: Vec<Arc<dyn styr_core::adapter::AgentAdapter>>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    run_daemon(paths, api_cfg, adapters, shutdown, |_| {}).await
+    let data_dir = paths.data_dir.clone();
+    run_daemon(paths, api_cfg, adapters, shutdown, |daemon| {
+        daemon.workload.configure(&data_dir);
+    })
+    .await
 }
 
 /// Runs an in-process test daemon whose own PID can exercise owner IPC.
@@ -188,6 +193,9 @@ async fn run_daemon(
             if let Err(error) = d.recover_posted_tasks() {
                 tracing::warn!(%error, "could not recover posted tasks");
             }
+            // Inherited runs may have live processes. Register them before accepting new work.
+            d.resume_job_runs();
+            d.resume_nights();
         }).await;
         // Start the notifier alongside listeners, not after slow maintenance.
         let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
@@ -211,6 +219,7 @@ async fn run_daemon(
 
         let serve = async {
             let result = ipc::serve(daemon.clone(), listener, shutdown).await;
+            daemon.workload.stop();
             let _ = stop_tx.send(true);
             result
         };
@@ -231,7 +240,7 @@ async fn run_daemon(
                     tracing::warn!(%e, "could not create token price config");
                 }
                 d.resume_standalone_ladders();
-                d.resume_nights();
+                d.sweep_builds(daemon::night::explore::BUILDS_KEPT);
             });
             let dispatcher = tokio::spawn(daemon::pipeline::run(daemon.clone(), stop_rx.clone()));
             let live = tokio::spawn(live::run(daemon.clone(), stop_rx.clone()));
@@ -242,6 +251,7 @@ async fn run_daemon(
             let brief_push = tokio::spawn(daemon::morning::run(daemon.clone(), stop_rx.clone()));
             let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
             let jobs = tokio::spawn(daemon::jobs::run(daemon.clone(), stop_rx.clone()));
+            let workload = tokio::spawn(workload::refresh(daemon.clone(), stop_rx.clone()));
             let reaper = {
                 let d = daemon.clone();
                 let mut stop = stop_rx.clone();
@@ -269,6 +279,7 @@ async fn run_daemon(
             let _ = agent_watch.await;
             let _ = brief_push.await;
             let _ = jobs.await;
+            let _ = workload.await;
             let _ = usage.await;
             let _ = reaper.await;
         };

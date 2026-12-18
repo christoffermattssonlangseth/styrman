@@ -296,6 +296,8 @@ final class DaemonConnection {
     private(set) var pendingBranchActions: Set<String> = []
     private(set) var branchErrors: [String: String] = [:]
     private(set) var jobsSupported = true
+    private(set) var workloadSupported = false
+    let workload = WorkloadModel()
     private(set) var jobRunDiff: JobRunDiff?
     private(set) var jobReviews: [String: (run: JobRun, message: String)] = [:]
 
@@ -1076,7 +1078,7 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported, let promptRecallSupported):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported, let promptRecallSupported, let workloadSupported):
             self.historyWindowsSupported = historyWindowsSupported
             self.promptRecallSupported = promptRecallSupported
             self.checkoutPeersSupported = checkoutPeersSupported
@@ -1095,6 +1097,9 @@ final class DaemonConnection {
             self.warnings = warnings
             resetOlderClosedTasks()
             state = .connected
+            self.workloadSupported = workloadSupported
+            workload.reset()
+            if workload.isOpen && workloadSupported { subscribeWorkload() }
             for key in Array(pendingRecalls.keys) { transmitRecall(key) }
             // Re-subscribe once the list (sent right after hello) says what's still
             // shared: a subscribe to one that's gone is an "unknown session" error.
@@ -1279,6 +1284,8 @@ final class DaemonConnection {
         case .forms(let id, let reply):
             if case .started = reply { send(.listSessions) }
             formRequests.removeValue(forKey: id)?.resume(returning: reply)
+        case .workload(let snapshot):
+            workload.receive(snapshot)
         case .jobs(let snapshot):
             jobs = snapshot
             jobsSupported = true
@@ -1369,6 +1376,11 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            if id == "workload" {
+                if workload.isOpen { workload.error = message }
+                if TeamAPIError.isReauthMessage(message) { needsReauth = true }
+                break
+            }
             if let id, id.hasPrefix("permission-") {
                 let request = String(id.dropFirst("permission-".count))
                 if let key = permissionAnswers.keys.first(where: { $0.request == request }) {
@@ -1567,6 +1579,28 @@ final class DaemonConnection {
         send(.reviewSessionBranch(session: branch.session, action: action)) { [weak self] in
             self?.pendingBranchActions.remove(branch.session)
             self?.branchErrors[branch.session] = "The branch request didn't reach the Mac. Try again."
+        }
+    }
+
+    func openWorkload() {
+        if workload.open() && workloadSupported && state == .connected { subscribeWorkload() }
+    }
+
+    func closeWorkload() {
+        if workload.close() && workloadSupported && state == .connected { send(.workloadUnsubscribe) }
+    }
+
+    private func subscribeWorkload() {
+        send(.workloadSubscribe) { [weak self] in
+            self?.workload.error = "Couldn't load the workload queue."
+        }
+    }
+
+    func sendWorkloadAction(_ action: ClientMsg) {
+        guard workload.isOpen, workloadSupported, state == .connected else { return }
+        workload.error = nil
+        send(action) { [weak self] in
+            self?.workload.error = "The workload request didn't reach the Mac."
         }
     }
 

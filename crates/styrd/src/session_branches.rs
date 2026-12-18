@@ -399,13 +399,13 @@ impl Daemon {
         })
     }
 
-    fn act_on_branch(
-        &self,
+    fn act_on_branch<'a>(
+        &'a self,
         row: &mut BranchRecord,
         action: BranchAction,
         ignore_untracked: &[String],
         review: Option<&BranchReviewer<'_>>,
-        operation: MutexGuard<'_, ()>,
+        mut operation: MutexGuard<'a, ()>,
     ) -> Result<String> {
         if action == BranchAction::Show {
             self.refresh_branch(row)?;
@@ -465,18 +465,38 @@ impl Daemon {
                     commit_left_over(&row.tree, "Uncommitted work left by the session")?;
                     tip = branch_tip(repo, branch)?;
                 }
-                row.info.commits = commit_count(repo, &row.base_commit, &tip)?;
+                let commits = commit_count(repo, &row.base_commit, &tip)?;
                 ensure!(
-                    row.info.commits > 0,
+                    commits > 0,
                     "the branch has no commits; discard it to clean up"
                 );
                 // A night's attempt: jailed, with the checks as your folder has
                 // them (never the attempt's own), as at the night's finish.
-                row.info.checks = if is_night_branch(branch) {
-                    self.night_checks(repo, &row.tree)
+                let from_night = is_night_branch(branch);
+                let config_from = if from_night { repo } else { &row.tree };
+                let plan = super::checks::plan_for(config_from);
+                row.info.checks = if plan.config_off || plan.commands.is_empty() {
+                    None
                 } else {
-                    self.worktree_checks(&row.tree)
+                    let ticket = self.queue_checks(repo, Some(row.info.session.clone()));
+                    drop(operation);
+                    let _permit = ticket.blocking_wait()?;
+                    operation = self
+                        .branch_operation
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    ensure!(
+                        self.branch_review_current(row, &tip, true)?,
+                        "branch or worktree moved while waiting for checks; recheck first"
+                    );
+                    if from_night {
+                        super::night::explore::verify_night_tree(repo, &row.tree)?;
+                        self.night_checks(repo, &row.tree)
+                    } else {
+                        self.worktree_checks(&row.tree)
+                    }
                 };
+                row.info.commits = commits;
                 row.checked_tip = Some(tip.clone());
                 row.blocked_review = None;
                 row.info.checked = true;
@@ -546,15 +566,7 @@ impl Daemon {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             ensure!(
-                self.session_branch_record(&row.info.session)?.as_ref() == Some(row)
-                    && branch_tip(repo, branch).is_ok_and(|current| current == tip)
-                    && row.tree.exists() == had_tree
-                    && (!had_tree
-                        || (on_branch(&row.tree, branch)
-                            && git(&row.tree, &["rev-parse", "HEAD"])
-                                .is_ok_and(|head| head == tip)
-                            && git(&row.tree, &["status", "--porcelain"])
-                                .is_ok_and(|status| status.is_empty()))),
+                self.branch_review_current(row, &tip, had_tree)?,
                 "branch moved during review; recheck first"
             );
             let report = report?;
@@ -597,6 +609,21 @@ impl Daemon {
             }
         }
         Ok(format!("{verdict}\n{message}{report}"))
+    }
+
+    fn branch_review_current(&self, row: &BranchRecord, tip: &str, had_tree: bool) -> Result<bool> {
+        let branch = &row.info.branch;
+        Ok(
+            self.session_branch_record(&row.info.session)?.as_ref() == Some(row)
+                && branch_tip(Path::new(&row.info.repo), branch)
+                    .is_ok_and(|current| current == tip)
+                && row.tree.exists() == had_tree
+                && (!had_tree
+                    || (on_branch(&row.tree, branch)
+                        && git(&row.tree, &["rev-parse", "HEAD"]).is_ok_and(|head| head == tip)
+                        && git(&row.tree, &["status", "--porcelain"])
+                            .is_ok_and(|status| status.is_empty()))),
+        )
     }
 }
 
@@ -658,6 +685,55 @@ mod tests {
         )
         .unwrap();
         row
+    }
+
+    #[tokio::test]
+    async fn workload_branch_recheck_releases_review_lock_and_revalidates() {
+        use styr_core::workload::WorkloadKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        repo(&path);
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let row = start(&d, &path);
+        std::fs::write(
+            row.tree.join("tracked"),
+            "agent
+",
+        )
+        .unwrap();
+        let permit = d
+            .workload
+            .enqueue("night".into(), WorkloadKind::Night, "Night".into(), None)
+            .wait()
+            .await
+            .unwrap();
+        let recheck = {
+            let d = d.clone();
+            let id = row.info.session.clone();
+            tokio::task::spawn_blocking(move || {
+                d.review_session_branch(&id, BranchAction::Recheck, None)
+            })
+        };
+        d.workload.wait_for_waiting(WorkloadKind::Checks).await;
+        let discard = {
+            let d = d.clone();
+            tokio::task::spawn_blocking(move || {
+                d.review_session_branch(&row.info.session, BranchAction::Discard, None)
+            })
+        };
+        let discarded = tokio::time::timeout(Duration::from_secs(6), discard).await;
+        drop(permit);
+        assert_eq!(
+            discarded
+                .expect("discard blocked by queued recheck")
+                .unwrap()
+                .unwrap()
+                .branch
+                .review,
+            Some(JobReview::Discarded)
+        );
+        let error = recheck.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("moved while waiting"), "{error}");
     }
 
     #[tokio::test]

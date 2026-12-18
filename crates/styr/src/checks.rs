@@ -42,11 +42,17 @@ pub fn run(action: Option<ChecksCmd>, dir: Option<std::path::PathBuf>) -> Result
     let launch_id = std::env::var("STYR_LAUNCH_ID")
         .ok()
         .filter(|s| !s.is_empty());
-    let report = match crate::call(Request::Checks {
+    let request = Request::Checks {
         folder,
         action,
         launch_id,
-    })? {
+    };
+    let reply = if action == ChecksAction::Run {
+        crate::call_with_timeout(request, None)?
+    } else {
+        crate::call(request)?
+    };
+    let report = match reply {
         Response::Checks { report } => report,
         other => bail!("unexpected response: {other:?}"),
     };

@@ -1,0 +1,98 @@
+import Foundation
+import Testing
+@testable import Styrman
+
+@MainActor
+struct WorkloadTests {
+    private let hello = #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"test","host":"Mac"}"#
+    private let queue = """
+        {"type":"workload","items":[
+          {"id":"checks","kind":"checks","label":"Harbor","queued_at":1000,"started_at":2000,"state":"running"},
+          {"id":"job","kind":"job","label":"Index","queued_at":3000,"state":"held"},
+          {"id":"night","kind":"night","label":"Compare","session":"s1","queued_at":4000,"state":"waiting"}
+        ],"paused":true,"auto_hold":"Disk low","other_heavy":3}
+        """
+
+    @Test func wireShapeAndOrder() throws {
+        let decoder = JSONDecoder()
+        let old = try decoder.decode(ServerMsg.self, from: Data(hello.utf8))
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, _, let supported) = old,
+              case .workload(let snapshot) = try decoder.decode(ServerMsg.self, from: Data(queue.utf8)) else {
+            Issue.record("Expected hello and workload")
+            return
+        }
+        #expect(!supported)
+        #expect(snapshot.running.map(\.id) == ["checks"])
+        #expect(snapshot.waiting.map(\.id) == ["job", "night"])
+        #expect(snapshot.running.first?.timeOrigin == Date(timeIntervalSince1970: 2))
+        #expect(snapshot.waiting.first?.timeOrigin == Date(timeIntervalSince1970: 3))
+        #expect(snapshot.waiting.last?.session == "s1")
+        #expect(snapshot.paused)
+        #expect(snapshot.autoHold == "Disk low")
+        #expect(snapshot.otherHeavy == 3)
+        let commands: [(ClientMsg, [String: String])] = [
+            (.workloadSubscribe, ["type": "workload_subscribe"]),
+            (.workloadUnsubscribe, ["type": "workload_unsubscribe"]),
+            (.workloadMoveFirst(id: "job"), ["type": "workload_move_first", "id": "job"]),
+            (.workloadCancel(id: "night"), ["type": "workload_cancel", "id": "night"])
+        ]
+        for (command, expected) in commands {
+            let frame = try JSONEncoder().encode(command)
+            #expect(try JSONDecoder().decode([String: String].self, from: frame) == expected)
+        }
+        let pause = try JSONEncoder().encode(ClientMsg.workloadPause(paused: false))
+        let fields = try #require(JSONSerialization.jsonObject(with: pause) as? [String: Any])
+        #expect(fields["type"] as? String == "workload_pause")
+        #expect(fields["paused"] as? Bool == false)
+    }
+
+    @Test func connectionSubscribesWhileOpenAndAfterReconnect() throws {
+        let peer = WorkloadTestPeer()
+        let connection = DaemonConnection(local: peer)
+        let supportedHello = hello.dropLast() + #","workload_supported":true}"#
+        let greeting = try JSONDecoder().decode(ServerMsg.self, from: Data(supportedHello.utf8))
+        let snapshot = try JSONDecoder().decode(ServerMsg.self, from: Data(queue.utf8))
+        connection.receiveLocal(greeting)
+        #expect(connection.workloadSupported)
+        #expect(peer.messages.isEmpty)
+
+        connection.openWorkload()
+        connection.openWorkload()
+        #expect(peer.messages == ["workload_subscribe"])
+        connection.receiveLocal(snapshot)
+        #expect(connection.workload.snapshot?.waiting.first?.id == "job")
+        connection.sendWorkloadAction(.workloadMoveFirst(id: "night"))
+        #expect(peer.messages.last == "workload_move_first")
+
+        connection.receiveLocal(greeting)
+        #expect(connection.workload.snapshot == nil)
+        #expect(peer.messages.last == "workload_subscribe")
+        connection.closeWorkload()
+        #expect(peer.messages.last == "workload_subscribe")
+        connection.closeWorkload()
+        #expect(peer.messages.last == "workload_unsubscribe")
+        connection.receiveLocal(snapshot)
+        #expect(connection.workload.snapshot == nil)
+    }
+}
+
+@MainActor
+private final class WorkloadTestPeer: LocalDaemon {
+    let host = "Mac"
+    var messages: [String] = []
+
+    func start(on connection: DaemonConnection) {}
+
+    func request(_ path: String, query: [URLQueryItem], method: String, body: Data?,
+                 on connection: DaemonConnection) throws -> (Data, Int) {
+        (Data(), 404)
+    }
+
+    func send(_ message: ClientMsg, on connection: DaemonConnection) -> Bool {
+        guard let data = try? JSONEncoder().encode(message),
+              let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = fields["type"] as? String else { return false }
+        messages.append(type)
+        return true
+    }
+}

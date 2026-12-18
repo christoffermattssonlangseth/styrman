@@ -109,6 +109,7 @@ struct StyrmanMacApp: App {
                 }
             }
 
+            WorkloadMachineCommands(machines: machines)
             CommandMenu("Session") {
                 Button("Next Session") { machines.perform(.step(1)) }
                     .keyboardShortcut(.downArrow, modifiers: .command)

@@ -1152,3 +1152,43 @@ fn project_is_optional_on_a_session_summary() {
         session.project
     );
 }
+
+#[test]
+fn workload_wire_shape() {
+    for wire in [
+        json!({"type":"workload_subscribe"}),
+        json!({"type":"workload_unsubscribe"}),
+        json!({"type":"workload_move_first","id":"C"}),
+        json!({"type":"workload_cancel","id":"J"}),
+        json!({"type":"workload_pause","paused":false}),
+    ] {
+        let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    }
+    let wire = json!({
+        "type":"workload",
+        "items":[
+            {"id":"C","kind":"checks","label":"Repo","queued_at":1,"started_at":2,"state":"running"},
+            {"id":"J","kind":"job","label":"Index","queued_at":3,"session":"S","state":"held"}
+        ],
+        "paused":false,"auto_hold":"Disk low","other_heavy":3
+    });
+    let decoded: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(&decoded, ServerMsg::Workload { workload }
+        if workload.items.len() == 2 && workload.other_heavy == 3));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    let old: ServerMsg = serde_json::from_value(json!({
+        "type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"Mac"
+    }))
+    .unwrap();
+    assert!(matches!(
+        old,
+        ServerMsg::Hello {
+            workload_supported: false,
+            ..
+        }
+    ));
+    let request = json!({"op":"workload","action":{"action":"move_first","id":"J"}});
+    let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+}

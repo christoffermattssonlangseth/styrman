@@ -662,7 +662,7 @@ struct PromptReview: Decodable, Sendable {
 }
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false, promptRecallSupported: Bool = false)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false, promptRecallSupported: Bool = false, workloadSupported: Bool = false)
     case sessions([SessionSummary])
     case sessionsCore([SessionSummary])
     case sessionsEnriched([SessionEnrichment], checkout: [String: CheckoutActivity]?)
@@ -721,6 +721,7 @@ enum ServerMsg: Decodable, Sendable {
     /// The sailing game's board for a session's workspace (answers the asking phone only).
     case forms(id: String, reply: RunFormReply)
     case jobs(JobsSnapshot)
+    case workload(WorkloadSnapshot)
     case jobRunReviewed(run: JobRun, message: String)
     case jobRunRechecked(run: JobRun, message: String)
     case jobRunDiff(JobRunDiff)
@@ -757,6 +758,7 @@ enum ServerMsg: Decodable, Sendable {
         case checkoutPeersSupported = "checkout_peers_supported", peers, checkout
         case notifyRepliesSupported = "notify_replies_supported"
         case historyWindowsSupported = "history_windows_supported"
+        case workloadSupported = "workload_supported"
         case promptRecallSupported = "prompt_recall_supported", atMs = "at_ms", recalled, reason, retryable
         case state, recallable
         case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
@@ -799,7 +801,8 @@ enum ServerMsg: Decodable, Sendable {
                 checkoutPeersSupported: try c.decodeIfPresent(Bool.self, forKey: .checkoutPeersSupported) ?? false,
                 notifyRepliesSupported: try c.decodeIfPresent(Bool.self, forKey: .notifyRepliesSupported) ?? false,
                 historyWindowsSupported: try c.decodeIfPresent(Bool.self, forKey: .historyWindowsSupported) ?? false,
-                promptRecallSupported: try c.decodeIfPresent(Bool.self, forKey: .promptRecallSupported) ?? false)
+                promptRecallSupported: try c.decodeIfPresent(Bool.self, forKey: .promptRecallSupported) ?? false,
+                workloadSupported: try c.decodeIfPresent(Bool.self, forKey: .workloadSupported) ?? false)
         case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
         case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
@@ -901,6 +904,7 @@ enum ServerMsg: Decodable, Sendable {
         case "forms": self = .forms(id: try c.decode(String.self, forKey: .id),
                                     reply: try c.decode(RunFormReply.self, forKey: .reply))
         case "jobs": self = .jobs(try JobsSnapshot(from: decoder))
+        case "workload": self = .workload(try WorkloadSnapshot(from: decoder))
         case "job_run_reviewed":
             self = .jobRunReviewed(run: try c.decode(JobRun.self, forKey: .run),
                                    message: try c.decode(String.self, forKey: .message))
@@ -1031,6 +1035,11 @@ enum ClientMsg: Encodable, Sendable {
     case getSailBoard(session: String)
     case forms(id: String, request: RunFormRequest)
     case getJobs(repo: String? = nil)
+    case workloadSubscribe
+    case workloadUnsubscribe
+    case workloadMoveFirst(id: String)
+    case workloadCancel(id: String)
+    case workloadPause(paused: Bool)
     case runJobNow(repo: String, job: String)
     case pauseJob(repo: String, job: String, paused: Bool)
     case approveJobRun(run: String)
@@ -1351,6 +1360,19 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("forms", forKey: .type)
             try c.encode(id, forKey: .id)
             try c.encode(request, forKey: .request)
+        case .workloadSubscribe:
+            try c.encode("workload_subscribe", forKey: .type)
+        case .workloadUnsubscribe:
+            try c.encode("workload_unsubscribe", forKey: .type)
+        case .workloadMoveFirst(let id):
+            try c.encode("workload_move_first", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .workloadCancel(let id):
+            try c.encode("workload_cancel", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .workloadPause(let paused):
+            try c.encode("workload_pause", forKey: .type)
+            try c.encode(paused, forKey: .paused)
         case .getJobs(let repo):
             try c.encode("get_jobs", forKey: .type)
             try c.encodeIfPresent(repo, forKey: .repo)

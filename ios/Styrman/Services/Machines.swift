@@ -130,6 +130,7 @@ final class Machines {
         case refresh
         case toggleSidebar
         case showJobs
+        case showWorkload(String)
         case showInbox
         case showUsage
         case approveOpen
@@ -146,6 +147,11 @@ final class Machines {
         macCommandSeq &+= 1
         macCommand = (macCommandSeq, command)
     }
+    func workloadDestination(_ deviceId: String) -> WorkloadDestination? {
+        all.first { $0.credentials?.deviceId == deviceId && $0.workloadSupported }
+            .map { WorkloadDestination(connection: $0) }
+    }
+
     /// Folder paths belong to the daemon, not the client filesystem.
     var shortcutConnection: DaemonConnection {
         activeSessionId.map { connection(for: $0) } ?? lastTerminalConnection
